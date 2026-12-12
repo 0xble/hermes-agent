@@ -28,7 +28,7 @@ import time
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
 from toolsets import get_toolset_names
@@ -1032,13 +1032,29 @@ def _host_prefix() -> str:
 
 def _validate_model_override(model: Optional[str], provider: Optional[str]) -> tuple[Optional[str], Optional[str]]:
     """Strip both; a provider without a model is rejected (a bare ``--provider`` re-resolves the
-    profile's model on another backend). A model alone may name a model alias: stored as ``@<key>`` and
-    expanded at dispatch (``card_launch_route``); an unknown ``@alias`` is refused here."""
+    profile's model on another backend). Whether the model resolves, and whether a bare name is an
+    alias, is the assignee's profile's to say: :func:`_check_model_pin`."""
     model, provider = (model or "").strip() or None, (provider or "").strip() or None
     if provider and not model:
         raise ValueError("provider_override requires a model_override")
-    from hermes_cli.model_alias_runtime import card_model_alias
-    return (card_model_alias(model) or model) if model and not provider else model, provider
+    return model, provider
+
+
+def _check_model_pin(
+    model: Optional[str], provider: Optional[str], assignee: Optional[str],
+) -> tuple[Optional[str], Optional[str]]:
+    """The pin as the card stores it (a bare alias name becomes ``@name``) and a warning to record,
+    or a refusal naming the provider and what it serves when the assignee's profile cannot resolve
+    it. An unreadable listing, a slow check or an assignee with no profile gives a warning instead:
+    never a hang."""
+    if not model:
+        return None, None
+    from hermes_cli.kanban_pin_check import resolve_pin
+    res = resolve_pin(model, provider, assignee=assignee, canonicalize=True)
+    if res.status == "unresolved":
+        raise ValueError(res.refusal(model))
+    warning = (res.detail or "provider could not confirm the model") if res.status == "unverified" else None
+    return res.stored or model, warning
 
 
 def _validate_mapping(mapping: Optional[str]) -> Optional[str]:
@@ -1274,6 +1290,8 @@ def create_task(
         ).fetchone()
         if row:
             return row["id"]
+    # After the idempotency lookup: a retry of a create that landed returns its card, never a refusal.
+    model_override, pin_warning = _check_model_pin(model_override, provider_override, assignee)
 
     now = int(time.time())
 
@@ -1339,6 +1357,7 @@ def create_task(
                         "model_override": model_override,
                         "provider_override": provider_override,
                         "mapping": mapping,
+                        "pin_warning": pin_warning[:300] if pin_warning else None,
                     },
                 )
                 if task_status == "blocked":
@@ -1493,29 +1512,57 @@ def set_model_override(
     rate-limit-recovery flow (set, then reclaim/retry). A pin is a preference: ``reason``
     (1 line) is recorded on the card, and the pin clears when the card finishes."""
     model, provider = _validate_model_override(model, provider)
-    payload = {"model": model, "provider": provider}
-    if model and reason and reason.strip():
-        payload["reason"] = reason.strip().splitlines()[0][:300]
-    return _set_task_override(
-        conn, task_id,
-        "UPDATE tasks SET model_override = ?, provider_override = ? WHERE id = ?", (model, provider),
-        "model_override_set", payload,
-        ("model_override", "provider_override"), archived_msg="cannot set model override",
-    )
+    for attempt in range(_PIN_CHECK_ATTEMPTS):
+        owner = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        assignee = owner["assignee"] if owner else None
+        stored, warning = _check_model_pin(model, provider, assignee)
+        payload = {"model": stored, "provider": provider}
+        if warning:
+            payload["warning"] = warning[:300]
+        if stored and reason and reason.strip():
+            payload["reason"] = reason.strip().splitlines()[0][:300]
+        last = attempt == _PIN_CHECK_ATTEMPTS - 1
+        try:
+            return _set_task_override(
+                conn, task_id,
+                "UPDATE tasks SET model_override = ?, provider_override = ? WHERE id = ?", (stored, provider),
+                "model_override_set", payload,
+                ("model_override", "provider_override"), archived_msg="cannot set model override",
+                # Reassigned while the provider was being checked: check again under the new owner.
+                guard=None if last or not stored else (lambda c: _assignee_of(c, task_id) == assignee))
+        except _GuardMoved:
+            continue
+    raise AssertionError("unreachable: the last attempt carries no guard")
+
+
+_PIN_CHECK_ATTEMPTS = 3
+
+
+class _GuardMoved(Exception):
+    """The state a check was made against changed before its write."""
+
+
+def _assignee_of(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    row = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    return row["assignee"] if row else None
 
 
 def _set_task_override(
     conn: sqlite3.Connection, task_id: str, sql: str, params: tuple, event_kind: str, payload: dict,
     changed_fields: tuple[str, ...], *, archived_msg: str,
+    guard: Optional[Callable[[sqlite3.Connection], bool]] = None,
 ) -> bool:
     """Per-task override write: refuse archived tasks, record ``event_kind``,
-    then fire the task-updated observer AFTER commit (RFC #58548)."""
+    then fire the task-updated observer AFTER commit (RFC #58548). ``guard`` runs under the write
+    lock and raises :class:`_GuardMoved` when the state the caller checked has changed."""
     with write_txn(conn):
         status = _task_status(conn, task_id)
         if status is None:
             return False
         if status == "archived":
             raise RuntimeError(f"{archived_msg} on archived task {task_id}")
+        if guard is not None and not guard(conn):
+            raise _GuardMoved()
         conn.execute(sql, (*params, task_id))
         _append_event(conn, task_id, event_kind, payload)
     notify_task_updated(conn, task_id, changed_fields)

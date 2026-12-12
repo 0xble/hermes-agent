@@ -633,6 +633,19 @@ def _cmd_set_model(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_pin_check(args: argparse.Namespace) -> int:
+    from hermes_cli.kanban_pin_check import sweep
+    with kbc.connect_closing() as conn:
+        report = sweep(conn, post=False)
+    if getattr(args, "json", False):
+        print(json.dumps(report.as_dict(), indent=2))
+        return 0
+    print(f"Checked {report.checked} pinned card(s): {len(report.stale)} stale, {report.unverified} unverified")
+    for pin in report.stale:
+        print(f"  {pin.task_id}  {pin.provider}:{pin.model}  serves: {', '.join(pin.serves[:8]) or '(unlisted)'}")
+    return 0
+
+
 def _cmd_set_mapping(args: argparse.Namespace) -> int:
     try:
         with kbc.connect_closing() as conn:
@@ -1455,7 +1468,7 @@ def _cmd_decompose(args: argparse.Namespace) -> int:
 _HANDLERS = {
     "init": _cmd_init, "create": _cmd_create, "swarm": _cmd_swarm,
     "list": _cmd_list, "ls": _cmd_list, "show": _cmd_show,
-    "assign": _cmd_assign, "set-model": _cmd_set_model, "set-mapping": _cmd_set_mapping,
+    "assign": _cmd_assign, "set-model": _cmd_set_model, "pin-check": _cmd_pin_check, "set-mapping": _cmd_set_mapping,
     "reclaim": _cmd_reclaim, "reassign": _cmd_reassign,
     "diagnostics": _cmd_diagnostics, "diag": _cmd_diagnostics,
     "link": _cmd_link, "unlink": _cmd_unlink, "claim": _cmd_claim,
