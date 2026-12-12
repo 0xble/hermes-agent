@@ -382,12 +382,13 @@ def _is_openai_api_origin(base_url: Any) -> bool:
 
 def _is_official_openai_responses_route(model: Any, base_url: Any) -> bool:
     """Strict Astra/GPT-6.2 API contract, plus GPT-6.2 on official Codex and residency hosts."""
-    from utils import base_url_hostname
+    from utils import base_url_host_matches
 
     bare = str(model or "").strip().lower().rsplit("/", 1)[-1]
     if bare in GPT62_MODEL_IDS:
-        return (_is_openai_api_origin(base_url) or is_official_codex_base_url(str(base_url or ""))
-                or base_url_hostname(str(base_url or "")) in {"us.api.openai.com", "eu.api.openai.com"})
+        # Any official OpenAI host (residency subdomains included) shares the Standard request contract.
+        return (base_url_host_matches(str(base_url or ""), "api.openai.com")
+                or is_official_codex_base_url(str(base_url or "")))
     return is_astra_model(model) and _is_openai_api_origin(base_url)
 
 
@@ -418,22 +419,26 @@ def _sanitize_astra_request_kwargs(kwargs: dict[str, Any], model: Any, base_url:
     stripped on every route by ``build_kwargs``)."""
     if not _is_official_openai_responses_route(model, base_url):
         return
-    _sanitize_astra_fields(kwargs)
+    _sanitize_astra_fields(kwargs, fill_effort=True)
     # The SDK merges extra_body after the typed fields, so it can re-add rejected values.
     extra_body = kwargs.get("extra_body")
     if isinstance(extra_body, dict):
         extra_body = dict(extra_body)
         if isinstance(extra_body.get("reasoning"), dict):
             extra_body["reasoning"] = dict(extra_body["reasoning"])
-        _sanitize_astra_fields(extra_body)
+        # A summary-only override must not invent an effort that then overrides the selected one.
+        _sanitize_astra_fields(extra_body, fill_effort=False)
         kwargs["extra_body"] = extra_body
 
 
-def _sanitize_astra_fields(kwargs: dict[str, Any]) -> None:
+def _sanitize_astra_fields(kwargs: dict[str, Any], *, fill_effort: bool) -> None:
     reasoning = kwargs.get("reasoning")
     if isinstance(reasoning, dict):
         requested = str(reasoning.get("effort") or "").strip().lower()
-        reasoning["effort"] = clamp_effort(requested, CODEX_ASTRA_EFFORTS) if requested else "low"
+        if requested:
+            reasoning["effort"] = clamp_effort(requested, CODEX_ASTRA_EFFORTS)
+        elif fill_effort or "effort" in reasoning:
+            reasoning["effort"] = "low"
     for key in ("temperature", "top_p", "top_logprobs", "logprobs", "prompt_cache_retention"):
         kwargs.pop(key, None)
     include = kwargs.get("include")

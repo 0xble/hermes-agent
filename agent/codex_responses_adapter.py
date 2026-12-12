@@ -1085,15 +1085,21 @@ def apply_developer_instructions_if_needed(
     prompt_text = system_prompt if system_prompt is not None else instructions
     if not isinstance(prompt_text, str) or not prompt_text.strip():
         return
-    input_items = kwargs.get("input")
-    if not isinstance(input_items, list):
+    _prepend_prompt_to(kwargs, prompt_text)
+    # The SDK merges ``extra_body`` last, so an ``input`` carried there is the one that goes on the wire.
+    extra_body = kwargs.get("extra_body")
+    if isinstance(extra_body, dict) and isinstance(extra_body.get("input"), list):
+        extra_body = dict(extra_body)
+        _prepend_prompt_to(extra_body, prompt_text)
+        kwargs["extra_body"] = extra_body
+
+
+def _prepend_prompt_to(container: dict[str, Any], prompt_text: str) -> None:
+    """Put *prompt_text* first (after compaction checkpoints) unless that exact prompt already leads."""
+    input_items = container.get("input")
+    if not isinstance(input_items, list) or extract_developer_prompt(input_items) == prompt_text:
         return
-    has_developer = any(
-        isinstance(item, dict) and item.get("type") in (None, "message") and item.get("role") == "developer"
-        for item in input_items
-    )
-    if not has_developer:
-        kwargs["input"] = _prepend_developer_instructions(input_items, prompt_text)
+    container["input"] = _prepend_developer_instructions(input_items, prompt_text)
 
 
 def extract_developer_prompt(items: Any) -> Optional[str]:

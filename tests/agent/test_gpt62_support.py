@@ -368,3 +368,49 @@ def test_gpt62_official_sanitizer_uses_wire_model_and_cleans_extra_body():
     assert "temperature" not in extra
     assert extra["reasoning"]["effort"] != "none"
     assert extra["keep"] == 1
+
+
+def _astra_override_kwargs(**overrides):
+    from agent.transports.codex import ResponsesApiTransport
+
+    return ResponsesApiTransport().build_kwargs(
+        model="gpt-6.2-sol",
+        messages=[{"role": "system", "content": "Sys"}, {"role": "user", "content": "Hi"}],
+        tools=[],
+        provider="openai",
+        base_url=overrides.pop("base_url", "https://api.openai.com/v1"),
+        **overrides,
+    )
+
+
+def test_gpt62_keeps_system_prompt_beside_unrelated_override_developer_message():
+    turn = {"type": "message", "role": "developer", "content": "Turn guidance"}
+    kwargs = _astra_override_kwargs(request_overrides={"input": [turn, {"role": "user", "content": "Hi"}]})
+
+    assert kwargs["input"][0]["content"] == [{"type": "input_text", "text": "Sys"}]
+    assert kwargs["input"][1] == turn
+
+
+def test_gpt62_prompt_reaches_wire_input_carried_in_extra_body():
+    kwargs = _astra_override_kwargs(request_overrides={"extra_body": {"input": [{"role": "user", "content": "X"}]}})
+
+    assert kwargs["extra_body"]["input"][0]["content"] == [{"type": "input_text", "text": "Sys"}]
+    assert "instructions" not in kwargs
+
+
+def test_gpt62_summary_only_extra_body_reasoning_does_not_invent_effort():
+    kwargs = _astra_override_kwargs(
+        request_overrides={"extra_body": {"reasoning": {"summary": "auto"}}},
+        reasoning_config={"effort": "high"},
+    )
+
+    assert kwargs["reasoning"]["effort"] == "high"
+    assert "effort" not in kwargs["extra_body"]["reasoning"]
+
+
+def test_gpt62_official_residency_hosts_get_standard_sanitization():
+    kwargs = _astra_override_kwargs(
+        base_url="https://jp.api.openai.com/v1", request_overrides={"temperature": 0.5},
+    )
+
+    assert "temperature" not in kwargs
