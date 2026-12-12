@@ -67,6 +67,8 @@ class StalePin:
     provider: str
     detail: str
     serves: tuple[str, ...] = ()
+    assignee: str = ""  # with provider_override: the card state the check was made against
+    provider_override: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {"task_id": self.task_id, "title": self.title, "model": self.model,
@@ -143,6 +145,8 @@ def _switch(model: str, provider: str, config: Mapping[str, Any]) -> Resolution:
         verdict = validate_requested_model(result.new_model or model, result.target_provider)
         if verdict.get("listing_miss"):
             return Resolution("unresolved", target, "", _listing(result))
+        if not verdict.get("accepted") and not verdict.get("unchecked"):  # a hard catalog refusal
+            return Resolution("unresolved", target, (verdict.get("message") or "").strip(), _listing(result))
     return Resolution("unverified", target, note)
 
 
@@ -171,15 +175,26 @@ def _profile_scope(home: Optional[str]):
 
 def _alias_resolution(stored: str, config: Mapping[str, Any]) -> Resolution:
     """A card pinned to ``@alias`` runs the alias's live route, or blocks when the config dropped it."""
-    from hermes_cli.model_alias_runtime import alias_names, unknown_alias_message
+    from hermes_cli.model_alias_runtime import alias_names, resolve_model_alias, unknown_alias_message
 
     names = alias_names(config)
-    if stored[1:].lower() in names:
-        return Resolution("ok", stored=stored)
-    return Resolution("unresolved", "", unknown_alias_message(stored, names), stored=stored)
+    key = stored[1:].lower()
+    if key not in names:
+        return Resolution("unresolved", "", unknown_alias_message(stored, names), stored=stored)
+    route = resolve_model_alias(key, config, required=True)
+    res = _switch(route.model, route.provider, config)
+    if res.status == "unresolved":
+        res = dataclasses.replace(
+            res, detail=f"Alias {stored} points at {route.model} on {route.provider or 'the default provider'}. "
+                        f"{res.detail}".strip())
+    return res
 
 
 _switch_lock = threading.Lock()  # model_switch keeps one process-global alias table; one profile at a time
+# Checks queue behind that lock, so admission is bounded: a stalled provider costs at most this many
+# parked threads, and a check whose caller already gave up never starts.
+_MAX_PENDING_CHECKS = 4
+_pending_checks = threading.BoundedSemaphore(_MAX_PENDING_CHECKS)
 
 
 def resolve_pin(model: str, provider: Optional[str] = None, *, assignee: Optional[str] = None,
@@ -191,11 +206,12 @@ def resolve_pin(model: str, provider: Optional[str] = None, *, assignee: Optiona
     home = None
     if assignee:
         home = _profile_home(assignee)
-        if home is None:  # no profile here to judge it by: never use the caller's catalog
-            from hermes_cli.model_alias_runtime import card_model_alias
-            stored = (card_model_alias(model) or model) if canonicalize and not provider else model
-            return Resolution("unverified", provider, f"Assignee profile {assignee} was not found.", stored=stored)
+        if home is None:  # no profile here to judge it by: never use the caller's catalog or aliases
+            return Resolution("unverified", provider, f"Assignee profile {assignee} was not found.", stored=model)
+    if not _pending_checks.acquire(blocking=False):
+        return Resolution("unverified", provider, "Too many provider checks are already pending.", stored=model)
     out: list[Resolution] = []
+    gave_up = threading.Event()
 
     def run() -> None:
         from hermes_cli.config import load_config_readonly
@@ -207,23 +223,32 @@ def resolve_pin(model: str, provider: Optional[str] = None, *, assignee: Optiona
                 config = load_config_readonly() or {}
                 if canonicalize and not provider:
                     stored = card_model_alias(model, config) or model
-                if stored.startswith("@") and not provider:
-                    out.append(_alias_resolution(stored, config))
-                else:
-                    with _switch_lock:
+                with _switch_lock:
+                    if gave_up.is_set():
+                        return
+                    if stored.startswith("@") and not provider:
+                        res = _alias_resolution(stored, config)
+                    else:
                         res = _switch(stored, provider, config)
-                    out.append(dataclasses.replace(res, stored=stored))
+                out.append(dataclasses.replace(res, stored=stored))
         except ModelAliasError as exc:
             out.append(Resolution("unresolved", "", str(exc), stored=model))
         except Exception as exc:  # a check that cannot run is unverified, never a refusal
             logger.warning("kanban pin check: %s on %s failed", model, provider or "(default)", exc_info=True)
             out.append(Resolution("unverified", provider, f"Could not check: {exc}", stored=stored))
+        finally:
+            _pending_checks.release()
 
-    worker = spawn_context_thread(run, name="kanban-pin-check")
-    worker.start()
+    try:
+        worker = spawn_context_thread(run, name="kanban-pin-check")
+        worker.start()
+    except RuntimeError:
+        _pending_checks.release()
+        return Resolution("unverified", provider, "Could not start the provider check.", stored=model)
     worker.join(PIN_CHECK_TIMEOUT_SECONDS)
     if out:
         return out[0]
+    gave_up.set()
     return Resolution("unverified", provider, f"The check timed out after {PIN_CHECK_TIMEOUT_SECONDS:g}s.",
                       stored=model)
 
@@ -263,25 +288,56 @@ def _recorded(conn: sqlite3.Connection, pin: StalePin, kind: str) -> bool:
     return prior.get("model") == pin.model and prior.get("provider") == pin.provider
 
 
+_NOTIFY_LEASE_SECONDS = 300  # a claimed notice not delivered by then is taken as abandoned
+
+
+def _claim_live(conn: sqlite3.Connection, pin: StalePin) -> bool:
+    row = conn.execute(
+        "SELECT payload, created_at FROM task_events WHERE task_id = ? AND kind = 'pin_notify_claim' "
+        "ORDER BY id DESC LIMIT 1", (pin.task_id,)).fetchone()
+    if row is None or time.time() - row["created_at"] > _NOTIFY_LEASE_SECONDS:
+        return False
+    try:
+        held = json.loads(row["payload"] or "{}")
+    except ValueError:
+        return False
+    return held.get("model") == pin.model and held.get("provider") == pin.provider
+
+
 def _report(conn: sqlite3.Connection, pin: StalePin, command: str) -> None:
-    """The card comment once per pin (comment and its marker commit together), then the owner notice
-    until one is delivered: a notice that failed, or had no sender yet, is retried by the next sweep."""
+    """The card comment once per pin (comment and its marker commit together), then one owner notice.
+    The notice is claimed under the write lock before the sender runs, so concurrent sweeps cannot
+    both send it. A notice that failed, or had no sender yet, is retried by the next sweep."""
     from hermes_cli import kanban_db as kb
 
     marker = {"model": pin.model, "provider": pin.provider}
+    claim = None
     with kb.write_txn(conn):
         # Decided under the write lock: a concurrent sweep, or a hand fix made while the provider
         # was being checked, must neither double-report nor report a pin the card no longer holds.
-        row = conn.execute("SELECT model_override, status FROM tasks WHERE id = ?", (pin.task_id,)).fetchone()
-        if row is None or row["model_override"] != pin.model or row["status"] in ("done", "archived"):
+        row = conn.execute(
+            "SELECT model_override, provider_override, assignee, status FROM tasks WHERE id = ?",
+            (pin.task_id,)).fetchone()
+        if (row is None or row["model_override"] != pin.model or row["status"] in ("done", "archived")
+                or (row["provider_override"] or "") != pin.provider_override
+                or (row["assignee"] or "") != pin.assignee):
             return
         if not _recorded(conn, pin, "pin_stale"):
             kb.add_comment(conn, pin.task_id, AUTHOR, _comment_body(pin))
             kb._append_event(conn, pin.task_id, "pin_stale",
                              {**marker, "serves": list(pin.serves[:_LISTED_MODELS])})
-    if command and not _recorded(conn, pin, "pin_notified") and _notify(command, pin):
-        with kb.write_txn(conn):
+        if command and not _recorded(conn, pin, "pin_notified") and not _claim_live(conn, pin):
+            claim = conn.execute(
+                "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'pin_notify_claim', ?, ?)",
+                (pin.task_id, json.dumps(marker), int(time.time()))).lastrowid
+    if claim is None:
+        return
+    delivered = _notify(command, pin)
+    with kb.write_txn(conn):
+        if delivered:
             kb._append_event(conn, pin.task_id, "pin_notified", marker)
+        else:  # release the claim so the next sweep retries
+            conn.execute("DELETE FROM task_events WHERE id = ?", (claim,))
 
 
 def sweep(conn: sqlite3.Connection, *, post: bool = True,
@@ -306,7 +362,8 @@ def sweep(conn: sqlite3.Connection, *, post: bool = True,
             report.unverified += 1
         if res.status != "unresolved":
             continue
-        pin = StalePin(row["id"], row["title"] or "", key[0], res.provider or key[1], res.detail, res.serves)
+        pin = StalePin(row["id"], row["title"] or "", key[0], res.provider or key[1], res.detail, res.serves,
+                       assignee=key[2], provider_override=key[1])
         report.stale.append(pin)
         if post:
             _report(conn, pin, command)

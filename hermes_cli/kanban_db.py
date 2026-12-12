@@ -1512,16 +1512,14 @@ def set_model_override(
     rate-limit-recovery flow (set, then reclaim/retry). A pin is a preference: ``reason``
     (1 line) is recorded on the card, and the pin clears when the card finishes."""
     model, provider = _validate_model_override(model, provider)
-    for attempt in range(_PIN_CHECK_ATTEMPTS):
-        owner = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        assignee = owner["assignee"] if owner else None
+    for _ in range(_PIN_CHECK_ATTEMPTS):
+        assignee = _assignee_of(conn, task_id)
         stored, warning = _check_model_pin(model, provider, assignee)
         payload = {"model": stored, "provider": provider}
         if warning:
             payload["warning"] = warning[:300]
         if stored and reason and reason.strip():
             payload["reason"] = reason.strip().splitlines()[0][:300]
-        last = attempt == _PIN_CHECK_ATTEMPTS - 1
         try:
             return _set_task_override(
                 conn, task_id,
@@ -1529,10 +1527,10 @@ def set_model_override(
                 "model_override_set", payload,
                 ("model_override", "provider_override"), archived_msg="cannot set model override",
                 # Reassigned while the provider was being checked: check again under the new owner.
-                guard=None if last or not stored else (lambda c: _assignee_of(c, task_id) == assignee))
+                guard=(lambda c, seen=assignee: _assignee_of(c, task_id) == seen) if stored else None)
         except _GuardMoved:
             continue
-    raise AssertionError("unreachable: the last attempt carries no guard")
+    raise RuntimeError(f"the assignee of {task_id} kept changing while its model pin was checked; retry")
 
 
 _PIN_CHECK_ATTEMPTS = 3

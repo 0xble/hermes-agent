@@ -37,6 +37,12 @@ def _reject(message: str) -> dict[str, Any]:
     return _verdict(False, False, False, message)
 
 
+def _unchecked(message: str) -> dict[str, Any]:
+    """Refuse for now because the listing could not be read, not because it lacks the model.
+    Agent callers that store the name (Kanban pins) treat this as unverified, never as a miss."""
+    return {**_reject(message), "unchecked": True}
+
+
 def _soft_accept(message: Optional[str]) -> dict[str, Any]:
     """Accept + persist an unrecognized name, with a warning."""
     return _verdict(True, True, False, message)
@@ -126,7 +132,7 @@ def _validate_moa(req: _Request) -> dict[str, Any]:
             return _accept()
         return _reject(f"MoA preset `{req.requested}` was not found. Run `hermes moa list`.")
     except Exception as exc:
-        return _reject(f"Could not read MoA presets: {exc}")
+        return _unchecked(f"Could not read MoA presets: {exc}")
 
 
 def _reject_whitespace(req: _Request) -> Optional[dict[str, Any]]:
@@ -297,9 +303,9 @@ def _validate_lmstudio(req: _Request) -> dict[str, Any]:
     try:
         models = _ml.probe_lmstudio_models(api_key=req.api_key, base_url=req.base_url)
     except AuthError as exc:
-        return _reject(f"{exc} Set `LM_API_KEY` (or update it) to match the server's bearer token.")
+        return _unchecked(f"{exc} Set `LM_API_KEY` (or update it) to match the server's bearer token.")
     if models is None:
-        return _reject(f"Could not reach LM Studio's `/api/v1/models` to validate `{req.requested}`.")
+        return _unchecked(f"Could not reach LM Studio's `/api/v1/models` to validate `{req.requested}`.")
     if not models:
         return _reject("LM Studio is reachable but no chat-capable models are loaded. "
                        f"Load `{req.requested}` in LM Studio (Developer tab → Load Model) and try again.")

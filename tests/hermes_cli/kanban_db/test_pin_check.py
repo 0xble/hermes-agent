@@ -442,7 +442,7 @@ def test_a_card_whose_pin_changed_since_the_check_is_not_reported(conn, notices)
 
     tid = kb.create_task(conn, title="stale", assignee="a")
     _force_pin(conn, tid, "gpt-5.3-codex", "fake")
-    stale = kpc.StalePin(tid, "stale", "gpt-5.3-codex", "fake", "", ("m-good",))
+    stale = kpc.StalePin(tid, "stale", "gpt-5.3-codex", "fake", "", ("m-good",), assignee="a", provider_override="fake")
     _force_pin(conn, tid, "m-good", "fake")  # fixed by hand while the sweep was checking providers
     kpc._report(conn, stale, notices.command)
     assert kb.list_comments(conn, tid) == [] and notices() == []
@@ -454,7 +454,7 @@ def test_the_report_is_decided_inside_its_write_transaction(conn, monkeypatch):
 
     tid = kb.create_task(conn, title="stale", assignee="a")
     _force_pin(conn, tid, "gpt-5.3-codex", "fake")
-    stale = kpc.StalePin(tid, "stale", "gpt-5.3-codex", "fake", "", ())
+    stale = kpc.StalePin(tid, "stale", "gpt-5.3-codex", "fake", "", (), assignee="a", provider_override="fake")
     real = kpc._recorded
     reads = []
 
@@ -585,3 +585,154 @@ def test_a_sweep_thread_that_cannot_start_leaves_the_hook_usable(conn, monkeypat
     monkeypatch.setattr(kpc, "spawn_context_thread", refuse)
     kpc.maybe_sweep(conn)  # advisory: never breaks dispatch
     assert not kpc._running
+
+
+# ── review rework 4 ─────────────────────────────────────────────────────────────────────────────
+
+def test_a_defined_alias_whose_target_the_provider_dropped_is_refused_and_swept(board, conn):
+    from hermes_cli import kanban_pin_check as kpc
+
+    mine = board / "profiles" / "a" / "config.yaml"
+    mine.write_text(mine.read_text() + "model_aliases:\n  opus:\n    model: dropped-model\n    provider: fake\n")
+    tid = kb.create_task(conn, title="pin", assignee="a")
+    with pytest.raises(ValueError, match="dropped-model"):
+        kb.set_model_override(conn, tid, "opus", reason="why")
+    _force_pin(conn, tid, "@opus")
+    report = kpc.sweep(conn, post=False)
+    assert [p.task_id for p in report.stale] == [tid]
+    assert "@opus" in report.stale[0].model
+
+
+def test_a_defined_alias_with_a_live_target_stays_stored_as_the_alias(board, conn):
+    mine = board / "profiles" / "a" / "config.yaml"
+    mine.write_text(mine.read_text() + "model_aliases:\n  opus:\n    model: m-good\n    provider: fake\n")
+    tid = kb.create_task(conn, title="pin", assignee="a")
+    assert kb.set_model_override(conn, tid, "opus", reason="why")
+    assert kb.get_task(conn, tid).model_override == "@opus"
+    assert "warning" not in _events(conn, tid, "model_override_set")[-1]
+
+
+def test_an_unreachable_lm_studio_is_unchecked_not_rejected(listing_port):
+    from hermes_cli import models_validate
+
+    verdict = models_validate.validate_requested_model(
+        "any-model", "lmstudio", base_url=f"http://127.0.0.1:{_closed_port()}/v1")
+    assert verdict["accepted"] is False and verdict.get("unchecked") is True
+
+
+def test_a_validator_that_could_not_read_its_listing_is_not_a_rejection(monkeypatch):
+    from hermes_cli import model_switch, models_validate
+
+    monkeypatch.setattr(models_validate, "validate_requested_model", lambda *a, **k: {
+        "accepted": False, "persist": False, "recognized": False, "unchecked": True,
+        "message": "Could not reach LM Studio"})
+    result = model_switch.switch_model("ghost", "fake", "m-good", "http://127.0.0.1:9/v1",
+                                       explicit_provider="fake",
+                                       user_providers={"fake": {"base_url": "http://127.0.0.1:9/v1"}})
+    assert not result.success and result.rejected is False
+
+
+def test_a_hard_catalog_rejection_stands_when_the_switch_could_not_log_in(conn, monkeypatch):
+    from hermes_cli import kanban_pin_check as kpc
+
+    _provider_says(monkeypatch, success=False, new_model="qwen3.5-4b", target_provider="openai-codex",
+                   error_message="not logged in")
+    res = kpc.resolve_pin("qwen3.5-4b", "openai-codex", assignee="a")
+    assert res.status == "unresolved"
+
+
+def test_a_missing_assignee_profile_never_reads_the_callers_aliases(board, conn):
+    (board / "config.yaml").write_text(
+        (board / "config.yaml").read_text() + "model_aliases:\n  shadow:\n    model: m-good\n    provider: fake\n")
+    renamed = kb.create_task(conn, title="raw", assignee="nobody-home", model_override="shadow")
+    worker_only = kb.create_task(conn, title="worker alias", assignee="nobody-home", model_override="@worker-only")
+    assert kb.get_task(conn, renamed).model_override == "shadow"
+    assert kb.get_task(conn, worker_only).model_override == "@worker-only"
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE tasks SET provider_override = 'other-provider' WHERE id = ?",
+    "UPDATE tasks SET assignee = 'elsewhere' WHERE id = ?",
+])
+def test_a_pin_whose_provider_or_assignee_moved_since_the_check_is_not_reported(conn, notices, change):
+    from hermes_cli import kanban_pin_check as kpc
+
+    tid = kb.create_task(conn, title="stale", assignee="a")
+    _force_pin(conn, tid, "gpt-5.3-codex", "fake")
+    stale = kpc.StalePin(tid, "stale", "gpt-5.3-codex", "fake", "", (), assignee="a", provider_override="fake")
+    conn.execute(change, (tid,))
+    conn.commit()
+    kpc._report(conn, stale, notices.command)
+    assert kb.list_comments(conn, tid) == [] and notices() == []
+
+
+def test_two_sweeps_never_both_send_the_owner_notice(board, conn, tmp_path, monkeypatch):
+    from hermes_cli import kanban_pin_check as kpc
+
+    tid = kb.create_task(conn, title="stale", assignee="a")
+    _force_pin(conn, tid, "gpt-5.3-codex", "fake")
+    pin = kpc.StalePin(tid, "stale", "gpt-5.3-codex", "fake", "", (), assignee="a", provider_override="fake")
+    sent = []
+
+    def second_sweep_arrives_mid_send(command, stale):
+        sent.append(stale.task_id)
+        if len(sent) == 1:
+            with kbc.connect_closing() as other:
+                kpc._report(other, stale, command)
+        return True
+
+    monkeypatch.setattr(kpc, "_notify", second_sweep_arrives_mid_send)
+    kpc._report(conn, pin, "send")
+    kpc._report(conn, pin, "send")
+    assert sent == [tid]
+
+
+def test_an_abandoned_notice_claim_is_retried(conn, monkeypatch):
+    from hermes_cli import kanban_pin_check as kpc
+
+    tid = kb.create_task(conn, title="stale", assignee="a")
+    _force_pin(conn, tid, "gpt-5.3-codex", "fake")
+    pin = kpc.StalePin(tid, "stale", "gpt-5.3-codex", "fake", "", (), assignee="a", provider_override="fake")
+    sent = []
+    monkeypatch.setattr(kpc, "_notify", lambda command, stale: sent.append(1) or True)
+    conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'pin_notify_claim', ?, ?)",
+                 (tid, json.dumps({"model": "gpt-5.3-codex", "provider": "fake"}), 1))  # a crashed sweep, long ago
+    conn.commit()
+    kpc._report(conn, pin, "send")
+    assert sent == [1]
+
+
+def test_the_assignee_guard_holds_on_the_last_attempt_too(board, conn, monkeypatch):
+    other = board / "profiles" / "other"
+    other.mkdir()
+    _write_config(other, 1)
+    tid = kb.create_task(conn, title="pin", assignee="a")
+    real = kb._check_model_pin
+    state = {"to": "other"}
+
+    def always_moving(model, provider, assignee):
+        conn.execute("UPDATE tasks SET assignee = ? WHERE id = ?", (state["to"], tid))
+        conn.commit()
+        state["to"] = "a" if state["to"] == "other" else "other"
+        return real(model, provider, assignee)
+
+    monkeypatch.setattr(kb, "_check_model_pin", always_moving)
+    with pytest.raises(RuntimeError, match="assignee"):
+        kb.set_model_override(conn, tid, "m-good", provider="fake", reason="why")
+    assert kb.get_task(conn, tid).model_override is None
+
+
+def test_stalled_checks_do_not_accumulate_threads_or_run_after_their_caller_gave_up(conn, monkeypatch):
+    from hermes_cli import kanban_pin_check as kpc, model_switch
+
+    release, calls = threading.Event(), []
+    monkeypatch.setattr(model_switch, "switch_model", lambda *a, **k: calls.append(1) or release.wait(30))
+    monkeypatch.setattr(kpc, "PIN_CHECK_TIMEOUT_SECONDS", 0.2)
+    results = [kpc.resolve_pin(f"m-{i}", "fake", assignee="a") for i in range(10)]
+    assert all(r.status == "unverified" for r in results)
+    live = [t for t in threading.enumerate() if t.name == "kanban-pin-check"]
+    assert len(live) <= kpc._MAX_PENDING_CHECKS
+    release.set()
+    for t in live:
+        t.join(5)
+    assert calls == [1]  # work queued behind the stalled check expired with its caller
