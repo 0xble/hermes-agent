@@ -1,10 +1,12 @@
 """Own editable status messages and their cleanup for one gateway turn."""
 
 import asyncio
+import inspect
 import logging
 import uuid
 from collections import defaultdict
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 logger = logging.getLogger("gateway.run")
 
@@ -50,15 +52,22 @@ def log_card_send(ctx, event_type, result, outcome, reason, ids=()):
 
 
 @contextmanager
-def observe_card_send(ctx, event_type):
-    """Record a send that never returns a receipt without changing its exception."""
+def observe_card_send(ctx, event_type, *, adapter=None, edited_id=None):
+    """Record a send that never returns a receipt without changing its exception.
+
+    A split edit interrupted after some continuations landed carries their ids on the exception
+    (``delivered_message_ids``), so cleanup still owns those messages.
+    """
     try:
         yield
-    except asyncio.CancelledError:
-        log_card_send(ctx, event_type, None, "skipped", "cancelled_in_flight")
-        raise
-    except Exception as exc:
-        log_card_send(ctx, event_type, None, "skipped", type(exc).__name__)
+    except (asyncio.CancelledError, Exception) as exc:
+        ids = tuple(getattr(exc, "delivered_message_ids", None) or ())
+        reason = "cancelled_in_flight" if isinstance(exc, asyncio.CancelledError) else type(exc).__name__
+        if ids:
+            partial = SimpleNamespace(success=False, message_id=None, raw_response={"delivered_message_ids": ids})
+            track_progress_card(ctx, partial, event_type, adapter=adapter, edited_id=edited_id)
+        else:
+            log_card_send(ctx, event_type, None, "skipped", reason)
         raise
 
 
@@ -125,16 +134,29 @@ class StatusDelivery:
         log_card_send(self.ctx, event_type, result, "tracked", "", ids)
 
     async def _delete_late_cards(self, result, adapter, event_type, ids):
+        chat_id = self.ctx.source.chat_id
+
         async def delete(mid):
             try:
-                deleted = await asyncio.wait_for(adapter.delete_message(self.ctx.source.chat_id, mid), 5)
+                deleted = await asyncio.wait_for(adapter.delete_message(chat_id, mid), 5)
                 return "" if deleted else "delete_refused"
             except Exception as exc:  # health: allow BLE001 -- record each failure in the send outcome
                 return type(exc).__name__
 
+        async def delete_all():
+            # A long split spends one batch request, like the end-of-turn cleanup, not one per id.
+            batch_delete = getattr(adapter, "delete_messages", None)
+            if len(ids) > 1 and inspect.iscoroutinefunction(batch_delete):
+                try:
+                    outcome = await asyncio.wait_for(batch_delete(chat_id, list(ids)), 5)
+                except Exception as exc:  # health: allow BLE001 -- record each failure in the send outcome
+                    return [type(exc).__name__] * len(ids)
+                return ["" if outcome.get(str(mid)) or outcome.get(mid) else "delete_refused" for mid in ids]
+            return await asyncio.gather(*(delete(mid) for mid in ids))
+
         reason = "delete_cancelled"
         try:
-            failures = await asyncio.gather(*(delete(mid) for mid in ids))
+            failures = await delete_all()
             reason = ",".join(f"{mid}:{why}" for mid, why in zip(ids, failures) if why)
             if len(ids) == 1:
                 reason = failures[0]

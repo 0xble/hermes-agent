@@ -500,8 +500,9 @@ class GatewayTurnProgressMixin:
         )
 
     async def _edit_progress_message(self, st, message_id: str, content: str):
-        from gateway.status_delivery import track_progress_card
-        result = await edit_progress_message(st, self._ctx, message_id, content)
+        from gateway.status_delivery import observe_card_send, track_progress_card
+        with observe_card_send(self._ctx, "tool_progress_overflow", adapter=st.adapter, edited_id=str(message_id)):
+            result = await edit_progress_message(st, self._ctx, message_id, content)
         # An overflow edit can also create new messages via the adapter.
         track_progress_card(self._ctx, result, "tool_progress_overflow", adapter=st.adapter, edited_id=str(message_id))
         return result

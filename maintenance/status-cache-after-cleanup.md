@@ -18,7 +18,8 @@ success, confirmed message IDs, cleanup outcome and reason), so a card left in
 the chat can be traced to what happened to its ID. Late receipts distinguish
 confirmed deletes from delete failures. Telegram includes every confirmed ID in
 split-send receipts, even when a later chunk times out and its delivery is
-unknown. Cleanup tracks only the confirmed IDs. No configuration changes.
+unknown. Cleanup tracks only the confirmed IDs, including continuations that landed before a split edit was
+cancelled. Late multi-ID receipts delete through the adapter's batch `delete_messages`. No configuration changes.
 
 Fork patch identity: `status-cache-after-cleanup`.
 
