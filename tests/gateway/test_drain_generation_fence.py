@@ -68,19 +68,24 @@ def _setup():
 
 def _stub_turn(runner, monkeypatch, ctx, result):
     """Keep the real _run_agent_inner orchestration, TTS finalisation and drain."""
-    from gateway import run_turn
 
     monkeypatch.setitem(sys.modules, "run_agent", SimpleNamespace(AIAgent=object))
-    monkeypatch.setattr(run_turn, "register_bubble_cleanup", lambda response, turn_ctx: None)
-    disp = SimpleNamespace(needs_progress_queue=False, log_mode_enabled=False, _native_slack_task_cards=False)
+    monkeypatch.setattr("gateway.run_turn_runner.run_turn_stream_consumer", AsyncMock())
+    runner._run_agent_schedule_bubble_cleanup = MagicMock()
+    runner._rehydrate_session_model_selection_async = AsyncMock()
+    runner._expire_attended_temporary_picks_async = AsyncMock()
+    runner._rehydrate_session_model_override_async = AsyncMock()
+    runner._session_reasoning_override_async = AsyncMock(return_value=None)
+    disp = SimpleNamespace(user_config={}, needs_progress_queue=False, log_mode_enabled=False, _native_slack_task_cards=False)
     runner._get_proxy_url = lambda: None
     runner._run_agent_display_settings = lambda source: disp
     runner._run_agent_build_turn_context = MagicMock(return_value=(ctx, SimpleNamespace(run_sync=lambda: None), None))
     runner._run_agent_bind_turn_wiring = MagicMock()
     runner._run_agent_start_streaming_tts = MagicMock()
-    for name in ("stream_consumer_task", "track_agent", "monitor_for_interrupt", "notify_long_running"):
+    for name in ("track_agent", "monitor_for_interrupt", "notify_long_running"):
         setattr(runner, f"_run_agent_{name}", AsyncMock())
-    runner._run_agent_start_turn_worker = MagicMock(return_value=SimpleNamespace(executor_task=None))
+    runner._run_agent_start_turn_worker = MagicMock(return_value=SimpleNamespace(
+        executor_task=None, turn_done=asyncio.Event(), worker_done=asyncio.Event()))
     runner._run_agent_await_turn_worker = AsyncMock(return_value=result)
     runner._run_agent_evict_on_fallback = MagicMock()
     runner._run_agent_queued_followup = AsyncMock(return_value={"final_response": "stale follow-up"})

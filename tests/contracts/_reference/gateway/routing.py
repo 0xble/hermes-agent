@@ -305,17 +305,6 @@ class InMemoryRoutingRepository:
             ids.append(parent_id)
             current = parent
 
-    def unbind_session_peer(self, session_key: str, expected_session_id: str) -> bool:
-        routes = list(self._index().values())
-        if any(session_key in scope and scope[session_key].session_id != expected_session_id for scope in routes):
-            return False
-        for scope in routes:
-            scope.pop(session_key, None)
-        row = self._sessions().get(expected_session_id)
-        if row is not None and row.get("session_key") == session_key:
-            row["session_key"] = None
-        return True
-
     def record_session_peer(
         self,
         session_id: str,
