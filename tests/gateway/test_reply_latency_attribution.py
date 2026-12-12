@@ -130,3 +130,72 @@ async def test_outbox_redelivery_is_first_reply_of_the_input_it_answers(caplog, 
     assert [(r["message_id"], r["chat_id"], r["thread_id"], r["turn_id"]) for r in replies] == [
         (receipt.identity["message_id"], "chat", "77", receipt.identity["turn_id"])]
     assert not receipt.replied  # the redelivery never touches the dead turn's live receipt
+
+
+async def _drain(outbox, adapter, tmp_path):
+    """Redeliver every deferred row, whether the retry sweep or this call gets to it."""
+    store = outbox.Outbox(tmp_path)
+    await outbox.recover(store, adapter, startup=False)
+    for _ in range(100):
+        if not [row for row in store.all_rows() if row.state in {"pending", "sending"}]:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("outbox rows were not redelivered")
+
+
+async def _defer_sends(outbox, adapter, tmp_path, receipt, kind, texts):
+    from gateway.platforms.base import SendResult
+
+    outbox.bind_turn(tmp_path, "turn-1")
+    try:
+        async def deferred(_payload):
+            return SendResult(success=False, error="flood", retry_after=0.0)
+
+        for text in texts:
+            with delivery_scope(receipt, kind):
+                assert (await outbox.deliver(adapter, "send", {"chat_id": "chat", "content": text}, deferred)).deferred
+    finally:
+        outbox.clear_turn()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["progress_send", "interim_send"])
+async def test_redelivered_non_final_send_is_not_a_first_reply(caplog, tmp_path, kind):
+    from gateway import outbox
+
+    caplog.set_level("INFO", logger="gateway.reply_latency")
+    adapter = _telegram("never")
+    bind_agent_start(event(adapter, "inbound", "77"))
+    await _defer_sends(outbox, adapter, tmp_path, current_receipt(), kind, ["working on it"])
+    await _drain(outbox, adapter, tmp_path)
+    adapter._bot.send_message.assert_awaited_once()
+    assert not [r for r in records(caplog) if r["event"] == "first_reply"]
+
+
+@pytest.mark.asyncio
+async def test_two_deferred_rows_of_one_turn_emit_one_first_reply(caplog, tmp_path):
+    from gateway import outbox
+
+    caplog.set_level("INFO", logger="gateway.reply_latency")
+    adapter = _telegram("never")
+    bind_agent_start(event(adapter, "inbound", "77"))
+    await _defer_sends(outbox, adapter, tmp_path, current_receipt(), "text_send", ["part 1", "part 2"])
+    await _drain(outbox, adapter, tmp_path)
+    assert adapter._bot.send_message.await_count == 2
+    assert len([r for r in records(caplog) if r["event"] == "first_reply"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_live_first_reply_before_redelivery_is_not_repeated(caplog, tmp_path):
+    from gateway import outbox
+    from gateway.reply_latency import record_first_reply
+
+    caplog.set_level("INFO", logger="gateway.reply_latency")
+    adapter = _telegram("never")
+    bind_agent_start(event(adapter, "inbound", "77"))
+    receipt = current_receipt()
+    await _defer_sends(outbox, adapter, tmp_path, receipt, "text_send", ["early"])
+    record_first_reply(receipt, "later live send")
+    await _drain(outbox, adapter, tmp_path)
+    adapter._bot.send_message.assert_awaited_once()
+    assert len([r for r in records(caplog) if r["event"] == "first_reply"]) == 1

@@ -11,6 +11,7 @@ import json
 import logging
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +44,10 @@ _current: contextvars.ContextVar[ReplyReceipt | None] = contextvars.ContextVar(
     "gateway_reply_receipt", default=None)
 _delivery_kind: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "gateway_reply_delivery_kind", default=None)
+# Receipts whose first_reply is already logged, live or recovered. A recovery builds a fresh
+# ReplyReceipt per outbox row, so this is the only thing stopping a second event for one input.
+_ANSWERED: OrderedDict[str, None] = OrderedDict()
+_ANSWERED_MAX = 4096
 
 
 def _emit(receipt: ReplyReceipt, event: str, timestamp: float, **details: Any) -> None:
@@ -192,6 +197,19 @@ def confirmed(result: Any) -> bool:
             and not (isinstance(raw, dict) and raw.get("skipped")))
 
 
+def _receipt_key(receipt: ReplyReceipt) -> str | None:
+    key = receipt.identity.get("receipt_id")
+    return key if isinstance(key, str) else None
+
+
+def _mark_answered(receipt: ReplyReceipt) -> None:
+    key = _receipt_key(receipt)
+    if key is not None:
+        _ANSWERED[key] = None
+        while len(_ANSWERED) > _ANSWERED_MAX:
+            _ANSWERED.popitem(last=False)
+
+
 def record_first_reply(
     receipt: ReplyReceipt | None, text: str, result: Any = None, *, kind: str = "text_send",
 ) -> float | None:
@@ -207,6 +225,7 @@ def record_first_reply(
         _emit(receipt, "first_visible", stamp, delivery_kind=kind)
     if not receipt.replied and kind.startswith("text_"):
         receipt.replied = True
+        _mark_answered(receipt)
         if receipt.timing is not None:
             receipt.timing.mark("first_reply", stamp)
         _emit(receipt, "first_reply", stamp, delivery_kind=kind)
@@ -216,7 +235,11 @@ def record_first_reply(
 def pending_reply_identity(kind: str) -> dict[str, Any] | None:
     """The inbound a durable text send answers, while that input still has no first reply."""
     receipt = current_receipt()
-    if kind != "send" or receipt is None or receipt.replied:
+    # Only final-text sends can be a first reply. Progress, interim and notice sends only
+    # produce first_visible live, so their redelivery must not be promoted to first_reply.
+    if (kind != "send" or receipt is None or receipt.replied
+            or not (_delivery_kind.get() or "").startswith("text_")
+            or _receipt_key(receipt) in _ANSWERED):
         return None
     return dict(receipt.identity)
 
@@ -225,6 +248,8 @@ def record_recovered_reply(payload: dict[str, Any], result: Any) -> None:
     """A redelivered text counts as the first reply of the input it answers, at redelivery time."""
     identity, text = payload.get("_reply_identity"), payload.get("content")
     if isinstance(identity, dict) and isinstance(text, str):
+        if identity.get("receipt_id") in _ANSWERED:
+            return
         try:
             record_first_reply(ReplyReceipt(identity, log_dir=None), text, result)
         except Exception:
