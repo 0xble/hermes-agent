@@ -14,6 +14,7 @@ import contextlib
 import contextvars
 import logging
 import re
+import sqlite3
 import weakref
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -451,26 +452,34 @@ class GatewayPluginInjectionMixin:
                 and await run_store_call(session_relay_topic.classify, authority, entry)
                 in session_relay_topic.WAKEABLE)
 
-    async def _admit_automation_lane(self, authority, adapter, event, identity, source, session_key,
-                                     session_id, plugin_id, authorize) -> Any:
-        """Admit on the relay topic lane only while no non-relay admission has landed on the topic.
-        The guard runs in the admission's write transaction, so a human turn that commits between the
-        lane check and the write takes the ordinary lane instead."""
+    async def _admit_automation_lane(self, authority, adapter, event, identity, session_key, session_id,
+                                     plugin_id, authorize, route) -> Any:
+        """Admit on the relay topic lane only while no non-relay admission has landed on the topic,
+        and only for a correlated wake (``route.identity``). The guards run in the admission's write
+        transaction: a human turn that commits between the lane check and the write takes the ordinary
+        lane, with the names it committed, and a twin of this wake under the other lane's identity
+        makes this write a duplicate."""
+        from dataclasses import replace
         from gateway import session_relay_topic
         from gateway.session_store_async import run_store_call
         from hermes_state_runtime import RuntimeStoreError
-        lane = await self._relay_topic_lane(authority, source, session_key, plugin_id)
+        twin = route.guard if route is not None else None
+        lane = (route is not None and route.identity is not None
+                and await self._relay_topic_lane(authority, event.source, session_key, plugin_id))
         if not lane or authorize is not None:
-            return await authority.admit_automation(adapter, event, identity, authorize_write=authorize,
-                                                    relay_topic=lane)
+            return await authority.admit_automation(
+                adapter, event, identity, authorize_write=authorize or twin, relay_topic=lane)
         owner = await run_store_call(authority.logical_owner, session_id)
         try:
             return await authority.admit_automation(
-                adapter, event, identity, authorize_write=session_relay_topic.human_first(owner), relay_topic=True)
+                adapter, event, identity,
+                authorize_write=session_relay_topic.chained(session_relay_topic.human_first(owner), twin),
+                relay_topic=True)
         except RuntimeStoreError as exc:
             if exc.field != "human_first":
                 raise
-        return await authority.admit_automation(adapter, event, identity)
+        names = await session_relay_topic.committed_names(self, authority, session_key, event.source)
+        return await authority.admit_automation(adapter, replace(event, source=names), identity, authorize_write=twin)
 
     async def _admit_plugin_injection(
         self, adapter, source: SessionSource, *, session_key: str, session_id: str, content: str,
@@ -503,19 +512,25 @@ class GatewayPluginInjectionMixin:
             return False if reaction else None
         import json
         import uuid
+        from gateway.session_authority import AdmissionStorageBusy
         from hermes_state_runtime import RuntimeStoreError
         components = [_PLUGIN_PRODUCER, plugin_id, session_key, _REACTION_TAG, reaction_id] if reaction \
             else [_PLUGIN_PRODUCER, plugin_id, session_key, uuid.uuid4().hex]
         identity = json.dumps(components, separators=(",", ":"))
         from gateway import session_relay_topic
+        route = None
         if plugin_id == session_relay_topic.PRODUCER:
             # A session-relay note into a Telegram DM topic keeps the wake's identity and the
             # committed human turn's names, whichever route resolved it here.
-            source, relay_identity, settled = await session_relay_topic.keyed_route(
-                self, authority, delivery, session_key, session_id, content, source)
-            if settled is not None:
-                return settled
-            identity = relay_identity or identity
+            route = await session_relay_topic.keyed_route(self, authority, delivery, session_key, session_id,
+                                                          content, source)
+            if route.refusal is not None:
+                if delivery is not None:
+                    delivery.finish(False, route.refusal)
+                return False
+            if route.settled is not None:
+                return route.settled
+            source, identity = route.source, route.identity or identity
 
         event = MessageEvent(
             text=content, message_type=MessageType.TEXT, source=source, internal=True,
@@ -537,24 +552,40 @@ class GatewayPluginInjectionMixin:
 
         try:
             receipt = await self._admit_automation_lane(
-                authority, adapter, event, identity, source, session_key, session_id, plugin_id,
-                authorize_reaction if reaction else None)
+                authority, adapter, event, identity, session_key, session_id, plugin_id,
+                authorize_reaction if reaction else None, route)
             if reaction and not inserted:
                 if delivery is not None:
                     delivery.finish(False, "duplicate")
                 return False
             if delivery is not None:
                 delivery.finish(True, "adopted", admission_id=receipt.admission_id)
+        except (AdmissionStorageBusy, sqlite3.OperationalError) as exc:
+            # Only a held writer is a proven pre-commit refusal, and only for a wake that owns its
+            # identity; any other storage error may follow a commit and stays indeterminate.
+            if delivery is None or route is None or route.identity is None or not session_relay_topic.lock_refusal(exc):
+                raise
+            logger.warning("Relay note refused while state.db was locked: session=%s correlation=%s",
+                           session_key, delivery.correlation_id)
+            return await session_relay_topic.settle_failure(authority, delivery, session_key, session_id,
+                                                            content, "storage_busy")
         except RuntimeStoreError as exc:
             # This error is raised before INSERT; other failures may follow a
             # shielded commit and must remain ambiguous rather than replayable.
+            if delivery is not None and route is not None and route.identity is not None:
+                # A wake owns its identity: its refusal settles the delivery unless it already committed.
+                reason = exc.reason
+                if pinned and reason == "admission_conflict" and exc.field != "request_id":
+                    reason = "session_mismatch"
+                logger.warning("Relay note refused by the session authority: session=%s correlation=%s (%s)",
+                               session_key, delivery.correlation_id, exc.reason)
+                return await session_relay_topic.settle_failure(authority, delivery, session_key, session_id,
+                                                                content, reason)
             if delivery is not None and exc.reason in {"duplicate", "queue_full"}:
                 delivery.finish(False, exc.reason)
             elif (delivery is not None and pinned and exc.reason == "admission_conflict"
                   and exc.field != "request_id"):
                 delivery.finish(False, "session_mismatch")
-            elif delivery is not None:
-                delivery.refusal = exc.reason  # no receipt: a caller that owns the identity settles it
             logger.warning("Plugin message injection refused by the session authority: plugin=%s session=%s "
                            "correlation=%s (%s)", plugin_id, session_key,
                            delivery.correlation_id if delivery else None, exc.reason)

@@ -6,6 +6,7 @@ import re
 import sqlite3
 import weakref
 from enum import Enum
+from typing import Callable, NamedTuple, Optional
 
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
@@ -103,36 +104,76 @@ def human_first(owner):
     return guard
 
 
+def no_twin(key, owner, other_identity):
+    """Write-transaction guard: this wake already committed under the other lane's identity (an
+    origin wake and a keyed retry of one correlation overlap), so this write is a duplicate, not a
+    second note. The caller settles it from the ledger."""
+    def guard(conn):
+        if conn.execute(
+                'SELECT 1 FROM session_admissions WHERE principal_id=? AND target_session_id=? '
+                'AND request_id=? LIMIT 1', ('automation:' + key, owner, other_identity)).fetchone() is not None:
+            raise RuntimeStoreError('duplicate', field='twin')
+    return guard
+
+
+def chained(*guards):
+    def guard(conn):
+        for each in guards:
+            if each is not None:
+                each(conn)
+    return guard
+
+
+# The reclaim runs inside the route store's lock, so it waits for the state.db writer only briefly:
+# a held writer refuses it and the background retry below takes over, instead of stalling every
+# routing lookup behind the lock.
+_RECLAIM_PATIENCE_S = 0.25
+
+
 def _release_unadmitted(authority, key, session_id):
     """Take back a route this wake created when its admission was refused, so no empty session is
     left for the topic. The route check and the row removal share the store lock and the row's own
     write transaction: an admission that committed first keeps both, one that comes after finds the
     row gone and is refused instead of landing on a dropped route."""
     store = authority.runner.session_store
-    if not store.release_untouched_route(key, session_id,
-                                         reclaim=lambda: authority.db.discard_unused_session(session_id)):
+    if not store.release_untouched_route(
+            key, session_id,
+            reclaim=lambda: authority.db.discard_unused_session(session_id, patience_s=_RECLAIM_PATIENCE_S)):
         return False
     authority.sessions.pop(authority.logical_owner(session_id), None)
     return True
 
 
-def _release_when_writable(authority, key, session_id):
-    """:func:`_release_unadmitted`, waiting out a held state.db writer: a lock refuses the reclaim
-    before it changes anything, so rerunning it once the writer clears is safe. Anything else the
-    reclaim raises is not retried."""
-    from gateway.session_authority import _patient_write
-    return _patient_write(lambda: _release_unadmitted(authority, key, session_id), lambda: None, lambda: None)
-
-
-def _reclaim_later(runner, authority, key, session_id):
-    async def reclaim():
-        from gateway.session_authority import AdmissionStorageBusy
-        from gateway.session_store_async import run_store_call
+async def _release_until_done(authority, key, session_id):
+    """Rerun the reclaim for as long as the writer stays held: a lock refuses it before anything
+    changes, so a rerun is safe. It ends once the route is gone or taken by another caller. The
+    empty route is wakeable meanwhile, so a note that arrives first uses it."""
+    from gateway.session_store_async import run_store_call
+    delay = 0.5
+    while True:
         try:
-            await run_store_call(_release_when_writable, authority, key, session_id)
-        except AdmissionStorageBusy:
-            logger.warning('Relay topic wake refused; its empty route stays: state.db stayed locked')
-    task = asyncio.get_running_loop().create_task(reclaim())
+            await run_store_call(_release_unadmitted, authority, key, session_id)
+            return
+        except sqlite3.OperationalError as exc:
+            if not lock_refusal(exc):
+                logger.warning('Relay topic wake refused; its empty route stays', exc_info=True)
+                return
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 30.0)
+
+
+async def reclaim(runner, authority, key, session_id):
+    """Give back the route a refused wake opened. A writer that is held, now or when this first
+    tries, moves the work off the delivery's path, where it waits without a deadline."""
+    from gateway.session_store_async import run_store_call
+    try:
+        await run_store_call(_release_unadmitted, authority, key, session_id)
+        return
+    except sqlite3.OperationalError as exc:
+        if not lock_refusal(exc):
+            logger.warning('Relay topic wake refused; its empty route stays', exc_info=True)
+            return
+    task = asyncio.get_running_loop().create_task(_release_until_done(authority, key, session_id))
     runner._background_tasks.add(task)
     task.add_done_callback(runner._background_tasks.discard)
 
@@ -226,7 +267,7 @@ async def dispatch(runner, source, content, plugin_home):
                     return settled
                 if await run_store_call(classify, authority, entry) not in WAKEABLE:
                     # A human turn, or an older session, already owns this topic: keep its route.
-                    return await _keyed_lane(runner, authority, delivery, key, content, plugin_home, entry)
+                    return await _keyed_lane(runner, key, content, plugin_home, entry)
             return await _admit(runner, authority, adapter, source, key, entry, content, plugin_home, created)
 
 
@@ -247,46 +288,60 @@ def committed_source(authority, entry, source):
     return replace_source(source, **fields)
 
 
+class KeyedRoute(NamedTuple):
+    """What a session-relay note into a Telegram DM topic carries on the keyed lane, whoever sent it
+    there. *source* has the committed human turn's names. *identity* is the wake's own, so a retry
+    is the same admission, not a new note. *guard* refuses the write once the origin wake's twin
+    committed. *settled* is the outcome of a retry that already committed, else None. *refusal* is
+    set for a note into a wakeable topic without a valid correlation ID: without it a retry has no
+    identity, so it could run twice."""
+    source: object
+    identity: Optional[str] = None
+    settled: Optional[bool] = None
+    guard: Optional[Callable] = None
+    refusal: Optional[str] = None
+
+
+async def committed_names(runner, authority, key, source):
+    """*source* with the names of the topic's committed human turn, read now."""
+    from gateway.session_store_async import run_store_call
+
+    entry = await runner.async_session_store.lookup_by_session_key(key)
+    if entry is None:
+        return source
+    return await run_store_call(committed_source, authority, entry, source)
+
+
 async def keyed_route(runner, authority, delivery, key, session_id, content, source):
-    """What a session-relay note into a Telegram DM topic needs on the keyed lane, whoever sent it
-    there: (source, identity, settled). The source carries the committed human turn's names, the
-    identity is the wake's own (so a retry is the same admission, not a new note) and *settled* is
-    the outcome of a retry that already committed, else None. Any other note passes through."""
     from gateway.session_store_async import run_store_call
 
     if _topic(source) is None:
-        return source, None, None
-    entry = await runner.async_session_store.lookup_by_session_key(key)
-    if entry is not None:
-        source = await run_store_call(committed_source, authority, entry, source)
+        return KeyedRoute(source)
+    source = await committed_names(runner, authority, key, source)
     if delivery is None or not correlation_valid(delivery.correlation_id):
-        return source, None, None
+        entry = await runner.async_session_store.lookup_by_session_key(key)
+        wakeable = entry is not None and await run_store_call(classify, authority, entry) in WAKEABLE
+        return KeyedRoute(source, refusal='invalid_correlation' if wakeable else None)
     if (settled := await settle_held(authority, delivery, key, session_id, content)) is not None:
-        return source, None, settled
-    return source, _keyed_identity(key, delivery), None
+        return KeyedRoute(source, settled=settled)
+    owner = await run_store_call(authority.logical_owner, session_id)
+    return KeyedRoute(source, _keyed_identity(key, delivery), None, no_twin(key, owner, _identity(key, delivery)))
 
 
-async def _keyed_lane(runner, authority, delivery, key, content, plugin_home, entry):
-    """Admit on the topic's ordinary keyed lane (:func:`keyed_route` gives it the wake's own
-    identity) and settle a refusal the lane reported without a receipt."""
-    from gateway.session_authority import AdmissionStorageBusy
+async def settle_failure(authority, delivery, key, session_id, content, reason):
+    """Settle a refusal that proves nothing committed, unless the same wake already did (adopted,
+    or refused when its correlation ID carried other text). Returns whether it was accepted."""
+    if delivery.receipt is None and await settle_held(authority, delivery, key, session_id, content) is None:
+        delivery.session_key, delivery.session_id = key, session_id
+        delivery.finish(False, reason)
+    return delivery.receipt.accepted
 
-    try:
-        admitted = await runner._dispatch_plugin_message_injection(
-            session_key=key, content=content, plugin_id=PRODUCER, plugin_home=plugin_home,
-            expected_session_id=entry.session_id)
-        reason = delivery.refusal
-    except (AdmissionStorageBusy, sqlite3.OperationalError) as exc:
-        if not lock_refusal(exc):
-            raise
-        admitted, reason = False, 'storage_busy'
-    if admitted or delivery.receipt is not None or not delivery.started or reason is None:
-        return admitted
-    # The refusal came before any insert, unless the admission committed and the failure followed.
-    if (settled := await settle_held(authority, delivery, key, entry.session_id, content)) is not None:
-        return settled
-    delivery.finish(False, reason)
-    return False
+
+async def _keyed_lane(runner, key, content, plugin_home, entry):
+    """The topic's ordinary keyed lane; its admission settles its own refusals."""
+    return await runner._dispatch_plugin_message_injection(
+        session_key=key, content=content, plugin_id=PRODUCER, plugin_home=plugin_home,
+        expected_session_id=entry.session_id)
 
 
 async def _admit(runner, authority, adapter, source, key, entry, content, plugin_home, created):
@@ -301,26 +356,21 @@ async def _admit(runner, authority, adapter, source, key, entry, content, plugin
     delivery.session_key, delivery.session_id = key, entry.session_id
     delivery.started = True
     owner = await run_store_call(authority.logical_owner, entry.session_id)
+    guard = chained(human_first(owner), no_twin(key, owner, _keyed_identity(key, delivery)))
     try:
-        receipt = await authority.admit_automation(adapter, event, identity, relay_topic=True,
-                                                   authorize_write=human_first(owner))
+        receipt = await authority.admit_automation(adapter, event, identity, relay_topic=True, authorize_write=guard)
     except (RuntimeStoreError, AdmissionStorageBusy, sqlite3.OperationalError) as exc:
         if getattr(exc, 'field', None) == 'human_first':
-            return await _keyed_lane(runner, authority, delivery, key, content, plugin_home, entry)
-        if isinstance(exc, sqlite3.OperationalError) and not lock_refusal(exc):
+            return await _keyed_lane(runner, key, content, plugin_home, entry)
+        if not isinstance(exc, RuntimeStoreError) and not lock_refusal(exc):
             raise  # an arbitrary storage failure may follow a commit: indeterminate, route kept
-        # A refusal settles the delivery, unless the failure followed the commit: then it is adopted.
-        # The route this wake created goes back only while nothing was admitted or touched there.
-        if await settle_held(authority, delivery, key, entry.session_id, content):
-            return True
-        delivery.finish(False, getattr(exc, 'reason', 'storage_busy'))
-        if created and lock_refusal(exc):
-            # The writer is held: the reclaim waits for it off the delivery's path. The empty route
-            # is wakeable meanwhile, so a note that arrives first uses it instead of being refused.
-            _reclaim_later(runner, authority, key, entry.session_id)
-        elif created:
-            await run_store_call(_release_unadmitted, authority, key, entry.session_id)
-        return False
+        # Nothing committed unless the same wake already did (settled from the ledger). The route
+        # this wake created goes back only while nothing was admitted or touched there.
+        reason = exc.reason if isinstance(exc, RuntimeStoreError) else 'storage_busy'
+        accepted = await settle_failure(authority, delivery, key, entry.session_id, content, reason)
+        if created and not accepted:
+            await reclaim(runner, authority, key, entry.session_id)
+        return accepted
     delivery.finish(True, 'adopted', admission_id=receipt.admission_id)
     return True
 

@@ -1783,13 +1783,14 @@ class SessionSessionsMixin:
             return self.delete_session(session_id)
         return bool(result)
 
-    def discard_unused_session(self, session_id: str) -> bool:
+    def discard_unused_session(self, session_id: str, patience_s: Optional[float] = None) -> bool:
         """Remove a row nothing was ever admitted against, in one write transaction: no admission,
         no worker receipt, no message, no title, no child. Unlike :meth:`discard_unadmitted_session`
         an admitted row is never fenced-deleted here, it is simply kept (False), so a producer taking
         back a refused route cannot retire a row a concurrent admission has since claimed. True means
         no row remains, whether this call removed it or it was already absent (the store's row
-        creation is best effort); False means something still holds it."""
+        creation is best effort); False means something still holds it. *patience_s* bounds the wait
+        for a held writer (a lock raises); None is the ordinary write patience."""
         def _do(conn):
             if conn.execute(
                     "SELECT 1 FROM session_admissions WHERE target_session_id=? UNION ALL "
@@ -1801,7 +1802,7 @@ class SessionSessionsMixin:
             if conn.execute("DELETE FROM sessions WHERE id=? AND title IS NULL", (session_id,)).rowcount:
                 return True
             return conn.execute("SELECT 1 FROM sessions WHERE id=?", (session_id,)).fetchone() is None
-        return bool(self._execute_write(_do, session_ids=(session_id,), skip_result=False))
+        return bool(self._execute_write(_do, patience_s=patience_s, session_ids=(session_id,), skip_result=False))
 
     def delete_session_if_empty(self, session_id: str, sessions_dir: Optional[Path] = None) -> bool:
         """Delete *session_id* only if it has no messages, no title and no children; check and delete
