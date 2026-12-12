@@ -425,3 +425,24 @@ def test_accepted_merged_head_reads_latest_receipt(kanban_home: Path) -> None:
         assert kbw._accepted_merged_head(conn, tid) is None
         kb._append_event(conn, tid, "pr_acceptance", {"ok": True, "proof": None, "head_sha": "b" * 40})
         assert kbw._accepted_merged_head(conn, tid) is None  # open-PR success is not a merge proof
+
+
+def test_unpushed_merge_commit_only_range_is_preserved(repo: Path) -> None:
+    """``git cherry`` prints nothing for a range of only merge commits, which
+    must not read as integrated: the merge may carry conflict resolutions."""
+    wt = _make_worktree(repo, "t_mergeonly01")
+    _land_as_squash(repo, wt, "landed.txt")
+    _git("-C", str(wt), "-c", "user.email=t@example.com", "-c", "user.name=t",
+         "merge", "--no-ff", "-m", "local merge", "origin/main")
+    assert _git("-C", str(wt), "cherry", "origin/main", "HEAD").strip() == ""
+    assert kbw._worktree_work_is_integrated(wt) is False
+    kbw._cleanup_worktree_workspace("t_mergeonly01", str(wt))
+    assert wt.exists()
+    assert _branch_exists(repo, "wt/t_mergeonly01")
+
+
+def test_accepted_merged_head_accepts_green_merged_pr_proof(kanban_home: Path) -> None:
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="x", assignee="default")
+        kb._append_event(conn, tid, "pr_acceptance", {"ok": True, "proof": "merged-head", "head_sha": "c" * 40})
+        assert kbw._accepted_merged_head(conn, tid) == "c" * 40

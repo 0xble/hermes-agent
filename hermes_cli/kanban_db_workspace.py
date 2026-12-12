@@ -426,7 +426,7 @@ def _cleanup_workspace(conn: sqlite3.Connection, task_id: str) -> None:
         pass  # best-effort — never block completion
 
 
-_MERGED_PR_PROOFS = frozenset({"landed-commit", "queue-batch", "merged-no-required-checks"})
+_MERGED_PR_PROOFS = frozenset({"merged-head", "landed-commit", "queue-batch", "merged-no-required-checks"})
 
 
 def _accepted_merged_head(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
@@ -472,7 +472,13 @@ def _worktree_work_is_integrated(wp: Path, merged_head: Optional[str] = None) ->
         cherry = _git(wp, "cherry", base, "HEAD", timeout=60)
         if cherry.returncode != 0:
             return False
-        return not any(line.startswith("+") for line in cherry.stdout.splitlines())
+        lines = [ln for ln in cherry.stdout.splitlines() if ln.strip()]
+        if lines:
+            return all(ln.startswith("-") for ln in lines)
+        # Empty output also happens for a range of only merge commits, which
+        # cherry skips, so it proves integration only when nothing is ahead.
+        ahead = _git(wp, "rev-list", "--count", f"{base}..HEAD", timeout=15)
+        return ahead.returncode == 0 and ahead.stdout.strip() == "0"
     except (OSError, subprocess.SubprocessError):
         # git missing/unexecutable, a timeout, or an unreadable worktree.
         # Proof is required to remove, so any doubt preserves the worktree.
