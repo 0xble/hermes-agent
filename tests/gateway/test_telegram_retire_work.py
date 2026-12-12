@@ -82,7 +82,7 @@ async def test_inventory_exact_routes_all_native_stores(runtime, monkeypatch):
     (b'{"error":{"message":"unavailable"}}', None, "unavailable"),
 ])
 async def test_cli_parses_raw_subprocess_json(runtime, monkeypatch, tmp_path, raw, expected, error):
-    from tools.environments import local
+    from terminal_backends import local
     r = runtime
     r.runner._resolve_profile_home_for_source = lambda _: tmp_path
     monkeypatch.setattr(local, "served_profile_child_env", lambda **_: {"HERMES_HOME": str(tmp_path)})
@@ -408,7 +408,7 @@ async def test_receipt_accepts_actual_direct_relay_shape(runtime, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_cli_honors_a_longer_deadline_for_waiting_reads(runtime, monkeypatch, tmp_path):
-    from tools.environments import local
+    from terminal_backends import local
     r = runtime
     r.runner._resolve_profile_home_for_source = lambda _: tmp_path
     monkeypatch.setattr(local, "served_profile_child_env", lambda **_: {})

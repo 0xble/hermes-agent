@@ -13,7 +13,7 @@ import threading
 import pytest
 
 from terminal_backends import sudo as terminal_tool_sudo
-from tools.environments import base_output
+from terminal_backends import environment_output as base_output
 import terminal_backends.environment as base_environment
 from terminal_backends.environment import BaseEnvironment
 from terminal_backends.environment_output import _BoundedOutputCollector

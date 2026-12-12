@@ -33,7 +33,7 @@ def test_functions_and_aliases_survive_later_commands(tmp_path):
 
 
 def test_init_file_functions_survive_later_commands(tmp_path, monkeypatch):
-    from tools.environments import local
+    from terminal_backends import local
 
     init = tmp_path / "init.sh"
     init.write_text("from_init() { echo from-init; }\n")

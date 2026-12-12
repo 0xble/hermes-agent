@@ -224,7 +224,7 @@ def test_recovery_preserves_connection_and_owner_without_current_nodes(spawn, re
     adopted = successor._running[session.id]
     assert adopted.ssh_binding == session.ssh_binding
     assert adopted.owner_task_id == "raw-caller" and adopted.session_key == "chat-route"
-    from tools.environments import ssh
+    from terminal_backends import ssh
     peer = RecordedSSH(node)
     constructor = Mock(return_value=peer)
     monkeypatch.setattr(ssh, "SSHEnvironment", constructor)
@@ -237,7 +237,7 @@ def test_recovery_preserves_connection_and_owner_without_current_nodes(spawn, re
 @pytest.mark.parametrize("action", ["poll", "log", "kill"])
 def test_recovered_offline_handle_keeps_unknown_outcome_and_archive_owner(spawn, monkeypatch, node, action):
     from model_tools import handle_function_call
-    from tools.environments import ssh
+    from terminal_backends import ssh
     from terminal_backends.environment import EnvironmentConnectionError
     from tools.node_execution import collect_result_environment, UnavailableResultEnvironment
 

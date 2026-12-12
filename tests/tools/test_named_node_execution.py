@@ -18,7 +18,7 @@ import pytest
 
 from tools import file_tools as ft, terminal_tool as tt
 from terminal_backends import process_registry as pr
-from tools.environments import ssh
+from terminal_backends import ssh
 
 
 @pytest.fixture

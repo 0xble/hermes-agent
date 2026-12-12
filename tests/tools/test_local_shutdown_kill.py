@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import psutil
 import pytest
 
-from tools.environments import base
+from terminal_backends import environment as base
 from terminal_backends.local import LocalEnvironment
 from tools.context import set_interrupt
 

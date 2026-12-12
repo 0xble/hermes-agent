@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from terminal_backends import credential_files
-from tools.environments import docker as docker_env
+from terminal_backends import docker as docker_env
 
 
 @pytest.fixture

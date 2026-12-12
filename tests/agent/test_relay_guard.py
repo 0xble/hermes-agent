@@ -373,7 +373,7 @@ def test_top_level_mcp_parent_target_remains_allowed(tmp_path, monkeypatch, conf
 
 
 def _docker_env_capturing(calls):
-    from tools.environments import docker as docker_env
+    from terminal_backends import docker as docker_env
 
     env = docker_env.DockerEnvironment.__new__(docker_env.DockerEnvironment)
     env.cwd, env.timeout, env._forward_env, env._env = "/root", 60, [], {}
@@ -389,7 +389,7 @@ def _docker_env_capturing(calls):
 
 
 def _ssh_env_capturing(monkeypatch):
-    from tools.environments import ssh as ssh_env
+    from terminal_backends import ssh as ssh_env
 
     env = ssh_env.SSHEnvironment.__new__(ssh_env.SSHEnvironment)
     env.host, env.user, env.port, env.key_path = "h", "u", 22, ""
@@ -410,7 +410,7 @@ def test_remote_backend_commands_carry_parent_address_only_for_children(tmp_path
     re-dump, so a later top-level command on the same backend never inherits it."""
     import shlex
 
-    from tools.environments import docker as docker_env, ssh as ssh_env
+    from terminal_backends import docker as docker_env, ssh as ssh_env
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.delenv(RELAY_PARENT_ADDRESS_ENV, raising=False)

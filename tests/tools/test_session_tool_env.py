@@ -34,7 +34,7 @@ def _parts(env):
 def test_login_startup_cannot_discard_the_selected_path(tmp_path, monkeypatch, client, backend_path, first):
     from pathlib import Path
     from agent.session_client_env import client_env_scope
-    from tools.environments import local
+    from terminal_backends import local
     rc = tmp_path / 'login.rc'
     rc.write_text('export PATH=/login/bin:/usr/bin:/bin\n'
                   'export LOGIN_INIT_PROOF=loaded\n'
