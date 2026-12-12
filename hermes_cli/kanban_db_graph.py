@@ -45,8 +45,7 @@ def persisted_session_id(session_id: Optional[str]) -> Optional[str]:
 
 
 def inherit_creator_origin(
-    conn: sqlite3.Connection, task_id: str, creator_task_id: Optional[str], *,
-    created_at: int,
+    conn: sqlite3.Connection, task_id: str, creator_task_id: Optional[str],
 ) -> None:
     """Copy durable origin inside creation's transaction, never adding dependencies."""
     if not creator_task_id:
@@ -56,7 +55,7 @@ def inherit_creator_origin(
         "(SELECT session_id FROM tasks WHERE id = ?)) WHERE id = ?",
         (creator_task_id, task_id),
     )
-    _inherit_notify_subs(conn, task_id, (creator_task_id,), created_at=created_at)
+    _inherit_notify_subs(conn, task_id, (creator_task_id,))
 
 
 def initial_task_state(
@@ -260,20 +259,20 @@ def _insert_decomposed_child(
     )
     if defaulted:
         _append_event(conn, new_id, "mapping_defaulted", {"mapping": child_mapping})
-    inherit_creator_origin(conn, new_id, root_id, created_at=now)
+    inherit_creator_origin(conn, new_id, root_id)
     return new_id
 
 
-def _inherit_notify_subs(
-    conn: sqlite3.Connection, child_id: str, parents: Iterable[str], *,
-    created_at: Optional[int] = None,
-) -> None:
+def _inherit_notify_subs(conn: sqlite3.Connection, child_id: str, parents: Iterable[str]) -> None:
     """Copy parents' notify subscriptions to a child, cursor caught up to the
     child's current event so a late ``link_tasks`` never replays history.
 
     Single owner of inheritance (create_task, link_tasks, decompose). It must
     copy EVERY routing/delivery column: dropping ``chat_type`` made DM-originated
     completions wake a fresh group session instead of the originating DM.
+
+    Each copy keeps its source row's ``created_at`` so the oldest subscription still owns the
+    question to the user (``kanban_db_notify.ask_owner_key``).
 
     Omitting columns here silently degrades routing: a DM-originated child completion falls back to
     chat_type='group' and wakes a fresh group-scoped session instead of the originating DM (issue #73030).
@@ -294,9 +293,10 @@ def _inherit_notify_subs(
              created_at, last_event_id)
         SELECT ?, platform, chat_id, thread_id, user_id, user_id_alt,
                COALESCE(chat_type, 'dm'), notifier_profile,
-               COALESCE(delivery_mode, 'notify'), delivery_metadata, ?, ?
+               COALESCE(delivery_mode, 'notify'), delivery_metadata, created_at, ?
           FROM kanban_notify_subs
          WHERE task_id IN ({placeholders})
+         ORDER BY created_at, rowid
         """,
-        (child_id, int(created_at if created_at is not None else time.time()), cursor, *parent_ids),
+        (child_id, cursor, *parent_ids),
     )

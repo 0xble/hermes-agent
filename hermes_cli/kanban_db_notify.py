@@ -203,6 +203,40 @@ def list_notify_subs(
     return out
 
 
+def ask_owner_key(conn: sqlite3.Connection, task_id: str) -> Optional[tuple]:
+    """``(platform, chat_id, thread_id)`` of the one subscription that may ask the user about ``task_id``.
+
+    The oldest subscription that wakes an agent (the creating topic, since it subscribes at
+    creation), so every other topic stays silent about a blocker. Derived from the rows
+    themselves: when the owner unsubscribes, the next-oldest becomes owner. ``None`` when no
+    subscription wakes an agent.
+    """
+    row = conn.execute(
+        "SELECT platform, chat_id, thread_id FROM kanban_notify_subs "
+        "WHERE task_id = ? AND delivery_mode IN ('notify+wake', 'wake') "
+        "ORDER BY created_at, rowid LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    return None if row is None else (row["platform"], row["chat_id"], row["thread_id"] or "")
+
+
+def claim_ask_owner(
+    conn: sqlite3.Connection, *, task_id: str, platform: str, chat_id: str, thread_id: Optional[str] = None,
+) -> None:
+    """Make the subscription of the topic that just created ``task_id`` the oldest one.
+
+    Creation inherits the parents' subscriptions before the creating topic subscribes, so without
+    this the oldest inherited row, not the creating topic, would own the question to the user.
+    """
+    key = _sub_key(task_id, platform, chat_id, thread_id)
+    with _kb.write_txn(conn):
+        conn.execute(
+            "UPDATE kanban_notify_subs SET created_at = "
+            "(SELECT MIN(created_at) FROM kanban_notify_subs WHERE task_id = ?) - 1 " + _SUB_KEY_WHERE,
+            (task_id, *key),
+        )
+
+
 def count_notify_subs(
     db_path: Optional[Path] = None,
     *,
