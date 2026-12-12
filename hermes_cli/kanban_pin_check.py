@@ -5,8 +5,9 @@ A pin the provider cannot resolve used to surface only at spawn, as a worker exi
 launch uses, so ``set-model`` / ``create`` can refuse such a pin up front and :func:`sweep` can
 find the ones that went stale afterwards (the provider dropped the model, a config moved).
 
-A pin resolves under the assigned profile's config, secrets and catalog, as the worker launch does.
-Resolution is bounded: a listing that cannot be read in time or at all is ``unverified``, which
+A pin resolves under the assigned profile's config, secrets and catalog, as the worker launch does,
+on the provider the launch would use (the pin's own, else the profile's). An assignee with no profile
+is not checked against the caller's catalog. Resolution is bounded: a listing that cannot be read in time or at all is ``unverified``, which
 callers accept with a recorded warning instead of refusing or hanging. The sweep runs on its own
 thread, so a slow provider never delays dispatch.
 """
@@ -14,6 +15,7 @@ thread, so a slow provider never delays dispatch.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import json
 import logging
@@ -35,6 +37,11 @@ DEFAULT_INTERVAL_SECONDS = 3600
 AUTHOR = "pin-check"
 _LISTED_MODELS = 12
 
+# A catalog miss on these providers does not mean the model cannot run: Bedrock serves custom
+# inference profiles and cross-account models its discovery never lists. Elsewhere a miss is what a
+# worker would hit (the codex pin of 2026-12-07 was one), so it refuses.
+_SOFT_MISS_PROVIDERS = frozenset({"bedrock"})
+
 Status = Literal["ok", "unresolved", "unverified"]
 
 
@@ -44,6 +51,7 @@ class Resolution:
     provider: str = ""
     detail: str = ""
     serves: tuple[str, ...] = ()
+    stored: str = ""  # the pin as the card stores it (a bare alias name becomes ``@name``)
 
     def refusal(self, model: str) -> str:
         served = ", ".join(self.serves[:_LISTED_MODELS]) or "no listed models"
@@ -113,18 +121,22 @@ def _switch(model: str, provider: str, config: Mapping[str, Any]) -> Resolution:
     if provider and provider.lower() != "custom" and resolve_provider_full(provider, users, customs) is None:
         return Resolution("unresolved", provider, "It is not a configured provider.")
     base = resolve_default_route(config)
+    # A worker given a bare pin keeps the profile's provider, so check that provider, never one
+    # the switch would infer from the model's name.
+    launch = provider or (base.provider if resolve_provider_full(base.provider, users, customs) else "")
     result = model_switch.switch_model(
-        model, base.provider, base.model, base.base_url, explicit_provider=provider,
+        model, base.provider, base.model, base.base_url, explicit_provider=launch,
         user_providers=users, custom_providers=customs)
     target = provider or result.target_provider or base.provider
-    if result.listing_miss:
+    soft = (result.target_provider or target) in _SOFT_MISS_PROVIDERS
+    if result.listing_miss and not soft:
         return Resolution("unresolved", target, "", _listing(result))
     if result.rejected:  # the provider's own catalog or listing refused it, not a failed check
         return Resolution("unresolved", target, (result.error_message or "").strip(), _listing(result))
     note = (result.error_message or result.warning_message or "").strip()
     if result.success and not note:
         return Resolution("ok", target)
-    if not result.success and result.target_provider:
+    if not result.success and result.target_provider and not soft:
         # Not signed in or no endpoint, so the switch stopped before the catalog. The catalog alone
         # still says whether the provider has ever listed the model (a worker would hit the same wall).
         from hermes_cli.models_validate import validate_requested_model
@@ -157,40 +169,63 @@ def _profile_scope(home: Optional[str]):
         yield
 
 
-def _alias_resolution(model: str, config: Mapping[str, Any]) -> Resolution:
+def _alias_resolution(stored: str, config: Mapping[str, Any]) -> Resolution:
     """A card pinned to ``@alias`` runs the alias's live route, or blocks when the config dropped it."""
     from hermes_cli.model_alias_runtime import alias_names, unknown_alias_message
 
     names = alias_names(config)
-    if model[1:].lower() in names:
-        return Resolution("ok")
-    return Resolution("unresolved", "", unknown_alias_message(model, names))
+    if stored[1:].lower() in names:
+        return Resolution("ok", stored=stored)
+    return Resolution("unresolved", "", unknown_alias_message(stored, names), stored=stored)
 
 
-def resolve_pin(model: str, provider: Optional[str] = None, *, assignee: Optional[str] = None) -> Resolution:
+_switch_lock = threading.Lock()  # model_switch keeps one process-global alias table; one profile at a time
+
+
+def resolve_pin(model: str, provider: Optional[str] = None, *, assignee: Optional[str] = None,
+                canonicalize: bool = False) -> Resolution:
     """Resolve ``model`` on ``provider`` the way the worker launch for ``assignee`` does, under that
-    profile's home, config and secrets (default: the caller's own)."""
+    profile's home, config and secrets (no assignee: the caller's own). ``canonicalize`` is for a pin
+    being set: a bare alias name is stored as ``@name``, read from that profile's config."""
+    model, provider = model.strip(), (provider or "").strip()
+    home = None
+    if assignee:
+        home = _profile_home(assignee)
+        if home is None:  # no profile here to judge it by: never use the caller's catalog
+            from hermes_cli.model_alias_runtime import card_model_alias
+            stored = (card_model_alias(model) or model) if canonicalize and not provider else model
+            return Resolution("unverified", provider, f"Assignee profile {assignee} was not found.", stored=stored)
     out: list[Resolution] = []
 
     def run() -> None:
         from hermes_cli.config import load_config_readonly
+        from hermes_cli.model_alias_runtime import ModelAliasError, card_model_alias
 
+        stored = model
         try:
-            with _profile_scope(_profile_home(assignee)):
+            with _profile_scope(home):
                 config = load_config_readonly() or {}
-                out.append(_alias_resolution(model, config) if model.startswith("@")
-                           else _switch(model, (provider or "").strip(), config))
+                if canonicalize and not provider:
+                    stored = card_model_alias(model, config) or model
+                if stored.startswith("@") and not provider:
+                    out.append(_alias_resolution(stored, config))
+                else:
+                    with _switch_lock:
+                        res = _switch(stored, provider, config)
+                    out.append(dataclasses.replace(res, stored=stored))
+        except ModelAliasError as exc:
+            out.append(Resolution("unresolved", "", str(exc), stored=model))
         except Exception as exc:  # a check that cannot run is unverified, never a refusal
             logger.warning("kanban pin check: %s on %s failed", model, provider or "(default)", exc_info=True)
-            out.append(Resolution("unverified", provider or "", f"Could not check: {exc}"))
+            out.append(Resolution("unverified", provider, f"Could not check: {exc}", stored=stored))
 
     worker = spawn_context_thread(run, name="kanban-pin-check")
     worker.start()
     worker.join(PIN_CHECK_TIMEOUT_SECONDS)
     if out:
         return out[0]
-    return Resolution("unverified", provider or "",
-                      f"The check timed out after {PIN_CHECK_TIMEOUT_SECONDS:g}s.")
+    return Resolution("unverified", provider, f"The check timed out after {PIN_CHECK_TIMEOUT_SECONDS:g}s.",
+                      stored=model)
 
 
 # ── sweep ───────────────────────────────────────────────────────────────────────────────────────
@@ -205,7 +240,7 @@ def _comment_body(pin: StalePin) -> str:
 
 def _notify(command: str, pin: StalePin) -> bool:
     key = hashlib.sha1(f"{pin.model}|{pin.provider}".encode()).hexdigest()[:8]
-    body = (f"🧷 Stale model pin\n{pin.task_id} pins {pin.model[:80]} on {pin.provider[:60]}, which no "
+    body = (f"🧷 Stale model pin\n{pin.task_id} pins {pin.model[:60]} on {pin.provider[:40]}, which no "
             f"longer resolves. The card has a comment with what the provider serves.\n")
     try:
         argv = shlex.split(command) + ["--key", f"kanban-stale-pin-{pin.task_id}-{key}"]
@@ -318,4 +353,9 @@ def maybe_sweep(conn: sqlite3.Connection) -> None:
             return
         _last_sweep[db] = now
         _running.add(db)
-    spawn_context_thread(_sweep_on_own_connection, name="kanban-pin-sweep", args=(db,)).start()
+    try:
+        spawn_context_thread(_sweep_on_own_connection, name="kanban-pin-sweep", args=(db,)).start()
+    except RuntimeError:  # health: allow BLE001 -- advisory: a sweep that cannot start must not break dispatch
+        logger.warning("kanban pin check sweep could not start", exc_info=True)
+        with _lock:
+            _running.discard(db)
