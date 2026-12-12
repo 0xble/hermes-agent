@@ -1041,13 +1041,14 @@ def _validate_model_override(model: Optional[str], provider: Optional[str]) -> t
     return (card_model_alias(model) or model) if model and not provider else model, provider
 
 
-def _check_model_pin(model: Optional[str], provider: Optional[str]) -> Optional[str]:
-    """Refuse a pin its provider cannot resolve (naming the provider and what it serves). An
-    unreadable listing or a slow check returns a warning to record instead: never a hang."""
+def _check_model_pin(model: Optional[str], provider: Optional[str], assignee: Optional[str]) -> Optional[str]:
+    """Refuse a pin its provider cannot resolve for the assignee's profile (naming the provider and
+    what it serves). An unreadable listing or a slow check returns a warning to record instead:
+    never a hang."""
     if not model:
         return None
     from hermes_cli.kanban_pin_check import resolve_pin
-    res = resolve_pin(model, provider)
+    res = resolve_pin(model, provider, assignee=assignee)
     if res.status == "unresolved":
         raise ValueError(res.refusal(model))
     return res.detail or "provider could not confirm the model" if res.status == "unverified" else None
@@ -1242,7 +1243,6 @@ def create_task(
 
     completion_contract = validate_contract(completion_contract)
     model_override, provider_override = _validate_model_override(model_override, provider_override)
-    pin_warning = _check_model_pin(model_override, provider_override)
     mapping = _validate_mapping(mapping)
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     assignee = _canonical_assignee(assignee)
@@ -1287,6 +1287,8 @@ def create_task(
         ).fetchone()
         if row:
             return row["id"]
+    # After the idempotency lookup: a retry of a create that landed returns its card, never a refusal.
+    pin_warning = _check_model_pin(model_override, provider_override, assignee)
 
     now = int(time.time())
 
@@ -1508,7 +1510,8 @@ def set_model_override(
     (1 line) is recorded on the card, and the pin clears when the card finishes."""
     model, provider = _validate_model_override(model, provider)
     payload = {"model": model, "provider": provider}
-    if warning := _check_model_pin(model, provider):
+    owner = conn.execute("SELECT assignee FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if warning := _check_model_pin(model, provider, owner["assignee"] if owner else None):
         payload["warning"] = warning[:300]
     if model and reason and reason.strip():
         payload["reason"] = reason.strip().splitlines()[0][:300]

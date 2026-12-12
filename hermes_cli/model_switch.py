@@ -464,6 +464,7 @@ class ModelSwitchResult:
     error_message: str = ""
     warning_message: str = ""
     listing_miss: bool = False  # the provider listing was read and lacks new_model (soft-accepted)
+    rejected: bool = False  # validation ran and the provider refused new_model (not: could not check)
     # Window plans only: the Large-model warning (display only, never a confirm). Empty for every other
     # account and model, so their switch output is unchanged.
     usage_notice: str = ""
@@ -1713,16 +1714,15 @@ def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
             st.new_model, validate_as, api_key=st.api_key, base_url=st.base_url,
             api_mode=st.api_mode or None, headers=headers)
     except Exception as e:
-        validation = {"accepted": False, "persist": False, "recognized": False,
+        validation = {"accepted": False, "persist": False, "recognized": False, "unchecked": True,
                       "message": f"Could not validate `{st.new_model}`: {e}"}
 
     declared = lambda: _config_declares_model(
         st.new_model, st.target_provider, st.base_url, st.user_providers, st.custom_providers)
     if not validation.get("accepted"):
         if not declared():
-            return st.fail(
-                validation.get("message", "Invalid model"),
-                new_model=st.new_model, target_provider=st.target_provider, provider_label=st.provider_label)
+            return st.fail(validation.get("message", "Invalid model"), rejected=not validation.get("unchecked"),
+                           new_model=st.new_model, target_provider=st.target_provider, provider_label=st.provider_label)
         validation = {"accepted": True, "persist": True, "recognized": False, "message": validation.get("message", "")}
     elif validation.get("listing_miss") and declared():
         validation = {**validation, "listing_miss": False}
