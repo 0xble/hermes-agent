@@ -846,7 +846,7 @@ def test_retention_keeps_live_and_rollback_pins(tmp_path, monkeypatch):
     assert pinned not in removed
     assert (home / "releases" / "6").exists()
     assert (home / "releases" / "5").exists()
-    assert len(list((home / "releases").iterdir())) >= 5
+    assert {p.name for p in (home / "releases").iterdir()} == {"0", "4", "5", "6"}
 
 
 @pytest.mark.parametrize("owner,executable,pins_all", [
@@ -884,8 +884,8 @@ def test_retention_prunes_excess_without_uncertain_processes(tmp_path, monkeypat
     (receipts / "recovery.json").write_text(json.dumps({"release_path": str(paths[1])}))
     monkeypatch.setattr(releases, "_live_process_pins", lambda _: {paths[0].resolve()})
     removed = releases.retain(home)
-    assert {path.name for path in paths if path.exists()} == {"0", "1", "4", "5", "6", "7", "8"}
-    assert {path.name for path in removed} == {"2", "3"}
+    assert {path.name for path in paths if path.exists()} == {"0", "1", "6", "7", "8"}
+    assert {path.name for path in removed} == {"2", "3", "4", "5"}
 
 
 def test_retention_rechecks_pins_before_each_delete(tmp_path, monkeypatch):
@@ -1253,9 +1253,10 @@ def test_retention_protects_real_process_cwd_and_receipt(tmp_path, retention_pro
         removed = releases.retain(home)
         # The real child and receipt must protect the old releases.
         # Exact pruning and unreadable metadata have separate coverage above.
-        protected = {"0", "1", "4", "5", "6", "7", "8"}
+        protected = {"0", "1", "6", "7", "8"}
         assert protected <= {path.name for path in release_paths if path.exists()}
         assert protected.isdisjoint(path.name for path in removed)
+        assert {"2", "3", "4", "5"} == {path.name for path in removed}
     finally:
         worker.terminate()
         worker.wait(timeout=5)
@@ -1339,7 +1340,7 @@ def test_verified_update_retains_real_process_pinned_old_release(tmp_path, monke
         assert receipt["outcome"] == "success"
         assert releases_for_test[0].exists()
         assert releases_for_test[5].exists() and releases_for_test[6].exists()
-        assert len([path for path in releases_for_test[1:5] if path.exists()]) >= 3
+        assert {path.name for path in releases_for_test if path.exists()} == {"0", "4", "5", "6"}
         assert any(s["name"] == "release_retention" and s["ok"] for s in receipt["steps"])
     finally:
         worker.terminate()
@@ -1865,3 +1866,58 @@ def test_candidate_import_smoke_rejects_disabled_enabled_manifest_only_language_
 
     with pytest.raises(RuntimeError, match="listed in both plugins.enabled and plugins.disabled"):
         releases.smoke_plugins(source, home)
+
+
+def test_zombie_process_does_not_pin_every_release(tmp_path, monkeypatch):
+    """A zombie's cmdline/environ/cwd/exe are hidden by the OS; it must not fail retention closed."""
+    import psutil
+    from types import SimpleNamespace
+    home = tmp_path / "profile"
+    for name in ("A", "B", "C", "D", "E"):
+        _fake_release(home / "releases" / name, name)
+    releases.promote(home, home / "releases" / "E")
+
+    class Zombie:
+        info = {"uids": SimpleNamespace(real=os.getuid(), effective=os.getuid()), "name": "python3.14",
+                "cmdline": None, "environ": None, "cwd": None, "exe": None,
+                "status": psutil.STATUS_ZOMBIE}
+    monkeypatch.setattr(psutil, "process_iter", lambda attrs: iter([Zombie()]))
+    assert releases._live_process_pins(home) == set()
+    removed = releases.retain(home, rollback_count=1)
+    assert removed and not (home / "releases" / "A").exists()
+
+
+def test_old_unknown_execution_rows_stop_pinning_but_recent_ones_pin(tmp_path, monkeypatch):
+    home = tmp_path / "profile"
+    old, recent, running = (f"{i:040x}" for i in (1, 2, 3))
+    for sha in (old, recent, running):
+        _fake_release(home / "releases" / sha, sha)
+    database = home / "cron" / "executions.db"
+    database.parent.mkdir(parents=True)
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE executions (code_sha TEXT, status TEXT, claimed_at TEXT)")
+        connection.executemany("INSERT INTO executions VALUES (?,?,?)", [
+            (old, "unknown", "2020-01-01T00:00:00-08:00"),
+            (recent, "unknown", "2999-01-01T00:00:00-08:00"),
+            (running, "running", "2020-01-01T00:00:00-08:00"),
+        ])
+    pins = {p.name for p in releases._execution_code_sha_pins(home)}
+    assert pins == {recent, running}
+
+
+def test_retention_removes_only_stale_staging(tmp_path, monkeypatch):
+    import psutil
+    monkeypatch.setattr(psutil, "process_iter", lambda attrs: iter(()))
+    home = tmp_path / "profile"
+    for name in ("A", "B"):
+        _fake_release(home / "releases" / name, name)
+    releases.promote(home, home / "releases" / "B")
+    stale = home / "releases" / ".staging-dead"
+    fresh = home / "releases" / ".staging-building"
+    for path in (stale, fresh):
+        path.mkdir()
+        (path / "f").write_text("x")
+    os.utime(stale, (1, 1))
+    removed = releases.retain(home)
+    assert stale in removed and not stale.exists()
+    assert fresh.exists()

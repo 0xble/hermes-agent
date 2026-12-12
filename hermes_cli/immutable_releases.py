@@ -1335,6 +1335,11 @@ def _receipt_pins(home: Path) -> set[Path]:
     return pins
 
 
+UNKNOWN_EXECUTION_PIN_DAYS = 3
+RELEASE_ROLLBACK_COUNT = 1  # previous + 1 beyond current/previous
+STALE_STAGING_SECONDS = 24 * 60 * 60
+
+
 def _execution_code_sha_pins(home: Path) -> set[Path]:
     """Keep releases referenced by the durable cron execution ledger.
 
@@ -1360,11 +1365,16 @@ def _execution_code_sha_pins(home: Path) -> set[Path]:
                 return set()
             if "status" in columns:
                 terminal = ("completed", "failed", "cancelled", "missed")
+                # ``unknown`` means the owner is already proved gone (it can never run again), so
+                # it pins only for a bounded window. Without the bound each such row keeps its
+                # ~1.6 GB release forever. Unparseable claim times still pin (fail closed).
                 values = connection.execute(
                     "SELECT DISTINCT code_sha FROM executions "
                     "WHERE code_sha IS NOT NULL "
-                    "AND (status IS NULL OR status NOT IN (?, ?, ?, ?))",
-                    terminal,
+                    "AND (status IS NULL OR status NOT IN (?, ?, ?, ?)) "
+                    "AND NOT (status = 'unknown' AND julianday(claimed_at) IS NOT NULL "
+                    "AND julianday(claimed_at) < julianday('now') - ?)",
+                    (*terminal, UNKNOWN_EXECUTION_PIN_DAYS),
                 ).fetchall()
             else:
                 # A ledger without statuses cannot say which rows finished, so every row pins.
@@ -1398,8 +1408,12 @@ def _live_process_pins(home: Path) -> set[Path]:
     if current_uid is None:
         return all_releases()
     try:
-        for proc in psutil.process_iter(["uids", "name", "cmdline", "environ", "cwd", "exe"]):
+        for proc in psutil.process_iter(["uids", "name", "cmdline", "environ", "cwd", "exe", "status"]):
             info = proc.info
+            if info.get("status") == psutil.STATUS_ZOMBIE:
+                # A zombie has exited: it runs no code from any release, and the OS hides its
+                # cmdline/environ/cwd/exe, which would otherwise pin every release forever.
+                continue
             uids = info.get("uids")
             if uids is None:
                 # Unknown ownership is not proof that a process is safe to ignore.
@@ -1428,7 +1442,24 @@ def _live_process_pins(home: Path) -> set[Path]:
     return pins
 
 
-def retain(home: Path, *, extra_pins: Iterable[Path] = (), rollback_count: int = 3) -> list[Path]:
+def _remove_stale_staging(paths: ReleasePaths, pinned: set[Path]) -> list[Path]:
+    """Delete ``.staging-*`` trees a killed build left behind. Staging is never published
+    (``.release-ready`` is written last, then the tree is renamed), so an old one is dead."""
+    removed = []
+    now = time.time()
+    for staging in sorted(paths.releases.glob(".staging-*")):
+        try:
+            if (not staging.is_dir() or staging.is_symlink() or staging.resolve() in pinned
+                    or now - staging.stat().st_mtime < STALE_STAGING_SECONDS):
+                continue
+            shutil.rmtree(staging)
+            removed.append(staging)
+        except OSError:
+            continue
+    return removed
+
+
+def retain(home: Path, *, extra_pins: Iterable[Path] = (), rollback_count: int = RELEASE_ROLLBACK_COUNT) -> list[Path]:
     paths = ReleasePaths.for_home(home)
     releases = sorted((p for p in paths.releases.iterdir() if p.is_dir() and not p.name.startswith(".")),
                       key=lambda p: p.stat().st_mtime, reverse=True)
@@ -1451,6 +1482,7 @@ def retain(home: Path, *, extra_pins: Iterable[Path] = (), rollback_count: int =
             continue
         shutil.rmtree(release)
         removed.append(release)
+    removed.extend(_remove_stale_staging(paths, keep))
     return removed
 
 
