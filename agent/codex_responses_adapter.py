@@ -1086,13 +1086,14 @@ def apply_developer_instructions_if_needed(
     if not isinstance(prompt_text, str) or not prompt_text.strip():
         return
     # The SDK merges ``extra_body`` last, so an ``input`` carried there is the one that goes on the wire.
-    # Hoist it into the typed field so the prompt is prepended once and preflight sanitizes what is sent.
+    # It is provider-native and passes through verbatim (e.g. ``input_file`` parts), so prepend in place
+    # and also lead the typed input, which preflight validates for the developer item.
     extra_body = kwargs.get("extra_body")
     if isinstance(extra_body, dict) and isinstance(extra_body.get("input"), (list, str)):
-        extra_body = dict(extra_body)
-        wire_input = extra_body.pop("input")
-        kwargs["input"] = [{"role": "user", "content": wire_input}] if isinstance(wire_input, str) else wire_input
-        kwargs["extra_body"] = extra_body
+        wire_input = extra_body["input"]
+        holder = {"input": [{"role": "user", "content": wire_input}] if isinstance(wire_input, str) else wire_input}
+        _prepend_prompt_to(holder, prompt_text)
+        kwargs["extra_body"] = {**extra_body, "input": holder["input"]}
     _prepend_prompt_to(kwargs, prompt_text)
 
 

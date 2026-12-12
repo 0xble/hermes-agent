@@ -48,7 +48,19 @@ def _parse_codex_final_response(
     if resp_usage:
         def _u(key: str) -> int:
             return getattr(resp_usage, key, 0) or (resp_usage.get(key, 0) if isinstance(resp_usage, dict) else 0)
+        details = getattr(resp_usage, "input_tokens_details", None) or (
+            resp_usage.get("input_tokens_details") if isinstance(resp_usage, dict) else None)
+
+        def _d(*keys: str) -> int:
+            for key in keys:
+                value = getattr(details, key, None) if not isinstance(details, dict) else details.get(key)
+                if value:
+                    return int(value)
+            return 0
+        # Keep the cache breakdown: pricing bills hits and writes at their own rates.
         usage = SimpleNamespace(
             prompt_tokens=_u("input_tokens"), completion_tokens=_u("output_tokens"),
-            total_tokens=_u("total_tokens"))
+            total_tokens=_u("total_tokens"),
+            prompt_tokens_details=SimpleNamespace(
+                cached_tokens=_d("cached_tokens"), cache_write_tokens=_d("cache_write_tokens", "cache_creation_tokens")))
     return text_parts, tool_calls_raw, usage, finish_reason

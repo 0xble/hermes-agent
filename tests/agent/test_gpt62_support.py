@@ -394,18 +394,18 @@ def test_gpt62_keeps_system_prompt_beside_unrelated_override_developer_message()
 def test_gpt62_prompt_reaches_wire_input_carried_in_extra_body():
     kwargs = _astra_override_kwargs(request_overrides={"extra_body": {"input": [{"role": "user", "content": "X"}]}})
 
-    assert kwargs["input"][0]["content"] == [{"type": "input_text", "text": "Sys"}]
-    assert kwargs["input"][1] == {"role": "user", "content": "X"}
-    assert "input" not in kwargs.get("extra_body", {})
+    wire = kwargs["extra_body"]["input"]
+    assert wire[0]["content"] == [{"type": "input_text", "text": "Sys"}]
+    assert wire[1] == {"role": "user", "content": "X"}
     assert "instructions" not in kwargs
 
 
 def test_gpt62_string_extra_body_input_keeps_system_prompt():
     kwargs = _astra_override_kwargs(request_overrides={"extra_body": {"input": "X"}})
 
-    assert kwargs["input"][0]["content"] == [{"type": "input_text", "text": "Sys"}]
-    assert kwargs["input"][1] == {"role": "user", "content": "X"}
-    assert "input" not in kwargs.get("extra_body", {})
+    wire = kwargs["extra_body"]["input"]
+    assert wire[0]["content"] == [{"type": "input_text", "text": "Sys"}]
+    assert wire[1] == {"role": "user", "content": "X"}
 
 
 def test_gpt62_model_override_keeps_max_effort_of_wire_model():
@@ -481,3 +481,55 @@ def test_codex_auxiliary_response_carries_served_service_tier_into_accounting():
     assert response.service_tier == "default"
     usage = with_served_service_tier(normalize_usage(response.usage, provider="openai"), response)
     assert usage.raw_usage["service_tier"] == "default"
+
+
+def test_gpt62_extra_body_input_file_part_survives_prompt_prepend_and_preflight():
+    from agent.codex_responses_adapter import _preflight_codex_api_kwargs
+
+    file_msg = {"role": "user", "content": [{"type": "input_file", "file_id": "file-1"}]}
+    kwargs = _astra_override_kwargs(request_overrides={"extra_body": {"input": [file_msg]}})
+
+    assert kwargs["extra_body"]["input"][0]["content"] == [{"type": "input_text", "text": "Sys"}]
+    assert kwargs["extra_body"]["input"][1] == file_msg
+    # Preflight validates the typed input only; the verbatim extra_body input must not raise.
+    assert _preflight_codex_api_kwargs(kwargs)["extra_body"]["input"][1] == file_msg
+
+
+def test_codex_auxiliary_usage_keeps_cache_breakdown_for_pricing():
+    from agent.auxiliary_codex_response import _parse_codex_final_response
+    from agent.auxiliary_client import _CodexCompletionsAdapter
+    from agent.usage_pricing import estimate_usage_cost, normalize_usage
+
+    final = SimpleNamespace(
+        output=[SimpleNamespace(
+            type="message", role="assistant", status="completed",
+            content=[SimpleNamespace(type="output_text", text="ok")],
+        )],
+        usage=SimpleNamespace(
+            input_tokens=1000, output_tokens=10, total_tokens=1010,
+            input_tokens_details=SimpleNamespace(cached_tokens=600, cache_write_tokens=100),
+        ),
+        status="completed", service_tier="default",
+    )
+    client = SimpleNamespace(
+        responses=SimpleNamespace(create=lambda **kw: final), base_url="https://api.openai.com/v1",
+        _hermes_aux_effective_provider="openai-api",
+    )
+    response = _CodexCompletionsAdapter(client, "gpt-6.2-sol").create(messages=[{"role": "user", "content": "Hi"}])
+    usage = normalize_usage(response.usage, provider="openai")
+
+    assert (usage.input_tokens, usage.cache_read_tokens, usage.cache_write_tokens) == (300, 600, 100)
+    assert estimate_usage_cost("gpt-6.2-sol", usage, provider="openai", base_url="https://api.openai.com/v1").amount_usd is not None
+
+
+def test_gpt62_bundled_rates_and_tier_multiplier_skip_custom_openai_api_endpoint():
+    from agent.usage_pricing import get_pricing_entry, resolve_billing_route
+
+    assert get_pricing_entry("gpt-6.2-sol", provider="openai-api", base_url="https://api.openai.com/v1") is not None
+    route = resolve_billing_route("gpt-6.2-sol", provider="openai-api", base_url="https://proxy.example.com/v1")
+    assert route.provider == "openai"
+    from unittest.mock import patch
+    with patch("agent.usage_pricing.fetch_endpoint_model_metadata", return_value={}), patch(
+        "agent.usage_pricing._models_dev_pricing_entry", return_value=None
+    ):
+        assert get_pricing_entry("gpt-6.2-sol", provider="openai-api", base_url="https://proxy.example.com/v1") is None

@@ -528,6 +528,11 @@ def _lookup_official_docs_pricing(route: BillingRoute) -> Optional[PricingEntry]
     return _OFFICIAL_DOCS_PRICING.get((route.provider, normalized)) if normalized != model else None
 
 
+def _official_openai_origin(base_url: Optional[str]) -> bool:
+    """True for OpenAI's own API (incl. data-residency hosts); a custom ``openai-api`` endpoint bills its own rates."""
+    return not base_url or base_url_host_matches(base_url, "api.openai.com")
+
+
 def with_served_service_tier(usage: CanonicalUsage, response: Any) -> CanonicalUsage:
     """``usage`` with the response's served ``service_tier`` folded into ``raw_usage``. OpenAI reports
     the tier on the response, not inside ``usage``, and pricing reads it from ``raw_usage``."""
@@ -650,7 +655,7 @@ def get_pricing_entry(
         return _openrouter_pricing_entry(route)
 
     bundled_entry = _lookup_official_docs_pricing(route)
-    if bundled_entry:
+    if bundled_entry and (route.provider != "openai" or route.model not in GPT62_MODEL_IDS or _official_openai_origin(route.base_url)):
         return bundled_entry
     if route.base_url:
         entry = _pricing_entry_from_metadata(
@@ -833,7 +838,9 @@ def estimate_usage_cost(
     served_tier = _served_openai_tier(usage)
     if served_tier == "fast" and route.model in GPT62_MODEL_IDS:
         served_tier = "priority"
-    if route.provider == "openai" and served_tier in {"ultrafast", "priority"}:
+    if route.provider == "openai" and served_tier in {"ultrafast", "priority"} and (
+        route.model not in GPT62_MODEL_IDS or _official_openai_origin(route.base_url)
+    ):
         served_entry = _openai_served_tier_entry(route.model, served_tier)
         if served_entry:
             entry = served_entry
