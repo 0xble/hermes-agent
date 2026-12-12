@@ -34,11 +34,8 @@ from agent.error_classifier import (
     is_reasoning_required_rejection,
 )
 from agent.auxiliary_custom_credentials import (
-    _normalize_api_key, declared_custom_credential_identity, declared_custom_key_for_base_url, entry_pool_key,
-    fast_catalog_provider)
-from agent.auxiliary_custom_credentials import (
     _main_route_credentials, _normalize_api_key, declared_custom_credential_identity,
-    declared_custom_key_for_base_url, fast_catalog_provider)
+    declared_custom_key_for_base_url, entry_pool_key, fast_catalog_provider)
 from agent.errors import InvalidProviderResponseError
 from agent.auxiliary_fallback_recovery import reapply_repairs
 from agent.auxiliary_managed_local import _is_managed_local_endpoint
