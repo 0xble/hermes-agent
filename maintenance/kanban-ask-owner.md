@@ -18,6 +18,12 @@ Contract tests: `tests/gateway/test_kanban_ask_owner.py`.
   (`sources/skills/hermes/targets/hermes/references/workflow.md.tmpl`, "The topic hears 2 things")
   states the rule and points here.
 
+- Inheritance (`_inherit_notify_subs`) copies each source row's `created_at`, and the creating topic's
+  own subscription is moved ahead of inherited rows (`claim_ask_owner`), so a child's asker is its
+  creating topic, not the smallest key.
+- Known limit: ownership counts every waking row, including one whose adapter is down. Such a ticket
+  has no live asker until that row is removed.
+
 ## Why
 
 On 2026-12-11 a blocked ticket with 7 subscribed topics was asked about by 5 of them within 40
