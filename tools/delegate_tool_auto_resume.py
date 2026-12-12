@@ -680,12 +680,19 @@ def successor_of(parent_agent: Any, delegation_id: str) -> Optional[dict[str, An
         (delegation_id,) * 4).fetchall()) if path is not None else None) or []
     for sid, state, raw in rows:
         r = json.loads(raw or "{}")
-        if r.get("auto_gave_up") or not _owns_subagent_record({"ancestor_owner_session_ids": r.get("owners") or ()},
-                                                              parent_agent):
+        resumed = r.get("run_origin") == "auto"
+        gave_up = bool(r.get("auto_gave_up"))
+        # A give-up that never ran an automatic attempt is a lost child (its failure was reported); one that did run
+        # one has a live run behind its ids, which has stopped.
+        if (gave_up and not resumed) or not _owns_subagent_record(
+                {"ancestor_owner_session_ids": r.get("owners") or ()}, parent_agent):
             continue
         live = r.get("unit_id") or r.get("delegation_id") or sid
-        resumed = r.get("run_origin") == "auto"
-        if state == "resumable" and r.get("auto_promised"):
+        if gave_up:
+            if state in ("claimed", "running"):
+                continue
+            status, note = "finished", f"Subagent {sid} was resumed automatically as delegation {live} and has stopped. "
+        elif state == "resumable" and r.get("auto_promised"):
             status, note = "waiting_to_resume", (f"Subagent {sid} is {waiting_text({'at': r.get('next_attempt_at') if r.get('resume_mode') == AUTO_AT else None, 'attempt': int(r.get('auto_attempts') or 0) + 1})}. ")
         elif state == "claimed" and r.get("auto_claim"):
             status, note = "resuming", f"Subagent {sid} is being resumed automatically right now. "

@@ -163,6 +163,29 @@ def test_a_stopped_automatic_run_answers_by_its_subagent_id_and_live_id(tmp_path
         assert "No durable record" not in json.dumps(out), out
 
 
+def test_an_id_answers_with_the_live_run_after_the_child_gave_up_following_an_automatic_attempt(tmp_path, monkeypatch):
+    """A child that ran an automatic resume and then gave up still has a run behind its earlier ids."""
+    from tools.delegate_tool_auto_resume import MAX_AUTO_ATTEMPTS, tick
+
+    _enable()
+    parent, dispatched = _parent(), []
+    sid, unit = _silent_stop(tmp_path, parent)
+
+    with patch("run_agent.AIAgent", side_effect=_AlwaysLimited()):
+        for _ in range(MAX_AUTO_ATTEMPTS + 2):
+            before = len(dispatched)
+            tick(_scheduler(parent, dispatched), capacity=3)
+            if len(dispatched) > before:
+                _settled(dispatched[-1])
+
+    _state, _pinned, record = _db_rows(parent)[sid]
+    assert record.get("auto_gave_up") and record.get("run_origin") == "auto", record
+    _prune_everything_ordinary(monkeypatch)
+    out = _resume(parent, unit)
+    assert out["status"] == "resumed_finished" and out["resumed_as"] == dispatched[-1], out
+    assert "No durable record" not in json.dumps(out), out
+
+
 def test_an_id_that_never_resumed_still_says_no_durable_record_with_the_way_to_check(tmp_path):
     _enable()
     parent = _parent()
