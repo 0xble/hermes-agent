@@ -71,6 +71,23 @@ class RuntimeSessionCompressionMixin:
     def _apply(self, operation, payload, *, best_effort=False, patience_s=None):  # implemented by RuntimeSessionStore
         raise NotImplementedError
 
+    def _refuse_over_row_limit(self, payload, *, latch=True):
+        """Refuse a handoff list over the owner's row limit before anything is journaled or sent.
+
+        The owner validates the lists against that limit whether they travel inline or staged, so one
+        over it can never be accepted and its receipt would stay pending. A mandatory write latches
+        ``outbox_full``; an optional one (``latch=False``) only raises, so the turn's later mandatory
+        writes still land.
+        """
+        from agent.runtime_session_journal import OutboxCapacityError
+        from hermes_state_worker_compression import HANDOFF_PROJECTED_FIELDS, MAX_HANDOFF_ROWS
+        if any(len(payload[field]) > MAX_HANDOFF_ROWS for field in HANDOFF_PROJECTED_FIELDS
+               if isinstance(payload.get(field), list)):
+            if latch:
+                with self.lock:
+                    self.failure = 'outbox_full'
+            raise OutboxCapacityError('outbox_full')
+
     def _stage_oversized(self, operation, payload):
         """Return *payload* unchanged when one receipt can carry it, else with its row lists staged.
 
@@ -83,14 +100,8 @@ class RuntimeSessionCompressionMixin:
         """
         from agent.runtime_session_journal import OutboxCapacityError
         from hermes_state_worker_compression import (
-            HANDOFF_PROJECTED_FIELDS, MAX_HANDOFF_ROWS, MAX_STAGED_BYTES, MAX_STAGED_CHUNKS, STAGEABLE_FIELDS)
-        # The owner validates the handoff lists against its row limit whether they travel inline or staged,
-        # so a list over it can never be accepted: refuse it before anything is journaled or sent.
-        if any(len(payload[field]) > MAX_HANDOFF_ROWS for field in HANDOFF_PROJECTED_FIELDS
-               if isinstance(payload.get(field), list)):
-            with self.lock:
-                self.failure = 'outbox_full'
-            raise OutboxCapacityError('outbox_full')
+            MAX_HANDOFF_ROWS, MAX_STAGED_BYTES, MAX_STAGED_CHUNKS, STAGEABLE_FIELDS)
+        self._refuse_over_row_limit(payload)
         if _encoded_size(payload) <= STAGE_OVER_BYTES:
             return payload
         plan = {field: _stage_chunks(payload[field]) for field in STAGEABLE_FIELDS
@@ -204,6 +215,8 @@ class RuntimeSessionCompressionMixin:
             held_for_cas=cas)
         # An optional prune stays refused when it is too big (its caller keeps the original transcript);
         # only a compaction that must land is staged.
+        if best_effort:
+            self._refuse_over_row_limit(payload, latch=False)
         result = self._apply('compression.archive', payload if best_effort else self._stage_oversized('compression.archive', payload),
                              best_effort=best_effort)
         if 'stale_held_history' in result:

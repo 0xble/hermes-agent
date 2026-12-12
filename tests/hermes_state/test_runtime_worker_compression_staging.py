@@ -253,8 +253,30 @@ def test_chunks_staged_for_an_abandoned_compaction_are_dropped_when_the_executio
 
 def test_every_multi_row_chunk_fits_the_budget_including_list_overhead():
     from agent.runtime_session_compression import STAGE_CHUNK_BYTES, _encoded_size, _stage_chunks
-    chunks = _stage_chunks(_rows(40, 300_000))
-    assert len(chunks) > 1 and all(_encoded_size(chunk) <= STAGE_CHUNK_BYTES for chunk in chunks)
+    base = _encoded_size({'role': 'assistant', 'content': ''})
+    # Two rows whose own encoded sizes sum to just under the budget: only the enclosing brackets and
+    # separator push the joined list over it, so a packer that ignored them would keep both together.
+    first = {'role': 'assistant', 'content': 'a' * (500_000 - base)}
+    second = {'role': 'assistant', 'content': 'b' * (STAGE_CHUNK_BYTES - 1 - 500_000 - base)}
+    assert _encoded_size(first) + _encoded_size(second) == STAGE_CHUNK_BYTES - 1
+    assert _encoded_size([first, second]) > STAGE_CHUNK_BYTES
+    chunks = _stage_chunks([first, second])
+    assert chunks == [[first], [second]] and all(_encoded_size(chunk) <= STAGE_CHUNK_BYTES for chunk in chunks)
+
+
+def test_a_best_effort_archive_over_the_row_limit_is_refused_without_latching(worker, monkeypatch):
+    db, store = worker
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
+    rows = [{'role': 'assistant', 'content': 'x'} for _ in range(1001)]
+    calls = []
+    rpc = store.rpc
+    monkeypatch.setattr(store, 'rpc', lambda method, **params: (calls.append(params), rpc(method, **params))[1])
+    with pytest.raises(OutboxCapacityError):
+        store.archive_and_compact_best_effort('owned', rows, tail_count=0, model_config_patch=None)
+    # Optional work: nothing sent, no pending receipt, and the next mandatory write still lands.
+    assert store.failure is None and store.journal['pending'] == [] and not calls
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'next'}])
+    assert store.failure is None and store.journal['pending'] == []
 
 
 def test_a_short_row_list_over_the_owners_row_limit_is_refused_even_when_it_fits_inline(worker, monkeypatch):
