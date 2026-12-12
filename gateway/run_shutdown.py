@@ -10,6 +10,7 @@ import dataclasses
 import inspect
 import json
 import logging
+import math
 import os
 import shlex
 import sys
@@ -18,6 +19,7 @@ import time
 from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext, suppress
 from contextvars import Context
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
@@ -41,7 +43,9 @@ from gateway.run_shutdown_home_notice import (
     settle_home_online_notice_debt,
 )
 from gateway.run_shutdown_session_end import GatewaySessionEndMixin
-from gateway.run_shutdown_deadlines import GatewayShutdownDeadlinesMixin, bounded_stop_requested
+from gateway.run_shutdown_deadlines import (
+    GatewayShutdownDeadlinesMixin, bounded_stop_requested, shutdown_store_budget, wait_for_shutdown_store_phase,
+)
 from gateway.shutdown_watchdog import arm_shutdown_watchdog, resolve_shutdown_watchdog_delay, session_store_lock_snapshot
 from gateway.run_shutdown_external_drain import GatewayShutdownExternalDrainMixin
 
@@ -217,6 +221,8 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         # time the SessionDB close gate runs, so the count has to be taken before ``adapters.clear()``.
         api_live: int = 0
         notice_elapsed: float = 0.0
+        deadline: Optional[float] = None
+        store_recovery_owed: bool = False
 
         def elapsed(self) -> float:
             return time.monotonic() - self.started_at
@@ -881,8 +887,30 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART, _INTERRUPT_REASON_GATEWAY_SHUTDOWN
         return _INTERRUPT_REASON_GATEWAY_RESTART if self._restart_requested else _INTERRUPT_REASON_GATEWAY_SHUTDOWN
 
-    async def _mark_running_sessions_resume_pending(self, log_prefix: str) -> list:
-        """Bulk-mark running turns durably; return all interruption candidates for notes."""
+    def _shutdown_session_writer(self, *, note_deadline=None):
+        """Keep timed-out store writers visible to the existing executor close gate."""
+        from gateway.run import GatewayRunner
+        from gateway.session import AsyncSessionStore
+        from gateway.session_lifecycle import shutdown_note_write_fence
+
+        async def offload(func, *args, **kwargs):
+            marker = kwargs.get("expected_marker")
+            if note_deadline is not None and marker is not None:
+                token = shutdown_note_write_fence.set((note_deadline, marker))
+                try:
+                    return await GatewayRunner._run_housekeeping_in_executor(self, partial(func, *args, **kwargs))
+                finally:
+                    shutdown_note_write_fence.reset(token)
+            return await GatewayRunner._run_housekeeping_in_executor(self, partial(func, *args, **kwargs))
+
+        return AsyncSessionStore(self.session_store, offload=offload)
+
+    async def _mark_running_sessions_resume_pending(self, log_prefix: str, *, deadline=None, snapshots=None,
+                                                    owned_turns=None) -> list:
+        """Bulk-mark running turns durably; return all interruption candidates for notes.
+
+        ``owned_turns`` receives each fenced ``key -> turn_id`` before the write is offloaded, so a
+        caller whose wait expires still knows which markers a late save may have written."""
         from gateway.run import _AGENT_PENDING_SENTINEL
         reason = "restart_timeout" if self._restart_requested else "shutdown_timeout"
         markers = []
@@ -898,10 +926,24 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                 _human = bool(_event is not None and getattr(self, "_is_attended_turn_event", lambda _event: not _event.internal)(_event))
                 _entry = getattr(self.session_store, "_entries", {}).get(_sk)
                 _turn_id = getattr(_entry, "active_turn_token", None)
+                if deadline is not None:
+                    # This token belongs to the admitted event, not whichever route snapshot
+                    # happens to occupy the key while a successor is preparing.
+                    if getattr(_event, "_gateway_active_turn_session_key", None) == _sk:
+                        _turn_id = _event._gateway_active_turn_token
+                    else:
+                        logger.warning("%s skipped %s: no admitted durable turn token to fence a late write", log_prefix, _sk)
+                        continue
                 markers.append((_sk, _turn_id, _human))
         # One awaited durable write still finishes before the drain (or interruption).
         # The timeout pass returns existing markers for notes without re-saving them.
         if markers:
+            if deadline is not None:
+                if owned_turns is not None:
+                    owned_turns.update((key, turn_id) for key, turn_id, _human in markers)
+                store = GatewayShutdownMixin._shutdown_session_writer(self)
+                await store.mark_resume_pending_many(markers, reason, shutdown_deadline=deadline, snapshots=snapshots)
+                return [key for key, _turn_id, _human in markers]
             with _log_suppressed(logging.DEBUG, "%s batch failed: %s", log_prefix):
                 await self.async_session_store.mark_resume_pending_many(markers, reason)
                 # As with the single-entry path, a cut turn is still a note candidate
@@ -925,284 +967,6 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             "Shutdown notification suppressed for %s: %s has gateway_restart_notification=false", what, platform.value,
         )
         return False
-
-    async def _send_interrupted_turn_notes(
-        self, session_keys, *, reclaim_pending: bool = False,
-        cancel_on_timeout: bool = False, timeout: float = 2.0,
-        shutdown_fallback_keys=None,
-    ) -> int:
-        """Ensure one visible note for each interrupted human turn.
-
-        This deliberately bypasses ``gateway_restart_notification``: that flag controls broadcast
-        noise, not the per-turn recovery contract. The session row is the durable deduplication latch.
-        Sends run concurrently behind one hard deadline so a slow transport cannot delay agent
-        interruption; unfinished claims remain reclaimable by startup recovery.
-        """
-        async def _send_one(session_key) -> int:
-            marker = None
-            send_started = False
-            claim_kept = False
-            release_claim = None
-            note_claims = getattr(self, "_s2_note_claimed_keys", None)
-            if note_claims is None:
-                note_claims = self._s2_note_claimed_keys = {}
-            note_failed = getattr(self, "_s2_note_failed_keys", None)
-            if note_failed is None:
-                note_failed = self._s2_note_failed_keys = set()
-            entry_snapshot = getattr(getattr(self, "session_store", None), "_entries", {}).get(session_key)
-            claim_token = (
-                getattr(entry_snapshot, "resume_marker_token", None),
-                getattr(entry_snapshot, "last_resume_marked_at", None),
-            )
-            existing_claim = note_claims.get(session_key)
-            if existing_claim in (claim_token, ("fallback",)):
-                return 0
-            # This in-memory claim fences the late note task against the ordinary shutdown fallback.
-            # It is taken before the first await, so a fallback that wins the race prevents a late
-            # transport completion from posting a second visible notice.
-            note_claims[session_key] = claim_token
-            try:
-                entry = self.session_store._entries.get(session_key)
-                if entry is None or not getattr(entry, "resume_pending", False) or not getattr(entry, "resume_human", True):
-                    return 0
-                marker = await self.async_session_store.get_resume_pending_marker(session_key)
-                async def release_claim():
-                    await self.async_session_store.release_restart_note_claim(
-                        session_key, expected_marker=marker,
-                    )
-                note = await self.async_session_store.get_restart_note(session_key)
-                # A visible note is terminal. A pending claim is reclaimable only during startup
-                # recovery; a sending marker is ambiguous and must never be retried or converted
-                # into an ordinary notice.
-                if note and note[3]:
-                    note_id = str(note[3])
-                    self._record_interruption_note_receipt(session_key, note_id)
-                    if not (reclaim_pending and note_id.startswith("pending:")):
-                        if note_id.startswith("sending:"):
-                            logger.warning(
-                                "Not retrying interrupted-turn note for %s: durable send is ambiguous",
-                                session_key,
-                            )
-                            return 0
-                        return 0
-                target = await self._shutdown_notification_target(session_key)
-                if note_claims.get(session_key) == ("fallback",):
-                    return 0
-                if target is None:
-                    note_failed.add(session_key)
-                    return 0
-                source, platform_str, chat_id, thread_id, profile = target
-                platform = Platform(platform_str)
-                adapter = self._delivery_adapter_for(source) if source is not None else None
-                if adapter is None:
-                    adapter = self._authorization_adapter(platform, profile)
-                if adapter is None:
-                    note_failed.add(session_key)
-                    return 0
-                if not await self.async_session_store.claim_restart_note(
-                    session_key, expected_marker=marker, reclaim_pending=reclaim_pending,
-                ):
-                    return 0
-                if note_claims.get(session_key) == ("fallback",):
-                    await self.async_session_store.release_restart_note_claim(
-                        session_key, expected_marker=marker,
-                    )
-                    return 0
-                metadata = self._thread_metadata_for_target(
-                    platform, chat_id, thread_id, chat_type=getattr(source, "chat_type", None),
-                    reply_to_message_id=getattr(source, "message_id", None), adapter=adapter,
-                )
-                from gateway.run import _async_profile_runtime_scope, resolve_restart_resume_policy
-                profile_home = None
-                if source is not None:
-                    resolve_home = getattr(self, "_resolve_profile_home_for_source", None)
-                    if callable(resolve_home):
-                        with suppress(Exception):
-                            profile_home = resolve_home(source)
-                scope = (_async_profile_runtime_scope(profile_home) if profile_home else nullcontext())
-                async with scope:
-                    policy = resolve_restart_resume_policy(self.config, adapter)
-                    text = t(
-                        "gateway.shutdown.interrupted_turn" if policy == "continue"
-                        else ("gateway.shutdown.notice_restart" if (reclaim_pending
-                              or getattr(self, "_restart_requested", False))
-                              else "gateway.shutdown.notice_shutdown")
-                    )
-                    send_started = await self.async_session_store.mark_restart_note_sending(
-                        session_key, expected_marker=marker,
-                    )
-                    if not send_started:
-                        return 0
-                    if note_claims.get(session_key) == ("fallback",):
-                        await self.async_session_store.release_restart_note_after_failed_send(
-                            session_key, expected_marker=marker,
-                        )
-                        return 0
-                    result = await adapter.send(
-                        chat_id, text,
-                        metadata={**(metadata or {}), "_interim_send": True},
-                    )
-
-                if not result or not getattr(result, "success", False):
-                    note_failed.add(session_key)
-                    if send_started:
-                        await self.async_session_store.release_restart_note_after_failed_send(
-                            session_key, expected_marker=marker,
-                        )
-                    elif callable(release_claim):
-                        await release_claim()
-                    return 0
-                note_id = getattr(result, "message_id", None) or "sent:no-id"
-                if await self.async_session_store.set_restart_note_message_id(
-                    session_key, str(note_id), expected_marker=marker,
-                ):
-                    self._record_interruption_note_receipt(session_key, str(note_id))
-                    claim_kept = True
-                    return 1
-                # The transport accepted the note but the local record could not be updated. Keep
-                # the claim and never retry: an ambiguous send is safer as one possible note than a
-                # duplicate visible note.
-                claim_kept = True
-                return 0
-            except asyncio.CancelledError:
-                if send_started:
-                    # The transport may have accepted the request; keep the terminal sending marker.
-                    claim_kept = True
-                else:
-                    # Cancellation before the transport boundary leaves a reclaimable pending claim.
-                    if callable(release_claim):
-                        try:
-                            await asyncio.wait_for(asyncio.shield(release_claim()), timeout=0.5)
-                        except Exception:
-                            pass
-                raise
-            except Exception:
-                if send_started:
-                    # An adapter exception is ambiguous: the request may have reached the transport.
-                    claim_kept = True
-                    logger.warning(
-                        "Interrupted-turn note send became ambiguous for %s; preserving terminal sending claim",
-                        session_key,
-                        exc_info=True,
-                    )
-                else:
-                    note_failed.add(session_key)
-                    if callable(release_claim):
-                        try:
-                            await release_claim()
-                        except Exception:
-                            pass
-                    logger.warning("Interrupted-turn note failed for %s", session_key, exc_info=True)
-                return 0
-            finally:
-                if not claim_kept:
-                    note_claims.pop(session_key, None)
-
-        unique_keys = list(dict.fromkeys(session_keys or ()))
-        if not unique_keys:
-            return 0
-
-        async def _record_shutdown_misses(candidate_keys):
-            """Fence and record shutdown lanes whose note never entered ``sending:``.
-
-            The batch may be detached after cancellation, so task-local ``CancelledError`` handling
-            is not sufficient evidence. Read the durable claim state after the batch deadline instead:
-            a real id is delivered, ``sending:`` is ambiguous and terminal, and anything else is a
-            pre-send miss eligible for the one ordinary shutdown fallback.
-            """
-            note_claims = getattr(self, "_s2_note_claimed_keys", None)
-            if note_claims is None:
-                note_claims = self._s2_note_claimed_keys = {}
-            note_failed = getattr(self, "_s2_note_failed_keys", None)
-            if note_failed is None:
-                note_failed = self._s2_note_failed_keys = set()
-            delivered = getattr(self, "_s2_note_delivered_keys", None)
-            if delivered is None:
-                delivered = self._s2_note_delivered_keys = set()
-            for session_key in dict.fromkeys(candidate_keys or ()):
-                if session_key in delivered or note_claims.get(session_key) == ("fallback",):
-                    continue
-                try:
-                    note = await self.async_session_store.get_restart_note(session_key)
-                except Exception:
-                    note = None
-                note_id = str(note[3]) if note and note[3] else ""
-                if note_id.startswith("sending:"):
-                    continue
-                if note_id and not note_id.startswith("pending:"):
-                    delivered.add(session_key)
-                    continue
-                note_claims[session_key] = ("fallback",)
-                note_failed.add(session_key)
-                if note_id.startswith("pending:"):
-                    with suppress(Exception):
-                        marker = await self.async_session_store.get_resume_pending_marker(session_key)
-                        await self.async_session_store.release_restart_note_claim(
-                            session_key, expected_marker=marker,
-                        )
-
-        async def _send_batch():
-            return await asyncio.gather(*(_send_one(key) for key in unique_keys), return_exceptions=True)
-
-        batch_task = asyncio.create_task(_send_batch())
-        if cancel_on_timeout:
-            # Startup/reconnect resume is ordered after this call whenever the transport honours
-            # cancellation within the short grace. A transport that ignores cancellation is detached
-            # so recovery never hangs; its note may then arrive after the resumed answer.
-            try:
-                wait_timeout = None if timeout <= 0 else timeout
-                done, _pending = await asyncio.wait({batch_task}, timeout=wait_timeout)
-                completed = batch_task in done
-                if not completed:
-                    cancelled_in_grace = await cancel_task_with_grace(batch_task)
-                    if cancelled_in_grace:
-                        logger.warning(
-                            "Interrupted-turn notes exceeded %.1fs; cancelled and awaited before resume",
-                            timeout,
-                        )
-                    else:
-                        logger.warning(
-                            "Interrupted-turn note task detached for sessions %s after %.1fs timeout; "
-                            "note may arrive after the resumed answer",
-                            unique_keys,
-                            timeout,
-                        )
-                    if shutdown_fallback_keys is not None:
-                        await _record_shutdown_misses(shutdown_fallback_keys)
-                    return 0
-            except asyncio.CancelledError:
-                await cancel_task_with_grace(batch_task)
-                raise
-        else:
-            # A transport may accept a send just before the local 2s deadline while the durable claim
-            # remains pending; startup recovery can then post one duplicate note. This late-note window
-            # applies whether the configured waiter detaches or the fallback path cancels the batch.
-            wait_or_detach = getattr(self, "_wait_or_detach", None)
-            if callable(wait_or_detach):
-                completed = await wait_or_detach(batch_task, timeout)
-            else:
-                done, _pending = await asyncio.wait({batch_task}, timeout=timeout)
-                completed = batch_task in done
-                if not completed:
-                    batch_task.cancel()
-
-                    def _consume(task):
-                        with suppress(asyncio.CancelledError, Exception):
-                            task.exception()
-
-                    batch_task.add_done_callback(_consume)
-            if not completed:
-                logger.warning("Interrupted-turn notes exceeded %.1fs total; continuing agent interruption", timeout)
-                if shutdown_fallback_keys is not None:
-                    await _record_shutdown_misses(shutdown_fallback_keys)
-                return 0
-        results = batch_task.result()
-        if shutdown_fallback_keys is not None:
-            await _record_shutdown_misses(shutdown_fallback_keys)
-        sent = sum(result for result in results if isinstance(result, int))
-        if sent:
-            logger.info("Shutdown: delivered %d interrupted human-turn note(s)", sent)
-        return sent
 
     async def _notify_interrupted_cron_jobs(self, job_ids) -> int:
         """Tell the owner of each just-interrupted cron job that its run died; returns notices sent.
@@ -2401,9 +2165,28 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         """Pre-mark resume_pending, drain agents/cron/API work into ``ctx``."""
         from gateway.run import GatewayRunner
         # Pre-mark resume_pending BEFORE the drain so a mid-drain SIGKILL still leaves a durable marker.
-        _pre_drain_keys = await GatewayRunner._mark_running_sessions_resume_pending(
-            self, "pre-drain mark_resume_pending"
-        )
+        pre_drain_markers = {}
+        pre_drain_turns = {}
+        if getattr(ctx, "deadline", None) is None:
+            _pre_drain_keys = await GatewayRunner._mark_running_sessions_resume_pending(
+                self, "pre-drain mark_resume_pending",
+            )
+        else:
+            _pre_drain_keys = ()
+            if self._running_agents:
+                async def mark_and_snapshot(deadline):
+                    snapshots = {}
+                    await GatewayRunner._mark_running_sessions_resume_pending(
+                        self, "pre-drain mark_resume_pending", deadline=deadline, snapshots=snapshots,
+                        owned_turns=pre_drain_turns,
+                    )
+                    return snapshots
+
+                # A save that outlives this wait may still land; ``pre_drain_turns`` keeps its
+                # turn ownership so the post-drain clear can retire a marker the drain made stale.
+                pre_drain_markers = await wait_for_shutdown_store_phase(
+                    ctx, "pre-drain resume marker save", mark_and_snapshot,
+                ) or {}
         _cron_at_start = self._active_cron_job_count()
         _api_at_start = self._active_api_run_count()
         _deferred_at_start = ctx.deferred_count()
@@ -2425,6 +2208,9 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                 "— waiting up to %.0fs for them (cron_drain_timeout=%.0fs, restart_drain_timeout=%.0fs)",
                 _cron_at_start, _api_at_start, _deleg_at_start, _cron_timeout, _cron_drain_cfg, timeout,
             )
+        if getattr(ctx, "deadline", None) is not None:
+            drain_budget = shutdown_store_budget(ctx)
+            timeout, _cron_timeout = min(timeout, drain_budget), min(_cron_timeout, drain_budget)
         _drain_started_at = time.monotonic()
         ctx.active_agents, ctx.timed_out = await self._drain_active_agents(timeout, _cron_timeout)
         ctx.drain_elapsed = time.monotonic() - _drain_started_at
@@ -2440,6 +2226,21 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             return
         # Graceful drain: clear the pre-drain resume_pending markers so sessions that finished
         # during the drain window don't carry a stale flag.
+        if pre_drain_turns:
+            async def clear_completed(deadline):
+                store = GatewayShutdownMixin._shutdown_session_writer(self)
+                for key, turn_id in pre_drain_turns.items():
+                    if key not in self._running_agents:
+                        await store.clear_resume_pending(
+                            key, expected_marker=pre_drain_markers.get(key), expected_turn_id=turn_id,
+                            shutdown_deadline=deadline,
+                        )
+
+            # Queued behind any still-running pre-drain save on the store lock, so this may use
+            # the whole store budget; the teardown tail stays reserved by shutdown_store_budget.
+            await wait_for_shutdown_store_phase(
+                ctx, "completed resume marker clear", clear_completed, limit=math.inf,
+            )
         for _sk in _pre_drain_keys:
             if _sk not in self._running_agents:
                 try:
@@ -2447,18 +2248,36 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                 except Exception as _e:
                     logger.debug("clear_resume_pending after drain failed for %s: %s", _sk, _e)
 
-    async def _stop_interrupt_remaining_work(self, ctx: GatewayShutdownMixin._StopContext) -> None:
-        """Drain timed out: mark resume_pending, interrupt, settle, kill tool subprocesses, notify cron."""
+    async def _prepare_interrupted_turn_recovery(self: Any, ctx: GatewayShutdownMixin._StopContext) -> None:
         from gateway.run import GatewayRunner
-        logger.warning(
-            "Gateway drain timed out after %.1fs with %d active agent(s), "
-            "%d in-flight cron job(s), %d api_server run(s), and %d deferred agent worker(s); "
-            "interrupting remaining work.", ctx.drain_elapsed, self._running_agent_count(),
-            self._active_cron_job_count(), self._active_api_run_count(), ctx.deferred_count(),
-        )
+
         # Mark resume_pending BEFORE interrupting so the next message auto-resumes (stuck sessions
         # still escalate via .restart_failure_counts). CURRENT _running_agents, not the drain snapshot.
-        _marked_keys = await GatewayRunner._mark_running_sessions_resume_pending(self, "mark_resume_pending")
+        bounded_store = getattr(ctx, "deadline", None) is not None
+        note_markers = {}
+        if bounded_store and self._running_agents:
+            # A slow write can miss the interrupt entirely. Do not let a cancelled turn
+            # erase the only already-durable crash marker in its unwind.
+            for key in list(self._running_agents):
+                state = self._peek_session_state(key)
+                event = getattr(getattr(state, "turn", None), "event", None)
+                if event is not None:
+                    event._gateway_shutdown_recovery_owed = True
+
+            async def mark_remaining(deadline):
+                snapshots = {}
+                keys = await GatewayRunner._mark_running_sessions_resume_pending(
+                    self, "mark_resume_pending", deadline=deadline, snapshots=snapshots,
+                )
+                return keys, snapshots
+
+            _marked_keys, note_markers = await wait_for_shutdown_store_phase(
+                ctx, "post-drain resume marker save", mark_remaining,
+            ) or ([], {})
+        elif not bounded_store:
+            _marked_keys = await GatewayRunner._mark_running_sessions_resume_pending(self, "mark_resume_pending")
+        else:
+            _marked_keys = []
         # This is the last transport-connected phase for the interrupted human turn. It is intentionally
         # independent of the ordinary restart-notification opt-out and is durable/deduplicated by the row.
         # Only turns still marked resume-pending after the drain can need an interruption note. A
@@ -2468,11 +2287,25 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         self._s2_note_delivered_keys = set()
         self._s2_note_failed_keys = set()
         self._s2_note_claimed_keys = {}
-        if _s2_candidates:
+        self._s2_note_send_started_keys = set()
+        self._s2_note_ambiguous_keys = set()
+        if bounded_store and _marked_keys:
+            async def send_notes(deadline):
+                return await self._send_interrupted_turn_notes(
+                    _marked_keys, shutdown_fallback_keys=_s2_candidates,
+                    timeout=max(0.01, deadline - time.monotonic() - 0.25),
+                    store=GatewayShutdownMixin._shutdown_session_writer(self, note_deadline=deadline),
+                    shutdown_markers=note_markers,
+                )
+
+            if await wait_for_shutdown_store_phase(ctx, "interrupted-turn notes", send_notes, limit=2.0) is None:
+                # The miss pass may itself have been cut off waiting on the store lock.
+                self._fence_unsent_shutdown_notes(_s2_candidates)
+        elif _s2_candidates:
             await self._send_interrupted_turn_notes(
                 _marked_keys, shutdown_fallback_keys=_s2_candidates,
             )
-        else:
+        elif not bounded_store:
             await self._send_interrupted_turn_notes(_marked_keys)
         # S2 note misses need the ordinary shutdown notice, but only after the note sender has
         # returned: delivered lanes remain fenced so no session can receive both messages.
@@ -2482,13 +2315,28 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             fallback_task = asyncio.create_task(self._notify_active_sessions_of_shutdown(
                 _s2_note_misses, include_home_channels=False,
             ))
-            if not await GatewayRunner._wait_or_detach(fallback_task, 3.0):
-                logger.warning("Fallback shutdown notices for missed interrupted-turn notes exceeded 3s")
+            fallback_budget = 3.0 if not bounded_store else min(3.0, shutdown_store_budget(ctx))
+            if not await GatewayRunner._wait_or_detach(fallback_task, fallback_budget):
+                logger.warning("Fallback shutdown notices for missed interrupted-turn notes exceeded their budget")
             else:
                 await fallback_task
+
+    async def _stop_interrupt_remaining_work(self: Any, ctx: GatewayShutdownMixin._StopContext) -> None:
+        """Drain timed out: mark resume_pending, interrupt, settle, kill tool subprocesses, notify cron."""
+        from gateway.run import GatewayRunner
+        logger.warning(
+            "Gateway drain timed out after %.1fs with %d active agent(s), "
+            "%d in-flight cron job(s), %d api_server run(s), and %d deferred agent worker(s); "
+            "interrupting remaining work.", ctx.drain_elapsed, self._running_agent_count(),
+            self._active_cron_job_count(), self._active_api_run_count(), ctx.deferred_count(),
+        )
+        await GatewayShutdownMixin._prepare_interrupted_turn_recovery(self, ctx)
+        bounded_store = getattr(ctx, "deadline", None) is not None
         reason = GatewayRunner._shutdown_interrupt_reason(self)
         self._interrupt_running_agents(reason)
         interrupt_grace_timeout = GatewayRunner._post_interrupt_grace_timeout(self)
+        if bounded_store:
+            interrupt_grace_timeout = min(interrupt_grace_timeout, shutdown_store_budget(ctx))
         loop = asyncio.get_running_loop()
         interrupt_deadline = loop.time() + interrupt_grace_timeout
         logger.info("Shutdown phase: allowing %.1fs for interrupted agents to unwind", interrupt_grace_timeout)
@@ -2525,6 +2373,8 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         # The cron mark gets a bounded wait even after agents exhaust their grace. Bounded
         # stops reserve a sweep slice so a held fire fence cannot consume the tool-kill budget.
         _shutdown_bound = self._restart_shutdown_bound()
+        if bounded_store:
+            _shutdown_bound = min(_shutdown_bound, shutdown_store_budget(ctx))
         _restart_deadline = time.monotonic() + _shutdown_bound
         _mark_deadline = _restart_deadline
         if bounded_stop_requested(self):
@@ -2841,10 +2691,11 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         # second for the close itself), so a stuck worker can never cost us the post-close cleanup window
         # (#82161).
         _exec_quiesce_budget = max(
-            0.0, min(_EXECUTOR_QUIESCE_TIMEOUT, resolve_shutdown_watchdog_delay(timeout) - ctx.elapsed() - 1.0),
+            0.0, min(_EXECUTOR_QUIESCE_TIMEOUT, ctx.deadline - time.monotonic() - 1.0),
         )
         _exec_live = GatewayRunner._shutdown_executor(self, drain_timeout=_exec_quiesce_budget)
         if _exec_live:
+            ctx.store_recovery_owed = True
             # A live worker may be mid-write (the #101093 corruption sequence): skip the close and let
             # SQLite recover from its WAL on next open (at worst a transient "database is locked").
             logger.warning(
@@ -2866,6 +2717,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         _api_worker_live = self._active_api_worker_count()
         _deferred_live = ctx.deferred_count() + managed_turn_count(self)  # + authority turns/mutations
         if _cron_live or _api_live or _api_worker_live or _deferred_live:
+            ctx.store_recovery_owed = True
             logger.warning(
                 "Shutdown phase: %d cron job(s) / %d API-server run(s) / %d API-server worker(s) / "
                 "%d deferred/authority worker(s) still running after the executor quiesce — skipping the SessionDB "
@@ -2910,13 +2762,14 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             return _shutdown_gateway_health_export(self)
         if not getattr(self, "_client_owned", False):  # Only a daemon recovered prior receipts/counters.
             # Clean-shutdown marker skips crash recovery; timed-out drains leave no marker.
-            if not ctx.timed_out and not getattr(self, "_suppress_clean_shutdown_receipt", False):
+            if not (ctx.timed_out or getattr(ctx, "store_recovery_owed", False)
+                    or getattr(self, "_suppress_clean_shutdown_receipt", False)):
                 from gateway.zero_cut_standby import is_standby
                 if not is_standby():
                     with suppress(Exception):
                         (_hermes_home / ".clean_shutdown").touch()
             elif not ctx.timed_out:
-                logger.info("Skipping .clean_shutdown marker — startup recovery did not complete")
+                logger.info("Skipping .clean_shutdown marker — durable recovery is still owed")
             else:
                 logger.info(
                     "Skipping .clean_shutdown marker — drain timed out with interrupted agents; "
@@ -3004,9 +2857,11 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         ctx = GatewayShutdownMixin._StopContext(
             deferred_count=getattr(self, "_active_deferred_agent_worker_count", lambda: 0)
         )
+        leash = _effective_watchdog_leash(self)
+        ctx.deadline = time.monotonic() + leash
         if not os.environ.get("PYTEST_CURRENT_TEST"):
             arm_shutdown_watchdog(
-                _effective_watchdog_leash(self), done_event=_watchdog_done,
+                leash, done_event=_watchdog_done,
                 snapshot_fn=lambda: GatewayRunner._shutdown_watchdog_snapshot(self, ctx), exit_code=1,
             )
         try:
@@ -3023,7 +2878,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                 await GatewayRunner._stop_interrupt_remaining_work(self, ctx)
             _persist_shutdown_pending_messages(self)  # save queued inputs before the authority wait
             from gateway.run_runtime import settle_gateway_runtime  # within what the leash has left
-            await settle_gateway_runtime(self, _effective_watchdog_leash(self) - ctx.elapsed(), GatewayRunner._shutdown_interrupt_reason(self))
+            await settle_gateway_runtime(self, max(0.0, ctx.deadline - time.monotonic()), GatewayRunner._shutdown_interrupt_reason(self))
             # Capture follow-ups queued during settlement. Both passes stay outside cancellable finalization.
             _persist_shutdown_pending_messages(self)
             if ctx.timed_out:

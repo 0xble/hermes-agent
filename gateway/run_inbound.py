@@ -2744,6 +2744,12 @@ class GatewayInboundMixin(
         try:
             if not session_key or not token:
                 return False
+            if getattr(event, "_gateway_shutdown_recovery_owed", False) and not getattr(
+                event, "_agent_turn_succeeded", False,
+            ):
+                # The shutdown marker save may not have finished. Leave this exact token for
+                # unclean-start recovery rather than clearing the only durable interruption evidence.
+                return False
             last_error: Optional[Exception] = None
             for attempt in range(1, 4):
                 try:

@@ -542,11 +542,17 @@ async def test_drain_timeout_marks_resume_pending():
         session_key_one: running_agent,
         session_key_two: MagicMock(),
     }
+    # Bounded shutdown writes are fenced by each admitted turn's durable token.
+    for key in runner._running_agents:
+        event = MessageEvent(text="hi", source=make_restart_source(chat_id=key[-1]))
+        event._gateway_active_turn_session_key = key  # type: ignore[attr-defined]
+        event._gateway_active_turn_token = f"turn-{key[-1]}"  # type: ignore[attr-defined]
+        runner._session_state(key).turn.event = event
 
     # Plug a mock session_store that records marks.
     session_store = MagicMock()
     session_store.mark_resume_pending_many = MagicMock(
-        side_effect=lambda markers, _reason: [key for key, _turn_id, _human in markers],
+        side_effect=lambda markers, _reason, **_kwargs: [key for key, _turn_id, _human in markers],
     )
     runner.session_store = session_store
 
@@ -560,8 +566,11 @@ async def test_drain_timeout_marks_resume_pending():
     assert len(calls) == 2  # pre-drain and the timeout pass both use the bulk boundary
     for args in calls:
         markers, reason = args[0]
-        assert {key for key, _turn_id, _human in markers} == {session_key_one, session_key_two}
+        assert set(markers) == {
+            (session_key_one, "turn-A", True), (session_key_two, "turn-B", True),
+        }
         assert reason == "shutdown_timeout"
+        assert args.kwargs["shutdown_deadline"] is not None
 
 
 # ---------------------------------------------------------------------------
