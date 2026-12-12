@@ -50,6 +50,10 @@ caps, queues, pauses, or chunking:
   media age, so every hourly tick ran `referenced_spillover_names` over every message row that
   mentions a spill. On the 75 GB default store in December 2026 that read held one snapshot for
   minutes, pinned WAL checkpoints and competed with commits for the disk.
+- Saving an oversized tool result never runs the expiry sweep. Each fresh worker
+  would otherwise scan message history before returning its first archive path.
+  Gateway housekeeping checks references before reclaiming expired files.
+  CLI-only homes without housekeeping retain orphaned files until explicit cleanup.
 
 The declarative indexes are created on the first writable open of an existing store
 (`CREATE INDEX IF NOT EXISTS`). The receipt index build parses every
@@ -81,12 +85,13 @@ work removed. Live latency also depends on storage and process scheduling.
 `hermes_state_keys.py`, `hermes_state_common.py`, `hermes_state_local.py`, `hermes_state_mutation_retirement.py`,
 `gateway/session_ingress_media.py`, `hermes_state.py`, `hermes_state_sessions.py`,
 `hermes_state_worker_context.py`, `hermes_state_worker_lifecycle.py`, `gateway/run.py`,
-`tests/hermes_state/test_lock_hold_indexes.py`, and `tests/gateway/test_spillover_sweep_housekeeping.py`.
+`tools/tool_result_storage.py` and the contract tests below.
 
 ## Verification
 
 **Contract tests:** `tests/hermes_state/test_lock_hold_indexes.py`,
-  `tests/hermes_state/test_local_lineage_cache.py`, and
+  `tests/hermes_state/test_local_lineage_cache.py`,
+  `tests/tools/test_tool_result_storage.py`, `tests/test_session_spillover_cleanup.py`, and
   `tests/gateway/test_spillover_sweep_housekeeping.py`.
 
 The tests record SQL and bound parameters at the production function boundary,
@@ -99,5 +104,5 @@ the existing receipt, media, prompt, and runtime-schema suites listed in the PR.
 ## Retirement and rollback
 
 Retire when upstream retains equivalent receipt and held-media plan contracts and
-an equivalent targeted prompt cleanup. Revert the commit carrying
+equivalent targeted prompt cleanup without running archive sweeps on tool turns. Revert the commit carrying
 `Fork-Patch: state-write-lock-hold-indexes`.
