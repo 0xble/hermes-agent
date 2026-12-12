@@ -524,6 +524,10 @@ BROWSER_TOOL_SCHEMAS = [
                     "type": "boolean",
                     "description": "If true, returns complete page content. If false (default), returns compact view with interactive elements only.",
                     "default": False
+                },
+                "scope": {
+                    "type": "string",
+                    "description": "Optional. Return only one subtree: a ref such as @e5, or a role such as dialog or dialog \"Payment\" (name matched as a substring). Use it to read a payment or other dialog without the whole page. Refs inside the subtree stay valid. An unmatched scope returns an error, never the whole page."
                 }
             },
             "required": []
@@ -776,9 +780,11 @@ def _post_redirect_block(nav_session_key: str, url: str, final_url: str, auto_lo
     return json.dumps(_err(f"Blocked: redirect landed on {what}"))
 
 
-def _snapshot_fields(snap_result: dict[str, Any], nav_session_key: str = "default") -> dict[str, Any]:
+def _snapshot_fields(snap_result: dict[str, Any], nav_session_key: str = "default",
+                     scope: Optional[str] = None) -> dict[str, Any]:
     """``snapshot`` + ``element_count`` fields from a successful snapshot result; oversized
-    snapshots truncate at line boundaries with the full tree stored for read_file paging."""
+    snapshots truncate at line boundaries with the full tree stored for read_file paging.
+    ``scope`` (a ref or role selector) narrows the redacted tree to one subtree first."""
     data = snap_result.get("data", {})
     snapshot_text = data.get("snapshot", "")
     refs = data.get("refs", {})
@@ -788,10 +794,14 @@ def _snapshot_fields(snap_result: dict[str, Any], nav_session_key: str = "defaul
         from tools.browser_vault_tool import _current_page_origin
         origin = _current_page_origin(nav_session_key) or ""
     snapshot_text = redact_registered_vault_snapshot(snapshot_text, tab=nav_session_key, origin=origin)
+    count = len(refs) if refs else 0
+    if scope:
+        snapshot_text = _snapshot.scope_snapshot(snapshot_text, scope)
+        count = _snapshot.count_refs(snapshot_text)
     threshold = get_browser_snapshot_threshold()
     if len(snapshot_text) > threshold:
         snapshot_text = _snapshot._truncate_snapshot(snapshot_text, max_chars=threshold)
-    return {"snapshot": _snapshot._redact_browser_output(snapshot_text), "element_count": len(refs) if refs else 0}
+    return {"snapshot": _snapshot._redact_browser_output(snapshot_text), "element_count": count}
 
 
 def _merge_fallback_warning(response: dict[str, Any], result: dict[str, Any]) -> None:
@@ -915,12 +925,14 @@ def _add_navigate_warnings(response: dict[str, Any], title: str, first_nav_sessi
 
 
 def browser_snapshot(
-    full: bool = False, task_id: Optional[str] = None, user_task: Optional[str] = None
+    full: bool = False, task_id: Optional[str] = None, user_task: Optional[str] = None,
+    scope: Optional[str] = None,
 ) -> str:
-    """Text snapshot of the page's accessibility tree (compact unless ``full``).
+    """Text snapshot of the page's accessibility tree (compact unless ``full``), optionally
+    narrowed to ``scope`` (a ref or role selector such as ``dialog``).
     ``user_task`` is deprecated and unused (oversized snapshots always truncate-and-store)."""
     if _task_cdp.use_camofox(task_id):
-        return _camofox("camofox_snapshot", full, task_id)
+        return _camofox("camofox_snapshot", full, task_id, None, scope)
     effective_task_id = _last_session_key(task_id or "default")
     result = _session._run_browser_command(effective_task_id, "snapshot", [] if full else ["-c"])
     if not result.get("success"):
@@ -930,7 +942,10 @@ def browser_snapshot(
     if blocked is not None:
         return blocked
 
-    response = {"success": True, **_snapshot_fields(result, effective_task_id)}
+    try:
+        response = {"success": True, **_snapshot_fields(result, effective_task_id, scope)}
+    except _snapshot.SnapshotScopeError as exc:
+        return _dumps(_err(str(exc)))
     _lp._copy_fallback_warning(response, result)
 
     # Merge supervisor state (pending dialogs + frame tree) when a CDP supervisor is
@@ -1493,7 +1508,7 @@ def _fallback_call(fn_name: str, arg_defaults: dict[str, Any], extra_kw: tuple =
 # use the per-action gate; get_images/console/vision keep the plain requirement checks.
 _BROWSER_TOOL_TABLE = (
     ("browser_navigate", "🌐", None, {"url": "", "account": None}),
-    ("browser_snapshot", "📸", None, {"full": False}, ("user_task",)),
+    ("browser_snapshot", "📸", None, {"full": False, "scope": None}, ("user_task",)),
     ("browser_click", "👆", None, {"ref": ""}),
     ("browser_type", "⌨️", None, {"ref": "", "text": ""}),
     ("browser_scroll", "📜", None, {"direction": "down"}),
