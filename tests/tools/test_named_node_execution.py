@@ -19,6 +19,7 @@ import pytest
 from tools import file_tools as ft, terminal_tool as tt
 from terminal_backends import process_registry as pr
 from terminal_backends import ssh
+from tools import process_manage_tool
 
 
 @pytest.fixture
@@ -93,6 +94,7 @@ def peers(monkeypatch, tmp_path):
     monkeypatch.setattr(ssh, "_ensure_ssh_available", lambda: None)
     process_registry = pr.ProcessRegistry()
     monkeypatch.setattr(pr, "process_registry", process_registry)
+    monkeypatch.setattr(process_manage_tool, "process_registry", process_registry)  # bound at import
     monkeypatch.setattr(pr, "_checkpoint_path", lambda _p=tmp_path / "processes.json": _p)
     monkeypatch.setattr(process_registry, "_start_ssh_poller", lambda session: None)
     yield roots, logical, offline, calls, process_registry, home
@@ -418,6 +420,7 @@ def test_background_public_dispatch_kill_and_checkpoint_recovery(peers, monkeypa
     recovered = pr.ProcessRegistry()
     monkeypatch.setattr(recovered, "_start_ssh_poller", lambda session: None)
     monkeypatch.setattr(pr, "process_registry", recovered)
+    monkeypatch.setattr(process_manage_tool, "process_registry", recovered)
     monkeypatch.setattr(recovered, "_detached_host_fate", lambda *a: pytest.fail("remote PID reached local liveness"))
     assert recovered.recover_from_checkpoint() == 1
     restored = recovered.get(handle)
