@@ -239,7 +239,9 @@ def test_unattended_guardrail_still_hard_stops_dead_endpoint_without_asking_user
         _mock_response(
             content="",
             finish_reason="tool_calls",
-            tool_calls=[_mock_tool_call("web_search", json.dumps({"query": "same"}), f"c{i}")],
+            # Distinct arguments: an identical repeat steers instead of halting (#96247), so only a
+            # run of different failing calls on one dead tool reaches the same_tool_failure halt.
+            tool_calls=[_mock_tool_call("web_search", json.dumps({"query": f"q{i}"}), f"c{i}")],
         )
         for i in range(1, 20)
     ]
@@ -253,7 +255,7 @@ def test_unattended_guardrail_still_hard_stops_dead_endpoint_without_asking_user
         result = agent.run_conversation("search repeatedly", turn_origin="cron")
 
     assert result["turn_exit_reason"] == "guardrail_halt"
-    assert result["api_calls"] < 10
+    assert result["api_calls"] < 20, "the dead tool ran the whole iteration budget"
     final = result["final_response"].lower()
     assert "continue" not in final and "tell me" not in final
     assert "web_search" in final

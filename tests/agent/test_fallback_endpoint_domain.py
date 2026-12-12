@@ -132,12 +132,13 @@ def _agent(routes, *, responses=False, tools=()):
     dead, _healthy, _config, _requests = routes
     chain = [{'provider': p, 'model': m} for p, m in [
         ('custom:claude', 'Claude'), ('custom:muse', 'Muse'), ('custom:sol', 'Sol'), ('xai-oauth', 'Grok')]]
-    if responses:
-        chain[-1]['api_mode'] = 'codex_responses'
+    # Built-in xAI routes default to Responses (#54671), which always streams. These tests drive a
+    # chat-completions loopback server, so the entry pins its wire explicitly either way.
+    chain[-1]['api_mode'] = 'codex_responses' if responses else 'chat_completions'
     tool_defs = [{'type': 'function', 'function': {
         'name': name, 'description': name, 'parameters': {'type': 'object', 'properties': {}}}} for name in tools]
-    with patch('model_tools.get_tool_definitions', return_value=tool_defs), \
-            patch('model_tools.check_toolset_requirements', return_value={}):
+    with patch('tools.schemas.get_tool_definitions', return_value=tool_defs), \
+            patch('tools.schemas.check_toolset_requirements', return_value={}):
         agent = AIAgent(provider='custom:sol', model='Sol', api_key='local-test-only', base_url=dead,
                         quiet_mode=True, skip_context_files=True, skip_memory=True,
                         fallback_model=chain)
