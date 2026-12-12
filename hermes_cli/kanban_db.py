@@ -2424,7 +2424,7 @@ def release_stale_claims(
         # Own txn, after the reclaim commit (as ``enforce_max_runtime``): a run ended without a verdict counts
         # toward the breaker (a trip: ``blocked`` + ``gave_up``) unless its owner recorded a restart under it.
         _record_task_failure(
-            conn, row["id"], error, infrastructure=bool(restart),
+            conn, row["id"], error, infrastructure=bool(restart) and restart.get("infrastructure", True),
             outcome="reclaimed", failure_limit=failure_limit,
             release_claim=False, end_run=False,
             event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
