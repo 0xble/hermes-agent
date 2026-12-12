@@ -11,7 +11,7 @@ import re
 from typing import Any, Callable, Optional
 
 from agent.reasoning_effort import (
-    CODEX_ASTRA_EFFORTS, CODEX_LEGACY_EFFORTS,
+    CODEX_ASTRA_EFFORTS, CODEX_LEGACY_EFFORTS, GPT62_MODEL_IDS,
     XAI_GROK46_EFFORTS, XAI_LEGACY_EFFORTS, clamp_effort, grok_supports_xhigh_effort, is_astra_model,
     # Same declared vocabulary + shared clamp as the main Codex transport (agent.reasoning_effort):
     # per-model — "max" availability varies; "minimal"/"ultra" clamp to a listed level.
@@ -19,6 +19,7 @@ from agent.reasoning_effort import (
 )
 from agent.transports.base import ProviderTransport
 from agent.transports.types import NormalizedResponse, ToolCall
+from agent.codex_headers import is_official_codex_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -380,7 +381,13 @@ def _is_openai_api_origin(base_url: Any) -> bool:
 
 
 def _is_official_openai_responses_route(model: Any, base_url: Any) -> bool:
-    """Astra on the canonical API origin only."""
+    """Strict Astra/GPT-6.2 API contract, plus GPT-6.2 on official Codex and residency hosts."""
+    from utils import base_url_hostname
+
+    bare = str(model or "").strip().lower().rsplit("/", 1)[-1]
+    if bare in GPT62_MODEL_IDS:
+        return (_is_openai_api_origin(base_url) or is_official_codex_base_url(str(base_url or ""))
+                or base_url_hostname(str(base_url or "")) in {"us.api.openai.com", "eu.api.openai.com"})
     return is_astra_model(model) and _is_openai_api_origin(base_url)
 
 
@@ -404,10 +411,10 @@ def _codex_efforts_for_route(model: Any, base_url: Any, *, is_codex_backend: boo
 
 
 def _sanitize_astra_request_kwargs(kwargs: dict[str, Any], model: Any, base_url: Any) -> None:
-    """Astra's official-API contract, applied AFTER ``request_overrides`` so an override can't put a
+    """Astra/GPT-6.2's official-API contract, applied AFTER overrides so they can't put a
     rejected field back on the wire: ``reasoning.effort`` is ``low..max`` only (``none``/``minimal``
-    400), sampling and logprob knobs are rejected, and cache lifetime is fixed server-side (the
-    pre-5.6 ``prompt_cache_retention`` knob is dropped here; ``prompt_cache_options`` is already
+    400), sampling and logprob knobs are rejected, and the legacy cache-retention knob is
+    dropped here; the SDK-unsupported top-level ``prompt_cache_options`` is already
     stripped on every route by ``build_kwargs``)."""
     if not _is_official_openai_responses_route(model, base_url):
         return
@@ -420,6 +427,44 @@ def _sanitize_astra_request_kwargs(kwargs: dict[str, Any], model: Any, base_url:
     include = kwargs.get("include")
     if isinstance(include, list):
         kwargs["include"] = [item for item in include if "logprob" not in str(item).lower()]
+
+
+_DEVELOPER_INSTRUCTIONS_MODEL_RE = re.compile(
+    r"(?:^|[/:.])gpt-(?:6\.(?:[2-9]|[1-9]\d+)|[7-9]|[1-9]\d+)(?:[-.]|$)"
+)
+
+
+def _uses_developer_instructions(model: Any, *, is_xai_responses: bool = False) -> bool:
+    if is_xai_responses:
+        return False
+    return bool(_DEVELOPER_INSTRUCTIONS_MODEL_RE.search(str(model or "").strip().lower()))
+
+
+def _prepend_developer_instructions(input_items: list[dict[str, Any]], instructions: str) -> list[dict[str, Any]]:
+    # Native compaction drops items placed before a replayed compaction checkpoint.
+    insert_at = 0
+    while (
+        insert_at < len(input_items)
+        and isinstance(input_items[insert_at], dict)
+        and input_items[insert_at].get("type") == "compaction"
+    ):
+        insert_at += 1
+    dev_item = {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": instructions}]}
+    return [*input_items[:insert_at], dev_item, *input_items[insert_at:]]
+
+
+def _apply_developer_instructions_if_needed(
+    kwargs: dict[str, Any], model: Any, *, is_xai_responses: bool = False,
+) -> None:
+    # GPT-6.2+ appends top-level instructions after input and bills them uncached on every step.
+    if not _uses_developer_instructions(model, is_xai_responses=is_xai_responses):
+        return
+    instructions = kwargs.pop("instructions", None)
+    if not isinstance(instructions, str) or not instructions.strip():
+        return
+    input_items = kwargs.get("input")
+    if isinstance(input_items, list):
+        kwargs["input"] = _prepend_developer_instructions(input_items, instructions)
 
 
 def _content_cache_key(instructions: str, tools: Optional[list[dict[str, Any]]], scope_id: str = "") -> Optional[str]:
@@ -802,6 +847,8 @@ class ResponsesApiTransport(ProviderTransport):
         # ``responses_prompt_cache_key=False`` opt out entirely.
         if endpoint.prompt_cache_key and not is_xai_responses and cache_key:
             kwargs["prompt_cache_key"] = cache_key
+
+        _apply_developer_instructions_if_needed(kwargs, wire_model, is_xai_responses=is_xai_responses)
 
         cache_retention = _default_prompt_cache_retention_for_request(model, params.get("base_url"))
         if cache_retention:
