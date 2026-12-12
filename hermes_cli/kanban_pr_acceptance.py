@@ -407,8 +407,14 @@ def _accept_merged_without_required_checks(receipt: dict, repo: str, number: int
     return receipt
 
 
-def _evaluate_commit(repo: str, sha: str, required: set, profile_home: str | None) -> tuple[list, list]:
-    """Classify every required context on exactly ``sha``: (classifications, check receipts)."""
+def _evaluate_commit(repo: str, sha: str, required: set, profile_home: str | None,
+                     run_filter=None, run_confirm=None) -> tuple[list, list]:
+    """Classify every required context on exactly ``sha``: (classifications, check receipts).
+
+    ``run_filter`` is an identity filter: it keeps only the check runs it accepts, before the
+    newest-per-app pick, so a newer failed or unfinished run of the same identity still wins.
+    ``run_confirm`` is applied only to a selected check run that already classified as success;
+    a run it rejects counts as a failure."""
     pages = _api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100&filter=latest",
                  paginate=True, profile_home=profile_home)
     runs = [run for page in pages for run in page["check_runs"]]
@@ -420,6 +426,8 @@ def _evaluate_commit(repo: str, sha: str, required: set, profile_home: str | Non
     for context, app_id in sorted(required, key=str):
         matching = [r for r in runs if r["name"] == context and
                     (app_id in (None, -1) or r["app"]["id"] == app_id)]
+        if run_filter is not None:
+            matching = [r for r in matching if run_filter(r)]
         # A legacy status can satisfy an unpinned context, but never a check pinned to an app.
         legacy = [s for s in statuses if s["context"] == context] if app_id in (None, -1) else []
         selected = _newest_per_app(matching) + ([max(legacy, key=lambda s: s["id"])] if legacy else [])
@@ -430,6 +438,9 @@ def _evaluate_commit(repo: str, sha: str, required: set, profile_home: str | Non
             is_run = "conclusion" in check
             outcome = check.get("conclusion") if is_run else check["state"]
             classification = _classify(check, sha, outcome, is_run)
+            if (classification == "success" and is_run and run_confirm is not None
+                    and not run_confirm(check)):
+                classification = "failure"
             outcomes.append(classification)
             checks.append({"name": context, "id": check["id"],
                 "url": check.get("html_url") or check.get("target_url"),
@@ -482,7 +493,7 @@ def _landed_proof(repo: str, pull: dict, number: int, head: str, branch: str, re
 
 _BATCH_BRANCH = "mergify/merge-queue/"
 _BATCH_NUMBER = re.compile(r"^\s*-\s+number:\s+([1-9][0-9]*)\s*$", re.MULTILINE)
-_BATCH_SCAN_PAGES = 3  # newest 300 closed PRs on the base; a batch merges right after its PR
+_BATCH_SCAN_PAGES = 50  # safety cap (5000 PRs). Reaching it without passing the PR number is an error, not "no batch".
 
 
 def _is_queue_batch(pull: dict) -> bool:
@@ -492,16 +503,19 @@ def _is_queue_batch(pull: dict) -> bool:
 
 def _listed_batches(repo: str, number: int, landed: str, branch: str, known: set,
                     profile_home: str | None) -> list:
-    """Merged queue batches found by listing the base's recent closed PRs.
+    """Merged queue batches found by listing the base's closed PRs, newest created first.
 
     ``commits/{sha}/pulls`` is eventually consistent and can omit the batch, so the batch is also
-    looked up through the pulls list. A listed PR is a candidate only when the bot opened it from
-    a queue branch, it merged, its body records this PR number, and its merge commit descends
-    from ``landed``. Every guard in ``_batch_proof`` then applies to it unchanged."""
+    looked up through the pulls list. A queue batch is always created after the PR it carries, so
+    the scan walks down by PR number and stops once it passes ``number``; it never relies on a
+    fixed recency window. Running out of pages first raises rather than reporting "no batch".
+    A listed PR is a candidate only when the bot opened it from a queue branch, it merged, its
+    body records this PR number, and its merge commit descends from ``landed``. Every guard in
+    ``_batch_proof`` then applies to it unchanged."""
     found = []
     for page in range(1, _BATCH_SCAN_PAGES + 1):
         pulls = _api(f"repos/{repo}/pulls?state=closed&base={quote(branch, safe='')}"
-                     f"&sort=updated&direction=desc&per_page=100&page={page}", profile_home=profile_home)
+                     f"&sort=created&direction=desc&per_page=100&page={page}", profile_home=profile_home)
         for pull in pulls:
             tip = pull.get("merge_commit_sha")
             if (pull.get("number") in known or not _is_queue_batch(pull) or not pull.get("merged_at")
@@ -510,9 +524,9 @@ def _listed_batches(repo: str, number: int, landed: str, branch: str, known: set
                 continue
             if _contains(repo, landed, tip, profile_home):
                 found.append(pull)
-        if len(pulls) < 100:
-            break
-    return found
+        if len(pulls) < 100 or min(int(p.get("number") or 0) for p in pulls) < number:
+            return found
+    raise ValueError(f"queue batch scan for PR {number} passed {_BATCH_SCAN_PAGES} pages without reaching it")
 
 
 def _batch_proof(repo: str, number: int, landed: str, branch: str, required: set,
@@ -547,27 +561,32 @@ def _batch_proof(repo: str, number: int, landed: str, branch: str, required: set
         return {**fail, "detail": f"{where} does not record PR #{number}."}
     if not _contains(repo, landed, tip, profile_home) or not _contains(repo, tip, quote(branch, safe=""), profile_home):
         return {**fail, "detail": f"{where} tip {tip} does not contain {landed} on protected branch {branch}."}
-    outcomes, checks = _evaluate_commit(repo, tip, required, profile_home)
+    # Only the batch's own pull_request run counts. A later scheduled or push run of the same
+    # workflow on the tip (the tip becomes main's head) must neither mask nor replace it.
+    runs: dict = {}
+
+    def workflow_run(check: dict) -> dict:
+        match = re.fullmatch(rf"https://github\.com/{re.escape(repo)}/actions/runs/([0-9]+)/job/[0-9]+",
+                             check.get("html_url") or "")
+        if not match:
+            return {}
+        if match[1] not in runs:
+            runs[match[1]] = _api(f"repos/{repo}/actions/runs/{match[1]}", profile_home=profile_home)
+        return runs[match[1]]
+
+    def own_run(check: dict) -> bool:
+        run = workflow_run(check)
+        return (run.get("head_sha") == tip and run.get("head_branch") == ref
+                and run.get("event") == "pull_request")
+
+    outcomes, checks = _evaluate_commit(repo, tip, required, profile_home, run_filter=own_run,
+                                        run_confirm=lambda check: workflow_run(check).get("conclusion") == "success")
     result = {"sha": tip, "checks": checks, "batch_pr": batch.get("number"), "classification": _verdict(outcomes)}
     if result["classification"] != "success":
         return {**result, "detail": f"PR merged as {landed} inside {where} ({tip}), but its required checks are "
                                     f"{result['classification']} there."}
-    for context, app_id in sorted(required, key=str):
-        if not any(c["name"] == context and c["classification"] == "success" and
-                   _batch_run(repo, c.get("url"), tip, ref, profile_home) for c in checks):
-            return {**result, "classification": "stale",
-                    "detail": f"{where} tip {tip} has no {context!r} run from the batch's own workflow run."}
     return {**result, "detail": f"PR merged into {branch} as {landed}, inside {where} whose tip {tip} "
                                 "passed the required checks."}
-
-
-def _batch_run(repo: str, url: str | None, tip: str, ref: str, profile_home: str | None) -> bool:
-    match = re.fullmatch(rf"https://github\.com/{re.escape(repo)}/actions/runs/([0-9]+)/job/[0-9]+", url or "")
-    if not match:
-        return False
-    run = _api(f"repos/{repo}/actions/runs/{match[1]}", profile_home=profile_home)
-    return (run.get("head_sha") == tip and run.get("head_branch") == ref
-            and run.get("event") == "pull_request" and run.get("conclusion") == "success")
 
 
 def _classify(check: dict, sha: str, outcome: str | None, is_run: bool) -> str:
