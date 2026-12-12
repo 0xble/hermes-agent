@@ -443,6 +443,7 @@ class StoreHolder:
         are borrowed by whichever thread reads next; exclusive ownership is enforced by pool checkout."""
         conn = _connect_tracked_db(
             read_only_db_uri(self.db_path), tracking_path=self.db_path, uri=True,
+            factory=_readpool.ReadConnection,
             check_same_thread=False, timeout=timeout, isolation_level=None,
         )
         conn.row_factory = sqlite3.Row
@@ -636,6 +637,7 @@ class StoreHolder:
 
     def _return_read_conn(self, conn) -> None:
         """Give back a connection from :meth:`_checkout_read_conn` (an independent reader's lease)."""
+        _readpool.finish_statements(conn)  # An unfinished statement pins the WAL while idle.
         returned = False
         with self._read_conns_lock:
             if not self._read_conns_closed:
@@ -687,20 +689,7 @@ class StoreHolder:
         if conn is None:
             return
         self._read_budget.note_return()  # the lease ends here, before another thread can borrow the reader
-        returned = False
-        with self._read_conns_lock:
-            if not self._read_conns_closed:
-                try:
-                    self._read_pool.put_nowait(conn)
-                    returned = True
-                except queue.Full:
-                    pass
-        if returned:
-            self._read_budget.notify_slot_returned()
-        else:
-            # close() drained the pool (or queue.Full: unreachable while
-            # permits == maxsize, load-bearing if they drift): surplus.
-            self._close_read_conn(conn)
+        self._return_read_conn(conn)
 
     @contextmanager
     def _read_ctx_gen(self, *, reopen: bool = True, pooled_only: bool = False) -> Generator[Optional[sqlite3.Connection], None, None]:

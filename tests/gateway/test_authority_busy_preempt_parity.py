@@ -140,6 +140,18 @@ async def _queued_behind(tmp_path, monkeypatch, opener, message_id, *, publish_p
         turn = moved
     monkeypatch.setattr(runner, '_effective_busy_text_mode', lambda source: 'queue')
     monkeypatch.setattr(runner, '_handle_message_with_agent', lambda *a, **k: None)
+    # The row is readable from the worker thread's write before the loop runs the commit step that
+    # fires ``_on_commit`` (the preemption and the queued ack). Reading ``sent`` between the two sees
+    # no ack, so wait on the commit step itself.
+    committed = asyncio.Event()
+    admitted_step = authority._admitted
+
+    def commit_step(*args, **kwargs):
+        try:
+            return admitted_step(*args, **kwargs)
+        finally:
+            committed.set()
+    monkeypatch.setattr(authority, '_admitted', commit_step)
     if active_subagents:
         monkeypatch.setattr(runner, '_agent_has_active_subagents', lambda _agent: True)
     opener(runner, source, turn, agent)
@@ -163,7 +175,8 @@ async def _queued_behind(tmp_path, monkeypatch, opener, message_id, *, publish_p
         task = asyncio.ensure_future(runner._hm_admit_to_fifo(
             authority, event, source, runner._session_key_for_source(source), True,
         ))
-        await async_wait_until(lambda: _admitted(authority), timeout=10, what='the typed message admitted')
+        await async_wait_until(lambda: _admitted(authority) and committed.is_set(), timeout=10,
+                               what='the typed message admitted')
         if after_admit is not None:
             await after_admit(runner, source, turn, agent)
         elif publish_pending:

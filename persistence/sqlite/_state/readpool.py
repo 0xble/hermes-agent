@@ -7,6 +7,7 @@ import errno
 import logging
 import os
 import queue
+import sqlite3
 import threading
 import time
 import weakref
@@ -14,8 +15,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Iterator, Optional
 
 if TYPE_CHECKING:  # pragma: no cover
-    import sqlite3
-
     from persistence.sqlite._holder import StoreHolder
 
 # caplog tests pin the "hermes_state" logger name.
@@ -69,6 +68,57 @@ _FD_HEADROOM_RESERVE = 64
 _FD_USAGE_CACHE_SECONDS = 0.25
 
 _process_read_permits = threading.BoundedSemaphore(_READ_POOL_PROCESS_MAX)
+
+
+class ReadConnection(sqlite3.Connection):
+    """Read-only WAL connection that remembers the cursors it hands out.
+
+    A cursor that was fetched from but neither exhausted nor closed keeps its statement open, and an
+    open statement pins a WAL read mark: the checkpoint cannot pass it, so the WAL grows without bound
+    while the connection idles in the pool. Autocommit hides this (``in_transaction`` is False and
+    ``rollback()`` does not release it). Only ``Cursor.close()`` or ``Connection.close()`` does, so
+    the pool closes every cursor still open when a reader goes back to idle.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._open_cursors: weakref.WeakSet[sqlite3.Cursor] = weakref.WeakSet()
+
+    def cursor(self, *args, **kwargs):
+        cursor = super().cursor(*args, **kwargs)
+        self._open_cursors.add(cursor)
+        return cursor
+
+    def execute(self, *args, **kwargs):
+        # Connection.execute() builds its cursor in C and bypasses cursor(), so route it through here.
+        return self.cursor().execute(*args, **kwargs)
+
+    def executemany(self, *args, **kwargs):
+        return self.cursor().executemany(*args, **kwargs)
+
+    def executescript(self, *args, **kwargs):
+        return self.cursor().executescript(*args, **kwargs)
+
+    def finish_statements(self) -> int:
+        """Close every cursor still open on this connection; returns how many were."""
+        closed = 0
+        for cursor in list(self._open_cursors):
+            try:
+                cursor.close()
+            except sqlite3.Error:
+                logger.debug("closing a leaked read cursor failed", exc_info=True)
+            else:
+                closed += 1
+        self._open_cursors.clear()
+        return closed
+
+
+def finish_statements(conn) -> None:
+    """Release any WAL read mark a returned reader still pins; no-op for other connection types."""
+    finish = getattr(conn, "finish_statements", None)
+    if finish is not None:
+        finish()
+
 
 # Process-wide generation counter + Condition for overflow readers: incremented whenever ANY
 # holder on ANY path returns a pooled read connection, releases a permit, or closes. Coupling
@@ -452,6 +502,13 @@ def checkout_loop_reader(db: "StoreHolder"):
 
 
 def return_loop_reader(db: "StoreHolder") -> None:
+    # The last return finishes its cursors BEFORE publishing depth zero: close() treats zero as "idle"
+    # and may close the connection, which would make Cursor.close() fail and leave a statement pinned.
+    with db._read_conns_lock:
+        last = db._loop_reader_depth <= 1
+        conn = db._loop_reader
+    if last:
+        finish_statements(conn)
     with db._read_conns_lock:
         db._loop_reader_depth -= 1
     close_loop_reader_if_closed(db)
