@@ -14,6 +14,7 @@ from tests.waiting import async_wait_until
 pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")
 
 RELAY = "session-relay"
+CORR1, CORR2, CORR3 = (f"rt-{n:016x}" for n in (0x1111, 0x2222, 0x3333))
 TOPIC = {"platform": "telegram", "chat_type": "dm", "chat_id": "42", "thread_id": "7"}
 
 
@@ -95,8 +96,8 @@ async def test_relay_note_opens_a_sessionless_topic_without_posting_into_it(topi
     key = runner.session_store._generate_session_key(source)
     assert runner.session_store.lookup_by_session_key(key) is None
 
-    result = await asyncio.to_thread(_inject, relay, "[inter-session note id=r1 from x · fyi · not from Brian]\nhi",
-                                     correlation_id="r1")
+    result = await asyncio.to_thread(_inject, relay, "[inter-session note id=rt-0123456789abcdef from x · fyi · not from Brian]\nhi",
+                                     correlation_id=CORR1)
     assert result.accepted and result.reason == "adopted" and result.admission_id
     entry = runner.session_store.lookup_by_session_key(key)
     assert entry is not None and result.session_id == entry.session_id and result.session_key == key
@@ -118,9 +119,9 @@ async def test_relay_note_opens_a_sessionless_topic_without_posting_into_it(topi
 @pytest.mark.asyncio
 async def test_a_second_relay_note_joins_the_woken_topic(topic_gateway):
     runner, _adapter, authority, relay, _desk, source, _sent, turns = topic_gateway
-    first = await asyncio.to_thread(_inject, relay, "first", correlation_id="r1")
+    first = await asyncio.to_thread(_inject, relay, "first", correlation_id=CORR1)
     await async_wait_until(lambda: len(turns) == 1, timeout=20, what="first note")
-    second = await asyncio.to_thread(_inject, relay, "second", correlation_id="r2")
+    second = await asyncio.to_thread(_inject, relay, "second", correlation_id=CORR2)
     assert second.accepted and second.session_id == first.session_id
     await async_wait_until(lambda: len(turns) == 2, timeout=20, what="second note")
     assert [event.text for event in turns] == ["first", "second"]
@@ -131,7 +132,7 @@ async def test_a_human_turn_after_the_wake_keeps_its_own_proof(topic_gateway):
     from gateway.platforms.event import MessageEvent
     from gateway.session_automation import committed_route_envelope
     runner, adapter, authority, relay, _desk, source, _sent, turns = topic_gateway
-    await asyncio.to_thread(_inject, relay, "note", correlation_id="r1")
+    await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
     await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the note")
     entry = runner.session_store.lookup_by_session_key(runner.session_store._generate_session_key(source))
     assert committed_route_envelope(authority, entry) is None
@@ -140,7 +141,7 @@ async def test_a_human_turn_after_the_wake_keeps_its_own_proof(topic_gateway):
     envelope = committed_route_envelope(authority, entry)
     assert envelope is not None and "provenance" in envelope and "automation" not in envelope
     # Now the topic has a committed human turn: the next note takes the ordinary keyed lane.
-    result = await asyncio.to_thread(_inject, relay, "after", correlation_id="r3")
+    result = await asyncio.to_thread(_inject, relay, "after", correlation_id=CORR3)
     assert result.accepted
     await async_wait_until(lambda: len(turns) == 3, timeout=20, what="the later note")
 
@@ -154,7 +155,7 @@ async def test_a_human_turn_after_the_wake_keeps_its_own_proof(topic_gateway):
 ])
 async def test_other_origins_stay_refused(topic_gateway, origin):
     runner, _adapter, authority, relay, _desk, _source, sent, turns = topic_gateway
-    result = await asyncio.to_thread(_inject, relay, "x", origin=origin, correlation_id="r1")
+    result = await asyncio.to_thread(_inject, relay, "x", origin=origin, correlation_id=CORR1)
     assert not result.accepted
     assert turns == [] and sent == []
 
@@ -179,12 +180,12 @@ async def test_relay_topic_wake_needs_an_admission_handle(topic_gateway):
 async def test_a_keyed_note_after_the_wake_reaches_the_woken_session(topic_gateway):
     """After the wake, relay resolves the topic to the new session and the plugin injects by key."""
     runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
-    first = await asyncio.to_thread(_inject, relay, "first", correlation_id="r1")
+    first = await asyncio.to_thread(_inject, relay, "first", correlation_id=CORR1)
     await async_wait_until(lambda: len(turns) == 1, timeout=20, what="first note")
 
     def keyed():
         return relay.inject_message("keyed", session_key=first.session_key, await_dispatch=True,
-                                    correlation_id="r2").result(timeout=20)
+                                    correlation_id=CORR2).result(timeout=20)
     result = await asyncio.to_thread(keyed)
     assert result.accepted and result.session_id == first.session_id
     await async_wait_until(lambda: len(turns) == 2, timeout=20, what="keyed note")
@@ -218,7 +219,7 @@ async def test_a_human_message_committing_mid_wake_wins_the_topic(topic_gateway,
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(authority, "admit_automation", human_first)
-    result = await asyncio.to_thread(_inject, relay, "note", correlation_id="r1")
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
     assert result.accepted
     await async_wait_until(lambda: len(turns) == 2, timeout=20, what="the note's turn")
     assert [event.text for event in turns] == ["human", "note"]
@@ -233,8 +234,8 @@ async def test_a_human_message_committing_mid_wake_wins_the_topic(topic_gateway,
 async def test_simultaneous_wakes_share_one_session(topic_gateway):
     runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
     first, second = await asyncio.gather(
-        asyncio.to_thread(_inject, relay, "one", correlation_id="r1"),
-        asyncio.to_thread(_inject, relay, "two", correlation_id="r2"))
+        asyncio.to_thread(_inject, relay, "one", correlation_id=CORR1),
+        asyncio.to_thread(_inject, relay, "two", correlation_id=CORR2))
     assert first.accepted and second.accepted and first.session_id == second.session_id
     assert _session_count(authority) == 1
     await async_wait_until(lambda: len(turns) == 2, timeout=20, what="both notes")
@@ -245,8 +246,8 @@ async def test_simultaneous_wakes_share_one_session(topic_gateway):
 @pytest.mark.asyncio
 async def test_a_retried_wake_is_admitted_once(topic_gateway):
     runner, _adapter, authority, relay, _desk, source, _sent, turns = topic_gateway
-    first = await asyncio.to_thread(_inject, relay, "note", correlation_id="r1")
-    again = await asyncio.to_thread(_inject, relay, "note", correlation_id="r1")
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    again = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
     assert first.accepted and again.accepted and first.admission_id == again.admission_id
     await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the note")
     assert len(_rows(authority, authority.logical_owner(first.session_id))) == 1
@@ -262,7 +263,7 @@ async def test_a_declined_wake_settles_and_leaves_no_usable_route(topic_gateway,
         raise RuntimeStoreError(reason)
 
     monkeypatch.setattr(authority, "admit_automation", refuse)
-    result = await asyncio.to_thread(_inject, relay, "note", correlation_id="r1")
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
     assert not result.accepted and result.settled and result.reason == reason
     assert runner.session_store.lookup_by_session_key(_topic_key(runner, source)) is None
     assert _session_count(authority) == 0 and not authority.sessions
@@ -281,7 +282,7 @@ async def test_a_decline_after_the_route_was_touched_keeps_it(topic_gateway, mon
         raise RuntimeStoreError("queue_full")
 
     monkeypatch.setattr(authority, "admit_automation", touch_then_refuse)
-    result = await asyncio.to_thread(_inject, relay, "note", correlation_id="r1")
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
     assert not result.accepted and result.reason == "queue_full"
     assert runner.session_store.lookup_by_session_key(_topic_key(runner, source)) is not None
 
@@ -291,7 +292,7 @@ async def test_an_older_session_keeps_its_existing_route(topic_gateway):
     runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
     old = await runner.async_session_store.get_or_create_session(source)
     authority.db.append_message(old.session_id, "user", "an older turn, before the ledger")
-    result = await asyncio.to_thread(_inject, relay, "note", correlation_id="r1")
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
     entry = runner.session_store.lookup_by_session_key(_topic_key(runner, source))
     assert entry.session_id == old.session_id and _session_count(authority) == 1
     # The note reaches the topic's existing session on the ordinary keyed lane, not a relay envelope.
@@ -303,8 +304,44 @@ async def test_an_older_session_keeps_its_existing_route(topic_gateway):
     assert not [item for item in sent if item[3] == 0]
 
 
+def _relay_rows(authority, session_id):
+    return [row for row in _rows(authority, authority.logical_owner(session_id))
+            if row["payload"]["native_text_v1"].get("automation", {}).get("relay_topic")]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("correlation_id", [None, "", "has space", "-leading", "x" * 201])
+@pytest.mark.parametrize("path", ["origin", "keyed"])
+async def test_a_later_non_relay_admission_ends_the_relay_lane(topic_gateway, path):
+    """An old relay wake followed by a newer non-relay admission (no provenance) no longer owns the topic."""
+    from copy import deepcopy
+    from gateway.session_relay_topic import TopicRoute, classify
+    from hermes_state_runtime import admit_session_input
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    first = await asyncio.to_thread(_inject, relay, "first", correlation_id=CORR1)
+    await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the wake")
+    owner = authority.logical_owner(first.session_id)
+    newer = deepcopy(_rows(authority, owner)[0]["payload"])
+    envelope = newer["native_text_v1"]
+    envelope["automation"] = {"identity": "older-producer", "owner": owner}  # no relay_topic, no provenance
+    await asyncio.to_thread(
+        admit_session_input, authority.db, epoch=authority.epoch, principal_id="automation:" + first.session_key,
+        session_id=owner, request_id="older-producer", payload=newer)
+    entry = runner.session_store.lookup_by_session_key(_topic_key(runner, source))
+    assert await asyncio.to_thread(classify, authority, entry) is TopicRoute.EXISTING
+
+    def later():
+        if path == "origin":
+            return _inject(relay, "later", correlation_id=CORR2)
+        return relay.inject_message("later", session_key=first.session_key, await_dispatch=True,
+                                    correlation_id=CORR2).result(timeout=20)
+    result = await asyncio.to_thread(later)
+    assert result.accepted and result.session_id == first.session_id and _session_count(authority) == 1
+    assert len(_relay_rows(authority, first.session_id)) == 1  # the later note did not take the relay lane
+    assert not [item for item in sent if item[3] == 0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("correlation_id", [None, "", "r1", "not-a-relay-request", "rt-ABCDEF0123456789", "rt-0123456789abcde", "rt-0123456789abcdef0", "has space"])
 async def test_a_wake_needs_a_valid_correlation_id(topic_gateway, correlation_id):
     runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
     result = await asyncio.to_thread(_inject, relay, "note", correlation_id=correlation_id)
@@ -320,7 +357,7 @@ async def test_a_woken_topic_revalidates_after_restore(topic_gateway):
     from gateway.session_envelope import restore_native_source
     from gateway.session_relay_topic import check_source
     runner, adapter, authority, relay, _desk, source, _sent, turns = topic_gateway
-    first = await asyncio.to_thread(_inject, relay, "note", correlation_id="r1")
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
     await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the note")
     entry = runner.session_store.lookup_by_session_key(_topic_key(runner, source))
     payload = _rows(authority, authority.logical_owner(first.session_id))[0]["payload"]

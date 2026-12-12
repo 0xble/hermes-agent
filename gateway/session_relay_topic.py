@@ -11,10 +11,10 @@ from gateway.session_authorities import active_authority
 from hermes_state_runtime import RuntimeStoreError
 
 PRODUCER = 'session-relay'
-# Relay's own request-id shape. The correlation ID is the wake's idempotency identity, so a missing
-# or free-form one must never reach it: an uncorrelated retry would admit the note twice.
-_CORRELATION = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,199}')
-
+# Relay's own request-id shape (`rt-` + 16 lowercase hex, relay/internal/route newCorr). The
+# correlation ID is the wake's idempotency identity, so a missing or free-form one must never reach
+# it: an uncorrelated retry would admit the note twice.
+_CORRELATION = re.compile(r'rt-[0-9a-f]{16}')
 
 
 class TopicRoute(Enum):
@@ -72,10 +72,11 @@ def classify(authority, entry):
     if committed_route_envelope(authority, entry) is not None:
         return TopicRoute.HUMAN
     owner = authority.logical_owner(entry.session_id)
-    if latest_session_admission(authority.db, session_id=owner, accept=_is_relay_topic) is not None:
-        return TopicRoute.WAKE
-    if latest_session_admission(authority.db, session_id=owner, accept=lambda payload: True) is not None:
-        return TopicRoute.EXISTING
+    # The newest admission decides: a relay wake that a later non-relay admission (without
+    # connector provenance) followed no longer owns the topic.
+    newest = latest_session_admission(authority.db, session_id=owner, accept=lambda payload: True)
+    if newest is not None:
+        return TopicRoute.WAKE if _is_relay_topic(newest['payload']) else TopicRoute.EXISTING
     row = authority.db.get_session(entry.session_id) or {}
     return TopicRoute.EXISTING if row.get('message_count') else TopicRoute.EMPTY
 
@@ -84,7 +85,7 @@ def _is_relay_topic(payload):
     return ((payload.get('native_text_v1') or {}).get('automation') or {}).get('relay_topic') is True
 
 
-def _human_first(owner):
+def human_first(owner):
     """Write-transaction guard: any admission on the topic that is not a relay wake (a human turn
     that committed after the wake looked at the topic) wins it. The note then takes the keyed lane
     instead of a relay-topic envelope."""
@@ -178,7 +179,7 @@ async def _admit(runner, authority, adapter, source, key, entry, content, plugin
     owner = await run_store_call(authority.logical_owner, entry.session_id)
     try:
         receipt = await authority.admit_automation(adapter, event, identity, relay_topic=True,
-                                                   authorize_write=_human_first(owner))
+                                                   authorize_write=human_first(owner))
     except (RuntimeStoreError, AdmissionStorageBusy) as exc:
         if getattr(exc, 'field', None) == 'human_first':
             return await _keyed_lane(runner, key, content, plugin_home, entry)

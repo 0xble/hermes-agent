@@ -451,6 +451,27 @@ class GatewayPluginInjectionMixin:
                 and await run_store_call(session_relay_topic.classify, authority, entry)
                 in session_relay_topic.WAKEABLE)
 
+    async def _admit_automation_lane(self, authority, adapter, event, identity, source, session_key,
+                                     session_id, plugin_id, authorize) -> Any:
+        """Admit on the relay topic lane only while no non-relay admission has landed on the topic.
+        The guard runs in the admission's write transaction, so a human turn that commits between the
+        lane check and the write takes the ordinary lane instead."""
+        from gateway import session_relay_topic
+        from gateway.session_store_async import run_store_call
+        from hermes_state_runtime import RuntimeStoreError
+        lane = await self._relay_topic_lane(authority, source, session_key, plugin_id)
+        if not lane or authorize is not None:
+            return await authority.admit_automation(adapter, event, identity, authorize_write=authorize,
+                                                    relay_topic=lane)
+        owner = await run_store_call(authority.logical_owner, session_id)
+        try:
+            return await authority.admit_automation(
+                adapter, event, identity, authorize_write=session_relay_topic.human_first(owner), relay_topic=True)
+        except RuntimeStoreError as exc:
+            if exc.field != "human_first":
+                raise
+        return await authority.admit_automation(adapter, event, identity)
+
     async def _admit_plugin_injection(
         self, adapter, source: SessionSource, *, session_key: str, session_id: str, content: str,
         plugin_id: str, pinned: bool = False,
@@ -506,9 +527,9 @@ class GatewayPluginInjectionMixin:
             inserted.append(True)
 
         try:
-            receipt = await authority.admit_automation(
-                adapter, event, identity, authorize_write=authorize_reaction if reaction else None,
-                relay_topic=await self._relay_topic_lane(authority, source, session_key, plugin_id))
+            receipt = await self._admit_automation_lane(
+                authority, adapter, event, identity, source, session_key, session_id, plugin_id,
+                authorize_reaction if reaction else None)
             if reaction and not inserted:
                 if delivery is not None:
                     delivery.finish(False, "duplicate")
