@@ -264,6 +264,8 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     cron_remove = cron_subparsers.add_parser(
         "remove", aliases=["rm", "delete"], help="Remove a scheduled job")
     cron_remove.add_argument("job_id", help="Job ID to remove")
+    _flag(cron_remove, "--allow-referenced", dest="allow_referenced",
+        help="Remove even when another enabled job's prompt still names this job; refused otherwise.")
 
     # cron status
     cron_subparsers.add_parser("status", help="Check if cron scheduler is running")

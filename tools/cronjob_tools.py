@@ -34,6 +34,7 @@ from cron.jobs import (
     get_job,
     is_job_runnable,
     list_jobs,
+    load_jobs,
     mark_job_run,
     parse_schedule,
     pause_job,
@@ -852,6 +853,11 @@ def _action_list(a: dict[str, Any]) -> str:
 
 def _action_remove(job: dict[str, Any], a: dict[str, Any]) -> str:
     job_id = job["id"]
+    if not a["allow_referenced"]:
+        from cron.job_references import removal_refusal
+        refusal = removal_refusal(job, load_jobs())
+        if refusal:
+            return tool_error(refusal, success=False)
     run_result = {}
     if not remove_job(job_id, run_result=run_result):
         return tool_error(f"Failed to remove job '{job_id}'", success=False)
@@ -1235,6 +1241,7 @@ def cronjob(
     hard_wall_timeout_seconds: Optional[float] = None,
     max_catch_up_lateness_seconds: Optional[float | str] = None,
     allow_shrink: bool = False,
+    allow_referenced: bool = False,
     user_delivery_reason: Optional[str] = None,
     timezone: Optional[str] = None,
     grace_minutes: Optional[int | str] = None) -> str:
@@ -1314,6 +1321,10 @@ CRONJOB_SCHEMA = {
             "user_delivery_reason": {
                 "type": "string",
                 "description": "Create/update, no_agent jobs only. No agent screens a no_agent job's stdout, so it may post to a chat (origin, telegram, slack, all, ...) only with this: why every unsilenced run is notable to the person who receives it. Omit for monitors that serve your own work: no_agent jobs default to deliver='local'."
+            },
+            "allow_referenced": {
+                "type": "boolean",
+                "description": "Remove only. Remove refuses a job whose id or backticked name appears in the prompt of another enabled job, because that prompt would point at nothing. Set true ONLY when the dangling reference is intended."
             },
             "allow_shrink": {
                 "type": "boolean",
@@ -1430,7 +1441,7 @@ def check_cronjob_requirements() -> bool:
 _HANDLER_FORWARDED_ARGS = (
     "job_id", "prompt", "schedule", "name", "repeat", "deliver", "failure_deliver", "keep_pinned_lane", "priority", "skill", "skills", "reason",
     "script", "context_from", "continuity", "enabled_toolsets", "workdir", "no_agent", "attach_to_session",
-    "paused_reason", "pinned", "allow_shrink", "user_delivery_reason",
+    "paused_reason", "pinned", "allow_shrink", "allow_referenced", "user_delivery_reason",
     "max_catch_up_lateness_seconds", "timezone", "grace_minutes", "catch_up", "wrap_response")
 
 
