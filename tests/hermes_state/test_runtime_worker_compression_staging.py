@@ -1,4 +1,4 @@
-"""A compaction handoff larger than one worker receipt still lands atomically, and a refusal is loud but not sticky."""
+"""A compaction handoff larger than one worker receipt still lands atomically, and a refusal is sticky like any mandatory write."""
 import json
 import os
 
@@ -43,15 +43,16 @@ def test_rotation_over_the_entry_limit_publishes_the_whole_child(worker):
     assert _stage_keys(db) == []
 
 
-def test_a_single_row_the_owner_cannot_take_is_refused_without_poisoning_the_store(worker):
+def test_a_single_row_the_owner_cannot_take_is_refused_and_latches_the_failure(worker):
     db, store = worker
     store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
     with pytest.raises(OutboxCapacityError):
         store.archive_and_compact('owned', _rows(1, OVER_ENTRY_LIMIT + 200_000), tail_count=0, model_config_patch=None)
-    assert store.failure is None and store.journal['pending'] == []
+    # Mandatory like the receipt it belongs to: a caller that swallows the error still sees it at flush.
+    assert store.failure == 'outbox_full' and store.journal['pending'] == []
     assert [m['content'] for m in db.get_messages_as_conversation('owned')] == ['old']
-    store.append_messages_batch('owned', [{'role': 'user', 'content': 'next turn'}])
-    assert db.get_messages_as_conversation('owned')[-1]['content'] == 'next turn'
+    with pytest.raises(Exception, match='outbox_full'):
+        store.append_messages_batch('owned', [{'role': 'user', 'content': 'next turn'}])
 
 
 def test_a_missing_staged_chunk_is_refused_and_the_transcript_is_untouched(worker):

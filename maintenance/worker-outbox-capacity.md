@@ -173,8 +173,8 @@ archive or publish receipt carries a `staged` reference and empty lists. The own
 the chunks and deletes them inside that receipt's transaction, so the compaction stays one
 atomic write. A missing chunk is `invalid_params` and leaves the transcript untouched. Chunks
 are `state_meta` rows keyed by execution id and are dropped when the execution ends. A single
-row over the limit is still refused with `outbox_full` before anything is published, without
-latching the store. Optional prunes (`best_effort`) are not staged, so they keep their
+row over the limit is still refused with `outbox_full` before anything is published, and
+latches the store like any mandatory capacity rejection. Optional prunes (`best_effort`) are not staged, so they keep their
 keep-the-original refusal.
 
 Contract tests: `tests/hermes_state/test_runtime_worker_compression_staging.py`. RED on the

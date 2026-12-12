@@ -274,7 +274,8 @@ def _stage_key(conn, sid, token, field, index):
 def drop_staged(conn, execution_id):
     """Chunks a compaction staged but never consumed (it failed or the worker died) end with the execution."""
     prefix = STAGE_PREFIX + execution_id + '/'
-    conn.execute('DELETE FROM state_meta WHERE substr(key,1,?)=?', (len(prefix), prefix))
+    # A key-range scan, so the primary-key index serves it ('0' is the character after '/').
+    conn.execute('DELETE FROM state_meta WHERE key >= ? AND key < ?', (prefix, prefix[:-1] + '0'))
 
 
 def _stage_token(value):

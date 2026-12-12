@@ -74,9 +74,10 @@ class RuntimeSessionCompressionMixin:
 
         Each chunk is its own small receipt, so none can exceed the entry limit. They are inert until the
         archive/publish receipt that names them commits, and that handler consumes them in its own
-        transaction: the compaction stays one atomic write. A chunk is not a mandatory write, so a refused
-        one (a single row over the limit) raises before anything is published or journaled, leaving the
-        transcript and the store as they were. The caller's split-failure path then reports it.
+        transaction: the compaction stays one atomic write. A chunk is as mandatory as the receipt it
+        belongs to, so a refused one (a single row over the limit) raises and latches ``outbox_full``
+        like any other mandatory capacity rejection, before anything is published, so the failure
+        stays visible to flush and finish even if the caller swallows the exception.
         """
         from hermes_state_worker_compression import STAGEABLE_FIELDS
         if _encoded_size(payload) <= STAGE_OVER_BYTES:
@@ -89,8 +90,7 @@ class RuntimeSessionCompressionMixin:
                 continue
             chunks = _stage_chunks(rows)
             for index, chunk in enumerate(chunks):
-                self._apply('compression.stage', dict(token=token, field=field, index=index, rows=chunk),
-                            best_effort=True)
+                self._apply('compression.stage', dict(token=token, field=field, index=index, rows=chunk))
             staged[field] = len(chunks)
             out[field] = []
         out['staged'] = {'token': token, 'fields': staged}
