@@ -407,6 +407,7 @@ class ModelSwitchResult:
     error_message: str = ""
     warning_message: str = ""
     listing_miss: bool = False  # the provider listing was read and lacks new_model (soft-accepted)
+    listed: Optional[tuple[str, ...]] = None  # with listing_miss: the ids that same read returned
     rejected: bool = False  # validation ran and the provider refused new_model (not: could not check)
     # Window plans only: the Large-model warning (display only, never a confirm). Empty for every other
     # account and model, so their switch output is unchanged.
@@ -1103,17 +1104,23 @@ def _aggregator_catalog_match(new_model: str, catalog: list) -> str | None:
 
 
 def _config_declares_model(
-    new_model: str, target_provider: str, base_url: str, user_providers, custom_providers) -> bool:
+    new_model: str, target_provider: str, base_url: str, user_providers, custom_providers,
+    *, include_discovered: bool = True) -> bool:
     """Accept a model declared in ``providers:``/``custom_providers:`` that the remote /v1/models
-    omits (cloud/aliased models). Custom entries match by slug alias or by base_url."""
+    omits (cloud/aliased models). Custom entries match by slug alias or by base_url.
+    ``include_discovered=False`` ignores a catalog Hermes itself cached from an earlier listing:
+    it is not the user's declaration, and the endpoint may have dropped the model since."""
     if user_providers:
         from hermes_cli.config import is_provider_enabled
         cfg = user_providers.get(target_provider)
-        if cfg is not None and is_provider_enabled(cfg) and new_model in _declared_model_ids(cfg.get("models", {})):
+        if (cfg is not None and is_provider_enabled(cfg) and new_model in _declared_model_ids(cfg.get("models", {}))
+                and (include_discovered or not _entry_models_discovered(cfg))):
             return True
     for entry in _custom_entries(custom_providers):
         if (target_provider.lower() in _entry_aliases(entry) or entry.get("base_url", "") == base_url) and (
-            new_model == entry.get("model", "") or new_model in _declared_model_ids(entry.get("models", {}))
+            new_model == entry.get("model", "") or (
+                new_model in _declared_model_ids(entry.get("models", {}))
+                and (include_discovered or not _entry_models_discovered(entry)))
         ):
             return True
     return False
@@ -1153,18 +1160,19 @@ def _apply_direct_alias_endpoint(st: _Switch, da: DirectAlias) -> None:
             resolved_key = ""
         st.api_key = resolved_key or (st.api_key if same_host else "") or "no-key-required"
 
-    # providers.ollama refinement: pick up the configured key only for the configured native
-    # root; drop key and provider-level headers for any other origin. Skipped when the alias
-    # declared its own credential (explicit api_key/key_env outranks a provider-level config key).
-    if not alias_key and st.target_provider.strip().lower() == "ollama":
+    # providers.ollama refinement: its headers (and, when the alias declared no credential of its own,
+    # its key) belong to the configured native root only; any other origin drops them and the placeholder
+    # key. An explicit alias api_key/key_env outranks a provider-level config key either way.
+    if st.target_provider.strip().lower() == "ollama":
         ollama_cfg, ollama_cfg_base = _ollama_configured_base()
         if ollama_cfg_base and _same_ollama_native_root(st.base_url, ollama_cfg_base):
-            configured_key = _entry_configured_key(ollama_cfg, lambda n: os.environ.get(n, "").strip())
+            configured_key = None if alias_key else _entry_configured_key(ollama_cfg, _scoped_key_env)
             if configured_key:
                 st.api_key = configured_key
         else:
-            # Different origin, or no configured root to safely associate the headers with.
-            st.validation_headers, st.suppress_ollama_headers, st.api_key = {}, True, "no-key-required"
+            st.validation_headers, st.suppress_ollama_headers = {}, True
+            if not alias_key:
+                st.api_key = "no-key-required"
     st.api_key = st.api_key or "no-key-required"
     st.api_mode = ""  # clear so determine_api_mode re-detects from URL
 
@@ -1679,14 +1687,14 @@ def _validate_switch(st: _Switch) -> Optional[ModelSwitchResult]:
         validation = {"accepted": False, "persist": False, "recognized": False, "unchecked": True,
                       "message": f"Could not validate `{st.new_model}`: {e}"}
 
-    declared = lambda: _config_declares_model(
-        st.new_model, st.target_provider, st.base_url, st.user_providers, st.custom_providers)
+    declared = lambda **kw: _config_declares_model(
+        st.new_model, st.target_provider, st.base_url, st.user_providers, st.custom_providers, **kw)
     if not validation.get("accepted"):
         if not declared():
             return st.fail(validation.get("message", "Invalid model"), rejected=not validation.get("unchecked"),
                            new_model=st.new_model, target_provider=st.target_provider, provider_label=st.provider_label)
         validation = {"accepted": True, "persist": True, "recognized": False, "message": validation.get("message", "")}
-    elif validation.get("listing_miss") and declared():
+    elif validation.get("listing_miss") and declared(include_discovered=False):
         validation = {**validation, "listing_miss": False}
     st.validation = validation
     return None
@@ -1780,6 +1788,7 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
         provider_changed=st.provider_changed, api_key=st.api_key, base_url=st.base_url, api_mode=st.api_mode,
         request_overrides=dict(request_overrides or {}), warning_message=" | ".join(warnings) if warnings else "",
         listing_miss=bool(st.validation.get("listing_miss")),
+        listed=tuple(st.validation["listed"]) if st.validation.get("listed") is not None else None,
         usage_notice=usage_notice, provider_label=st.provider_label, resolved_via_alias=st.resolved_alias, capabilities=capabilities,
         runtime_capabilities={
             k: v for k, v in runtime_capabilities.items() if isinstance(k, str) and isinstance(v, bool)},

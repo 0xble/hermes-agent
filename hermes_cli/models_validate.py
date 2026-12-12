@@ -48,13 +48,18 @@ def _soft_accept(message: Optional[str]) -> dict[str, Any]:
     return _verdict(True, True, False, message)
 
 
-def _listing_miss(message: str) -> dict[str, Any]:
+def _listing_miss(message: str, listed=None) -> dict[str, Any]:
     """Soft-accept a name the provider's own listing or catalog was read and does not contain.
 
     Interactive ``/model`` keeps the warning-only behavior. Agent callers that cannot see the
-    warning (``telegram_topic``) refuse on ``listing_miss`` instead of storing a typo.
+    warning (``telegram_topic``) refuse on ``listing_miss`` instead of storing a typo. ``listed`` is
+    what that very read returned, so a caller naming what the provider serves never repeats the
+    lookup without this request's headers and mode.
     """
-    return {**_soft_accept(message), "listing_miss": True}
+    verdict = {**_soft_accept(message), "listing_miss": True}
+    if listed is not None:
+        verdict["listed"] = [str(m.get("id") if isinstance(m, dict) else m) for m in listed]
+    return verdict
 
 
 # ── Catalog matching ─────────────────────────────────────────────────────
@@ -366,7 +371,8 @@ def _validate_ollama_native(req: _Request) -> Optional[dict[str, Any]]:
     return _listing_miss(
         f"Note: `{req.requested}` was not found in this Ollama endpoint's `/api/tags` model listing."
         f"{empty_hint} It may still work if the server supports hidden or aliased models."
-        f"{match.suggestion_text}"
+        f"{match.suggestion_text}",
+        models,
     )
 
 
@@ -391,7 +397,7 @@ def _validate_custom(req: _Request) -> dict[str, Any]:
         if probe.get("used_fallback"):
             message += (f"\n  Endpoint verification succeeded after trying `{probe.get('resolved_base_url')}`. "
                         "Consider saving that as your base URL.")
-        return _listing_miss(message)
+        return _listing_miss(message, api_models)
 
     # Many OpenAI-compatible and Anthropic-compatible proxies (DashScope coding plan, Cline,
     # MiniMax) never implement GET /models; /chat/completions works fine. Rejecting the switch
@@ -509,7 +515,8 @@ def _validate_static_catalog(req: _Request) -> Optional[dict[str, Any]]:
     return _listing_miss(
         f"Note: `{req.requested}` was not found in the {label} model listing. "
         "It may still work if your account has access to a newer or hidden model ID."
-        f"{match.suggestion_text}"
+        f"{match.suggestion_text}",
+        catalog,
     )
 
 
@@ -524,7 +531,8 @@ def _validate_minimax(req: _Request) -> Optional[dict[str, Any]]:
         f"Note: `{req.requested}` was not found in the MiniMax catalog."
         f"{match.suggestion_text}"
         "\n  MiniMax does not expose a /models endpoint, so Hermes cannot verify the model name."
-        "\n  The model may still work if it exists on the server."
+        "\n  The model may still work if it exists on the server.",
+        catalog,
     )
 
 
@@ -543,7 +551,8 @@ def _validate_anthropic(req: _Request) -> Optional[dict[str, Any]]:
     return match.verdict(req) or _listing_miss(
         f"Note: `{req.requested}` was not found in Anthropic's /v1/models listing. "
         f"It may still work if you have early-access or snapshot IDs."
-        f"{match.suggestion_text}"
+        f"{match.suggestion_text}",
+        models,
     )
 
 
@@ -566,7 +575,8 @@ def _validate_anthropic_messages(req: _Request) -> dict[str, Any]:
     return match.verdict(req) or _listing_miss(
         f"Note: `{req.requested}` is not named in this endpoint's model listing (it may still serve it "
         f"under an alias).{match.suggestion_text}"
-        "\n  The model name has been accepted without verification."
+        "\n  The model name has been accepted without verification.",
+        models,
     )
 
 
@@ -706,7 +716,8 @@ def _validate_bedrock(req: _Request) -> Optional[dict[str, Any]]:
         return _listing_miss(
             f"Note: `{req.requested}` was not found in Bedrock model discovery for {region}. "
             f"It may still work with custom inference profiles or cross-account access."
-            f"{match.suggestion_text}"
+            f"{match.suggestion_text}",
+            sorted(discovered_ids),
         )
     except Exception:
         return None
@@ -730,7 +741,7 @@ def _validate_external_process(req: _Request) -> Optional[dict[str, Any]]:
         return _accept()
     return match.verdict(req) or _listing_miss(
         f"Note: `{req.requested}` is not declared by {profile.display_name or profile.name}."
-        f"{match.suggestion_text}\n  The model may still work if the local client accepts it.")
+        f"{match.suggestion_text}\n  The model may still work if the local client accepts it.", catalog)
 
 
 def _validate_catalog_fallback(req: _Request) -> dict[str, Any]:

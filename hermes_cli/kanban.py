@@ -642,7 +642,7 @@ def _cmd_pin_check(args: argparse.Namespace) -> int:
         return 0
     print(f"Checked {report.checked} pinned card(s): {len(report.stale)} stale, {report.unverified} unverified")
     for pin in report.stale:
-        print(f"  {pin.task_id}  {pin.provider}:{pin.model}  serves: {', '.join(pin.serves[:8]) or '(unlisted)'}")
+        print(f"  {pin.task_id}  {pin.provider}:{pin.model}  serves: {', '.join((pin.serves or ())[:8]) or '(unlisted)'}")
     return 0
 
 

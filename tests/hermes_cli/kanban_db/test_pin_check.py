@@ -794,7 +794,7 @@ def test_a_definitive_miss_is_not_lost_to_the_slow_diagnostic_listing(conn, monk
     started = time.monotonic()
     try:
         res = kpc.resolve_pin("ghost", "fake", assignee="a")
-        assert res.status == "unresolved" and res.serves == ()
+        assert res.status == "unresolved" and res.serves is None
         assert time.monotonic() - started < 3
     finally:
         stall.set()
@@ -857,3 +857,123 @@ def test_an_alias_with_an_unregistered_provider_label_is_checked_at_its_own_endp
     assert kpc.resolve_pin("@loose", None, assignee="a").status == "ok"
     res = kpc.resolve_pin("@gone", None, assignee="a")
     assert res.status == "unresolved" and "p-only" in res.serves
+
+
+# ── review rework 7 ─────────────────────────────────────────────────────────────────────────────
+
+def _switch_alias(board, alias: str, session_port: int):
+    """Switch to ``alias`` the way the assignee's worker would: its profile's scope, config and aliases."""
+    from hermes_cli import kanban_pin_check as kpc, model_switch
+    from hermes_cli.config import load_config_readonly
+
+    with kpc._profile_scope(str(board / "profiles" / "a")):
+        config = load_config_readonly() or {}
+        return model_switch.switch_model(
+            alias, "fake", "m-good", f"http://127.0.0.1:{session_port}/v1", "session-key",
+            user_providers=config.get("providers"), custom_providers=config.get("custom_providers"),
+            alias_config=dict(config))
+
+
+def test_provider_ollama_headers_never_follow_an_alias_to_a_foreign_origin(board, listing_port, recording_port):
+    port, seen = recording_port
+    _write_config(board, listing_port, (
+        f"  ollama:\n    base_url: http://127.0.0.1:{listing_port}\n    extra_headers:\n      X-Tenant-Secret: s3cret\n"
+        f"model_aliases:\n  oll:\n    model: p-only\n    provider: ollama\n    api_key: alias-key\n"
+        f"    base_url: http://127.0.0.1:{port}/v1\n"))
+    _switch_alias(board, "oll", listing_port)
+    assert seen and all("x-tenant-secret" not in headers for headers in seen)
+    assert all(headers.get("authorization") in (None, "Bearer alias-key") for headers in seen)
+
+
+def test_an_ollama_alias_key_is_read_from_the_assignees_secrets_not_the_launch_process(
+        board, listing_port, recording_port, monkeypatch):
+    port, _ = recording_port
+    monkeypatch.setenv("PIN_OLLAMA_KEY", "launch-key")
+    (board / "profiles" / "a" / ".env").write_text("PIN_OLLAMA_KEY=profile-key\n")
+    _write_config(board, listing_port, (
+        f"  ollama:\n    base_url: http://127.0.0.1:{port}\n    key_env: PIN_OLLAMA_KEY\n"
+        f"model_aliases:\n  oll:\n    model: p-only\n    provider: ollama\n    base_url: http://127.0.0.1:{port}/v1\n"))
+    result = _switch_alias(board, "oll", port)
+    assert result.api_key == "profile-key", (result.api_key, result.error_message)
+
+
+def test_a_url_alias_with_a_registered_provider_label_is_checked_at_its_own_endpoint(
+        board, listing_port, profile_port):
+    """The worker launches a URL-bearing alias as ``custom`` on its URL, whatever its label names."""
+    from hermes_cli import kanban_pin_check as kpc
+
+    mine = board / "profiles" / "a" / "config.yaml"
+    mine.write_text(mine.read_text() + (
+        f"model_aliases:\n  proxied:\n    model: p-only\n    provider: openai-codex\n"
+        f"    base_url: http://127.0.0.1:{profile_port}/v1\n"))
+    assert kpc.resolve_pin("@proxied", None, assignee="a").status == "ok"
+
+
+def test_a_configured_custom_endpoint_never_replaces_an_alias_endpoint(
+        board, listing_port, profile_port, monkeypatch):
+    from hermes_cli import kanban_pin_check as kpc
+
+    monkeypatch.setenv("CUSTOM_BASE_URL", f"http://127.0.0.1:{listing_port}/v1")
+    mine = board / "profiles" / "a" / "config.yaml"
+    mine.write_text(mine.read_text() + (
+        f"model_aliases:\n  loose:\n    model: p-only\n    provider: my-gpu-box\n"
+        f"    base_url: http://127.0.0.1:{profile_port}/v1\n"))
+    assert kpc.resolve_pin("@loose", None, assignee="a").status == "ok"
+
+
+def test_a_stale_discovery_cache_does_not_hide_a_live_listing_miss(board, listing_port):
+    from hermes_cli import kanban_pin_check as kpc
+
+    cache = "    models:\n      ghost: {}\n    models_discovered: true\n"
+    _write_config(board, listing_port, "")
+    for home in (board, board / "profiles" / "a"):
+        (home / "config.yaml").write_text((home / "config.yaml").read_text() + "")
+    text = (board / "config.yaml").read_text().replace(
+        "    api_mode: chat_completions\n", "    api_mode: chat_completions\n" + cache)
+    for home in (board, board / "profiles" / "a"):
+        (home / "config.yaml").write_text(text)
+    res = kpc.resolve_pin("ghost", "fake", assignee="a")
+    assert res.status == "unresolved" and "m-good" in res.serves
+
+
+def test_a_model_the_user_declared_still_outranks_a_listing_that_lacks_it(board, listing_port):
+    from hermes_cli import kanban_pin_check as kpc
+
+    text = (board / "config.yaml").read_text().replace(
+        "    api_mode: chat_completions\n", "    api_mode: chat_completions\n    models:\n      - ghost\n")
+    for home in (board, board / "profiles" / "a"):
+        (home / "config.yaml").write_text(text)
+    assert kpc.resolve_pin("ghost", "fake", assignee="a").status != "unresolved"
+
+
+class _Gated(_Listing):
+    def do_GET(self):
+        if self.headers.get("X-Tenant") != "t":
+            self.send_response(403)
+            self.end_headers()
+            return
+        super().do_GET()
+
+
+def test_the_refusal_names_what_the_validation_read_not_a_second_unauthenticated_lookup(board):
+    from hermes_cli import kanban_pin_check as kpc
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Gated)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        port = server.server_address[1]
+        _write_config(board, port, "    extra_headers:\n      X-Tenant: t\n")
+        res = kpc.resolve_pin("ghost", "fake", assignee="a")
+        assert res.status == "unresolved" and "m-good" in res.serves
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_listing_that_cannot_be_read_is_not_reported_as_empty(board, monkeypatch):
+    from hermes_cli import kanban_pin_check as kpc
+
+    monkeypatch.setattr(kpc, "_listing", lambda result: None)
+    res = kpc.resolve_pin("ghost", "fake", assignee="a")
+    assert res.status == "unresolved"
+    assert "could not be read" in res.refusal("ghost") and "no listed models" not in res.refusal("ghost")

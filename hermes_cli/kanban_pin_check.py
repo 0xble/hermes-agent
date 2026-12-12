@@ -46,17 +46,23 @@ _SOFT_MISS_PROVIDERS = frozenset({"bedrock"})
 Status = Literal["ok", "unresolved", "unverified"]
 
 
+def _served_text(serves: Optional[tuple[str, ...]]) -> str:
+    if serves is None:
+        return "its listing could not be read"
+    return ", ".join(serves[:_LISTED_MODELS]) or "no listed models"
+
+
 @dataclass(frozen=True)
 class Resolution:
     status: Status
     provider: str = ""
     detail: str = ""
-    serves: tuple[str, ...] = ()
+    serves: Optional[tuple[str, ...]] = ()  # None: the provider's listing could not be read
     stored: str = ""  # the pin as the card stores it (a bare alias name becomes ``@name``)
     probe: Any = field(default=None, repr=False, compare=False)  # the switch result to list from, refusals only
 
     def refusal(self, model: str) -> str:
-        served = ", ".join(self.serves[:_LISTED_MODELS]) or "no listed models"
+        served = _served_text(self.serves)
         return (f"provider {self.provider or '(default)'} does not resolve model {model}"
                 f" (it serves: {served}). {self.detail}").strip()
 
@@ -68,13 +74,13 @@ class StalePin:
     model: str
     provider: str
     detail: str
-    serves: tuple[str, ...] = ()
+    serves: Optional[tuple[str, ...]] = ()
     assignee: str = ""  # with provider_override: the card state the check was made against
     provider_override: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {"task_id": self.task_id, "title": self.title, "model": self.model,
-                "provider": self.provider, "detail": self.detail, "serves": list(self.serves)}
+                "provider": self.provider, "detail": self.detail, "serves": list(self.serves or ())}
 
 
 @dataclass
@@ -100,10 +106,14 @@ def settings(config: Mapping[str, Any] | None) -> dict[str, Any]:
             "notify_command": str(raw.get("notify_command") or "").strip()}
 
 
-def _listing(result: Any) -> tuple[str, ...]:
-    """What the provider does serve, best effort and bounded: its ``/models`` or its catalog."""
+def _listing(result: Any) -> Optional[tuple[str, ...]]:
+    """What the provider does serve, best effort and bounded. The ids the validation itself read win:
+    they came with this request's headers and mode. Only without them is the listing asked for again.
+    None: it could not be read (an empty tuple is a listing that is empty)."""
     from hermes_cli import models
 
+    if getattr(result, "listed", None) is not None:
+        return tuple(result.listed)
     try:
         if result.base_url:
             probed = models.probe_api_models(result.api_key, result.base_url, timeout=3.0)
@@ -112,16 +122,18 @@ def _listing(result: Any) -> tuple[str, ...]:
             ids = models.provider_model_ids(result.target_provider) or []
     except Exception:  # best effort: the refusal stands without the listing
         logger.debug("pin check: listing unavailable", exc_info=True)
-        return ()
+        return None
     return tuple(str(m.get("id") if isinstance(m, Mapping) else m) for m in ids)
 
 
 def _refusal(provider: str, detail: str, result: Any) -> Resolution:
     """The refusal is decided; what the provider serves is fetched afterwards, off its critical path."""
-    return Resolution("unresolved", provider, detail, probe=result)
+    return Resolution("unresolved", provider, detail, serves=None, probe=result)
 
 
 def _switch(model: str, provider: str, config: Mapping[str, Any], *, endpoint: tuple[str, str] = ("", "")) -> Resolution:
+    """``endpoint`` (url, key): a URL-bearing alias, which the worker launches as bare ``custom`` on that
+    URL and key. The destination is the alias's own, so it is the session the switch starts from."""
     from hermes_cli import model_switch
     from hermes_cli.model_alias_runtime import resolve_default_route
     from hermes_cli.providers import resolve_provider_full
@@ -135,9 +147,9 @@ def _switch(model: str, provider: str, config: Mapping[str, Any], *, endpoint: t
     launch = provider or (base.provider if resolve_provider_full(base.provider, users, customs) else "")
     # ``alias_config``: aliases come from this profile's snapshot, never the process-global table a
     # live /model switch resolves against.
-    # ``endpoint``: a URL-bearing alias launches as bare ``custom`` on its own URL and credential.
+    current = ("custom", endpoint[0], endpoint[1]) if endpoint[0] else (base.provider, base.base_url, "")
     result = model_switch.switch_model(
-        model, base.provider, base.model, endpoint[0] or base.base_url, endpoint[1], explicit_provider=launch,
+        model, current[0], base.model, current[1], current[2], explicit_provider=launch,
         user_providers=users, custom_providers=customs, alias_config=dict(config))
     target = provider or result.target_provider or base.provider
     soft = (result.target_provider or target) in _SOFT_MISS_PROVIDERS
@@ -183,12 +195,6 @@ def _profile_scope(home: Optional[str]):
         yield
 
 
-def _is_provider(label: str, config: Mapping[str, Any]) -> bool:
-    from hermes_cli.providers import resolve_provider_full
-
-    return resolve_provider_full(label, config.get("providers"), config.get("custom_providers")) is not None
-
-
 def _alias_resolution(stored: str, config: Mapping[str, Any]) -> Resolution:
     """A card pinned to ``@alias`` runs the alias's live route, or blocks when the config dropped it."""
     from hermes_cli.model_alias_runtime import alias_names, resolve_model_alias, unknown_alias_message
@@ -203,13 +209,12 @@ def _alias_resolution(stored: str, config: Mapping[str, Any]) -> Resolution:
     # own endpoint: two aliases may serve one model id at different hosts, and a lookup by id would
     # pick the first. (``route.provider`` is the normalized form, ``custom`` for a URL-bearing alias.)
     declared = _load_direct_aliases(config).get(key)
-    if declared is not None and declared.base_url and not _is_provider(declared.provider, config):
-        # The label is only descriptive: the worker runs the alias's model on its own URL.
+    if declared is not None and declared.base_url:
+        # Whatever label it carries, the worker runs the alias's model as ``custom`` on its own URL.
         res = _switch(declared.model, "custom", config,
                       endpoint=(declared.base_url, direct_alias_api_key(declared)))
     else:
-        label = declared.provider if declared is not None and declared.base_url else route.provider
-        res = _switch(key, label, config)
+        res = _switch(key, route.provider, config)
     if res.status == "unresolved":
         res = dataclasses.replace(
             res, detail=f"Alias {stored} points at {route.model} on {route.provider or 'the default provider'}. "
@@ -293,7 +298,7 @@ def resolve_pin(model: str, provider: Optional[str] = None, *, assignee: Optiona
 # ── sweep ───────────────────────────────────────────────────────────────────────────────────────
 
 def _comment_body(pin: StalePin) -> str:
-    served = ", ".join(pin.serves[:_LISTED_MODELS]) or "no listed models"
+    served = _served_text(pin.serves)
     return (f"Stale model pin: {pin.model} no longer resolves on provider {pin.provider}. "
             f"It serves: {served}. {pin.detail}".strip() + "\n\n"
             f"A worker launched with this pin will likely fail with terminal_provider. Clear or change it: "
@@ -362,7 +367,7 @@ def _report(conn: sqlite3.Connection, pin: StalePin, command: str) -> None:
         if not _recorded(conn, pin, "pin_stale"):
             kb.add_comment(conn, pin.task_id, AUTHOR, _comment_body(pin))
             kb._append_event(conn, pin.task_id, "pin_stale",
-                             {**marker, "serves": list(pin.serves[:_LISTED_MODELS])})
+                             {**marker, "serves": list((pin.serves or ())[:_LISTED_MODELS])})
         if command and not _recorded(conn, pin, "pin_notified") and not _claim_live(conn, pin):
             claim = conn.execute(
                 "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'pin_notify_claim', ?, ?)",
