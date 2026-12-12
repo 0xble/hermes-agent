@@ -200,7 +200,13 @@ def notices(board, tmp_path):
     config = (board / "config.yaml").read_text()
     (board / "config.yaml").write_text(
         config + f"kanban:\n  pin_check:\n    notify_command: '{sys.executable} {script}'\n")
-    return lambda: [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+    class Notices:
+        command = f"{sys.executable} {script}"
+
+        def __call__(self) -> list[dict]:
+            return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    return Notices()
 
 
 def test_sweep_reports_a_stale_pin_once_with_a_comment_and_one_notice(conn, notices):
@@ -426,3 +432,48 @@ def test_switch_flags_only_a_provider_refusal_as_rejected(monkeypatch, verdict, 
                                        explicit_provider="fake",
                                        user_providers={"fake": {"base_url": "http://127.0.0.1:9/v1"}})
     assert not result.success and result.rejected is rejected
+
+
+def test_a_card_whose_pin_changed_since_the_check_is_not_reported(conn, notices):
+    from hermes_cli import kanban_pin_check as kpc
+
+    tid = kb.create_task(conn, title="stale", assignee="a")
+    _force_pin(conn, tid, "gpt-5.3-codex", "fake")
+    stale = kpc.StalePin(tid, "stale", "gpt-5.3-codex", "fake", "", ("m-good",))
+    _force_pin(conn, tid, "m-good", "fake")  # fixed by hand while the sweep was checking providers
+    kpc._report(conn, stale, notices.command)
+    assert kb.list_comments(conn, tid) == [] and notices() == []
+
+
+def test_the_report_is_decided_inside_its_write_transaction(conn, monkeypatch):
+    """Two sweeps that both read "not reported yet" before either wrote must not both comment."""
+    from hermes_cli import kanban_pin_check as kpc
+
+    tid = kb.create_task(conn, title="stale", assignee="a")
+    _force_pin(conn, tid, "gpt-5.3-codex", "fake")
+    stale = kpc.StalePin(tid, "stale", "gpt-5.3-codex", "fake", "", ())
+    real = kpc._recorded
+    reads = []
+
+    def racing(c, pin, kind):
+        reads.append(c.in_transaction)
+        if len(reads) == 1 and not c.in_transaction:
+            return False  # the other sweep had not written yet when this one looked
+        return real(c, pin, kind)
+
+    kpc._report(conn, stale, "")
+    monkeypatch.setattr(kpc, "_recorded", racing)
+    kpc._report(conn, stale, "")
+    assert len(kb.list_comments(conn, tid)) == 1
+
+
+def test_a_slow_config_read_never_delays_the_dispatch_hook(conn, monkeypatch):
+    import time
+    from hermes_cli import config, kanban_pin_check as kpc
+
+    release = threading.Event()
+    monkeypatch.setattr(config, "load_config_readonly", lambda *a, **k: release.wait(10) or {})
+    began = time.monotonic()
+    kpc.maybe_sweep(conn)
+    assert time.monotonic() - began < 2
+    release.set()

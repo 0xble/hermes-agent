@@ -234,8 +234,13 @@ def _report(conn: sqlite3.Connection, pin: StalePin, command: str) -> None:
     from hermes_cli import kanban_db as kb
 
     marker = {"model": pin.model, "provider": pin.provider}
-    if not _recorded(conn, pin, "pin_stale"):
-        with kb.write_txn(conn):
+    with kb.write_txn(conn):
+        # Decided under the write lock: a concurrent sweep, or a hand fix made while the provider
+        # was being checked, must neither double-report nor report a pin the card no longer holds.
+        row = conn.execute("SELECT model_override, status FROM tasks WHERE id = ?", (pin.task_id,)).fetchone()
+        if row is None or row["model_override"] != pin.model or row["status"] in ("done", "archived"):
+            return
+        if not _recorded(conn, pin, "pin_stale"):
             kb.add_comment(conn, pin.task_id, AUTHOR, _comment_body(pin))
             kb._append_event(conn, pin.task_id, "pin_stale",
                              {**marker, "serves": list(pin.serves[:_LISTED_MODELS])})
@@ -274,16 +279,24 @@ def sweep(conn: sqlite3.Connection, *, post: bool = True,
 
 
 _last_sweep: dict[str, float] = {}
+_interval: dict[str, int] = {}
 _running: set[str] = set()
 _lock = threading.Lock()
 
 
 def _sweep_on_own_connection(db: str) -> None:
     from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli.config import load_config_readonly
 
     try:
+        config = load_config_readonly() or {}
+        cfg = settings(config)
+        with _lock:
+            _interval[db] = cfg["interval_seconds"]
+        if not cfg["enabled"]:
+            return
         with kbc.connect_closing(Path(db)) as conn:
-            sweep(conn)
+            sweep(conn, config=config)
     except Exception:  # health: allow BLE001 -- a sweep is advisory and must never break dispatch
         logger.warning("kanban pin check sweep failed", exc_info=True)
     finally:
@@ -294,18 +307,14 @@ def _sweep_on_own_connection(db: str) -> None:
 def maybe_sweep(conn: sqlite3.Connection) -> None:
     """Dispatch hook: start :func:`sweep` on its own thread and connection, at most once per
     ``kanban.pin_check.interval_seconds`` per board and never overlapping itself. The caller does not
-    wait: provider checks and the owner notice run off the dispatch path."""
-    from hermes_cli.config import load_config_readonly
-
-    cfg = settings(load_config_readonly() or {})
-    if not cfg["enabled"]:
-        return
+    wait: the config read, provider checks and the owner notice all run off the dispatch path. The
+    cadence uses the interval the last sweep read from config (the default before the first)."""
     db = next((r["file"] for r in conn.execute("PRAGMA database_list") if r["name"] == "main"), "")
     if not db:
         return
     now = time.monotonic()
     with _lock:
-        if db in _running or now - _last_sweep.get(db, -1e12) < cfg["interval_seconds"]:
+        if db in _running or now - _last_sweep.get(db, -1e12) < _interval.get(db, DEFAULT_INTERVAL_SECONDS):
             return
         _last_sweep[db] = now
         _running.add(db)
