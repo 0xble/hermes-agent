@@ -27,3 +27,20 @@ def test_clear_routing_active_turn_is_a_compare_and_swap(backend, scope_a):
     assert json.loads(routing.load_routing_entry("k", routing_scope="/a")) == {
         "session_id": "s", "active_turn_token": None, "active_turn_started_at": None}
     assert routing.clear_routing_active_turn("missing", "t1", routing_scope="/a") is False
+
+
+def test_unbind_session_peer_fences_all_routing_scopes(backend, scope_a):
+    store = backend.open(scope_a)
+    routing = store.routing
+    routing.record_session_peer("s", source="telegram", session_key="k")
+    routing.upsert_routing_entry("k", json.dumps({"session_id": "s"}), routing_scope="/a")
+    routing.upsert_routing_entry("k", json.dumps({"session_id": "other"}), routing_scope="/b")
+    assert routing.unbind_session_peer("k", "s") is False
+    assert store.sessions.get("s").session_key == "k"
+    assert routing.load_routing_entry("k", routing_scope="/a") is not None
+    routing.upsert_routing_entry("k", json.dumps({"session_id": "s"}), routing_scope="/b")
+    assert routing.unbind_session_peer("k", "s") is True
+    assert store.sessions.get("s").session_key is None
+    for scope in ("/a", "/b"):
+        assert routing.load_routing_entry("k", routing_scope=scope) is None
+    assert routing.unbind_session_peer("k", "s") is True

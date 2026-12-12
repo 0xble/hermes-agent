@@ -52,7 +52,7 @@ def test_judge_cannot_settle_over_a_newer_loop(hermes_home, monkeypatch, verdict
         saved.append(loops.load_loop(manager.session_id))
         return verdict, "old judgment", False, None, False
 
-    monkeypatch.setattr(goals, "judge_goal", judge)
+    monkeypatch.setattr("hermes_cli.goals.judge_goal", judge)
     decision = manager.complete_tick("The prior deployment is healthy")
     after = loops.load_loop(manager.session_id)
     winner = saved[0]
@@ -90,7 +90,7 @@ def test_superseded_tick_cleanup_enforces_winners_run_cap(hermes_home, monkeypat
         saved.append(loops.load_loop(manager.session_id))
         return verdict, "obsolete judgment", False, None, False
 
-    monkeypatch.setattr(goals, "judge_goal", judge)
+    monkeypatch.setattr("hermes_cli.goals.judge_goal", judge)
     result = manager.complete_tick("The old deployment report")
     after = loops.load_loop(manager.session_id)
     assert result["error_code"] == "state_changed"
@@ -116,7 +116,7 @@ def test_superseded_tick_cleanup_enforces_winners_run_cap_after_judge_exception(
         loops.LoopManager(manager.session_id).revise(reason="One check is enough", times=1)
         raise RuntimeError("judge transport failed")
 
-    monkeypatch.setattr(goals, "judge_goal", judge)
+    monkeypatch.setattr("hermes_cli.goals.judge_goal", judge)
     result = manager.complete_tick("The old deployment report")
     assert result["error_code"] == "state_changed"
     assert result["message"] == ""
@@ -286,7 +286,7 @@ def test_conflict_cleanup_cannot_release_another_claim(hermes_home, monkeypatch,
         monkeypatch.setattr(db, "_execute_write", change_at_cleanup)
         return "done", "obsolete verdict", False, None, False
 
-    monkeypatch.setattr(goals, "judge_goal", judge)
+    monkeypatch.setattr("hermes_cli.goals.judge_goal", judge)
     result = manager.complete_tick("old answer")
     assert result["stopped"] is False
     assert result["message"] == ""
@@ -418,7 +418,7 @@ def test_same_manager_controls_cannot_mutate_the_settled_claim(hermes_home, monk
         saved.append(loops.load_loop(manager.session_id).to_json())
         return verdict, "old judgment", False, None, False
 
-    monkeypatch.setattr(goals, "judge_goal", judge)
+    monkeypatch.setattr("hermes_cli.goals.judge_goal", judge)
     result = manager.complete_tick("old answer")
     assert result["stopped"] is False
     assert result["error_code"] == "state_changed"
@@ -445,7 +445,7 @@ def test_settlement_follows_compression_onto_the_child_holding_the_same_claim(he
         calls.append(manager.session_id)
         return verdict, "deployment healthy", False, None, False
 
-    monkeypatch.setattr(goals, "judge_goal", judge)
+    monkeypatch.setattr("hermes_cli.goals.judge_goal", judge)
     decision = manager.complete_tick("The deployment is healthy")
     child = loops.load_loop("loop-child")
     assert calls == ["loop-parent", "loop-child"]

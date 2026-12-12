@@ -262,6 +262,19 @@ class SQLiteRoutingRepository:
             holder = self._store.holder()
             holder._execute_write(_do)
 
+    def unbind_session_peer(self, session_key: str, expected_session_id: str) -> bool:
+        def _do(conn):
+            rows = conn.execute("SELECT entry_json FROM gateway_routing WHERE session_key = ?",
+                                (session_key,)).fetchall()
+            if any(json.loads(row[0]).get("session_id") != expected_session_id for row in rows):
+                return False
+            conn.execute("DELETE FROM gateway_routing WHERE session_key = ?", (session_key,))
+            conn.execute("UPDATE sessions SET session_key = NULL WHERE id = ? AND session_key = ?",
+                         (expected_session_id, session_key))
+            return True
+        with translated():
+            return bool(self._store.holder()._execute_write(_do, skip_result=False))
+
     def record_session_peer(
         self, session_id: str, *, source: str, user_id: str | None = None, session_key: str | None = None,
         chat_id: str | None = None, chat_type: str | None = None, thread_id: str | None = None,

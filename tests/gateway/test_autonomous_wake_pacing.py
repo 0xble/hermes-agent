@@ -441,7 +441,7 @@ def _fan_in_runner(*, window=300.0, last_turn_age=10.0, get_session=None):
     runner._running = True
     runner.adapters = {Platform.TELEGRAM: adapter}
     sessions = SimpleNamespace(get=AsyncMock(side_effect=get_session, return_value=SimpleNamespace(
-        ended_at=None, end_reason=None, model_config={}, source="telegram",
+        ended_at=None, end_reason=None, model_config={}, source="telegram", created_source="telegram",
     )))
     store = SimpleNamespace(aio=SimpleNamespace(sessions=sessions))
     runner.session_store = cast(
@@ -762,7 +762,7 @@ async def test_held_completions_never_mix_across_a_new_session_boundary(hermes_h
     async def _get_session(session_id):
         closed = session_id == "old"
         return SimpleNamespace(ended_at=1.0 if closed else None, end_reason="new_session" if closed else None,
-                               model_config={}, source="telegram")
+                               model_config={}, source="telegram", created_source="telegram")
 
     runner, adapter = _fan_in_runner(window=0.4, last_turn_age=0.0, get_session=_get_session)
     old = {**_completion("proc_old", started_at=1.0), "parent_session_id": "old", "output": "OLD-SECRET\n"}

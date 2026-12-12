@@ -1764,16 +1764,16 @@ class SessionStore(
 
     def unbind_session(self, session_key: str, expected_session_id: str) -> bool:
         """Remove 1 routing identity without deleting its session or other routes."""
+        self._ensure_loaded()
         with self._lock:
-            self._ensure_loaded_locked()
             entry = self._entries.get(session_key)
             if entry is None:
                 return True
             if entry.session_id != expected_session_id:
                 return False
-            self._entries.pop(session_key)
-            self._save()
-            return True
+            self._drop_routes_locked([session_key])
+            save = self._routing_save_locked()
+        return self._persist_routing_data(*save)
 
     def remove_by_session_id(self, session_id: str) -> int:
         """Drop every routing entry pointing at *session_id* (hard delete) and persist the drop.

@@ -1683,7 +1683,8 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
             adapter = self._delivery_adapter_for(source)
             await self._run_agent_finalize_streaming_tts(turn_ctx, adapter)
             # A queued successor already supplies a fresh turn; drain it before considering recovery.
-            pending_event, pending = await self._run_agent_drain_pending(result, adapter, source, session_key)
+            pending_event, pending = await self._run_agent_drain_pending(
+                result, adapter, source, session_key, run_generation=turn_ctx.run_generation)
             from gateway.run_turn_silence_recovery import apply_terminal_reply_metadata, silence_recovery_due
             apply_terminal_reply_metadata(turn_ctx, response, result)
             if pending_event or pending:

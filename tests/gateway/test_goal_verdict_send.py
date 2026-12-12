@@ -213,11 +213,11 @@ async def test_user_turn_revives_blocked_goal_before_gateway_run(hermes_home, mo
     from tests.gateway.test_duplicate_user_message import _bootstrap, _event
 
     runner = _bootstrap(monkeypatch, tmp_path)
-    event = _event()
     entry = runner.session_store.get_or_create_session.return_value
     adapter = _RecordingAdapter()
-    runner.adapters[event.source.platform] = adapter
     _blocked_goal(entry.session_id)
+    event = _event()
+    runner.adapters[event.source.platform] = adapter
     before = GoalManager(entry.session_id).state
     observed = []
     loop_cleanup = AsyncMock()

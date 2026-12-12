@@ -52,15 +52,15 @@ async def test_gateway_turn_evaluates_empty_success_and_releases_loop(hermes_hom
     from tests.gateway.test_goal_verdict_send import _RecordingAdapter
 
     runner = _bootstrap(monkeypatch, tmp_path)
-    event = _event()
     entry = runner.session_store.get_or_create_session.return_value
     adapter = _RecordingAdapter()
-    runner.adapters[event.source.platform] = adapter
     manager = goals.GoalManager(entry.session_id)
     manager.set("Verify the result")
     loop = loops.LoopManager(entry.session_id)
     loop.set("Check the deployment", interval_seconds=300, until="deployment healthy")
     assert loop.fire_tick()
+    event = _event()
+    runner.adapters[event.source.platform] = adapter
     # Only the stamped wake settles a tick this process claimed; carry that identity.
     from hermes_cli.session_controls import loop_wake_metadata
     event.metadata = {**(event.metadata or {}), **loop_wake_metadata(entry.session_id, loop.state)}
