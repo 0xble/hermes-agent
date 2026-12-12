@@ -4473,11 +4473,24 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         guard = interrupt_event or asyncio.Event()
         self._active_sessions[session_key] = guard
         task = asyncio.create_task(self._process_message_background(event, session_key))
+        with contextlib.suppress(AttributeError):
+            task._hermes_event = event  # known before the task first runs, for its starter
         if not self._track_session_task(session_key, task):
             self._session_tasks.pop(session_key, None)
             self._release_session_guard(session_key, guard=guard)
             return False
         return True
+
+    def _idle_session_command_task(self, event: MessageEvent) -> Optional["asyncio.Task"]:
+        """The still-running session task that ``event`` started when it is an idle /stop, /new or
+        /reset (an accepted event of one of those commands), else None."""
+        from hermes_cli.commands import is_interrupt_then_dispatch
+        if event._gateway_accepted is not True or not is_interrupt_then_dispatch(event.get_command()):
+            return None
+        task = self._session_tasks.get(self._event_session_key(event))
+        if task is not None and getattr(task, "_hermes_event", None) is event and not task.done():
+            return task
+        return None
 
     def _track_session_task(self, session_key: str, task: Any) -> bool:
         """Record ``task`` as the session owner and track it for shutdown; False when

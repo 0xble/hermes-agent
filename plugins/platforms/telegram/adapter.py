@@ -3690,11 +3690,27 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         try:
             await apply_root_dm_topic_transfer(self, event)
             await super().handle_message(event)
+            await self._settle_session_reset_command(event)
         finally:
             # The base adapter marks queued/held/duplicate events accepted only after handoff;
             # a preparation failure before that leaves the update claim retryable.
             if getattr(event, "_gateway_accepted", False):
                 self._accept_update()
+
+    async def _settle_session_reset_command(self, event: MessageEvent) -> None:
+        """Hold the chat's update lane until an idle /stop, /new or /reset has run its route fence.
+
+        An idle command is handed to a background session task, so ``handle_message`` returns before
+        the runner fences the route. The chat's next update (same lane) would then capture its route
+        epoch first and be cancelled by that fence. Waiting for the command's own task restores
+        arrival order. The wait ends only when that task does, so no timeout can release the lane
+        ahead of the fence; ``_POLLING_ERROR_TASK_STUCK_TIMEOUT`` is the existing bound on a slow
+        handler and caps a wedged command. A busy command already ran inline, and other chats'
+        lanes are unaffected.
+        """
+        task = self._idle_session_command_task(event)
+        if task is not None:
+            await asyncio.wait({task}, timeout=_POLLING_ERROR_TASK_STUCK_TIMEOUT)
 
     async def _process_message_background(self, event: MessageEvent, session_key: str) -> None:
         # Label this turn's Bot API calls for the daily call counter (chat_budget.py). Bound here,
