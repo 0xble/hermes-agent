@@ -84,3 +84,21 @@ def test_pending_cap_is_not_narrowed_by_the_kept_units(backend, scope_a, clock):
     # CONTRACT: the pending cap counts and deletes kept units too: the oldest pending row goes.
     assert coord.get_delegation(delegation_id=units[0]) is None
     assert all(coord.get_delegation(delegation_id=did) is not None for did in units[1:])
+
+
+@pytest.mark.parametrize("state", [SubagentState.CLAIMED, SubagentState.RUNNING, SubagentState.RESUMABLE])
+def test_automatic_resume_resolves_and_retains_earlier_units(backend, scope_a, clock, state):
+    coord = backend.open(scope_a).coordination
+    old = _delivered(coord, "old")
+    live = _delivered(coord, "live")
+    for sid in ("second", "first"):
+        _child(coord, sid, "live", state=state, auto_promised=state != SubagentState.RUNNING,
+               prior_unit_ids=["old"], delegation_id="call")
+    clock[0] += DELEGATION_RETENTION_SECONDS + 1
+    coord.prune_delegation_ledger()
+    assert coord.get_delegation(delegation_id=old) is not None
+    if state != SubagentState.RUNNING:
+        assert coord.get_delegation(delegation_id=live) is not None
+    for key in ("old", "live", "call", "first", "absent"):
+        rows = coord.list_subagents_for_delegation(delegation_id=key)
+        assert [row.subagent_id for row in rows] == {"first": ["first"], "absent": []}.get(key, ["first", "second"])

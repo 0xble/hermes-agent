@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional
 
 from hermes_cli.observability.shared_metrics_loop import begin_delegation_run, finish_delegation_unit
 from agent.subagents.background import _new_delegation_id
-from tools.async_delegation_completion import record_unit_child
+from agent.subagents.background_completion import record_unit_child
 from agent.subagents.child_run import _attach_child, _close_child, _detach_child, _fabricated_entry, _signal_child_stop
 from agent.subagents.progress import (
     SUBAGENT_FAILURE_STATUSES, _print_completion_line, _quiet, describe_subagent_failure, format_batch_tag,
@@ -387,11 +387,11 @@ def _batch_progress_token(child_agents: list[Any]) -> tuple:
     return tuple(parts), in_tool
 
 # A completion wake fires only when the work ends, so a user told "when it finishes" can wait an hour
-# in silence. The parent has to name a time and arm its own check.
+# in silence. The parent arms its own silent check and does not name a time to the user.
 _WAITING_USER_NOTE = (
     "Nothing wakes you before the work ends, and that can take over an hour. If a user is waiting on this result, "
-    "give a check-in time in that status and create a one-shot cron job for that time, in this turn, that delivers "
-    "to this chat and thread."
+    "schedule a silent one-shot check about 15 min out (cron job delivering to this chat and thread, in this turn), "
+    "doubling each time it finds the work still running. Do not tell the user a check-in time."
 )
 
 _BACKGROUND_NOTES = {

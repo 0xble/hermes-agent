@@ -49,11 +49,14 @@ _CANCEL_STATES = (SubagentState.SUPERSEDED, SubagentState.STOPPED)
 OWED_SQL = "json_extract(record_json, '$.auto_promised') AND json_extract(record_json, '$.auto_gave_up') IS NULL"
 # The one marker of a debt the parent cleared: ``auto_promised`` false, set in the same write as the cancel.
 CANCEL_DEBT = "'$.auto_promised', json('false')"
-# The ledger prune keeps the unit row a waiting child reports on: a silent unit is 'delivered', the first kind the
-# count cap deletes, and the child's give-up failure is routed through that row.
+# Protect promised or claimed units and prior ids while automatic recovery can still run.
 KEEP_WAITING_UNITS_SQL = (
     " AND delegation_id NOT IN (SELECT json_extract(record_json, '$.unit_id') FROM resumable_subagents WHERE "
-    f"state IN ('resumable','expired') AND {OWED_SQL} AND json_extract(record_json, '$.unit_id') IS NOT NULL)")
+    f"state IN ('resumable','expired','claimed') AND {OWED_SQL} AND json_extract(record_json, '$.unit_id') IS NOT NULL)"
+    " AND delegation_id NOT IN (SELECT prior.value FROM resumable_subagents, "
+    "json_each(resumable_subagents.record_json, '$.prior_unit_ids') AS prior "
+    "WHERE prior.value IS NOT NULL AND (resumable_subagents.state IN ('claimed','running') "
+    f"OR (resumable_subagents.state IN ('resumable','expired') AND {OWED_SQL})))")
 
 
 def _record(row) -> SubagentRecord:
@@ -230,6 +233,13 @@ class SubagentLedgerVerbs:
     def list_inflight_subagents(self) -> tuple[SubagentRecord, ...]:
         return self._subagent_read(lambda conn: _rows(
             conn, f"SELECT {_COLUMNS} FROM resumable_subagents WHERE state IN ('running','claimed')"), ())
+
+    def list_subagents_for_delegation(self, *, delegation_id: str) -> tuple[SubagentRecord, ...]:
+        return self._subagent_read(lambda conn: _rows(
+            conn, f"SELECT {_COLUMNS} FROM resumable_subagents WHERE subagent_id=? "
+            "OR json_extract(record_json, '$.unit_id')=? OR json_extract(record_json, '$.delegation_id')=? "
+            "OR EXISTS (SELECT 1 FROM json_each(record_json, '$.prior_unit_ids') WHERE value=?) "
+            "ORDER BY subagent_id", (delegation_id,) * 4), ())
 
     def list_continuable_subagents(self, *, unit_id: str) -> tuple[str, ...]:
         return self._subagent_read(lambda conn: tuple(sid for (sid,) in conn.execute(

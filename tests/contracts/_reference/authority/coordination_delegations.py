@@ -103,10 +103,15 @@ class DelegationLedger:
         self._ledger()[str(delegation_id)] = row
 
     def _units_owed_a_resume(self) -> set[str]:
-        """The ``unit_id`` of every ``resumable`` or ``expired`` subagent record still owed its report."""
-        return {str(row["document"]["unit_id"]) for row in self._table("resumable_subagents").values()
-                if row["state"] in ("resumable", "expired") and row["document"].get("auto_promised")
-                and row["document"].get("auto_gave_up") is None and row["document"].get("unit_id") is not None}
+        keep = set()
+        for row in self._table("resumable_subagents").values():
+            state, doc = row["state"], row["document"]
+            owed = doc.get("auto_promised") and doc.get("auto_gave_up") is None
+            if owed and state in ("resumable", "expired", "claimed") and doc.get("unit_id") is not None:
+                keep.add(str(doc["unit_id"]))
+            if state in ("claimed", "running") or (owed and state in ("resumable", "expired")):
+                keep.update(str(value) for value in doc.get("prior_unit_ids") or () if value is not None)
+        return keep
 
     def prune_delegation_ledger(self) -> None:
         ledger, keep = self._ledger(), self._units_owed_a_resume()

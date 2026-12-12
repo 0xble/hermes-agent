@@ -101,6 +101,13 @@ class SubagentRecords:
     def list_inflight_subagents(self) -> tuple[SubagentRecord, ...]:
         return tuple(_record(row) for row in self._listed(lambda row: row["state"] in (S.RUNNING, S.CLAIMED)))
 
+    def list_subagents_for_delegation(self, *, delegation_id: str) -> tuple[SubagentRecord, ...]:
+        def matches(row: Mapping[str, Any]) -> bool:
+            doc = row["document"]
+            return (delegation_id in (row["subagent_id"], doc.get("unit_id"), doc.get("delegation_id"))
+                    or delegation_id in (doc.get("prior_unit_ids") or ()))
+        return tuple(_record(row) for row in self._listed(matches, order="subagent_id"))
+
     def list_continuable_subagents(self, *, unit_id: str) -> tuple[str, ...]:
         def keep(row: Mapping[str, Any]) -> bool:
             document = row["document"]

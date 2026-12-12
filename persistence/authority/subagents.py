@@ -197,6 +197,10 @@ class SubagentLedger(Protocol):
         """Every ``running`` or ``claimed`` row: the boot recovery's plan reads them to judge each owner."""
         ...
 
+    def list_subagents_for_delegation(self, *, delegation_id: str) -> tuple[SubagentRecord, ...]:
+        """Rows matching a child, call, current unit or earlier automatic unit id, ordered by child id."""
+        ...
+
     def list_continuable_subagents(self, *, unit_id: str) -> tuple[str, ...]:
         """The ids of ``resumable`` rows of the async unit (the document's ``unit_id``, else its ``delegation_id``), oldest ``created_at`` first."""
         ...
