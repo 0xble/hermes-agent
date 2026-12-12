@@ -94,7 +94,6 @@ _TOOL_MODULES: tuple[str, ...] = (
     "tools.clarify_tool",
     "tools.close_terminal_tool",
     "tools.code_execution_tool",
-    "tools.compact_context_tool",
     "tools.computer_use_tool",
     "tools.connectors.tool",
     "tools.cronjob_tools",

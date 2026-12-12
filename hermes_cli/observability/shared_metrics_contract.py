@@ -178,7 +178,7 @@ BRIDGE_TOOL_NAMES = frozenset({"tool_call", "tool_describe", "tool_search"})
 # and Feishu left core for their catalog plugins (Weixin's and QQ Bot's toolsets too). v4 only adds values, and rows older releases saved with these names must still
 # package; recording maps through the live sets (tool_metric_name, toolset_metric_name).
 RETIRED_TOOL_NAMES = frozenset({
-    "react_to_message", "setup_choose", "start_chat",
+    "compact_context", "react_to_message", "setup_choose", "start_chat",
     "browser_back", "browser_click", "browser_console", "browser_get_images", "browser_navigate",
     "browser_press", "browser_scroll", "browser_snapshot", "browser_type", "browser_vision",
     "browser_vault_enter_code", "browser_vault_fill", "browser_vault_list", "browser_vault_save_login",
@@ -187,7 +187,7 @@ RETIRED_TOOL_NAMES = frozenset({
     "spotify_queue", "spotify_search", "yb_query_group_info", "yb_query_group_members", "yb_search_sticker",
     "yb_send_dm", "yb_send_sticker", "feishu_doc_read", "feishu_drive_add_comment",
     "feishu_drive_list_comment_replies", "feishu_drive_list_comments", "feishu_drive_reply_comment"})
-RETIRED_TOOLSET_NAMES = frozenset({"feishu_doc", "feishu_drive", "hermes-dingtalk", "hermes-feishu", "hermes-qqbot",
+RETIRED_TOOLSET_NAMES = frozenset({"compression", "feishu_doc", "feishu_drive", "hermes-dingtalk", "hermes-feishu", "hermes-qqbot",
                                    "hermes-wecom", "hermes-wecom-callback", "hermes-weixin", "hermes-yuanbao", "setup",
                                    "spotify", "start_chat", "yuanbao"})
 _LIVE_TOOL_NAMES = BUILTIN_TOOL_NAMES | BRIDGE_TOOL_NAMES | {"connector", "mcp", "plugin", "unknown"}

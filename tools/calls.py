@@ -62,7 +62,7 @@ def suppress_post_tool_call_hook(suppressed: bool = True):
 
 
 # Intercepted by the agent loop (need agent-level state); dispatch returns a stub error.
-_AGENT_LOOP_TOOLS = {"todo_list", "memory", "session_search", "delegate_task", "compact_context"}
+_AGENT_LOOP_TOOLS = {"todo_list", "memory", "session_search", "delegate_task"}
 
 
 # Legacy tool-name aliases accepted at every dispatch seam (old sessions/saved

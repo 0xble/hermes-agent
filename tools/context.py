@@ -269,7 +269,7 @@ def _message(what: str, why: str) -> str:
 REACTION_TURN_ALLOWLIST = frozenset({
     "read_file", "search_files", "write_file", "patch", "terminal", "process_manage", "execute_code",
     "todo_list", "goal_set", "loop_set", "cronjob_manage", "session_state", "session_search", "memory",
-    "skill_view", "skills_list", "clarify", "compact_context",
+    "skill_view", "skills_list", "clarify",
     "web_search", "web_extract", "vision_analyze", "video_analyze",
     "kanban_attach", "kanban_attach_url", "kanban_attachments", "kanban_block", "kanban_comment",
     "kanban_complete", "kanban_heartbeat", "kanban_link", "kanban_list",

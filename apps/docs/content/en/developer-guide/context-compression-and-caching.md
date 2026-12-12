@@ -297,8 +297,6 @@ compression:
   # model_thresholds:        # Per-model threshold overrides (substring match,
   #   "glm-5.2": 0.40        # longest key wins). See "Per-model threshold
   #   "claude-sonnet": 0.35  # overrides" below.
-  agent_request_floor_ratio: 0.6 # Refuse requests below 60% of auto threshold
-  agent_request_cooldown_api_calls: 10 # Minimum API calls between accepted requests
   target_ratio: 0.20         # How much of threshold to keep as tail (default: 0.20)
   tail_mode: lean            # Tail retention policy: lean | legacy (default: lean)
   protect_last_n: 20         # Minimum protected tail messages (default: 20)
@@ -325,8 +323,6 @@ auxiliary:
 |-----------|---------|-------|-------------|
 | `threshold` | `0.50` | 0.0-1.0 | Compression triggers when prompt tokens ≥ `threshold × context_length` (floored at 0.75 below 512K windows) |
 | `threshold_tokens` | `null` | int or `null` | Optional absolute cap on the trigger: when set, compaction fires at the lower of the ratio trigger and this count. `null` = ratio-only |
-| `agent_request_floor_ratio` | `0.6` | ≥0 | Minimum fraction of the automatic threshold required for `compact_context`. A refusal below it reports current usage as a percent of the threshold. |
-| `agent_request_cooldown_api_calls` | `10` | ≥0 | Minimum API calls between accepted agent-requested compactions. |
 | `model_thresholds` | `{}` | map | Per-model overrides of `threshold`. Keys are substring-matched against the model name (longest match wins); `"<provider>:<substring>"` keys apply only on that provider. The small-context floor still applies on top (see below) |
 | `target_ratio` | `0.20` | 0.10-0.80 | Controls tail protection token budget: `threshold_tokens × target_ratio` (legacy mode only — `lean` uses its own clamp) |
 | `tail_mode` | `lean` | `lean`, `legacy` | Tail retention policy. `legacy` keeps a `target_ratio`-sized verbatim tail (~100K+ tokens on big-window models). `lean` keeps a clamped tail of `2.5% × context window` (10K floor, 25K cap) and instead carries continuity in the summary: a detailed identifier-preserving session log (produced by the same single summary request — lean compaction makes exactly one auxiliary LLM call per attempt), a mechanically extracted anchor index (PR numbers, SHAs, paths, error strings — regex, never paraphrased), every real user message quoted verbatim (newest-first budget), and a `session_search` recovery pointer so the agent can re-access anything summarized away. Oversized regions are evenly sampled into the summarizer input (with explicit elision markers) rather than triggering extra calls. Result on 500K-token real sessions: ~49K retained vs ~162K, with higher recall when paired with recovery (see `evals/compaction/results/`). Old tool results inside the lean tail are demoted to one-line stubs carrying a recovery pointer |
@@ -343,41 +339,6 @@ auxiliary:
 | `prepare_ahead` | `false` | bool | Opt-in: near the trigger, write the next summary in the background and splice it at the next automatic compaction when it still covers the same messages (see below) |
 
 Cache-edge compaction is step 2 of the prompt-cache lifecycle (`agent/prompt_cache_lifecycle/`, no key; see Prompt caching below). Every compaction path summarizes first and archives after. `CompactionWindowMixin._plan_compaction_window` (`agent/context_compressor_window.py`) is write-free and only sets the boundaries; `summary_view` puts the window's ORIGINAL tool results back for the summarizer (a `clarify` result keeps its filtered one-liner, which drops legacy headless notices), and `_commit_window` runs only once a summary exists: `tools.results.archive_compaction_drops` writes each removed or shortened original byte-exact to `cache/pruned/` (short and duplicate string results too) and points its stub at the file, `_offload_window_results` archives the window's whole results, and lean mode demotes stale tail results. The prepared pass (`agent/prepared_compaction.py`) summarizes `summary_view` rows and writes nothing; the splicing `compress()` archives. An aborted summary writes no archive; a failed write keeps that result whole and the compaction proceeds; on a sandboxed backend the stub names the path the sandbox reads (`tools.results._archive_stub_path`: `cache/pruned` is in `credential_files._CACHE_DIRS`, so docker bind-mounts it and modal/ssh/daytona/vercel_sandbox sync it), and only a backend that does not publish the folder (plugin, hosted scope; `_archive_backend()` is None) keeps plain stubs.
-
-### Agent-requested compaction
-
-The `compression` toolset adds a `compact_context` tool with a short `reason`
-and optional `focus`. It is on by default; disable it with `hermes tools` or
-`agent.disabled_toolsets: [compression]`.
-
-The tool never compacts inside its own tool batch. It records one request and
-returns whether it was accepted, along with current context tokens and the
-automatic compression threshold. The next post-tool boundary performs the
-rewrite with trigger `agent_requested` and passes `focus` to the summarizer.
-A request is refused when compression is disabled, when a compaction already ran
-and fresh provider usage has not arrived, on a second request in the same turn,
-below `agent_request_floor_ratio` of the threshold, within
-`agent_request_cooldown_api_calls` session API calls of the last accepted
-request, or when the compression attempt budget is spent. A lock or transient
-cooldown at the boundary keeps the request pending; a hard failure or the end of
-the turn clears it. `codex_app_server` refuses every request because native
-thread compaction cannot accept focus guidance.
-
-The tool description asks the model to call it only when context is at least
-60% of the automatic threshold and the finished work's raw detail is no longer
-needed: after a tool-heavy phase or debugging milestone, or before a long new
-phase. Same-topic follow-ups, clarifications, quick questions and small contexts
-never qualify, and a request that would make sense in a brand-new session
-should start one instead. Each agent-requested compaction costs a summary call
-and loses some detail, so the floor keeps it near real context pressure.
-While the tool is offered and usage is at or above the floor, each user turn
-carries a one-shot runtime note with current usage as a percent of the
-threshold, so the model decides from a number rather than transcript length.
-Below the floor the note is omitted and the user's text reaches the model
-unchanged. At the boundary, an accepted request first runs
-the deterministic tool-result prune; when that alone brings context under the
-floor the request is satisfied and the LLM summary is skipped.
-`evals/agent_requested_compaction` measures that behavior.
 
 ### In-place compaction (single stable session id)
 

@@ -38,13 +38,13 @@ _METHODS = frozenset({
 })
 _TRIGGERS = frozenset({
     "manual", "turn_start_threshold", "pre_api", "post_tool", "idle", "engine_preflight", "overflow",
-    "gateway_hygiene", "cache_expiry", "between_turns", "proactive_prune", "agent_requested", "provider", "unknown",
+    "gateway_hygiene", "cache_expiry", "between_turns", "proactive_prune", "provider", "unknown",
 })
 # Unclassified triggers are automatic; explicitly classified triggers retain their origin.
 _TRIGGER_CLASSES = {
-    "manual": "manual", "agent_requested": "agent", "overflow": "overflow", "provider": "provider", "unknown": "unknown", "other": "unknown",
+    "manual": "manual", "overflow": "overflow", "provider": "provider", "unknown": "unknown", "other": "unknown",
 }
-_TRIGGER_CLASS_VALUES = frozenset({"auto", "agent", "manual", "overflow", "provider", "unknown"})
+_TRIGGER_CLASS_VALUES = frozenset({"auto", "manual", "overflow", "provider", "unknown"})
 # The error-classifier reasons whose recovery compresses with ``trigger="overflow"``.
 _OVERFLOW_REASONS = CONTEXT_PRESSURE_REASON_VALUES
 _OUTCOMES = frozenset({"committed", "aborted", "failed", "skipped", "blocked"})
