@@ -41,7 +41,7 @@ LANES = {
     'python': 'Canonical full tests (excludes integration/e2e/docker)',
     'e2e': 'Canonical isolated tests/e2e, without external integration opt-ins',
     'node': 'All nine nonrelease workspace checks plus runner regression tests',
-    'docs': 'Snapshot generation parity, links, diagrams and English site build',
+    'docs': 'Snapshot generation parity, links, diagrams and docs app build',
     'rust': 'Bootstrap installer cargo test --lib on the actual host',
     'container-lint': 'Dockerfile hadolint and docker/ shellcheck (no container execution)',
 }
@@ -514,7 +514,7 @@ def require_checkout_venv_isolation() -> None:
 # One 3-slot wave is about 6 GiB of per-checkout installs after download caches
 # are shared. 2 GiB of headroom keeps that wave off a full volume.
 DEFAULT_FREE_SPACE_FLOOR_BYTES = (6 + 2) * 1024 ** 3
-SETUP_GENERATED_RELATIVE = ('.venv', 'node_modules', 'website/node_modules', '.ci', '.ci/cargo-target')
+SETUP_GENERATED_RELATIVE = ('.venv', 'node_modules', 'apps/docs/node_modules', '.ci', '.ci/cargo-target')
 
 
 def host_ci_download_cache(root: Path = ROOT) -> Path:
@@ -998,10 +998,10 @@ def setup(env: dict[str, str]) -> None:
     run(['node', 'scripts/build/node-deps.mjs', '--source', str(ROOT), '--reuse',
          *[arg for workspace in ('apps/desktop', 'apps/bootstrap-installer', 'ui-tui', 'ui-tui/packages/hermes-ink', 'web', 'tests-js')
            for arg in ('--workspace', workspace)]], env=env)
-    run(['npm', 'ci', '--no-audit', '--no-fund'], cwd=ROOT / 'website', env=env)
+    run(['npm', 'ci', '--no-audit', '--no-fund'], cwd=ROOT / 'apps/docs', env=env)
     run([python(env), '-c',
          'import json, sys; from pathlib import Path; from pm import ensure_environment; '
-         'p = ensure_environment("ci-docs", ["ascii-guard==2.3.0", "ruamel.yaml==0.18.16"], '
+         'p = ensure_environment("ci-docs", ["ascii-guard==2.3.0", "ruamel.yaml==0.18.17"], '
          'root=Path(sys.argv[1]), explicit=True); Path(sys.argv[2]).write_text(json.dumps(str(p)))',
          str(STATE / 'environments' / 'docs'), str(STATE / 'docs-python.json')], env=env)
 
@@ -1226,7 +1226,7 @@ def node(env: dict[str, str], workers: int) -> None:
 
 def docs_inventory(root: Path) -> dict[str, str]:
     paths = []
-    for relative in ('website/docs', 'website/sidebars.ts', 'website/i18n'):
+    for relative in ('apps/docs/content', 'apps/docs/src/lib/navigation-data.ts'):
         path = root / relative
         paths.extend(str(p.relative_to(root)) for p in path.rglob('*') if p.is_file()) if path.is_dir() else paths.append(relative)
     return fingerprints(root, paths)
@@ -1252,15 +1252,16 @@ def docs(env: dict[str, str]) -> None:
             if source.is_file() or source.is_symlink():
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target, follow_symlinks=False)
-        # Generators and Docusaurus write only into the disposable source snapshot.
-        (snapshot / 'website/node_modules').symlink_to(ROOT / 'website/node_modules', target_is_directory=True)
+        # Generators and Next.js write only into the disposable source snapshot.
+        (snapshot / 'apps/docs/node_modules').symlink_to(ROOT / 'apps/docs/node_modules', target_is_directory=True)
         before = docs_inventory(snapshot)
         for script in ('extract-skills.py', 'generate-skill-docs.py'):
-            run([str(docs_python()), f'website/scripts/{script}'], cwd=snapshot, env=env)
+            run([str(docs_python()), f'apps/docs/scripts/{script}'], cwd=snapshot, env=env)
         check_docs_parity(before, docs_inventory(snapshot))
-        run([str(docs_python()), 'website/scripts/check_doc_links.py'], cwd=snapshot, env=env)
-        for script in ('lint:diagrams', 'build:fast'):
-            run(['npm', 'run', script], cwd=snapshot / 'website', env=env)
+        run([str(docs_python()), 'apps/docs/scripts/check_doc_links.py'], cwd=snapshot, env=env)
+        run(['node', 'apps/docs/scripts/check-source-links.mjs'], cwd=snapshot, env=env)
+        for script in ('lint:diagrams', 'typecheck', 'build'):
+            run(['npm', 'run', script], cwd=snapshot / 'apps/docs', env=env)
 
 
 def rust_environment(env: dict[str, str]) -> dict[str, str]:

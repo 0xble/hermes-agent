@@ -76,7 +76,7 @@ executes dependency validation, so run catalog changes in a disposable,
 credentialless environment. The required runner already provides that isolation.
 
 Mutable installs stay in the current worktree: `.venv`, `node_modules`,
-`website/node_modules`, and the Cargo target under ignored `.ci/`. uv, npm,
+`apps/docs/node_modules`, and the Cargo target under ignored `.ci/`. uv, npm,
 and mise download caches are the exception on same-volume APFS hosts. They are
 content-addressed, so they live in one dedicated host directory outside the
 checkout and outside the disposable HOME. That directory is not `~/.cache/uv`.
@@ -250,8 +250,8 @@ preservation contracts. Reverting the patch restores normal-exit cleanup only.
 
 Docs generators run in a disposable copy of source, including uncommitted
 contributor edits. Parity compares file content and the complete added/deleted
-file set under `website/docs`, `website/sidebars.ts`, and `website/i18n`.
-The snapshot also runs links, diagram lint and the English build. Generated
+file set under `apps/docs/content` and `apps/docs/src/lib/navigation-data.ts`.
+The snapshot also runs links, diagram lint, type checking and the docs build. Generated
 skills dashboard data is built there, matching the old workflow's parity scope.
 No generator or build writes into the contributor's website source.
 
@@ -315,7 +315,7 @@ required fork statuses. Linux success does not qualify macOS or Windows.
 | `js-tests.yml` | `node`: nine nonrelease workspace units plus behavioral runner tests. Signed desktop packaging remains a release lane. |
 | `installer-tests.yml` | Native Windows maintainer qualification under PowerShell 5.1 and 7, using the three existing installer scripts below. |
 | `rust-tests.yml` | `rust`: bootstrap installer `cargo test --locked --lib` on the actual host. Unix pipe-drain tests require a Unix host. Windows update self-tests remain native. |
-| `docs-site-checks.yml` | `docs`: metadata extraction, generation parity, links, diagrams, English Docusaurus build. |
+| `docs-site-checks.yml` | `docs`: metadata extraction, generation parity, links, diagrams, type checking, Next.js build. |
 | `history-check.yml` | `static`: full history and common ancestor with `origin/main`. |
 | `contributor-check.yml` | `static`: new nonmerge author emails since merge-base, contributor files and legacy author map, existing bot/vendor exemptions. No GNU grep dependency. |
 | `uv-lockfile-check.yml` | `static`: `uv lock --check`, plus setup's `uv sync --locked`. |
@@ -392,7 +392,7 @@ dispatch. Removing them does not turn the source gate into installation proof
 or authorize a release. Signed desktop packaging remains a separate release gate.
 
 Optional maintainer checks include `nix flake check --print-build-logs` and an OSV
-scan of `uv.lock`, root and website `package-lock.json`,
+scan of `uv.lock`, root and docs app `package-lock.json`,
 `plugins/platforms/photon/sidecar/package-lock.json`, and
 `scripts/whatsapp-bridge/package-lock.json`. Vulnerability findings are advisory
 review inputs, not a fabricated passing scan or an automatic dependency update.

@@ -579,12 +579,18 @@ try {
     def test_docs_parity_detects_added_deleted_and_changed_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            docs = root / 'website/docs'
+            docs = root / 'apps/docs/content'
             docs.mkdir(parents=True)
             page = docs / 'page.md'
             page.write_text('source', encoding='utf-8')
             before = ci.docs_inventory(root)
             ci.check_docs_parity(before, ci.docs_inventory(root))
+            navigation = root / 'apps/docs/src/lib/navigation-data.ts'
+            navigation.parent.mkdir(parents=True)
+            navigation.write_text('generated', encoding='utf-8')
+            with self.assertRaisesRegex(RuntimeError, 'navigation-data.ts'):
+                ci.check_docs_parity(before, ci.docs_inventory(root))
+            navigation.unlink()
             page.write_text('generated change', encoding='utf-8')
             with self.assertRaisesRegex(RuntimeError, 'page.md'):
                 ci.check_docs_parity(before, ci.docs_inventory(root))
