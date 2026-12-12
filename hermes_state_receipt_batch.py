@@ -118,7 +118,11 @@ def _drain(queue: _Queue, leader: _Member, cohort: set[_Member], batch: list[_Me
         queue.pending = remaining
 
 
-def _prepare_admission(queue: _Queue, leader: _Member, batch: list[_Member]) -> Callable[[], None]:
+def _prepare_admission(queue: _Queue, leader: _Member, batch: list[_Member],
+                       hold: list[float]) -> Callable[[], None]:
+    # Runs right after the writer mutex is taken, so this is where the hold clock starts.
+    # Each attempt restarts it: a retried BEGIN holds the mutex again.
+    hold[:] = [time.monotonic()]
     # Freeze membership before shared admission, not inside it. A receipt that arrives
     # after this point must enter a fresh gate, behind any pending private boundary.
     with queue.lock:
@@ -167,21 +171,22 @@ def _definitive_refusal(exc: BaseException | None) -> bool:
     return isinstance(exc, (RuntimeStoreError, WriterMutexTimeout))
 
 
-def _execute_members(conn, batch: list[_Member]) -> list[_Member]:
+def _execute_members(conn, batch: list[_Member], started: float) -> list[_Member]:
     """Run members until the hold budget is spent. Returns the members left for a later batch.
 
-    Each member is I/O-bound on a large store, so one batch of many can hold the writer mutex
-    for seconds while every other writer waits. Past the budget the rest are cut from ``batch``
-    (they never ran) and the caller requeues them behind this commit."""
-    started = time.monotonic()
+    ``started`` is when the writer mutex was taken. Each member is I/O-bound on a large store,
+    so one batch of many can hold the mutex for seconds while every other writer waits. Past the
+    budget the unrun members are cut from ``batch`` and the caller requeues them behind this
+    commit. A member already refused at admission stays in ``batch`` so its refusal is settled
+    now and cannot be overwritten by a later queue timeout."""
     for index, member in enumerate(batch):
         now = time.monotonic()
+        later = [m for m in batch[index:] if m.error is None]
         # A member past its own patience stays: a drained receipt must never report a timeout.
-        if index and now - started >= HOLD_BUDGET_S and all(now < m.deadline for m in batch[index:]):
-            deferred = batch[index:]
-            del batch[index:]
+        if index and now - started >= HOLD_BUDGET_S and later and all(now < m.deadline for m in later):
+            batch[index:] = [m for m in batch[index:] if m.error is not None]
             add_write_rows('receipt_batch', len(batch))
-            return deferred
+            return later
         if member.error is not None:
             continue  # Refused at admission, before SQLite saw this member.
         conn.execute(f'SAVEPOINT {_SAVEPOINT}')
@@ -231,11 +236,12 @@ def _lead(db, queue: _Queue, leader: _Member) -> None:
     batch: list[_Member] = []
     deferred: list[_Member] = []
     callback_finished = False
+    hold: list[float] = []
     skipped = object()
 
     def write(conn):
         nonlocal callback_finished
-        deferred[:] = _execute_members(conn, batch)
+        deferred[:] = _execute_members(conn, batch, hold[0])
         callback_finished = True
 
     # Keep the batch identity for retry/injection hooks, while preserving the
@@ -248,7 +254,7 @@ def _lead(db, queue: _Queue, leader: _Member) -> None:
             result = db._execute_write(write, session_ids=leader.owners, skip_result=skipped,
                                        patience_s=leader.deadline - leader.started,
                                        write_deadline=leader.deadline, retry_callback=False,
-                                       prepare_admission=lambda: _prepare_admission(queue, leader, batch))
+                                       prepare_admission=lambda: _prepare_admission(queue, leader, batch, hold))
         # health: allow BLE001 -- Settle all waiting callers, never log an exception containing receipt data.
         except Exception as exc:
             if not batch:

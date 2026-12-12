@@ -554,3 +554,35 @@ def test_batch_stops_adding_members_once_hold_budget_is_spent(store, monkeypatch
     assert commits() == BURST  # budget 0: the leader's own receipt only, each deferred member leads next
     for i, scope in enumerate(scopes):
         assert db.get_session(scope['session_id'])['last_activity_at'] == 50 + i
+
+
+class _Conn:
+    def execute(self, sql):
+        return None
+
+
+def _members(count):
+    return [batching._Member(lambda conn: None, (), 30.0, f'e{i}', lambda **kw: None) for i in range(count)]
+
+
+def test_hold_budget_counts_from_mutex_acquisition_not_callback_start(monkeypatch):
+    """A BEGIN that waited on another writer already spent the budget, so the callback must run
+    only the leader instead of starting a fresh budget for the whole cohort."""
+    ran = []
+    monkeypatch.setattr(batching, '_run', lambda member, conn: ran.append(member) or None)
+    batch = _members(4)
+    deferred = batching._execute_members(_Conn(), batch, time.monotonic() - 5.0)
+    assert ran == batch and len(batch) == 1 and len(deferred) == 3
+
+
+def test_member_refused_at_admission_is_settled_not_deferred(monkeypatch):
+    """A refusal made at admission is final. It stays in the settled batch when the budget cuts
+    the batch, so a later queue timeout cannot overwrite it."""
+    monkeypatch.setattr(batching, '_run', lambda member, conn: None)
+    members = _members(4)
+    batch = list(members)
+    refused = rt.RuntimeStoreError('privacy_denied')
+    members[2].error = refused
+    deferred = batching._execute_members(_Conn(), batch, time.monotonic() - 5.0)
+    assert batch == [members[0], members[2]] and members[2].error is refused
+    assert deferred == [members[1], members[3]]
