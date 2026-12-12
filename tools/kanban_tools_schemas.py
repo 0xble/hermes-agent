@@ -431,7 +431,9 @@ KANBAN_CREATE_SCHEMA = _schema(
         "body": _prop("string", (
                 "Opening post: full spec, acceptance criteria, "
                 "links. The assigned worker reads this as part of "
-                "its context."
+                "its context. It must carry a `Done when:` line, a `Proof:` line "
+                "and a `Workspace project: ~/Workspace/projects/<slug>` line "
+                "(or `Workspace project: none`), or creation is refused."
         )),
         "parents": {
             "type": "array",
@@ -449,9 +451,10 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "Defaults to HERMES_TENANT env if set."
         )),
         "priority": _prop("integer", (
-                "Priority level; higher runs sooner. P0 Critical 200, P1 Urgent 150, "
-                "P2 High 50, P3 Normal 0 (default), P4 Low -50. Only P0 and P1 may "
-                "spend the reserved model usage."
+                "Required. Priority level as its number; higher runs sooner. P0 Critical 200, "
+                "P1 Urgent 150, P2 High 50, P3 Normal 0, P4 Low -50. Only P0 and P1 may "
+                "spend the reserved model usage. P0 to P2 also need a one-line reason: pass "
+                "priority_reason, or add a body line `Priority reason: ...`."
         )),
         "workspace_kind": {
             "type": "string",
@@ -480,9 +483,13 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "the body before work starts."
         )),
         "idempotency_key": _prop("string", (
-                "If a non-archived task with this key already "
-                "exists, return that task's id instead of creating "
-                "a duplicate. Useful for retry-safe automation."
+                "Required. `card:<key>` for new work, or `task:<task uuid>` when the card "
+                "delivers that whole existing task. If a non-archived task with this key already "
+                "exists, return that task's id instead of creating a duplicate."
+        )),
+        "priority_reason": _prop("string", (
+                "One non-empty line saying what is broken and the harm, required when priority is "
+                "P0, P1 or P2. Not stored as a field: it is prefixed to the body."
         )),
         "max_runtime_seconds": _prop("integer", (
                 "Per-task runtime cap. When exceeded, the "
@@ -556,7 +563,7 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "to a different one. Requires 'model'."
         )),
     },
-    ["title", "assignee"],
+    ["title", "assignee", "idempotency_key", "priority"],
 )
 
 KANBAN_UNBLOCK_SCHEMA = _schema(

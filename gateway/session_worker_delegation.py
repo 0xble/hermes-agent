@@ -10,7 +10,7 @@ import time
 
 from hermes_state_runtime import RuntimeStoreError
 
-_TASK_KEYS = {'goal', 'goals', 'context', 'toolsets', 'role', 'model', 'is_batch', 'task_indexes'}
+_TASK_KEYS = {'goal', 'goals', 'context', 'toolsets', 'role', 'model', 'is_batch', 'task_indexes', 'task_routing'}
 _ROUTE = {'session_key': 'origin_session', 'parent_session_id': 'parent_session_id',
           'origin_ui_session_id': 'origin_ui_session_id', 'origin_session_id': 'origin_session_id'}
 _EVENT_KEYS = _TASK_KEYS | set(_ROUTE) | {

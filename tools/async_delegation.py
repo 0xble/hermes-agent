@@ -781,6 +781,7 @@ def _dispatch_admitted(
     progress_fn: Optional[Callable[[], tuple]], capacity_error: str, slot_key: Optional[str] = None,
     task_indexes: Optional[list[int]] = None,
     task_contexts: Optional[dict[str, str]] = None,
+    task_routing: Optional[dict[str, dict[str, str]]] = None,
     task_transcripts: Optional[dict[str, str]] = None,
     route_chain: Optional[list[tuple[str, str, str]]] = None,
     child_sessions: Optional[dict[str, str]] = None,
@@ -811,6 +812,7 @@ def _dispatch_admitted(
         "crash_result": crash_result, **({"is_batch": True} if is_batch else {}), "progress_fn": progress_fn,
         "slot_key": slot_key or delegation_id, "max_async_children": max_async_children,
         **(cron_execution or {}), **({"task_contexts": dict(task_contexts)} if task_contexts else {}),
+        **({"task_routing": {k: dict(v) for k, v in task_routing.items()}} if task_routing else {}),
         **({"task_transcripts": dict(task_transcripts)} if task_transcripts else {}),
         **({"route_chain": [tuple(route) for route in route_chain]} if route_chain else {}),
         **({"child_sessions": dict(child_sessions)} if child_sessions else {}),
@@ -978,6 +980,7 @@ def dispatch_async_delegation_batch(
     delegation_id: Optional[str] = None, progress_fn: Optional[Callable[[], tuple]] = None, slot_key: Optional[str] = None,
     task_indexes: Optional[list[int]] = None,
     task_contexts: Optional[dict[str, str]] = None,
+    task_routing: Optional[dict[str, dict[str, str]]] = None,
     task_transcripts: Optional[dict[str, str]] = None, cancel_fn: Optional[Callable[[str], None]] = None,
     child_sessions: Optional[dict[str, str]] = None,
     route_chain: Optional[list[tuple[str, str, str]]] = None,
@@ -999,8 +1002,8 @@ def dispatch_async_delegation_batch(
         origin_ui_session_id=origin_ui_session_id, origin_session_id=origin_session_id,
         interrupt_fn=interrupt_fn, max_async_children=max_async_children, progress_fn=progress_fn, slot_key=slot_key,
         max_queued_delegations=max_queued_delegations, cancel_fn=cancel_fn,
-        task_indexes=task_indexes, task_contexts=task_contexts, task_transcripts=task_transcripts,
-        child_sessions=child_sessions, route_chain=route_chain,
+        task_indexes=task_indexes, task_contexts=task_contexts, task_routing=task_routing,
+        task_transcripts=task_transcripts, child_sessions=child_sessions, route_chain=route_chain,
         capacity_error=(
             f"Async delegation capacity reached ({max_async_children} running). Wait for one to finish "
             "(its result will re-enter the chat), or raise delegation.max_concurrent_children in "
