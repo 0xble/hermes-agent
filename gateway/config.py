@@ -266,6 +266,7 @@ def _getenv_str(name: str, default: str = "") -> str:
 
 _Platform__bundled_plugin_names: Optional[set] = None  # cached outside the enum: never a member
 _Platform__bundled_plugin_aliases: Optional[dict] = None  # manifest ``name:`` (lower) -> directory name
+_Platform__bundled_plugin_root: Optional[Path] = None  # bundled dir the two caches above were scanned from
 _retired_platform_keys_cache: Optional[dict] = None
 
 
@@ -343,11 +344,8 @@ class Platform(Enum):
 
     @classmethod
     def _bundled_plugin_platforms(cls) -> tuple[set, dict]:
-        """:meth:`_scan_bundled_plugin_platforms`, scanned once per process."""
-        global _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases
-        if _Platform__bundled_plugin_names is None or _Platform__bundled_plugin_aliases is None:
-            _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases = cls._scan_bundled_plugin_platforms()
-        return _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases
+        """Share the root-keyed scan with direct discovery callers."""
+        return cls._scan_bundled_plugin_platforms()
 
     @classmethod
     def _add_pseudo_member(cls, value: str) -> "Platform":
@@ -362,10 +360,20 @@ class Platform(Enum):
     def _scan_bundled_plugin_platforms(cls) -> tuple[set, dict]:
         """Directory names of bundled platform plugins under ``plugins/platforms/``, plus a map of
         manifest ``name:`` keys that differ from their directory (alias -> directory name). Aliases
-        never shadow a directory name, so the directory stays the canonical platform value."""
+        never shadow a directory name, so the directory stays the canonical platform value.
+
+        Cached per bundled directory: the tree under one root is fixed, and every gateway config load
+        asks, so an uncached scan parses every bundled manifest per load (cron home-channel lookups
+        load config once per platform). A different root (``HERMES_BUNDLED_PLUGINS``, a patched
+        ``get_bundled_plugins_dir``) rescans instead of serving another root's platforms."""
+        global _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases, _Platform__bundled_plugin_root
         try:
             from hermes_cli.plugins import get_bundled_plugins_dir
-            platforms_dir = get_bundled_plugins_dir() / "platforms"
+            root = get_bundled_plugins_dir()
+            cached_names, cached_aliases = _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases
+            if cached_names is not None and cached_aliases is not None and _Platform__bundled_plugin_root == root:
+                return cached_names, cached_aliases
+            platforms_dir = root / "platforms"
             dirs = [
                 child for child in (platforms_dir.iterdir() if platforms_dir.is_dir() else ())
                 if child.is_dir() and (child / "__init__.py").exists()
@@ -377,6 +385,8 @@ class Platform(Enum):
                 manifest_name = _bundled_platform_manifest_name(child)
                 if manifest_name and manifest_name not in names and manifest_name not in aliases:
                     aliases[manifest_name] = child.name.lower()
+            _Platform__bundled_plugin_names, _Platform__bundled_plugin_aliases = names, aliases
+            _Platform__bundled_plugin_root = root
             return names, aliases
         except Exception:
             return set(), {}
