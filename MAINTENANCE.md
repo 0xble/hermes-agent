@@ -890,6 +890,18 @@ Verify with `scripts/run_tests.sh tests/hermes_cli/test_goal_replacement_preserv
 - **Retirement:** Remove when upstream waits out a known short reset for user-started turns.
 - **Rollback:** Revert the commits carrying `Fork-Patch: attended-reset-wait`, or set `agent.attended_reset_wait_seconds: 0` to disable the wait without a code change.
 
+## Active patch record: quota window advances the chain
+
+- **Patch identity:** `quota-window-advance`.
+- **Behavior:** a rolling-window plan cap ("You've reached your 5-hour usage limit ... resets when the current window ends") is a quota wall, not a throttle. The classifier treats `hour usage limit` like the other named quota windows (billing unless a reset time is given) and flags `quota_exhausted`. The unattended same-provider hold (`is_noninteractive_transient`) never applies to a `quota_exhausted` verdict, so cron, subagent and Kanban turns advance to the next fallback at once instead of retrying the exhausted route until the window or retry budget ends.
+- **Source surfaces:** `agent/error_classifier.py`, `agent/fallback_cooldown.py`.
+- **Focused regression:** `scripts/run_tests.sh tests/agent/test_quota_429_advances_chain.py tests/agent/test_noninteractive_fallback_retry.py tests/agent/test_error_classifier.py`.
+- **Upstream:** none.
+- **Retirement:** Remove when upstream classifies rolling-window plan caps as quota walls and skips the unattended retry hold for them.
+- **Rollback:** Revert the commits carrying `Fork-Patch: quota-window-advance`.
+
+Contract tests: `tests/agent/test_quota_429_advances_chain.py`.
+
 ## Test Worker Isolation
 
 Fork patch identity: `test-isolation`. Fake-agent prompt-submit rewind tests share a containment fixture that stubs real build/turn/deferred execution and joins the submit dispatcher before their mocks and session mapping are removed. A prior deferred-run-only stub left an earlier dispatcher able to enter a real prompt after monkeypatch teardown and contaminate a later poller test. Preserve every rewind assertion, real-conversation rewind coverage and the poller's owner-session assertion. Production behavior is unchanged.

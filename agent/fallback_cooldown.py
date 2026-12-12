@@ -111,6 +111,8 @@ def is_noninteractive_transient(classified, error_message: str = "") -> bool:
     ordinary rejected credentials remain immediate failover.
     """
     reason = getattr(classified, "reason", None)
+    if (getattr(classified, "error_context", None) or {}).get("quota_exhausted"):
+        return False  # a quota window does not reopen inside a retry window: advance the chain
     if reason in _NONINTERACTIVE_TRANSIENT_REASONS:
         return True
     return reason == FailoverReason.auth and "auth_unavailable" in str(error_message or "").lower()
