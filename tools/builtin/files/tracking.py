@@ -24,10 +24,12 @@ import threading
 import time
 from typing import Any
 
+import hermes_constants
 from agent.coding_context import project_facts_for
 from agent.verification_evidence import mark_workspace_edited
 from terminal_backends.hosted_scope import current_sandbox_key, hosted_scope
 from terminal_backends.workspace_paths import _authoritative_workspace_root, _resolve_path_for_task
+from tools import file_backend_state
 from tools.builtin.files import state as file_state
 from tools.builtin.files.state import _evict_oldest
 from tools.node_execution import current_execution, tracking_key
@@ -91,8 +93,7 @@ def _task_data(task_id: str) -> dict:
     task_data.setdefault("dedup_generation_reads", set())
     execution = current_execution()
     if execution:
-        from hermes_constants import get_hermes_home
-        task_data.update(node_owner=task_id, node_home=str(get_hermes_home()), node_scope=execution.key)
+        task_data.update(node_owner=task_id, node_home=str(hermes_constants.get_hermes_home()), node_scope=execution.key)
     return task_data
 
 
@@ -159,8 +160,7 @@ def _check_not_found_cache(op: str, resolved_str: str, task_id: str) -> str | No
             _pop_not_found(op, resolved_str, task_id)
             return None
     if current_execution():
-        from tools.file_backend_state import remote_state
-        exists = remote_state(resolved_str)["exists"]
+        exists = file_backend_state.remote_state(resolved_str)["exists"]
     elif not _on_host(resolved_str):
         exists = True
     else:
@@ -244,8 +244,7 @@ def _owned_task_data(task_id: str) -> list[dict]:
     if current_execution():
         data = _read_tracker.get(tracking_key(task_id))
         return [data] if data else []
-    from hermes_constants import get_hermes_home
-    home = str(get_hermes_home())
+    home = str(hermes_constants.get_hermes_home())
     return [data for key, data in _read_tracker.items()
             if key == task_id or (data.get("node_owner") == task_id and data.get("node_home") == home)]
 
@@ -308,8 +307,7 @@ def _on_host(resolved: str) -> bool:
 
 def _file_metadata(resolved: str) -> tuple | None:
     if current_execution():
-        from tools.file_backend_state import metadata
-        return metadata(resolved)
+        return file_backend_state.metadata(resolved)
     if not _on_host(resolved):
         return None
     try:
@@ -322,8 +320,7 @@ def _file_metadata(resolved: str) -> tuple | None:
 def _file_version(resolved: str) -> tuple | None:
     """Byte snapshot tuple ``(dev, ino, size, mtime_ns, ctime_ns, sha256_bytes)`` on the host."""
     if current_execution():
-        from tools.file_backend_state import version
-        return version(resolved)
+        return file_backend_state.version(resolved)
     if not _on_host(resolved):
         return None
     try:

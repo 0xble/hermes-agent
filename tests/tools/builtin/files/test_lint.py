@@ -156,8 +156,8 @@ def test_linter_check_edge_cases_cat_failure_unusable_and_delta(tmp_path, monkey
     def shell_responder(cmd, _kw):
         if cmd.startswith("command -v "):
             return {"output": "yes\n", "returncode": 0}
-        if "unusable.go" in cmd:
-            return {"output": "\x1b[31mgo: cannot find main module\x1b[0m\n", "returncode": 1}
+        if "unusable.rs" in cmd:
+            return {"output": "\x1b[31merror: not a workspace\x1b[0m\n", "returncode": 1}
         if "bad" in cmd:
             return {"output": "SyntaxError: Unexpected token", "returncode": 1}
         return {"output": "", "returncode": 0}
@@ -170,10 +170,10 @@ def test_linter_check_edge_cases_cat_failure_unusable_and_delta(tmp_path, monkey
     r_bad = js_ops.linter.check("/remote/bad.js")
     assert r_bad.success is False and "SyntaxError" in r_bad.output
 
-    r_unusable = js_ops.linter.check("/remote/unusable.go")
+    r_unusable = js_ops.linter.check("/remote/unusable.rs")
     assert r_unusable.skipped is True and "not usable" in r_unusable.message
     assert "\x1b[" not in r_unusable.message
-    assert _looks_like_linter_unusable("go", "go: cannot find main module")
+    assert _looks_like_linter_unusable("rustfmt", "error: not a workspace")
     assert not _looks_like_linter_unusable("node", "SyntaxError")
 
     miss_ops = ShellFileOperations(_FakeRemoteEnv(lambda _c, _k: {"output": "", "returncode": 1}), cwd="/remote")

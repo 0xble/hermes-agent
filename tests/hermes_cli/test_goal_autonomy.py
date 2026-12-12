@@ -9,7 +9,8 @@ import pytest
 # per-test real-home guard, as the application entry point does.
 import hermes_bootstrap
 
-from hermes_cli import goals, session_controls
+from hermes_cli.goals import manager as goals
+from hermes_cli import session_controls
 from hermes_cli.goal_command import dispatch_goal_command
 from tests.fixtures.storage_seed import append_message, ensure_session
 from tests.fixtures.storage_holder import raw_holder
@@ -767,11 +768,11 @@ def test_a_bridged_read_only_command_with_string_arguments_records_no_breach(hom
 def mcp_hints(monkeypatch):
     """Discovery-time MCP metadata as the live registry records it: generated registry name ->
     raw server, and per-server raw tool -> readOnlyHint (here the real Slack and relay hints)."""
-    import tools.mcp.connection as mcp_tool
-    monkeypatch.setattr(mcp_tool, "_mcp_tool_server_names", {
+    from tools.mcp.manager import _store
+    monkeypatch.setattr(_store, "tool_server_names", {
         "mcp__slack__message_list": "slack", "mcp__slack__message_send": "slack",
         "mcp__relay__send": "relay", "mcp__relay__status": "relay"})
-    monkeypatch.setattr(mcp_tool, "_tool_read_only_hints", {
+    monkeypatch.setattr(_store, "tool_read_only_hints", {
         "slack": {"message_list": True, "message_send": False},
         "relay": {"send": False, "status": True}})
 
@@ -835,12 +836,12 @@ def test_a_read_only_hint_on_one_connection_does_not_cover_another(monkeypatch, 
     """Hints are kept per connection while provenance keeps only the server name, so a second
     connection with no read-only hint for the tool (a stale retained handler) keeps it write-capable."""
     from hermes_cli.goals_autonomy import acted_tool_names
-    import tools.mcp.connection as mcp_tool
+    from tools.mcp.manager import _store
     from tools.mcp.manager import is_mcp_tool_read_only
 
     tool = "mcp__slack__message_list"
     assert is_mcp_tool_read_only(tool)
-    monkeypatch.setitem(mcp_tool._tool_read_only_hints, ("other-profile", "slack"), other_hints)
+    monkeypatch.setitem(_store.tool_read_only_hints, ("other-profile", "slack"), other_hints)
     assert not is_mcp_tool_read_only(tool)
     assert tool in acted_tool_names([{"tool": tool, "called": [tool]}])
 

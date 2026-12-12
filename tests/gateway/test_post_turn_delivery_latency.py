@@ -1,6 +1,7 @@
 """A slow goal judge must run after the durable answer reaches its transport."""
 
 import asyncio
+import contextlib
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -68,7 +69,8 @@ async def test_superseded_bookkeeping_cannot_judge_or_continue(monkeypatch, inva
     generation = runner._begin_session_run_generation(key)
     cleanup, enqueue = AsyncMock(), Mock()
     manager = SimpleNamespace(
-        session_id='goal-session', state=SimpleNamespace(created_at=1), is_active=lambda: True,
+        session_id='goal-session', state=SimpleNamespace(created_at=1), judges_after_turn=lambda: True,
+        unless_replaced=contextlib.nullcontext, superseded=False,
         evaluate_after_turn=Mock(return_value={'should_continue': True, 'continuation_prompt': 'continue'}))
 
     async def hooks(**kwargs):

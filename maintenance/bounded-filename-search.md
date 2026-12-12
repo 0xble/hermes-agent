@@ -1,7 +1,7 @@
 # Bounded filename search
 
 Fork patch identity: `bounded-filename-search`.
-Contract tests: `tests/tools/test_search_filename_globs.py`, `tests/tools/test_search_cwd_preservation.py`, `tests/tools/test_search_files_engine_selection.py`, `tests/tools/test_search_budget_truncation.py`, `tests/tools/test_macos_protected_search.py`, `tests/tools/test_search_supplement_safety.py`, `tests/tools/test_search_timeout_diagnostics.py`, `tests/terminal_backends/test_execute_timeouts.py`.
+Contract tests: `tests/tools/test_search_filename_globs.py`, `tests/tools/test_search_cwd_preservation.py`, `tests/tools/builtin/files/test_search_transport.py`, `tests/tools/builtin/files/test_search.py`, `tests/tools/test_macos_protected_search.py`, `tests/tools/test_search_supplement_safety.py`, `tests/tools/test_search_timeout_diagnostics.py`, `tests/terminal_backends/test_execute_timeouts.py`.
 
 ## Current contract
 
@@ -73,5 +73,5 @@ Run in an invocation-owned sandbox home with a prepared test interpreter;
 `scripts/run_tests.sh` acquires machine-wide semaphore admission:
 
 ```sh
-scripts/run_tests.sh tests/tools/test_search*.py tests/tools/test_file_operations*.py tests/tools/test_macos_protected_search.py --file-retries 0
+scripts/run_tests.sh tests/tools/test_search*.py tests/tools/builtin/files/test_search*.py tests/tools/test_macos_protected_search.py --file-retries 0
 ```

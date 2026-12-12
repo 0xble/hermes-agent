@@ -171,7 +171,7 @@ def test_real_surface_preserves_wait_armed_during_turn(hermes_home, monkeypatch,
         from tui_gateway import server
 
         monkeypatch.setattr(server, "_emit", lambda *_args, **_kwargs: None)
-        monkeypatch.setattr(server, "_active_goal_manager", lambda _session: manager)
+        monkeypatch.setattr(server, "_active_goal_manager", lambda _session, *, judging=False: manager)
         monkeypatch.setattr(server, "_plan_goal_compression_recovery", lambda *_a, **_kw: (None, None))
         followup = server._goal_followup_after_turn(
             sid, {"session_key": sid, "agent": SimpleNamespace(session_id=sid)},
@@ -695,7 +695,7 @@ def test_real_tui_followup_dispatch_reaches_goal_followup_as_automatic(hermes_ho
     seen = {}
     _stub_judge(monkeypatch, {"verdict": "continue", "reason": "still working"})
     monkeypatch.setattr(server, "_emit", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(server, "_active_goal_manager", lambda _session: manager)
+    monkeypatch.setattr(server, "_active_goal_manager", lambda _session, *, judging=False: manager)
     monkeypatch.setattr(server, "_plan_goal_compression_recovery", lambda *_args, **_kwargs: (None, None))
 
     def fake_submit(_rid, _sid, _session, _text, **kwargs):

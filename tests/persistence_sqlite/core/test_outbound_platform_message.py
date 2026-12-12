@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from persistence.sqlite.conversation._store.messages import append_messages_batch
 from persistence.sqlite.conversation._store.sessions import create_session
 from persistence_assembly import open_persistence, profile_scope
@@ -32,6 +34,25 @@ def test_message_uid_selects_the_exact_duplicate_reply(tmp_path):
         (first["message_uid"], None),
         (second["message_uid"], "telegram-2"),
     ]
+
+
+def test_outbound_anchor_merges_once_with_the_first_receipt(tmp_path):
+    store = open_persistence(profile_scope(home=tmp_path))
+    try:
+        db = raw_holder(store)
+        create_session(db, "session", "telegram")
+        row = {"role": "assistant", "content": "reply", "display_metadata": {"kept": True}}
+        append_messages_batch(db, "session", [row])
+        for receipt in ("first", "duplicate"):
+            assert store.messages.record_outbound_platform_message(
+                "session", receipt, "", message_uid=row["message_uid"], metadata={"reply_anchor": receipt})
+        actual = db._conn.execute(
+            "SELECT platform_message_id, display_metadata FROM messages WHERE message_uid = ?",
+            (row["message_uid"],)).fetchone()
+        assert actual[0] == "first"
+        assert json.loads(actual[1]) == {"kept": True, "reply_anchor": "first"}
+    finally:
+        store.close()
 
 
 def test_missing_message_uid_does_not_content_match(tmp_path):

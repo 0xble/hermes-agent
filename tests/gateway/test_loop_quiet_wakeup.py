@@ -28,6 +28,7 @@ def hermes_home(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "42")
     from hermes_cli import goals
     from persistence_assembly import close_stores_under, open_persistence, profile_scope
 

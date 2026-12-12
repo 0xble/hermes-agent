@@ -278,7 +278,8 @@ class Shell:
         """The session's working directory, and whether a child can be started in it: it exists
         and is enterable. A removed worktree or an ``rm -rf`` of the cwd leaves it remembered."""
         cwd = self.cwd
-        return cwd, _cwd_usable(cwd)
+        # Match LocalEnvironment._usable_cwd for a still-unresolved home directory.
+        return cwd, _cwd_usable(os.path.expanduser(cwd) if self.host_fs else cwd)
 
     def lookup_cwd(self) -> Optional[str]:
         """Where a command whose answer does not depend on the session directory runs (``echo

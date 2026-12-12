@@ -1620,12 +1620,12 @@ class TestBlockedGoalResumesOnUserInput:
 
         mgr = GoalManager(session_id="blocked-status-sid")
         mgr.set("drive the three chat apps over VNC")
-        long_reason = "The agent can't continue until the user signs into ChatGPT over VNC. " * 4
+        long_reason = "The remote workspace was deleted and there is nothing left to try. " * 4
         with patch("hermes_cli.goals.manager.judge_goal", return_value=("blocked", long_reason, False, None, False)):
-            mgr.evaluate_after_turn("I need you to sign in first.")
+            mgr.evaluate_after_turn("The workspace was deleted.")
         # The user's next turn does not resume or re-judge it.
         with patch("hermes_cli.goals.manager.judge_goal") as judge:
-            mgr.evaluate_after_turn("Signed in, all good now.")
+            mgr.evaluate_after_turn("Please try the workspace again.")
         judge.assert_not_called()
         assert mgr.state is not None and mgr.state.status == "paused"
 

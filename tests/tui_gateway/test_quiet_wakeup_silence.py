@@ -239,7 +239,7 @@ def _cli_streaming_tts_turn(monkeypatch, *, quiet, chunks):
     import threading
     from cli import _ChatTurn
     from tools import tts_tool
-    import tools.tts_tool_speaker as tts_speaker
+    from speech.synthesis import speaker as tts_speaker
 
     monkeypatch.setattr(tts_tool, "_import_sounddevice", lambda: None)
     monkeypatch.setattr(tts_tool, "check_tts_requirements", lambda: True)

@@ -116,7 +116,7 @@ async def _shared_session_drain(adapter, monkeypatch):
     for a text in ``failing``, answers ``answer X``). ``find(text)`` is that input's ledger row."""
     from gateway.config import GatewayConfig, Platform
     from gateway.run import GatewayRunner
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_ingress import executing_admission
 
     monkeypatch.setenv("SLACK_ALLOWED_USERS", "U1,U2")
@@ -464,7 +464,7 @@ class TestSlashOwnerScope:
         lane or the channel (as on main) are both fine here."""
         from gateway.config import GatewayConfig, Platform
         from gateway.run import GatewayRunner
-        from gateway.session_authority import initialize_session_authority
+        from tests.fakes.runtime_owner import initialize_session_authority
         from gateway.session_ingress import executing_admission
         from persistence_assembly import close_stores_under
         from tests.waiting import async_wait_until
@@ -515,7 +515,7 @@ class TestSlashOwnerScope:
         to the channel. The per-row invocation data is dropped once the row ran or was cancelled."""
         from gateway.config import GatewayConfig, Platform
         from gateway.run import GatewayRunner
-        from gateway.session_authority import initialize_session_authority
+        from tests.fakes.runtime_owner import initialize_session_authority
         from gateway.session_contract import SessionActor, SessionRef
         from gateway.session_ingress import executing_admission
         from persistence_assembly import close_stores_under
@@ -587,7 +587,7 @@ class TestSlashOwnerScope:
         admission started the drain."""
         from gateway.config import GatewayConfig, Platform
         from gateway.run import GatewayRunner
-        from gateway.session_authority import initialize_session_authority
+        from tests.fakes.runtime_owner import initialize_session_authority
         from gateway.session_ingress import executing_admission
         from persistence_assembly import close_stores_under
         from tests.waiting import async_wait_until
@@ -887,9 +887,12 @@ class TestSlashOwnerScope:
                 runner._enqueue_fifo(turn_ctx.session_key, runner._synthetic_prompt_event(
                     opening.source, "[Continuing toward your standing goal]\nGoal: prior"), adapter)
                 runner._enqueue_fifo(turn_ctx.session_key, queued, adapter)
-                # Goal cleanup empties the slot and leaves the queued text in the overflow.
+                # The fork promotes retained text immediately. Recreate the empty-slot overflow
+                # this test exercises after checking that the promotion preserved the original event.
                 assert runner._clear_goal_pending_continuations(turn_ctx.session_key, adapter) == 1
-                assert state.conversation.queued_events == [queued]
+                assert adapter._pending_messages.pop(turn_ctx.session_key) is queued
+                assert not state.conversation.queued_events
+                state.conversation.queued_events.append(queued)
             assert turn_ctx.session_key not in adapter._pending_messages
             first = {"interrupted": True, "messages": []}
             event, pending = await runner._run_agent_drain_pending(
@@ -1140,7 +1143,7 @@ class TestSlashRestartRecovery:
         shutdown resume mark there, and a DM slash turn keeps both."""
         from gateway.config import GatewayConfig, Platform
         from gateway.run import GatewayRunner
-        from gateway.session_authority import initialize_session_authority
+        from tests.fakes.runtime_owner import initialize_session_authority
         from gateway.session_ingress import executing_admission
         from persistence_assembly import close_stores_under
         from tests.waiting import async_wait_until

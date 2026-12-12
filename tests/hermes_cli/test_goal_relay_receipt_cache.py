@@ -7,7 +7,8 @@ import os
 
 import pytest
 
-from hermes_cli import goals, goals_relay_receipts
+from hermes_cli.goals import manager as goals
+from hermes_cli import goals_relay_receipts
 
 
 def _row(rid: str, **extra) -> str:

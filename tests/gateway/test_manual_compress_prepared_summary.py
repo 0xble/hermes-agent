@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -42,7 +42,7 @@ def _manual_compress(live, tmp_cc, msgs):
     persisted: list = []
     gateway = SimpleNamespace(
         _session_key_for_source=lambda _source: "tg:1",
-        _resolve_session_agent_runtime=lambda **_kw: ("m", {"api_key": "k"}),
+        _resolve_session_agent_runtime_async=AsyncMock(return_value=("m", {"api_key": "k"})),
         _resolve_session_reasoning_config=lambda **_kw: None, _build_manual_compression_agent=_build_agent,
         _cached_agent_for=lambda _key, **_kw: live, _run_in_executor_with_context=_in_executor,
         _persist_manual_compression=_persist, _evict_cached_agent=lambda _key: pc.release_for_agent(live),

@@ -1459,8 +1459,9 @@ class MessageRepository(Protocol):
         ...
 
     def record_outbound_platform_message(self, session_id: SessionId, platform_message_id: str, content: str,
-                                         message_uid: str | None = None) -> bool:
-        """Attach a successful transport send to the active ``assistant`` row carrying ``message_uid``: its ``platform_message_id`` is set unless one is already there (first receipt wins). True when the row holds a receipt afterwards; False when no ``message_uid`` is given or no such row exists."""
+                                         message_uid: str | None = None,
+                                         metadata: Mapping[str, str] | None = None) -> bool:
+        """Attach a successful transport send to the active ``assistant`` row carrying ``message_uid``: its ``platform_message_id`` is set unless one is already there (first receipt wins), merging any supplied display metadata in the same write. True when the row holds a receipt afterwards; False when no ``message_uid`` is given or no such row exists."""
         ...
 
     def latest_user_display_metadata(self, session_ids: Sequence[str], *, display_kind: str, key: str,

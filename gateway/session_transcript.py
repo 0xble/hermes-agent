@@ -562,8 +562,9 @@ class SessionTranscriptMixin:
             store = self._persistence_for_session_id(session_id)
             if store is None:
                 return False
+            from gateway.reply_anchor import anchor_metadata
             if store.messages.record_outbound_platform_message(
-                    session_id, platform_message_id, content, message_uid=message_uid, anchor=anchor):
+                    session_id, platform_message_id, content, message_uid=message_uid, metadata=anchor_metadata(anchor)):
                 return True
             key = (session_id, str(message_uid))
             pending = self._lazy("_pending_outbound_platform_messages", dict)

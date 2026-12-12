@@ -248,7 +248,7 @@ class TestCLIJudgeGate:
         # Match the real judge_goal contract:
         # (verdict, reason, parse_failed, wait_directive, transport_failed)
         monkeypatch.setattr(
-            "hermes_cli.goals.kanban_loop.judge_goal",
+            "hermes_cli.goals.judge_goal",
             lambda **kw: (verdict, reason, False, None, False),
         )
 

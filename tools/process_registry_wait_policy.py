@@ -19,6 +19,10 @@ from __future__ import annotations
 import logging
 import threading
 
+from agent import delegation_context
+from gateway import session_context, session_finite
+from terminal_backends import hosted_scope, process_registry_wait
+
 logger = logging.getLogger(__name__)
 
 _PROMOTE_AFTER = 2
@@ -92,15 +96,14 @@ def _can_deliver_completion() -> bool:
 
 def _completion_delivery_supported(*, explicit_notify: bool = False) -> bool:
     """Account for same-turn delivery and the gateway's explicitly requested wakes."""
-    from agent.delegation_context import is_delegated_child_context
-    from gateway.session_context import NON_MESSAGING_SESSION_SURFACES, async_delivery_supported, get_session_env
-    from gateway.session_finite import is_finite_turn
-    if is_finite_turn():
+    if session_finite.is_finite_turn():
         return finite_turn_delivers_completions()
-    if not async_delivery_supported() or is_delegated_child_context():
+    if not session_context.async_delivery_supported() or delegation_context.is_delegated_child_context():
         return False
-    if explicit_notify and get_session_env("HERMES_SESSION_PLATFORM", "") not in NON_MESSAGING_SESSION_SURFACES:
-        return True
+    if explicit_notify:
+        platform = session_context.get_session_env("HERMES_SESSION_PLATFORM", "")
+        if platform not in session_context.NON_MESSAGING_SESSION_SURFACES:
+            return True
     return _notifications_on()
 
 
@@ -130,11 +133,8 @@ def finite_turn_delivers_completions() -> bool:
     not take, so one exit is never delivered twice. A hosted scope (no consumer binds it), a
     delegated child (its completion goes to the parent only on handoff) and ``off`` notifications are
     excluded."""
-    from agent.delegation_context import is_delegated_child_context  # health: allow PLC0415 -- lazy: process_manage stays import-light
-    from gateway.session_finite import is_finite_turn  # health: allow PLC0415 -- this module's lazy gateway imports keep process_manage import-light
-    from terminal_backends.hosted_scope import hosted_scope  # health: allow PLC0415 -- lazy like the imports above
-    return (is_finite_turn() and hosted_scope() is None and not is_delegated_child_context()
-            and _notifications_on())
+    return (session_finite.is_finite_turn() and hosted_scope.hosted_scope() is None
+            and not delegation_context.is_delegated_child_context() and _notifications_on())
 
 
 def _caller_receives_completion(session) -> bool:
@@ -143,14 +143,12 @@ def _caller_receives_completion(session) -> bool:
     process stays with its owner) and ``should_surface_notification`` (a subagent-owned process is
     suppressed unless handed off or ``delegation.surface_child_process_notifications`` is on). Fails
     closed: an unbound caller cannot prove ownership of a keyed process."""
-    from gateway.session_context import get_session_env
-    from terminal_backends.hosted_scope import producer_fields
     from terminal_backends.process_registry import ProcessRegistry
     from agent.completion_notices.rendering import should_surface_notification
-    caller_key = get_session_env("HERMES_SESSION_KEY", "")
+    caller_key = session_context.get_session_env("HERMES_SESSION_KEY", "")
     evt = {"type": "completion", "session_id": session.id, "session_key": session.session_key,
            "task_id": session.task_id, "owner_task_id": session.owner_task_id,
-           **producer_fields(session.sandbox_key)}
+           **hosted_scope.producer_fields(session.sandbox_key)}
     if session.session_key and not caller_key:
         return False
     return ProcessRegistry._owns_event(evt, caller_key, None, False) and should_surface_notification(evt)
@@ -177,9 +175,8 @@ def _promote(registry, session) -> None:
     process started silently also needs the chat routing stamped and a watcher armed (the finite-turn
     hold is already installed by the caller before claiming ``notify_on_complete``)."""
     from tools.terminal_tool_background import _register_completion_watcher, _stamp_gateway_routing
-    from gateway.session_context import get_session_env
     if not session.watcher_platform:
-        _stamp_gateway_routing(session, get_session_env)
+        _stamp_gateway_routing(session, session_context.get_session_env)
     # watcher_interval is set only by _register_completion_watcher: 0 means no watcher yet.
     if session.watcher_platform and not session.watcher_interval:
         _register_completion_watcher(registry, session, session.session_key)
@@ -228,16 +225,14 @@ def apply_wait_poll_policy(action: str, session_id: str, result: dict) -> dict:
         # The note below promises this turn the result, so hold it whether this call or an earlier turn
         # armed the notice; BEFORE enabling notify_on_complete, so a running watcher cannot race an exit
         # between claim and promote and deliver a duplicate notice.
-        from gateway.session_finite import hold_for_finite_turn  # health: allow PLC0415 -- lazy gateway import
-        hold_for_finite_turn(session)
+        session_finite.hold_for_finite_turn(session)
     if not session.notify_on_complete:
         if not _claim_notify_if_running(process_registry, session):
             # Exited between the wait/poll and this check, before the flag was set: no completion
             # was queued, so hand back the exit itself instead of promising a message.
             _forget(session.id)
             if action == "wait":
-                from terminal_backends.process_registry_wait import consume_settled_exit
-                return consume_settled_exit(process_registry, session_id, session) or result
+                return process_registry_wait.consume_settled_exit(process_registry, session_id, session) or result
             return process_registry.poll(session_id)
         _promote(process_registry, session)
     note = _FINITE_STOP_NOTE.format(sid=session.id) if finite_turn_delivers_completions() else _STOP_NOTE.format(sid=session.id)

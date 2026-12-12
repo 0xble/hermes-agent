@@ -1,7 +1,7 @@
 """Goal authority matching and recorded-user/evidence helpers.
 
 The facade imports these names below its relay readers. Functions late-bind facade
-state so monkeypatches on ``hermes_cli.goals`` remain the production seam.
+state so monkeypatches on ``hermes_cli.goals.manager`` remain the production seam.
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ logger = logging.getLogger("hermes_cli.goals")
 
 
 def _facade():
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     return goals
 
 

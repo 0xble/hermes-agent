@@ -45,9 +45,9 @@ def _recording_judge(seen):
 
 
 def test_cli_gate_transport_failure_fails_open_but_genuine_verdict_rejects():
-    with _aux_client(), patch("hermes_cli.goals.kanban_loop.judge_goal", return_value=_TRANSPORT_FAILED):
+    with _aux_client(), patch("hermes_cli.goals.judge_goal", return_value=_TRANSPORT_FAILED):
         assert kanban_cli._goal_mode_handoff_rejection(_task(), "evidence") == ("done", None)
-    with _aux_client(), patch("hermes_cli.goals.kanban_loop.judge_goal", return_value=_GENUINE_CONTINUE):
+    with _aux_client(), patch("hermes_cli.goals.judge_goal", return_value=_GENUINE_CONTINUE):
         assert kanban_cli._goal_mode_handoff_rejection(_task(), "evidence") == (
             "continue", "goal not met yet")
 
@@ -64,14 +64,14 @@ def test_tool_gate_transport_failure_fails_open_but_genuine_verdict_rejects():
 def test_cli_gate_binds_per_task_affinity_scope():
     """Headless judge call runs under kanban:<task_id>; a bound scope is kept."""
     seen = []
-    with _aux_client(), patch("hermes_cli.goals.kanban_loop.judge_goal", side_effect=_recording_judge(seen)):
+    with _aux_client(), patch("hermes_cli.goals.judge_goal", side_effect=_recording_judge(seen)):
         assert kanban_cli._goal_mode_handoff_rejection(_task("task-9"), "ev") == ("done", None)
     assert seen == ["kanban:task-9"]
     assert get_affinity_scope() is None
 
     token = set_affinity_scope("outer-conversation")
     try:
-        with _aux_client(), patch("hermes_cli.goals.kanban_loop.judge_goal", side_effect=_recording_judge(seen)):
+        with _aux_client(), patch("hermes_cli.goals.judge_goal", side_effect=_recording_judge(seen)):
             kanban_cli._goal_mode_handoff_rejection(_task("task-9"), "ev")
     finally:
         reset_affinity_scope(token)

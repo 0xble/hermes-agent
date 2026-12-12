@@ -1,6 +1,7 @@
 """The SQLite message repository: the transcript verbs over the conversation store functions."""
 
 from __future__ import annotations
+from persistence.sqlite._schema_ddl import _MERGE_DISPLAY_META
 
 import json
 from contextlib import contextmanager
@@ -812,7 +813,8 @@ class SQLiteMessageRepository:
                 "AND content = ?" + timestamp_clause + " LIMIT 1", params) is not None
 
     def record_outbound_platform_message(self, session_id: SessionId, platform_message_id: str, content: str,
-                                         message_uid: str | None = None) -> bool:
+                                         message_uid: str | None = None,
+                                         metadata: Mapping[str, str] | None = None) -> bool:
         if not message_uid:
             return False
 
@@ -824,6 +826,10 @@ class SQLiteMessageRepository:
                 return False
             if row[1] is not None:
                 return True  # the exact row already has its primary receipt; never overwrite it
+            if metadata:
+                return bool(conn.execute(
+                    f"UPDATE messages SET platform_message_id = ?, display_metadata = {_MERGE_DISPLAY_META} WHERE id = ?",
+                    (str(platform_message_id), json.dumps(dict(metadata)), row[0])).rowcount)
             return bool(conn.execute("UPDATE messages SET platform_message_id = ? WHERE id = ?",
                                      (str(platform_message_id), row[0])).rowcount)
         holder = self._store.holder()

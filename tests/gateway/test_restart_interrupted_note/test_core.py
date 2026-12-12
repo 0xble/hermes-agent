@@ -1533,6 +1533,7 @@ def _post_delivery_turn_runner(store, source, entry):
     from gateway.run_turn import GatewayTurnMixin
 
     runner: Any = object.__new__(GatewayTurnMixin)
+    runner._hold_bot_chain_after_failure = Mock()
     runner._sessions_map = GatewayRunner._sessions_map.__get__(runner)
     runner._session_state = GatewayRunner._session_state.__get__(runner)
     runner._run_in_executor_with_context = GatewayRunner._run_in_executor_with_context.__get__(runner)

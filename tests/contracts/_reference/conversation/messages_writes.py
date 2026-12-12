@@ -344,7 +344,8 @@ class MessageWritesMixin(MessageBase):
             for row in transcript.rows)
 
     def record_outbound_platform_message(self, session_id: SessionId, platform_message_id: str, content: str,
-                                         message_uid: str | None = None) -> bool:
+                                         message_uid: str | None = None,
+                                         metadata: Mapping[str, str] | None = None) -> bool:
         scope = self._backend.scope
         transcript = self._transcript(scope, session_id)
         if not message_uid or transcript is None:
@@ -355,7 +356,10 @@ class MessageWritesMixin(MessageBase):
             return False
         row = max(rows, key=lambda item: item.id)
         if row.message.platform_message_id is None:
-            row.message = replace(row.message, platform_message_id=str(platform_message_id))
+            display = row.message.display_metadata
+            if metadata:
+                display = {**(display or {}), **metadata}
+            row.message = replace(row.message, platform_message_id=str(platform_message_id), display_metadata=display)
             self._bump_transcript_revision(scope, session_id)
         return True
 

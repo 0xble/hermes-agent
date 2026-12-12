@@ -6,7 +6,8 @@ import time
 
 import pytest
 
-from hermes_cli import goals, session_controls
+from hermes_cli.goals import manager as goals
+from hermes_cli import session_controls
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
 from persistence_assembly import open_persistence, profile_scope

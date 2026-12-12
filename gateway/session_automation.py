@@ -1009,7 +1009,7 @@ async def _cancel_reset_pinned_wake(authority, row, new_session_id):
     from gateway.session_runtime_workers import track_mutation
 
     async def cancel_and_settle():
-        if await _withdraw(authority, row):
+        if await withdraw_queued(authority, row):
             event = MessageEvent(text=payload['text'], internal=True, metadata=deepcopy(metadata),
                                  source=authority.sessions[row.target_session_id].source)
             await authority.runner._release_unsettled_loop_tick(event, ran=False)
@@ -1048,7 +1048,7 @@ async def move_route_wakes(runner, session_key, old_session_id):
         # A reaction answers the conversation it was made in, which the rotation closed. It is
         # withdrawn even behind an ``unknown`` head, which only pauses what would move.
         if reaction_admission(admission_row(row)):
-            await _withdraw(authority, row)
+            await withdraw_queued(authority, row)
     if any(row.status == 'unknown' for row in rows):
         return
     actor = SessionActor('messaging-control', authority.profile_id, frozenset({'session:submit', 'session:control'}), 'reset')
@@ -1117,7 +1117,7 @@ async def _reset_and_retarget_local(authority, runner, session_key, old_session_
                     and descriptor.get('target') in old_targets):
                 # A reaction answers the conversation it was made in; the reset closed it, so it is
                 # withdrawn (retarget leaves it stale, which would otherwise stall this FIFO).
-                await _withdraw(authority, row)
+                await withdraw_queued(authority, row)
             elif row.admission_id in moved:
                 await _cancel_reset_pinned_wake(authority, row, entry.session_id)
     if moved:

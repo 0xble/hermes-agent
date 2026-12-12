@@ -21,7 +21,7 @@ def hermes_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     # These tests own fresh temporary DB files, never live process-held generations; enumerating every host FD on
     # each open/close dominates the loop tests on macOS.
-    monkeypatch.setattr("persistence.sqlite._state.dbfile._iter_darwin_fd_targets", lambda: iter(()))
+    monkeypatch.setattr("persistence.sqlite._state.darwinfds.iter_darwin_fd_targets", lambda: iter(()))
     goals._DB_CACHE.clear()
     yield home
     goals._DB_CACHE.clear()

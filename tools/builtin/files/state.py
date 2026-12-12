@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Mapping, NewType, Optional
 
 from terminal_backends.hosted_scope import current_sandbox_key, hosted_scope
-
+from tools import file_backend_state
 from tools.node_execution import current_execution, physical_path_key
 
 Version = NewType("Version", str)
@@ -109,8 +109,7 @@ def _host_version_for_compat(resolved: str) -> Version | None:
     Returns None when hosted or absent so compat callers stay host-only.
     """
     if current_execution():
-        from tools.file_backend_state import version
-        snapshot = version(resolved)
+        snapshot = file_backend_state.version(resolved)
         return version_from_snapshot(snapshot) if snapshot else None
     if hosted_scope() is not None:
         return None

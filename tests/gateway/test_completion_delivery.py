@@ -161,7 +161,7 @@ async def test_watcher_keeps_draining_while_orphan_sweep_holds_ledger_lock(
     monkeypatch, isolated_registry,
 ):
     from agent.subagents import background as async_delegation
-    from persistence.sqlite.authority.coordination import SQLiteCoordinationRepository
+    from contextlib import contextmanager
     from tests.waiting import async_wait_until
 
     adapter = SimpleNamespace(handle_message=AdmittingHandler())
@@ -175,13 +175,15 @@ async def test_watcher_keeps_draining_while_orphan_sweep_holds_ledger_lock(
     monkeypatch.setattr(async_delegation, "ORPHAN_SWEEP_INTERVAL_S", 0)
 
     entered, release = Event(), Event()
-    list_orphans = SQLiteCoordinationRepository.list_orphan_completions
+    transaction = async_delegation._transaction
 
-    def stall_first_sweep(store, **kwargs):
-        if not entered.is_set():
-            entered.set()
-            assert release.wait(15), "test did not release the ledger lock"
-        return list_orphans(store, **kwargs)
+    @contextmanager
+    def stall_first_sweep(**kwargs):
+        with transaction(**kwargs) as conn:
+            if not entered.is_set() and async_delegation._DB_LOCK.locked():
+                entered.set()
+                assert release.wait(15), "test did not release the ledger lock"
+            yield conn
 
     sweeps = []
     sweep = runner._sweep_orphaned_completion_ledgers
@@ -202,7 +204,7 @@ async def test_watcher_keeps_draining_while_orphan_sweep_holds_ledger_lock(
             pending.put({"type": "watch_match", "session_id": "proc_ledger_test",
                          "session_key": "agent:main:telegram:dm:123:42", "pattern": "READY"})
 
-    monkeypatch.setattr(SQLiteCoordinationRepository, "list_orphan_completions", stall_first_sweep)
+    monkeypatch.setattr(async_delegation, "_transaction", stall_first_sweep)
     monkeypatch.setattr(runner, "_sweep_orphaned_completion_ledgers", count_sweeps)
     monkeypatch.setattr(runner, "_drain_watch_notifications", observe_drains)
 
@@ -688,7 +690,7 @@ def test_process_tool_redacts_explicit_kill_output(monkeypatch):
         result["output"] = "PRIVATE_TOKEN=<redacted>\n"
         return result
 
-    monkeypatch.setattr(process_manage_tool, "_redact_process_result", _redact)
+    monkeypatch.setattr(pr_module, "_redact_process_result", _redact)
 
     result = json.loads(process_manage_tool._handle_process({
         "action": "kill",
@@ -1544,15 +1546,13 @@ def test_a_cancelled_delivery_leaves_a_late_claim_to_its_defer(isolated_registry
 
     adapter = SimpleNamespace(handle_message=AdmittingHandler())
     runner = _runner(adapter)
-    real_settle = runner._settle_durable_claim
+    real_defer = async_delegation.defer_completion_delivery
 
-    def settle(operation, delegation_id, claim_id):
-        result = real_settle(operation, delegation_id, claim_id)
-        if operation == "defer" and delegation_id:
+    def defer(delegation_id, claim_id):
+        result = real_defer(delegation_id, claim_id)
+        if delegation_id:
             deferred.set()
         return result
-
-    runner._settle_durable_claim = settle
 
     async def cancelled_delivery():
         task = asyncio.create_task(runner._deliver_completion_notification("result", dict(event)))
@@ -1561,7 +1561,8 @@ def test_a_cancelled_delivery_leaves_a_late_claim_to_its_defer(isolated_registry
         with pytest.raises(asyncio.CancelledError):
             await task
 
-    with patch.object(async_delegation, "claim_completion_delivery", slow_claim):
+    with (patch.object(async_delegation, "claim_completion_delivery", slow_claim),
+          patch.object(async_delegation, "defer_completion_delivery", defer)):
         asyncio.run(cancelled_delivery())
         unblock.set()
         assert deferred.wait(5)

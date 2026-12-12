@@ -17,7 +17,10 @@ def _runner(state, **kwargs):
     from types import MethodType
     from gateway.run_busy import GatewayBusySessionMixin
     from gateway.run_inbound import GatewayInboundMixin
+    from gateway.config import Platform
     runner = _watcher_runner(state, **kwargs)
+    runner._authorization_home_for_source = lambda source: None
+    runner._is_user_authorized_for_source = lambda source: source.platform == Platform.TELEGRAM
     for method in ("_follow_up_turn_scope", "_carry_over_event", "_follow_up_turn_event",
                    "_rotate_durable_active_turn", "_turn_resume_skipped"):
         setattr(runner, method, MethodType(getattr(GatewayBusySessionMixin, method), runner))
