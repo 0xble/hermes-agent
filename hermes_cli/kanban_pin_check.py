@@ -33,6 +33,7 @@ from agent.memory_provider import spawn_context_thread
 logger = logging.getLogger(__name__)
 
 PIN_CHECK_TIMEOUT_SECONDS = 10.0
+_LISTING_GRACE_SECONDS = 3.0  # after a definitive refusal, how long to wait for what the provider does serve
 DEFAULT_INTERVAL_SECONDS = 3600
 AUTHOR = "pin-check"
 _LISTED_MODELS = 12
@@ -52,6 +53,7 @@ class Resolution:
     detail: str = ""
     serves: tuple[str, ...] = ()
     stored: str = ""  # the pin as the card stores it (a bare alias name becomes ``@name``)
+    probe: Any = field(default=None, repr=False, compare=False)  # the switch result to list from, refusals only
 
     def refusal(self, model: str) -> str:
         served = ", ".join(self.serves[:_LISTED_MODELS]) or "no listed models"
@@ -114,6 +116,11 @@ def _listing(result: Any) -> tuple[str, ...]:
     return tuple(str(m.get("id") if isinstance(m, Mapping) else m) for m in ids)
 
 
+def _refusal(provider: str, detail: str, result: Any) -> Resolution:
+    """The refusal is decided; what the provider serves is fetched afterwards, off its critical path."""
+    return Resolution("unresolved", provider, detail, probe=result)
+
+
 def _switch(model: str, provider: str, config: Mapping[str, Any]) -> Resolution:
     from hermes_cli import model_switch
     from hermes_cli.model_alias_runtime import resolve_default_route
@@ -126,15 +133,17 @@ def _switch(model: str, provider: str, config: Mapping[str, Any]) -> Resolution:
     # A worker given a bare pin keeps the profile's provider, so check that provider, never one
     # the switch would infer from the model's name.
     launch = provider or (base.provider if resolve_provider_full(base.provider, users, customs) else "")
+    # ``alias_config``: aliases come from this profile's snapshot, never the process-global table a
+    # live /model switch resolves against.
     result = model_switch.switch_model(
         model, base.provider, base.model, base.base_url, explicit_provider=launch,
-        user_providers=users, custom_providers=customs)
+        user_providers=users, custom_providers=customs, alias_config=dict(config))
     target = provider or result.target_provider or base.provider
     soft = (result.target_provider or target) in _SOFT_MISS_PROVIDERS
     if result.listing_miss and not soft:
-        return Resolution("unresolved", target, "", _listing(result))
+        return _refusal(target, "", result)
     if result.rejected:  # the provider's own catalog or listing refused it, not a failed check
-        return Resolution("unresolved", target, (result.error_message or "").strip(), _listing(result))
+        return _refusal(target, (result.error_message or "").strip(), result)
     note = (result.error_message or result.warning_message or "").strip()
     if result.success and not note:
         return Resolution("ok", target)
@@ -144,9 +153,9 @@ def _switch(model: str, provider: str, config: Mapping[str, Any]) -> Resolution:
         from hermes_cli.models_validate import validate_requested_model
         verdict = validate_requested_model(result.new_model or model, result.target_provider)
         if verdict.get("listing_miss"):
-            return Resolution("unresolved", target, "", _listing(result))
+            return _refusal(target, "", result)
         if not verdict.get("accepted") and not verdict.get("unchecked"):  # a hard catalog refusal
-            return Resolution("unresolved", target, (verdict.get("message") or "").strip(), _listing(result))
+            return _refusal(target, (verdict.get("message") or "").strip(), result)
     return Resolution("unverified", target, note)
 
 
@@ -176,13 +185,19 @@ def _profile_scope(home: Optional[str]):
 def _alias_resolution(stored: str, config: Mapping[str, Any]) -> Resolution:
     """A card pinned to ``@alias`` runs the alias's live route, or blocks when the config dropped it."""
     from hermes_cli.model_alias_runtime import alias_names, resolve_model_alias, unknown_alias_message
+    from hermes_cli.model_switch import _load_direct_aliases
 
     names = alias_names(config)
     key = stored[1:].lower()
     if key not in names:
         return Resolution("unresolved", "", unknown_alias_message(stored, names), stored=stored)
     route = resolve_model_alias(key, config, required=True)
-    res = _switch(route.model, route.provider, config)
+    # The alias NAME is checked, on the provider label it declares, so the switch follows this alias's
+    # own endpoint: two aliases may serve one model id at different hosts, and a lookup by id would
+    # pick the first. (``route.provider`` is the normalized form, ``custom`` for a URL-bearing alias.)
+    declared = _load_direct_aliases(config).get(key)
+    label = declared.provider if declared is not None and declared.base_url else route.provider
+    res = _switch(key, label, config)
     if res.status == "unresolved":
         res = dataclasses.replace(
             res, detail=f"Alias {stored} points at {route.model} on {route.provider or 'the default provider'}. "
@@ -190,9 +205,7 @@ def _alias_resolution(stored: str, config: Mapping[str, Any]) -> Resolution:
     return res
 
 
-_switch_lock = threading.Lock()  # model_switch keeps one process-global alias table; one profile at a time
-# Checks queue behind that lock, so admission is bounded: a stalled provider costs at most this many
-# parked threads, and a check whose caller already gave up never starts.
+# A stalled provider costs at most this many parked check threads; the rest are refused at admission.
 _MAX_PENDING_CHECKS = 4
 _pending_checks = threading.BoundedSemaphore(_MAX_PENDING_CHECKS)
 
@@ -201,56 +214,68 @@ def resolve_pin(model: str, provider: Optional[str] = None, *, assignee: Optiona
                 canonicalize: bool = False) -> Resolution:
     """Resolve ``model`` on ``provider`` the way the worker launch for ``assignee`` does, under that
     profile's home, config and secrets (no assignee: the caller's own). ``canonicalize`` is for a pin
-    being set: a bare alias name is stored as ``@name``, read from that profile's config."""
+    being set: a bare alias name is stored as ``@name``, read from that profile's config.
+
+    Reading the profile's config and naming the pin is local and happens before the bounded provider
+    check, so a slow or busy provider never changes what the card would store."""
+    from hermes_cli.config import load_config_readonly
+    from hermes_cli.model_alias_runtime import ModelAliasError, card_model_alias
+
     model, provider = model.strip(), (provider or "").strip()
     home = None
     if assignee:
         home = _profile_home(assignee)
         if home is None:  # no profile here to judge it by: never use the caller's catalog or aliases
             return Resolution("unverified", provider, f"Assignee profile {assignee} was not found.", stored=model)
+    stored = model
+    try:
+        with _profile_scope(home):
+            config = load_config_readonly() or {}
+            if canonicalize and not provider:
+                stored = card_model_alias(model, config) or model
+    except ModelAliasError as exc:
+        return Resolution("unresolved", "", str(exc), stored=model)
+    except Exception as exc:  # a check that cannot run is unverified, never a refusal
+        logger.warning("kanban pin check: %s on %s failed", model, provider or "(default)", exc_info=True)
+        return Resolution("unverified", provider, f"Could not check: {exc}", stored=model)
     if not _pending_checks.acquire(blocking=False):
-        return Resolution("unverified", provider, "Too many provider checks are already pending.", stored=model)
+        return Resolution("unverified", provider, "Too many provider checks are already pending.", stored=stored)
     out: list[Resolution] = []
-    gave_up = threading.Event()
+    decided, listed = threading.Event(), threading.Event()
 
     def run() -> None:
-        from hermes_cli.config import load_config_readonly
-        from hermes_cli.model_alias_runtime import ModelAliasError, card_model_alias
-
-        stored = model
         try:
             with _profile_scope(home):
-                config = load_config_readonly() or {}
-                if canonicalize and not provider:
-                    stored = card_model_alias(model, config) or model
-                with _switch_lock:
-                    if gave_up.is_set():
-                        return
-                    if stored.startswith("@") and not provider:
-                        res = _alias_resolution(stored, config)
-                    else:
-                        res = _switch(stored, provider, config)
-                out.append(dataclasses.replace(res, stored=stored))
+                if stored.startswith("@") and not provider:
+                    res = _alias_resolution(stored, config)
+                else:
+                    res = _switch(stored, provider, config)
+                res = dataclasses.replace(res, stored=stored)
+                out.append(res)
+                decided.set()
+                if res.probe is not None:
+                    out.append(dataclasses.replace(res, serves=_listing(res.probe), probe=None))
         except ModelAliasError as exc:
-            out.append(Resolution("unresolved", "", str(exc), stored=model))
+            out.append(Resolution("unresolved", "", str(exc), stored=stored))
         except Exception as exc:  # a check that cannot run is unverified, never a refusal
             logger.warning("kanban pin check: %s on %s failed", model, provider or "(default)", exc_info=True)
             out.append(Resolution("unverified", provider, f"Could not check: {exc}", stored=stored))
         finally:
+            decided.set()
+            listed.set()
             _pending_checks.release()
 
     try:
-        worker = spawn_context_thread(run, name="kanban-pin-check")
-        worker.start()
+        spawn_context_thread(run, name="kanban-pin-check").start()
     except RuntimeError:
         _pending_checks.release()
-        return Resolution("unverified", provider, "Could not start the provider check.", stored=model)
-    worker.join(PIN_CHECK_TIMEOUT_SECONDS)
-    if out:
-        return out[0]
-    gave_up.set()
-    return Resolution("unverified", provider, f"The check timed out after {PIN_CHECK_TIMEOUT_SECONDS:g}s.",
-                      stored=model)
+        return Resolution("unverified", provider, "Could not start the provider check.", stored=stored)
+    if not decided.wait(PIN_CHECK_TIMEOUT_SECONDS) or not out:
+        return Resolution("unverified", provider, f"The check timed out after {PIN_CHECK_TIMEOUT_SECONDS:g}s.",
+                          stored=stored)
+    if out[0].probe is not None:
+        listed.wait(_LISTING_GRACE_SECONDS)
+    return dataclasses.replace(out[-1], probe=None)
 
 
 # ── sweep ───────────────────────────────────────────────────────────────────────────────────────

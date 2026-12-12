@@ -561,21 +561,6 @@ def test_a_reassignment_during_the_check_is_rechecked_under_the_new_assignee(boa
     assert checked == ["a", "other"]
 
 
-def test_the_profile_scoped_switch_runs_under_one_lock(conn, monkeypatch):
-    """The model-switch alias table is one process-global: two profiles' checks must not interleave."""
-    from hermes_cli import kanban_pin_check as kpc, model_switch
-
-    held = []
-
-    def probe(raw, current_provider, *args, **kwargs):
-        held.append(kpc._switch_lock.locked())
-        return ModelSwitchResult(success=True, new_model=raw, target_provider=current_provider)
-
-    monkeypatch.setattr(model_switch, "switch_model", probe)
-    assert kpc.resolve_pin("m-good", "fake", assignee="a").status == "ok"
-    assert held == [True]
-
-
 def test_a_sweep_thread_that_cannot_start_leaves_the_hook_usable(conn, monkeypatch):
     from hermes_cli import kanban_pin_check as kpc
 
@@ -735,4 +720,81 @@ def test_stalled_checks_do_not_accumulate_threads_or_run_after_their_caller_gave
     release.set()
     for t in live:
         t.join(5)
-    assert calls == [1]  # work queued behind the stalled check expired with its caller
+    assert len(calls) == kpc._MAX_PENDING_CHECKS  # the rest were refused at admission, never started
+
+
+# ── review rework 5 ─────────────────────────────────────────────────────────────────────────────
+
+def test_a_check_never_touches_the_process_wide_alias_table(board, conn, profile_port):
+    """The gateway's /model shares model_switch.DIRECT_ALIASES: a sweep under another profile must not
+    replace what a foreground switch is resolving against."""
+    from hermes_cli import kanban_pin_check as kpc, model_switch
+
+    (board / "config.yaml").write_text(
+        (board / "config.yaml").read_text() + "model_aliases:\n  callers:\n    model: m-good\n    provider: fake\n")
+    _alias_profile(board, "other", profile_port)
+    model_switch.DIRECT_ALIASES.clear()
+    model_switch._ensure_direct_aliases()
+    before = dict(model_switch.DIRECT_ALIASES)
+    assert "callers" in before and "opus" not in before
+    assert kpc.resolve_pin("@opus", None, assignee="other").status == "ok"
+    assert kpc.resolve_pin("m-good", "fake", assignee="a").status == "ok"
+    assert model_switch.DIRECT_ALIASES == before
+
+
+def test_the_pin_is_checked_against_the_exact_alias_route_not_a_model_id_lookalike(board, conn, listing_port,
+                                                                                    profile_port):
+    """Two aliases may serve one model id at different endpoints: reverse lookup by id picks the first."""
+    from hermes_cli import kanban_pin_check as kpc
+
+    mine = board / "profiles" / "a" / "config.yaml"
+    mine.write_text(mine.read_text() + (
+        "model_aliases:\n"
+        f"  first:\n    model: m-good\n    provider: fake\n    base_url: http://127.0.0.1:{listing_port}/v1\n"
+        f"  second:\n    model: m-good\n    provider: fake\n    base_url: http://127.0.0.1:{profile_port}/v1\n"))
+    assert kpc.resolve_pin("@first", None, assignee="a").status == "ok"
+    res = kpc.resolve_pin("@second", None, assignee="a")
+    assert res.status == "unresolved" and "p-only" in res.serves
+
+
+@pytest.mark.parametrize("how", ["timeout", "saturated"])
+def test_a_slow_or_busy_check_still_stores_the_alias_as_an_alias(board, conn, profile_port, monkeypatch, how):
+    from hermes_cli import kanban_pin_check as kpc, model_switch
+
+    _alias_profile(board, "other", profile_port)
+    release = threading.Event()
+    monkeypatch.setattr(model_switch, "switch_model", lambda *a, **k: release.wait(30))
+    monkeypatch.setattr(kpc, "PIN_CHECK_TIMEOUT_SECONDS", 0.2)
+    held = []
+    if how == "saturated":
+        while kpc._pending_checks.acquire(blocking=False):
+            held.append(1)
+    try:
+        tid = kb.create_task(conn, title="pin", assignee="other")
+        assert kb.set_model_override(conn, tid, "opus", reason="why")
+        assert kb.get_task(conn, tid).model_override == "@opus"
+        assert _events(conn, tid, "model_override_set")[-1]["warning"]
+    finally:
+        release.set()
+        for _ in held:
+            kpc._pending_checks.release()
+
+
+def test_a_definitive_miss_is_not_lost_to_the_slow_diagnostic_listing(conn, monkeypatch):
+    """The refusal is decided by the first lookup; what the provider serves is only for the message."""
+    import time
+    from hermes_cli import kanban_pin_check as kpc, model_switch
+
+    monkeypatch.setattr(model_switch, "switch_model", lambda *a, **k: ModelSwitchResult(
+        success=True, new_model="ghost", target_provider="fake", listing_miss=True))
+    stall = threading.Event()
+    monkeypatch.setattr(kpc, "_listing", lambda result: stall.wait(30) or ())
+    monkeypatch.setattr(kpc, "PIN_CHECK_TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setattr(kpc, "_LISTING_GRACE_SECONDS", 0.1)
+    started = time.monotonic()
+    try:
+        res = kpc.resolve_pin("ghost", "fake", assignee="a")
+        assert res.status == "unresolved" and res.serves == ()
+        assert time.monotonic() - started < 3
+    finally:
+        stall.set()

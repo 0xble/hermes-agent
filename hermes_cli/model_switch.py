@@ -16,7 +16,7 @@ import re
 import unicodedata
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import Any, NamedTuple, Optional
+from typing import Any, Mapping, NamedTuple, Optional
 
 from hermes_cli.providers import (
     LLAMACPP_ALIASES, ProviderDef, custom_provider_aliases, determine_api_mode, get_label,
@@ -792,17 +792,21 @@ def _provider_identity(name: str, user_providers: Optional[dict] = None,
 
 
 def resolve_alias(raw_input: str, current_provider: str, user_providers: Optional[dict] = None,
-                  custom_providers: Optional[list] = None) -> Optional[tuple[str, str, str]]:
+                  custom_providers: Optional[list] = None, *,
+                  aliases: Optional[Mapping[str, DirectAlias]] = None) -> Optional[tuple[str, str, str]]:
     """Resolve a short alias against the current provider's catalog.
 
     Direct aliases (and reverse lookup by exact model id) win; then :data:`MODEL_ALIASES` is
     matched against the provider's models.dev catalog by ``vendor/family`` prefix (``family``
     for non-aggregators). Returns ``(provider, resolved_model_id, alias_name)`` or None; raises
-    :class:`AmbiguousAliasError` when several catalog models match."""
+    :class:`AmbiguousAliasError` when several catalog models match. ``aliases`` is a caller-owned
+    table (another profile's, say) read instead of the process-global one, which it never touches."""
     key = raw_input.strip().lower()
 
-    _ensure_direct_aliases()
-    direct = DIRECT_ALIASES.get(key)
+    if aliases is None:
+        _ensure_direct_aliases()
+        aliases = DIRECT_ALIASES
+    direct = aliases.get(key)
     if direct is not None:
         return (direct.provider, direct.model, key)
 
@@ -812,7 +816,7 @@ def resolve_alias(raw_input: str, current_provider: str, user_providers: Optiona
     # not a routing decision and the wrong alias hands back another provider's base_url.
     reverse_fallback: Optional[tuple[str, str, str]] = None
     current_id = _provider_identity(current_provider, user_providers, custom_providers)
-    for alias_name, da in DIRECT_ALIASES.items():
+    for alias_name, da in aliases.items():
         if da.model.lower() != key:
             continue
         if _provider_identity(da.provider, user_providers, custom_providers) == current_id:
@@ -902,12 +906,13 @@ def get_authenticated_provider_slugs(
 
 def _resolve_alias_fallback(
     raw_input: str, authenticated_providers: list[str] = (), user_providers: Optional[dict] = None,
-    custom_providers: Optional[list] = None) -> Optional[tuple[str, str, str]]:
+    custom_providers: Optional[list] = None, *,
+    aliases: Optional[Mapping[str, DirectAlias]] = None) -> Optional[tuple[str, str, str]]:
     """Resolve an alias on the user's authenticated providers (``("openrouter", "nous")`` when none given).
 
     AmbiguousAliasError propagates: the alias exists on this provider, the user just has to
     choose — trying the next provider would silently switch them somewhere they didn't ask for."""
-    results = (resolve_alias(raw_input, p, user_providers, custom_providers)
+    results = (resolve_alias(raw_input, p, user_providers, custom_providers, aliases=aliases)
                for p in authenticated_providers or ("openrouter", "nous"))
     return next((r for r in results if r is not None), None)
 
@@ -1256,6 +1261,13 @@ class _Switch:
     validation_headers: dict = field(default_factory=dict)
     suppress_ollama_headers: bool = False
     validation: dict = field(default_factory=dict)
+    aliases: Optional[Mapping[str, DirectAlias]] = None  # a caller's own table; None = the process-global one
+
+    def direct_aliases(self) -> Mapping[str, DirectAlias]:
+        if self.aliases is not None:
+            return self.aliases
+        _ensure_direct_aliases()
+        return DIRECT_ALIASES
 
     def fail(self, message: str, **fields) -> ModelSwitchResult:
         return ModelSwitchResult(success=False, is_global=self.is_global, error_message=message, **fields)
@@ -1309,7 +1321,8 @@ def _route_explicit_provider(st: _Switch) -> Optional[ModelSwitchResult]:
                 f"Specify the model explicitly: /model <model-name> --provider {st.explicit_provider}")
 
     try:
-        alias_result = resolve_alias(st.new_model, st.target_provider, st.user_providers, st.custom_providers)
+        alias_result = resolve_alias(
+            st.new_model, st.target_provider, st.user_providers, st.custom_providers, aliases=st.aliases)
     except AmbiguousAliasError as err:
         return st.fail(_ambiguous_alias_message(err), target_provider=st.target_provider)
     if alias_result is not None:
@@ -1329,7 +1342,8 @@ def _route_alias_fallback(st: _Switch, key: str) -> Optional[ModelSwitchResult]:
         current_provider=st.current_provider, user_providers=st.user_providers, custom_providers=st.custom_providers,
     )
     try:
-        fallback_result = _resolve_alias_fallback(st.raw_input, authed, st.user_providers, st.custom_providers)
+        fallback_result = _resolve_alias_fallback(
+            st.raw_input, authed, st.user_providers, st.custom_providers, aliases=st.aliases)
     except AmbiguousAliasError as err:
         return st.fail(_ambiguous_alias_message(err))
     if fallback_result is None:
@@ -1426,7 +1440,8 @@ def _route_from_model_input(st: _Switch) -> Optional[ModelSwitchResult]:
         st.target_provider, st.new_model, st.resolved_alias = "moa", moa_match, ""
     else:
         try:
-            alias_result = resolve_alias(raw_input, current_provider, st.user_providers, st.custom_providers)
+            alias_result = resolve_alias(
+                raw_input, current_provider, st.user_providers, st.custom_providers, aliases=st.aliases)
         except AmbiguousAliasError as err:
             return st.fail(_ambiguous_alias_message(err))
         if alias_result is not None:
@@ -1537,7 +1552,7 @@ def _creds_for_switched_provider(st: _Switch) -> Optional[ModelSwitchResult]:
         # would pair the vendor key with the foreign host, and _apply_direct_alias_endpoint then
         # sees a same-origin credential and keeps it (#28660).
         from hermes_cli.runtime_provider import _resolves_to_custom
-        da = DIRECT_ALIASES.get(st.resolved_alias) if st.resolved_alias else None
+        da = st.direct_aliases().get(st.resolved_alias) if st.resolved_alias else None
         alias_url = da.base_url if da is not None and _resolves_to_custom(st.target_provider) else None
         try:
             st.resolve_runtime(requested=st.target_provider, explicit_base_url=alias_url or None)
@@ -1656,8 +1671,7 @@ def _resolve_switch_credentials(st: _Switch) -> Optional[ModelSwitchResult]:
 
     # Direct alias override: use the alias's exact base_url if set.
     if st.resolved_alias:
-        _ensure_direct_aliases()
-        da = DIRECT_ALIASES.get(st.resolved_alias)
+        da = st.direct_aliases().get(st.resolved_alias)
         if da is not None and da.base_url:
             _apply_direct_alias_endpoint(st, da)
             st.alias_endpoint_applied = True
@@ -1827,8 +1841,12 @@ def _build_switch_result(st: _Switch) -> ModelSwitchResult:
 def switch_model(
     raw_input: str, current_provider: str, current_model: str, current_base_url: str = "",
     current_api_key: str = "", is_global: bool = False, explicit_provider: str | None = "",
-    user_providers: dict | None = None, custom_providers: list | None = None) -> ModelSwitchResult:
+    user_providers: dict | None = None, custom_providers: list | None = None,
+    alias_config: dict | None = None) -> ModelSwitchResult:
     """Core model-switching pipeline shared between CLI and gateway.
+
+    ``alias_config`` is a config snapshot to read direct aliases from instead of the process-global
+    table, so a caller checking another profile's route never replaces what a live switch resolves.
 
     Route (PATH A with ``--provider``, else PATH B) -> credentials -> validation -> result; each
     step returns a failure :class:`ModelSwitchResult` to stop the chain, or ``None`` to continue.
@@ -1840,7 +1858,8 @@ def switch_model(
         raw_input=raw_input, current_provider=current_provider, current_model=current_model,
         current_base_url=current_base_url, current_api_key=current_api_key, is_global=is_global,
         explicit_provider=explicit_provider, user_providers=user_providers, custom_providers=custom_providers,
-        new_model=raw_input.strip(), target_provider=current_provider)
+        new_model=raw_input.strip(), target_provider=current_provider,
+        aliases=None if alias_config is None else _load_direct_aliases(alias_config))
     route = _route_explicit_provider if explicit_provider else _route_from_model_input
     for step in (route, _resolve_switch_credentials, _validate_switch):
         fail = step(st)
