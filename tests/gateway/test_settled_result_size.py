@@ -33,5 +33,6 @@ def test_stored_result_is_bounded_and_redaction_skips_earlier_turns(owner, monke
         with owner.db._read_ctx() as conn:
             sizes.append(conn.execute('SELECT length(value) FROM state_meta WHERE key=?',
                                       ('gateway.admission.result.v1.' + row['admission_id'],)).fetchone()[0])
-    assert sizes[0] == sizes[1] < 1024, sizes
+    # stored_at is a float whose repr length varies by a few bytes between turns.
+    assert abs(sizes[0] - sizes[1]) <= 8 and max(sizes) < 1024, sizes
     assert not any('history-sentinel' in text or 'd' * 500 in text for text in seen), 'redacted discarded copies'
