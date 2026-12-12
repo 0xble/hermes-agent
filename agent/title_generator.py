@@ -1272,12 +1272,12 @@ def _current_title(session_db, session_id: str) -> Optional[str]:
 
 def _settle_failed_title(
     session_db, session_id: str, user_message: str, title: str, title_callback: Optional[TitleCallback],
-    retry_kwargs: dict,
+    retry_kwargs: dict, *, model_failed: bool, source: str,
 ) -> None:
     """Every title model failed and the derived title stands: tell the consumer once so it can settle
     the topic (keyword icon included) instead of waiting for a model title that may never come, and
-    schedule the bounded later retries."""
-    if _has_upgraded_title(session_db, session_id):
+    schedule the bounded later retries. A no-op unless the derived title stands after a model failure."""
+    if not (model_failed and source == "derived") or _has_upgraded_title(session_db, session_id):
         return
     state = _failed_title_state(session_id)
     with _FAILED_TITLES_LOCK:
@@ -1433,13 +1433,13 @@ def auto_title_session(
                 title_callback, persisted, source, "Auto-title", display_title=persisted,
                 icon=(chosen_icon[0] if chosen_icon and source == "llm" else None),
             )
-        if model_failed and source == "derived":
-            _settle_failed_title(
-                session_db, session_id, user_message, title, title_callback,
-                dict(main_runtime=main_runtime, title_callback=title_callback, runtime_validator=runtime_validator,
-                     icon_context=icon_context, title_preview=title_preview,
-                     conversation_history=conversation_history, title_style=title_style),
-            )
+        _settle_failed_title(
+            session_db, session_id, user_message, title, title_callback,
+            dict(main_runtime=main_runtime, title_callback=title_callback, runtime_validator=runtime_validator,
+                 icon_context=icon_context, title_preview=title_preview,
+                 conversation_history=conversation_history, title_style=title_style),
+            model_failed=model_failed, source=source,
+        )
     except Exception as e:
         # WARNING so operators see it in agent.log; names the likely cause.
         logger.warning("Auto-title failed (harmless; if this started after an update, restart the running Hermes process): %s", e)
