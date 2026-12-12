@@ -2458,12 +2458,15 @@ def _persist_switch_billing_route(agent) -> None:
 
 
 def switch_model(
-    agent, new_model, new_provider, api_key='', base_url='', api_mode='', capabilities=None
+    agent, new_model, new_provider, api_key='', base_url='', api_mode='', capabilities=None, *,
+    user_override=False,
 ):
     """Switch the model/provider in-place for a live agent (rebuild clients, caching flags,
     compressor). Mirrors ``_try_activate_fallback()`` but also updates ``_primary_runtime`` so
     the change persists across turns. A failed swap/rebuild rolls back to the pre-switch
-    snapshot and re-raises (callers catch)."""
+    snapshot and re-raises (callers catch). ``user_override`` is the user's own ``/model``: it alone
+    lifts the quota-routing billing-lane fence, so an automatic swap (wire change, attended switch,
+    restore) keeps a paced session on its included lanes."""
     old_model = agent.model
     old_provider = agent.provider
     # ── Reload credential pool for the new provider (issue #52727) ── Without this,
@@ -2519,9 +2522,9 @@ def switch_model(
     from agent.chat_completion_helpers import _reset_stale_streak
     _reset_stale_streak(agent)
     agent._primary_runtime = _build_primary_runtime_snapshot(agent, api_mode)
-    # An explicit /model replaces the automatic family pin durably (user override).
-    from agent.quota_routing import clear_fence
-    clear_fence(agent)
+    if user_override:
+        from agent.quota_routing import clear_fence
+        clear_fence(agent)
     _finish_switch(agent, new_provider, old_norm, new_norm)
     logger.info(
         "Model switched in-place: %s (%s) -> %s (%s)",

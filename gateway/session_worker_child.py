@@ -79,7 +79,7 @@ def _record_child_admission(db, conn, request, child_sid):
     from pathlib import Path
     from agent import quota_routing as qr
     try:
-        return qr.record_child(conn, Path(db.db_path).resolve().parent, request, child_sid)
+        return qr.record_remote(conn, Path(db.db_path).resolve().parent, dict(request, surface='delegation'), child_sid)
     except ValueError as exc:
         import logging
         logging.getLogger(__name__).warning('child quota admission refused: %s', exc)

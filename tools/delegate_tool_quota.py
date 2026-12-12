@@ -114,10 +114,10 @@ def _admit_worker_child(work: qr.Work, config: Mapping[str, Any], db: Any, paren
     if not work.key or private or not isinstance(db, RuntimeSessionStore):
         return qr.Admitted(work.default, "no_execution_identity", None), None
     from agent.runtime_session_child import reserve_child_store
-    store = reserve_child_store(db, qr.child_request(work, config))
+    store = reserve_child_store(db, qr.admission_request(work, config))
     if store.quota_admission is None:
         return qr.Admitted(work.default, "store_down", None), store
-    return qr.child_admitted(store.quota_admission), store
+    return qr.admitted_from_owner(store.quota_admission, work), store
 
 
 def resume_pin(spec: Mapping[str, Any], parent_agent: Any, route: Any = None) -> tuple[qr.AgentPin, Any]:

@@ -266,7 +266,8 @@ def _expensive_model_confirm(result, current_base_url: str, current_api_key, age
     return {"value": result.new_model, "warning": msg, "confirm_required": True, "confirm_message": msg}
 
 
-def _commit_agent_switch(sid: str, session: dict, agent, result, current_model: str, snapshot):
+def _commit_agent_switch(sid: str, session: dict, agent, result, current_model: str, snapshot, *,
+                         user_override: bool):
     """Swap the live agent in place, then restart/persist/mark/announce; a failed swap aborts. The transcript
     claim is held for the whole commit (the marker writes the chat's transcript), so the idle reaper cannot
     release the lease between the ownership check and the marker."""
@@ -276,7 +277,7 @@ def _commit_agent_switch(sid: str, session: dict, agent, result, current_model: 
             agent.switch_model(
                 new_model=result.new_model, new_provider=result.target_provider, api_key=result.api_key,
                 base_url=result.base_url, api_mode=result.api_mode,
-                capabilities=getattr(result, "runtime_capabilities", None))
+                capabilities=getattr(result, "runtime_capabilities", None), user_override=user_override)
         except Exception as exc:
             # The in-place swap rolled the agent back and re-raised. Abort the whole commit (worker
             # restart, persist, marker, override, config write) or the session pins a broken model.
@@ -368,7 +369,9 @@ def _apply_model_switch(
     try:
         if agent:
             # Provenance must exist before this transaction persists the switched runtime.
-            _commit_agent_switch(sid, session, agent, result, current_model, restore_snapshot)
+            # Only the user's own /model lifts the billing-lane fence; an internal swap keeps it.
+            _commit_agent_switch(sid, session, agent, result, current_model, restore_snapshot,
+                                 user_override=count_switch)
     except Exception:
         if records_composer_override:
             if had_composer_profile:
@@ -430,6 +433,9 @@ def _reset_session_model_override(sid: str, session: dict) -> dict:
                 sid, session, f"{model} --provider {provider}" if provider else model,
                 confirm_expensive_model=True, pin_session_override=False, persist_override=False,
                 count_switch=False)
+        if agent is not None:  # the user's own reset lifts the billing-lane fence, switch or not
+            from agent.quota_routing import clear_fence
+            clear_fence(agent)
         _persist_live_session_runtime(session)
     _emit_session_info(sid, session)
     shown = model or getattr(agent, "model", "") or t("gateway.shared.unknown_value")

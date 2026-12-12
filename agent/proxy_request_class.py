@@ -10,6 +10,8 @@ from typing import Any
 
 import httpx
 
+from agent.quota_routing import EXECUTION_HEADER, with_execution_header
+
 HEADER = "X-Hermes-Request-Class"
 _HTTP_MODES = {"chat_completions", "codex_responses", "anthropic_messages"}
 logger = logging.getLogger(__name__)
@@ -17,6 +19,7 @@ _BACKGROUND_ORIGINS = ("cron", "relay", "process", "goal_loop", "kanban")
 _BACKGROUND_TASKS = ("compression", "goal_judge", "review")
 _RESERVE_CARD_LEVELS = ("P0", "P1")
 _AUX_REQUEST_CLASS: ContextVar[str | Callable[[], str] | None] = ContextVar("aux_request_class", default=None)
+_AUX_EXECUTION_ID: ContextVar[Callable[[], str | None] | None] = ContextVar("aux_execution_id", default=None)
 
 
 def _class_for_origin(origin: str | None) -> str:
@@ -37,9 +40,15 @@ def bind_aux_request_origin(origin: str):
     return bind_aux_request_class(_class_for_origin(origin))
 
 
+@contextmanager
 def bind_aux_request_turn(agent: Any):
-    """Resolve the active turn's class at each auxiliary call, not at turn start."""
-    return bind_aux_request_class(lambda: turn_request_class(agent))
+    """Resolve the active turn's class and execution id at each auxiliary call, not at turn start."""
+    token = _AUX_EXECUTION_ID.set(lambda: getattr(agent, "_quota_execution_id", None))
+    try:
+        with bind_aux_request_class(lambda: turn_request_class(agent)):
+            yield
+    finally:
+        _AUX_EXECUTION_ID.reset(token)
 
 
 def turn_request_class(agent: Any) -> str:
@@ -59,13 +68,15 @@ def turn_request_class(agent: Any) -> str:
 
 
 def _strip_on_redirect(request: httpx.Request) -> None:
-    if HEADER not in request.headers:
+    if HEADER not in request.headers and EXECUTION_HEADER not in request.headers:
         return
     # httpx carries extensions across redirects, but builds fresh headers for each hop.
-    # A proxy's HTTP redirect must not forward this header to a different URL.
+    # A proxy's HTTP redirect must not forward these headers to a different URL.
     original = request.extensions.setdefault("hermes_request_class_url", request.url)
     if request.url != original:
-        del request.headers[HEADER]
+        for name in (HEADER, EXECUTION_HEADER):
+            if name in request.headers:
+                del request.headers[name]
 
 
 async def _async_strip_on_redirect(request: httpx.Request) -> None:
@@ -114,6 +125,11 @@ def _with_class(kwargs: dict, request_class: str) -> dict:
     return {**kwargs, "extra_headers": {**headers, HEADER: request_class}}
 
 
+def _with_aux_execution_id(kwargs: dict) -> dict:
+    bound = _AUX_EXECUTION_ID.get()
+    return with_execution_header(kwargs, bound() if callable(bound) else None)
+
+
 def apply_turn_request_class(agent: Any, kwargs: dict) -> dict:
     try:
         if agent.api_mode in _HTTP_MODES:
@@ -136,10 +152,11 @@ def apply_aux_request_class(client: Any, kwargs: dict, provider: str, api_mode: 
         if _enabled_for_route(provider, str(getattr(client, "base_url", "") or "")):
             # Deferred titles can inherit the turn context but do not block its reply.
             if task == "title_generation":
-                return _with_class(kwargs, "background")
+                return _with_aux_execution_id(_with_class(kwargs, "background"))
             bound = _AUX_REQUEST_CLASS.get()
             request_class = bound() if callable(bound) else bound
-            return _with_class(kwargs, request_class or ("background" if task in _BACKGROUND_TASKS else "interactive"))
+            return _with_aux_execution_id(_with_class(
+                kwargs, request_class or ("background" if task in _BACKGROUND_TASKS else "interactive")))
     except Exception:
         logger.debug("Skipping auxiliary request class", exc_info=True)
     return kwargs

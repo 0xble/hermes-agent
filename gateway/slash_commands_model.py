@@ -205,7 +205,7 @@ class GatewayModelCommandsMixin:
             cached_agent.switch_model(
                 new_model=result.new_model, new_provider=result.target_provider,
                 api_key=result.api_key, base_url=result.base_url, api_mode=result.api_mode,
-                capabilities=getattr(result, "runtime_capabilities", None),
+                capabilities=getattr(result, "runtime_capabilities", None), user_override=True,
             )
         except Exception as exc:
             logger.warning(

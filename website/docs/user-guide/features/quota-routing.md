@@ -43,13 +43,17 @@ A logical execution is:
 - **Durable record.** Each pick is stored in the profile's `state.db` (`quota_admissions`). A restart,
   retry or compressed continuation reuses it, and 2 racing starts of one execution both get the stored
   row's route and execution id. A different execution presenting the same session id is refused.
-  Records unreferenced for 24 hours are abandoned. When the store is down, the session starts on the
+  Every lookup counts as a use, and records unused for 24 hours are abandoned, so a replay of a
+  live execution never re-picks. A detached cron worker and a worker's delegated children are admitted by
+  the gateway owner, which hosts the table. When the store is down, the session starts on the
   mapping's first entry.
 - **Billing-lane fence.** Every automatic recovery path refuses a credential whose lane is not
-  `included`, so a paced session falls back along its mapping chain but never to a paid entry. An
-  explicit `/model` is a user override and clears the fence.
+  `included`, so a paced session falls back along its mapping chain but never to a paid entry. The
+  user's own `/model` is an override and clears the fence. Automatic switches, such as a wire
+  change or an attended switch, keep it.
 - **Execution id.** On providers that opt in with `hermes_request_class: true`, Hermes sends
-  `X-Hermes-Execution-Id` with the admission's id. `prompt_cache_key` and the request body are
+  `X-Hermes-Execution-Id` with the admission's id. The id also rides auxiliary requests (compression, titles) and is dropped on a redirect with the
+  request class header. `prompt_cache_key` and the request body are
   unchanged.
 
 ## Configuration

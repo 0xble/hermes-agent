@@ -503,6 +503,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         if not self.lock.acquire(timeout=-1 if patience_s is None else max(0.0, patience_s)):
             raise WorkerPersistBusy(f'worker_persist_busy: {operation} waited {patience_s:g}s behind another write')
         try:
+            self._settle_pending_admission()
             from agent.runtime_session_privacy import journal_admission, queue_entry
             with journal_admission(self.scope, operation=operation, payload=payload):
                 queue_entry(self, operation, payload, best_effort=best_effort)
@@ -700,8 +701,36 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             return
         self._apply('usage.auxiliary', dict(usage, task=task))
 
+    def admit_quota(self, request):
+        """The owner hosts ``quota_admissions``: it records (or replays) this execution's pace pick in the
+        receipt's transaction and answers with the stored row. The caller may sit on Relay's loop.
+
+        An admission that gets no answer falls back to the first entry (``quota_routing.admit``), so it must
+        not wedge the journal like a mandatory write: the entry stays pending, because the owner may have
+        committed it, and the next write resends it first (``_settle_pending_admission``)."""
+        def admit():
+            try:
+                return self._apply('quota.admit', request)
+            except Exception:
+                with self.lock:
+                    pending = self.journal['pending']
+                    if pending and pending[0]['operation'] == 'quota.admit':
+                        self.failure = None
+                raise
+        return call_off_event_loop(admit)
+
+    def _settle_pending_admission(self):
+        """Resend an unanswered ``quota.admit`` ahead of the next write. The owner's stored receipt
+        resolves it whether or not the first send committed; a resend that fails again fails this write."""
+        with self.lock:
+            pending = self.journal['pending']
+            if len(pending) == 1 and pending[0]['operation'] == 'quota.admit':
+                self.failure = None
+                self.retry_pending()
+
     def flush_token_counts(self, timeout=5.0):
         with self.lock:
+            self._settle_pending_admission()
             if self.failure:
                 raise (WorkerOwnerLinkLost if self.failure_link_lost else WorkerPersistenceError)(self.failure)
             if self.journal['pending']:

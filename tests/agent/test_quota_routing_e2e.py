@@ -675,6 +675,173 @@ def test_explicit_model_switch_clears_the_fence():
     assert qr.recovery_allowed(agent, "custom:paid", "gpt-6.2-sol")
 
 
+def _live_agent():
+    """A real ``AIAgent`` carrying the fence, so ``switch_model`` runs its real client rebuild."""
+    from unittest.mock import MagicMock
+    from agent.context_compressor import ContextCompressor
+    from run_agent import AIAgent
+    agent = AIAgent.__new__(AIAgent)
+    agent.model, agent.provider, agent.api_mode = "claude-sonnet-5-5", CLAUDE_P, "chat_completions"
+    agent.base_url, agent.api_key = "http://claude.invalid/v1", "k"
+    agent.client, agent.quiet_mode, agent._config_context_length = MagicMock(), True, None
+    agent._client_kwargs = {"api_key": "k", "base_url": agent.base_url}
+    agent.context_compressor = ContextCompressor(model=agent.model, threshold_percent=0.5, base_url=agent.base_url,
+                                                 api_key="k", provider=CLAUDE_P, quiet_mode=True,
+                                                 config_context_length=None)
+    agent._primary_runtime = {}
+    agent.allow_billing_fallback = False
+    qr.install(agent, qr.AgentPin(CLAUDE, None, CONFIG))
+    return agent
+
+
+def _swap(agent, **kwargs):
+    from unittest.mock import patch
+    with patch("agent.model_metadata.get_model_context_length", return_value=131_072):
+        agent.switch_model("gpt-6.2-sol", SOL_P, api_key="k2", base_url="http://sol.invalid/v1",
+                           api_mode="chat_completions", **kwargs)
+
+
+def test_automatic_switches_keep_the_fence_and_only_the_users_model_command_clears_it():
+    agent = _live_agent()
+    assert not qr.recovery_allowed(agent, "custom:paid", "gpt-6.2-sol")
+    _swap(agent)  # the attended switch and the wire change call switch_model with no override
+    assert agent.model == "gpt-6.2-sol" and not qr.recovery_allowed(agent, "custom:paid", "gpt-6.2-sol")
+    _swap(agent, user_override=True)
+    assert qr.recovery_allowed(agent, "custom:paid", "gpt-6.2-sol")
+
+
+def test_the_automatic_wire_switch_keeps_the_fence():
+    from agent.nous_wire import apply_pending_wire_switch
+    agent = _live_agent()
+    agent._nous_wire_pending = ("codex_responses", "gmi")
+    from unittest.mock import patch
+    with patch("agent.model_metadata.get_model_context_length", return_value=131_072):
+        assert apply_pending_wire_switch(agent)
+    assert agent.api_mode == "codex_responses"
+    assert not qr.recovery_allowed(agent, "custom:paid", "gpt-6.2-sol")
+
+
+def test_the_users_slash_model_clears_the_fence_on_the_cached_agent():
+    from gateway.slash_commands_model import GatewayModelCommandsMixin
+    calls = []
+
+    class Cached:
+        def switch_model(self, **kwargs):
+            calls.append(kwargs)
+
+    runner = SimpleNamespace(_cached_agent_for=lambda key: Cached())
+    result = SimpleNamespace(new_model="gpt-6.2-sol", target_provider=SOL_P, api_key="k", base_url="u", api_mode="m")
+    ctx = SimpleNamespace(session_key="s")
+    assert GatewayModelCommandsMixin._switch_cached_agent_model(runner, result, ctx, False) is None
+    assert calls[0]["user_override"] is True
+
+
+# ── durable-pin contract: detached cron, 24h abandonment ───────────────────────────────────────
+
+def _worker_owner_store(db, tmp_path, unanswered=0):
+    """A worker store whose owner runs the real ``worker.persist`` mutation transaction on ``db``. The first
+    ``unanswered`` calls get no answer, as when the owner link drops."""
+    import os
+    import psutil
+    import hermes_state_runtime as rt
+    from agent.runtime_session_store import RuntimeSessionStore, WorkerAnswerTimeout
+    from tests.fakes.runtime_owner import begin_runtime_epoch
+    db.create_session("cron_w", source="cron", profile_name="default")
+    epoch = begin_runtime_epoch(db, instance_id="boot")
+    rt.register_worker_execution(db, epoch=epoch, execution_id="cron-exec", session_id="cron_w", generation=0,
+                                 kind="compute", adoption_secret="private-fixture")
+
+    silent = [unanswered]
+
+    def owner(method, **params):
+        if silent[0]:
+            silent[0] -= 1
+            raise WorkerAnswerTimeout("no answer from the owner")
+        return rt.mutate_worker_execution(db, **{k: params[k] for k in (
+            "epoch", "execution_id", "session_id", "generation", "sequence", "operation", "payload")})
+    scope = dict(epoch=epoch, execution_id="cron-exec", session_id="cron_w", generation=0)
+    return RuntimeSessionStore(owner, scope, tmp_path / "outbox")
+
+
+def test_a_detached_cron_worker_is_durably_admitted_by_its_owner(db, serve, tmp_path):
+    from cron import scheduler
+    from gateway import session_cron
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    store = _worker_owner_store(db, tmp_path)
+    token = session_cron._execution.set((None, "cron_w", "job_d", "2026-12-09T15:00:00+00:00"))
+    try:
+        def fire():
+            jc = scheduler._CronJobConfig(cfg=CONFIG, model="gpt-6.2-sol", model_cfg={}, cron_default_provider=SOL_P)
+            setup = scheduler._CronAgentSetup()
+            return scheduler._admit_cron_route({"id": "job_d"}, "job_d", jc, setup, store), setup
+        paced, setup = fire()
+        _, again = fire()  # the worker's retry replays the owner's row
+    finally:
+        session_cron._execution.reset(token)
+        store._outbox_owner.close()
+    assert (paced.cron_default_provider, paced.model) == (CLAUDE_P, "claude-sonnet-5-5")
+    assert setup.quota_pin.route == CLAUDE and setup.quota_pin.execution_id
+    rows = [tuple(r) for r in db._read_all("SELECT execution_id, family, session_id FROM quota_admissions")]
+    assert rows == [(setup.quota_pin.execution_id, "claude", "cron_w")]
+    assert again.quota_pin.execution_id == setup.quota_pin.execution_id
+
+
+def test_a_replay_after_24h_reuses_the_execution_and_unreferenced_rows_are_abandoned(db, serve):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    first = qr.admit(chain_work(key=("board", "t_old", "1"), session_id="s_old"), CONFIG, db)
+    other = qr.admit(chain_work(key=("board", "t_gone", "1"), session_id="s_gone"), CONFIG, db)
+    key = qr.admission_key(qr.Surface.KANBAN, ("board", "t_old", "1"))
+    decided = db._read_one("SELECT decided_at FROM quota_admissions WHERE admission_key=?", (key,))[0]
+    day = 24 * 3600
+    row = qr.lookup(db, key, "s_old", now=decided + day + 60)  # a replay after the window
+    assert row is not None and row["execution_id"] == first.execution_id
+    # The replay is a use: the next window runs from it, so 2 more days of steady replays never abandon it.
+    assert qr.lookup(db, key, "s_old", now=decided + 2 * day)["execution_id"] == first.execution_id
+    gone = qr.admission_key(qr.Surface.KANBAN, ("board", "t_gone", "1"))
+    assert db._read_one("SELECT outcome FROM quota_admissions WHERE admission_key=?", (gone,))[0] == "abandoned"
+    assert other.execution_id != first.execution_id
+
+
+def test_an_unanswered_owner_admission_starts_on_the_first_entry_and_never_wedges_the_worker(db, serve, tmp_path):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    store = _worker_owner_store(db, tmp_path, unanswered=1)
+    try:
+        down = qr.admit(chain_work(key=("board", "t_w", "1"), session_id="cron_w"), CONFIG, store)
+        assert down.route == SOL and down.reason == "store_down"
+        store.flush_token_counts()  # a mandatory write behind the fallback still lands (it raised before)
+        store.append_message("cron_w", "user", "hello")
+        assert not store.journal["pending"] and store.failure is None
+    finally:
+        store._outbox_owner.close()
+    assert db._read_one("SELECT COUNT(*) FROM quota_admissions")[0] == 1  # the resend settled the pick
+
+
+def test_a_refused_child_admission_starts_on_the_first_entry(db, tmp_path, monkeypatch):
+    from tools import delegate_tool_quota
+    work = chain_work(key=("board", "t_w", "1", "deleg_r", "0"), session_id=None, surface=qr.Surface.DELEGATION)
+    parent = SimpleNamespace(session_id="parent", incognito=False)
+    store = _worker_parent(db, tmp_path)
+    try:
+        for answer, reason in (({"refused": "foreign_owner"}, "foreign_owner"), ({"refused": "invalid_request"}, "store_down")):
+            monkeypatch.setattr("agent.runtime_session_child.reserve_child_store",
+                                lambda *_a, answer=answer: SimpleNamespace(quota_admission=answer))
+            admitted, _ = delegate_tool_quota._admit_worker_child(work, CONFIG, store, parent)
+            assert (admitted.route, admitted.reason) == (SOL, reason)
+    finally:
+        store._outbox_owner.close()
+
+
+def test_an_admission_is_stamped_used_when_it_is_recorded(db, serve):
+    costs(claude=(1.0, 40))
+    serve(pool("sol", 0), pool("claude", 30))
+    qr.admit(chain_work(), CONFIG, db)
+    stamps = db._read_one("SELECT decided_at, last_used_at FROM quota_admissions")
+    assert stamps[1] == stamps[0]  # the 24 hours run from the admission, never from a NULL
+
+
 # ── mapping lint gate ──────────────────────────────────────────────────────────────────────────
 
 def test_a_hand_edited_failing_mapping_blocks_every_surface_and_starts_on_no_entry(db, serve, monkeypatch):
