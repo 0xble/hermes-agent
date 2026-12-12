@@ -1,7 +1,7 @@
 # Kanban card dispatch hardening
 
 Fork patch identity: `kanban-card-dispatch`.
-Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/kanban_db/test_worktree_anchor.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`, `tests/hermes_cli/test_kanban_pr_acceptance_refusals.py`, `tests/hermes_cli/test_kanban_pr_acceptance_superseded.py`, `tests/gateway/test_kanban_dispatcher_cadence.py`, `tests/gateway/test_session_kanban_review_skill.py`.
+Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/kanban_db/test_worktree_anchor.py`, `tests/hermes_cli/test_kanban_worktree_teardown.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`, `tests/hermes_cli/test_kanban_pr_acceptance_refusals.py`, `tests/hermes_cli/test_kanban_pr_acceptance_superseded.py`, `tests/gateway/test_kanban_dispatcher_cadence.py`, `tests/gateway/test_session_kanban_review_skill.py`.
 
 ## Required behavior
 
@@ -53,6 +53,11 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
   its guidance precedes the handoff. The event payload keeps its 400-character first line, which
   keeps board events and the dashboard stream small, and the chat ping keeps its one-line preview.
   A failed run read falls back to the event's summary.
+- Completion, archive and `kanban gc` remove a finished card's clean linked worktree when its work
+  merged even though no remote branch holds the commits (squash or rebase merge, branch deleted).
+  Proof is the latest `pr_acceptance` receipt for a merged PR naming the worktree's exact HEAD, or
+  `git cherry` against the remote default branch showing no unmerged patch. Dirty trees, unmerged
+  patches and a receipt for a different head keep the worktree.
 - The worker client starts as `python -P -m hermes_cli.kanban_worker_client` with the task
   workspace as cwd, so a workspace that is a hermes-agent checkout never shadows the running
   release's modules. The flag is used instead of `PYTHONSAFEPATH` because the gateway the client
