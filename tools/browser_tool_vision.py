@@ -28,10 +28,14 @@ def blocked_protected_date_pixels(task_id: str) -> Optional[str]:
     if has_vault_scoped_components(task_id):
         from tools.registry import tool_error
         return tool_error(
-            "Screenshot unavailable: card or protected data was filled in this browser session. "
-            "Use browser_snapshot (values are masked) to check fields, or browser_handoff for the user to see it. "
-            "The protected state clears when the browser task ends.",
-            success=False)
+            "Screenshot unavailable: card or protected data was filled in this browser session, and "
+            "pixels cannot be masked. This is expected, not a fault, so do not retry the capture. "
+            "Next: check the fields with browser_snapshot (values are masked), finish the form with "
+            "browser_click and browser_type, or call browser_handoff so the user can see the page. If you are a subagent, report the fill "
+            "result and what remains to your parent instead of waiting for a screenshot. The block "
+            "clears when the browser task ends.",
+            success=False, error_type="pixels_refused_after_card_entry",
+            next="browser_snapshot (masked), then continue or browser_handoff")
     return None
 
 
