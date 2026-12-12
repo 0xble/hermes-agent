@@ -81,25 +81,32 @@ class RuntimeSessionCompressionMixin:
         like any other mandatory capacity rejection, before anything is published, so the failure
         stays visible to flush and finish even if the caller swallows the exception.
         """
-        from hermes_state_worker_compression import STAGEABLE_FIELDS
+        from agent.runtime_session_journal import OutboxCapacityError
+        from hermes_state_worker_compression import (
+            HANDOFF_PROJECTED_FIELDS, MAX_HANDOFF_ROWS, MAX_STAGED_BYTES, MAX_STAGED_CHUNKS, STAGEABLE_FIELDS)
+        # The owner validates the handoff lists against its row limit whether they travel inline or staged,
+        # so a list over it can never be accepted: refuse it before anything is journaled or sent.
+        if any(len(payload[field]) > MAX_HANDOFF_ROWS for field in HANDOFF_PROJECTED_FIELDS
+               if isinstance(payload.get(field), list)):
+            with self.lock:
+                self.failure = 'outbox_full'
+            raise OutboxCapacityError('outbox_full')
         if _encoded_size(payload) <= STAGE_OVER_BYTES:
+            return payload
+        plan = {field: _stage_chunks(payload[field]) for field in STAGEABLE_FIELDS
+                if isinstance(payload.get(field), list) and payload[field]}
+        if not plan:
+            # Nothing to stage (the size is all in a scalar such as model_config_patch): a reference with
+            # no chunk would have no binding to consume, so the normal entry admission decides instead.
             return payload
         import secrets
         # Every chunk names the owners its consuming receipt will touch (a publish's child and model_config
         # provenance), so a private owner is refused before any transcript byte is journaled or staged.
         from hermes_state_runtime_privacy import worker_owners
         owners = sorted(set(worker_owners(self.scope['session_id'], operation, payload)))
-        plan = {field: _stage_chunks(payload[field]) for field in STAGEABLE_FIELDS
-                if isinstance(payload.get(field), list) and payload[field]}
         # The owner refuses a reference over its aggregate budget only after every chunk is held, which
         # would leave an unreplayable pending receipt. Refuse the whole plan here, before the first send.
-        from agent.runtime_session_journal import OutboxCapacityError
-        from hermes_state_worker_compression import (
-            HANDOFF_PROJECTED_FIELDS, MAX_HANDOFF_ROWS, MAX_STAGED_BYTES, MAX_STAGED_CHUNKS)
-        # The owner also validates the rejoined handoff lists against its row limit, which staging cannot lift.
-        if (any(len(payload[field]) > MAX_HANDOFF_ROWS for field in HANDOFF_PROJECTED_FIELDS
-                if isinstance(payload.get(field), list))
-                or sum(len(chunks) for chunks in plan.values()) > MAX_STAGED_CHUNKS
+        if (sum(len(chunks) for chunks in plan.values()) > MAX_STAGED_CHUNKS
                 or sum(_encoded_size(chunk) for chunks in plan.values() for chunk in chunks) > MAX_STAGED_BYTES):
             with self.lock:
                 self.failure = 'outbox_full'

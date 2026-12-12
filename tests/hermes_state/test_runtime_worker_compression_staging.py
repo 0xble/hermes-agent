@@ -146,15 +146,14 @@ def test_a_receipt_of_another_operation_cannot_consume_the_staged_chunks(worker)
     db, store = worker
     store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
     assert store.try_acquire_compression_lock('owned', 'holder')
+    # Staged for an archive under the very owner set the publish below names, so only the operation differs.
     store._apply('compression.stage', dict(token='f' * 32, field='messages', index=0, rows=_rows(1, 1_000),
-                                           owners=['owned'], operation='compression.archive'))
-    # Otherwise valid: the same receipt consumes the chunk once it is a publish staged as one.
+                                           owners=['child', 'owned'], operation='compression.archive'))
     with pytest.raises(RuntimeStoreError, match='invalid_params'):
         mutate_worker_execution(db, **store.scope, sequence=store.journal['next_sequence'],
                                 operation='compression.publish', payload=_publish_payload('f' * 32))
     assert len(_stage_keys(db, chunks_only=True)) == 1
-    store._apply('compression.archive', _archive_payload('f' * 32))
-    assert _stage_keys(db) == []
+    assert [m['content'] for m in db.get_messages_as_conversation('owned')] == ['old']
 
 
 def test_a_receipt_naming_other_owners_cannot_consume_the_staged_chunks(worker):
@@ -232,10 +231,13 @@ def test_staged_chunks_survive_a_child_that_finishes_itself_and_die_with_the_own
     register_worker_execution(db, **child, kind='child', adoption_secret='secret')
     child_store = type(store)(lambda method, **p: mutate_worker_execution(db, **p), child, store.path.parent / 'child')
     child_store._apply('compression.stage', dict(token='c' * 32, field='messages', index=0, rows=_rows(1, 1_000), owners=['owned'], operation='compression.archive'))
+    child_keys = set(_stage_keys(db))
+    assert child_keys
     store._apply('compression.stage', dict(token='d' * 32, field='messages', index=0, rows=_rows(1, 1_000), owners=['owned'], operation='compression.archive'))
+    owner_keys = set(_stage_keys(db)) - child_keys
+    assert owner_keys
     child_store.finish()
-    keys = _stage_keys(db)
-    assert all('/child:one/' not in key for key in keys) and any(key.startswith('worker.stage.v1.worker/') for key in keys)
+    assert set(_stage_keys(db)) == owner_keys
     store.finish()
     assert _stage_keys(db) == []
 
@@ -253,3 +255,22 @@ def test_every_multi_row_chunk_fits_the_budget_including_list_overhead():
     from agent.runtime_session_compression import STAGE_CHUNK_BYTES, _encoded_size, _stage_chunks
     chunks = _stage_chunks(_rows(40, 300_000))
     assert len(chunks) > 1 and all(_encoded_size(chunk) <= STAGE_CHUNK_BYTES for chunk in chunks)
+
+
+def test_a_short_row_list_over_the_owners_row_limit_is_refused_even_when_it_fits_inline(worker, monkeypatch):
+    db, store = worker
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
+    rows = [{'role': 'assistant', 'content': 'x'} for _ in range(1001)]
+    assert len(json.dumps(rows).encode()) < 2 * 1024 * 1024
+    _assert_refused_without_a_send(db, store, monkeypatch, rows)
+
+
+def test_a_payload_with_nothing_to_stage_is_left_to_the_entry_cap(worker, monkeypatch):
+    db, store = worker
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
+    # Empty row lists, the size is all in a scalar: no reference may be emitted, as no chunk would bind it.
+    sent = []
+    monkeypatch.setattr(store, '_apply', lambda operation, payload, **kw: sent.append((operation, payload)) or {'value': None})
+    payload = dict(messages=[], model_config_patch={'k': 'x' * (3 * 1024 * 1024)}, watermark=None, lock_holder=None, tail_count=0)
+    assert store._stage_oversized('compression.archive', payload) is payload
+    assert sent == []
