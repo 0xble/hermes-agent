@@ -248,7 +248,7 @@ def test_rejected_background_child_stops_with_parent(
         return {"status": "completed", "summary": "slot released"}
 
     if rejection == "capacity":
-        monkeypatch.setattr("agent.subagents.spawn._get_max_queued_delegations", lambda: 0)
+        monkeypatch.setattr("agent.subagents.config._get_max_queued_delegations", lambda: 0)
         accepted = async_delegation.dispatch_async_delegation(
             goal="occupy the only slot", context=None, toolsets=None, role="leaf",
             model=child.model, session_key="other-session", runner=occupy_slot,
@@ -464,8 +464,8 @@ def test_capacity_queues_background_batch_without_inline_execution(registry_stat
         max_async_children=1,
     )
     monkeypatch.setattr("agent.subagents.batch._resolve_async_wake_sid", lambda *_args, oneshot_session=None: "")
-    monkeypatch.setattr("agent.subagents.spawn._get_max_async_children", lambda: 1)
-    monkeypatch.setattr("agent.subagents.spawn._get_max_queued_delegations", lambda: 1)
+    monkeypatch.setattr("agent.subagents.config._get_max_async_children", lambda: 1)
+    monkeypatch.setattr("agent.subagents.config._get_max_queued_delegations", lambda: 1)
     parent, child = _Parent(), _ControlledChild()
     child._subagent_id = "would-be-live-id"
 
@@ -489,3 +489,14 @@ def test_capacity_queues_background_batch_without_inline_execution(registry_stat
     assert registry_state.get(timeout=10)["type"] == "async_delegation"
     assert child.finished.is_set()
     assert child.closed.wait(5)
+
+
+@pytest.mark.parametrize(("configured", "fallback", "expected"), [
+    (None, "", 8), (None, "3", 3), (None, "bad", 8), (0, "3", 0), (-1, "3", 0), ("bad", "3", 8),
+])
+def test_configured_queue_bound_precedes_environment(monkeypatch, configured, fallback, expected):
+    from agent.subagents import config
+
+    monkeypatch.setattr(config, "_load_config", lambda: {"max_queued_delegations": configured})
+    monkeypatch.setenv("DELEGATION_MAX_QUEUED_DELEGATIONS", fallback)
+    assert config._get_max_queued_delegations() == expected

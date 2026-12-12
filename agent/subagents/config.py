@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional
@@ -61,12 +62,16 @@ def _get_subagent_approval_callback():
         return _subagent_auto_approve
     return _subagent_auto_deny
 
-def _knob(key: str, parse, default, invalid_msg: str):
-    """delegation.<key>, else the default. A config value that fails ``parse`` logs ``invalid_msg`` (``%r`` = the
+def _knob(key: str, parse, default, invalid_msg: str, *, env_var: Optional[str] = None):
+    """delegation.<key>, then the optional environment fallback, else the default. A config value that fails ``parse`` logs ``invalid_msg`` (``%r`` = the
     value) and yields the default."""
     val = _load_config().get(key)
     if val is None:
-        return default
+        raw = os.getenv(env_var) if env_var else None
+        try:
+            return parse(raw) if raw else default
+        except (TypeError, ValueError):
+            return default
     try:
         return parse(val)
     except (TypeError, ValueError):
@@ -122,8 +127,9 @@ def _get_max_concurrent_children() -> int:
 def _get_max_queued_delegations() -> int:
     """Maximum pending background delegation calls; zero rejects at capacity."""
     return _knob(
-        "max_queued_delegations", "DELEGATION_MAX_QUEUED_DELEGATIONS", lambda v: max(0, int(v)),
+        "max_queued_delegations", lambda v: max(0, int(v)),
         8, "delegation.max_queued_delegations=%r is not a valid integer; using default 8",
+        env_var="DELEGATION_MAX_QUEUED_DELEGATIONS",
     )
 
 def _get_independent_completions() -> bool:
