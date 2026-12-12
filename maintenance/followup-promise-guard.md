@@ -36,8 +36,8 @@ The held candidate and nudge are excluded from durable history.
 A background delegation is a wake handle, but it wakes the parent only when the
 work ends, which can be over an hour later. The guard does not time a promise.
 The background dispatch note in `tools/delegate_tool_dispatch.py` therefore tells
-the parent to give a waiting user a check-in time and create a one-shot cron job
-for it in the same turn. On 2026-12-08 a reply promised a list "when it
+the parent to schedule a silent one-shot check about 15 min out (doubling) in
+the same turn and not tell the user a time. On 2026-12-08 a reply promised a list "when it
 finishes" behind an accepted delegation and the user heard nothing for 100
 minutes.
 

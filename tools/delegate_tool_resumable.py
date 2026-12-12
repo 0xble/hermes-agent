@@ -315,6 +315,10 @@ def record_start(run: Any) -> None:
                   # A promise belongs to one stop: this run's own stop (or boot recovery) makes it afresh.
                   "run_origin": origin, "run_started_at": time.time(), "auto_promised": False, **auto}
         record["repo_baselines"] = durable["baselines"]
+        # Only an automatic run adds the unit it replaces; any other run keeps the ids earlier automatic runs added.
+        record["prior_unit_ids"] = durable["prior_units"] = (
+            _prior_units(prev, record) if origin == "auto"
+            else [str(u) for u in prev.get("prior_unit_ids") or ()][-_MAX_PRIOR_UNITS:])
         # A running record pins too (its paths are resolved at sweep time): a crash before boot recovery ran must
         # not hand its tree to the sweep. Bounded by the same TTL.
         _upsert(conn, sid, record, state="running", pinned=True, expires_at=time.time() + _settings()[0] * 3600)
@@ -332,6 +336,20 @@ def record_start(run: Any) -> None:
         return
     durable["pending"] = None if outcome else _do
     child._delegate_durable = durable
+
+
+_MAX_PRIOR_UNITS = 16
+
+
+def _prior_units(prev: dict[str, Any], record: dict[str, Any]) -> list[str]:
+    """Earlier async units that this automatic run replaces, so their ids keep resolving to the live run."""
+    prior = [str(u) for u in prev.get("prior_unit_ids") or ()]
+    # With independent completions the call-level delegation id is shared by sibling units. The unit id is the
+    # precise identity this child reported under; use the call id only for older/scalar rows that have no unit id.
+    earlier = prev.get("unit_id") or prev.get("delegation_id")
+    if earlier and earlier not in (record.get("unit_id"), record.get("delegation_id")) and earlier not in prior:
+        prior.append(str(earlier))
+    return prior[-_MAX_PRIOR_UNITS:]
 
 
 def _flush(durable: dict[str, Any]) -> bool:
@@ -415,6 +433,8 @@ def stamp_entry(run: Any, entry: dict[str, Any]) -> None:
     durable["cwd"] = _child_cwd(run) or durable.get("cwd")  # before cleanup drops the child's cwd record
     if not _flush(durable):
         return  # no record to continue from: the entry must not offer a resume
+    if durable.get("prior_units") and getattr(run.child, "_delegate_run_origin", None) == "auto":
+        entry["resumed_from"] = list(durable["prior_units"])  # the notice names the ids this run now answers for
     state, mode, next_at = classify(entry, stop_cause_live(run))
     if state == "resumable":
         entry["resume_mode"] = mode
