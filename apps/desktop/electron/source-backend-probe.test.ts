@@ -12,7 +12,8 @@ import { chooseUpdaterArgs } from './windows-hermes-path'
 // PROBE_TIMEOUT_MS is read from HERMES_PROBE_TIMEOUT_MS at module load, so each
 // test loads a fresh resolver with a short budget instead of waiting 2 x 15 s.
 async function loadResolver() {
-  vi.stubEnv('HERMES_PROBE_TIMEOUT_MS', '150')
+  // Allow the fixture shell to start and record each attempt under concurrent CI load.
+  vi.stubEnv('HERMES_PROBE_TIMEOUT_MS', '1500')
   vi.resetModules()
 
   return (await import('./source-backend')).resolveSourceInstallationBackend
@@ -74,7 +75,7 @@ test.skipIf(process.platform === 'win32')(
       return { log, outcome, prompts }
     }
 
-    const slow = makeInstall('sleep 30')
+    const slow = makeInstall('exec sleep 30')
     const slowBoot = await boot(slow.root)
 
     assert.deepEqual(slowBoot.prompts, [], 'a timed-out probe must not show first-run setup')
@@ -97,7 +98,7 @@ test.skipIf(process.platform === 'win32')(
   'the strict default still treats a timed-out probe as unusable for the updater',
   async () => {
     const resolve = await loadResolver()
-    const backend = await resolve(makeInstall('sleep 30').root, [])
+    const backend = await resolve(makeInstall('exec sleep 30').root, [])
 
     assert.equal(backend, null)
     assert.deepEqual(chooseUpdaterArgs({ runtimeUsable: backend !== null }, 'main'), ['--repair', '--branch', 'main'])

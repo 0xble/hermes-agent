@@ -219,7 +219,7 @@ os.execvp(args[0], args)
         with preserved_session_context():
             set_turn_origin("cron")
             if via_code:
-                from model_tools import discover_builtin_tools
+                from tools.registry import discover_builtin_tools
                 discover_builtin_tools()
                 cell = (
                     "from hermes_tools import terminal\nimport json, threading\n"

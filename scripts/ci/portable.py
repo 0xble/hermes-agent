@@ -1203,6 +1203,10 @@ def node_gate(env: dict[str, str], workers: int) -> None:
     # Admit fast cross-workspace checks on every PR; the full nine-unit Node
     # profile, including desktop UI and TUI suites, runs in nightly.
     env = dict(env, HERMES_PYTHON=python(env))
+    # CI disables Vitest's shared worker pool. Bound each concurrent workspace
+    # on macOS so process-start and event-loop probes still get CPU time.
+    if sys.platform == 'darwin':
+        env['VITEST_MAX_WORKERS'] = str(max(1, min(4, (os.cpu_count() or 1) // workers)))
     require_tools(('node', 'pnpm'), env)
     run(['node', '--test', 'scripts/ci/tests/workspace-checks.test.mjs'], env=env)
     command = ['node', 'scripts/run-workspace-checks.mjs', '--concurrency', str(workers),

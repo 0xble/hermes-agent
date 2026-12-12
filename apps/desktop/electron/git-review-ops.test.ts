@@ -429,23 +429,24 @@ test.skipIf(process.platform === 'win32' || !configuredHooksSupported)(
     const dir = makeRepo()
     const markers = makeMarkers()
     const home = makeMarkers()
-    const savedHome = process.env.HOME
 
     fs.writeFileSync(path.join(home, '.gitconfig'), '[hook "Review"]\n\tevent = post-index-change\n\tcommand = :\n')
     git(dir, 'config', 'hook.Review.command', `touch '${markers}/hook'`)
     keepIndexRefreshing(dir)
 
-    process.env.HOME = home
+    // CI pins GIT_CONFIG_GLOBAL, which otherwise wins over the fixture's HOME.
+    vi.stubEnv('HOME', home)
+    vi.stubEnv('GIT_CONFIG_GLOBAL', path.join(home, '.gitconfig'))
 
     try {
       assert.ok(await repoStatus(dir, 'git'))
       assert.deepEqual(fs.readdirSync(markers), [])
-    } finally {
-      process.env.HOME = savedHome
-    }
 
-    execFileSync('git', ['status', '--porcelain'], { cwd: dir, env: { ...process.env, HOME: home } })
-    assert.deepEqual(fs.readdirSync(markers), ['hook'])
+      execFileSync('git', ['status', '--porcelain'], { cwd: dir })
+      assert.deepEqual(fs.readdirSync(markers), ['hook'])
+    } finally {
+      vi.unstubAllEnvs()
+    }
   }
 )
 
@@ -561,17 +562,18 @@ test.skipIf(process.platform === 'win32')(
   async () => {
     const dir = makeRepo()
     const home = makeMarkers()
-    const savedHome = process.env.HOME
 
     git(dir, 'remote', 'add', 'origin', 'https://example.invalid/repo.git')
     fs.writeFileSync(path.join(home, '.gitconfig'), '[remote "origin"]\n\tpromisor = true\n')
-    process.env.HOME = home
+    // CI pins GIT_CONFIG_GLOBAL, which otherwise wins over the fixture's HOME.
+    vi.stubEnv('HOME', home)
+    vi.stubEnv('GIT_CONFIG_GLOBAL', path.join(home, '.gitconfig'))
 
     try {
       assert.equal(await repoStatus(dir, gitReporting('2.44.0')), null)
       assert.ok(await repoStatus(dir, gitReporting('2.44.1')))
     } finally {
-      process.env.HOME = savedHome
+      vi.unstubAllEnvs()
     }
 
     assert.ok(await repoStatus(dir, gitReporting('2.44.0')))

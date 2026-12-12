@@ -236,7 +236,8 @@ def test_cron_cell_reserves_cleanup_budget(tmp_path, monkeypatch, remaining, exp
 
     env = SimpleNamespace(execute=Mock(return_value={"returncode": 0, "output": "completed"}))
     plan = terminal_tool._ExecPlan(config={}, env_type="local", effective_task_id="budget",
-                                   image="", cwd=str(tmp_path), host_cwd=None, effective_timeout=30)
+                                   image="", cwd=str(tmp_path), host_cwd=None, effective_timeout=30,
+                                   backends=frozenset({"local"}))
     monkeypatch.setattr(terminal_tool, "finalize_foreground_result", lambda **_: '{}')
     with preserved_session_context():
         set_turn_origin("cron")
