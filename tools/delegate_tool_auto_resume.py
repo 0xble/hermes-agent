@@ -655,7 +655,7 @@ def refuse_waiting_duplicates(task_list: list[dict[str, Any]], routes: list[Any]
 # first kind the count cap deletes, and the give-up failure (:func:`_give_up`) is routed through it), the row of a
 # child whose automatic resume is claimed (the resumed run's own dispatch prunes in that window), and the earlier
 # units of a child whose automatic resume is claimed, running, or owed another attempt (its old ids still resolve
-# to it, :func:`successor_of`, for as long as the scheduler may still continue it).
+# to it, :func:`successors_of`, for as long as the scheduler may still continue it).
 KEEP_WAITING_UNITS_SQL = (
     " AND delegation_id NOT IN (SELECT json_extract(record_json, '$.unit_id') FROM resumable_subagents WHERE "
     f"state IN ('resumable','expired','claimed') AND {OWED_SQL} AND json_extract(record_json, '$.unit_id') IS NOT NULL)"
@@ -665,11 +665,13 @@ KEEP_WAITING_UNITS_SQL = (
     f"OR (resumable_subagents.state IN ('resumable','expired') AND {OWED_SQL}))")
 
 
-def successor_of(parent_agent: Any, delegation_id: str) -> Optional[dict[str, Any]]:
-    """What an id this parent holds (a delegation id the child reported under, or its subagent id) refers to now
-    that the scheduler resumes the child, else None: ``{"subagent_id", "delegation_id", "status", "note"}`` with status
-    ``waiting_to_resume``, ``resuming``, ``running`` or ``finished``. Read from the child's durable record, which
-    outlives the ledger row the old id named, so an old id never reads as lost work."""
+def successors_of(parent_agent: Any, delegation_id: str) -> list[dict[str, Any]]:
+    """Every child that an old delegation or subagent id now names after an automatic resume.
+
+    A batch unit id can belong to several children, so callers must report the whole list instead of selecting one
+    row. Each item has ``subagent_id``, ``delegation_id``, ``status`` and ``note``; status is
+    ``waiting_to_resume``, ``resuming``, ``running`` or ``finished``.
+    """
     from tools.delegate_tool_registry import _owns_subagent_record
     from tools.delegate_tool_resumable import _db_path_for, _write as write
     path = _db_path_for(parent_agent)
@@ -677,8 +679,9 @@ def successor_of(parent_agent: Any, delegation_id: str) -> Optional[dict[str, An
         "SELECT subagent_id, state, record_json FROM resumable_subagents WHERE subagent_id=? "
         "OR json_extract(record_json, '$.unit_id')=? OR json_extract(record_json, '$.delegation_id')=? "
         "OR EXISTS (SELECT 1 FROM json_each(record_json, '$.prior_unit_ids') WHERE value=?) "
-        "ORDER BY updated_at DESC, subagent_id",  # a batch unit id is shared by siblings: newest first, always
+        "ORDER BY subagent_id",
         (delegation_id,) * 4).fetchall()) if path is not None else None) or []
+    out = []
     for sid, state, raw in rows:
         r = json.loads(raw or "{}")
         resumed = r.get("run_origin") == "auto"
@@ -712,11 +715,11 @@ def successor_of(parent_agent: Any, delegation_id: str) -> Optional[dict[str, An
             status, note = "finished", f"Subagent {sid} was resumed automatically as delegation {live} and has stopped. "
         else:
             continue
-        return {"subagent_id": sid, "delegation_id": live, "status": status,
-                "note": note + "Do not re-dispatch it: its result arrives on its own"
-                + (", or use delegate_task(action='list') to watch it." if status != "finished"
-                   else "; if it has not arrived, check delegate_task(action='list').")}
-    return None
+        out.append({"subagent_id": sid, "delegation_id": live, "status": status,
+                    "note": note + "Do not re-dispatch it: its result arrives on its own"
+                    + (", or use delegate_task(action='list') to watch it." if status != "finished"
+                       else "; if it has not arrived, check delegate_task(action='list').")})
+    return out
 
 
 def resumed_line(sid: str, earlier: list[str], delegation_id: str) -> str:

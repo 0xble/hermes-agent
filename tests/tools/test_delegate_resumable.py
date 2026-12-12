@@ -81,7 +81,9 @@ def test_a_limit_stopped_child_is_continued_after_a_restart_on_its_own_transcrip
     first, again = model.builds
     assert again["session_id"] == model.turns[0]["session_id"] and again["model"] == first["model"]
     assert [m["content"] for m in model.turns[1]["history"]][:1] == ["write the parser"]
-    assert _db_rows(parent)[sid][0] == "completed"
+    state, _pinned, record = _db_rows(parent)[sid]
+    assert state == "completed"
+    assert not record.get("prior_unit_ids")  # manual continue does not make old call ids identify this run
 
 
 @pytest.mark.parametrize("cause", ["gateway", "user"])
