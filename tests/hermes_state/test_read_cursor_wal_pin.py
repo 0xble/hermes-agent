@@ -97,3 +97,33 @@ def test_nested_read_keeps_the_outer_cursor_open(db):
         with db._read_ctx() as inner:
             assert inner is outer
         assert cursor.fetchone() is not None
+
+
+def test_executescript_cursor_is_tracked(db):
+    conn = db._checkout_read_conn()
+    try:
+        cursor = conn.executescript("SELECT id FROM sessions;")
+        assert cursor in conn._open_cursors
+    finally:
+        db._return_read_conn(conn)
+
+
+def test_close_racing_the_last_loop_return_waits_for_cursor_cleanup(db, monkeypatch):
+    conn = readpool.checkout_loop_reader(db)
+    cursor = conn.execute("SELECT id FROM sessions")
+    cursor.fetchone()
+    seen = {}
+    real_finish = readpool.finish_statements
+
+    def finish_then_observe(c):
+        db.close()  # shutdown lands while the last return is still closing cursors
+        seen["conn_still_attached"] = db._loop_reader is conn
+        real_finish(c)
+
+    monkeypatch.setattr(readpool, "finish_statements", finish_then_observe)
+    readpool.return_loop_reader(db)
+
+    assert seen["conn_still_attached"], "close() must not detach the loop reader mid-cleanup"
+    assert db._loop_reader is None
+    with pytest.raises(sqlite3.ProgrammingError):
+        cursor.fetchone()

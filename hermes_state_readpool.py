@@ -95,6 +95,9 @@ class ReadConnection(sqlite3.Connection):
     def executemany(self, *args, **kwargs):
         return self.cursor().executemany(*args, **kwargs)
 
+    def executescript(self, *args, **kwargs):
+        return self.cursor().executescript(*args, **kwargs)
+
     def finish_statements(self) -> int:
         """Close every cursor still open on this connection; returns how many were."""
         closed = 0
@@ -420,12 +423,15 @@ def checkout_loop_reader(db: "SessionDB"):
 
 
 def return_loop_reader(db: "SessionDB") -> None:
+    # The last return finishes its cursors BEFORE publishing depth zero: close() treats zero as "idle"
+    # and may close the connection, which would make Cursor.close() fail and leave a statement pinned.
+    with db._read_conns_lock:
+        last = db._loop_reader_depth <= 1
+        conn = db._loop_reader
+    if last:
+        finish_statements(conn)
     with db._read_conns_lock:
         db._loop_reader_depth -= 1
-        idle = db._loop_reader_depth <= 0
-        conn = db._loop_reader
-    if idle:
-        finish_statements(conn)
     close_loop_reader_if_closed(db)
 
 
