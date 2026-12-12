@@ -237,9 +237,13 @@ def worker_watermark(db, conn, sid, payload):
                                   (sid,)).fetchone()[0]}
 
 
+# The row limit one receipt's handoff list may carry, staged or inline.
+MAX_HANDOFF_ROWS = 1000
+
+
 def _handoff_messages(conn, sid, messages):
     from hermes_state_runtime import HANDOFF_MESSAGE_FIELDS
-    if not isinstance(messages, list) or len(messages) > 1000:
+    if not isinstance(messages, list) or len(messages) > MAX_HANDOFF_ROWS:
         raise RuntimeStoreError('invalid_params')
     for msg in messages:
         if not isinstance(msg, dict) or set(msg) - HANDOFF_MESSAGE_FIELDS or msg.get('role') not in ('user', 'assistant', 'system', 'tool'):
@@ -370,7 +374,10 @@ def unstage(conn, sid, operation, payload):
             rows.extend(json.loads(conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()[0]))
             conn.execute('DELETE FROM state_meta WHERE key=?', (key,))
         payload[field] = rows
-    conn.execute('DELETE FROM state_meta WHERE key=?', (binding_key,))
+    # The whole token namespace goes with the binding: a chunk the receipt did not name must not
+    # outlive the owners it was bound to and be consumed later under a different binding.
+    base = _stage_base(conn, sid, token)
+    conn.execute('DELETE FROM state_meta WHERE key >= ? AND key < ?', (base, base[:-1] + '0'))
     return payload
 
 

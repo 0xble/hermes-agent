@@ -94,8 +94,12 @@ class RuntimeSessionCompressionMixin:
         # The owner refuses a reference over its aggregate budget only after every chunk is held, which
         # would leave an unreplayable pending receipt. Refuse the whole plan here, before the first send.
         from agent.runtime_session_journal import OutboxCapacityError
-        from hermes_state_worker_compression import MAX_STAGED_BYTES, MAX_STAGED_CHUNKS
-        if (sum(len(chunks) for chunks in plan.values()) > MAX_STAGED_CHUNKS
+        from hermes_state_worker_compression import (
+            HANDOFF_PROJECTED_FIELDS, MAX_HANDOFF_ROWS, MAX_STAGED_BYTES, MAX_STAGED_CHUNKS)
+        # The owner also validates the rejoined handoff lists against its row limit, which staging cannot lift.
+        if (any(len(payload[field]) > MAX_HANDOFF_ROWS for field in HANDOFF_PROJECTED_FIELDS
+                if isinstance(payload.get(field), list))
+                or sum(len(chunks) for chunks in plan.values()) > MAX_STAGED_CHUNKS
                 or sum(_encoded_size(chunk) for chunks in plan.values() for chunk in chunks) > MAX_STAGED_BYTES):
             with self.lock:
                 self.failure = 'outbox_full'

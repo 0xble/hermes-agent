@@ -115,24 +115,70 @@ def test_oversized_publish_to_a_private_owner_writes_nothing(worker, monkeypatch
         register_session(private, False)
 
 
-def test_a_staged_token_is_bound_to_the_operation_and_owners_it_was_staged_for(worker):
+def _publish_payload(token, count=1):
+    return {'child_session_id': 'child', 'source': 'cli', 'messages': [], 'model': None, 'model_config': None,
+            'system_prompt': 'p', 'cwd': None, 'profile_name': None, 'compression_lock_holder': 'holder',
+            'require_compression_lease': True, 'require_lease_refresh': False, 'lease_ttl_seconds': 300.0,
+            'watermark': None, 'watermark_ceiling': None, 'staged': {'token': token, 'fields': {'messages': count}}}
+
+
+def _archive_payload(token, count=1):
+    return {'messages': [], 'model_config_patch': None, 'watermark': None, 'lock_holder': None,
+            'tail_count': 0, 'staged': {'token': token, 'fields': {'messages': count}}}
+
+
+def test_a_chunk_cannot_be_staged_under_a_token_bound_to_other_owners(worker):
     from hermes_state_runtime import RuntimeStoreError, mutate_worker_execution
     db, store = worker
     store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
     store._apply('compression.stage', dict(token='f' * 32, field='messages', index=0, rows=_rows(1, 1_000),
                                            owners=['owned'], operation='compression.archive'))
+    # Sent straight to the owner, so the refusal does not leave a pending receipt behind.
     with pytest.raises(RuntimeStoreError, match='invalid_params'):
-        store._apply('compression.stage', dict(token='f' * 32, field='messages', index=1, rows=_rows(1, 1_000),
-                                               owners=['owned', 'someone-else'], operation='compression.archive'))
-    publish = {'child_session_id': 'child', 'source': 'cli', 'messages': [], 'model': None, 'model_config': None,
-               'system_prompt': 'p', 'cwd': None, 'profile_name': None, 'compression_lock_holder': 'holder',
-               'require_compression_lease': True, 'require_lease_refresh': False, 'lease_ttl_seconds': 300.0,
-               'watermark': None, 'watermark_ceiling': None, 'staged': {'token': 'f' * 32, 'fields': {'messages': 1}}}
-    # A different operation, and the same operation naming extra owners, cannot consume the chunks.
+        mutate_worker_execution(db, **store.scope, sequence=store.journal['next_sequence'], operation='compression.stage',
+                                payload=dict(token='f' * 32, field='messages', index=1, rows=_rows(1, 1_000),
+                                             owners=['owned', 'someone-else'], operation='compression.archive'))
+    assert len(_stage_keys(db, chunks_only=True)) == 1
+
+
+def test_a_receipt_of_another_operation_cannot_consume_the_staged_chunks(worker):
+    from hermes_state_runtime import RuntimeStoreError, mutate_worker_execution
+    db, store = worker
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
+    assert store.try_acquire_compression_lock('owned', 'holder')
+    store._apply('compression.stage', dict(token='f' * 32, field='messages', index=0, rows=_rows(1, 1_000),
+                                           owners=['owned'], operation='compression.archive'))
+    # Otherwise valid: the same receipt consumes the chunk once it is a publish staged as one.
     with pytest.raises(RuntimeStoreError, match='invalid_params'):
         mutate_worker_execution(db, **store.scope, sequence=store.journal['next_sequence'],
-                                operation='compression.publish', payload=publish)
-    assert len(_stage_keys(db, chunks_only=True)) == 1 and [m['content'] for m in db.get_messages_as_conversation('owned')] == ['old']
+                                operation='compression.publish', payload=_publish_payload('f' * 32))
+    assert len(_stage_keys(db, chunks_only=True)) == 1
+    store._apply('compression.archive', _archive_payload('f' * 32))
+    assert _stage_keys(db) == []
+
+
+def test_a_receipt_naming_other_owners_cannot_consume_the_staged_chunks(worker):
+    from hermes_state_runtime import RuntimeStoreError, mutate_worker_execution
+    db, store = worker
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
+    store._apply('compression.stage', dict(token='f' * 32, field='messages', index=0, rows=_rows(1, 1_000),
+                                           owners=['owned', 'someone-else'], operation='compression.archive'))
+    # The same operation, but its owner set is the session alone, not the one the chunks were staged for.
+    with pytest.raises(RuntimeStoreError, match='invalid_params'):
+        mutate_worker_execution(db, **store.scope, sequence=store.journal['next_sequence'],
+                                operation='compression.archive', payload=_archive_payload('f' * 32))
+    assert len(_stage_keys(db, chunks_only=True)) == 1
+
+
+def test_consuming_a_token_leaves_none_of_its_chunks_behind(worker):
+    db, store = worker
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
+    for index in range(2):
+        store._apply('compression.stage', dict(token='7' * 32, field='messages', index=index, rows=_rows(1, 1_000),
+                                               owners=['owned'], operation='compression.archive'))
+    # The receipt references chunk 0 only. Chunk 1 must not outlive the binding it was staged under.
+    store._apply('compression.archive', _archive_payload('7' * 32))
+    assert _stage_keys(db) == []
 
 
 def test_finishing_an_execution_never_drops_another_executions_chunks(worker):
@@ -148,18 +194,30 @@ def test_finishing_an_execution_never_drops_another_executions_chunks(worker):
     assert len(_stage_keys(db, chunks_only=True)) == 1  # the chunk of 'worker/other' survive 'worker' finishing
 
 
-@pytest.mark.parametrize('rows, size', [(40, 1_048_576), (140, 400_000)])
-def test_a_plan_the_owner_would_refuse_is_refused_before_the_first_chunk(worker, monkeypatch, rows, size):
+@pytest.mark.parametrize('limit', ['MAX_STAGED_BYTES', 'MAX_STAGED_CHUNKS'])
+def test_a_plan_the_owner_would_refuse_is_refused_before_the_first_chunk(worker, monkeypatch, limit):
     import hermes_state_worker_compression as wc
     db, store = worker
     store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
-    monkeypatch.setattr(wc, 'MAX_STAGED_BYTES', 8 * 1024 * 1024)
-    monkeypatch.setattr(wc, 'MAX_STAGED_CHUNKS', 32)
+    # 6 chunks of ~0.9 MB each: only the patched limit is exceeded, so each branch is proven alone.
+    monkeypatch.setattr(wc, limit, 4 * 1024 * 1024 if limit == 'MAX_STAGED_BYTES' else 2)
+    _assert_refused_without_a_send(db, store, monkeypatch, _rows(6, 900_000))
+
+
+def test_a_handoff_over_the_owners_row_limit_is_refused_before_the_first_chunk(worker, monkeypatch):
+    db, store = worker
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
+    rows = _rows(1001, 2_500)
+    assert len(json.dumps(rows).encode()) > 2 * 1024 * 1024
+    _assert_refused_without_a_send(db, store, monkeypatch, rows)
+
+
+def _assert_refused_without_a_send(db, store, monkeypatch, rows):
     calls = []
     rpc = store.rpc
     monkeypatch.setattr(store, 'rpc', lambda method, **params: (calls.append(params), rpc(method, **params))[1])
     with pytest.raises(OutboxCapacityError):
-        store.archive_and_compact('owned', _rows(rows, size), tail_count=0, model_config_patch=None)
+        store.archive_and_compact('owned', rows, tail_count=0, model_config_patch=None)
     # Nothing was sent, so no pending receipt is left that the owner could never accept.
     assert store.failure == 'outbox_full' and store.journal['pending'] == [] and not calls and _stage_keys(db) == []
 
