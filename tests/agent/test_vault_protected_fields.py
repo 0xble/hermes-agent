@@ -348,7 +348,11 @@ def test_split_protected_date_components_are_redacted_before_page_write():
         assert result["filled_fields"] == 3
         text = redact_registered_vault_values("month=4 day=12 year=1990")
         assert "1990" not in text and "12" not in text and "4" not in text
+        # Date parts are tab/origin-scoped and word-bounded: masked on the filled tab as a whole
+        # token, never inside a longer number or on another tab.
         assert redact_registered_vault_values("4 bookings") == "«redacted-vault-secret» bookings"
+        assert redact_registered_vault_values("p1794 4x 41") == "p1794 4x 41"
+        assert redact_registered_vault_values("4 bookings", tab="other") == "4 bookings"
     finally:
         clear_vault_redaction_values()
 

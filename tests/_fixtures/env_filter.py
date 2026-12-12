@@ -162,6 +162,8 @@ _HERMES_BEHAVIORAL_VARS = frozenset({
     # Busy policies are launch settings, not test defaults. Tests opt into each mode.
     "HERMES_GATEWAY_BUSY_INPUT_MODE",
     "HERMES_GATEWAY_BUSY_TEXT_MODE",
+    "HERMES_GATEWAY_BUSY_ACK_ENABLED",
+    "HERMES_GATEWAY_BUSY_STEER_ACK_ENABLED",
     "HERMES_CRON_SESSION",
     "_HERMES_GATEWAY",
     "HERMES_PLATFORM",

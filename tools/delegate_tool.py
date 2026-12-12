@@ -52,6 +52,7 @@ from tools.delegate_tool_registry import (
 )
 from tools.delegate_tool_tasks import (
     _MAX_TASK_IMAGES, _coerce_task_images, _coerce_task_schemas, _normalize_task_images, _normalize_task_list,
+    _with_kanban_warning,
 )
 from tools.delegate_tool_tuning import pin_child_service_tier
 from tools.delegate_tool_toolsets import (
@@ -801,7 +802,7 @@ def delegate_task(
         live_deleg_id, live_writers, live_paths, *origin, overall_start,
         live_home=_live_home, refused=refused,
     )
-    return _run_batch(batch, background)
+    return _with_kanban_warning(_run_batch(batch, background), task_list)
 
 
 # ── OpenAI function-calling schema ──────────────────────────────────────────
@@ -868,8 +869,9 @@ _DESCRIPTION_HEAD = (
     "\"file written\" may be wrong. For external side effects (uploads, remote writes, publishing), require a "
     "verifiable handle (URL, ID, absolute path) and verify it yourself before telling the user the operation "
     "succeeded.\n"
-    "- Children cannot close tracked work: a child asked to close it returns findings instead; "
-    "the parent applies the transition.\n"
+    "- Children cannot create, edit or close Kanban cards or other tracked work, and cannot send relays that need a "
+    "card ID: a child asked to do that returns findings instead; the parent applies the transition. Delegate the "
+    "research, then create the card yourself.\n"
 )
 _DESCRIPTION_TAIL = (
     "- Children inherit the parent model unless pinned via delegation.provider / delegation.model in config.yaml."

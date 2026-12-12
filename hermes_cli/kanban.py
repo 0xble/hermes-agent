@@ -1055,6 +1055,10 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     if all(value is None for value in (title, body, priority, result, contract)):
         return _err("kanban edit: provide --title, --body, --priority, --result, or --completion-contract", 2)
     if contract is not None:
+        # Any process under a worker (its delegated children and cron agents inherit the
+        # variable) could otherwise rewrite the worker's own acceptance gate.
+        if os.environ.get("HERMES_KANBAN_TASK"):
+            return _err("kanban edit --completion-contract is orchestrator-only", 2)
         from hermes_cli.kanban_pr_acceptance import correct_contract
         if any(value is not None for value in (title, body, priority, result)):
             return _err("kanban edit: --completion-contract cannot be combined with other edit flags", 2)

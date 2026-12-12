@@ -187,9 +187,10 @@ def test_desktop_pick_resolves_a_provider_added_after_the_session_and_freezes_on
                FOREIGN_KEY='sk-foreign-never')
 
     def receipt(sid):
+        from hermes_state_local import decode_receipt
         with sqlite3.connect(home / 'state.db') as db:
             (value,), = db.execute('SELECT value FROM state_meta WHERE key=?', (POLICY_PREFIX + sid,)).fetchall()
-        return json.loads(value)['policy']
+            return decode_receipt(db, value)['policy']
 
     async def run(desc):
         async with websocket(home, desc) as ws:

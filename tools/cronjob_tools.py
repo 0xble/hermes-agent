@@ -770,7 +770,8 @@ def _action_create(a: dict[str, Any]) -> str:
                 "the script is the job. In no_agent mode the LLM is "
                 "skipped entirely: prompt and skills are ignored, "
                 "non-empty stdout is delivered verbatim, empty stdout "
-                "sends nothing (watchdog pattern), and a non-zero exit or timeout sends an error alert.",
+                "sends nothing (watchdog pattern), and a non-zero exit or timeout produces a failure "
+                "notice on the failure route (failure_deliver, else deliver; local by default).",
                 success=False)
     elif not prompt and not canonical_skills:
         return tool_error("create requires either prompt or at least one skill", success=False)

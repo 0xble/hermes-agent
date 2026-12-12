@@ -333,8 +333,8 @@ _SPECS = [
         _arg("--priority", type=_priority, help=_PRIORITY_HELP),
         _arg("--result", help="Backfilled task result text for a done task"),
         _arg("--completion-contract", metavar="CONTRACT",
-             help="Correct the completion contract of a card that is not done or archived "
-                  "(local-only, a real org/repo, or exact GitHub PR URL)."),
+             help="Orchestrator-only: correct the completion contract of a card that is not done "
+                  "or archived (local-only, a real org/repo, or exact GitHub PR URL)."),
         *_STEP_HANDOFF,
     ], help="Edit task fields or recovery fields on an already-completed task"),
     _cmd("block", [
@@ -381,7 +381,7 @@ _SPECS = [
         _bulk_ids("promote"),
         _arg("--dry-run", action="store_true", help="Validate the promotion without mutating state"),
         _arg("--json", dest="json", action="store_true", help="Emit machine-readable JSON result"),
-    ], help="Manually move one or more todo/blocked tasks to ready (recovery path)"),
+    ], help="Manually move one or more todo/blocked/triage tasks to ready (recovery path)"),
     _cmd("archive", [
         _arg("task_ids", nargs="*", help="Task ids to archive (default mode)"),
         _arg("--rm", dest="purge_ids", nargs="+",

@@ -1240,6 +1240,12 @@ class HindsightMemoryProvider(MemoryProvider):
             logger.debug("Recall: calling recall (bank=%s, query_len=%d, budget=%s)",
                          self._bank_id, len(query), self._budget)
             owner_query = self._owner_subject_query(query)
+            cap = self._recall_max_input_chars
+            if owner_query and cap and len(owner_query) > cap:
+                # The owner twin is a second outbound query: trim the base so the twin, suffix
+                # included, stays inside the same cap.
+                room = cap - (len(owner_query) - len(query))
+                owner_query = self._owner_subject_query(query[:room]) if room > 0 else None
             results = self._recall_with_owner_subject(query, owner_query) if owner_query else self._recall(query)
             logger.debug("Recall: returned %d results", len(results))
             return "\n".join(f"- {r.text}" for r in results if r.text), len(results)

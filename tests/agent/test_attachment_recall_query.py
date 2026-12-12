@@ -49,7 +49,8 @@ def test_gateway_reply_and_trigger_wrappers_do_not_hide_attachment_caption(
     prompt = GatewayInboundMixin._prepend_inbound_reply_context(event, source, enrich(caption))
     if caption:
         assert prompt.index(caption) > 800
-    expected = DESCRIPTION.strip() if not caption else "" if caption == "thanks!" else caption
+    quote = event.reply_to_text
+    expected = DESCRIPTION.strip() if not caption else "" if caption == "thanks!" else f"{caption}\n\n{quote}"
     assert auto_recall_query(prompt, platform=platform) == expected
     assert human_prompt_text(prompt) == prompt
     agent = _turn_agent()
@@ -80,17 +81,19 @@ def test_reply_context_delimiter_collision_preserves_the_quote_and_caption(enric
     )
     source = SimpleNamespace(platform=Platform(platform))
     prompt = GatewayInboundMixin._prepend_inbound_reply_context(event, source, enrich(REQUEST))
-    assert auto_recall_query(prompt, platform=platform) == REQUEST
+    assert auto_recall_query(prompt, platform=platform) == f"{REQUEST}\n\n{quoted}"
     pointer = prompt.split('[Replying to: ', 1)[1].split(']\n\n', 1)[0]
     assert json.loads(pointer) == quoted
     immediate = _turn_agent(platform=platform)
     _memory_turn_start_and_prefetch(immediate, prompt, turn_author=None, previous_message="")
-    immediate._memory_manager.prefetch_all.assert_called_once_with(REQUEST, session_id=immediate.session_id)
+    immediate._memory_manager.prefetch_all.assert_called_once_with(
+        f"{REQUEST}\n\n{quoted}", session_id=immediate.session_id)
     queued = _post_turn_agent(display_kind=None, platform=platform)
     queued._sync_external_memory_for_turn(
         original_user_message=prompt, final_response="answer", interrupted=False,
     )
-    queued._memory_manager.queue_prefetch_all.assert_called_once_with(REQUEST, session_id=queued.session_id)
+    queued._memory_manager.queue_prefetch_all.assert_called_once_with(
+        f"{REQUEST}\n\n{quoted}", session_id=queued.session_id)
 
 
 def test_discord_trigger_without_reply_does_not_hide_attachment_caption(enrich, monkeypatch):
@@ -422,3 +425,76 @@ def test_both_real_memory_call_sites_use_the_caption(enrich):
     agent._sync_external_memory_for_turn(original_user_message=prompt, final_response="Answer.", interrupted=False)
     agent._memory_manager.queue_prefetch_all.assert_called_once_with(REQUEST, session_id="s-1")
     assert agent._memory_manager.sync_all.call_args.args[0] == prompt
+
+
+def _reply_turn(quote, typed):
+    pointer = GatewayInboundMixin._prepend_inbound_reply_context(
+        SimpleNamespace(message_id="42", reply_to_message_id="41", reply_to_text=quote), None, typed,
+    )
+    return pointer
+
+
+@pytest.mark.parametrize("include_synthetic", [False, True])
+def test_reply_recall_query_keeps_the_quoted_subject_after_the_human_text(include_synthetic):
+    typed = "was it because we upgraded the plan?"
+    quote = "ElevenLabs at 0 credits until 2026-12-18…"
+    query = auto_recall_query(_reply_turn(quote, typed), include_synthetic=include_synthetic)
+    assert query == f"{typed}\n\n{quote}"
+
+
+@pytest.mark.parametrize("cap", [64, 800, 1200])
+def test_hindsight_trims_a_long_reply_quote_to_its_configured_cap(cap):
+    from plugins.memory.hindsight import HindsightMemoryProvider
+    from unittest.mock import Mock
+
+    typed = "was it because we upgraded the plan?"
+    quote = "credits " * 400
+    query = auto_recall_query(_reply_turn(quote, typed))
+    provider = HindsightMemoryProvider()
+    provider._recall_max_input_chars = cap
+    provider._prefetch_method = "recall"
+    provider._recall = Mock(return_value=[])
+    provider._do_recall(query)
+    provider._recall.assert_called_once_with(f"{typed}\n\n{quote}"[:cap])
+
+
+@pytest.mark.parametrize("quote", ['C:\\Users\\brian said "hi"', "line one\nline two"])
+def test_reply_recall_query_decodes_escaped_quotes(quote):
+    typed = "was it because we upgraded the plan?"
+    assert auto_recall_query(_reply_turn(quote, typed)) == f"{typed}\n\n{quote}"
+
+
+def test_reply_recall_query_keeps_raw_framing_that_is_not_json():
+    # Redaction pointers keep a raw multiline quote when it has no quote or backslash.
+    prompt = '[Replying to: "first line\nsecond line"]\n\nwas it because we upgraded the plan?'
+    assert auto_recall_query(prompt) == "was it because we upgraded the plan?\n\nfirst line\nsecond line"
+
+
+@pytest.mark.parametrize("report", ["Cronjob Response: ElevenLabs at 0 credits\nuntil 2026-12-18", 'Cronjob Response: "quoted"'])
+def test_reply_to_a_cron_report_keeps_the_request_first(report):
+    typed = "was it because we upgraded the plan?"
+    prompt = _reply_turn(report, typed)
+    assert prompt.startswith("[Replying to an earlier scheduled cron delivery (")
+    assert auto_recall_query(prompt) == f"{typed}\n\n{report}"
+
+
+def test_turns_without_a_reply_pointer_or_synthetic_turns_ignore_the_quote():
+    assert auto_recall_query("was it because we upgraded the plan?") == "was it because we upgraded the plan?"
+    prompt = _reply_turn("ElevenLabs credits", "was it because we upgraded the plan?")
+    assert auto_recall_query(prompt, display_kind="internal_notification") == ""
+    assert "ElevenLabs" not in auto_recall_query(_goal_prompt() + "\n\n" + prompt, include_synthetic=True)
+
+
+def test_reply_quote_survives_channel_backfill_in_the_gateway_wrapper_order():
+    from agent.attachment_context import CHANNEL_MESSAGE_BOUNDARY
+
+    typed = "was it because we upgraded the plan?"
+    quote = "ElevenLabs at 0 credits until 2026-12-18"
+    wrapped = "[Recent channel messages]\n[Bob] unrelated chatter\n" + CHANNEL_MESSAGE_BOUNDARY + typed
+    assert auto_recall_query(_reply_turn(quote, wrapped)) == f"{typed}\n\n{quote}"
+
+
+def test_a_labelled_acknowledgement_does_not_pull_in_the_quote():
+    assert auto_recall_query(_reply_turn("ElevenLabs at 0 credits", "[Alice] thanks!")) == "[Alice] thanks!"
+    query = auto_recall_query(_reply_turn("ElevenLabs at 0 credits", "[Alice] was it the plan?"))
+    assert query == "[Alice] was it the plan?\n\nElevenLabs at 0 credits"
