@@ -15,6 +15,7 @@ from tools.delegate_tool_config import _resolve_child_request_overrides
 
 PROXY = "http://127.0.0.1:8317/v1"
 CODEX_MODEL = "gpt-6-sol"
+ULTRA_MODEL = "gpt-6.2-sol"
 CLAUDE_MODEL = "claude-opus-5-5"
 
 
@@ -56,6 +57,13 @@ def test_opted_in_codex_proxy_receives_priority_and_the_warning_stops():
     assert resolve_fast_mode_overrides(CODEX_MODEL, provider="custom:openai-proxy", base_url=PROXY) == {
         "service_tier": "priority"}
     assert not fast_mode_route_ignored(CODEX_MODEL, "custom:openai-proxy", PROXY)
+
+
+def test_opted_in_codex_proxy_receives_ultrafast_for_gpt62_sol():
+    _write_providers(codex_fast=True, claude_fast=None)
+    assert resolve_fast_mode_overrides(
+        ULTRA_MODEL, provider="custom:openai-proxy", base_url=PROXY, tier="ultrafast",
+    ) == {"service_tier": "ultrafast"}
 
 
 def test_opting_in_codex_leaves_the_claude_proxy_on_the_same_url_closed():

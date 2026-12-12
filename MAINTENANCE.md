@@ -730,6 +730,17 @@ Fork patch identity: `gateway-reparse-cpu`.
 
 ## Update
 
+## Active patch record: Codex Ultrafast capability
+
+Fork-Patch: codex-ultrafast-capability.
+
+- **Patch identity:** `codex-ultrafast-capability`.
+- **Behavior:** Add GPT-6.2 Sol and GPT-6.2 Astra to Hermes's Codex Ultrafast model allowlist, pricing tables, regional capability checks, and custom-proxy opt-in coverage. US Ultrafast is supported. EU remains refused until OpenAI publishes regional support.
+- **Source surfaces:** Model capability and pricing tables, Codex speed-tier routing, regional capability tests, and custom proxy model-catalog tests.
+- **Contract tests:** `tests/hermes_cli/test_codex_speed.py`, `tests/gateway/test_codex_speed.py`, and the focused model pricing and proxy capability tests covering GPT-6.2 Sol and GPT-6.2 Astra.
+- **Retirement:** Remove when upstream Hermes supports GPT-6.2 Sol and GPT-6.2 Astra Ultrafast with equivalent pricing, regional behavior, and proxy opt-in coverage.
+- **Rollback:** Revert the commits carrying `Fork-Patch: codex-ultrafast-capability` to restore the previous GPT-6.2 speed-tier refusal.
+
 Each maintenance unit owns its patches' provenance, proof surface, and retirement
 condition; there is no central ledger. Every non-merge commit after the trailer floor recorded in
 `scripts/check_fork_patches.py` carries one `Fork-Patch: <identity>; ...` trailer per
