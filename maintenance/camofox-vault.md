@@ -46,7 +46,7 @@ profile-scoped credentials and guarded URL/CDP bindings use the same session.
 Do not restore retired `browser_tool_*` routing consumers during a sync.
 Contract tests: `tests/tools/test_browser_use_cli.py`
   `tests/tools/test_browser_use_harness.py`
-  `tests/tools/test_browser_real_profile.py`.
+  `tests/browser/test_browser_real_profile.py`.
 Retire this integration identity when upstream's harness preserves the same
 profile, routing, consent and vault boundaries without the fork bridge.
 
