@@ -114,7 +114,7 @@ async def test_outbox_redelivery_is_first_reply_of_the_input_it_answers(caplog, 
             return SendResult(success=False, error="flood", retry_after=0.0)
 
         with delivery_scope(receipt, "text_send"):
-            result = await outbox.deliver(adapter, "send", {"chat_id": "chat", "content": "late reply"}, deferred)
+            result = await outbox.deliver(adapter, "send", {"chat_id": "chat", "content": "late reply", "metadata": {"thread_id": "77"}}, deferred)
     finally:
         outbox.clear_turn()
     assert result.deferred
@@ -143,7 +143,7 @@ async def _drain(outbox, adapter, tmp_path):
     raise AssertionError("outbox rows were not redelivered")
 
 
-async def _defer_sends(outbox, adapter, tmp_path, receipt, kind, texts):
+async def _defer_sends(outbox, adapter, tmp_path, receipt, kind, texts, *, extra=None, top=None):
     from gateway.platforms.base import SendResult
 
     outbox.bind_turn(tmp_path, "turn-1")
@@ -153,7 +153,7 @@ async def _defer_sends(outbox, adapter, tmp_path, receipt, kind, texts):
 
         for text in texts:
             with delivery_scope(receipt, kind):
-                assert (await outbox.deliver(adapter, "send", {"chat_id": "chat", "content": text}, deferred)).deferred
+                assert (await outbox.deliver(adapter, "send", {"chat_id": "chat", "content": text, "metadata": {"thread_id": "77", **(extra or {})}, **(top or {})}, deferred)).deferred
     finally:
         outbox.clear_turn()
 
@@ -199,3 +199,48 @@ async def test_live_first_reply_before_redelivery_is_not_repeated(caplog, tmp_pa
     await _drain(outbox, adapter, tmp_path)
     adapter._bot.send_message.assert_awaited_once()
     assert len([r for r in records(caplog) if r["event"] == "first_reply"]) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", ["outbound_class", "other_chat"])
+async def test_redelivered_non_reply_payload_is_not_a_first_reply(caplog, tmp_path, variant):
+    from gateway import outbox
+    from gateway.platforms.base import OUTBOUND_PROGRESS, outbound_class
+
+    caplog.set_level("INFO", logger="gateway.reply_latency")
+    adapter = _telegram("never")
+    bind_agent_start(event(adapter, "inbound", "77"))
+    receipt = current_receipt()
+    extra = None
+    top = {"chat_id": "other-chat"} if variant == "other_chat" else None
+    if variant == "outbound_class":
+        with outbound_class(OUTBOUND_PROGRESS):
+            await _defer_sends(outbox, adapter, tmp_path, receipt, "text_send", ["note"])
+    else:
+        await _defer_sends(outbox, adapter, tmp_path, receipt, "text_send", ["note"], extra=extra, top=top)
+    await _drain(outbox, adapter, tmp_path)
+    adapter._bot.send_message.assert_awaited_once()
+    assert not [r for r in records(caplog) if r["event"] == "first_reply"]
+
+
+@pytest.mark.asyncio
+async def test_live_final_after_recovered_first_reply_is_not_repeated(caplog, tmp_path):
+    from gateway import outbox
+    from gateway.reply_latency import record_first_reply
+
+    caplog.set_level("INFO", logger="gateway.reply_latency")
+    adapter = _telegram("never")
+    bind_agent_start(event(adapter, "inbound", "77"))
+    receipt = current_receipt()
+    await _defer_sends(outbox, adapter, tmp_path, receipt, "text_send", ["early"])
+    await _drain(outbox, adapter, tmp_path)
+    record_first_reply(receipt, "live final")
+    assert len([r for r in records(caplog) if r["event"] == "first_reply"]) == 1
+
+
+def test_interim_metadata_payload_is_not_final_text():
+    from gateway.reply_latency import _is_final_text
+
+    assert _is_final_text({"content": "x"})
+    assert not _is_final_text({"content": "x", "metadata": {"_interim_send": True}})
+    assert not _is_final_text({"content": "x", "_outbound_class": "progress"})

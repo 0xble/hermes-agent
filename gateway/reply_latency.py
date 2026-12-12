@@ -223,6 +223,8 @@ def record_first_reply(
     if not receipt.visible:
         receipt.visible = True
         _emit(receipt, "first_visible", stamp, delivery_kind=kind)
+    if not receipt.replied and kind.startswith("text_") and _receipt_key(receipt) in _ANSWERED:
+        receipt.replied = True  # a recovered reply already answered this input
     if not receipt.replied and kind.startswith("text_"):
         receipt.replied = True
         _mark_answered(receipt)
@@ -232,22 +234,44 @@ def record_first_reply(
     return stamp
 
 
-def pending_reply_identity(kind: str) -> dict[str, Any] | None:
-    """The inbound a durable text send answers, while that input still has no first reply."""
+def _is_final_text(payload: dict[str, Any]) -> bool:
+    """Only a final-class payload can be a first reply, never progress, notice or interim text."""
+    from gateway.platforms.base import OUTBOUND_FINAL
+
+    metadata = payload.get("metadata")
+    return (payload.get("_outbound_class", OUTBOUND_FINAL) == OUTBOUND_FINAL
+            and not (isinstance(metadata, dict) and metadata.get("_interim_send")))
+
+
+def _payload_destination(payload: dict[str, Any]) -> tuple[str | None, str | None]:
+    metadata = payload.get("metadata")
+    thread = payload.get("thread_id")
+    if thread is None and isinstance(metadata, dict):
+        thread = metadata.get("thread_id")
+    chat = payload.get("chat_id")
+    return (str(chat) if chat is not None else None, str(thread) if thread is not None else None)
+
+
+def pending_reply_identity(kind: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    """The inbound a durable final-text send answers, while that input still has no first reply."""
     receipt = current_receipt()
-    # Only final-text sends can be a first reply. Progress, interim and notice sends only
-    # produce first_visible live, so their redelivery must not be promoted to first_reply.
     if (kind != "send" or receipt is None or receipt.replied
             or not (_delivery_kind.get() or "").startswith("text_")
-            or _receipt_key(receipt) in _ANSWERED):
+            or _receipt_key(receipt) in _ANSWERED
+            or not _is_final_text(payload)
+            or _payload_destination(payload) != (receipt.identity["chat_id"], receipt.identity["thread_id"])):
         return None
     return dict(receipt.identity)
 
 
 def record_recovered_reply(payload: dict[str, Any], result: Any) -> None:
-    """A redelivered text counts as the first reply of the input it answers, at redelivery time."""
+    """A redelivered text counts as the first reply of the input it answers, at redelivery time.
+
+    Once-per-input is process-local on purpose. Across a restart a repeat is possible but
+    harmless: readers keep the earliest ``first_reply`` per inbound identity.
+    """
     identity, text = payload.get("_reply_identity"), payload.get("content")
-    if isinstance(identity, dict) and isinstance(text, str):
+    if isinstance(identity, dict) and isinstance(text, str) and _is_final_text(payload):
         if identity.get("receipt_id") in _ANSWERED:
             return
         try:

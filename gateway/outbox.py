@@ -420,7 +420,7 @@ async def deliver(adapter, kind: str, payload: dict[str, Any], send):
     payload = dict(payload)
     payload.setdefault("_outbound_class", _outbound_class_for_payload(payload))
     from gateway.reply_latency import pending_reply_identity
-    identity = pending_reply_identity(kind)
+    identity = pending_reply_identity(kind, payload)
     if identity is not None:
         # A redelivery in another task has no receipt, so it keeps the inbound it answers.
         payload["_reply_identity"] = identity
