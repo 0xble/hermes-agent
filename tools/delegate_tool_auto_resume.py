@@ -676,7 +676,8 @@ def successor_of(parent_agent: Any, delegation_id: str) -> Optional[dict[str, An
     rows = (write(path, lambda conn: conn.execute(
         "SELECT subagent_id, state, record_json FROM resumable_subagents WHERE subagent_id=? "
         "OR json_extract(record_json, '$.unit_id')=? OR json_extract(record_json, '$.delegation_id')=? "
-        "OR EXISTS (SELECT 1 FROM json_each(record_json, '$.prior_unit_ids') WHERE value=?)",
+        "OR EXISTS (SELECT 1 FROM json_each(record_json, '$.prior_unit_ids') WHERE value=?) "
+        "ORDER BY updated_at DESC, subagent_id",  # a batch unit id is shared by siblings: newest first, always
         (delegation_id,) * 4).fetchall()) if path is not None else None) or []
     for sid, state, raw in rows:
         r = json.loads(raw or "{}")
@@ -688,6 +689,11 @@ def successor_of(parent_agent: Any, delegation_id: str) -> Optional[dict[str, An
                 {"ancestor_owner_session_ids": r.get("owners") or ()}, parent_agent):
             continue
         live = r.get("unit_id") or r.get("delegation_id") or sid
+        stopped = not (state in ("claimed", "running") or (state == "resumable" and r.get("auto_promised")))
+        if stopped and delegation_id == live and delegation_id not in (r.get("prior_unit_ids") or ()):
+            # The stopped run's own id is the one a failure notice tells the parent to ``action='resume'``: it goes
+            # on to the retry and recovery claims, not to a "do not re-dispatch" answer.
+            continue
         if gave_up:
             if state in ("claimed", "running"):
                 continue

@@ -567,6 +567,7 @@ def _format_async_delegation(evt: dict) -> str:
             lines += _recovery_lines(evt)
         if summary:
             lines += ["Partial output:", summary]
+    lines += _resumed_from_lines(evt, deleg_id)
     return "\n".join(lines)
 
 

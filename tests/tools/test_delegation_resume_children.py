@@ -307,7 +307,7 @@ def test_retry_notice_tells_fanout_parent_to_use_tasks_list():
     assert "delegate_task(tasks=<returned tasks list>)" in dr.build_retry_notice(dr.retry_status(did))
 
 
-def test_retry_notice_states_the_wait_since_first_dispatch_and_asks_for_a_new_time():
+def test_retry_notice_states_the_wait_since_first_dispatch_and_asks_for_a_silent_check():
     """The notice is often the first wake after a silent failure; without the elapsed time the parent
     cannot tell a promise is overdue (the 2026-12-08 notice arrived 86 min in and drew NO_REPLY)."""
     did = _scheduled_batch("deleg_notice_wait")

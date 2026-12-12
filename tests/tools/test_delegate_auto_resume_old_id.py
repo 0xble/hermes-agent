@@ -140,8 +140,10 @@ def test_pruning_keeps_every_earlier_id_while_a_resumed_child_waits_on_another_a
     assert {unit, again} <= _unit_rows()  # both the earlier id and the id it stopped under are kept
 
 
-def test_a_stopped_automatic_run_answers_by_its_subagent_id_and_live_id(tmp_path, monkeypatch):
-    """Once the automatic run stops, every id the child answered to still names where its work went."""
+def test_a_stopped_automatic_run_answers_by_its_earlier_ids_but_leaves_its_own_id_to_the_recovery_claims(tmp_path,
+                                                                                                    monkeypatch):
+    """Once the automatic run stops, the ids the child moved on from still name where its work went. The stopped
+    run's own id is the one its failure notice says to resume, so it reaches the retry and recovery claims."""
     from tools.delegate_tool_auto_resume import tick
 
     _enable()
@@ -157,10 +159,11 @@ def test_a_stopped_automatic_run_answers_by_its_subagent_id_and_live_id(tmp_path
         _completion(live_unit)
 
     _prune_everything_ordinary(monkeypatch)
-    for old in (unit, sid, live_unit):
+    for old in (unit, sid):
         out = _resume(parent, old)
         assert out["status"] == "resumed_finished" and out["resumed_as"] == live_unit, (old, out)
         assert "No durable record" not in json.dumps(out), out
+    assert _resume(parent, live_unit).get("status") != "resumed_finished"
 
 
 def test_an_id_answers_with_the_live_run_after_the_child_gave_up_following_an_automatic_attempt(tmp_path, monkeypatch):
@@ -184,6 +187,9 @@ def test_an_id_answers_with_the_live_run_after_the_child_gave_up_following_an_au
     out = _resume(parent, unit)
     assert out["status"] == "resumed_finished" and out["resumed_as"] == dispatched[-1], out
     assert "No durable record" not in json.dumps(out), out
+    # The give-up failure is delivered on the live run's id, and its notice says to resume that id: not answered
+    # with "do not re-dispatch".
+    assert _resume(parent, dispatched[-1]).get("status") != "resumed_finished"
 
 
 def test_an_id_that_never_resumed_still_says_no_durable_record_with_the_way_to_check(tmp_path):
