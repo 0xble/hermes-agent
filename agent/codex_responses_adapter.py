@@ -1085,13 +1085,15 @@ def apply_developer_instructions_if_needed(
     prompt_text = system_prompt if system_prompt is not None else instructions
     if not isinstance(prompt_text, str) or not prompt_text.strip():
         return
-    _prepend_prompt_to(kwargs, prompt_text)
     # The SDK merges ``extra_body`` last, so an ``input`` carried there is the one that goes on the wire.
+    # Hoist it into the typed field so the prompt is prepended once and preflight sanitizes what is sent.
     extra_body = kwargs.get("extra_body")
-    if isinstance(extra_body, dict) and isinstance(extra_body.get("input"), list):
+    if isinstance(extra_body, dict) and isinstance(extra_body.get("input"), (list, str)):
         extra_body = dict(extra_body)
-        _prepend_prompt_to(extra_body, prompt_text)
+        wire_input = extra_body.pop("input")
+        kwargs["input"] = [{"role": "user", "content": wire_input}] if isinstance(wire_input, str) else wire_input
         kwargs["extra_body"] = extra_body
+    _prepend_prompt_to(kwargs, prompt_text)
 
 
 def _prepend_prompt_to(container: dict[str, Any], prompt_text: str) -> None:

@@ -788,16 +788,17 @@ class ResponsesApiTransport(ProviderTransport):
         context_management = params.get("context_management")
         native_compaction_active = _native_compaction_active(context_management)
 
-        reasoning_effort, reasoning_enabled = _resolve_reasoning(model, params)
+        # Lazy: provider plugins import this transport during model_metadata init.
+        from agent.model_metadata import strip_codex_context_variant_suffix as _strip_ctx_variant
+        request_overrides = params.get("request_overrides") or {}
+        # An override may rewrite the wire model; reasoning limits and provenance follow what goes out.
+        wire_model = _strip_ctx_variant(request_overrides.get("model", model))
+
+        reasoning_effort, reasoning_enabled = _resolve_reasoning(wire_model, params)
         response_tools, self._last_wire_aliases = _alias_wire_tools(
             self.convert_tools(tools), params, is_xai_responses, is_codex_backend,
         )
 
-        # Lazy: provider plugins import this transport during model_metadata init.
-        from agent.model_metadata import strip_codex_context_variant_suffix as _strip_ctx_variant
-        request_overrides = params.get("request_overrides") or {}
-        # An override may rewrite the wire model; provenance must be stamped with what actually goes out.
-        wire_model = _strip_ctx_variant(request_overrides.get("model", model))
         kwargs = {
             # ``-900k`` picker variants are Hermes-side aliases; the backend knows only the base slug.
             "model": wire_model,
@@ -835,7 +836,7 @@ class ResponsesApiTransport(ProviderTransport):
             reasoning_enabled and _sends_all_turns(wire_model, params) and wire_model not in self._all_turns_rejected
         )
         kwargs.update(_reasoning_fields(
-            model, params, effort=reasoning_effort, enabled=reasoning_enabled,
+            wire_model, params, effort=reasoning_effort, enabled=reasoning_enabled,
             replay_encrypted_reasoning=replay_encrypted_reasoning,
             is_xai_responses=is_xai_responses, profile_reasoning=endpoint.profile_reasoning,
             all_turns=self._last_sent_all_turns,

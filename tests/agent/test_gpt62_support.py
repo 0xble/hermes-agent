@@ -374,7 +374,7 @@ def _astra_override_kwargs(**overrides):
     from agent.transports.codex import ResponsesApiTransport
 
     return ResponsesApiTransport().build_kwargs(
-        model="gpt-6.2-sol",
+        model=overrides.pop("model", "gpt-6.2-sol"),
         messages=[{"role": "system", "content": "Sys"}, {"role": "user", "content": "Hi"}],
         tools=[],
         provider="openai",
@@ -394,8 +394,27 @@ def test_gpt62_keeps_system_prompt_beside_unrelated_override_developer_message()
 def test_gpt62_prompt_reaches_wire_input_carried_in_extra_body():
     kwargs = _astra_override_kwargs(request_overrides={"extra_body": {"input": [{"role": "user", "content": "X"}]}})
 
-    assert kwargs["extra_body"]["input"][0]["content"] == [{"type": "input_text", "text": "Sys"}]
+    assert kwargs["input"][0]["content"] == [{"type": "input_text", "text": "Sys"}]
+    assert kwargs["input"][1] == {"role": "user", "content": "X"}
+    assert "input" not in kwargs.get("extra_body", {})
     assert "instructions" not in kwargs
+
+
+def test_gpt62_string_extra_body_input_keeps_system_prompt():
+    kwargs = _astra_override_kwargs(request_overrides={"extra_body": {"input": "X"}})
+
+    assert kwargs["input"][0]["content"] == [{"type": "input_text", "text": "Sys"}]
+    assert kwargs["input"][1] == {"role": "user", "content": "X"}
+    assert "input" not in kwargs.get("extra_body", {})
+
+
+def test_gpt62_model_override_keeps_max_effort_of_wire_model():
+    kwargs = _astra_override_kwargs(
+        model="gpt-5.5", request_overrides={"model": "gpt-6.2-sol"}, reasoning_config={"effort": "max"},
+    )
+
+    assert kwargs["model"] == "gpt-6.2-sol"
+    assert kwargs["reasoning"]["effort"] == "max"
 
 
 def test_gpt62_summary_only_extra_body_reasoning_does_not_invent_effort():
