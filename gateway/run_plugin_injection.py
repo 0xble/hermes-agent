@@ -66,6 +66,15 @@ def _reaction_route_refusal(keyless, origin, plugin_home) -> Optional[str]:
     return "not_routed" if keyless or origin is not None else None
 
 
+def _relay_topic_route_refusal(await_dispatch, correlation_id) -> Optional[str]:
+    if not await_dispatch:
+        return "not_routed"
+    from gateway import session_relay_topic
+    if not session_relay_topic.correlation_valid(correlation_id):
+        return "invalid_correlation"
+    return None
+
+
 def admission_turn_scope(authority, ref, live, row):
     """The scope one claimed FIFO admission executes in. A plugin's message waits for the session's
     running background review and plugin forks instead of superseding them
@@ -244,8 +253,8 @@ class GatewayPluginInjectionMixin:
                 return refused("not_routed")
             target = f"origin={source.platform.value}/{source.chat_id}"
             if relay_topic:
-                if not await_dispatch:
-                    return refused("not_routed")
+                if (reason := _relay_topic_route_refusal(await_dispatch, correlation_id)):
+                    return refused(reason)
                 coro = session_relay_topic.dispatch(self, source, content, plugin_home)
             else:
                 if not self._plugin_origin_admissible(source, plugin_home=plugin_home, plugin_id=plugin_id):
@@ -431,14 +440,37 @@ class GatewayPluginInjectionMixin:
 
     async def _relay_topic_lane(self, authority, source: SessionSource, session_key: str, plugin_id: str) -> bool:
         """A session-relay note into a Telegram DM topic that a relay wake opened, before any human
-        turn there, stays on the relay topic lane instead of the pre-ledger bridge."""
+        turn there, stays on the relay topic lane. An older session with its own history keeps the
+        pre-ledger route it already has."""
         from gateway import session_relay_topic
         if plugin_id != session_relay_topic.PRODUCER or session_relay_topic._topic(source) is None:
             return False
-        from gateway.session_automation import committed_route_envelope
         from gateway.session_store_async import run_store_call
         entry = await self.async_session_store.lookup_by_session_key(session_key)
-        return entry is not None and await run_store_call(committed_route_envelope, authority, entry) is None
+        return (entry is not None
+                and await run_store_call(session_relay_topic.classify, authority, entry)
+                in session_relay_topic.WAKEABLE)
+
+    async def _admit_automation_lane(self, authority, adapter, event, identity, source, session_key,
+                                     session_id, plugin_id, authorize) -> Any:
+        """Admit on the relay topic lane only while no non-relay admission has landed on the topic.
+        The guard runs in the admission's write transaction, so a human turn that commits between the
+        lane check and the write takes the ordinary lane instead."""
+        from gateway import session_relay_topic
+        from gateway.session_store_async import run_store_call
+        from hermes_state_runtime import RuntimeStoreError
+        lane = await self._relay_topic_lane(authority, source, session_key, plugin_id)
+        if not lane or authorize is not None:
+            return await authority.admit_automation(adapter, event, identity, authorize_write=authorize,
+                                                    relay_topic=lane)
+        owner = await run_store_call(authority.logical_owner, session_id)
+        try:
+            return await authority.admit_automation(
+                adapter, event, identity, authorize_write=session_relay_topic.human_first(owner), relay_topic=True)
+        except RuntimeStoreError as exc:
+            if exc.field != "human_first":
+                raise
+        return await authority.admit_automation(adapter, event, identity)
 
     async def _admit_plugin_injection(
         self, adapter, source: SessionSource, *, session_key: str, session_id: str, content: str,
@@ -495,9 +527,9 @@ class GatewayPluginInjectionMixin:
             inserted.append(True)
 
         try:
-            receipt = await authority.admit_automation(
-                adapter, event, identity, authorize_write=authorize_reaction if reaction else None,
-                relay_topic=await self._relay_topic_lane(authority, source, session_key, plugin_id))
+            receipt = await self._admit_automation_lane(
+                authority, adapter, event, identity, source, session_key, session_id, plugin_id,
+                authorize_reaction if reaction else None)
             if reaction and not inserted:
                 if delivery is not None:
                     delivery.finish(False, "duplicate")

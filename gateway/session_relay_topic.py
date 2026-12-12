@@ -1,6 +1,9 @@
 """Session-relay's private Telegram DM topic admission, not a connector event."""
+import asyncio
 import json
 import re
+import weakref
+from enum import Enum
 
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
@@ -8,6 +11,35 @@ from gateway.session_authorities import active_authority
 from hermes_state_runtime import RuntimeStoreError
 
 PRODUCER = 'session-relay'
+# Relay's own request-id shape (`rt-` + 16 lowercase hex, relay/internal/route newCorr). The
+# correlation ID is the wake's idempotency identity, so a missing or free-form one must never reach
+# it: an uncorrelated retry would admit the note twice.
+_CORRELATION = re.compile(r'rt-[0-9a-f]{16}')
+
+
+class TopicRoute(Enum):
+    HUMAN = 'human'        # a human turn committed here: the ordinary keyed lane
+    WAKE = 'wake'          # a relay wake opened it and no human turn has committed since
+    EMPTY = 'empty'        # a route with no transcript and no admission: nothing to protect
+    EXISTING = 'existing'  # an older session with its own history: stays on its existing route
+
+
+WAKEABLE = frozenset({TopicRoute.WAKE, TopicRoute.EMPTY})
+
+# One relay wake at a time per topic, so two wakes on a sessionless topic cannot both create it
+# and a refused wake cannot take back a route a concurrent wake is about to use.
+_topic_locks = weakref.WeakValueDictionary()
+
+
+def _topic_lock(authority, key):
+    lock = _topic_locks.get((authority.profile_id, key))
+    if lock is None:
+        lock = _topic_locks[(authority.profile_id, key)] = asyncio.Lock()
+    return lock
+
+
+def correlation_valid(value):
+    return isinstance(value, str) and _CORRELATION.fullmatch(value) is not None
 
 
 def _positive_id(value):
@@ -30,6 +62,67 @@ def _topic(source):
     return None
 
 
+def classify(authority, entry):
+    """Which lane *entry*'s topic is on. Only a topic a relay wake opened, or one with nothing in it
+    at all, may be woken: a session with history of its own (a pre-ledger or non-relay turn) stays
+    on the route it already has. Reads state.db, so it runs off the loop."""
+    from gateway.session_automation import committed_route_envelope
+    from hermes_state_runtime import latest_session_admission
+
+    if committed_route_envelope(authority, entry) is not None:
+        return TopicRoute.HUMAN
+    owner = authority.logical_owner(entry.session_id)
+    # The newest admission decides: a relay wake that a later non-relay admission (without
+    # connector provenance) followed no longer owns the topic.
+    newest = latest_session_admission(authority.db, session_id=owner, accept=lambda payload: True)
+    if newest is not None:
+        return TopicRoute.WAKE if _is_relay_topic(newest['payload']) else TopicRoute.EXISTING
+    row = authority.db.get_session(entry.session_id) or {}
+    return TopicRoute.EXISTING if row.get('message_count') else TopicRoute.EMPTY
+
+
+def _is_relay_topic(payload):
+    return ((payload.get('native_text_v1') or {}).get('automation') or {}).get('relay_topic') is True
+
+
+def human_first(owner):
+    """Write-transaction guard: any admission on the topic that is not a relay wake (a human turn
+    that committed after the wake looked at the topic) wins it. The note then takes the keyed lane
+    instead of a relay-topic envelope."""
+    def guard(conn):
+        if conn.execute(
+                "SELECT 1 FROM session_admissions WHERE target_session_id=? "
+                "AND COALESCE(json_extract(payload_json, '$.native_text_v1.automation.relay_topic'), 0) != 1 LIMIT 1",
+                (owner,)).fetchone() is not None:
+            raise RuntimeStoreError('admission_conflict', field='human_first')
+    return guard
+
+
+def _release_unadmitted(authority, key, session_id):
+    """Take back a route this wake created when its admission was refused, so no empty session is
+    left for the topic. The route check and the row removal share the store lock and the row's own
+    write transaction: an admission that committed first keeps both, one that comes after finds the
+    row gone and is refused instead of landing on a dropped route."""
+    store = authority.runner.session_store
+    if not store.release_untouched_route(key, session_id,
+                                         reclaim=lambda: authority.db.discard_unused_session(session_id)):
+        return False
+    authority.sessions.pop(authority.logical_owner(session_id), None)
+    return True
+
+
+def _committed(authority, key, identity, text):
+    """The admission this wake's identity already holds for this very note, if the failure followed
+    its commit. A retry that reuses the correlation ID with other text holds nothing: the stored
+    note is not the one the producer is asking to have admitted."""
+    with authority.db._read_ctx() as conn:
+        row = conn.execute('SELECT admission_id, payload_json FROM session_admissions WHERE principal_id=? AND request_id=?',
+                           ('automation:' + key, identity)).fetchone()
+    if row is None or json.loads(row[1]).get('text') != text:
+        return None
+    return row[0]
+
+
 def _authorized(runner, source, adapter):
     return (_topic(source) is not None and adapter is not None
             and getattr(adapter, 'platform', None) == Platform.TELEGRAM
@@ -38,40 +131,69 @@ def _authorized(runner, source, adapter):
 
 
 async def dispatch(runner, source, content, plugin_home):
-    from gateway.session_automation import committed_route_envelope
     from hermes_cli.plugin_injection import active_delivery
     from gateway.session_store_async import run_store_call
 
     delivery = active_delivery()
-    if delivery is None or not runner._plugin_injection_accepting():
+    if delivery is None:
+        return False
+    if not runner._plugin_injection_accepting():
+        delivery.finish(False, 'gateway_draining')
         return False
     async with runner._plugin_injection_scope(source, home=plugin_home):
         authority = active_authority(runner)
         adapter = runner._delivery_adapter_for(source)
         if authority is None or not _authorized(runner, source, adapter):
+            delivery.finish(False, 'not_authorized')
             return False
         key = runner._session_key_for_source(source)
-        entry = await runner.async_session_store.lookup_by_session_key(key)
-        if entry is not None and await run_store_call(committed_route_envelope, authority, entry):
-            # A real message won the race to open the topic. Keep the ordinary keyed lane.
-            return await runner._dispatch_plugin_message_injection(
-                session_key=key, content=content, plugin_id=PRODUCER, plugin_home=plugin_home,
-                expected_session_id=entry.session_id)
-        if entry is None:
-            entry = await runner.async_session_store.get_or_create_session(source, touch_activity=False)
-        event = MessageEvent(text=content, source=source, internal=True, allow_gateway_control=False,
-                             metadata={'gateway_session_key': key, 'gateway_session_id': entry.session_id})
-        identity = json.dumps(['relay-topic', key, delivery.correlation_id], separators=(',', ':'))
-        delivery.session_key, delivery.session_id = key, entry.session_id
-        delivery.started = True
-        try:
-            receipt = await authority.admit_automation(adapter, event, identity, relay_topic=True)
-        except RuntimeStoreError as exc:
-            if exc.reason in {'queue_full', 'admission_conflict', 'permission_denied', 'invalid_params', 'not_found'}:
-                delivery.finish(False, exc.reason)
-            return False
-        delivery.finish(True, 'adopted', admission_id=receipt.admission_id)
-        return True
+        async with _topic_lock(authority, key):
+            entry = await runner.async_session_store.lookup_by_session_key(key)
+            route = await run_store_call(classify, authority, entry) if entry is not None else None
+            if route not in WAKEABLE and route is not None:
+                # A human turn, or an older session, already owns this topic: keep its route.
+                return await _keyed_lane(runner, key, content, plugin_home, entry)
+            created = entry is None
+            if created:
+                entry = await runner.async_session_store.get_or_create_session(source, touch_activity=False)
+            return await _admit(runner, authority, adapter, source, key, entry, content, plugin_home, created)
+
+
+async def _keyed_lane(runner, key, content, plugin_home, entry):
+    return await runner._dispatch_plugin_message_injection(
+        session_key=key, content=content, plugin_id=PRODUCER, plugin_home=plugin_home,
+        expected_session_id=entry.session_id)
+
+
+async def _admit(runner, authority, adapter, source, key, entry, content, plugin_home, created):
+    from hermes_cli.plugin_injection import active_delivery
+    from gateway.session_authority import AdmissionStorageBusy
+    from gateway.session_store_async import run_store_call
+
+    delivery = active_delivery()
+    event = MessageEvent(text=content, source=source, internal=True, allow_gateway_control=False,
+                         metadata={'gateway_session_key': key, 'gateway_session_id': entry.session_id})
+    identity = json.dumps(['relay-topic', key, delivery.correlation_id], separators=(',', ':'))
+    delivery.session_key, delivery.session_id = key, entry.session_id
+    delivery.started = True
+    owner = await run_store_call(authority.logical_owner, entry.session_id)
+    try:
+        receipt = await authority.admit_automation(adapter, event, identity, relay_topic=True,
+                                                   authorize_write=human_first(owner))
+    except (RuntimeStoreError, AdmissionStorageBusy) as exc:
+        if getattr(exc, 'field', None) == 'human_first':
+            return await _keyed_lane(runner, key, content, plugin_home, entry)
+        # A refusal settles the delivery, unless the failure followed the commit: then it is adopted.
+        # The route this wake created goes back only while nothing was admitted or touched there.
+        if admission := await run_store_call(_committed, authority, key, identity, content):
+            delivery.finish(True, 'adopted', admission_id=admission)
+            return True
+        delivery.finish(False, getattr(exc, 'reason', 'storage_busy'))
+        if created:
+            await run_store_call(_release_unadmitted, authority, key, entry.session_id)
+        return False
+    delivery.finish(True, 'adopted', admission_id=receipt.admission_id)
+    return True
 
 
 def snapshot(authority, adapter, event, identity, entry, owner):

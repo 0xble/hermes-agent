@@ -1783,6 +1783,22 @@ class SessionSessionsMixin:
             return self.delete_session(session_id)
         return bool(result)
 
+    def discard_unused_session(self, session_id: str) -> bool:
+        """Remove a row nothing was ever admitted against, in one write transaction: no admission,
+        no worker receipt, no message, no title, no child. Unlike :meth:`discard_unadmitted_session`
+        an admitted row is never fenced-deleted here, it is simply kept (False), so a producer taking
+        back a refused route cannot retire a row a concurrent admission has since claimed."""
+        def _do(conn):
+            if conn.execute(
+                    "SELECT 1 FROM session_admissions WHERE target_session_id=? UNION ALL "
+                    "SELECT 1 FROM worker_executions WHERE session_id=? UNION ALL "
+                    "SELECT 1 FROM messages WHERE session_id=? UNION ALL "
+                    "SELECT 1 FROM sessions WHERE parent_session_id=? LIMIT 1",
+                    (session_id, session_id, session_id, session_id)).fetchone():
+                return False
+            return conn.execute("DELETE FROM sessions WHERE id=? AND title IS NULL", (session_id,)).rowcount > 0
+        return bool(self._execute_write(_do, session_ids=(session_id,), skip_result=False))
+
     def delete_session_if_empty(self, session_id: str, sessions_dir: Optional[Path] = None) -> bool:
         """Delete *session_id* only if it has no messages, no title and no children; check and delete
         share one transaction so a concurrent flush can't be lost. A row under an active turn lease
