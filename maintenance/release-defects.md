@@ -1492,3 +1492,15 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
 - Upstream-origin: upstream `main` has the same no-op. [Upstream PR #128425](https://github.com/NousResearch/hermes-agent/pull/128425)
   proposes binding the launch profile instead. Retire when upstream binds the route owner even
   when default did not launch the host.
+
+## Failed Delegation Fallback
+
+- Fork patch identity: `delegation-failure-fallback`.
+- `replace_completion_silence` still swaps a blocker in when a parent answers a failed completion with a
+  silence marker, so a failure is never hidden. The blocker names the failed child's goal (first words) and a
+  cause class read from the child's typed `failure_reason` / `status`, never from `error` or `summary` prose.
+- A delegation the durable retry plan will rerun (`retry_scheduled`, stamped by `_attach_retry_note` from
+  `retry_will_run`) posts no fallback. The completion text still reaches the owning session.
+- Repeats collapse per topic and cause: one visible fallback per 6 hours, and the next one after the window
+  carries the count merged since. The throttle is in memory, so a gateway restart can post once more.
+- Guard: `tests/gateway/test_delegation_failure_fallback.py`.
