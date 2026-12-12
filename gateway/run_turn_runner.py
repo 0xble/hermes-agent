@@ -34,7 +34,7 @@ from gateway.platforms.typing_state import pause_typing_for_prompt, resume_typin
 from gateway.platforms.base_exec_approval import ea_default_reason_text
 from gateway.run_task_card_progress import TaskCardProgressMixin
 from gateway.run_turn_runner_progress import _ToolProgressLine, send_progress_text
-from gateway.run_turn_runner_receipts import _persisted_turn
+from gateway.run_turn_runner_receipts import _agent_persisted_flag, _persisted_turn
 from gateway.turn_context import TurnContext, silence_retry_prompt
 from hermes_cli.config import cfg_get
 from hermes_cli.plugins_dispatch import stream_held
@@ -109,30 +109,6 @@ _FAILURE_DESCRIPTOR_KEYS = (
 def _finite_viewer_turn() -> bool:
     from gateway.session_finite import finite_turn_required
     return finite_turn_required() is True
-
-
-def _agent_persisted_flag(result, agent) -> bool:
-    """Whether the runtime that ran this turn already wrote its rows to SQLite. An explicit
-    ``agent_persisted`` in *result* (codex app-server) wins; otherwise the agent must actually
-    hold the session DB handle the gateway injected at turn START. Defaulting to the runner's
-    CURRENT ``_session_db`` instead let a handle that recovered mid-turn (retry-backoff window
-    closing, a pinned handle re-resolved) claim a turn that was built with none: the agent's
-    flush no-ops without a handle, the gateway then skips its own transcript write, and the
-    turn never reaches state.db while sessions.json keeps touching (#140823)."""
-    explicit = result.get("agent_persisted")
-    if explicit is not None:
-        return bool(explicit)
-    if agent is None or getattr(agent, "_session_db", None) is None:
-        return False
-    # A DB handle is not evidence of a successful flush: on a persistence failure the gateway owns the
-    # retryable user row only when the agent never wrote it. The turn-start flush stamps the row it wrote
-    # (``_db_persisted``), and a later tool-round failure must not get a second copy of that row.
-    if str(result.get("failure_reason") or "").startswith("session_persistence_failed:"):
-        from agent.context_compressor import _DB_PERSISTED_MARKER
-        idx, messages = getattr(agent, "_persist_user_message_idx", None), result.get("messages") or []
-        user_row = messages[idx] if isinstance(idx, int) and 0 <= idx < len(messages) else None
-        return isinstance(user_row, dict) and bool(user_row.get(_DB_PERSISTED_MARKER))
-    return True
 
 
 class _NoStreamConsumer(RuntimeError):

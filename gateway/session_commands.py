@@ -410,7 +410,7 @@ async def observe_command(connection, ref, params):
 def _accepting(before):
     """``before`` as the busy dispatcher's acceptance hook: a mid-run variant that refuses its arguments
     (``/goal <new text>``) never reaches it, so a refused command fires no ``pre_command``."""
-    from gateway.run_busy import BUSY_ACCEPTED
+    from gateway.run_busy_delivery import BUSY_ACCEPTED
     token = BUSY_ACCEPTED.set(before)
     try:
         yield

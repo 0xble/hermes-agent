@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { afterAll, expect, test } from 'vitest'
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const script = join(repo, '.github/scripts/run-workspace-checks.mjs')
+const script = join(repo, 'scripts/run-workspace-checks.mjs')
 const scratch = mkdtempSync(join(tmpdir(), 'workspace checks-'))
 afterAll(() => rmSync(scratch, { recursive: true, force: true }))
 

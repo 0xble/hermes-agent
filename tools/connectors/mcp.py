@@ -103,7 +103,7 @@ class _McpBackend:
         on_commit: Optional[Callable[[], None]] = None,
         client_redirect_uri: Optional[str] = None,
     ) -> Any:
-        from tools.connectors import mcp_oauth
+        from tools.connectors import mcp_oauth  # health: allow PLC0415 -- load the optional MCP OAuth SDK only on login
 
         return mcp_oauth.start(
             name,

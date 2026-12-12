@@ -6,6 +6,7 @@ for GatewayRunner (mixin bound via the MRO).
 """
 
 from __future__ import annotations
+from gateway.run_busy_delivery import _busy_accepted, _call_with_steer_delivery
 from gateway.run_busy_keys import (
     _strip_slot, _tail_has_slot, _same_chat_key_slots
 )
@@ -15,9 +16,7 @@ import logging
 from typing import TYPE_CHECKING
 import asyncio
 import contextlib
-import contextvars
 import functools
-import inspect
 import json
 import os
 import time
@@ -40,31 +39,6 @@ from typing import Any, Dict, List, Optional, Tuple, Union, cast
 if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
     from gateway.run import GatewayRunner
     from gateway.run_turn_runner import TurnRunner
-
-
-def _call_with_steer_delivery(method, text: str, on_delivered=None, *, human: bool = True) -> bool:
-    """Native controls report insertion; legacy controls expose acceptance only."""
-    parameters = inspect.signature(method).parameters
-    kwargs = {}
-    if on_delivered is not None and "on_delivered" in parameters:
-        kwargs["on_delivered"] = on_delivered
-    if "human" in parameters:
-        kwargs["human"] = human
-    accepted = bool(method(text, **kwargs))
-    if accepted and on_delivered is not None and "on_delivered" not in kwargs:
-        on_delivered()
-    return accepted
-
-
-
-# A local session's pre-command hook, awaited only after a busy slash command is accepted.
-BUSY_ACCEPTED: contextvars.ContextVar = contextvars.ContextVar("busy_accepted", default=None)
-
-
-async def _busy_accepted() -> None:
-    hook = BUSY_ACCEPTED.get()
-    if hook is not None:
-        await hook()
 
 
 from gateway.run_busy_restart import GatewayBusySessionMixin as GatewayBusyRestartMixin

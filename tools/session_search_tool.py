@@ -16,7 +16,7 @@ import logging
 import sqlite3
 import re
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from itertools import islice, zip_longest
 from pathlib import Path
 from datetime import datetime, UTC
@@ -24,6 +24,11 @@ from typing import Any, Optional
 
 from agent.message_metadata import DATA_USE
 from agent.redact import redact_derived_text
+from agent import secret_scope
+from approval import context as approval_context
+from hermes_cli import profiles as profiles_mod
+import hermes_constants
+from hermes_constants import hermes_home_key
 from hermes_time import safe_strftime
 from persistence import MessageId, RowVisibility
 from persistence.core.errors import STORE_FAILURES
@@ -798,30 +803,24 @@ def _cross_profile_reads_confined(*policy) -> bool:
     standalone process for one profile has no such boundary, and neither does the operator's own
     CLI/TUI/Desktop/ACP session (its frozen launch policy), whose All-profiles sidebar offers
     ``@session:`` chips from every profile; A2A peers, hosted rooms, cron and messaging stay confined.
-    The caller is the active scope (``get_hermes_home()``), never ``os.environ``, which holds the
+    The caller is the active scope (``hermes_constants.get_hermes_home()``), never ``os.environ``, which holds the
     launch profile's home. *policy*: the session's frozen policy (``None``: none) when it is not
     bound yet; omitted, the bound one is judged.
     """
-    from agent.secret_scope import serves_routed_profile
-    from hermes_cli.profiles import get_profile_dir
-    from hermes_constants import get_hermes_home, hermes_home_key
-    from approval.context import is_local_interactive_session
-    if not serves_routed_profile() or is_local_interactive_session(*policy):
+    if not secret_scope.serves_routed_profile() or approval_context.is_local_interactive_session(*policy):
         return False
-    return hermes_home_key(get_hermes_home()) != hermes_home_key(get_profile_dir("default"))
+    return hermes_home_key(hermes_constants.get_hermes_home()) != hermes_home_key(profiles_mod.get_profile_dir("default"))
 
 
 def _resolve_profile_db(profile: str, handles: ExitStack):
     """Another profile's store opened read-only (safe on a live DB) and closed with *handles*; None = current."""
     if profile is None or not str(profile).strip():
         return None
-    from hermes_cli import profiles as profiles_mod
-    from hermes_constants import get_hermes_home, hermes_home_key
     from persistence_assembly import open_persistence_reader  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     canon = profiles_mod.normalize_profile_name(profile)
     profiles_mod.validate_profile_name(canon)
     target = profiles_mod.get_profile_dir(canon)
-    if hermes_home_key(target) != hermes_home_key(get_hermes_home()) and _cross_profile_reads_confined():
+    if hermes_home_key(target) != hermes_home_key(hermes_constants.get_hermes_home()) and _cross_profile_reads_confined():
         raise PermissionError("this profile may only search its own sessions; reading another "
                               "profile's sessions is limited to the default profile")
     if not profiles_mod.profile_exists(canon):
@@ -1008,7 +1007,6 @@ def _dispatch(query, role_filter, limit, persistence, current_session_id, sessio
               after=None, before=None, exclude_session_ids=None) -> str:
     """Mode dispatch inside one reader-only recall scope when the store offers one: every read of every
     shape (search, metadata, lineage, hydration) runs on one independent reader, never behind the writer."""
-    from contextlib import nullcontext
 
     sid = session_id.strip() if isinstance(session_id, str) else ""
     has_query = isinstance(query, str) and bool(query.strip())
@@ -1075,7 +1073,6 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
                    persistence=None, platform: str | None = None) -> str:
     """Run session search through the ``persistence`` handle, or a reader over ``db``'s file without one, closing
     stores opened here. Positional order is frozen for old callers; new parameters are appended after ``detail``."""
-    from hermes_constants import get_hermes_home  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     from storage_user_copy import format_session_db_unavailable
     from persistence_assembly import open_persistence_reader  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     # A raw `@session:<profile>/<id>` link as session_id: ids never contain "/", so
@@ -1102,7 +1099,7 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
         # RPC without the FTS read API, #141705).
         if persistence is None:
             db_path = getattr(db, "db_path", None)
-            target = Path(db_path) if isinstance(db_path, (str, Path)) else get_hermes_home()
+            target = Path(db_path) if isinstance(db_path, (str, Path)) else hermes_constants.get_hermes_home()
 
             def _open_own():
                 reader = handles.enter_context(open_persistence_reader(target))

@@ -586,7 +586,6 @@ test.skipIf(process.platform === 'win32')(
     const pythonLink = path.join(venvBin, 'python')
     const entrypoint = path.join(installDir, 'hermes')
     const launcher = path.join(temp, 'hermes launcher')
-    const python: string = (await exec('command -v python3', { shell })).stdout.trim()
     const tokenPath: string = path.join(temp, spawnTokenPath(OWNERSHIP_ID, SPAWN_NONCE).replace(/^~\//, ''))
     const env: NodeJS.ProcessEnv = { ...process.env, HOME: temp, HERMES_HOME: temp }
 
@@ -612,7 +611,7 @@ test.skipIf(process.platform === 'win32')(
     const readiness = new Map<ReturnType<typeof spawn>, Promise<void>>()
 
     const spawnInstaller = (args: string[]): ReturnType<typeof spawn> => {
-      const process: ReturnType<typeof spawn> = spawn(launcher, args, { stdio: ["ignore", "pipe", "pipe"], env })
+      const process = spawn(launcher, args, { stdio: ['ignore', 'pipe', 'pipe'], env })
 
       children.push(process)
       readiness.set(
@@ -642,7 +641,9 @@ test.skipIf(process.platform === 'win32')(
           process.stdout.on('data', chunk => {
             stdout += String(chunk)
 
-            if (stdout.includes('READY\n')) {finish()}
+            if (stdout.includes('READY\n')) {
+              finish()
+            }
           })
           process.stderr.on('data', chunk => {
             stderr += String(chunk)

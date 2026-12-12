@@ -45,6 +45,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any, Generator, Optional
 
+from agent import vault_backends
 from agent.vault_login_classifier import _QUERY_ALL_JS, build_form_probe_js
 from agent.vault_store import normalize_origin
 from tools.browser_vault_context import plugin_errors_as_refusal, saved_origins, snapshot_refusal, write_backend_code
@@ -1156,10 +1157,8 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, remember: boo
     Secrets are resolved server-side and never enter a result; the result reports only
     counts and metadata.
     """
-    from agent.vault_backends import UnlockRequired, backend_for_handle
-
     effective_task_id = task_id or "default"
-    backend = backend_for_handle(handle)
+    backend = vault_backends.backend_for_handle(handle)
     if backend is not None and (refusal := _browser_account_refusal(backend, effective_task_id)):
         return refusal
     if backend is not None and backend.needs_unlock and not backend.is_unlocked():
@@ -1169,7 +1168,7 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, remember: boo
 
     try:
         raw_meta, saved, meta = _fill_metadata(backend, handle)
-    except UnlockRequired:
+    except vault_backends.UnlockRequired:
         return json.dumps({"success": False, "error_type": "unlock_required",
                            "error": f"{backend.display_name} locked again; call browser_vault action=unlock."})
     if backend is None or meta is None:

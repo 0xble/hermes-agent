@@ -322,7 +322,7 @@ def test_measure_in_blobless_clone_fetches_snapshot_blobs_in_one_pack(tmp_path):
     clone, head = _blobless_clone(tmp_path, {name: f"X = {i}\n" for i, name in enumerate(names)})
     before = _pack_count(clone)
 
-    measured = Measurer(clone, resolve_ruff(clone), known_env=set()).measure(head, names)
+    measured = Measurer(clone, resolve_ruff(clone), known_env=set(), first_party=frozenset()).measure(head, names)
 
     assert sorted(measured) == names
     assert _pack_count(clone) - before == 1
@@ -374,11 +374,11 @@ def test_failed_prefetch_keeps_measurement_unchanged(tmp_path, monkeypatch, erro
     names = ["pkg/a.py", "pkg/sub/b.py"]
     files: dict[str, str | None] = {"pkg/a.py": "import os\nX = os.environ['UNKNOWN_KEY']\n", "pkg/sub/b.py": "Y = 1\n"}
     ok_clone, ok_head = _blobless_clone(tmp_path / "ok", files)
-    expected = Measurer(ok_clone, resolve_ruff(ok_clone), known_env=set()).measure(ok_head, names)
+    expected = Measurer(ok_clone, resolve_ruff(ok_clone), known_env=set(), first_party=frozenset()).measure(ok_head, names)
     clone, head = _blobless_clone(tmp_path / "failed", files)
     fetches = _fail_fetch(monkeypatch, error)
 
-    measured = Measurer(clone, resolve_ruff(clone), known_env=set()).measure(head, names)
+    measured = Measurer(clone, resolve_ruff(clone), known_env=set(), first_party=frozenset()).measure(head, names)
 
     assert len(fetches) == 1
     assert measured == expected

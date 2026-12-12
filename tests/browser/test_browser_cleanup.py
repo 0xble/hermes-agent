@@ -752,7 +752,6 @@ class TestSharedBrowserTabCleanup:
 
     @staticmethod
     def _fake_harness(monkeypatch, tmp_path):
-        import sys
         import textwrap
         from tools import browser_use_cli as bu_cli
 

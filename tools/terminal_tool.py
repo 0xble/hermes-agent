@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 
 from tools.terminal_tool_helpers import (
+    _Rejected, _error_json, _safe_parse_import_env,
     _current_session_key,
     _current_session_profile,
     _redact_terminal_error_text,
@@ -57,22 +58,6 @@ from terminal_backends.backends import (
 )
 # display_hermes_home imported lazily at call site (stale-module safety during hermes update)
 from tools.tool_backend_helpers import coerce_modal_mode, managed_nous_tools_enabled
-
-
-def _safe_parse_import_env(name: str, default: Any, converter, type_label: str):
-    """Parse a module-level numeric env var; a malformed value must never make
-    the module unloadable at import time (CLI, ACP, tests, tool discovery)."""
-    raw = os.getenv(name)
-    if raw is None or raw == "":
-        return default
-    try:
-        return converter(raw)
-    except (TypeError, ValueError):
-        logger.warning(
-            "Invalid value for %s: %r (expected %s). Falling back to %r.",
-            name, raw, type_label, default,
-        )
-        return default
 
 
 # Interactive foreground timeout cap; cron keeps its requested deadline inline.
@@ -150,28 +135,6 @@ from approval.gate import (
     check_all_command_guards as _check_all_guards_impl,
     check_preconfirmed_command_guards as _check_preconfirmed_guards,
 )
-def _docker_volume_uses_host_path(volume_spec: str) -> bool:
-    """Return True when a docker volume spec bind-mounts a host path."""
-    if not isinstance(volume_spec, str):
-        return False
-    vol = volume_spec.strip()
-    return bool(vol) and (
-        vol.startswith(("/", "~", "./", "../")) or
-        (len(vol) >= 3 and vol[1] == ":" and vol[2] in ("/", "\\"))
-    )
-
-
-def _docker_has_host_access(config: dict[str, Any]) -> bool:
-    """Return True when a Docker sandbox exposes host paths through bind mounts."""
-    if config.get("env_type") != "docker":
-        return False
-    # With the flag on, a session's own workspace is bound at /workspace even when the launch dir
-    # is not (a backend launched under /root has no config host_cwd): never assume an empty sandbox.
-    if config.get("docker_mount_cwd_to_workspace"):
-        return True
-    return any(_docker_volume_uses_host_path(vol) for vol in config.get("docker_volumes", []))
-
-
 def _check_all_guards(command: str, env_type: str,
                       has_host_access: bool = False) -> dict:
     """Delegate to the consolidated command guard with the CLI callback."""
@@ -1136,6 +1099,7 @@ atexit.register(_atexit_cleanup)
 
 
 from tools.terminal_tool_guards import (
+    _docker_has_host_access,
     _foreground_background_guidance, _safe_command_preview, _validate_workdir,
     gateway_lifecycle_block, locked_skill_block, self_repo_block, trailing_amp_background_command,
 )
@@ -1248,15 +1212,6 @@ def _resolve_command_cwd(
     return coerce_ssh_remote_cwd(recorded or _container_visible_default(default_cwd, env_type, env), env_type)
 
 
-def _error_json(error: str, *, exit_code: int = -1, status: Optional[str] = None, **extra) -> str:
-    """The terminal error envelope: ``output``/``exit_code``/``error`` (+ ``status``, extras)."""
-    body: dict[str, Any] = {"output": "", "exit_code": exit_code, "error": error}
-    if status is not None:
-        body["status"] = status
-    body.update(extra)
-    return json.dumps(body, ensure_ascii=False)
-
-
 def _fatal_error_json(e: BaseException) -> str:
     """Log the traceback and return the redacted error+traceback envelope (no traceback in a hosted scope).
 
@@ -1277,16 +1232,6 @@ def _fatal_error_json(e: BaseException) -> str:
         body["traceback"] = _redact_terminal_error_text(tb_str)
     body["status"] = "error"
     return json.dumps(body, ensure_ascii=False)
-
-
-class _Rejected(Exception):
-    """Carries a finished tool-result JSON out of the planning/guard helpers, so
-    each early-return site is one ``raise`` instead of an isinstance-checked
-    ``str | plan`` union at the caller."""
-
-    def __init__(self, result_json: str):
-        super().__init__(result_json)
-        self.result_json = result_json
 
 
 @dataclass

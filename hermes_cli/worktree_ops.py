@@ -18,9 +18,10 @@ import uuid
 from pathlib import Path
 from typing import Dict, Optional
 
-from hermes_cli._subprocess_compat import kill_and_drain, kill_process_tree, _git_argv0_unusable, noninteractive_git_env
 from hermes_cli._subprocess_compat import (
     UPLOAD_PACK_ARGS,
+    kill_and_drain,
+    kill_process_tree,
     supports_no_lazy_fetch,
     _git_argv0_unusable,
     noninteractive_git_env,
