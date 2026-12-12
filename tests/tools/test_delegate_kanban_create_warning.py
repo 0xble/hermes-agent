@@ -69,9 +69,26 @@ def test_context_asking_for_a_card_warns_and_names_the_task():
     "Research the cause and return findings; do not create a Kanban card, the parent does that.",
     "Summarize the Kanban card thread. Never run kanban create.",
     "Read the kanban task body and report what it asks for.",
+    "Report findings without creating a Kanban card.",
+    "Do not open a kanban ticket for this.",
 ])
 def test_briefs_that_do_not_ask_for_a_card_get_no_warning(brief):
     assert "warning" not in _run(goal=brief)
+
+
+@pytest.mark.parametrize("brief", [
+    # A bare "no"/"not" earlier in the clause must not veto the affirmative instruction.
+    "If there is no existing card, create a Kanban card for the follow-up.",
+    "If no card exists yet, run kanban create with the findings.",
+    "There is not an owner for this yet, so open a kanban ticket.",
+    # Inflected verbs still tell the child to create a card.
+    "Finish by creating a Kanban card for the fix.",
+    "Once the research is done, the child creates a Kanban card and returns the ID.",
+])
+def test_affirmative_briefs_survive_a_nearby_bare_negation_and_inflected_verbs(brief):
+    result = _run(goal=brief)
+    assert "cannot create or edit Kanban cards" in result["warning"]
+    assert result["results"][0]["status"] == "completed"
 
 
 def test_warning_helper_is_none_without_a_hit():

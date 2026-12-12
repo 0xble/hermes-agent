@@ -22,10 +22,39 @@ _MIN_BATCH_GOAL_LEN = 10
 # and the CLI refuses Kanban mutations there. Cheap textual check at dispatch; a hit warns the parent, never refuses.
 _KANBAN_CREATE_RE = re.compile(
     r"\bkanban[ _]create\b"
-    r"|\b(?:create|open|file|add|make|new)\b[^.\n]{0,40}?\bkanban\s+(?:card|ticket|task)s?\b",
+    r"|\b(?:creat(?:e|es|ed|ing)|open(?:s|ed|ing)?|fil(?:e|es|ed|ing)|add(?:s|ed|ing)?|mak(?:e|es|ing)|new)\b"
+    r"[^.\n]{0,40}?\bkanban\s+(?:card|ticket|task)s?\b",
     re.IGNORECASE,
 )
-_NEGATION_RE = re.compile(r"\b(?:not|never|don't|dont|cannot|can't|without|no)\b[^.\n]{0,30}$", re.IGNORECASE)
+# A negation suppresses a trigger only when it GOVERNS the verb: the negation word and the trigger sit in
+# one clause with nothing but filler between them ("do not create a Kanban card", "never run kanban create").
+# A bare "no"/"not"/"without" earlier in the clause with content words in between must not veto, or the
+# common "If there is no existing card, create a Kanban card" wording would silently lose its warning.
+_NEGATION_WORD_RE = re.compile(r"(?:not|never|no|without|avoid|avoiding|cannot|can't|dont|don't)", re.IGNORECASE)
+_NEGATION_FILLER_WORDS = frozenset({
+    "do", "does", "did", "be", "is", "are", "was", "were", "ever", "again", "yet", "please", "just",
+    "simply", "actually", "also", "then", "run", "running", "call", "calling", "use", "using", "invoke",
+    "invoking", "execute", "executing", "attempt", "attempting", "try", "trying", "manually", "yourself",
+    "it", "them", "the", "a", "an", "to", "of", "for", "in", "on", "with", "by", "any", "and", "or", "you",
+    "we", "i", "should", "must", "will", "would", "can", "could", "may", "might", "that", "this", "your",
+    "our", "my", "have", "has", "had", "go", "going", "start", "starting", "bother", "worry", "need",
+})
+_CLAUSE_BREAKS = ".,;:\n!?"
+_NEGATION_LOOKBACK_WORDS = 8
+
+
+def _negation_governs(text: str, start: int) -> bool:
+    """True when a negation word in the same clause governs the trigger that starts at ``start``."""
+    clause = text[:start]
+    for br in _CLAUSE_BREAKS:
+        clause = clause.rsplit(br, 1)[-1]
+    words = re.findall(r"[A-Za-z']+", clause)[-_NEGATION_LOOKBACK_WORDS:]
+    for idx, word in enumerate(words):
+        if not _NEGATION_WORD_RE.fullmatch(word):
+            continue
+        if all(w.lower() in _NEGATION_FILLER_WORDS for w in words[idx + 1:]):
+            return True
+    return False
 _KANBAN_CHILD_WARNING = (
     "Children cannot create or edit Kanban cards (kanban_create is not in their toolset and `hermes kanban create` "
     "is refused in child contexts), and a task-backed relay needs a card ID. The brief for {where} tells a child "
@@ -183,7 +212,7 @@ def kanban_create_warning(task_list: list[dict[str, Any]]) -> Optional[str]:
     for i, task in enumerate(task_list):
         text = f"{task.get('goal') or ''}\n{task.get('context') or ''}"
         for m in _KANBAN_CREATE_RE.finditer(text):
-            if not _NEGATION_RE.search(text[max(0, m.start() - 40):m.start()]):
+            if not _negation_governs(text, m.start()):
                 hits.append(str(i))
                 break
     if not hits:
