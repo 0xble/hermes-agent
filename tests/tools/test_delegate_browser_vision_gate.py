@@ -1,0 +1,219 @@
+"""Delegated browser work goes only to vision-capable models, and the post-card vision refusal says what to do."""
+import json
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+BROWSER = ["terminal", "browser"]
+
+
+def _cfg(main_vision=None, provider="p", **models):
+    """Config with real per-model capability overrides (no lookup mocking): models maps name -> supports_vision
+    on ``provider`` (the main route's provider too)."""
+    model = {"model": "main-model", "provider": provider}
+    if main_vision is not None:
+        model["supports_vision"] = main_vision
+    return {"model": model, "providers": {provider: {"models": {m: {"supports_vision": v} for m, v in models.items()}}}}
+
+
+def _gate(requested, toolsets=None, disabled=None, fallbacks=None, model="m", cfg=None):
+    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    with patch("hermes_cli.config.load_config_readonly", return_value=cfg or _cfg(m=True)):
+        return gate_browser_on_vision(list(toolsets or BROWSER), list(disabled or []), requested, fallbacks,
+                                      provider="p", model=model)
+
+
+def test_vision_capable_child_keeps_the_browser():
+    assert _gate(None, cfg=_cfg(m=True)) == (BROWSER, [], None)
+
+
+def test_unknown_capability_keeps_the_browser():
+    assert _gate(None, cfg=_cfg()) == (BROWSER, [], None)
+
+
+def test_text_only_child_loses_an_inherited_browser():
+    toolsets, disabled, _ = _gate(None, cfg=_cfg(m=False))
+    assert toolsets == ["terminal"] and "browser" in disabled
+
+
+def test_text_only_child_asked_for_the_browser_fails_loudly():
+    with pytest.raises(ValueError, match="vision-capable"):
+        _gate(["browser"], cfg=_cfg(m=False))
+
+
+def test_explicit_browser_request_fails_even_when_the_parent_grant_was_stripped():
+    with pytest.raises(ValueError, match="vision-capable"):
+        _gate(["browser"], toolsets=["terminal"], cfg=_cfg(m=False))
+
+
+def test_child_without_browser_tools_is_not_gated():
+    assert _gate(["file"], toolsets=["file"], cfg=_cfg(m=False)) == (["file"], [], None)
+    from tools.delegate_tool_toolsets import _grants_browser_tools
+    assert not _grants_browser_tools(["browser"], ["browser"])
+
+
+def test_all_selector_counts_as_browser_access_for_a_text_only_child():
+    for selector in ("all", "*"):
+        toolsets, disabled, _ = _gate(None, toolsets=[selector], cfg=_cfg(m=False))
+        assert "browser" in disabled
+
+
+def test_main_model_vision_flag_does_not_cover_a_different_child_model():
+    cfg = _cfg(main_vision=True, textonly=False)
+    toolsets, disabled, _ = _gate(None, model="textonly", cfg=cfg)
+    assert "browser" in disabled
+    assert _gate(None, model="main-model", cfg=cfg) == (BROWSER, [], None)
+
+
+def _two_provider_cfg():
+    """Same model name 'chat' on providers a (main, blanket vision flag) and b (explicitly text-only)."""
+    return {"model": {"model": "chat", "provider": "a", "supports_vision": True},
+            "providers": {"b": {"models": {"chat": {"supports_vision": False}}}}}
+
+
+def test_main_flag_does_not_cover_the_same_model_name_on_another_provider():
+    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    with patch("hermes_cli.config.load_config_readonly", return_value=_two_provider_cfg()):
+        assert gate_browser_on_vision(list(BROWSER), [], None, None, provider="a", model="chat")[1] == []
+        _, disabled, _ = gate_browser_on_vision(list(BROWSER), [], None, None, provider="b", model="chat")
+        assert "browser" in disabled
+        with pytest.raises(ValueError, match="vision-capable"):
+            gate_browser_on_vision(list(BROWSER), [], ["browser"], None, provider="b", model="chat")
+
+
+def test_main_flag_with_no_named_main_provider_does_not_cover_another_providers_text_only_model():
+    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    cfg = {"model": {"default": "chat", "supports_vision": True},
+           "providers": {"b": {"models": {"chat": {"supports_vision": False}}}}}
+    fallbacks = [{"provider": "b", "model": "chat"}]
+    with patch("hermes_cli.config.load_config_readonly", return_value=cfg):
+        _, disabled, _ = gate_browser_on_vision(list(BROWSER), [], None, None, provider="b", model="chat")
+        assert "browser" in disabled
+        _, _, kept = gate_browser_on_vision(list(BROWSER), [], None, fallbacks, provider="c", model="chat")
+    assert kept is None
+
+
+def test_inherited_text_only_route_configured_by_alias_loses_the_browser():
+    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    cfg = {"model": {"default": "fast", "provider": "p", "supports_vision": False},
+           "model_aliases": {"fast": {"model": "real-id", "provider": "p"}}}
+    with patch("hermes_cli.config.load_config_readonly", return_value=cfg):
+        _, disabled, _ = gate_browser_on_vision(list(BROWSER), [], None, None, provider="p", model="real-id")
+        assert "browser" in disabled
+        with pytest.raises(ValueError, match="vision-capable"):
+            gate_browser_on_vision(list(BROWSER), [], ["browser"], None, provider="p", model="real-id")
+
+
+def test_main_flag_on_the_generic_custom_transport_does_not_cover_a_named_custom_backend():
+    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    cfg = {"model": {"model": "chat", "provider": "custom", "supports_vision": True},
+           "providers": {"b": {"models": {"chat": {"supports_vision": False}}}}}
+    with patch("hermes_cli.config.load_config_readonly", return_value=cfg):
+        with pytest.raises(ValueError, match="vision-capable"):
+            gate_browser_on_vision(list(BROWSER), [], ["browser"], None,
+                                   provider="custom", model="chat", requested_provider="custom:b")
+
+
+def test_alias_retargeted_main_route_does_not_read_the_stale_provider_override():
+    cfg = {"model": {"default": "fast", "provider": "a"},
+           "model_aliases": {"fast": {"model": "chat", "provider": "b"}},
+           "providers": {"a": {"models": {"chat": {"supports_vision": False}}}}}
+    from agent.image_routing import _supports_vision_override
+    from tools.delegate_tool_toolsets import _child_vision_cfg
+    # B has no override of its own: A's must not decide for B (the lookup falls through to B's catalog).
+    assert _supports_vision_override(_child_vision_cfg(cfg, "b", "chat"), "b", "chat") is None
+
+
+def test_same_model_name_text_only_fallback_on_another_provider_is_dropped():
+    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    fallbacks = [{"provider": "b", "model": "chat"}, {"provider": "a", "model": "chat"}]
+    with patch("hermes_cli.config.load_config_readonly", return_value=_two_provider_cfg()):
+        _, _, kept = gate_browser_on_vision(list(BROWSER), [], None, fallbacks, provider="a", model="chat")
+    assert kept == [{"provider": "a", "model": "chat"}]
+
+
+def test_text_only_fallback_routes_are_dropped_from_a_browser_child():
+    fallbacks = [{"provider": "p", "model": "blind"}, {"provider": "p", "model": "unknown"},
+                 {"provider": "p", "model": "sighted"}]
+    cfg = _cfg(m=True, blind=False, sighted=True)
+    _, _, kept = _gate(None, fallbacks=fallbacks, cfg=cfg)
+    assert [f["model"] for f in kept] == ["unknown", "sighted"]
+    _, _, all_blind = _gate(None, fallbacks=[fallbacks[0]], cfg=cfg)
+    assert all_blind is None
+
+
+def test_progress_events_advertise_the_post_gate_toolsets():
+    from tools import delegate_tool as dt
+    relay = SimpleNamespace(toolsets=["terminal", "browser"])
+    parent = SimpleNamespace(model="text-model", provider="custom", requested_provider="custom",
+                             base_url="https://x.invalid/v1", api_mode="chat_completions", capabilities={},
+                             fallback_model=None, request_overrides={}, reasoning_config=None, acp_args=[],
+                             enabled_toolsets=["terminal", "browser"], disabled_toolsets=[], api_key="k")
+    with patch("hermes_cli.config.load_config_readonly", return_value=_cfg(provider="custom", **{"text-model": False})), \
+         patch.object(dt, "_build_child_progress_callback", return_value=relay), \
+         patch("run_agent.AIAgent", side_effect=RuntimeError("stop after gate")), \
+         pytest.raises(RuntimeError, match="stop after gate"):
+        dt._build_child_agent(task_index=0, goal="g", context=None, toolsets=None, model=None,
+                              max_iterations=2, task_count=1, parent_agent=parent)
+    assert "browser" not in relay.toolsets
+
+
+def test_build_child_agent_refuses_a_text_only_browser_child():
+    from tools import delegate_tool as dt
+    parent = SimpleNamespace(model="text-model", provider="custom", requested_provider="custom",
+                             base_url="https://x.invalid/v1", api_mode="chat_completions", capabilities={},
+                             fallback_model=None, request_overrides={}, reasoning_config=None, acp_args=[],
+                             enabled_toolsets=["terminal", "browser"], disabled_toolsets=[], api_key="k")
+    with patch("hermes_cli.config.load_config_readonly", return_value=_cfg(provider="custom", **{"text-model": False})), \
+         pytest.raises(ValueError, match="vision-capable"):
+        dt._build_child_agent(task_index=0, goal="g", context=None, toolsets=["browser"], model=None,
+                              max_iterations=2, task_count=1, parent_agent=parent)
+
+
+def test_post_card_vision_refusal_names_the_next_step():
+    from agent import redact
+    from tools.browser_tool_vision import blocked_protected_date_pixels
+    redact.register_vault_card_component("cvc", "9876", tab="t1", origin="https://m.test")
+    try:
+        with patch("tools.browser_tool._last_session_key", side_effect=lambda t: t):
+            out = json.loads(blocked_protected_date_pixels("t1"))
+    finally:
+        redact.clear_vault_redaction_values()
+    assert out["success"] is False and out["error_type"] == "pixels_refused_after_card_entry"
+    assert "do not retry" in out["error"] and "browser_snapshot" in out["next"]
+    assert "subagent" in out["error"] and "browser_handoff" in out["error"]
+
+
+def test_auto_requested_provider_uses_the_resolved_provider_for_the_main_flag():
+    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    cfg = {"model": {"model": "chat", "supports_vision": False}}
+    with patch("hermes_cli.config.load_config_readonly", return_value=cfg), \
+         patch("agent.image_routing._runtime_main", side_effect=lambda k: "p" if k == "provider" else ""):
+        with pytest.raises(ValueError, match="vision-capable"):
+            gate_browser_on_vision(list(BROWSER), [], ["browser"], None,
+                                   provider="p", model="chat", requested_provider="auto")
+
+
+def test_named_custom_backend_reads_its_own_model_overrides():
+    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    cfg = {"model": {"model": "other", "provider": "custom"},
+           "model_overrides": {"custom:b": {"chat": {"supports_vision": False}}}}
+    with patch("hermes_cli.config.load_config_readonly", return_value=cfg):
+        with pytest.raises(ValueError, match="vision-capable"):
+            gate_browser_on_vision(list(BROWSER), [], ["browser"], None,
+                                   provider="custom", model="chat", requested_provider="custom:b")
+
+
+def test_generic_custom_fallback_is_checked_under_its_own_identity_not_the_live_parents():
+    from agent.image_routing import _runtime_main  # noqa: F401
+    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    cfg = {"model": {"model": "other", "provider": "p"},
+           "providers": {"b": {"models": {"chat": {"supports_vision": True}}},
+                         "custom": {"models": {"chat": {"supports_vision": False}}}}}
+    runtime = {"provider": "custom", "model": "chat", "requested_provider": "custom:b"}
+    with patch("hermes_cli.config.load_config_readonly", return_value=cfg), \
+         patch("agent.image_routing._runtime_main", side_effect=lambda k: runtime.get(k, "")):
+        _, _, kept = gate_browser_on_vision(list(BROWSER), [], None, [{"provider": "custom", "model": "chat"}],
+                                            provider="p", model="ok")
+    assert kept is None

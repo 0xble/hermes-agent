@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import List, Optional
 
@@ -74,6 +75,115 @@ def _blocked_toolsets_for_role(role: str) -> list[str]:
     return sorted(
         name for name, defn in TOOLSETS.items() if defn.get("tools") and set(defn.get("tools", ())).issubset(blocked_names)
     )
+
+def _grants_browser_tools(toolsets: List[str], disabled: List[str]) -> bool:
+    """True when the child's toolsets resolve to any ``browser_*`` tool, using the runtime's own selection rules
+    (``all``/``*`` selectors, platform bundles that only lose their non-core tools when disabled)."""
+    import model_tools
+
+    return any(t.startswith("browser_") for t in model_tools._select_tool_names(list(toolsets), list(disabled), True))
+
+
+def _child_vision_cfg(cfg: Optional[dict], provider: str, model: str, requested_provider: str = "") -> Optional[dict]:
+    """``cfg`` scoped to the child's route: the main route's blanket ``model.supports_vision`` and its
+    ``model.provider`` override lookup apply only when the child runs that same provider and model, since both
+    describe the main route, not whichever route a delegation picked (the same model name can be served by
+    several providers with different capabilities)."""
+    if not isinstance(cfg, dict) or not isinstance(model_cfg := cfg.get("model"), dict):
+        return cfg
+    main_model, main_provider = _main_route(cfg, model_cfg)
+    # Most specific identity: a named custom backend is ``provider="custom"`` at runtime but must never match the
+    # generic transport. A match pins ``model.provider`` to the child's identity, so an alias that retargeted the main
+    # route cannot leave the config's stale provider in the override lookup.
+    child_identity = _route_identity(provider, requested_provider)
+    if main_model == model and main_provider and main_provider == _provider_key(child_identity):
+        return {**cfg, "model": {**model_cfg, "provider": child_identity}}
+    return {**cfg, "model": {k: v for k, v in model_cfg.items() if k not in ("supports_vision", "provider")}}
+
+
+def _main_route(cfg: dict, model_cfg: dict) -> tuple[str, str]:
+    """The main route as the child runtime sees it: ``(resolved model id, provider key)``. An alias in
+    ``model.default`` resolves to its model and provider like startup does, and a config that names no provider
+    falls back to the live main provider. An empty provider means the route is unknown, which matches nothing."""
+    from hermes_cli.model_alias_runtime import ModelAliasError, resolve_default_route
+
+    try:
+        route = resolve_default_route(cfg)
+    except ModelAliasError:
+        route = None
+    model = str((route and route.model) or model_cfg.get("model") or model_cfg.get("default") or "").strip()
+    provider = _provider_key((route and route.provider) or model_cfg.get("provider"))
+    if not provider:
+        from agent.image_routing import _runtime_main
+        provider = _provider_key(_runtime_main("provider"))
+    return model, provider
+
+
+def _route_identity(provider: str, requested_provider: str = "") -> str:
+    """The most specific provider identity of a route: the requested name (``custom:b``) over the runtime
+    transport (``custom``), except ``auto``, which names no backend and so defers to the resolved provider."""
+    requested = str(requested_provider or "").strip()
+    return provider if requested.lower() in ("", "auto") else requested
+
+
+def _provider_key(name: object) -> str:
+    """Provider identity for comparison: lowercase, ``custom:`` prefix dropped."""
+    key = str(name or "").strip().lower()
+    return key[len("custom:"):] if key.startswith("custom:") else key
+
+
+def gate_browser_on_vision(
+    child_toolsets: List[str], child_disabled: List[str], requested: Optional[List[str]], fallbacks: Optional[list], *,
+    provider: str, model: str, requested_provider: str = "",
+) -> tuple[List[str], List[str], Optional[list]]:
+    """Keep browser work on vision-capable children: ``(toolsets, disabled, fallbacks)``.
+
+    Card and protected-date entry refuse screenshots, so a browser child that cannot see pixels
+    has no way to check the page and stalls. A model the catalog or config marks as not vision
+    capable (unknown stays allowed) either fails the spawn loudly when the browser was asked for
+    by name, or loses the inherited browser toolset. A child that keeps the browser also drops known
+    text-only fallback routes, since failover during construction or a turn would swap one in.
+    """
+    from agent.image_routing import _lookup_supports_vision, _supports_vision_override
+    from agent.models_dev import get_model_capabilities
+    from hermes_cli.config import load_config_readonly
+
+    cfg = load_config_readonly()
+
+    def sees(route_provider: str, route_model: str, route_requested: str = "") -> Optional[bool]:
+        identity = _route_identity(route_provider, route_requested)
+        scoped = _child_vision_cfg(cfg, route_provider, route_model, identity)
+        verdict = _supports_vision_override(scoped, route_provider, route_model, requested_provider=identity)
+        if verdict is None and _provider_key(identity) != _provider_key(route_provider):
+            # A named backend (``custom:b``) runs as the generic ``custom`` transport, but its catalog and
+            # ``model_overrides`` entries live under its own name.
+            with contextlib.suppress(Exception):
+                caps = get_model_capabilities(identity, route_model, allow_network=False, config=scoped)
+                verdict = None if caps is None else caps.supports_vision
+        if verdict is None:
+            verdict = _lookup_supports_vision(route_provider, route_model, scoped,
+                                              requested_provider=identity, allow_network=False)
+        return verdict
+
+    asked = bool(requested and "browser" in requested)
+    if not (asked or _grants_browser_tools(child_toolsets, child_disabled)):
+        return child_toolsets, child_disabled, fallbacks
+    if sees(provider, model, requested_provider) is False:
+        if asked:
+            raise ValueError(
+                f"Subagent model {model!r} cannot see images, and delegated browser work needs a vision-capable "
+                "model: card and protected-field entry refuse screenshots, so a text-only browser subagent stalls. "
+                "Pick a vision-capable model for this task, or do the browser step in this session.")
+        logger.info("delegate_task: dropped the inherited browser toolset for text-only child model %s", model)
+        return ([t for t in child_toolsets if t != "browser"], list(dict.fromkeys([*child_disabled, "browser"])),
+                fallbacks)
+    if not _grants_browser_tools(child_toolsets, child_disabled):
+        return child_toolsets, child_disabled, fallbacks
+    kept = [f for f in fallbacks or ()
+            if not isinstance(f, dict) or sees(str(f.get("provider") or ""), str(f.get("model") or ""),
+                                               str(f.get("provider") or "")) is not False]
+    return child_toolsets, child_disabled, (kept or None) if fallbacks else fallbacks
+
 
 def _resolve_child_toolsets(
     parent_agent, toolsets: Optional[list[str]], effective_role: str
