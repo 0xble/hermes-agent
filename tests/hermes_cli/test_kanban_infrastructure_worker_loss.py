@@ -40,6 +40,72 @@ def test_five_proven_startup_losses_in_one_tick_stay_retryable(board):
         assert "gave_up" not in kinds
 
 
+@pytest.mark.parametrize("provider_error", [
+    "Provider said: HTTP 503: auth_unavailable: no auth available "
+    "(providers=codex, model=gpt-6.2-sol; last upstream error: server_is_overloaded). "
+    "The fallback chain was exhausted; no eligible route remains.",
+    "Provider said: HTTP 429: All credentials for model minimax-m4 are cooling down "
+    "(last error: rate_limit_error). The fallback chain was exhausted; no eligible route remains.",
+])
+def test_a_worker_lost_after_a_provider_wall_is_uncharged(board, provider_error):
+    """An EOF after the provider exhausted every route is a host/provider loss, not the card's."""
+    run_id = board.running("t_provider_lost", claim_expires_in=900, heartbeat_age=30,
+                           worker_lost="EOFError")
+    log = kb.worker_log_path("t_provider_lost")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(provider_error + "\n", encoding="utf-8")
+    board.conn.execute("UPDATE tasks SET consecutive_failures = 2 WHERE id = 't_provider_lost'")
+    board.conn.commit()
+    board.tick(failure_limit=3)
+    row, run = board.state("t_provider_lost"), board.run(run_id)
+    assert row["status"] == "ready"
+    assert row["consecutive_failures"] == 2
+    assert run["outcome"] == "crashed"
+    assert json.loads(run["metadata"])["infrastructure"] is True
+    assert kbd.check_respawn_guard(board.conn, "t_provider_lost") == "infrastructure_cooldown"
+    kinds = [r["kind"] for r in board.conn.execute(
+        "SELECT kind FROM task_events WHERE task_id = 't_provider_lost'")]
+    assert "gave_up" not in kinds
+
+
+def test_a_worker_that_lost_its_owner_before_binding_is_uncharged(board):
+    """``worker.adopt`` never reached the owner (a gateway handshake that timed out under load):
+    the interpreter bound nothing, so no card code ran and a retry is safe."""
+    run_id = board.running("t_unbound", claim_expires_in=900, heartbeat_age=30, worker_lost="managed_worker_failed")
+    board.conn.execute("UPDATE tasks SET consecutive_failures = 1 WHERE id = 't_unbound'")
+    board.conn.commit()
+    board.tick(failure_limit=2)
+    row, run = board.state("t_unbound"), board.run(run_id)
+    assert (row["status"], row["consecutive_failures"]) == ("ready", 1)
+    meta = json.loads(run["metadata"])
+    assert meta["infrastructure"] is True and meta["unstarted"] is True
+    assert kbd.check_respawn_guard(board.conn, "t_unbound") == "infrastructure_cooldown"
+
+
+def test_a_worker_lost_after_it_bound_is_still_charged(board):
+    run_id = board.running("t_bound", claim_expires_in=900, heartbeat_age=30, worker_lost="managed_worker_failed")
+    lock = board.state("t_bound")["claim_lock"]
+    with board.conn:
+        kb._append_event(board.conn, "t_bound", "worker_bound",
+                         {"pid": board.state("t_bound")["worker_pid"] + 1, "claim_lock": lock}, run_id=run_id)
+    board.tick(failure_limit=2)
+    row, run = board.state("t_bound"), board.run(run_id)
+    assert row["consecutive_failures"] == 1
+    assert "infrastructure" not in json.loads(run["metadata"])
+
+
+def test_unbound_worker_losses_past_the_retry_cap_are_charged(board):
+    for attempt in range(kbd.STORAGE_TRANSIENT_RETRY_LIMIT):
+        board.running("t_unbound_cap", claim_expires_in=900, heartbeat_age=30, worker_lost="managed_worker_failed")
+        board.tick()
+        assert board.state("t_unbound_cap")["consecutive_failures"] == 0, attempt
+        board.conn.execute("DELETE FROM tasks WHERE id = 't_unbound_cap'")
+        board.conn.commit()
+    board.running("t_unbound_cap", claim_expires_in=900, heartbeat_age=30, worker_lost="managed_worker_failed")
+    board.tick()
+    assert board.state("t_unbound_cap")["consecutive_failures"] == 1
+
+
 def test_one_card_lost_to_ambiguous_eof_is_charged(board):
     run_id = board.running("t_eof", claim_expires_in=900, heartbeat_age=30, worker_lost="EOFError")
     board.conn.execute("UPDATE tasks SET consecutive_failures = 2 WHERE id = 't_eof'")

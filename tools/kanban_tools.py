@@ -1346,6 +1346,10 @@ def _auto_subscribe_delivery_mode() -> str:
     return mode if mode in _kbn._NOTIFY_DELIVERY_MODES else "notify+wake"
 
 
+def _sub_identity(target: dict) -> dict:
+    return {key: target.get(key) for key in ("platform", "chat_id", "thread_id")}
+
+
 def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
     """Subscribe the calling session to completion/block events; True iff a row was
     written (surfaced as ``subscribed`` so an orchestrator can fall back to explicit
@@ -1367,6 +1371,7 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
         if any(sub["platform"] == target["platform"] and sub["chat_id"] == target["chat_id"]
                and (sub["thread_id"] or "") == (target["thread_id"] or "")
                for sub in _kbn.list_notify_subs(conn, task_id)):
+            _kbn.claim_ask_owner(conn, task_id=task_id, **_sub_identity(target))
             return True
         mode = _auto_subscribe_delivery_mode()
         # api_server has no passive delivery (its send() always fails): a passive-only "notify"
@@ -1377,6 +1382,7 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
         if target.get("delivery_mode") or mode == "wake":
             target = {**target, "delivery_mode": mode}
         _kbn.add_notify_sub(conn, task_id=task_id, **target)
+        _kbn.claim_ask_owner(conn, task_id=task_id, **_sub_identity(target))
         return True
     except Exception as _exc:
         logger.warning(

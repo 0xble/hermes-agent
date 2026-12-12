@@ -189,6 +189,22 @@ manual ownership and the one-call rename invariant. Retire all three patches onl
 when a released upstream tag provides equivalent behavior, then remove this unit and
 its ledger rows in the same reviewed change.
 
+## Failed titles settle and retry
+
+When every title model fails (`generate_title` returns `None`; an abstention or a skipped request
+after a model switch is not a failure), the derived title stays but the topic is no longer left bare.
+`auto_title_session` tells a callback that declares `fallback` once, and the Telegram callback then
+renames through the normal rename lane so the keyword chooser picks the icon (no model icon exists).
+Two-argument callbacks never see it. It also schedules at most 2 in-process retries after 10 minutes
+and 1 hour, which bypass the turn-4 `fallback_only` window and stop once a title is upgraded or the
+user names the topic. A restart drops pending retries. The main-agent last-resort hop of the auxiliary
+ladder rebuilds the live main runtime's endpoint and key through the same helper as the auto route,
+so a named custom main provider no longer falls through to the API-key scan and a Gemini client.
+Patch identity: `title-failure-settle-retry`. Roll back by reverting its commit; derived titles then
+stay as before.
+
+Contract tests: `tests/agent/test_title_failure_settles_and_retries.py`, `tests/agent/test_auxiliary_main_agent_fallback_runtime.py`.
+
 ## Verify and recover
 
 Run the focused title, icon, gateway, and state tests through `scripts/run_tests.sh`.

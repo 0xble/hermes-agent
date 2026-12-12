@@ -747,7 +747,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         if cur.rowcount == 1:
             _record_task_failure(
                 conn, tid,
-                error=error, infrastructure=bool(restart),
+                error=error, infrastructure=bool(restart) and restart.get("infrastructure", True),
                 outcome="timed_out",
                 release_claim=False,
                 end_run=False,
@@ -962,6 +962,15 @@ def _is_storage_transient(error_text: str) -> bool:
     return bool(_STORAGE_TRANSIENT_RE.search(error_text or ""))
 
 
+_PROVIDER_WALL_OUTPUT_RE = re.compile(
+    r"\bHTTP (?:429|5\d\d)\b.*fallback chain was exhausted", re.IGNORECASE | re.DOTALL)
+
+
+def _is_provider_wall_output(output: str) -> bool:
+    """The worker's last output is an exhausted provider route chain, not card-side prose."""
+    return bool(_PROVIDER_WALL_OUTPUT_RE.search(output or ""))
+
+
 def _owner_never_admitted(conn: sqlite3.Connection, task_id: str) -> bool:
     """The current run carries no owner execution event. The owner writes ``owner_admitted`` in
     the same board write transaction as its claim check, before it submits anything, and this
@@ -985,18 +994,24 @@ def _storage_transient_streak(conn: sqlite3.Connection, task_id: str) -> int:
     return streak
 
 
-def _mark_storage_transient(conn: sqlite3.Connection, task_id: str, dead: _DeadWorker) -> None:
-    """Book a crash whose output shows a transient state.db failure, or an owner that was unavailable
-    before it admitted the attempt, as infrastructure while the card's streak is under
-    :data:`STORAGE_TRANSIENT_RETRY_LIMIT`; past it the crash is charged. An admitted attempt the owner
-    lost stays an ordinary crash whatever its output says: its effects are unknown."""
+def _mark_storage_transient(conn: sqlite3.Connection, task_id: str, dead: _DeadWorker,
+                            *, provider_wall: bool = False, unstarted: bool = False) -> None:
+    """Book a transient state.db, pre-admission owner, or exhausted provider-route failure as
+    infrastructure while the card's streak is under :data:`STORAGE_TRANSIENT_RETRY_LIMIT`; past it
+    the crash is charged. An admitted attempt the owner lost stays an ordinary crash unless its last
+    output proves a provider wall (``provider_wall``) or the board proves the turn never started
+    (``unstarted``), which bounds the retry the same way."""
     if dead.event_kind != "crashed" or dead.rate_limited or dead.terminal_provider or dead.owner_restart:
         return
-    if not (_is_storage_transient(dead.error_text) or (
+    if not (provider_wall or unstarted) and not (_is_storage_transient(dead.error_text) or (
             _OWNER_UNAVAILABLE_RE.search(dead.error_text or "") and _owner_never_admitted(conn, task_id))):
         return
     dead.storage_transient = True
     dead.event_payload["storage_transient"] = True
+    if provider_wall:
+        dead.event_payload["provider_wall"] = True
+    if unstarted:
+        dead.event_payload["unstarted"] = True
     if _storage_transient_streak(conn, task_id) < STORAGE_TRANSIENT_RETRY_LIMIT:
         dead.infrastructure = True
         dead.event_payload["infrastructure"] = True

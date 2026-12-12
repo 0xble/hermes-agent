@@ -102,6 +102,36 @@ def read_frame(stream):
     return frame
 
 
+class RawLines:
+    """``readline`` over a raw fd, with no ``BufferedReader`` lock.
+
+    The controls reader is a daemon thread parked in a stdin read. A buffered read holds the
+    stream's lock, so an interpreter exiting under it aborts (SIGABRT, ``_enter_buffered_busy``)
+    and the owner sees an EOF instead of the worker's real exit. ``os.read`` takes no lock.
+    """
+
+    def __init__(self, fd, recv=None):
+        # ``recv`` reads a socket (a reattached owner's), which os.read cannot on a timeout socket.
+        self.read = recv or (lambda size: os.read(fd, size))
+        self.pending = b''
+
+    def readline(self, limit=-1):
+        while True:
+            end = self.pending.find(b'\n', 0, limit if limit > 0 else None)
+            if end >= 0:
+                end += 1
+            elif 0 < limit <= len(self.pending):
+                end = limit
+            if end >= 0:
+                line, self.pending = self.pending[:end], self.pending[end:]
+                return line
+            block = self.read(65536)
+            if not block:
+                line, self.pending = self.pending, b''
+                return line
+            self.pending += block
+
+
 def encode_frame(frame):
     data = json.dumps(frame, ensure_ascii=True, allow_nan=False, separators=(',', ':')).encode() + b'\n'
     if len(data) > MAX_FRAME:
@@ -657,23 +687,24 @@ def _claim_stdin_control():
     blocking read on fd 0 also holds the UCRT per-fd lock, so a native DLL init that probes stdin
     (libgfortran inside numpy, reached from ``mem0 -> qdrant_client``) waits on it forever (#142271).
 
-    The returned stream is this process's for its whole life: the reader may still be parked in it
-    when the process ends, so nothing closes it (a close would hand its fd number to the next open).
+    The returned reader is this process's for its whole life: the reader thread may still be parked in
+    it when the process ends, so nothing closes it (a close would hand its fd number to the next open).
+    It reads the raw fd (``RawLines``), shared by bootstrap and controls so buffered bytes are not lost.
     """
-    stream = os.fdopen(os.dup(sys.stdin.fileno()), 'rb')  # windows-footgun: ok — binary control frames; os.dup is non-inheritable
+    control_fd = os.dup(sys.stdin.fileno())  # os.dup is non-inheritable
     try:
         null_fd = os.open(os.devnull, os.O_RDONLY)
         os.dup2(null_fd, sys.stdin.fileno())
         os.close(null_fd)
     except BaseException:
-        stream.close()  # fd 0 still on the control pipe: give the dup back instead of leaking it while raising
+        os.close(control_fd)  # fd 0 still on the control pipe: give the dup back instead of leaking it while raising
         raise
     if sys.platform == 'win32':
         import ctypes
         import msvcrt
         # Popen hands a child without stdin= GetStdHandle(STD_INPUT_HANDLE), not fd 0.
         ctypes.windll.kernel32.SetStdHandle(-10, msvcrt.get_osfhandle(0))  # type: ignore[attr-defined]  # STD_INPUT_HANDLE
-    return stream
+    return RawLines(control_fd)
 
 
 def main():

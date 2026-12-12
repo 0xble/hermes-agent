@@ -304,6 +304,7 @@ as `0xble/hermes-agent-archived`; its history is not the replacement's baseline.
 | Call-scoped hook timeout refusal | Veto only the timed-out invocation, refuse genuinely hung callbacks and atomically bound live/reserved workers without throttling healthy parallel tools at the hung threshold | Bounded hook admission, completion, policy veto conversion or plugin reload bookkeeping | [Call-scoped hook timeout refusal](maintenance/hook-callback-scoped-timeout.md) |
 | MCP reconnect manifest | Publish changed schemas and remove stale tools after reconnect without mutating live-agent prefixes | MCP discovery or manifest publication changes | [MCP reconnect manifest](maintenance/mcp-reconnect-manifest.md) |
 | Kanban burst wake | Kanban wakes for one topic in a notifier tick share 1 turn listing every card, and a burst still arriving waits up to 8 s quiet (30 s cap) to settle | Kanban notifier claim, wake grouping, or wake text changes | [Kanban burst wake](maintenance/kanban-burst-wake.md) |
+| Kanban ask owner | Only the oldest waking subscription of a ticket (the creating topic) is told to ask the user about a blocker, and every other subscriber replies `NO_REPLY` to it while still receiving every event and completion | Kanban notifier wake text, subscription ownership, or wake locale changes | [Kanban ask owner](maintenance/kanban-ask-owner.md) |
 | Kanban timed wait | A scheduled park with an `until` wake time is woken by the dispatcher at that time, and goal-mode tickets may park only with a future `until`, so the completion judge still applies | Kanban schedule, wake, or goal-mode park changes | [Kanban timed wait](maintenance/kanban-timed-wait.md) |
 | Kanban MCP startup | Bound the worker startup wait and seed cold MCP schemas without spawning one server per worker | Kanban worker launch, MCP discovery locks, schema caching, or lazy startup changes | [Kanban MCP startup](maintenance/kanban-mcp-startup.md) |
 | MCP reaper live-process grace | Skip dead PID ledgers, preserve the two-second grace only for verified spawn incarnations | MCP stdio child capture, release, orphan reaping or shutdown changes | [MCP reaper live-process grace](maintenance/mcp-reaper-live-grace.md) |
@@ -890,6 +891,18 @@ Verify with `scripts/run_tests.sh tests/hermes_cli/test_goal_replacement_preserv
 - **Upstream:** none. Upstream ends the turn when the chain is exhausted.
 - **Retirement:** Remove when upstream waits out a known short reset for user-started turns.
 - **Rollback:** Revert the commits carrying `Fork-Patch: attended-reset-wait`, or set `agent.attended_reset_wait_seconds: 0` to disable the wait without a code change.
+
+## Active patch record: quota window advances the chain
+
+- **Patch identity:** `quota-window-advance`.
+- **Behavior:** a rolling-window plan cap ("You've reached your 5-hour usage limit ... resets when the current window ends") is a quota wall, not a throttle. The classifier treats `hour usage limit` like the other named quota windows (billing unless a reset time is given) and flags `quota_exhausted`. The unattended same-provider hold (`is_noninteractive_transient`) never applies to a `quota_exhausted` verdict, so cron, subagent and Kanban turns advance to the next fallback at once instead of retrying the exhausted route until the window or retry budget ends.
+- **Source surfaces:** `agent/error_classifier.py`, `agent/fallback_cooldown.py`.
+- **Focused regression:** `scripts/run_tests.sh tests/agent/test_quota_429_advances_chain.py tests/agent/test_noninteractive_fallback_retry.py tests/agent/test_error_classifier.py`.
+- **Upstream:** none.
+- **Retirement:** Remove when upstream classifies rolling-window plan caps as quota walls and skips the unattended retry hold for them.
+- **Rollback:** Revert the commits carrying `Fork-Patch: quota-window-advance`.
+
+Contract tests: `tests/agent/test_quota_429_advances_chain.py`.
 
 ## Test Worker Isolation
 

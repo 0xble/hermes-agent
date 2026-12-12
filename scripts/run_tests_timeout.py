@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import faulthandler
 import gc
 import os
@@ -16,6 +17,9 @@ from types import AsyncGeneratorType, CoroutineType, GeneratorType
 _DUMP_SIGNAL = getattr(signal, "SIGUSR2", None)
 _STACK_FILE = "timeout-stacks.log"
 _READY_FILE = "timeout-stacks.ready"
+# A process still alive this long after its atexit phase began is hung in interpreter teardown.
+_EXIT_DUMP_AFTER_ENV = "HERMES_TEST_EXIT_DUMP_AFTER_S"
+_EXIT_DUMP_AFTER_S = 10.0
 
 
 def _task_frames(task):
@@ -74,6 +78,22 @@ def install_stack_dump(attempt_dir: str) -> None:
 
     signal.signal(_DUMP_SIGNAL, dump_tasks)
     faulthandler.register(_DUMP_SIGNAL, file=stream, all_threads=True, chain=True)
+
+    def arm_exit_dump() -> None:
+        # CPython drops the SIGUSR2 handler while it tears modules down, so a hang there (a
+        # __del__ or finalizer waiting on a lock a frozen daemon thread holds) gets no dump
+        # and the runner's SIGUSR2 kills the process with nothing to show (#6932). The
+        # faulthandler watchdog is a native thread that outlives that teardown. Registered
+        # first, so atexit runs it last: a hang in an earlier atexit hook still has the
+        # signal handler.
+        try:
+            delay = float(os.environ.get(_EXIT_DUMP_AFTER_ENV, _EXIT_DUMP_AFTER_S))
+        except ValueError:
+            delay = _EXIT_DUMP_AFTER_S
+        if delay > 0:
+            faulthandler.dump_traceback_later(delay, repeat=False, file=stream, exit=False)
+
+    atexit.register(arm_exit_dump)
     (root / _READY_FILE).touch()
 
 

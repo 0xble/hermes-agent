@@ -65,6 +65,44 @@ def test_forkserver_per_file_timeout_dumps_stacks(tmp_path):
     _assert_timeout_stacks(tmp_path, forkserver=True)
 
 
+@pytest.mark.platforms("posix")
+def test_exit_hang_dumps_stacks(tmp_path):
+    """A file that passes, then hangs in interpreter teardown (a ``__del__`` blocked after the
+    session finished), has no SIGUSR2 handler left: CPython restores the default disposition
+    while finalizing, so the runner's dump request killed it and no stacks were reported (#6932).
+    The exit watchdog dumps while the hang is live and the runner reports it with the crash.
+
+    Not run under the fork server: its children leave through ``os._exit``, which skips teardown."""
+    probe = tmp_path / "test_exit_hang_probe.py"
+    probe.write_text(textwrap.dedent('''
+        import sys
+        import time
+        import types
+
+        class BlockedAtExit:
+            def __del__(self):
+                time.sleep(600)
+
+        def test_passes_then_hangs_at_exit():
+            module = types.ModuleType("exit_hang_holder")
+            module.held = BlockedAtExit()
+            sys.modules["exit_hang_holder"] = module
+    '''), encoding="utf-8")
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        [sys.executable, str(root / "scripts/run_tests_parallel.py"), str(probe),
+         "-j", "1", "--file-retries", "0", "--file-timeout", "12"],
+        cwd=tmp_path,
+        env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+             "HERMES_TEST_EXIT_DUMP_AFTER_S": "2", "HERMES_TEST_FORKSERVER": "0"},
+        capture_output=True, encoding="utf-8", errors="replace", timeout=40, check=False,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert "1 passed" in output and "killed by SIGUSR2" in output, output
+    assert "Timeout (0:00:02)!" in output and "in __del__" in output, output
+
+
 def test_stack_dump_read_is_bounded(tmp_path):
     from scripts import run_tests_timeout as rt
 

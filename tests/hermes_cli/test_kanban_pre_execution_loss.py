@@ -79,7 +79,8 @@ def test_lost_managed_attempt_retry_budget(board, monkeypatch, phase):
     monkeypatch.setattr(managed_worker, 'WorkerChannel', lambda _: channel)
     monkeypatch.setattr(managed_worker, 'os', SimpleNamespace(fdopen=Mock(), dup=Mock(), dup2=Mock()))
     monkeypatch.setattr(managed_worker, 'sys', SimpleNamespace(
-        stdin=SimpleNamespace(buffer=io.BytesIO()), stdout=Mock(), stderr=Mock()))
+        stdin=SimpleNamespace(buffer=io.BytesIO(), fileno=Mock(return_value=0)),
+        stdout=Mock(), stderr=Mock()))
     monkeypatch.setattr(managed_worker, 'logger', Mock())
     monkeypatch.setattr(managed_worker, 'hello', dict)
     monkeypatch.setattr(managed_worker, 'read_frame', lambda _: {})

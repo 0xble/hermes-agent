@@ -79,6 +79,10 @@ _BILLING_PATTERNS = (
 _LONG_QUOTA_WINDOW_PATTERNS = (
     "tokens per day", "daily limit", "daily quota", "weekly usage limit", "weekly limit",
     "reached your session usage limit",
+    # Rolling-window plan caps ("You've reached your 5-hour usage limit ... resets when the window
+    # ends"): the wording says "window" but names no reset time, so the route is exhausted until
+    # the window turns over, not throttled for a retry.
+    "hour usage limit",
 )
 
 

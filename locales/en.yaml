@@ -275,6 +275,8 @@ gateway:
       review_detail: "Review feedback: {reason}\nInspect the existing card and its current review run; return work to the same implementation task. Do not treat this BLOCK as approval and do not create a duplicate task."
       guidance: "This is an automatic task-status notification, not a request to decompose the task again. Inspect the current board before creating follow-up tasks; do not recreate tasks or graphs that already exist."
       quiet_guidance: "This status notice is not visible to the user. If the card has a result you promised or the user is waiting for here, post 1 short line in this topic with the result and its proof link if available. Do not repeat the raw notice. Recover failed work if you can. If the card needs the user's decision or action, or you cannot repair it, briefly say what is blocked. Otherwise reply with exactly NO_REPLY."
+      not_asker_guidance: "Another topic owns any question to the user about this card. For its blocked, needs-input, triage, failure and retraction events, reply with exactly NO_REPLY. Post 1 short line with the result and its proof link if available only when this topic was waiting on the card's completion. Otherwise reply with exactly NO_REPLY."
+      not_asker_card: "Another topic owns any question to the user about this card: reply NO_REPLY for it unless this topic was waiting on its completion."
     ping:
       completed: "✔ {head} done — {title}{handoff}"
       review_requested: "👀 {head} ready for review — {title}{handoff}"

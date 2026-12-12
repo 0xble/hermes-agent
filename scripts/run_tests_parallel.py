@@ -710,6 +710,11 @@ def _run_one_file_once(
         _kill_tree(proc, pgid=pgid)
 
         output +=  "\n"
+        if rc < 0:
+            # Killed by a signal without the timeout path: the file's own dump request ended it
+            # (SIGUSR2 once the handler is gone in interpreter teardown), so whatever stacks
+            # its exit watchdog wrote are the only evidence. Empty when nothing was dumped.
+            output += read_stack_dump(temproot)
     finally:
         _kill_detached_leftovers(temproot)
         # Delete the temp root for this attempt. Nothing reads it after the

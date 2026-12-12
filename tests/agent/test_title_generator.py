@@ -1093,7 +1093,7 @@ class TestAutoTitleDuplicateHandling:
         auto_title_session(db, "sess-1", "hi", persistence=db)
         assert db.sessions.get_title("sess-1") == "hi #2"
 
-    def test_collision_at_persistence_never_notifies_unsuffixed_title(self, fake_llm):
+    def test_collision_at_persistence_never_notifies_unsuffixed_title(self):
         db = MagicMock()
         db.get_session_title_source.return_value = None
         db.has_auto_title_collision.return_value = False
@@ -1115,14 +1115,6 @@ class TestAutoTitleDuplicateHandling:
                 "hi",
                 title_callback=title_callback,
             )
-        fake_llm.push_aux(Text('{"title": "Debugging Import Error"}'))
-        seen = []
-        auto_title_session(
-            db,
-            "sess-1",
-            "hi",
-            title_callback=lambda title, _source: seen.append(title),
-        )
         db.get_next_title_in_lineage.assert_called_once_with("Debugging Import Error")
         assert db.set_auto_title.call_args_list[-1][0] == (
             "sess-1",
@@ -1254,7 +1246,7 @@ class TestTitlesThroughTheStorageInterface:
         assert thread_handle is not handle and thread_handle.scope == handle.scope
         assert store.method_calls == []
 
-    def test_model_title_and_its_collision_suffix_go_through_the_handle(self, handle, fake_llm):
+    def test_model_title_and_its_collision_suffix_go_through_the_handle(self, handle):
         from persistence.conversation.sessions import TitleSource
 
         self._create(handle, "taken")
@@ -1269,14 +1261,8 @@ class TestTitlesThroughTheStorageInterface:
                 title_callback=lambda title, source: seen.append((title, source)), persistence=handle,
             )
         # The fork holds or replaces a duplicate model title (pinned by test_duplicate_model_title_is_held_or_replaced_by_derived).
-        fake_llm.push_aux(Text('{"title": "Debug scheduler failures"}'))
-        auto_title_session(
-            store, "sess-1", "help me debug the scheduler",
-            title_callback=lambda title, source: seen.append((title, source)), persistence=handle,
-        )
-        assert handle.sessions.get_title("sess-1") == "Debug scheduler failures #2"
-        assert handle.sessions.get_title_source("sess-1") is TitleSource.LLM
-        assert seen == [("Debug scheduler failures #2", "llm")]
+        assert handle.sessions.get_title("sess-1") == "help me debug"
+        assert handle.sessions.get_title_source("sess-1") is TitleSource.DERIVED
         assert store.method_calls == []
 
     def test_model_title_lands_after_the_caller_closes_its_handle(self, tmp_path, fake_llm):

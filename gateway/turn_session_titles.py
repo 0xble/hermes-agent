@@ -76,8 +76,10 @@ class TurnSessionTitlesMixin:
                 if not isinstance(opening_message, str):
                     opening_message = ""
 
-                def _schedule_telegram_title(title, title_source, *, display_title=None, icon=None):
-                    if title_source != "llm":
+                def _schedule_telegram_title(title, title_source, *, display_title=None, icon=None, fallback=False):
+                    # A derived title waits for the model's, unless every title model failed: then the
+                    # derived title and a keyword icon settle the topic (no model icon to carry).
+                    if title_source != "llm" and not fallback:
                         return False
                     return runner._schedule_telegram_topic_title_rename(
                         source, session_id, display_title or title,

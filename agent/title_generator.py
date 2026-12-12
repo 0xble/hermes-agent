@@ -15,7 +15,9 @@ import threading
 import time
 import unicodedata
 import weakref
+from collections import OrderedDict
 from contextlib import suppress
+from dataclasses import dataclass
 from contextvars import Context, copy_context
 from functools import wraps
 from typing import Any, Callable, Optional
@@ -824,21 +826,26 @@ def _notify_title(
     *,
     display_title: Optional[str] = None,
     icon: Optional[str] = None,
+    fallback: bool = False,
 ) -> None:
     """Notify title consumers, preserving compatibility with two-argument callbacks. Keyword
-    extras (``display_title``, ``icon``) are passed only when the callback's signature binds them."""
+    extras (``display_title``, ``icon``) are passed only when the callback's signature binds them.
+    ``fallback`` marks a title settled without the model (every title model failed): only a callback
+    that declares the keyword is told, so a consumer that renders every call is not repeated."""
     if title_callback is None or is_incognito():
         return
     try:
         extras = {k: v for k, v in (("display_title", display_title), ("icon", icon)) if v is not None}
+        if fallback:
+            extras["fallback"] = True
         if not extras:
             title_callback(title, source)
             return
         try:
-            signature = inspect.signature(title_callback)
-            signature.bind(title, source, **extras)
+            inspect.signature(title_callback).bind(title, source, **extras)
         except (TypeError, ValueError):
-            title_callback(title, source)
+            if not fallback:
+                title_callback(title, source)
         else:
             title_callback(title, source, **extras)
     except Exception:
@@ -1255,6 +1262,88 @@ def apply_instant_title(
         return None
 
 
+# A title that every model failed to produce is retried later in-process, at most this many times,
+# after these delays (seconds). Provider quotas and cooldowns clear within hours, not turns, and a topic
+# with one or two messages never reaches the turn-based settle. A restart drops pending retries.
+_LATER_RETRY_DELAYS = (600.0, 3600.0)
+_FAILED_TITLES_MAX = 256
+
+
+@dataclass
+class _FailedTitle:
+    retries_started: int = 0
+    pending: bool = False
+    settled_notified: bool = False
+
+
+_FAILED_TITLES: "OrderedDict[str, _FailedTitle]" = OrderedDict()
+_FAILED_TITLES_LOCK = threading.Lock()
+
+
+def _failed_title_state(session_id: str) -> _FailedTitle:
+    with _FAILED_TITLES_LOCK:
+        state = _FAILED_TITLES.pop(session_id, None) or _FailedTitle()
+        _FAILED_TITLES[session_id] = state
+        for stale in [key for key, value in _FAILED_TITLES.items() if not value.pending][:max(0, len(_FAILED_TITLES) - _FAILED_TITLES_MAX)]:
+            del _FAILED_TITLES[stale]
+        return state
+
+
+def _every_model_failed(title: Optional[str], fallback_only: bool, validator: Optional[RuntimeValidator]) -> bool:
+    """``None`` from ``generate_title`` is a failed or unusable response from every title model;
+    ``""`` is an abstention. A skipped request (the user switched models) is neither."""
+    if title is not None or fallback_only:
+        return False
+    if validator is None:
+        return True
+    try:
+        return bool(validator())
+    except Exception:  # health: allow BLE001 -- generate_title fails open on a broken validator, so it did attempt the call
+        return True
+
+
+def _current_title(session_db, session_id: str) -> Optional[str]:
+    with suppress(Exception):
+        return session_db.get_session_title(session_id) or None
+    return None
+
+
+def _settle_failed_title(
+    session_db, session_id: str, user_message: str, title: str, title_callback: Optional[TitleCallback],
+    retry_kwargs: dict, *, model_failed: bool, source: str,
+) -> None:
+    """Every title model failed and the derived title stands: tell the consumer once so it can settle
+    the topic (keyword icon included) instead of waiting for a model title that may never come, and
+    schedule the bounded later retries. A no-op unless the derived title stands after a model failure."""
+    if not (model_failed and source == "derived") or _has_upgraded_title(session_db, session_id):
+        return
+    state = _failed_title_state(session_id)
+    with _FAILED_TITLES_LOCK:
+        announce = not state.settled_notified
+        state.settled_notified = True
+        delay = None
+        if not state.pending and state.retries_started < len(_LATER_RETRY_DELAYS):
+            delay = _LATER_RETRY_DELAYS[state.retries_started]
+            state.pending = True
+    if announce:
+        shown = _current_title(session_db, session_id) or title
+        _notify_title(title_callback, shown, "derived", "Auto-title fallback", display_title=shown, fallback=True)
+    if delay is None:
+        return
+
+    def retry_later() -> None:
+        time.sleep(delay)
+        with _FAILED_TITLES_LOCK:
+            state.pending = False
+            state.retries_started += 1
+        logger.info("Retrying failed title: session=%s attempt=%d", session_id, state.retries_started)
+        auto_title_session(session_db, session_id, user_message, later_retry=True, **retry_kwargs)
+
+    from agent.memory_provider import spawn_context_thread
+    # Not an upgrade thread: shutdown and tests join those, and this one sleeps for minutes.
+    spawn_context_thread(retry_later, name="auto-title-later").start()
+
+
 @_title_session_boundary
 def auto_title_session(  # health: allow CC -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
     session_db,
@@ -1270,6 +1359,7 @@ def auto_title_session(  # health: allow CC -- carried verbatim from the v0.23.5
     conversation_history: Optional[list] = None,
     title_style: str = "noun",
     persistence=None,
+    later_retry: bool = False,
 ) -> None:
     """Generate and store the model title (daemon-thread target); skips sessions already carrying an
     ``llm``/``user`` title (a ``derived`` one is expected — upgrading it is the point). Never lets an
@@ -1311,7 +1401,8 @@ def auto_title_session(  # health: allow CC -- carried verbatim from the v0.23.5
         # Later user turns can still supply a usable literal subject without more I/O.
         hold_until_reply = _hold_until_reply_enabled()
         user_turns = _real_user_turns(conversation_history)
-        fallback_only = hold_until_reply and user_turns > 3 and not _session_is_untitled(session_db, session_id, persistence=persistence)
+        fallback_only = (hold_until_reply and user_turns > 3 and not later_retry
+                         and not _session_is_untitled(session_db, session_id, persistence=persistence))
         if fallback_only:
             title = ""
         else:
@@ -1325,6 +1416,7 @@ def auto_title_session(  # health: allow CC -- carried verbatim from the v0.23.5
                 runtime_validator=runtime_validator, recent_titles=recent_titles, title_preview=title_preview,
                 link_context=link_context, reply_excerpt=reply_excerpt, **icon_kwargs,
             )
+        model_failed = _every_model_failed(title, fallback_only, runtime_validator)
         if is_incognito(session_id):
             return
         source = "llm"
@@ -1387,6 +1479,13 @@ def auto_title_session(  # health: allow CC -- carried verbatim from the v0.23.5
                 title_callback, persisted, source, "Auto-title", display_title=persisted,
                 icon=(chosen_icon[0] if chosen_icon and source == "llm" else None),
             )
+        _settle_failed_title(
+            session_db, session_id, user_message, title, title_callback,
+            dict(main_runtime=main_runtime, title_callback=title_callback, runtime_validator=runtime_validator,
+                 icon_context=icon_context, title_preview=title_preview,
+                 conversation_history=conversation_history, title_style=title_style),
+            model_failed=model_failed, source=source,
+        )
     except Exception as e:
         # WARNING so operators see it in agent.log; names the likely cause.
         logger.warning("Auto-title failed (harmless; if this started after an update, restart the running Hermes process): %s", e)
