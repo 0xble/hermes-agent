@@ -269,7 +269,7 @@ def test_redirect_composes_pending_guidance_before_persistence(tmp_path, prior_n
     # stubs _persist_session, so drive the real turn and store directly here.
     with (
         patch("agent.steer_delivery.report_steer_delivered") as delivered,
-        patch("model_tools.handle_function_call", side_effect=lambda *a, **k: tool()),
+        patch("tools.calls.handle_function_call", side_effect=lambda *a, **k: tool()),
         patch.object(agent, "_save_trajectory"),
         patch.object(agent, "_cleanup_task_resources"),
     ):
@@ -349,7 +349,7 @@ def test_post_tool_scaffolding_delivers_controls_on_immediate_request_without_re
     with (
         patch.object(vars(agent)["_todo_store"], "format_for_injection", return_value=snapshot),
         patch("agent.turn_tool_round.compress_after_tool_results", side_effect=post_tool_snapshot),
-        patch("model_tools.handle_function_call", side_effect=tool),
+        patch("tools.calls.handle_function_call", side_effect=tool),
         patch.object(agent, "_save_trajectory"),
         patch.object(agent, "_cleanup_task_resources"),
         patch("agent.steer_delivery.report_steer_delivered") as delivered,

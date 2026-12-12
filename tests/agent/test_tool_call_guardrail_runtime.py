@@ -220,7 +220,7 @@ def test_unattended_guardrail_block_returns_to_model_instead_of_false_halt():
     agent.client.chat.completions.create.side_effect = responses
 
     with (
-        patch("model_tools.handle_function_call", return_value=json.dumps({"error": "boom"})) as mock_hfc,
+        patch("tools.calls.handle_function_call", return_value=json.dumps({"error": "boom"})) as mock_hfc,
         patch.object(agent, "_persist_session"),
         patch.object(agent, "_save_trajectory"),
         patch.object(agent, "_cleanup_task_resources"),
@@ -245,7 +245,7 @@ def test_unattended_guardrail_still_hard_stops_dead_endpoint_without_asking_user
     ]
     agent._disable_streaming = True
     with (
-        patch("model_tools.handle_function_call", return_value=json.dumps({"error": "boom"})),
+        patch("tools.calls.handle_function_call", return_value=json.dumps({"error": "boom"})),
         patch.object(agent, "_persist_session"),
         patch.object(agent, "_save_trajectory"),
         patch.object(agent, "_cleanup_task_resources"),
@@ -280,7 +280,7 @@ def test_unattended_streak_halt_can_recover_by_switching_tools():
     agent.client.chat.completions.create.side_effect = responses
 
     with (
-        patch("model_tools.handle_function_call", side_effect=[
+        patch("tools.calls.handle_function_call", side_effect=[
             json.dumps({"stdout": "stable"}),
         ] * 5 + ["recovered contents"]),
         patch.object(agent, "_persist_session"),
@@ -697,7 +697,7 @@ def test_loop_cap_batch_gets_final_answer_from_collected_results(
     agent.stream_delta_callback = deltas.append
     agent._disable_streaming = True
     with (
-        patch("model_tools.handle_function_call", return_value='{"evidence":"collected"}') as dispatch,
+        patch("tools.calls.handle_function_call", return_value='{"evidence":"collected"}') as dispatch,
         patch.object(agent, "_dispatch_delegate_task", return_value='{"evidence":"collected"}') as delegate,
         patch.object(agent, "_persist_session"),
         patch.object(agent, "_save_trajectory"),
@@ -736,7 +736,7 @@ def test_loop_cap_repeated_calls_in_final_completion_never_execute_or_loop(tool_
         _mock_response("", "tool_calls", batch("again")),
     ]
     with (
-        patch("model_tools.handle_function_call", return_value='{"evidence":"collected"}') as dispatch,
+        patch("tools.calls.handle_function_call", return_value='{"evidence":"collected"}') as dispatch,
         patch.object(agent, "_dispatch_delegate_task", return_value='{"evidence":"collected"}') as delegate,
         patch.object(agent, "_persist_session"),
         patch.object(agent, "_save_trajectory"),

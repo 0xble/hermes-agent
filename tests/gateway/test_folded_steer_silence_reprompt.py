@@ -58,7 +58,7 @@ def harness(monkeypatch, tmp_path):
             h.tool_hook()
         return "ok"
 
-    monkeypatch.setattr("model_tools.handle_function_call", tool_result)
+    monkeypatch.setattr("tools.calls.handle_function_call", tool_result)
     adapter = FinalizeCaptureAdapter()
     adapter.deleted = []
 

@@ -1037,7 +1037,7 @@ class TestRpcDispatchIdentity(unittest.TestCase):
         """Nested RPC calls must not share the hook gate's missing-id fallback."""
         from tools.code_execution_rpc import _default_dispatch
 
-        with patch("model_tools.handle_function_call", return_value='{"ok": true}') as handle:
+        with patch("tools.calls.handle_function_call", return_value='{"ok": true}') as handle:
             dispatch = _default_dispatch("task-identity")
             dispatch("read_file", {"path": "a"})
             dispatch("read_file", {"path": "b"})

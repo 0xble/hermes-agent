@@ -790,7 +790,7 @@ class TestPerCellRpcAuthority(unittest.TestCase):
         from tools.code_kernel import CellAuthority
 
         authority = CellAuthority("turn-1")
-        with patch("model_tools.handle_function_call", return_value='{"ok": true}') as handle:
+        with patch("tools.calls.handle_function_call", return_value='{"ok": true}') as handle:
             authority.dispatch("read_file", {"path": "a"})
             authority.dispatch("read_file", {"path": "b"})
         ids = [c.kwargs.get("tool_call_id") for c in handle.call_args_list]

@@ -380,7 +380,7 @@ def test_reserved_route_tool_call_continuation_completes_the_turn(routes):
 
     with _run_locally(agent, routes) as activated, \
             patch('agent.conversation_loop.apply_retry_restarts', new=at_cap), \
-            patch('model_tools.handle_function_call', return_value='{"results": []}') as tool:
+            patch('tools.calls.handle_function_call', return_value='{"results": []}') as tool:
         result = agent.run_conversation('search, then answer at the cap')
     tool.assert_called_once()
     assert result['final_response'] == 'Grok actually answered.'

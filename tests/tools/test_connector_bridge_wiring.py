@@ -100,7 +100,7 @@ def test_direct_local_batch_dispatches_every_entry_in_order(monkeypatch):
                     or kwargs["skip_tool_execution_middleware"])
         return json.dumps({"response": name})
 
-    monkeypatch.setattr(model_tools, "handle_function_call", fake_handle)
+    monkeypatch.setattr("tools.calls.handle_function_call", fake_handle)
     ids = model_tools._CallIds(task_id="task", tool_call_id="parent")
     result = json.loads(model_tools._dispatch_local_batch(
         [{"name": "first_local", "arguments": {"n": 1}},
