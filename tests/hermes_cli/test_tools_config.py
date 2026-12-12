@@ -108,13 +108,24 @@ def test_default_gateway_toolsets_include_reactions(platform):
     )
 
 
-@pytest.mark.parametrize("selection", [None, ["terminal", "file"]])
-def test_native_recovery_keeps_non_checklist_toolsets_on_non_empty_saves(selection):
-    """Feishu's non-checklist tools survive defaults and non-empty selections."""
-    config = {} if selection is None else {"platform_toolsets": {"feishu": selection}}
-    assert {"feishu_doc", "feishu_drive"} <= _get_platform_tools(
-        config, "feishu", include_default_mcp_servers=False,
-    )
+@pytest.mark.parametrize("selection", [None, ["terminal", "file"], []])
+def test_native_recovery_keeps_non_checklist_toolsets_on_non_empty_saves(selection, monkeypatch):
+    """Non-checklist tools survive defaults and non-empty saves, never an empty pin."""
+    from tools.toolsets import TOOLSETS
+
+    # Feishu moved to a catalog plugin. Supply a platform with two native toolsets
+    # so this exercises the static resolver independently of installed plugins.
+    native = {"native_docs": "read_native_doc", "native_drive": "list_native_drive"}
+    for key, tool in native.items():
+        monkeypatch.setitem(TOOLSETS, key, {"tools": [tool], "includes": []})
+    monkeypatch.setitem(TOOLSETS, "hermes-workspace", {"tools": [], "includes": list(native)})
+    config = {} if selection is None else {"platform_toolsets": {"workspace": selection}}
+    enabled = _get_platform_tools(config, "workspace", include_default_mcp_servers=False)
+    if selection == []:
+        assert enabled == set()
+    else:
+        assert set(native) <= enabled
+        assert set(selection or []) <= enabled
 
 
 def test_null_platform_toolsets_fall_back_to_platform_default():
