@@ -408,8 +408,8 @@ def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disa
         logger.warning("Tool search assembly skipped: %s", e)
 
     # A hosted scope runs only its allowlist (the tool_search bridge included): advertising the
-    # rest would only earn refusals.
-    return [tool for tool in filtered_tools if tool_context.hosted_tool_refusal(tool["function"]["name"]) is None]
+    # rest would only earn refusals. Reaction limits apply at dispatch and must not change the shared cache.
+    return [tool for tool in filtered_tools if tool_context.hosted_scope_refusal(tool["function"]["name"]) is None]
 
 
 def get_all_tool_names() -> list[str]:
