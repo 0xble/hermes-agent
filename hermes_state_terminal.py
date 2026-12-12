@@ -32,8 +32,23 @@ def _cut(text, keep):
     # abort settlement, so they encode as '?'. Only the kept prefix is decoded back.
     prefix = text[:keep + 1].encode('utf-8', errors='replace')
     if len(prefix) <= keep:
-        return text
+        # A short string is whole here. Return the replacement-encoded copy so the stored row stays
+        # strictly UTF-8 serializable; it equals the input unless a lone surrogate was present.
+        return prefix.decode('utf-8')
     return prefix[:keep - len(_TRUNCATED)].decode('utf-8', errors='ignore') + _TRUNCATED
+
+
+def _cut_content(message, keep):
+    """Shorten one message's string content. A compaction summary merged into a tail row sits
+    after the row's old content, so shortening keeps the summary tail and trims the old content."""
+    from agent.context_compressor import _MERGED_SUMMARY_DELIMITER, is_compaction_summary_message
+    content = message['content']
+    whole = _cut(content, keep)
+    at = content.find(_MERGED_SUMMARY_DELIMITER)
+    if whole == content or at <= 0 or not is_compaction_summary_message(message):
+        return whole
+    tail = _cut(content[at:], keep // 2)
+    return _cut(content[:at], keep - len(tail.encode('utf-8', errors='replace'))) + tail
 
 
 def cap_result(result, *, content_cap=MESSAGE_CONTENT_CAP, roles=None, reasoning_cap=MESSAGE_CONTENT_CAP):
@@ -60,7 +75,7 @@ def cap_result(result, *, content_cap=MESSAGE_CONTENT_CAP, roles=None, reasoning
         for index, message in enumerate(messages):
             content = message.get('content') if isinstance(message, dict) else None
             if (index != reply and isinstance(content, str) and (roles is None or message.get('role') in roles)
-                    and (short := _cut(content, content_cap)) != content):
+                    and (short := _cut_content(message, content_cap)) != content):
                 message = dict(message, content=short)
                 changed = True
             capped.append(message)
@@ -144,6 +159,11 @@ def _bound_transcript(compact, stored_at):
     inner.pop('_turn_user_row', None)
     messages = list(inner.get('messages') or [])
     pinned = _summary_rows(messages) if inner.get('_compressed') else set()
+    # The closing reply row stores its text by reference (content null), so keeping it is free and a
+    # chained Responses turn still replays the answer the user received.
+    reply = _reply_index(inner)
+    if reply is not None:
+        pinned = pinned | {reply}
     order = [i for i in range(len(messages)) if i not in pinned]
     value = encode_result(dict(compact, result=inner))
     dropped = 0
@@ -157,24 +177,25 @@ def _bound_transcript(compact, stored_at):
         inner = dict(inner, messages=[m for i, m in enumerate(messages) if i in keep], _messages_dropped=dropped)
         value = encode_result(dict(compact, result=inner))
     if _row_bytes(value, stored_at) > RESULT_ROW_CAP:
-        value = _retry_outcome(compact, inner, [messages[i] for i in sorted(pinned)], len(messages))
+        value = encode_result(_retry_outcome(compact, inner, [messages[i] for i in sorted(pinned - {reply})],
+                                             messages[reply] if reply is not None else None, len(messages)))
     return {**value, 'stored_at': stored_at}
 
 
-def _retry_outcome(compact, inner, summary_rows, total):
+def _retry_outcome(compact, inner, summary_rows, reply_row, total):
     """Last resort: every field except the transcript, which recovery and unknown-resolution read
     (cron_result, interrupt_message, error...), plus each compaction summary shortened."""
     from agent.context_compressor import is_compaction_summary_message
     # A tool-role row that carries a summary keeps its text as an assistant row: its calls are gone.
     summary = [{'role': 'assistant' if m['role'] == 'tool' else m['role'],
-                'content': _cut(m['content'], TOOL_CONTENT_FLOOR),
+                'content': _cut_content(m, TOOL_CONTENT_FLOOR),
                 **({'_compressed_summary': True} if m.get('_compressed_summary') else {})}
                for m in summary_rows if isinstance(m.get('content'), str)
                and (m.get('role') in ('user', 'assistant', 'system')
                     or (m.get('role') == 'tool' and is_compaction_summary_message(m)))]
     minimal = {k: v for k, v in inner.items() if k != 'messages'}
-    minimal['messages'] = summary
-    minimal['_messages_dropped'] = total - len(summary)
+    minimal['_messages_dropped'] = total - len(summary) - (reply_row is not None)
+    minimal['messages'] = summary + ([reply_row] if reply_row is not None else [])
     # Keep sibling top-level fields (session_usage...) that settlement recovery republishes.
     return {**{k: v for k, v in compact.items() if k != 'result'}, 'result': minimal}
 

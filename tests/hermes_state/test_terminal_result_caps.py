@@ -88,7 +88,8 @@ def test_a_reply_that_alone_exceeds_the_cap_is_never_truncated():
         {'role': 'user', 'content': 'q'}, {'role': 'assistant', 'content': big}],
         '_messages_are_turn_suffix': True}, 'usage': {}}, user_message='q', stored_at=100.0)
     assert load_result(json.dumps(value))['result']['final_response'] == big
-    assert load_result(json.dumps(value))['result']['messages'] == []
+    # The closing reply row is kept by reference (stored once), so chained history still sees it.
+    assert load_result(json.dumps(value))['result']['messages'] == [{'role': 'assistant', 'content': big}]
 
 
 def _assert_every_tool_has_its_call(messages):
@@ -352,3 +353,36 @@ def test_the_last_resort_row_keeps_session_usage_and_a_tool_row_summary():
     assert value['session_usage'] == {'total': 7}
     assert any(m.get('content') == 'TOOL-ROW-SUMMARY' for m in value['result']['messages'])
     assert not any(m.get('role') == 'tool' for m in value['result']['messages'])
+
+
+def test_a_short_summary_merged_into_an_oversized_carrier_row_keeps_the_summary_text():
+    from agent.context_compressor import _MERGED_SUMMARY_DELIMITER
+    merged = {'role': 'assistant', 'content': 'p' * 100_000 + '\n\n' + _MERGED_SUMMARY_DELIMITER + '\n\nMERGED-SUMMARY-TEXT',
+              '_compressed_summary': True}
+    snapshot = [{'role': 'user', 'content': 'q'}, merged] + _tool_messages(200, 100_000)[1:]
+    value = stored_result(_result(snapshot, _compressed=True, _messages_are_turn_suffix=True),
+                          user_message='q', stored_at=100.0)
+    messages = load_result(json.dumps(value))['result']['messages']
+    assert _row_size(value) <= RESULT_ROW_CAP
+    assert any('MERGED-SUMMARY-TEXT' in m.get('content', '') for m in messages)
+
+
+def test_a_compressed_row_over_the_cap_still_replays_the_closing_reply():
+    from gateway.platforms.api_server import APIServerAdapter
+    summary = {'role': 'assistant', 'content': 'SUMMARY-OF-REWRITTEN-PREFIX', '_compressed_summary': True}
+    snapshot = [{'role': 'user', 'content': 'q'}, summary] + _tool_messages(200, 100_000)[1:]
+    row = _result(snapshot, _compressed=True, _messages_are_turn_suffix=True,
+                  cron_result=[True, 'o', 'a' * 140_000, None], cron_job_flags={'pad': 'b' * 140_000})
+    value = stored_result(row, user_message='q', stored_at=100.0)
+    decoded = load_result(json.dumps(value))
+    history = APIServerAdapter._build_response_conversation_history([], 'q', decoded['result'], REPLY)
+    assert history[-1] == {'role': 'assistant', 'content': REPLY}
+    assert any(m.get('content') == 'SUMMARY-OF-REWRITTEN-PREFIX' for m in history)
+
+
+def test_a_short_lone_surrogate_in_tool_output_is_serializable():
+    messages = _tool_messages(2, 50)
+    messages[2]['content'] = 'a\udc80b'
+    value = stored_result(_result(messages, _messages_are_turn_suffix=True), user_message='q', stored_at=100.0)
+    json.dumps(value, ensure_ascii=False).encode('utf-8')
+    assert value['result']['messages'][2]['content'] == 'a?b'
