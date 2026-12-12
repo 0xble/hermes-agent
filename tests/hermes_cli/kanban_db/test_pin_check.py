@@ -61,9 +61,12 @@ def _closed_port() -> int:
 
 
 def _write_config(home: Path, port: int, extra: str = "") -> None:
-    (home / "config.yaml").write_text(
-        "model:\n  default: m-good\n  provider: fake\n"
-        f"providers:\n  fake:\n    base_url: http://127.0.0.1:{port}/v1\n    api_mode: chat_completions\n{extra}")
+    text = ("model:\n  default: m-good\n  provider: fake\n"
+            f"providers:\n  fake:\n    base_url: http://127.0.0.1:{port}/v1\n    api_mode: chat_completions\n{extra}")
+    (home / "config.yaml").write_text(text)
+    assignee_home = home / "profiles" / "a"  # the assignee most cards here use is a live profile
+    if assignee_home.is_dir():
+        (assignee_home / "config.yaml").write_text(text)
 
 
 @pytest.fixture
@@ -72,6 +75,7 @@ def board(tmp_path, monkeypatch, listing_port):
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    (home / "profiles" / "a").mkdir(parents=True)
     _write_config(home, listing_port)
     kb.init_db()
     return home
@@ -349,9 +353,8 @@ def test_a_removed_alias_pin_is_stale_and_a_defined_one_is_not(board, conn):
     kept = kb.create_task(conn, title="kept", assignee="a")
     _force_pin(conn, gone, "@gone")
     _force_pin(conn, kept, "@opus")
-    (board / "config.yaml").write_text(
-        (board / "config.yaml").read_text()
-        + "model_aliases:\n  opus:\n    model: m-good\n    provider: fake\n")
+    mine = board / "profiles" / "a" / "config.yaml"
+    mine.write_text(mine.read_text() + "model_aliases:\n  opus:\n    model: m-good\n    provider: fake\n")
     report = kpc.sweep(conn, post=False)
     assert [p.task_id for p in report.stale] == [gone]
     assert "gone" in report.stale[0].detail
@@ -477,3 +480,108 @@ def test_a_slow_config_read_never_delays_the_dispatch_hook(conn, monkeypatch):
     kpc.maybe_sweep(conn)
     assert time.monotonic() - began < 2
     release.set()
+
+
+# ── review rework 3: the route the worker launch takes ──────────────────────────────────────────
+
+def _alias_profile(board, name: str, port: int, alias: str = "opus") -> Path:
+    home = board / "profiles" / name
+    home.mkdir(parents=True, exist_ok=True)
+    _write_config(home, port, f"model_aliases:\n  {alias}:\n    model: p-only\n    provider: fake\n")
+    return home
+
+
+def test_an_alias_only_the_assignee_defines_is_stored_as_an_alias(board, conn, profile_port):
+    _alias_profile(board, "other", profile_port)
+    bare = kb.create_task(conn, title="bare", assignee="other", model_override="opus")
+    marked = kb.create_task(conn, title="marked", assignee="other", model_override="@opus")
+    assert kb.get_task(conn, bare).model_override == "@opus"
+    assert kb.get_task(conn, marked).model_override == "@opus"
+    tid = kb.create_task(conn, title="later", assignee="other")
+    assert kb.set_model_override(conn, tid, "opus", reason="why")
+    assert kb.get_task(conn, tid).model_override == "@opus"
+
+
+def test_the_callers_own_alias_does_not_rename_a_pin_for_another_assignee(board, conn, profile_port):
+    (board / "config.yaml").write_text(
+        (board / "config.yaml").read_text() + "model_aliases:\n  shadow:\n    model: m-good\n    provider: fake\n")
+    _write_config(board / "profiles" / "a", profile_port)  # the assignee serves only p-only
+    tid = kb.create_task(conn, title="pin", assignee="a")
+    with pytest.raises(ValueError, match="shadow"):
+        kb.set_model_override(conn, tid, "shadow", reason="why")
+    assert kb.get_task(conn, tid).model_override is None
+
+
+def test_a_create_retry_with_an_alias_the_caller_lacks_returns_the_card(board, conn):
+    first = kb.create_task(conn, title="pinned", assignee="a", idempotency_key="k-alias")
+    again = kb.create_task(conn, title="pinned", assignee="a", model_override="@gone", idempotency_key="k-alias")
+    assert again == first
+
+
+def test_an_assignee_without_a_profile_is_not_checked_against_the_callers_catalog(conn):
+    tid = kb.create_task(conn, title="pin", assignee="nobody-home", model_override="ghost-model",
+                         provider_override="fake")
+    warning = _events(conn, tid, "model_override_set") or _events(conn, tid, "created")
+    assert "nobody-home" in json.dumps(warning)
+    assert kb.get_task(conn, tid).model_override == "ghost-model"
+
+
+def test_a_bare_pin_is_checked_on_the_profiles_own_provider(conn, monkeypatch):
+    """A worker given a raw pin keeps the profile's provider, so the check must not hop elsewhere."""
+    from hermes_cli import model_switch
+
+    seen = {}
+
+    def spy(raw, current_provider, *args, **kwargs):
+        seen.update(explicit=kwargs.get("explicit_provider"), current=current_provider)
+        return ModelSwitchResult(success=True, new_model=raw, target_provider=current_provider)
+
+    monkeypatch.setattr(model_switch, "switch_model", spy)
+    tid = kb.create_task(conn, title="pin", assignee="a")
+    assert kb.set_model_override(conn, tid, "m-other", reason="why")
+    assert seen == {"explicit": "fake", "current": "fake"}
+
+
+def test_a_reassignment_during_the_check_is_rechecked_under_the_new_assignee(board, conn, monkeypatch):
+    other = board / "profiles" / "other"
+    other.mkdir()
+    _write_config(other, 1)
+    tid = kb.create_task(conn, title="pin", assignee="a")
+    checked, real = [], kb._check_model_pin
+
+    def moving(model, provider, assignee):
+        checked.append(assignee)
+        if len(checked) == 1:
+            conn.execute("UPDATE tasks SET assignee = 'other' WHERE id = ?", (tid,))
+            conn.commit()
+        return real(model, provider, assignee)
+
+    monkeypatch.setattr(kb, "_check_model_pin", moving)
+    assert kb.set_model_override(conn, tid, "m-good", provider="fake", reason="why")
+    assert checked == ["a", "other"]
+
+
+def test_the_profile_scoped_switch_runs_under_one_lock(conn, monkeypatch):
+    """The model-switch alias table is one process-global: two profiles' checks must not interleave."""
+    from hermes_cli import kanban_pin_check as kpc, model_switch
+
+    held = []
+
+    def probe(raw, current_provider, *args, **kwargs):
+        held.append(kpc._switch_lock.locked())
+        return ModelSwitchResult(success=True, new_model=raw, target_provider=current_provider)
+
+    monkeypatch.setattr(model_switch, "switch_model", probe)
+    assert kpc.resolve_pin("m-good", "fake", assignee="a").status == "ok"
+    assert held == [True]
+
+
+def test_a_sweep_thread_that_cannot_start_leaves_the_hook_usable(conn, monkeypatch):
+    from hermes_cli import kanban_pin_check as kpc
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(kpc, "spawn_context_thread", refuse)
+    kpc.maybe_sweep(conn)  # advisory: never breaks dispatch
+    assert not kpc._running
