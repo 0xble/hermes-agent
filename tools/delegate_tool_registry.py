@@ -408,8 +408,9 @@ def _owns_durable_delegation(record: dict[str, Any], parent_agent: Any) -> bool:
 # the interrupted work is not safe to resume automatically.
 _RESUME_REFUSALS = {
     "no_such_delegation": (
-        "No durable record remains for delegation '{sid}'. It may have been pruned after retention; "
-        "check the transcript paths in the completion message before dispatching replacement work."
+        "No durable record remains for delegation '{sid}', and no live subagent was resumed from it. Run "
+        "delegate_task(action='list') to see what is running or waiting to resume, and check the transcript paths in "
+        "the completion message, before dispatching replacement work: the work may be running under a newer id."
     ),
     "not_interrupted": (
         "Delegation '{sid}' is not an interrupted single-task delegation awaiting recovery (it is "
@@ -426,6 +427,11 @@ _RESUME_REFUSALS = {
     "stateless_origin": (
         "Delegation '{sid}' was dispatched from a stateless origin (cron or a one-shot run) with no "
         "conversation to own a recovery. Re-run it from a session that can receive the result."
+    ),
+    "automatic_resume_pending": (
+        "Delegation '{sid}' stopped with a promised automatic resume, so Hermes owns its recovery: it continues the "
+        "child under a new id, or reports one failure for it that you can act on. Do not re-dispatch it from this id; "
+        "use delegate_task(action='list') to watch it."
     ),
     "already_claimed": (
         "Delegation '{sid}' has already been claimed for recovery once. Recovery is one-shot per "
@@ -453,6 +459,8 @@ def _handle_resume_action(subagent_id: Optional[str], parent_agent: Any) -> str:
             "action='resume' requires subagent_id set to the delegation_id of the interrupted "
             "background delegation (it appears in its completion message)."
         )
+    from tools.delegate_tool_auto_resume import successors_of
+    successors = successors_of(parent_agent, sid)
     from tools.delegation_resume import RETRY_PENDING_STATES, claim_retry_dispatch, retry_status
     retry = retry_status(sid)
     if retry is not None and retry["retry_state"] in RETRY_PENDING_STATES + ("dispatched", "reported"):
@@ -466,8 +474,9 @@ def _handle_resume_action(subagent_id: Optional[str], parent_agent: Any) -> str:
             state = (record or retry)["retry_state"]
             detail = {"dispatched": f"already re-dispatched as {(record or retry)['retry_replacement']}",
                       "dispatching": "another resume claim is in flight"}.get(state, f"retry state is '{state}'")
-            return tool_error(f"Delegation '{sid}' is not awaiting a retry: {detail}. Do not spawn a duplicate.")
-        return json.dumps({
+            return tool_error(f"Delegation '{sid}' is not awaiting a retry: {detail}. Do not spawn a duplicate.",
+                              **({"resumed_children": _resumed_children(successors)} if successors else {}))
+        payload = {
             "action": "resume", "delegation_id": sid, "status": "retry_claimed",
             "attempt": record["retry_attempt"] + 1, "reason": record["retry_reason"],
             "goal": (record.get("task") or {}).get("goal"),
@@ -477,11 +486,15 @@ def _handle_resume_action(subagent_id: Optional[str], parent_agent: Any) -> str:
                      "otherwise call delegate_task with this goal and pass 'recovery_context' verbatim as context. "
                      "That spawn is linked to this retry lineage automatically. If you do not spawn it, Hermes reports "
                      "the task as stopped."),
-        }, ensure_ascii=False)
+        }
+        _add_resumed_children(payload, successors)
+        return json.dumps(payload, ensure_ascii=False)
     record, reason = inspect_resumable(sid)
     if record is not None and not _owns_durable_delegation(record, parent_agent):
         # Ownership is checked BEFORE the claim so a foreign caller cannot burn
         # the one recovery claim belonging to another conversation.
+        if successors:
+            return json.dumps(_successor_resume_payload(sid, successors), ensure_ascii=False)
         return tool_error(
             f"Delegation '{sid}' does not belong to this conversation. Only the session that "
             "dispatched a delegation can recover it."
@@ -491,8 +504,10 @@ def _handle_resume_action(subagent_id: Optional[str], parent_agent: Any) -> str:
     elif reason is None:
         record, reason = claim_resume(sid)
     if reason is not None or record is None:
+        if successors:
+            return json.dumps(_successor_resume_payload(sid, successors), ensure_ascii=False)
         return tool_error(_RESUME_REFUSALS.get(reason or "", _RESUME_REFUSALS["not_interrupted"]).format(sid=sid))
-    return json.dumps({
+    payload = {
         "action": "resume",
         "delegation_id": sid,
         "status": "recovery_claimed",
@@ -507,7 +522,30 @@ def _handle_resume_action(subagent_id: Optional[str], parent_agent: Any) -> str:
             "as the task's context. The replacement subagent must verify current workspace and external state before doing any "
             "new work: the interrupted run may have completed side effects it never reported."
         ),
-    }, ensure_ascii=False)
+    }
+    _add_resumed_children(payload, successors)
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def _resumed_children(successors: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{"subagent_id": live["subagent_id"], "status": f"resumed_{live['status']}",
+             "resumed_as": live["delegation_id"], "note": live["note"]} for live in successors]
+
+
+def _add_resumed_children(payload: dict[str, Any], successors: list[dict[str, Any]]) -> None:
+    if successors:
+        payload["resumed_children"] = _resumed_children(successors)
+
+
+def _successor_resume_payload(delegation_id: str, successors: list[dict[str, Any]]) -> dict[str, Any]:
+    children = _resumed_children(successors)
+    if len(children) == 1:
+        child = children[0]
+        return {"action": "resume", "delegation_id": delegation_id, "subagent_id": child["subagent_id"],
+                "status": child["status"], "resumed_as": child["resumed_as"], "note": child["note"]}
+    return {"action": "resume", "delegation_id": delegation_id, "status": "resumed_multiple",
+            "resumed_children": children,
+            "note": f"This shared delegation id now refers to {len(children)} resumed children; each is listed."}
 
 
 def _handle_control_action(action: str, subagent_id: Optional[str], message: Optional[str], parent_agent: Any) -> str:

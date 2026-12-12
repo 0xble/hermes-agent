@@ -132,7 +132,8 @@ def waiting_text(auto: dict[str, Any]) -> str:
 def notice_line(sid: str, auto: dict[str, Any]) -> str:
     """The sentence a mixed unit's notice carries for a child the scheduler will continue."""
     return (f"Subagent {sid} is {waiting_text(auto)}, on its own conversation and worktree. Do not re-dispatch it: "
-            "its result, or one failure if it gives up, will arrive here. To cancel it, call "
+            "its result, or one failure if it gives up, will arrive here under a new delegation id (this one then "
+            "answers for it: action='resume' on it reports the live run). To cancel it, call "
             f"delegate_task(action='stop', subagent_id='{sid}').")
 
 
@@ -650,11 +651,81 @@ def refuse_waiting_duplicates(task_list: list[dict[str, Any]], routes: list[Any]
     return out
 
 
-# Pruning keeps the ledger row a waiting child reports on: a silent unit is 'delivered', the first kind the
-# count cap deletes, and the give-up failure (:func:`_give_up`) is routed through that row.
+# Pruning keeps every ledger row a child still answers to: a waiting child's row (a silent unit is 'delivered', the
+# first kind the count cap deletes, and the give-up failure (:func:`_give_up`) is routed through it), the row of a
+# child whose automatic resume is claimed (the resumed run's own dispatch prunes in that window), and the earlier
+# units of a child whose automatic resume is claimed, running, or owed another attempt (its old ids still resolve
+# to it, :func:`successors_of`, for as long as the scheduler may still continue it).
 KEEP_WAITING_UNITS_SQL = (
     " AND delegation_id NOT IN (SELECT json_extract(record_json, '$.unit_id') FROM resumable_subagents WHERE "
-    f"state IN ('resumable','expired') AND {OWED_SQL} AND json_extract(record_json, '$.unit_id') IS NOT NULL)")
+    f"state IN ('resumable','expired','claimed') AND {OWED_SQL} AND json_extract(record_json, '$.unit_id') IS NOT NULL)"
+    " AND delegation_id NOT IN (SELECT prior.value FROM resumable_subagents, "
+    "json_each(resumable_subagents.record_json, '$.prior_unit_ids') AS prior "
+    f"WHERE resumable_subagents.state IN ('claimed','running') "
+    f"OR (resumable_subagents.state IN ('resumable','expired') AND {OWED_SQL}))")
+
+
+def successors_of(parent_agent: Any, delegation_id: str) -> list[dict[str, Any]]:
+    """Every child that an old delegation or subagent id now names after an automatic resume.
+
+    A batch unit id can belong to several children, so callers must report the whole list instead of selecting one
+    row. Each item has ``subagent_id``, ``delegation_id``, ``status`` and ``note``; status is
+    ``waiting_to_resume``, ``resuming``, ``running`` or ``finished``.
+    """
+    from tools.delegate_tool_registry import _owns_subagent_record
+    from tools.delegate_tool_resumable import _db_path_for, _write as write
+    path = _db_path_for(parent_agent)
+    rows = (write(path, lambda conn: conn.execute(
+        "SELECT subagent_id, state, record_json FROM resumable_subagents WHERE subagent_id=? "
+        "OR json_extract(record_json, '$.unit_id')=? OR json_extract(record_json, '$.delegation_id')=? "
+        "OR EXISTS (SELECT 1 FROM json_each(record_json, '$.prior_unit_ids') WHERE value=?) "
+        "ORDER BY subagent_id",
+        (delegation_id,) * 4).fetchall()) if path is not None else None) or []
+    out = []
+    for sid, state, raw in rows:
+        r = json.loads(raw or "{}")
+        resumed = r.get("run_origin") == "auto"
+        gave_up = bool(r.get("auto_gave_up"))
+        # A give-up that never ran an automatic attempt is a lost child (its failure was reported); one that did run
+        # one has a live run behind its ids, which has stopped.
+        if (gave_up and not resumed) or not _owns_subagent_record(
+                {"ancestor_owner_session_ids": r.get("owners") or ()}, parent_agent):
+            continue
+        live = r.get("unit_id") or r.get("delegation_id") or sid
+        stopped = not (state in ("claimed", "running") or (state == "resumable" and r.get("auto_promised")))
+        if stopped and delegation_id == live and delegation_id not in (r.get("prior_unit_ids") or ()):
+            # The stopped run's own id is the one a failure notice tells the parent to ``action='resume'``: it goes
+            # on to the retry and recovery claims, not to a "do not re-dispatch" answer.
+            continue
+        if gave_up:
+            if state in ("claimed", "running"):
+                continue
+            status, note = "finished", f"Subagent {sid} was resumed automatically as delegation {live} and has stopped. "
+        elif state == "resumable" and r.get("auto_promised"):
+            status, note = "waiting_to_resume", (f"Subagent {sid} is {waiting_text({'at': r.get('next_attempt_at') if r.get('resume_mode') == AUTO_AT else None, 'attempt': int(r.get('auto_attempts') or 0) + 1})}. ")
+        elif state == "claimed" and r.get("auto_claim"):
+            status, note = "resuming", f"Subagent {sid} is being resumed automatically right now. "
+        elif resumed and state == "claimed":  # the parent's own continue holds the claim: never "lost" either
+            status, note = "resuming", f"Subagent {sid} is claimed to continue right now. "
+        elif state == "running" and resumed:
+            status, note = "running", f"Subagent {sid} was resumed automatically as delegation {live} and is running. "
+        elif resumed and state not in ("claimed", "running"):
+            # Every id this row matched (its subagent id, its live unit id and its earlier unit ids) refers to
+            # this child, so none of them may read as lost work once its automatic run has stopped.
+            status, note = "finished", f"Subagent {sid} was resumed automatically as delegation {live} and has stopped. "
+        else:
+            continue
+        out.append({"subagent_id": sid, "delegation_id": live, "status": status,
+                    "note": note + "Do not re-dispatch it: its result arrives on its own"
+                    + (", or use delegate_task(action='list') to watch it." if status != "finished"
+                       else "; if it has not arrived, check delegate_task(action='list').")})
+    return out
+
+
+def resumed_line(sid: str, earlier: list[str], delegation_id: str) -> str:
+    """The sentence a resumed run's completion carries: which earlier ids this delegation now answers for."""
+    return (f"Resumed automatically: subagent {sid} was stopped earlier and Hermes continued it as delegation "
+            f"{delegation_id}. Its earlier id(s) {', '.join(earlier)} now refer to this run.")
 
 
 def waiting_on_resume(entry: dict[str, Any]) -> bool:

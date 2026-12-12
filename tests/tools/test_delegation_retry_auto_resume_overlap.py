@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -41,6 +42,27 @@ def _timeout(**extra):
 
 
 PROMISE = {"at": time.time() + 5, "attempt": 1, "gives_up_at": time.time() + 3600}
+
+
+def _resumable_child(did, sid, *, live=None, state="resumable"):
+    from tools.delegate_tool_resumable import _upsert
+    record = {
+        "subagent_id": sid,
+        "delegation_id": live or did,
+        "unit_id": live or did,
+        "prior_unit_ids": [did] if live else [],
+        "owners": ["sess-owner"],
+        "run_origin": "auto" if live else "spawn",
+        "auto_promised": state == "resumable",
+    }
+    with ad._DB_LOCK, ad._transaction() as conn:
+        _upsert(conn, sid, record, state=state, pinned=True, expires_at=time.time() + 3600)
+
+
+def _resume(did):
+    from tools.delegate_tool_registry import _handle_resume_action
+    parent = SimpleNamespace(session_id="sess-owner", _session_db=None)
+    return json.loads(_handle_resume_action(did, parent))
 
 
 @pytest.mark.parametrize("is_batch", [True, False])
@@ -88,6 +110,78 @@ def test_a_mixed_unit_with_an_unpromised_failure_still_retries():
         body["results"].append({**_timeout(), "task_index": 1, "subagent_id": "sa-1-bbbb2222"})
         conn.execute("UPDATE async_delegations SET result_json=? WHERE delegation_id='deleg_mixed'", (json.dumps(body),))
     assert dr.schedule_retry("deleg_mixed", now=now)["retry_state"] == dr.RETRY_SCHEDULED
+
+
+def test_resume_of_a_mixed_unit_claims_the_unpromised_sibling_before_naming_the_live_child():
+    now = time.time()
+    ad._persist_dispatch({
+        "delegation_id": "deleg_mixed", "goal": "g0", "goals": ["g0", "g1", "g2"], "is_batch": True,
+        "context": "c", "toolsets": None, "role": "leaf", "model": "m",
+        "session_key": "agent:main:telegram:dm:1", "origin_ui_session_id": "", "origin_session_id": "",
+        "parent_session_id": "sess-owner", "dispatched_at": now - 600})
+    results = [{"task_index": 0, "status": "completed", "summary": "done", "subagent_id": "sa-0-done0000"},
+               {**_timeout(auto_resume=PROMISE), "task_index": 1, "subagent_id": "sa-1-aaaa1111"}]
+    with ad._DB_LOCK, ad._transaction() as conn:
+        conn.execute("UPDATE async_delegations SET state='interrupted', completed_at=?, updated_at=?, event_json='{}', "
+                     "result_json=?, delivery_state='delivered' WHERE delegation_id='deleg_mixed'",
+                     (now, now, json.dumps({"results": results, "error": None})))
+    _resumable_child("deleg_mixed", "sa-1-aaaa1111")
+    plan = dr.schedule_retry("deleg_mixed", now=now)
+    assert plan["retry_state"] == dr.RETRY_SCHEDULED, plan
+
+    out = _resume("deleg_mixed")
+
+    assert out["status"] == "retry_claimed", out
+    assert [task["goal"] for task in out["tasks"]] == ["g2"], out
+    assert [child["subagent_id"] for child in out["resumed_children"]] == ["sa-1-aaaa1111"], out
+
+
+def test_resume_of_a_shared_old_unit_lists_every_live_resumed_child():
+    _resumable_child("deleg_shared", "sa-0-aaaa1111", live="deleg_live_0", state="running")
+    _resumable_child("deleg_shared", "sa-1-bbbb2222", live="deleg_live_1", state="running")
+
+    out = _resume("deleg_shared")
+
+    assert out["status"] == "resumed_multiple", out
+    assert [(child["subagent_id"], child["resumed_as"]) for child in out["resumed_children"]] == [
+        ("sa-0-aaaa1111", "deleg_live_0"),
+        ("sa-1-bbbb2222", "deleg_live_1"),
+    ]
+
+
+def _restart_interrupted_unit(did, *, is_batch):
+    """A gateway restart stopped the unit's one child with a promised automatic resume."""
+    now = _failed_unit(did, _timeout(status="interrupted", failure_reason="interrupted", auto_resume=PROMISE),
+                       is_batch=is_batch)
+    with ad._DB_LOCK, ad._transaction() as conn:
+        conn.execute("UPDATE async_delegations SET state='interrupted' WHERE delegation_id=?", (did,))
+    assert dr.schedule_retry(did, now=now) is None
+    assert dr.retry_status(did)["retry_state"] == dr.RETRY_NONE
+
+
+@pytest.mark.parametrize("is_batch", [True, False])
+@pytest.mark.parametrize(("child_state", "status"), [("running", "resumed_running"), ("claimed", "resumed_resuming")])
+def test_resume_of_a_restart_interrupted_unit_names_its_auto_resumed_child_and_keeps_the_claim(
+        is_batch, child_state, status):
+    _restart_interrupted_unit("deleg_restart", is_batch=is_batch)
+    _resumable_child("deleg_restart", "sa-0-aaaa1111", live="deleg_live", state=child_state)
+
+    out = _resume("deleg_restart")
+
+    assert out["status"] == status, out
+    assert out["resumed_as"] == "deleg_live", out
+    record, _ = dr.inspect_resumable("deleg_restart")
+    assert record["resume_attempts"] == 0, record
+
+
+def test_resume_of_a_restart_interrupted_unit_without_its_child_record_refuses_a_recovery_brief():
+    _restart_interrupted_unit("deleg_restart", is_batch=True)
+
+    out = _resume("deleg_restart")
+
+    assert "automatic resume" in out["error"], out
+    record, reason = dr.inspect_resumable("deleg_restart")
+    assert (reason, record["resume_attempts"]) == (dr.INELIGIBLE_AUTO_RESUME, 0), record
 
 
 def _two_goal_unit(did, second, *, state="error"):

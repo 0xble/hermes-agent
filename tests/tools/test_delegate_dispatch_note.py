@@ -24,4 +24,5 @@ def test_background_payload_tells_parent_to_arm_a_check_in_for_a_waiting_user(co
     )
     note = _dispatched_payload(batch, [(batch, "call-id")])["note"]
     assert "Nothing wakes you before the work ends" in note
-    assert "give a check-in time" in note and "one-shot cron job" in note
+    assert "silent one-shot check about 15 min out" in note and "cron job" in note
+    assert "Do not tell the user a check-in time" in note and "give a check-in time" not in note
