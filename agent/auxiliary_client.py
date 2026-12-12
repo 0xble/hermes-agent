@@ -1507,7 +1507,11 @@ class _CodexCompletionsAdapter:
             tool_calls=tool_calls_raw or None,
         )
         choice = SimpleNamespace(index=0, message=message, finish_reason=finish_reason)
-        return SimpleNamespace(choices=[choice], model=model, usage=usage)
+        # Pricing reads the SERVED tier from the response, not the requested one.
+        return SimpleNamespace(
+            choices=[choice], model=model, usage=usage,
+            service_tier=getattr(final, "service_tier", None),
+        )
 
 
 class _ChatShim:

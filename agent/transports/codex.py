@@ -792,7 +792,10 @@ class ResponsesApiTransport(ProviderTransport):
         from agent.model_metadata import strip_codex_context_variant_suffix as _strip_ctx_variant
         request_overrides = params.get("request_overrides") or {}
         # An override may rewrite the wire model; reasoning limits and provenance follow what goes out.
-        wire_model = _strip_ctx_variant(request_overrides.get("model", model))
+        # The SDK merges ``extra_body`` after typed fields, so its ``model`` is what actually goes out.
+        _override_extra = request_overrides.get("extra_body")
+        _extra_model = _override_extra.get("model") if isinstance(_override_extra, dict) else None
+        wire_model = _strip_ctx_variant(_extra_model or request_overrides.get("model", model))
 
         reasoning_effort, reasoning_enabled = _resolve_reasoning(wire_model, params)
         response_tools, self._last_wire_aliases = _alias_wire_tools(
@@ -849,6 +852,11 @@ class ResponsesApiTransport(ProviderTransport):
         if request_overrides:
             kwargs.update(request_overrides)
             kwargs["model"] = wire_model
+            # Copy before mutating: these dicts are shared with the caller's configured overrides.
+            if isinstance(kwargs.get("reasoning"), dict):
+                kwargs["reasoning"] = dict(kwargs["reasoning"])
+            if isinstance(kwargs.get("extra_body"), dict) and "model" in kwargs["extra_body"]:
+                kwargs["extra_body"] = {k: v for k, v in kwargs["extra_body"].items() if k != "model"}
 
         apply_developer_instructions_if_needed(
             kwargs, wire_model, is_xai_responses=is_xai_responses,

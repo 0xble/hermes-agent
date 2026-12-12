@@ -433,3 +433,48 @@ def test_gpt62_official_residency_hosts_get_standard_sanitization():
     )
 
     assert "temperature" not in kwargs
+
+
+def test_gpt62_extra_body_model_decides_wire_model_and_is_not_duplicated():
+    kwargs = _astra_override_kwargs(
+        model="gpt-6-sol",
+        request_overrides={"extra_body": {"model": "gpt-6.2-sol", "temperature": 0.5}},
+    )
+
+    assert kwargs["model"] == "gpt-6.2-sol"
+    assert "model" not in kwargs["extra_body"]
+    assert "temperature" not in kwargs["extra_body"]
+
+
+def test_gpt62_sanitizer_does_not_mutate_callers_reasoning_override():
+    overrides = {"reasoning": {"effort": "none"}}
+    kwargs = _astra_override_kwargs(request_overrides=overrides)
+
+    assert kwargs["reasoning"]["effort"] != "none"
+    assert overrides == {"reasoning": {"effort": "none"}}
+
+
+def test_codex_auxiliary_response_carries_served_service_tier_into_accounting():
+    from agent.auxiliary_client import _CodexCompletionsAdapter
+    from agent.usage_pricing import normalize_usage, with_served_service_tier
+
+    final = SimpleNamespace(
+        output=[SimpleNamespace(
+            type="message", role="assistant", status="completed",
+            content=[SimpleNamespace(type="output_text", text="ok")],
+        )],
+        usage=SimpleNamespace(input_tokens=1, output_tokens=1, total_tokens=2),
+        status="completed", service_tier="default",
+    )
+    client = SimpleNamespace(
+        responses=SimpleNamespace(create=lambda **kw: final),
+        base_url="https://api.openai.com/v1",
+        _hermes_aux_effective_provider="openai-api",
+    )
+    response = _CodexCompletionsAdapter(client, "gpt-6.2-sol").create(
+        messages=[{"role": "user", "content": "Hi"}], extra_body={"service_tier": "ultrafast"},
+    )
+
+    assert response.service_tier == "default"
+    usage = with_served_service_tier(normalize_usage(response.usage, provider="openai"), response)
+    assert usage.raw_usage["service_tier"] == "default"
