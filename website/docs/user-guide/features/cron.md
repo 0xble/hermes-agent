@@ -1112,7 +1112,7 @@ Semantics:
 
 - Script stdout (trimmed) is saved locally by default. Direct chat delivery is verbatim and requires a per-job `--user-delivery-reason` on create or edit. This also applies to a separate `--failure-deliver` chat target. Failures follow the ordinary route if no override is set.
 - **Empty stdout → silent tick**, no delivery. This is the watchdog pattern: "only say something when something is wrong".
-- Non-zero exit or timeout → an error alert is delivered, so a broken watchdog can't fail silently.
+- Non-zero exit or timeout → a failure notice goes to the failure route (`--failure-deliver`, else `--deliver`). With the `local` default it is saved and recorded as a failed run, so a broken watchdog can't fail silently.
 - `{"wakeAgent": false}` on the last line → silent tick (same gate LLM jobs use).
 - No tokens, no model, no provider fallback — the job never touches the inference layer.
 
