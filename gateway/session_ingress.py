@@ -614,6 +614,8 @@ async def execute_admission(authority, ref, row):
     # The claim's generation is part of it: a claim a shutdown requeued unrun
     # (``requeue_unstarted_claim``) runs again under the next generation, not as a duplicate.
     event._outbox_admission_id = f"admission:{row['admission_id']}:{row['generation']}"
+    from gateway.session_automation_retry import claim_exhaustion_state
+    await claim_exhaustion_state(authority, row, event)
     # The claim passed the admission gate, which refuses once a drain begins: a wake claimed here was
     # receipted before any drain and is never re-sent, so a drain starting now runs it rather than
     # answering it with the drain notice and settling it completed unrun (#138123, authority route).

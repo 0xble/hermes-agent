@@ -65,6 +65,14 @@ here; move a section into a behavior-specific unit when that unit starts owning 
   and the turn still settles with its response. A settled admission is never claimed again, so its
   leftover clock is inert, and the next automation settle sweeps every clock whose admission is no
   longer queued, started or steered.
+- Fork patch identity: `provider-exhausted-automation-retry`. A failed provider call counts as an
+  API call, so a turn that ended on rate-limit, billing or overload exhaustion fell outside the
+  `api_calls == 0` proof and was never re-offered. The same FIFO requeues it once, after a
+  cooldown floored at the provider's reset, when its own messages hold only the input and the
+  failed-turn boundary. The input is archived so the replay writes it once, a Stop still settles
+  the claim `interrupted`, and a second exhaustion settles failed with a recovery note. A turn that ran a
+  tool is never replayed and settles with a recovery note naming the automation.
+- **Contract tests:** `tests/gateway/test_provider_exhausted_automation.py::test_the_226344_receipt_is_requeued_with_backoff_then_delivered_once`, `tests/gateway/test_provider_exhausted_automation.py::test_a_failed_turn_that_ran_tools_is_not_requeued_and_leaves_a_recovery_note`.
 - Source: `gateway/session_automation_retry.py`, `gateway/session_authority.py`,
   `gateway/session_ingress.py`, `gateway/session_automation.py`, `gateway/run_turn.py`,
   `gateway/run_turn_runner.py`.

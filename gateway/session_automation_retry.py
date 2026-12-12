@@ -17,6 +17,10 @@ from hermes_state_runtime import RuntimeStoreError, _admission, _epoch
 
 _PREFIX = 'automation_refusal:'
 _WRITE_RETRY_MIN_S, _WRITE_RETRY_MAX_S = 0.25, 5.0
+# A turn that ended on provider exhaustion before any tool ran is re-offered ONCE, after a cooldown
+# floored at the provider's own reset (capped). A second exhaustion settles it with a recovery note.
+_EXHAUSTION_REASONS = frozenset({'rate_limit', 'upstream_rate_limit', 'billing', 'overloaded'})
+_EXHAUSTION_COOLDOWN_S, _EXHAUSTION_RESET_CAP_S = 60.0, 1800.0
 
 
 def held_runtime_refusal(event, result):
@@ -35,7 +39,8 @@ async def defer_claimed_refusal(authority, ref, row, result):
     from gateway.session_runtime_workers import tracked_write
     runtime_refusal = isinstance(result, dict) and result.get('pre_execution_runtime_refusal')
     unseen = _unseen_delegation_result(row, result)
-    if not (runtime_refusal or unseen):
+    exhausted = await _exhausted_not_yet_re_offered(authority, row, result)
+    if not (runtime_refusal or unseen or exhausted):
         # A claim does not prove execution. Keep the attempt count until the executor
         # succeeds, so repeated refusals grow the same admission's backoff.
         try:
@@ -51,7 +56,7 @@ async def defer_claimed_refusal(authority, ref, row, result):
         return
     if runtime_refusal and (result.get('api_calls') or result.get('tools') or result.get('messages')):
         raise AssertionError('only a proven pre-execution refusal may requeue an admission')
-    if not await _commit_refusal(authority, ref, row):
+    if not await _commit_refusal(authority, ref, row, result if exhausted else None):
         # A Stop this claim accepted ends the work: it settles interrupted, never retried later
         # when the model or credentials recover.
         result.pop('failed', None)
@@ -59,7 +64,90 @@ async def defer_claimed_refusal(authority, ref, row, result):
         return
     if unseen:
         logging.getLogger(__name__).info('Requeued unseen delegation completion admission=%s', row['admission_id'])
+    if exhausted:
+        logging.getLogger(__name__).info(
+            'Requeued provider-exhausted automation turn admission=%s reason=%s',
+            row['admission_id'], result.get('failure_reason'))
     raise AutomationRuntimeDeferred()
+
+
+async def _exhausted_not_yet_re_offered(authority, row, result):
+    if not (is_automation(row) and provider_exhausted_unexecuted(result)):
+        return False  # a human or API turn is never silently run again
+    state = await asyncio.to_thread(retry_state, authority.db, row['admission_id'])
+    return not state.get('exhausted')
+
+
+def exhausted_re_offer(event, result) -> bool | None:
+    """The post-turn hook's answer for a provider-exhausted automation turn: True while the durable
+    FIFO still holds the claim's one re-offer, False when it will not re-offer (the re-offer is
+    spent, or the turn ran tools and is never replayed), so the hook neither copies the event nor
+    waits on nothing. None when this is not an automation FIFO claim or not an exhaustion.
+
+    Reads the claim-time snapshot (``claim_exhaustion_state``), not the live clock: the hook can run
+    before or after ``defer_claimed_refusal`` has rewritten or cleared it."""
+    spent = getattr(event, '_exhausted_reoffer_spent', None)
+    if spent is None or not (isinstance(result, dict) and result.get('failed')
+                             and result.get('failure_reason') in _EXHAUSTION_REASONS):
+        return None
+    return not spent and provider_exhausted_unexecuted(result)
+
+
+async def claim_exhaustion_state(authority, row, event):
+    """Stamp an automation claim with whether its one exhaustion re-offer is already spent."""
+    if is_automation(row):
+        state = await asyncio.to_thread(retry_state, authority.db, row['admission_id'])
+        event._exhausted_reoffer_spent = bool(state.get('exhausted'))
+
+
+def provider_exhausted_unexecuted(result: object) -> bool:
+    """A failed turn that hit rate-limit/credit exhaustion and ran no tool: safe to run again.
+
+    A failed provider call still counts as an API call, so ``api_calls`` proves nothing here. The
+    proof is the turn's own messages: only its input and the failed-turn boundary, never an assistant
+    reply, a tool call or a tool row. A turn that ran tools is never replayed (its effects may have
+    landed); settlement leaves a recovery note for it instead (``exhausted_automation_notice``).
+    """
+    if not isinstance(result, dict) or not result.get('failed') or result.get('interrupted'):
+        return False
+    if result.get('failure_reason') not in _EXHAUSTION_REASONS:
+        return False
+    return _only_input_and_failure_boundary(result)
+
+
+def _only_input_and_failure_boundary(result: dict) -> bool:
+    from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
+    if result.get('_compressed') or result.get('compacted_in_place') or result.get('partial'):
+        return False
+    messages = result.get('messages')
+    if not isinstance(messages, list):
+        return False
+    if not result.get('_messages_are_turn_suffix'):
+        offset = result.get('history_offset') or 0
+        if type(offset) is not int or not 0 <= offset <= len(messages):
+            return False
+        messages = messages[offset:]
+    for message in messages:
+        if not isinstance(message, dict):
+            return False
+        role = message.get('role')
+        if role == 'user':
+            continue
+        if not (role == 'assistant' and message.get('display_kind') == FAILED_TURN_DISPLAY_KIND
+                and not message.get('tool_calls')):
+            return False
+    return True
+
+
+def exhausted_automation_notice(result: object, row) -> str | None:
+    """The transcript notice for an unattended turn settled ``failed`` on provider exhaustion that
+    will not be re-offered (it ran tools, or its one re-offer also hit the limit), else None."""
+    if not (isinstance(result, dict) and result.get('failed')
+            and result.get('failure_reason') in _EXHAUSTION_REASONS and is_automation(row)):
+        return None
+    from agent.turn_failure_copy import automation_provider_exhausted_notice
+    from gateway.session_unattended_unknown import automation_name
+    return automation_provider_exhausted_notice(automation_name(row))
 
 
 def _unseen_delegation_result(row, result):
@@ -108,7 +196,7 @@ def _turn_unexecuted(result: dict) -> bool:
                for m in messages[offset:])
 
 
-async def _commit_refusal(authority, ref, row):
+async def _commit_refusal(authority, ref, row, exhausted=None):
     """``_record_refusal`` through transient storage failure. The input never executed, so a held
     writer or full disk must not settle it ``failed``: retry in place like the drain's claim. A
     write can commit before reporting failure, so a retry first recognizes its own requeue instead
@@ -119,7 +207,7 @@ async def _commit_refusal(authority, ref, row):
     while True:
         try:
             return await tracked_write(authority, lambda retried=retried: _record_refusal(
-                authority, ref, row, retried=retried))
+                authority, ref, row, retried=retried, exhausted=exhausted))
         except (OSError, sqlite3.OperationalError) as exc:
             if authority._drain_stopping(ref, authority.sessions.get(ref.session_id)):
                 raise AutomationRuntimeDeferred() from exc
@@ -160,7 +248,7 @@ class AutomationRuntimeDeferred(Exception):
     claim for recovery to fence), not an executed or unknown turn."""
 
 
-def _record_refusal(authority, ref, row, *, retried=False):
+def _record_refusal(authority, ref, row, *, retried=False, exhausted=None):
     """Requeue the refused claim with its next backoff: True. False, writing only the cleared
     retry clock, when a Stop was accepted for the claim; it is checked inside the write, so a Stop
     that lands while the write waits for the writer lock is honored too. ``retried``: an earlier
@@ -180,13 +268,32 @@ def _record_refusal(authority, ref, row, *, retried=False):
         conn.execute("UPDATE session_admissions SET status='queued',owner_epoch=NULL,generation=NULL "
                      "WHERE admission_id=?", (row['admission_id'],))
         old = conn.execute('SELECT value FROM state_meta WHERE key=?', (_PREFIX + row['admission_id'],)).fetchone()
-        attempt = min(4, int(json.loads(old[0]).get('attempt', 0)) + 1) if old else 1
-        state = {'attempt': attempt, 'due_at': time.time() + min(60.0, 10.0 * 2 ** (attempt - 1))}
+        prior = json.loads(old[0]) if old else {}
+        now = time.time()
+        if exhausted is None:
+            attempt = min(4, int(prior.get('attempt', 0)) + 1) if old else 1
+            state = {'attempt': attempt, 'due_at': now + min(60.0, 10.0 * 2 ** (attempt - 1))}
+            if prior.get('exhausted'):
+                state['exhausted'] = True
+        else:
+            from hermes_state_runtime import _archive_unstarted_turn
+            state = {'attempt': int(prior.get('attempt', 0)) + 1, 'exhausted': True,
+                     'due_at': now + _exhaustion_cooldown(exhausted.get('failure_resets_at'), now)}
+            if type(row.get('transcript_mark')) is int:
+                _archive_unstarted_turn(authority.db, conn, row['target_session_id'], row['transcript_mark'])
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
                      'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                      (_PREFIX + row['admission_id'], json.dumps(state)))
         return True
     return authority.db._execute_write(write)
+
+
+def _exhaustion_cooldown(resets_at, now):
+    """The fixed cooldown, floored at the provider's reported reset (capped)."""
+    delay = _EXHAUSTION_COOLDOWN_S
+    if isinstance(resets_at, (int, float)) and not isinstance(resets_at, bool):
+        delay = max(delay, min(resets_at - now, _EXHAUSTION_RESET_CAP_S))
+    return delay
 
 
 # Clocks no claim can read again: their admission settled (or is gone). A row back in the FIFO
