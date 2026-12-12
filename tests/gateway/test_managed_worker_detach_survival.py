@@ -157,12 +157,14 @@ def test_an_orphaned_prompt_that_settles_is_scrubbed_from_the_buffer():
 class _FakeChannel:
     def __init__(self):
         self.attachments, self.epoch, self.reattaches = 0, None, 0
+        self.reattached_at = None
 
     def await_reattach(self, seen):
         self.reattaches += 1
         if self.reattaches > 1:
             return False
         self.attachments, self.epoch = seen + 1, 2
+        self.reattached_at = time.monotonic()
         return True
 
 
@@ -229,3 +231,93 @@ def test_the_pre_spawn_gates_never_settle_a_resumed_claim(monkeypatch, with_resu
         authority, SimpleNamespace(session_id='s'), row, SimpleNamespace(cwd='/nope-hmw')))
     assert (result == 'reattached') is with_resume
     assert ('a1' in authority.pending_results) is not with_resume
+
+
+class _ServingChannel(_FakeChannel):
+    """A worker that reattached on an earlier call: the new owner's attachment is already counted."""
+
+    def __init__(self):
+        super().__init__()
+        self.attachments, self.epoch, self.reattached_at = 1, 2, time.monotonic()
+
+    def await_reattach(self, seen):
+        self.reattaches += 1
+        return False  # no NEW attachment shows up during this call
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_persist_that_starts_after_reattach_waits_for_the_owner_to_serve(monkeypatch):
+    """A persist begun after the new owner attached but before its RPC endpoint serves sees no
+    attachment during the call; the known epoch still puts it inside the serve window."""
+    from agent.runtime_session_store import WorkerOwnerLinkLost
+    rpc, calls = _detached_rpc(monkeypatch, [WorkerOwnerLinkLost('owner_link_lost'),
+                                             WorkerOwnerLinkLost('owner_unavailable'), {'ok': True}])
+    rpc.channel = _ServingChannel()
+    assert rpc('worker.persist', epoch=1) == {'ok': True}
+    assert calls == [2, 2, 2]
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_persist_without_any_reattach_still_fails_on_owner_loss(monkeypatch):
+    from agent.runtime_session_store import WorkerOwnerLinkLost
+    rpc, calls = _detached_rpc(monkeypatch, [WorkerOwnerLinkLost('owner_link_lost')])
+    rpc.channel = _ServingChannel()
+    rpc.channel.attachments, rpc.channel.epoch, rpc.channel.reattached_at = 0, None, None  # never reattached
+    with pytest.raises(WorkerOwnerLinkLost):
+        rpc('worker.persist', epoch=1)
+    assert calls == [1]
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_the_owners_stop_reaches_the_wrapped_rpcs_redial_guard():
+    """``execute`` sets ``rpc.stopped`` on whatever it holds, which is the detach wrapper: the
+    guard that ends a redial through a restarting owner lives on the wrapped WorkerRPC."""
+    import threading
+    import types as _types
+    import agent.managed_worker_detach as detach
+    inner = _types.SimpleNamespace(stopped=None)
+    wrapped = detach.DetachedRPC(inner, _FakeChannel())
+    stopped = threading.Event()
+    wrapped.stopped = stopped
+    assert inner.stopped is stopped
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_an_owner_loss_long_after_a_reattach_waits_for_the_next_owner(monkeypatch):
+    """The epoch stays set for the worker's life: a second owner loss, long after the first
+    reattach, is an ordinary loss that waits for a new attachment, not a blind serve-window retry."""
+    from agent.runtime_session_store import WorkerOwnerLinkLost
+    rpc, calls = _detached_rpc(monkeypatch, [WorkerOwnerLinkLost('owner_link_lost')])
+    rpc.channel = _ServingChannel()
+    rpc.channel.reattached_at = time.monotonic() - 3600
+    with pytest.raises(WorkerOwnerLinkLost):
+        rpc('worker.persist', epoch=1)
+    assert calls == [2] and rpc.channel.reattaches == 1
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_second_reattach_inside_the_serve_window_extends_it(monkeypatch):
+    """A new owner that attaches while a persist is still retrying moves the window forward: the
+    persist outlives the first window and lands once the second owner serves."""
+    import types as _types
+    import agent.managed_worker_detach as detach
+    from agent.runtime_session_store import WorkerOwnerLinkLost
+    now = [0.0]
+    channel = _ServingChannel()
+    channel.reattached_at = 0.0
+    calls = []
+
+    def rpc(method, **params):
+        calls.append(now[0])
+        if now[0] == 6:
+            channel.reattached_at = now[0]  # the owner restarted again mid-window
+        if now[0] >= 14:
+            return {'ok': True}
+        raise WorkerOwnerLinkLost('owner_unavailable')
+
+    def sleep(seconds):
+        now[0] += seconds
+    monkeypatch.setattr(detach, 'REATTACH_SERVE_SECONDS', 10)
+    monkeypatch.setattr(detach, 'time', _types.SimpleNamespace(monotonic=lambda: now[0], sleep=sleep))
+    assert detach.DetachedRPC(rpc, channel)('worker.persist', epoch=1) == {'ok': True}
+    assert calls[-1] == 14

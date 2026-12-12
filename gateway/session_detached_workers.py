@@ -38,16 +38,16 @@ HANDSHAKE_SECONDS = 15
 _MAX_UNIX_PATH = 100  # sun_path is 104 bytes on macOS/BSD, 108 on Linux
 
 
+#: SO_PEERCRED (Linux) or LOCAL_PEERPID/getpeereid (macOS): ``socket_peer_pid``/``socket_peer_uid``.
+_PEER_CREDENTIALS = hasattr(socket, 'SO_PEERCRED') or sys.platform == 'darwin'
+
+
 def detach_enabled(policy):
     """The frozen session config opts in (with ``managed_workers``, which routed it here), on a host
     whose kernel names a unix socket's peer (``_handshake``): elsewhere no owner could re-adopt the
     worker, so it keeps dying with its owner."""
     gateway = policy.config().get('gateway', {})
     return (_PEER_CREDENTIALS and isinstance(gateway, dict) and gateway.get('detached_workers') is True)
-
-
-#: SO_PEERCRED (Linux) or LOCAL_PEERPID/getpeereid (macOS): ``socket_peer_pid``/``socket_peer_uid``.
-_PEER_CREDENTIALS = hasattr(socket, 'SO_PEERCRED') or sys.platform == 'darwin'
 
 
 def socket_path(home, execution_id):
@@ -182,7 +182,7 @@ def spare_live_workers(db, epoch):
                          "AND status!='terminal'", (epoch, *descendant_range(execution_id)))
             spared.append(record)
         return spared
-    spared = db._execute_write(write)
+    spared = db._execute_write(write) if records else []
     # A live worker this owner will not run has no owner left: end it now rather than let it run
     # its tools, every write refused, until its adopt grace runs out.
     kept = {record['execution_id'] for record in spared}
@@ -209,22 +209,62 @@ def hand_off_workers(runner):
 
 async def resume_live_workers(authority, records):
     """Run each spared turn as its session's drain (after ``recover_local_sessions``). A turn with
-    no restored session to run in is lost as before: ``unknown``, and its worker ended."""
+    no restored session to run in, or whose resume fails, is lost as before: ``unknown``, and its
+    worker ended. One record's failure never strands the rest, and a cancelled boot loses the
+    records it has not started rather than leaving them running with no owner."""
+    authority.detached_resumes = {}
+    for index, record in enumerate(records):
+        try:
+            try:
+                await _resume_record(authority, record)
+            except Exception:  # health: allow BLE001 -- one record's failure is its own loss, never the rest's
+                logger.exception('Detached managed worker %s could not be resumed', record['execution_id'])
+                await _lose_unresumed(authority, record)
+        except asyncio.CancelledError:
+            # Shielded: a second cancellation must not strand the records still waiting. The one
+            # the cancel interrupted is lost again (idempotent), whichever await it was in.
+            await asyncio.shield(asyncio.ensure_future(_lose_all(authority, records[index:])))
+            raise
+
+
+async def _lose_all(authority, records):
+    for record in records:
+        await _lose_unresumed(authority, record)
+
+
+async def _lose_unresumed(authority, record):
+    authority.detached_resumes.pop(record['admission_id'], None)
+    _forget_resuming(authority, record)
+    try:
+        await lose_recorded(authority, {'admission_id': record['admission_id']}, record)
+    except Exception:  # health: allow BLE001 -- the worker must still end
+        logger.exception('Detached managed worker %s could not be recorded lost', record['execution_id'])
+        await asyncio.to_thread(kill_recorded, record)
+
+
+def _forget_resuming(authority, record):
+    for session_id, resuming in list(authority.detached_resuming.items()):
+        if resuming is record:
+            authority.detached_resuming.pop(session_id, None)
+
+
+async def _resume_record(authority, record):
     from gateway.session_authority import _log_drain_failure
     from gateway.session_runtime_workers import persist_work_count
-    resumes = authority.detached_resumes = {}
-    for record in records:
-        row = await asyncio.to_thread(get_session_admission, authority.db, admission_id=record['admission_id'])
-        live = authority.sessions.get(row['target_session_id'])
-        if live is None or (live.task is not None and not live.task.done()):
-            logger.warning('Detached managed worker %s has no session to resume into', record['execution_id'])
-            await lose_recorded(authority, row, record)
-            continue
-        resumes[record['admission_id']] = record
-        ref = SessionRef(authority.profile_id, row['target_session_id'])
-        live.task = asyncio.create_task(_resume(authority, ref, live, row))
-        live.task.add_done_callback(_log_drain_failure)
-        live.task.add_done_callback(lambda task: persist_work_count(authority, task))
+    row = await asyncio.to_thread(get_session_admission, authority.db, admission_id=record['admission_id'])
+    live = authority.sessions.get(row['target_session_id'])
+    if live is None or (live.task is not None and not live.task.done()):
+        logger.warning('Detached managed worker %s has no session to resume into', record['execution_id'])
+        await lose_recorded(authority, row, record)
+        return
+    authority.detached_resumes[record['admission_id']] = record
+    # From here the record is durable but no worker answers a Stop: ``interrupt`` fences it itself
+    # for any Stop acknowledged before the reattach handshake returns.
+    authority.detached_resuming[row['target_session_id']] = record
+    ref = SessionRef(authority.profile_id, row['target_session_id'])
+    live.task = asyncio.create_task(_resume(authority, ref, live, row))
+    live.task.add_done_callback(_log_drain_failure)
+    live.task.add_done_callback(lambda task: persist_work_count(authority, task))
 
 
 async def lose_recorded(authority, row, record):
@@ -275,6 +315,7 @@ async def drop_unresumed(authority, row):
     record = take_resume(authority, row)
     if record is None:
         return
+    _forget_resuming(authority, record)
     await asyncio.to_thread(kill_recorded, record)
     cleanup_socket_dir(record['socket'])
 

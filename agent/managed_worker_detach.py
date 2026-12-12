@@ -58,6 +58,7 @@ class DetachableChannel(WorkerChannel):
         self.path, self.identity = path, identity
         self.orphaned = False
         self.epoch = None  # the adopting owner's epoch once one reattached
+        self.reattached_at = None  # monotonic instant of the latest reattach
         self.attachments = 0
         self.changed = threading.Condition(self.lock)
         self.buffer, self.buffered = deque(), 0
@@ -169,6 +170,7 @@ class DetachableChannel(WorkerChannel):
                 self.buffered = 0
                 self.stream, self.inbound, self.conn = writer, reader, conn
                 self.epoch, self.orphaned = answer['epoch'], False
+                self.reattached_at = time.monotonic()
                 self.attachments += 1
                 self.timer.cancel()
                 self.changed.notify_all()
@@ -223,6 +225,13 @@ class DetachedRPC:
     def __getattr__(self, name):
         return getattr(self.rpc, name)
 
+    def __setattr__(self, name, value):
+        # ``stopped`` is the wrapped WorkerRPC's redial guard: set here it would never be read.
+        if name == 'stopped':
+            self.rpc.stopped = value
+        else:
+            super().__setattr__(name, value)
+
     def __call__(self, method, **params):
         deadline = None
         while True:
@@ -234,11 +243,19 @@ class DetachedRPC:
             except Exception as exc:  # health: allow BLE001 -- re-raised unless the owner provably restarted
                 if method not in _RETRY_METHODS:
                     raise
+                from agent.runtime_session_store import WorkerOwnerLinkLost
+                reattached_at = self.channel.reattached_at
+                if (reattached_at is not None and isinstance(exc, (WorkerOwnerLinkLost, TimeoutError))
+                        and time.monotonic() < reattached_at + REATTACH_SERVE_SECONDS):
+                    # The new owner attached recently: this call may precede its RPC endpoint
+                    # serving, so no attachment shows up during it, yet the link failure is the
+                    # same serve window. A later reattach inside the window moves it forward; a
+                    # reattach long past is an ordinary owner loss.
+                    deadline = max(deadline or 0.0, reattached_at + REATTACH_SERVE_SECONDS)
                 if deadline is not None and time.monotonic() < deadline:
                     # Inside the post-reattach window only a link still coming up is retried:
                     # the new owner's own refusal (a plain WorkerPersistenceError for
                     # stale_epoch/permission_denied/...) is definitive and fails at once.
-                    from agent.runtime_session_store import WorkerOwnerLinkLost
                     if not isinstance(exc, (WorkerOwnerLinkLost, TimeoutError)):
                         raise
                     time.sleep(1)  # a just-reattached owner may adopt before its RPC endpoint serves
