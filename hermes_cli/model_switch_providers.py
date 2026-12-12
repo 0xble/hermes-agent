@@ -26,6 +26,64 @@ logger = logging.getLogger("hermes_cli.model_switch")
 _UNCAPPED_PICKER_PROVIDERS: frozenset[str] = frozenset({"opencode-zen", "opencode-go", "nous", "openrouter"})
 
 
+def _declared_model_ids(value: Any) -> list[str]:
+    """Configured model IDs from ``{"id": {...}}``, ``["a", "b"]``, ``[{"id"|"name": ...}]`` or ``"a"``."""
+    if isinstance(value, str):
+        candidates: Any = [value]
+    elif isinstance(value, dict):
+        # Pre-fix Hermes wrote sentinel keys inside the user-facing ``models`` mapping.
+        candidates = (k for k in value if k not in ("__explicit_model_allowlist__", "__discovered_model_catalog__"))
+    elif isinstance(value, (list, tuple)):
+        candidates = (_declared_item_id(item) if isinstance(item, dict) else item for item in value)
+    else:
+        return []
+    ids: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        if not isinstance(candidate, str):
+            continue  # non-str items are dropped
+        model_id = candidate.strip()
+        if model_id and model_id.lower() not in seen:
+            seen.add(model_id.lower())
+            ids.append(model_id)
+    return ids
+
+
+def _declared_item_id(item: dict) -> Any:
+    """``id`` of a ``[{"id": ...}]`` entry, falling back to ``name`` when blank/missing."""
+    model_id = item.get("id")
+    return model_id if isinstance(model_id, str) and model_id.strip() else item.get("name")
+
+
+def _entry_models_discovered(entry: Any) -> bool:
+    """True when the entry's ``models`` mapping was auto-discovered by Hermes.
+
+    Current shape: entry-level ``models_discovered: true``. Older versions wrote an in-mapping
+    ``__discovered_model_catalog__: true`` sentinel — accepted on read (the next save migrates it)."""
+    if not isinstance(entry, dict):
+        return False
+    models = entry.get("models")
+    return entry.get("models_discovered") is True or (
+        isinstance(models, dict) and models.get("__discovered_model_catalog__") is True)
+
+
+def _models_config_is_allowlist(value: Any, discovered: bool = False) -> bool:
+    """True when ``models:`` is an intentional ID allowlist.
+
+    A mapping like ``{model_id: {context_length: N}}`` is per-model *metadata* written by
+    ``_save_custom_provider`` / the wizard, not a catalog narrow (treating it as one made GUI
+    pickers show only the saved default for keyless Ollama while the CLI live-probed). List and
+    string shapes remain allowlists for no-key endpoints; pin a dict catalog with
+    ``discover_models: false``. A catalog Hermes itself persisted (``discovered``) is never a pin."""
+    if discovered:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, tuple)):
+        return bool(_declared_model_ids(value))
+    return False  # None, dict (per-model metadata), or anything else
+
+
 def _save_discovered_models_to_config(
     api_url: str, model_ids: list[str], *, api_mode: Optional[str] = None,
     headers: Optional[dict[str, str]] = None, credential_identity: str | None = None) -> None:
@@ -544,7 +602,6 @@ def _absorb_entry_models(grp: dict, entry: dict, active_model: Any) -> None:
     ``models:`` ids. The active selection alone never suppresses discovery, and a dict-shaped
     ``models:`` is metadata rather than an allowlist (see ``_models_config_is_allowlist``), so only
     list/string shapes pin the row."""
-    from hermes_cli.model_switch import _declared_model_ids, _entry_models_discovered, _models_config_is_allowlist
     _extend_unique(grp["models"], [active_model])
     models_field = entry.get("models")
     if _models_config_is_allowlist(models_field, _entry_models_discovered(entry)):
@@ -852,7 +909,6 @@ def _lap_lmstudio_row(b: _PickerBuild, user_providers: dict) -> None:
     is_current = b.current_provider_norm == "lmstudio"
     if not (is_current or isinstance(configured, dict)):
         return
-    from hermes_cli.model_switch import _declared_model_ids
     configured_models = _declared_model_ids(configured.get("models")) if isinstance(configured, dict) else []
     model_ids = list(dict.fromkeys([*configured_models, *b.curated.get("lmstudio", [])]))
     b.add_builtin_row("lmstudio", get_label("lmstudio"), is_current, model_ids, "hermes")
@@ -860,7 +916,7 @@ def _lap_lmstudio_row(b: _PickerBuild, user_providers: dict) -> None:
 
 def _lap_builtin_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None:
     """Section 1: models.dev-mapped providers with api_key auth."""
-    from hermes_cli.model_switch import _declared_model_ids, _scoped_key_env
+    from hermes_cli.model_switch import _scoped_key_env
     from agent.models_dev import get_provider_info
     for hermes_id, mdev_id, pconfig, env_vars in _iter_builtin_candidates(data, b.excluded, b.seen_slugs):
         # Per-profile scope, never raw os.environ: a secondary profile's picker otherwise listed the
@@ -928,7 +984,6 @@ def _overlay_has_creds(b: _PickerBuild, pid: str, hermes_slug: str, overlay) -> 
 def _lap_overlay_rows(b: _PickerBuild, data: dict, user_providers: dict) -> None:
     """Section 2: Hermes-only providers (nous, openai-codex, opencode-go, plugin overlays, ...)."""
     from agent.models_dev import models_dev_provider_map
-    from hermes_cli.model_switch import _declared_model_ids
     from hermes_cli.providers import hermes_overlays
 
     # Overlay keys may be models.dev IDs while config.yaml uses Hermes IDs.
