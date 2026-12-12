@@ -812,7 +812,7 @@ class SessionDB(
         are borrowed by whichever thread reads next; exclusive ownership is enforced by pool checkout."""
         conn = _connect_tracked_db(
             read_only_db_uri(self.db_path), tracking_path=self.db_path, uri=True,
-            check_same_thread=False, timeout=timeout, isolation_level=None,
+            check_same_thread=False, timeout=timeout, isolation_level=None, factory=_readpool.ReadConnection,
         )
         conn.row_factory = sqlite3.Row
         from hermes_state_search import _register_search_functions
@@ -1004,6 +1004,7 @@ class SessionDB(
             return not (self._read_conns_closed or (failed_at and time.monotonic() - failed_at < _READ_OPEN_RETRY_SECONDS))
 
     def _return_read_conn(self, conn) -> None:
+        _readpool.finish_statements(conn)  # an unfinished statement pins the WAL read mark while idle
         returned = False
         with self._read_conns_lock:
             if not self._read_conns_closed:
