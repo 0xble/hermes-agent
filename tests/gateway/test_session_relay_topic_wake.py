@@ -445,3 +445,120 @@ async def test_a_woken_topic_revalidates_after_restore(topic_gateway):
     with pytest.raises(RuntimeStoreError) as rebound:
         check_source(runner, elsewhere, entry, adapter)
     assert rebound.value.reason == "permission_denied"
+
+
+@pytest.mark.asyncio
+async def test_a_wake_retried_after_a_human_turn_keeps_its_identity(topic_gateway):
+    """The wake committed, its receipt was missed, and a human spoke before the retry: the retry is
+    the same admission, not a second run of the note, and other text under the ID is refused."""
+    from gateway.platforms.event import MessageEvent
+    _runner, adapter, authority, relay, _desk, source, _sent, turns = topic_gateway
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the wake")
+    await adapter.handle_message(MessageEvent(text="human", source=source, message_id="h1"))
+    await async_wait_until(lambda: len(turns) == 2, timeout=20, what="the human turn")
+    count = len(_rows(authority, authority.logical_owner(first.session_id)))
+
+    again = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert again.accepted and again.admission_id == first.admission_id and again.session_id == first.session_id
+    changed = await asyncio.to_thread(_inject, relay, "other note", correlation_id=CORR1)
+    assert not changed.accepted and changed.settled and changed.reason == "admission_conflict"
+    assert len(_rows(authority, authority.logical_owner(first.session_id))) == count
+    assert [event.text for event in turns] == ["note", "human"]
+
+
+@pytest.mark.asyncio
+async def test_a_keyed_fallback_carries_the_wake_identity(topic_gateway, monkeypatch):
+    """A wake that loses the topic to a human turn mid-wake is admitted under its own identity, so
+    its retry is recognised."""
+    from gateway.platforms.event import MessageEvent
+    _runner, adapter, authority, relay, _desk, source, _sent, turns = topic_gateway
+    original = authority.admit_automation
+    raced = []
+
+    async def human_first(*args, **kwargs):
+        if not raced:
+            raced.append(True)
+            await adapter.handle_message(MessageEvent(text="human", source=source, message_id="h1"))
+            await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the human turn")
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(authority, "admit_automation", human_first)
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    again = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert first.accepted and again.accepted and again.admission_id == first.admission_id
+    await async_wait_until(lambda: len(turns) == 2, timeout=20, what="the note")
+    assert [event.text for event in turns] == ["human", "note"]
+
+
+@pytest.mark.asyncio
+async def test_a_decline_never_takes_back_a_route_a_human_opened_first(topic_gateway, monkeypatch):
+    """The route appears between the wake's lookup and its own open: the store reports the wake did
+    not create it, so a refused wake leaves it alone even though it is untouched and empty."""
+    from hermes_state_runtime import RuntimeStoreError
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    store = runner.session_store
+    original = store.open_route
+
+    def human_opens_first(src, **kwargs):
+        original(src)  # the human's own open lands first
+        return original(src, **kwargs)
+
+    async def refuse(*args, **kwargs):
+        raise RuntimeStoreError("queue_full")
+
+    monkeypatch.setattr(store, "open_route", human_opens_first)
+    monkeypatch.setattr(authority, "admit_automation", refuse)
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert not result.accepted and result.settled and result.reason == "queue_full"
+    entry = store.lookup_by_session_key(_topic_key(runner, source))
+    assert entry is not None and authority.db.get_session(entry.session_id) is not None
+    assert turns == [] and sent == []
+
+
+@pytest.mark.asyncio
+async def test_open_route_reports_only_its_own_creation(topic_gateway):
+    runner, _adapter, _authority, _relay, _desk, source, _sent, _turns = topic_gateway
+    store = runner.session_store
+    entry, created = await asyncio.to_thread(store.open_route, source, touch_activity=False)
+    assert created is True
+    same, created_again = await asyncio.to_thread(store.open_route, source, touch_activity=False)
+    assert same.session_id == entry.session_id and created_again is False
+
+
+@pytest.mark.asyncio
+async def test_a_session_recovered_from_state_keeps_its_existing_route(topic_gateway):
+    """The routing index lost the topic but state.db still has its older session: the wake finds it
+    through the store, classifies it, and the note takes the session's existing route."""
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    key = _topic_key(runner, source)
+    old = await runner.async_session_store.get_or_create_session(source)
+    authority.db.append_message(old.session_id, "user", "an older turn, before the ledger")
+    with runner.session_store._lock:
+        runner.session_store._entries.pop(key, None)
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert result.accepted and result.session_id == old.session_id and _session_count(authority) == 1
+    await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the note")
+    assert not _relay_rows(authority, old.session_id)
+    assert not [item for item in sent if item[3] == 0]
+
+
+@pytest.mark.asyncio
+async def test_a_retry_after_the_topic_was_rebound_adopts_nothing(topic_gateway, monkeypatch):
+    """The ledger's identity includes the target: an admission the old conversation holds is not
+    the new conversation's, so a refused retry reports its own refusal, not the old admission."""
+    from hermes_state_runtime import RuntimeStoreError
+    runner, _adapter, authority, relay, _desk, source, _sent, turns = topic_gateway
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the wake")
+    key = _topic_key(runner, source)
+    fresh = await asyncio.to_thread(runner.session_store.get_or_create_session, source, force_new=True)
+    assert fresh.session_id != first.session_id
+
+    async def refuse(*args, **kwargs):
+        raise RuntimeStoreError("queue_full")
+
+    monkeypatch.setattr(authority, "admit_automation", refuse)
+    again = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert not again.accepted and again.reason == "queue_full" and again.admission_id != first.admission_id
+    assert runner.session_store.lookup_by_session_key(key).session_id == fresh.session_id

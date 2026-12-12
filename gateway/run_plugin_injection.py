@@ -474,7 +474,7 @@ class GatewayPluginInjectionMixin:
 
     async def _admit_plugin_injection(
         self, adapter, source: SessionSource, *, session_key: str, session_id: str, content: str,
-        plugin_id: str, pinned: bool = False,
+        plugin_id: str, pinned: bool = False, identity: Optional[str] = None,
     ) -> Optional[bool]:
         """Under a session authority, commit the plugin turn into the session's durable FIFO as a
         trusted producer admission (the heartbeat / completion seam) instead of running it on the
@@ -506,7 +506,9 @@ class GatewayPluginInjectionMixin:
         from hermes_state_runtime import RuntimeStoreError
         components = [_PLUGIN_PRODUCER, plugin_id, session_key, _REACTION_TAG, reaction_id] if reaction \
             else [_PLUGIN_PRODUCER, plugin_id, session_key, uuid.uuid4().hex]
-        identity = json.dumps(components, separators=(",", ":"))
+        # A caller that already owns the delivery's identity (a relay wake falling back to this lane)
+        # keeps it, so a retry is recognised instead of admitted as a new note.
+        identity = identity or json.dumps(components, separators=(",", ":"))
 
         event = MessageEvent(
             text=content, message_type=MessageType.TEXT, source=source, internal=True,
@@ -555,7 +557,7 @@ class GatewayPluginInjectionMixin:
 
     async def _dispatch_plugin_message_injection(
         self, *, session_key: str, content: str, plugin_id: str, plugin_home: Optional[Path] = None,
-        expected_session_id: Optional[str] = None,
+        expected_session_id: Optional[str] = None, identity: Optional[str] = None,
     ) -> bool:
         """Route a plugin-triggered turn through the session's live adapter."""
         if not self._plugin_injection_accepting():
@@ -612,7 +614,8 @@ class GatewayPluginInjectionMixin:
             async with self._plugin_injection_scope(source):
                 admitted = await self._admit_plugin_injection(
                     adapter, source, session_key=session_key, session_id=entry.session_id,
-                    content=content, plugin_id=plugin_id, pinned=expected_session_id is not None)
+                    content=content, plugin_id=plugin_id, pinned=expected_session_id is not None,
+                    identity=identity)
                 if admitted is not None:
                     return admitted
                 # True only on the adapter's admission receipt: a busy queue can refuse the event

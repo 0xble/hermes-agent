@@ -918,7 +918,7 @@ def build_session_key(
 class _SessionFlight:
     def __init__(self) -> None:
         self.event = threading.Event()
-        self.result: Optional[SessionEntry] = None
+        self.result: Optional[tuple[SessionEntry, bool]] = None  # (entry, created by the flight's owner)
         self.error: Optional[BaseException] = None
 
 
@@ -1146,9 +1146,18 @@ class SessionStore(
         """Single-flight session lookup/create per routing key: overlapping calls for one key (even
         concurrent ``force_new``) share the owner's result so only one transition and SQLite row is
         created. ``touch_activity=False`` (internal events) preserves the user-activity clock."""
+        return self.open_route(source, force_new=force_new, touch_activity=touch_activity)[0]
+
+    def open_route(
+        self, source: SessionSource, force_new: bool = False, touch_activity: bool = True,
+    ) -> tuple[SessionEntry, bool]:
+        """:meth:`get_or_create_session` that also reports whether *this call* created the route.
+        Only the flight's owner that published a brand-new route (no recovered row, no reset
+        successor) answers True: a caller that found the route, recovered it from state.db, or
+        joined another caller's in-flight creation never owns it."""
         if detached_route_of(source):
             from gateway.session_detached import detached_entry
-            return detached_entry(self, source)
+            return detached_entry(self, source), False
         session_key = self._generate_session_key(source)
         inflight_lock = self._lazy("_inflight_lock", threading.Lock)
         self._lazy("_inflight_sessions", dict)
@@ -1165,8 +1174,8 @@ class SessionStore(
                 raise slot.error
             assert slot.result is not None
             if touch_activity:
-                self.update_session(slot.result.session_key)
-            return slot.result
+                self.update_session(slot.result[0].session_key)
+            return slot.result[0], False
 
         try:
             slot.result = self._get_or_create_session_impl(
@@ -1183,7 +1192,7 @@ class SessionStore(
 
     def _get_or_create_session_impl(
         self, source: SessionSource, force_new: bool = False, touch_activity: bool = True,
-    ) -> SessionEntry:
+    ) -> tuple[SessionEntry, bool]:
         """One routing transition for the single-flight owner. All blocking I/O (SQLite SELECTs,
         index rewrite + fsync, recovery queries) runs *outside* ``self._lock``, which protects
         only ``_entries`` / ``_loaded`` mutations."""
@@ -1197,7 +1206,7 @@ class SessionStore(
             self._ensure_loaded_locked()
             observed = self._entries.get(session_key)
         if observed is not None and observed.incognito and not force_new:
-            return observed  # private compression and activity never rotate the durable prefix
+            return observed, False  # private compression and activity never rotate the durable prefix
         if observed is not None and observed.incognito and force_new:
             self.set_incognito(session_key, False)
         # Phase 1b (no lock): compression tip + stale check + explicit suspension.
@@ -1240,7 +1249,9 @@ class SessionStore(
                 self._row_settled(create_kwargs["session_id"])
         if observed is None or decision.entry.session_id != observed.session_id:
             self._announce_route(session_key, decision.entry)
-        return decision.entry
+        # create_kwargs is set only when this call's candidate won the publish: a recovered row or a
+        # reset successor (prev_session_id) carries history this call did not open.
+        return decision.entry, create_kwargs is not None and decision.prev_session_id is None
 
     def _apply_route_checks(
         self, session_key: str, checks: Optional[_RouteChecks], force_new: bool,
