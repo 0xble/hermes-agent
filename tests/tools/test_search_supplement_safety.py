@@ -5,9 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import file_operations, file_operations_search
+from tools.builtin.files import operations as file_operations, search as file_operations_search
 from terminal_backends.local import LocalEnvironment
-from tools.file_operations import ShellFileOperations
+from tools.builtin.files.operations import ShellFileOperations
 
 
 @pytest.mark.platforms("macos")
@@ -23,11 +23,11 @@ def test_directory_supplement_prunes_protected_entries(tmp_path, monkeypatch, na
     other = tmp_path / "other"
     for directory in (protected, visible, other):
         directory.mkdir(parents=True)
-    monkeypatch.setattr(file_operations, "_HOME", str(home))
+    monkeypatch.setattr(file_operations_search, "_HOME", str(home))
     monkeypatch.setenv("HERMES_NATIVE_FILE_READ", native)
     ops = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)), cwd=str(tmp_path))
-    resolve = ops._resolve_command
-    monkeypatch.setattr(ops, "_resolve_command", lambda cmd: rg if cmd == "rg" else resolve(cmd))
+    resolve = ops.shell.resolve_command
+    monkeypatch.setattr(ops.shell, "resolve_command", lambda cmd: rg if cmd == "rg" else resolve(cmd))
     path = f"{home}, {other}" if multi_root else str(home)
 
     result = ops.search("*tests", path=path, target="files")
@@ -47,8 +47,8 @@ def test_grep_error_under_explicit_hidden_root_is_not_silent(tmp_path):
     (hidden / "readable.txt").write_text("needle\n", encoding="utf-8")
     ops = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)), cwd=str(tmp_path))
 
-    error = ops._search_with_grep("[", str(hidden), None, 50, 0, "content", 0)
-    empty = ops._search_with_grep("absent", str(hidden), None, 50, 0, "content", 0)
+    error = ops.searcher._search_with_grep("[", str(hidden), None, 50, 0, "content", 0)
+    empty = ops.searcher._search_with_grep("absent", str(hidden), None, 50, 0, "content", 0)
 
     assert error.error, error.to_dict()
     assert error.matches == []
@@ -70,11 +70,11 @@ def test_filename_deadline_covers_supplement_and_metadata(tmp_path, monkeypatch,
         (root / name).write_text("fixture\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_NATIVE_FILE_READ", native)
     ops = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)), cwd=str(tmp_path))
-    resolve = ops._resolve_command
-    monkeypatch.setattr(ops, "_resolve_command", lambda cmd: rg if cmd == "rg" else resolve(cmd))
+    resolve = ops.shell.resolve_command
+    monkeypatch.setattr(ops.shell, "resolve_command", lambda cmd: rg if cmd == "rg" else resolve(cmd))
     elapsed = [0.0]
     monkeypatch.setattr(file_operations_search, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
-    real_rg = ops._run_rg_bounded
+    real_rg = ops.searcher._run_rg_bounded
     calls = []
 
     def run_rg(*args, **kwargs):
@@ -83,7 +83,7 @@ def test_filename_deadline_covers_supplement_and_metadata(tmp_path, monkeypatch,
         elapsed[0] = 60 - budget
         return result
 
-    real_exec = ops._exec
+    real_exec = ops.shell.run
 
     def execute(command, **kwargs):
         if command.startswith("find "):
@@ -104,10 +104,10 @@ def test_filename_deadline_covers_supplement_and_metadata(tmp_path, monkeypatch,
             return file_operations.ExecuteResult("", 124 if kwargs["timeout"] < 2 else 0)
         return real_exec(command, **kwargs)
 
-    monkeypatch.setattr(ops, "_run_rg_bounded", run_rg)
-    monkeypatch.setattr(ops, "_exec", execute)
+    monkeypatch.setattr(ops.searcher, "_run_rg_bounded", run_rg)
+    monkeypatch.setattr(ops.shell, "run", execute)
     if phase == "global-stat":
-        monkeypatch.setattr(ops, "_has_command", lambda cmd: cmd == "rg")
+        monkeypatch.setattr(ops.shell, "has_command", lambda cmd: cmd == "rg")
     result = ops.search("*tests", path=str(root), target="files",
                         order="modified" if phase == "global-stat" else "discovery")
 

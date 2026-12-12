@@ -86,8 +86,7 @@ def hermes_home(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
 
-    from hermes_cli import goals
-
+    from hermes_cli.goals import manager as goals
     goals._DB_CACHE.clear()
     # Pre-warm the SessionDB cache from this sync (non-loop) context so the
     # async tests' GoalManager.set() never races the bounded loop-thread
@@ -187,10 +186,10 @@ async def test_runner_goal_hook_enqueues_into_the_key_the_adapter_drains(hermes_
 
     GoalManager(session_entry.session_id).set("ship it")
     with patch(
-        "hermes_cli.goals.judge_goal",
+        "hermes_cli.goals.manager.judge_goal",
         return_value=("continue", "still needs work", False, None, False),
-    ), patch("hermes_cli.goals._evidence_only_read_only_status", return_value=False), \
-            patch("hermes_cli.goals._goal_progress_fingerprint", side_effect=lambda _e: uuid.uuid4().hex):
+    ), patch("hermes_cli.goals.manager._evidence_only_read_only_status", return_value=False), \
+            patch("hermes_cli.goals.manager._goal_progress_fingerprint", side_effect=lambda _e: uuid.uuid4().hex):
         await runner._post_turn_goal_continuation(
             session_entry=session_entry,
             source=src,
@@ -234,7 +233,7 @@ async def test_gateway_goal_continuation_uses_synthetic_provenance(hermes_home):
     GoalManager(entry.session_id).set("wait for external review", max_turns=20)
 
     with patch(
-        "hermes_cli.goals.judge_goal",
+        "hermes_cli.goals.manager.judge_goal",
         return_value=("continue", "external review still pending", False, None, False),
     ):
         await runner._post_turn_goal_continuation(
@@ -280,7 +279,7 @@ async def test_gateway_chained_no_progress_continuations_park_silently_on_the_la
     GoalManager(entry.session_id).set("wait for external review", max_turns=20)
 
     with patch(
-        "hermes_cli.goals.judge_goal",
+        "hermes_cli.goals.manager.judge_goal",
         return_value=("continue", "external review still pending", False, None, False),
     ) as judge:
         for _ in range(3):

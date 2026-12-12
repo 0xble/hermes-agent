@@ -6,9 +6,9 @@ from unittest.mock import Mock
 
 import pytest
 
-from tools import file_operations_search
+from tools.builtin.files import search as file_operations_search
 from terminal_backends.local import LocalEnvironment
-from tools.file_operations import ShellFileOperations
+from tools.builtin.files.operations import ShellFileOperations
 
 
 @pytest.mark.platforms("posix")
@@ -25,7 +25,7 @@ def test_find_permission_diagnostic_is_not_payload(tmp_path, mode, has_match):
     ops = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)), cwd=str(tmp_path))
     locked.chmod(0)
     try:
-        result = ops._search_with_grep("needle", str(root), None, 50, 0, mode, 0)
+        result = ops.searcher._search_with_grep("needle", str(root), None, 50, 0, mode, 0)
     finally:
         locked.chmod(0o700)
 
@@ -49,14 +49,14 @@ def test_subsecond_filename_budget_does_not_spawn(tmp_path, monkeypatch, phase):
     ops = ShellFileOperations(SimpleNamespace(cwd=str(tmp_path), is_local=False))
     monkeypatch.setattr(file_operations_search, "time", SimpleNamespace(monotonic=lambda: 59.6))
     spawn = Mock(side_effect=AssertionError("less than one SDK second remains"))
-    monkeypatch.setattr(ops, "_exec", spawn)
-    monkeypatch.setattr(ops, "_run_rg_bounded", spawn)
+    monkeypatch.setattr(ops.shell, "run", spawn)
+    monkeypatch.setattr(ops.searcher, "_run_rg_bounded", spawn)
 
     if phase == "supplement":
-        result = ops._exec_before_deadline("find .", 60.0)
+        result = ops.searcher._exec_before_deadline("find .", 60.0)
         assert result.exit_code == 124
     else:
-        result = ops._search_filename_root("*.py", str(tmp_path), ["*.py"], ".", 50,
+        result = ops.searcher._search_filename_root("*.py", str(tmp_path), ["*.py"], ".", 50,
                                            "discovery", "rg", 60.0, False)
         assert result.limit_reason == "search_timeout"
     spawn.assert_not_called()

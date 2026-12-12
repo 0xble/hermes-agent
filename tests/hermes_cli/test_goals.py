@@ -26,8 +26,7 @@ def hermes_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
 
     # Bust the goal-module's DB cache for each test so it re-resolves HERMES_HOME.
-    from hermes_cli import goals
-
+    from hermes_cli.goals import manager as goals
     goals._DB_CACHE.clear()
     yield home
     goals._DB_CACHE.clear()
@@ -40,7 +39,7 @@ def hermes_home(tmp_path, monkeypatch):
 
 class TestParseJudgeResponse:
     def test_clean_json_done(self):
-        from hermes_cli.goals import _parse_judge_response
+        from hermes_cli.goals.manager import _parse_judge_response
 
         verdict, reason, _pf, wait = _parse_judge_response('{"done": true, "reason": "all good"}')
         assert verdict == "done"
@@ -49,7 +48,7 @@ class TestParseJudgeResponse:
 
 
     def test_wait_verdict_with_pid(self):
-        from hermes_cli.goals import _parse_judge_response
+        from hermes_cli.goals.manager import _parse_judge_response
 
         v, reason, pf, wait = _parse_judge_response(
             '{"verdict": "wait", "wait_on_pid": 4242, "reason": "CI running"}'
@@ -72,9 +71,9 @@ class TestWaitingDecision:
     def test_wait_notice_reason_keeps_readable_target_when_waiting_reason_missing(
         self, hermes_home, monkeypatch, wait_fields, expected_reason,
     ):
-        from hermes_cli.goals import GoalManager, GoalState
+        from hermes_cli.goals.manager import GoalManager, GoalState
 
-        monkeypatch.setattr("hermes_cli.goals.time.time", lambda: 1000.0)
+        monkeypatch.setattr("hermes_cli.goals.manager.time.time", lambda: 1000.0)
         manager = GoalManager(session_id="wait-reason-sid")
         manager._save = lambda: None
         state = GoalState(goal="wait for the process", waiting_reason=None, **wait_fields)
@@ -98,8 +97,7 @@ class TestJudgeGoal:
 
     def test_api_error_continues(self):
         """Judge exception → fail-open continue (don't wedge progress on judge bugs)."""
-        from hermes_cli import goals
-
+        from hermes_cli.goals import manager as goals
         with patch(
             "agent.auxiliary_client.call_llm",
             side_effect=RuntimeError("boom"),
@@ -109,8 +107,7 @@ class TestJudgeGoal:
         assert "judge error" in reason.lower()
 
     def test_judge_says_done(self):
-        from hermes_cli import goals
-
+        from hermes_cli.goals import manager as goals
         with patch(
             "agent.auxiliary_client.call_llm",
             return_value=MagicMock(
@@ -140,7 +137,7 @@ class TestGoalManager:
         ],
     )
     def test_goal_authoring_rules_have_deterministic_findings(self, goal, contract, code):
-        from hermes_cli.goals import goal_authoring_findings
+        from hermes_cli.goals.manager import goal_authoring_findings
 
         findings = goal_authoring_findings(goal, contract)
         assert [finding.code for finding in findings] == [code]
@@ -154,7 +151,7 @@ class TestGoalManager:
         "The dashboard is green, the alert is quiet, and logs are clean.",
     ])
     def test_goal_authoring_allowed_numeric_labels_and_live_outcome(self, goal):
-        from hermes_cli.goals import goal_authoring_findings
+        from hermes_cli.goals.manager import goal_authoring_findings
         assert goal_authoring_findings(goal) == []
 
     @pytest.mark.parametrize("goal", [
@@ -162,7 +159,7 @@ class TestGoalManager:
         "The credential broker is retired and agents use 1Password directly through service accounts.\nverify: Agents read secrets from each non-Private vault without the broker, and no broker process or config remains.\nconstraints: Never print secrets, rotate credentials without Brian, or touch LPG or Meridian infrastructure.\nstop when: Brian needs to approve the service accounts on his Mac.",
     ])
     def test_goal_authoring_approved_shapes_are_clean(self, goal):
-        from hermes_cli.goals import parse_contract, goal_authoring_findings
+        from hermes_cli.goals.manager import parse_contract, goal_authoring_findings
         headline, contract = parse_contract(goal)
         assert goal_authoring_findings(headline, contract) == []
 
@@ -171,11 +168,11 @@ class TestGoalManager:
         "Track session UUID: 95b8eda2 until the worker completes.",
     ])
     def test_goal_authoring_allows_labeled_task_or_session_prefix(self, goal):
-        from hermes_cli.goals import goal_authoring_findings
+        from hermes_cli.goals.manager import goal_authoring_findings
         assert goal_authoring_findings(goal) == []
 
     def test_goal_authoring_checklist_finding_names_span_and_remedy(self):
-        from hermes_cli.goals import goal_authoring_findings
+        from hermes_cli.goals.manager import goal_authoring_findings
         finding = goal_authoring_findings(
             "Ship the release",
             {"verification": "Wiki main, agents main, LPG release, Io skill, and authority page are verified."},
@@ -185,7 +182,7 @@ class TestGoalManager:
         assert "one observable end state" in finding.fix
 
     def test_goal_authoring_revision_cap_preserves_legacy_small_fix(self):
-        from hermes_cli.goals import goal_authoring_findings
+        from hermes_cli.goals.manager import goal_authoring_findings
         current = len("Keep the service healthy") + len("The service is healthy.")
         assert goal_authoring_findings(
             "Keep the service healthy", {"verification": "x " * 400},
@@ -197,7 +194,7 @@ class TestGoalManager:
         ) == []
 
     def test_goal_authoring_revision_checks_cross_field_contradictions(self):
-        from hermes_cli.goals import goal_authoring_findings
+        from hermes_cli.goals.manager import goal_authoring_findings
 
         findings = goal_authoring_findings(
             "Delete the obsolete topic",
@@ -212,7 +209,7 @@ class TestGoalManager:
         ) == []
 
     def test_goal_authoring_checks_waits_in_outcome_and_not_measurement_windows(self):
-        from hermes_cli.goals import goal_authoring_findings
+        from hermes_cli.goals.manager import goal_authoring_findings
 
         findings = goal_authoring_findings(
             "Keep the service healthy", {"outcome": "Wait for 24 hours before declaring success"}
@@ -223,13 +220,13 @@ class TestGoalManager:
         ) == []
 
     def test_goal_authoring_rejects_explicit_wait_over_a_measurement_window(self):
-        from hermes_cli.goals import goal_authoring_findings
+        from hermes_cli.goals.manager import goal_authoring_findings
 
         findings = goal_authoring_findings("Wait for the last 7 days before declaring success")
         assert [finding.code for finding in findings] == ["fixed_wait"]
 
     def test_goal_authoring_rejects_fixed_wait_in_goal(self):
-        from hermes_cli.goals import goal_authoring_findings
+        from hermes_cli.goals.manager import goal_authoring_findings
 
         findings = goal_authoring_findings("Wait for 24 hours before declaring success")
         assert [finding.code for finding in findings] == ["fixed_wait"]
@@ -243,7 +240,7 @@ class TestGoalManager:
         ("Create the migration plan", "Do not deploy to production"),
     ])
     def test_goal_authoring_allows_scoped_hard_limits(self, goal, constraints):
-        from hermes_cli.goals import goal_authoring_findings
+        from hermes_cli.goals.manager import goal_authoring_findings
         assert goal_authoring_findings(goal, {"constraints": constraints}) == []
 
     @pytest.mark.parametrize("goal,constraints", [
@@ -252,7 +249,7 @@ class TestGoalManager:
         ("Remove the stale topic", "Never delete"),
     ])
     def test_goal_authoring_flags_limits_that_forbid_the_outcome(self, goal, constraints):
-        from hermes_cli.goals import goal_authoring_findings
+        from hermes_cli.goals.manager import goal_authoring_findings
         findings = goal_authoring_findings(goal, {"constraints": constraints})
         assert [finding.code for finding in findings] == ["readonly_mutation"]
 
@@ -275,7 +272,7 @@ class TestGoalManager:
         ("Report which topics are sent and are deleted", ""),
     ])
     def test_goal_authoring_allows_read_only_investigations(self, goal, outcome):
-        from hermes_cli.goals import goal_authoring_findings
+        from hermes_cli.goals.manager import goal_authoring_findings
         contract = {"constraints": "Read-only; no changes"}
         if outcome:
             contract["outcome"] = outcome
@@ -289,11 +286,11 @@ class TestGoalManager:
         ("Report which topics were sent, then the summary is sent", {"constraints": "no changes"}),
     ])
     def test_goal_authoring_flags_required_end_states_and_later_clauses(self, goal, contract):
-        from hermes_cli.goals import goal_authoring_findings
+        from hermes_cli.goals.manager import goal_authoring_findings
         assert [finding.code for finding in goal_authoring_findings(goal, contract)] == ["readonly_mutation"]
 
     def test_goal_authoring_unrelated_revision_skips_legacy_contradiction(self):
-        from hermes_cli.goals import goal_authoring_findings
+        from hermes_cli.goals.manager import goal_authoring_findings
         assert goal_authoring_findings(
             "Delete the topic", {"constraints": "Read-only", "verification": "topic gone"},
             previous_total=50, changed_fields={"verification"},
@@ -306,18 +303,18 @@ class TestGoalManager:
         "Errors remain below 1% for the past 2 weeks.",
     ])
     def test_goal_authoring_allows_hour_and_week_measurement_windows(self, verification):
-        from hermes_cli.goals import goal_authoring_findings
+        from hermes_cli.goals.manager import goal_authoring_findings
         assert goal_authoring_findings("Keep the service healthy", {"verification": verification}) == []
 
     def test_goal_authoring_flags_after_duration_waits(self):
-        from hermes_cli.goals import goal_authoring_findings
+        from hermes_cli.goals.manager import goal_authoring_findings
         findings = goal_authoring_findings(
             "Keep the service healthy", {"verification": "Check the dashboard again after 24 hours."}
         )
         assert [finding.code for finding in findings] == ["fixed_wait"]
 
     def test_goal_authoring_length_finding_names_the_contract(self):
-        from hermes_cli.goals import goal_authoring_findings
+        from hermes_cli.goals.manager import goal_authoring_findings
         findings = goal_authoring_findings("Keep X healthy", {"constraints": "y " * 400})
         assert ("length", "contract") in [(finding.code, finding.field) for finding in findings]
 
@@ -326,11 +323,11 @@ class TestGoalManager:
         "Fix importer per ~/plans/pr#12/plan.md until issue 42 is closed",
     ])
     def test_goal_authoring_path_exemption_keeps_real_references(self, goal):
-        from hermes_cli.goals import goal_authoring_findings
+        from hermes_cli.goals.manager import goal_authoring_findings
         assert "stale_identifier" in [finding.code for finding in goal_authoring_findings(goal)]
 
     def test_set_then_status(self, hermes_home):
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals.manager import GoalManager
 
         mgr = GoalManager(session_id="test-sid-2", default_max_turns=5)
         state = mgr.set("port the thing")
@@ -343,8 +340,8 @@ class TestGoalManager:
         assert "port the thing" in mgr.status_line()
 
     def test_zero_budget_is_persistent_unlimited_and_continues(self, hermes_home):
-        from hermes_cli import goals
-        from hermes_cli.goals import GoalManager, load_goal
+        from hermes_cli.goals import manager as goals
+        from hermes_cli.goals.manager import GoalManager, load_goal
 
         mgr = GoalManager(session_id="unlimited-sid", default_max_turns=0)
         state = mgr.set("keep going")
@@ -361,8 +358,8 @@ class TestGoalManager:
         assert load_goal("unlimited-sid").turns_used == 101
 
     def test_finite_budget_still_pauses(self, hermes_home):
-        from hermes_cli import goals
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals import manager as goals
+        from hermes_cli.goals.manager import GoalManager
 
         mgr = GoalManager(session_id="finite-sid", default_max_turns=2)
         mgr.set("stop at two")
@@ -384,8 +381,8 @@ class TestGoalManager:
     def test_blocked_approval_waits_but_completed_constraint_breach_pauses(
         self, hermes_home, reason, expected_status, waiting_on_user, paused,
     ):
-        from hermes_cli import goals
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals import manager as goals
+        from hermes_cli.goals.manager import GoalManager
 
         mgr = GoalManager(session_id=f"blocked-classification-{expected_status}")
         mgr.set("ship the release")
@@ -400,8 +397,8 @@ class TestGoalManager:
 
     def test_unlimited_budget_keeps_lifecycle_controls_functional(self, hermes_home):
         """Zero is only a budget sentinel: terminal and user lifecycle controls still work."""
-        from hermes_cli import goals
-        from hermes_cli.goals import GoalManager, load_goal
+        from hermes_cli.goals import manager as goals
+        from hermes_cli.goals.manager import GoalManager, load_goal
 
         done = GoalManager(session_id="unlimited-done", default_max_turns=0)
         done.set("finish without a budget")
@@ -435,7 +432,7 @@ class TestGoalManager:
         """The continuation prompt must include the goal text verbatim —
         and must be safe to inject as a user-role message (prompt-cache
         invariants: no system-prompt mutation)."""
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals.manager import GoalManager
 
         mgr = GoalManager(session_id="cont-sid")
         mgr.set("port goal command to hermes")
@@ -446,7 +443,7 @@ class TestGoalManager:
 
     def test_user_authorized_replacement_supersedes_all_prior_requirements_in_prompts(self, hermes_home):
         """A user replacement starts a new outcome scope, including prior agent revisions."""
-        from hermes_cli.goals import GoalContract, GoalManager, judge_goal
+        from hermes_cli.goals.manager import GoalContract, GoalManager, judge_goal
 
         manager = GoalManager(session_id="replacement-boundary")
         manager.set(
@@ -490,7 +487,7 @@ class TestGoalManager:
         ) in judge_prompt
 
     def test_continuation_prompt_silences_unchanged_release_rechecks(self, hermes_home):
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals.manager import GoalManager
 
         manager = GoalManager(session_id="unchanged-release-recheck")
         manager.set("keep the finished result")
@@ -503,8 +500,8 @@ class TestGoalManager:
         ) in prompt
 
     def test_continuation_prompts_share_silence_rule_but_gate_failure_does_not(self, hermes_home):
-        from hermes_cli import goals
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals import manager as goals
+        from hermes_cli.goals.manager import GoalManager
 
         manager = GoalManager(session_id="prompt-variants")
         manager.set("finish the task")
@@ -524,8 +521,8 @@ class TestGoalManager:
         assert goals.SILENCE_MARKER not in gate
 
     def test_silent_automatic_continuation_rejudges_and_counts_no_progress(self, hermes_home):
-        from hermes_cli import goals
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals import manager as goals
+        from hermes_cli.goals.manager import GoalManager
 
         manager = GoalManager(session_id="silent-continuation", default_max_turns=20)
         manager.set("wait for an external result")
@@ -561,8 +558,7 @@ class TestJudgeParseFailureAutoPause:
 
     def test_api_error_does_not_count_as_parse_failure(self):
         """Transient network/API errors must not trip the auto-pause guard."""
-        from hermes_cli import goals
-
+        from hermes_cli.goals import manager as goals
         with patch(
             "agent.auxiliary_client.call_llm",
             side_effect=RuntimeError("connection reset"),
@@ -577,8 +573,8 @@ class TestJudgeParseFailureAutoPause:
 
     def test_parse_failures_never_pause_and_continue_silently(self, hermes_home):
         """Unparseable judge output is a model-quality problem: the goal keeps going silently."""
-        from hermes_cli import goals
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals import manager as goals
+        from hermes_cli.goals.manager import GoalManager
 
         mgr = GoalManager(session_id="parse-fail-sid-1", default_max_turns=20)
         mgr.set("do a thing")
@@ -612,7 +608,7 @@ class TestGoalStateSubgoalsBackcompat:
     def test_old_state_meta_row_loads_without_subgoals(self):
         """A goal serialized BEFORE the subgoals field existed must
         round-trip with an empty list, not crash."""
-        from hermes_cli.goals import GoalState
+        from hermes_cli.goals.manager import GoalState
 
         legacy = json.dumps({
             "goal": "do a thing",
@@ -635,7 +631,7 @@ class TestMigrateGoalToSession:
     goal silently dies when compression rotates session_id."""
 
     def test_migrates_active_goal_to_child(self, hermes_home):
-        from hermes_cli.goals import save_goal, load_goal, migrate_goal_to_session, GoalState
+        from hermes_cli.goals.manager import save_goal, load_goal, migrate_goal_to_session, GoalState
         save_goal("parent-sid", GoalState(goal="ship the feature"))
         assert migrate_goal_to_session("parent-sid", "child-sid", reason="compression") is True
         child = load_goal("child-sid")
@@ -646,7 +642,7 @@ class TestMigrateGoalToSession:
 
 
     def test_does_not_clobber_existing_child_goal(self, hermes_home):
-        from hermes_cli.goals import save_goal, load_goal, migrate_goal_to_session, GoalState
+        from hermes_cli.goals.manager import save_goal, load_goal, migrate_goal_to_session, GoalState
         save_goal("p3", GoalState(goal="parent goal"))
         save_goal("c3", GoalState(goal="child already has one"))
         assert migrate_goal_to_session("p3", "c3") is False
@@ -663,7 +659,7 @@ class TestSessionDbCacheAfterProfileDelete:
 
         from hermes_constants import reset_hermes_home_override, set_hermes_home_override
         from persistence_assembly import close_stores_under
-        from hermes_cli.goals import GoalState, _get_session_db, load_goal, save_goal
+        from hermes_cli.goals.manager import GoalState, _get_session_db, load_goal, save_goal
 
         profile = hermes_home / "profiles" / "p1"
         profile.mkdir(parents=True)
@@ -687,7 +683,7 @@ class TestSessionDbCacheAfterProfileDelete:
 
 class TestGoalManagerSubgoals:
     def test_add_subgoal(self, hermes_home):
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals.manager import GoalManager
         mgr = GoalManager(session_id="sub-add")
         mgr.set("main goal")
         text = mgr.add_subgoal("  use bullet points  ")
@@ -697,7 +693,7 @@ class TestGoalManagerSubgoals:
 
     def test_remove_subgoal_out_of_range(self, hermes_home):
         import pytest
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals.manager import GoalManager
         mgr = GoalManager(session_id="sub-oob")
         mgr.set("g")
         mgr.add_subgoal("only")
@@ -715,8 +711,7 @@ class TestJudgeGoalWithSubgoals:
         capture the prompt that would be sent.
         """
         from unittest.mock import patch
-        from hermes_cli import goals
-
+        from hermes_cli.goals import manager as goals
         captured = {}
 
         class _FakeMsg:
@@ -746,8 +741,7 @@ class TestJudgeGoalWithSubgoals:
 
     def test_judge_uses_original_template_when_no_subgoals(self, hermes_home):
         from unittest.mock import patch
-        from hermes_cli import goals
-
+        from hermes_cli.goals import manager as goals
         captured = {}
 
         class _FakeMsg:
@@ -792,8 +786,8 @@ class TestWaitBarrier:
 
 
     def test_parked_on_live_pid_does_not_continue_or_judge(self, hermes_home):
-        from hermes_cli import goals
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals import manager as goals
+        from hermes_cli.goals.manager import GoalManager
 
         proc = self._spawn_sleeper()
         try:
@@ -827,8 +821,8 @@ class TestWaitBarrier:
 
     def test_wait_on_rejects_a_pid_not_alive_on_this_host(self, hermes_home, monkeypatch):
         """Regression for #110826: do not persist a barrier for remote/dead PIDs."""
-        from hermes_cli import goals
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals import manager as goals
+        from hermes_cli.goals.manager import GoalManager
 
         monkeypatch.setattr(goals, "_pid_alive", lambda pid: False)
         mgr = GoalManager(session_id="wb-dead")
@@ -841,7 +835,7 @@ class TestWaitBarrier:
 
 
     def test_stop_waiting_clears_barrier(self, hermes_home):
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals.manager import GoalManager
 
         proc = self._spawn_sleeper()
         try:
@@ -861,8 +855,7 @@ class TestGatherBackgroundProcessesOwnership:
     def test_only_the_owning_sessions_processes_are_seen(self, monkeypatch):
         """The registry task_id collapses to one container key for every agent in the process, so a
         fan-out parent's judge must filter by owner; otherwise a grandchild's poller parks the goal."""
-        from hermes_cli import goals
-
+        from hermes_cli.goals import manager as goals
         class _Reg:
             def list_sessions(self, task_id=None, session_key=None):
                 return [
@@ -894,8 +887,8 @@ class TestJudgeDrivenWait:
     def test_judge_wait_on_dead_pid_uses_floor_instead_of_pid_park(self, hermes_home, monkeypatch):
         """#110826: a stale judge ``wait_on_pid`` target gets a timed floor wait, not a
         forever-reparkable PID barrier."""
-        from hermes_cli import goals
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals import manager as goals
+        from hermes_cli.goals.manager import GoalManager
 
         clock = [10_000.0]
         monkeypatch.setattr(goals.time, "time", lambda: clock[0])
@@ -922,8 +915,8 @@ class TestJudgeDrivenWait:
     def test_judge_wait_on_pid_dying_between_check_and_park_uses_floor_wait(self, hermes_home, monkeypatch):
         """If the pid exits between the judge path's liveness probe and ``wait_on``'s re-check,
         the race gets a timed floor wait rather than a forever PID park."""
-        from hermes_cli import goals
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals import manager as goals
+        from hermes_cli.goals.manager import GoalManager
 
         clock = [20_000.0]
         monkeypatch.setattr(goals.time, "time", lambda: clock[0])
@@ -950,7 +943,7 @@ class TestJudgeDrivenWait:
         assert mgr.is_waiting() is True
 
     def test_judge_repark_on_same_session_dedupes_notice(self, hermes_home):
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals.manager import GoalManager
 
         mgr = GoalManager(session_id="jw-repark-session")
         mgr.set("ship the PR")
@@ -964,11 +957,11 @@ class TestJudgeDrivenWait:
         assert second["message"] == ""
 
     def test_judge_repark_on_same_timed_wait_dedupes_notice(self, hermes_home, monkeypatch):
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals.manager import GoalManager
 
         now = iter((1000.0, 1000.0, 1000.0, 1005.0))
         monkeypatch.setattr(
-            "hermes_cli.goals.time.time", lambda: next(now, 1005.0),
+            "hermes_cli.goals.manager.time.time", lambda: next(now, 1005.0),
         )
         mgr = GoalManager(session_id="jw-repark-timed")
         mgr.set("ship the PR")
@@ -982,7 +975,7 @@ class TestJudgeDrivenWait:
         assert second["message"] == ""
 
     def test_judge_repark_change_target_or_reason_reannounces(self, hermes_home):
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals.manager import GoalManager
 
         mgr = GoalManager(session_id="jw-repark-change")
         mgr.set("ship the PR")
@@ -994,10 +987,10 @@ class TestJudgeDrivenWait:
         assert different_reason["message"]
 
     def test_judge_repark_after_continue_reannounces(self, hermes_home, monkeypatch):
-        from hermes_cli import goals
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals import manager as goals
+        from hermes_cli.goals.manager import GoalManager
 
-        monkeypatch.setattr("hermes_cli.goals.time.time", lambda: 1000.0)
+        monkeypatch.setattr("hermes_cli.goals.manager.time.time", lambda: 1000.0)
         mgr = GoalManager(session_id="jw-repark-resume")
         mgr.set("ship the PR")
         with patch.object(
@@ -1018,8 +1011,8 @@ class TestJudgeDrivenWait:
         assert parked_again["message"]
 
     def test_judge_wait_pid_parks_loop(self, hermes_home):
-        from hermes_cli import goals
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals import manager as goals
+        from hermes_cli.goals.manager import GoalManager
 
         proc = self._spawn_sleeper()
         try:
@@ -1057,7 +1050,7 @@ class TestJudgeDrivenWait:
 
 
     def test_time_barrier_clears_after_deadline(self, hermes_home):
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals.manager import GoalManager
 
         mgr = GoalManager(session_id="jw-deadline")
         mgr.set("g")
@@ -1071,8 +1064,8 @@ class TestJudgeDrivenWait:
 
     def test_continue_verdict_still_continues_with_background(self, hermes_home):
         """A running process present but judge says continue → normal loop."""
-        from hermes_cli import goals
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals import manager as goals
+        from hermes_cli.goals.manager import GoalManager
 
         mgr = GoalManager(session_id="jw-cont", default_max_turns=10)
         mgr.set("do work")
@@ -1126,7 +1119,7 @@ class TestSessionTriggerBarrier:
 
 
     def test_wait_on_session_validation(self, hermes_home):
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals.manager import GoalManager
         mgr = GoalManager(session_id="st-val")
         # No active goal → RuntimeError
         try:
@@ -1151,7 +1144,7 @@ class TestParseContract:
 
 
     def test_inline_fields_parsed(self):
-        from hermes_cli.goals import parse_contract
+        from hermes_cli.goals.manager import parse_contract
 
         text = (
             "Migrate auth to JWT\n"
@@ -1169,7 +1162,7 @@ class TestParseContract:
         assert not contract.is_empty()
 
     def test_alias_variants(self):
-        from hermes_cli.goals import parse_contract
+        from hermes_cli.goals.manager import parse_contract
 
         _, c = parse_contract("Goal\nverified by: tests green\npreserve: public API")
         assert c.verification == "tests green"
@@ -1178,7 +1171,7 @@ class TestParseContract:
 
 class TestGoalContractSerialization:
     def test_roundtrip_with_contract(self):
-        from hermes_cli.goals import GoalState, GoalContract
+        from hermes_cli.goals.manager import GoalState, GoalContract
 
         state = GoalState(
             goal="ship it",
@@ -1195,7 +1188,7 @@ class TestGoalContractSerialization:
 
     def test_old_row_without_contract_loads_clean(self):
         # A state_meta row written before this feature has no "contract" key.
-        from hermes_cli.goals import GoalState
+        from hermes_cli.goals.manager import GoalState
 
         legacy = '{"goal": "old goal", "status": "active", "turns_used": 2}'
         state = GoalState.from_json(legacy)
@@ -1205,7 +1198,7 @@ class TestGoalContractSerialization:
         assert not state.has_contract()
 
     def test_render_block_omits_empty_fields(self):
-        from hermes_cli.goals import GoalContract
+        from hermes_cli.goals.manager import GoalContract
 
         block = GoalContract(outcome="X", verification="Y").render_block()
         assert "Outcome: X" in block
@@ -1217,7 +1210,7 @@ class TestGoalManagerContract:
 
 
     def test_set_contract_after_the_fact(self, hermes_home):
-        from hermes_cli.goals import GoalManager, GoalContract
+        from hermes_cli.goals.manager import GoalManager, GoalContract
 
         mgr = GoalManager(session_id="c-after")
         mgr.set("ship it")
@@ -1225,11 +1218,11 @@ class TestGoalManagerContract:
         mgr.set_contract(GoalContract(verification="x"))
         assert mgr.has_contract()
         # Survives reload.
-        from hermes_cli.goals import GoalManager as GM2
+        from hermes_cli.goals.manager import GoalManager as GM2
         assert GM2(session_id="c-after").has_contract()
 
     def test_persistence_roundtrip(self, hermes_home):
-        from hermes_cli.goals import GoalManager, GoalContract
+        from hermes_cli.goals.manager import GoalManager, GoalContract
 
         GoalManager(session_id="c-persist").set(
             "ship it", contract=GoalContract(outcome="O", verification="V")
@@ -1257,8 +1250,8 @@ class TestJudgeWithContract:
 
     def test_judge_uses_contract_template(self, hermes_home):
         from unittest.mock import patch
-        from hermes_cli import goals
-        from hermes_cli.goals import GoalContract
+        from hermes_cli.goals import manager as goals
+        from hermes_cli.goals.manager import GoalContract
 
         captured = {}
         with patch("agent.auxiliary_client.call_llm",
@@ -1277,8 +1270,7 @@ class TestJudgeWithContract:
 class TestDraftContract:
     def test_draft_parses_json(self, hermes_home):
         from unittest.mock import patch
-        from hermes_cli import goals
-
+        from hermes_cli.goals import manager as goals
         class _FakeMsg:
             content = (
                 '{"outcome": "auth on JWT", "verification": "auth suite green", '
@@ -1300,8 +1292,7 @@ class TestDraftContract:
 
     def test_draft_returns_none_when_no_client(self, hermes_home):
         from unittest.mock import patch
-        from hermes_cli import goals
-
+        from hermes_cli.goals import manager as goals
         with patch("agent.auxiliary_client.call_llm",
                    side_effect=RuntimeError("No LLM provider configured")):
             assert goals.draft_contract("anything") is None
@@ -1334,8 +1325,8 @@ class TestContractAndBackgroundCompose:
 
     def test_judge_prompt_carries_contract_and_background(self, hermes_home):
         from unittest.mock import patch
-        from hermes_cli import goals
-        from hermes_cli.goals import GoalContract
+        from hermes_cli.goals import manager as goals
+        from hermes_cli.goals.manager import GoalContract
 
         captured = {}
         bg = [{
@@ -1367,7 +1358,7 @@ class TestBlockedVerdict:
     """#100954: a genuinely unachievable goal must be refused, not completed."""
 
     def test_parse_judge_response_accepts_blocked(self):
-        from hermes_cli.goals import _parse_judge_response
+        from hermes_cli.goals.manager import _parse_judge_response
 
         verdict, reason, parse_failed, _wd = _parse_judge_response(
             '{"verdict": "blocked", "reason": "the repo was deleted"}'
@@ -1378,12 +1369,12 @@ class TestBlockedVerdict:
 
     def test_blocked_verdict_pauses_goal_instead_of_done(self, hermes_home):
         from unittest.mock import patch
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals.manager import GoalManager
 
         mgr = GoalManager(session_id="blocked-sid")
         mgr.set("delete a repository that does not exist")
         with patch(
-            "hermes_cli.goals.judge_goal",
+            "hermes_cli.goals.manager.judge_goal",
             return_value=("blocked", "the repo does not exist", False, None, False),
         ):
             decision = mgr.evaluate_after_turn(
@@ -1406,12 +1397,12 @@ class TestBlockedGoalResumesOnUserInput:
 
     @staticmethod
     def _blocked_goal(session_id: str):
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals.manager import GoalManager
 
         mgr = GoalManager(session_id=session_id)
         mgr.set("run the two agent sessions end to end")
         with patch(
-            "hermes_cli.goals.judge_goal",
+            "hermes_cli.goals.manager.judge_goal",
             return_value=("blocked", "the irreversible no-delete constraint would be breached", False, None, False),
         ):
             decision = mgr.evaluate_after_turn("I need your approval before copying the login.")
@@ -1420,7 +1411,7 @@ class TestBlockedGoalResumesOnUserInput:
         return mgr
 
     def test_user_message_reactivates_a_blocked_goal(self, hermes_home):
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals.manager import GoalManager
 
         mgr = self._blocked_goal("blocked-resume-sid")
 
@@ -1435,7 +1426,7 @@ class TestBlockedGoalResumesOnUserInput:
         mgr = self._blocked_goal("blocked-resume-judged")
         assert mgr.resume_for_user_input() is True
         with patch(
-            "hermes_cli.goals.judge_goal",
+            "hermes_cli.goals.manager.judge_goal",
             return_value=("continue", "approval given, sessions still pending", False, None, False),
         ):
             decision = mgr.evaluate_after_turn("Thanks — copying the login now and starting session A.")
@@ -1445,7 +1436,7 @@ class TestBlockedGoalResumesOnUserInput:
 
     @pytest.mark.parametrize("pause_reason", ["user-paused", "user-interrupted (Ctrl+C)"])
     def test_explicit_user_pause_is_not_undone_by_a_message(self, hermes_home, pause_reason):
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals.manager import GoalManager
 
         mgr = GoalManager(session_id=f"explicit-pause-{pause_reason[:4]}")
         mgr.set("ship the release")
@@ -1456,12 +1447,12 @@ class TestBlockedGoalResumesOnUserInput:
         assert mgr.state.paused_reason == pause_reason
 
     def test_budget_pause_is_not_undone_by_a_message(self, hermes_home):
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals.manager import GoalManager
 
         mgr = GoalManager(session_id="budget-pause-sid")
         mgr.set("ship the release", max_turns=1)
         with patch(
-            "hermes_cli.goals.judge_goal",
+            "hermes_cli.goals.manager.judge_goal",
             return_value=("continue", "still going", False, None, False),
         ):
             decision = mgr.evaluate_after_turn("did one thing")
@@ -1471,7 +1462,7 @@ class TestBlockedGoalResumesOnUserInput:
         assert mgr.state.status == "paused"
 
     def test_no_goal_or_active_goal_is_a_noop(self, hermes_home):
-        from hermes_cli.goals import GoalManager
+        from hermes_cli.goals.manager import GoalManager
 
         assert GoalManager(session_id="no-goal-sid").resume_for_user_input() is False
         mgr = GoalManager(session_id="active-goal-sid")
@@ -1479,12 +1470,175 @@ class TestBlockedGoalResumesOnUserInput:
         assert mgr.resume_for_user_input() is False
         assert mgr.is_active()
 
+    def test_needs_user_pause_resumes_once_a_reply_clears_the_blocker(self, hermes_home):
+        """A goal paused because it needs the user re-checks its blocker on each reply and resumes by
+        itself (budget kept) once a check finds it cleared; an unachievable pause never re-checks."""
+        from hermes_cli.goals.manager import GoalManager
+
+        mgr = GoalManager(session_id="needs-user-sid")
+        mgr.set("drive the three chat apps over VNC")
+        with patch("hermes_cli.goals.manager.judge_goal", return_value=("needs_user", "sign in over VNC first", False, None, False)):
+            mgr.evaluate_after_turn("I need you to sign in to ChatGPT over VNC first.")
+        assert mgr.state.status == "paused"
+        assert "waiting on you" in mgr.status_line()
+
+        replies = [("continue", "the user has not signed in yet"), ("done", "the user says they signed in")]
+        with patch("hermes_cli.goals.manager.judge_goal", side_effect=[(v, r, False, None, False) for v, r in replies]):
+            first = GoalManager(session_id="needs-user-sid").evaluate_after_turn("Okay, waiting for you.")
+            mgr = GoalManager(session_id="needs-user-sid")   # a restart between replies keeps the count
+            second = mgr.evaluate_after_turn("Thanks, I'll continue now that you're signed in.")
+        assert first["should_continue"] is False and first["message"] == ""
+        assert second["should_continue"] is True and second["continuation_prompt"]
+        assert second["message"] == "▶ Blocker cleared, resuming the goal."
+        assert mgr.state.status == "active" and mgr.state.turns_used == 1
+
+        blocked = GoalManager(session_id="unachievable-sid")
+        blocked.set("delete a repository that does not exist")
+        with patch("hermes_cli.goals.manager.judge_goal", return_value=("blocked", "the repo does not exist", False, None, False)):
+            blocked.evaluate_after_turn("The repo cannot be deleted: it does not exist.")
+        with patch("hermes_cli.goals.manager.judge_goal") as judge:
+            decision = blocked.evaluate_after_turn("Please try again.")
+        judge.assert_not_called()
+        assert decision["should_continue"] is False and blocked.state.status == "paused"
+
+    @staticmethod
+    def _paused_on_user(sid):
+        from hermes_cli.goals.manager import GoalManager
+
+        mgr = GoalManager(session_id=sid)
+        mgr.set("drive the three chat apps over VNC")
+        with patch("hermes_cli.goals.manager.judge_goal", return_value=("needs_user", "sign in to ChatGPT over VNC", False, None, False)):
+            mgr.evaluate_after_turn("I need you to sign in to ChatGPT over VNC first.")
+        return mgr
+
+    def test_idle_verify_turn_resumes_the_goal_when_it_reports_the_blocker_cleared(self, hermes_home):
+        """Where idle re-checks exist (classic CLI) they are real checks: a short goal turn that
+        verifies the blocker, judged from its report. A reply's miss there costs no check."""
+        mgr = self._paused_on_user("verify-sid")
+        with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "not signed in yet", False, None, False)):
+            mgr.evaluate_after_turn("Okay, waiting.", count_reply_misses=False)
+        assert mgr.state.blocker_checks == 0
+
+        mgr.state.next_blocker_check_at = 1.0          # the first re-check delay has passed
+        start = mgr.start_blocker_verify()
+        assert start["should_continue"] is True
+        assert "sign in to ChatGPT over VNC" in start["continuation_prompt"]
+        assert "Take no other action" in start["continuation_prompt"]
+        assert not mgr.blocker_check_due()             # one verify turn at a time
+
+        with patch("hermes_cli.goals.manager.judge_goal", return_value=("done", "the sign-in succeeds", False, None, False)) as judge:
+            decision = mgr.evaluate_after_turn("I checked: the ChatGPT sign-in succeeds now.", count_reply_misses=False)
+        assert "the ChatGPT sign-in succeeds now" in judge.call_args.args[1]
+        assert decision["should_continue"] is True and decision["message"] == "▶ Blocker cleared, resuming the goal."
+        assert mgr.state.status == "active" and mgr.state.turns_used == 2   # the verify turn spent budget
+
+    def test_three_failed_idle_verify_turns_hold_the_goal(self, hermes_home):
+        """Automatic checks are bounded: the third failed verify turn turns the pause into a plain hold
+        (no further verify turn, status names /goal resume), and the count survives a restart."""
+        from hermes_cli.goals.manager import GoalManager
+
+        mgr = self._paused_on_user("held-sid")
+        with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "still signed out", False, None, False)) as judge:
+            for _ in range(3):
+                mgr = GoalManager(session_id="held-sid")
+                mgr.state.next_blocker_check_at = 1.0
+                assert mgr.start_blocker_verify()["should_continue"] is True
+                decision = mgr.evaluate_after_turn("I checked: still signed out.", count_reply_misses=False)
+        assert judge.call_count == 3
+        assert "holds until /goal resume" in decision["message"]
+        mgr.state.next_blocker_check_at = 1.0
+        assert mgr.start_blocker_verify()["should_continue"] is False
+        assert mgr.state.status == "paused" and mgr.state.turns_used == 4
+        line = GoalManager(session_id="held-sid").status_line()
+        assert "/goal resume to continue" in line and "waiting on you" not in line
+
+    def test_a_verify_turn_that_never_reports_is_a_failed_check_and_the_next_is_scheduled(self, hermes_home):
+        """A failed or interrupted verify turn (or one a restart lost) must not wedge the checks: the
+        surface's abandon, or the turn's deadline passing, counts one failed check and re-arms the next."""
+        from hermes_cli.goals.manager import GoalManager
+
+        mgr = self._paused_on_user("lost-verify-sid")
+        mgr.state.next_blocker_check_at = 1.0
+        assert mgr.start_blocker_verify()["should_continue"] is True
+        mgr.abandon_blocker_verify()                     # the CLI saw the verify turn fail
+        mgr = GoalManager(session_id="lost-verify-sid")
+        assert mgr.state.blocker_checks == 1 and not mgr.state.blocker_verify_pending
+        assert mgr.state.next_blocker_check_at > 0 and mgr.awaiting_user()
+
+        mgr.state.next_blocker_check_at = 1.0
+        assert mgr.start_blocker_verify()["should_continue"] is True
+        mgr = GoalManager(session_id="lost-verify-sid")  # restart: the verify turn never reported
+        mgr.state.next_blocker_check_at = 1.0           # ... and its deadline passed
+        with patch("hermes_cli.goals.manager.judge_goal") as judge:
+            missed = mgr.start_blocker_verify()
+        judge.assert_not_called()
+        assert missed["should_continue"] is False
+        mgr = GoalManager(session_id="lost-verify-sid")
+        assert mgr.state.blocker_checks == 2 and mgr.state.next_blocker_check_at > time.time()
+
+    def test_a_cleared_verify_turn_on_the_last_turn_of_budget_does_not_overrun_it(self, hermes_home):
+        from hermes_cli.goals.manager import GoalManager
+
+        mgr = GoalManager(session_id="budget-verify-sid")
+        mgr.set("drive the three chat apps over VNC", max_turns=2)
+        with patch("hermes_cli.goals.manager.judge_goal", return_value=("needs_user", "sign in", False, None, False)):
+            mgr.evaluate_after_turn("Please sign in over VNC.")
+        mgr.state.next_blocker_check_at = 1.0
+        assert mgr.start_blocker_verify()["should_continue"] is True       # turn 2 of 2
+        with patch("hermes_cli.goals.manager.judge_goal", return_value=("done", "signed in", False, None, False)):
+            decision = mgr.evaluate_after_turn("I checked: the sign-in succeeds.", count_reply_misses=False)
+        assert decision["should_continue"] is False and not decision["continuation_prompt"]
+        assert mgr.state.status == "paused" and mgr.state.turns_used == 2
+
+    @pytest.mark.parametrize("other_writer", ["pause", "clear", "replace"])
+    def test_a_blocker_check_never_overwrites_a_goal_changed_while_it_ran(self, hermes_home, other_writer):
+        """Another viewer pausing, clearing or replacing the goal while the check's judge waits wins: the
+        stale result is not saved and no continuation is queued."""
+        from hermes_cli.goals.manager import GoalManager, load_goal
+
+        mgr = self._paused_on_user("stale-check-sid")
+
+        def judge_while_another_viewer_acts(*_a, **_k):
+            other = GoalManager(session_id="stale-check-sid")
+            {"pause": lambda: other.pause(reason="user-paused"), "clear": other.clear,
+             "replace": lambda: other.set("a different goal")}[other_writer]()
+            return ("done", "signed in", False, None, False)
+
+        with patch("hermes_cli.goals.manager.judge_goal", side_effect=judge_while_another_viewer_acts):
+            decision = mgr.evaluate_after_turn("I signed in.")
+        assert decision["should_continue"] is False and not decision["continuation_prompt"]
+        stored = load_goal("stale-check-sid")
+        expected = {"pause": ("paused", "user-paused"), "clear": ("cleared", stored.goal),
+                    "replace": ("active", "a different goal")}[other_writer]
+        assert (stored.status, stored.paused_reason if other_writer == "pause" else stored.goal) == expected
+
+    def test_judge_paused_goal_status_says_how_to_resume_before_the_reason(self, hermes_home):
+        """A judge pause holds until /goal resume (a later user message never re-judges a paused
+        goal), so the persistent status line must name the command — ahead of the judge's reason,
+        which runs long and is the part a width-truncated dock row cuts off."""
+        from hermes_cli.goals.manager import GoalManager
+
+        mgr = GoalManager(session_id="blocked-status-sid")
+        mgr.set("drive the three chat apps over VNC")
+        long_reason = "The agent can't continue until the user signs into ChatGPT over VNC. " * 4
+        with patch("hermes_cli.goals.manager.judge_goal", return_value=("blocked", long_reason, False, None, False)):
+            mgr.evaluate_after_turn("I need you to sign in first.")
+        # The user's next turn does not resume or re-judge it.
+        with patch("hermes_cli.goals.manager.judge_goal") as judge:
+            mgr.evaluate_after_turn("Signed in, all good now.")
+        judge.assert_not_called()
+        assert mgr.state is not None and mgr.state.status == "paused"
+
+        line = mgr.status_line()
+        assert "/goal resume" in line
+        assert line.index("/goal resume") < line.index(long_reason.strip()[:30])
+
 
 def test_goal_session_db_is_the_registry_shared_handle(hermes_home):
     """GoalManager must borrow the process-wide registry store for ``state.db`` rather than
     opening its own: a second writer per profile carries its own token-writer thread and
     close-time checkpoint beside the gateway's handle (the #90837 corruption shape)."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     from persistence.sqlite import _registry as registry
 
     db = goals._get_session_db()
@@ -1500,8 +1654,8 @@ def test_goal_session_db_is_the_registry_shared_handle(hermes_home):
 @pytest.mark.parametrize("mutation, expected_status", [("pause", "paused"), ("clear", "cleared")])
 def test_judge_does_not_overwrite_concurrent_goal_mutation(hermes_home, mutation, expected_status):
     """A command issued while the judge is running remains authoritative."""
-    from hermes_cli import goals
-    from hermes_cli.goals import GoalManager, load_goal
+    from hermes_cli.goals import manager as goals
+    from hermes_cli.goals.manager import GoalManager, load_goal
 
     session_id = f"judge-race-{mutation}"
     mgr = GoalManager(session_id=session_id)
@@ -1526,7 +1680,7 @@ def test_judge_does_not_overwrite_concurrent_goal_mutation(hermes_home, mutation
 
 
 def test_continuation_gap_normalization_is_uncapped(hermes_home):
-    from hermes_cli.goals import GoalManager, normalize_goal_continuation_gap
+    from hermes_cli.goals.manager import GoalManager, normalize_goal_continuation_gap
 
     assert GoalManager(session_id="gap-default").min_continuation_gap_seconds == 0
     assert normalize_goal_continuation_gap(0) == 0
@@ -1538,7 +1692,7 @@ def test_continuation_gap_normalization_is_uncapped(hermes_home):
 def test_judged_save_loses_to_a_goal_replaced_after_its_identity_read(hermes_home, monkeypatch):
     """A ``/goal <new>`` committed between the judge's identity read and its write keeps its row:
     the judged save is one compare-and-set, so the stale verdict writes nothing and is superseded."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     from persistence.sqlite.housekeeping.state_meta import SQLiteStateMetaRepository
 
     sid = "judge-write-race"

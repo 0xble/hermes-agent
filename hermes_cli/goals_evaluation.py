@@ -107,7 +107,7 @@ def evaluate_goal_snapshot(manager: GoalManager, last_response: str, **kwargs: A
     from hermes_cli.goals import GoalState, _decision, _get_session_db, goal_autonomy_enabled
 
     state = manager.state
-    if state is None or state.status != "active":
+    if state is None or not manager.judges_after_turn():
         return _decision(state.status if state else None, False, None, "inactive", "no active goal", "")
     if goal_autonomy_enabled() and getattr(state, "_legacy_migration_pending", False):
         return _decision("active", False, None, "persistence_failed", "goal migration was not saved",

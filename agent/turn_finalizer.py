@@ -672,7 +672,7 @@ def _stamp_turn_result_failure(agent, result, final_response, turn_exit_reason, 
         stamp_failure(result, exit_failure.reason, exit_failure.retryable)
 
 
-def _settle_leftover_steer(agent, result) -> None:
+def _settle_leftover_steer(agent, result) -> bool:
     """Hand back a leftover /steer and clear the interrupt at turn end.
 
     A /steer landing after the final assistant turn has no tool batch to drain into; hand it
@@ -680,12 +680,16 @@ def _settle_leftover_steer(agent, result) -> None:
     stays buffered: the claim's settlement returns it to its own queue place. The user's own Stop
     is the exception: handing a steer back would start the turn they just stopped, so it is
     dropped (a ticketed transfer unread, so its owner's withdraw still reclaims it). Read live,
-    not from the loop's ``interrupted`` snapshot: a Stop during finalizer cleanup counts too."""
+    not from the loop's ``interrupted`` snapshot: a Stop during finalizer cleanup counts too. Returns whether
+    the user's Stop was pending, read in the same step that clears it."""
     from agent.interrupt_control import settle_turn_end_steer
 
-    leftover = settle_turn_end_steer(agent)
+    leftover, user_stop = settle_turn_end_steer(agent)
     if leftover:
         result["pending_steer"] = leftover
+        from agent.voice_turn_route import note_leftover_aside
+        note_leftover_aside(agent, leftover, vars(agent).get("_steer_leftover_voices") or [None])
+    return user_stop
 
 
 def finalize_turn(
@@ -911,7 +915,7 @@ def finalize_turn(
     agent._response_was_previewed = False
     agent._reused_response_text = None
     stamp_interrupt_result(agent, result, interrupted)
-    _settle_leftover_steer(agent, result)
+    stopped = _settle_leftover_steer(agent, result)
     agent._stream_callback = None  # don't leak into future calls
 
     # A voice turn's model route ends with the turn: memory sync and the background review
@@ -929,10 +933,12 @@ def finalize_turn(
         review_skills=_should_review_skills, vetoed=vetoed,
     )
 
-    # Opt-in (compression.prepare_ahead): near the trigger, write the next compaction summary
-    # between turns. No-op otherwise; never raises. Not after a vetoed turn (no model calls).
+    # compression.prepare_ahead (default on): near the trigger, write the next compaction summary
+    # between turns. No-op otherwise; never raises. Not after a vetoed turn (no model calls), nor after a
+    # stopped one: Stop cancels the turn's pending pass and must not start a fresh summary request. ``stopped``
+    # covers a Stop that landed after the loop, during cleanup, whose flags the settle step just cleared.
     from agent.prepared_compaction import maybe_prepare
-    if not vetoed:
+    if not vetoed and not interrupted and not stopped:
         maybe_prepare(agent, messages, origin="turn-end")
 
     # Memory provider on_session_end()/shutdown_all() are NOT called here:

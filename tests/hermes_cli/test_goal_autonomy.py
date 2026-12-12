@@ -49,7 +49,7 @@ def proof(db):
 
 
 def test_replace_reports_each_missing_requirement(home):
-    from hermes_cli.goals import GoalContract, GoalManager
+    from hermes_cli.goals.manager import GoalContract, GoalManager
 
     mgr = GoalManager("autonomy")
     limits = "Never restart the gateway\nNever weaken the canary"

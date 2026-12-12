@@ -23,7 +23,7 @@ def hermes_home(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
 
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     from persistence_assembly import close_stores_under
 
     # These tests own fresh temporary DB files, never live process-held generations.

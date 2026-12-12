@@ -523,7 +523,7 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platform_registry import registered_trait as _registered_trait
 from gateway.platforms.base_post_delivery import run_post_delivery_callback
 from gateway.platforms.base_delivery_ledger import (
-    finalize_final_obligation, ledger_attempted, ledger_bracket, record_final_obligation)
+    ledger_attempted, reply_is_private)
 from gateway.platforms.base_exec_approval import (
     approval_timeout_seconds, ea_action_labels, ea_default_reason_text, ea_header_text,
     ea_reason_label_text, ea_smart_deny_line_text, exec_approval_cmd_budget, format_approval_deadline_line,
@@ -1923,11 +1923,7 @@ def merge_pending_message_event(pending_messages: dict[str, MessageEvent], sessi
                 existing.message_type = MessageType.PHOTO
             elif existing_type == MessageType.TEXT and event.message_type != MessageType.TEXT:
                 existing.message_type = event.message_type
-            # Drop the *derived* STT cache (event changed); the echo ledger must survive or
-            # notes echo twice.
-            for attr in ("_gateway_pending_stt_text", "_gateway_pending_stt_transcripts", "_gateway_pending_stt_task"):
-                if hasattr(existing, attr):
-                    delattr(existing, attr)
+            existing.forget_pending_stt()
             return
         both_text = existing_type == MessageType.TEXT and event.message_type == MessageType.TEXT
         if merge_text and both_text:
@@ -4703,12 +4699,13 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
 
     def _wants_auto_tts(self, event: MessageEvent, session_key: str, interrupt_event: asyncio.Event,
                         text_content: str, media_files: list) -> bool:
-        """Auto-TTS on voice input (voice-first), gated by /voice or voice.auto_tts;
-        skipped when streaming TTS already delivered audio this turn."""
+        """Auto-TTS on voice input (voice-first), gated by /voice or voice.auto_tts; skipped when streaming
+        TTS already delivered audio this turn or the reply carries audio (an image or a file still speaks)."""
         generation = getattr(interrupt_event, "_hermes_run_generation", None)
         return bool(
-            self._should_auto_tts_for_chat(event.source.chat_id)
-            and event.message_type == MessageType.VOICE and text_content and not media_files
+            self._should_auto_tts_for_chat(event.source.chat_id) and event.message_type == MessageType.VOICE
+            and text_content and not any(os.path.splitext(p)[1].lower() in _AUDIO_EXTS for p, _ in media_files)
+            and not event.voice_reply_consumed
             and not self._streaming_tts_turn_completed(session_key, generation, event=event))
 
     async def _play_tts_file(
@@ -4749,12 +4746,14 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
     async def _record_delivery_obligation(
         self, event: MessageEvent, session_key: str, text_content: str,
         delivery_adapter: "BasePlatformAdapter", is_ephemeral_response: bool, *,
-        metadata: Optional[dict[str, Any]] = None, outbox_refused: bool = False) -> Optional[str]:
+        metadata: Optional[dict[str, Any]] = None, outbox_refused: bool = False,
+        routing_metadata: Optional[dict[str, Any]] = None) -> Optional[str]:
         """Ledger the final response BEFORE the send so a crash before platform ACK redelivers on
         next boot; best-effort, skips slash-command and ephemeral replies. Returns the obligation id
         or None. ``outbox_refused`` ledgers an outbox-covered final after the adapter refused it
         before sending: the outbox never replays a proven-unsent row, the ledger's reconnect sweep does."""
-        if (is_ephemeral_response or (not outbox_refused and self._outbox_covers_final(event, delivery_adapter)) or
+        if (is_ephemeral_response or reply_is_private(self, event)
+                or (not outbox_refused and self._outbox_covers_final(event, delivery_adapter)) or
                 str(event.text or "").lstrip().startswith(
                     ("/", self.typed_command_prefix or "!"))):
             return None
@@ -4784,6 +4783,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
                 platform=str(getattr(source.platform, "value", source.platform)),
                 chat_id=source.chat_id, thread_id=getattr(source, "thread_id", None),
                 content=ledger_content,
+                routing_metadata=(routing_metadata if routing_metadata is not None else
+                                  delivery_adapter._final_delivery_metadata(source, metadata or {})),
                 adapter_profile=getattr(delivery_adapter, "_owner_profile", None),
                 resume_marker=getattr(event, "_restart_note_expected_marker", None),
                 resume_turn_id=getattr(event, "_gateway_active_turn_token", None))
@@ -4913,6 +4914,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         record_delivery(result)  # a footer the captioned photo lost goes out on its own (#74547):
         await send_footer_unless_captioned(self, event.source.chat_id, images, result, metadata, record_delivery)
 
+    def _final_delivery_metadata(self, source: SessionSource, metadata: dict[str, Any]) -> dict[str, Any]:
+        """Resolve transport metadata before recording and sending the same final."""
+        return metadata
+
     async def send_final_ledgered(
         self, event: MessageEvent, session_key: str, text_content: str, metadata: dict[str, Any], *,
         reply_to: Optional[str], is_ephemeral_response: bool = False, release_marker: bool = True,
@@ -4926,11 +4931,12 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         Returns the result with the adapter that sent it: that adapter owns ``result.message_id``
         (an ephemeral delete must go to the same transport)."""
         delivery_adapter = self._final_delivery_adapter(event.source)
+        metadata = delivery_adapter._final_delivery_metadata(event.source, metadata or {})
         logger.info("[%s] Sending response (%d chars) to %s", delivery_adapter.name,
                     len(text_content), event.source.chat_id)
         obligation_id = await self._record_delivery_obligation(
             event, session_key, text_content, delivery_adapter, is_ephemeral_response,
-            metadata=metadata)
+            metadata=metadata, routing_metadata=metadata)
         if obligation_id is not None and release_marker:
             # The ledger now owns the crash recovery. It carries text only, so a caller with
             # attachments still to send keeps the marker until they are delivered.
@@ -4965,7 +4971,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
                 and self._outbox_covers_final(event, delivery_adapter)):
             obligation_id = await self._record_delivery_obligation(
                 event, session_key, text_content, delivery_adapter, is_ephemeral_response,
-                metadata=metadata, outbox_refused=True)
+                metadata=metadata, routing_metadata=metadata, outbox_refused=True)
         stop_reply_clock(delivery_adapter, event.source.chat_id, result)
         if on_refused is not None and not getattr(result, "success", False):
             # Ledger whatever must follow this message BEFORE finalizing it: finalizing can run a
@@ -5133,6 +5139,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         ``stop_event`` is passed only when the (possibly overridden) ``_keep_typing`` accepts it."""
         if not typing_refresh_wanted(self, event):  # heartbeats, and senders admission will drop (#149024)
             return None
+        if getattr(event, "voice_consult", False) and not getattr(event, "voice_text_mirror", False):
+            return None  # a voice-only consult's reply never posts here
         kwargs: dict[str, Any] = {"interval": self.typing_refresh_interval, "metadata": metadata}
         if self._accepts_kwarg(self._keep_typing, "stop_event", var_kw=False, unknown=True):
             kwargs["stop_event"] = interrupt_event
@@ -5418,6 +5426,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
                 logger.info("[%s] Suppressing stale response for interrupted session %s", self.name,
                             session_key)
                 response = None
+            voice_only = event.voice_reply_consumed and not event.voice_text_mirror  # attachments only
             if not response:
                 logger.debug("[%s] Handler returned empty/None response for %s", self.name, event.source.chat_id)
             else:
@@ -5444,13 +5453,13 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
                 if text_content or extracted.copy_blocks or extracted.images or extracted.media_files or extracted.local_files \
                         or _tts_paths or _tts_caption_delivered:
                     call_typing_with_metadata(self.pause_typing_for_chat, event.source.chat_id, metadata=_typing_metadata)
-                if text_content and not _tts_caption_delivered:
+                if text_content and not _tts_caption_delivered and not voice_only:
                     await self._send_final_text(
                         event, session_key, text_content, _final_thread_metadata,
                         is_ephemeral_response, _ephemeral_ttl, _record_delivery,
                         attachments_pending=bool(
                             extracted.copy_blocks or extracted.images or extracted.media_files or extracted.local_files))
-                if extracted.copy_blocks:
+                if extracted.copy_blocks and not voice_only:
                     await self._send_copy_blocks(
                         event, session_key, extracted.copy_blocks, _final_thread_metadata,
                         lambda result: _record_delivery(result, required=True),
@@ -5458,11 +5467,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
                         is_ephemeral_response=is_ephemeral_response, ephemeral_ttl=_ephemeral_ttl)
                 await self._deliver_attachments(
                     event, extracted, _final_thread_metadata,
-                    anything_sent=delivery_attempted or _tts_caption_delivered,
+                    anything_sent=delivery_attempted or _tts_caption_delivered or voice_only,
                     record_delivery=_record_delivery, session_key=session_key,
                     is_ephemeral_response=is_ephemeral_response)
             await self._release_turn_marker(event)
-            processing_ok = (delivery_succeeded and not required_delivery_failed) if delivery_attempted else not bool(response)
+            processing_ok = (delivery_succeeded and not required_delivery_failed) if delivery_attempted else (not response or voice_only)
             # A deferred command's own reply was its outcome, unless that reply failed to deliver.
             self._resolve_deferred_command(event, outcome_visible=delivery_succeeded or not delivery_attempted)
             # Clean up the per-turn streaming-TTS flag.

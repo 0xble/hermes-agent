@@ -6,8 +6,8 @@ from unittest.mock import patch
 
 import pytest
 
-from hermes_cli import goals
-from hermes_cli.goals import GoalManager
+from hermes_cli.goals import manager as goals
+from hermes_cli.goals.manager import GoalManager
 from tests.fixtures.storage_seed import append_message, ensure_session
 from tests.fixtures.storage_holder import raw_holder
 

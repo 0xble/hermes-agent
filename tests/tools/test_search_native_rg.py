@@ -12,7 +12,7 @@ import os
 import pytest
 
 from terminal_backends.local import LocalEnvironment
-from tools.file_operations import ShellFileOperations
+from tools.builtin.files.operations import ShellFileOperations
 
 pytestmark = pytest.mark.platforms("posix")  # native rg lane is POSIX-only
 
@@ -63,12 +63,12 @@ def _normalized(result):
 def test_filename_walker_thread_bound_reaches_real_rg_on_both_lanes(
     tree, ops_factory, monkeypatch, native,
 ):
-    from tools import file_operations_search
+    from tools.builtin.files import search as file_operations_search
 
     monkeypatch.setenv("HERMES_NATIVE_FILE_READ", native)
     monkeypatch.setattr(os, "cpu_count", lambda: 28)
     ops = ops_factory(tree, [])
-    if not ops._has_command("rg"):
+    if not ops.shell.has_command("rg"):
         pytest.skip("search thread-budget integration requires ripgrep")
     calls = []
     real_popen = file_operations_search.subprocess.Popen
@@ -127,14 +127,14 @@ def test_native_runner_honours_deadline_and_interrupt_while_rg_is_silent(tree, o
 
     ops = ops_factory(tree, [])
     started = time.monotonic()
-    result = ops._run_rg_native(["sh", "-c", "'sleep 30'"], 5, timeout=1)
+    result = ops.searcher._run_rg_native(["sh", "-c", "'sleep 30'"], 5, timeout=1)
     assert result.exit_code == 124 and time.monotonic() - started < 5
 
     tid = threading.get_ident()
     threading.Timer(0.3, lambda: interrupt.set_interrupt(True, tid)).start()
     try:
         started = time.monotonic()
-        result = ops._run_rg_native(["sh", "-c", "'sleep 30'"], 5, timeout=30)
+        result = ops.searcher._run_rg_native(["sh", "-c", "'sleep 30'"], 5, timeout=30)
     finally:
         interrupt.set_interrupt(False, tid)
     assert result.exit_code == 130 and time.monotonic() - started < 5
@@ -173,4 +173,4 @@ def test_local_search_runs_the_pinned_ripgrep_not_the_first_on_path(_local_env, 
     monkeypatch.setattr(pm, "installed_package",
                         lambda name: InstalledPackage(pinned.parent, "15", pinned) if name == "ripgrep" else None)
     ops = ShellFileOperations(_local_env, cwd=str(tmp_path))
-    assert ops._resolve_command("rg") == str(pinned).replace("\\", "/")
+    assert ops.shell.resolve_command("rg") == str(pinned).replace("\\", "/")

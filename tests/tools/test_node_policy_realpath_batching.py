@@ -3,7 +3,7 @@ import pytest
 
 pytest_plugins = ("tests.tools.test_named_node_execution",)
 from tests.tools.test_named_node_execution import call, peers as _peers  # noqa: F401
-from tools.file_operations import ShellFileOperations
+from tools.builtin.files.operations import ShellFileOperations
 
 pytestmark = pytest.mark.platforms("posix")
 

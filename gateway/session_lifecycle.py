@@ -750,7 +750,7 @@ class SessionLifecycleMixin:
         started. ``expected_turn_id`` permits that owner to clear its replacement
         marker while still refusing a marker belonging to a later turn.
         """
-        def _apply(entry: SessionEntry):
+        def _matches(entry: SessionEntry):
             if not entry.resume_pending:
                 return False
             current = (entry.session_id, entry.resume_marker_token, entry.last_resume_marked_at)
@@ -768,15 +768,25 @@ class SessionLifecycleMixin:
                 and entry.resume_turn_id != expected_turn_id
             ):
                 return False
-            entry.resume_pending = False
-            entry.resume_reason = None
-            entry.resume_marker_token = None
-            entry.resume_turn_id = None
-            entry.resume_predecessor_turn_id = None
-            entry.resume_human = True
-            entry.last_resume_marked_at = None
-        return self._update_entry(session_key, _apply)
+            return True
 
+        cleared = dict(resume_pending=False, resume_reason=None, resume_marker_token=None,
+                       resume_turn_id=None, resume_predecessor_turn_id=None, resume_human=True,
+                       last_resume_marked_at=None)
+
+        def _prepare(entry: SessionEntry):
+            if not _matches(entry):
+                return "abort", None, None
+            return "write", {**(entry.to_dict() or {}), **cleared}, None
+
+        def _publish(entry: SessionEntry, _state: Any) -> bool:
+            if not _matches(entry):
+                return False
+            for field, value in cleared.items():
+                setattr(entry, field, value)
+            return True
+
+        return self._persist_entry_candidate(session_key, _prepare, _publish)
 
     def prune_old_entries(self, max_age_days: int) -> int:
         """Drop routing entries idle (by ``updated_at``) for more than max_age_days; suspended

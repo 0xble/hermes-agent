@@ -17,7 +17,7 @@ from agent.interrupt_compat import request_hard_interrupt
 from agent.message_sanitization import INTERRUPTED_TAIL_MARKER
 from agent.session_activity import format_iteration_progress
 from dataclasses import dataclass, field
-from tools import file_state
+from tools.builtin.files import state as file_state
 from agent.subagents.config import _get_child_timeout, _get_subagent_approval_callback, _get_worktree_isolation
 from agent.subagents.progress import _quiet, _resolve_workspace_hint, _safe_progress
 from agent.subagents.registry import (

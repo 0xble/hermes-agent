@@ -8,7 +8,7 @@ import json
 
 import pytest
 
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 from tools.skills_tool import _skill_view_with_bump, reset_skill_view_dedup
 from tests.fixtures.storage_seed import append_message, ensure_session
 

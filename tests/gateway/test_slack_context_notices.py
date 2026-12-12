@@ -77,7 +77,8 @@ async def test_private_notice_and_slash_fallback_use_context(adapter):
     assert (await slack.send_private_notice("C1", "U1", "**FYI**", metadata=metadata)).success
     assert client.chat_postEphemeral.await_args.kwargs["text"] == "FYI"
     assert client.chat_postEphemeral.await_args.kwargs["blocks"][0]["type"] == "context"
-    assert (await slack._post_ephemeral_fallback("C1", {"user_id": "U1"}, "**FYI**", metadata)).success
+    delivered, error = await slack._post_ephemeral_fallback("C1", {"user_id": "U1"}, ["**FYI**"], metadata)
+    assert (delivered, error) == (1, "")
     assert client.chat_postEphemeral.await_args.kwargs["text"] == "FYI"
     assert client.chat_postEphemeral.await_args.kwargs["blocks"][0]["type"] == "context"
 

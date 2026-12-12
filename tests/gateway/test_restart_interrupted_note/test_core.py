@@ -718,13 +718,11 @@ def _configure_real_final_delivery(adapter, store):
 async def test_real_nonstream_delivery_reconciles_after_runner_clears_resume_pending(tmp_path, monkeypatch):
     """The runner returns text, clears resume_pending, then the adapter performs final delivery."""
     from gateway import run_turn
-    from gateway.run_turn import GatewayTurnMixin
-
     adapter = NoteAdapter()
     store, entry, _ = _pending_store(tmp_path, adapter)
     store.set_restart_note_message_id(entry.session_key, "note-real")
     _configure_real_final_delivery(adapter, store)
-    runner = object.__new__(GatewayTurnMixin)
+    runner = object.__new__(GatewayRunner)
     runner._delivery_adapter_for = lambda _source: adapter
     runner._should_send_voice_reply = lambda *args, **kwargs: False
     monkeypatch.setattr(run_turn, "diagnostic_wake_muted", lambda _event: False)

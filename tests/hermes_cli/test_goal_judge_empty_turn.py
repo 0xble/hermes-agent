@@ -11,8 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from hermes_cli import goals
-from hermes_cli.goals import GoalManager
+from hermes_cli.goals import manager as goals
+from hermes_cli.goals.manager import GoalManager
 from tests.hermes_cli.test_goal_judge_evidence import _record_tool_call, _session_db
 
 PLACEHOLDER = goals.JUDGE_EMPTY_RESPONSE_PLACEHOLDER

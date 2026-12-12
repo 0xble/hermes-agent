@@ -3,7 +3,7 @@
 A loop stops when the agent ends a wakeup reply with ``LOOP_COMPLETE`` on its own line, when
 ``--times N`` ticks have fired, when the ``--until`` judge rules the condition met, or when the
 ``loops.max_ticks`` backstop pauses it. State lives in the session store's ``state_meta`` (same contract as
-``hermes_cli/goals.py``); CLI, gateway, and TUI all drive it through :class:`LoopManager`.
+``hermes_cli/goals/``); CLI, gateway, and TUI all drive it through :class:`LoopManager`.
 """
 
 from __future__ import annotations
@@ -452,7 +452,7 @@ def _get_session_db() -> Optional[Any]:
     write (the /goal bug class, #88965).
     """
     try:
-        from hermes_cli.goals import _get_session_db as _goals_db
+        from hermes_cli.goals.manager import _get_session_db as _goals_db
     except Exception as exc:  # pragma: no cover
         logger.debug("LoopManager: store bootstrap failed (%s)", exc)
         return None
@@ -530,7 +530,7 @@ def save_loop(session_id: str, state: Optional[LoopState] = None, *, cursor=None
     if db is None:
         if cursor is not None:
             raise RuntimeError("session-control store unavailable")
-        from hermes_cli.goals import _warn_dropped_write
+        from hermes_cli.goals.manager import _warn_dropped_write
 
         _warn_dropped_write("LoopManager", "loop", session_id)
         return None
@@ -1363,10 +1363,11 @@ class LoopManager(LoopRevisionsMixin):
             if verdict == "done":
                 return self._stop("done", f"stop condition met: {reason}",
                                   f"✓ Loop finished after {ticks} — {reason}", **judged)
-            if verdict == "blocked":
+            if verdict in ("blocked", "needs_user"):
                 # An unachievable stop condition is no-progress evidence, not a terminal loop
                 # failure. Keep the loop active and use the shared quiet ladder before retrying.
-                why = f"stop condition judged unachievable: {reason}"
+                why = (f"stop condition needs user action: {reason}" if verdict == "needs_user"
+                       else f"stop condition judged unachievable: {reason}")
                 cap: Optional[tuple[str, str, str]] = None
 
                 def settle_blocked(state: LoopState) -> None:

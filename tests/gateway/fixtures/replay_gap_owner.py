@@ -28,8 +28,10 @@ class Owner:
         from tests.fakes.runtime_owner import begin_runtime_epoch
         from tests.fixtures.storage_seed import seed_session
         self.loop, self.events, self.running = asyncio.get_running_loop(), asyncio.Queue(), threading.Event()
-        self.blocked, self.reattached = threading.Event(), threading.Event()
+        self.reattached = threading.Event()
         self.pause, self.gaps, self.turns, self.ref = pause, [], [], SessionRef("owned", "s")
+        self.write_blocked = threading.Event()
+        self.failures: list[BaseException] = []  # from the writer and turn threads, raised by finish()
         self.running.set()
         self.store = open_persistence(profile_scope(home=db_path.parent))
         seed_session(self.store, "s", "test")
@@ -43,8 +45,9 @@ class Owner:
 
     def write(self, frame):  # the viewer's socket
         if not self.running.is_set():
-            self.blocked.set()
-        self.running.wait(30)
+            self.write_blocked.set()
+            if not self.running.wait(30):
+                self.failures.append(AssertionError("the viewer stayed paused 30 s: the turn never resumed it"))
         self.loop.call_soon_threadsafe(self.events.put_nowait, frame)
         return True
 
@@ -69,14 +72,22 @@ class Owner:
         return result
 
     def _turn(self, row, pause):
+        # Runs on its own thread: a failure is recorded for finish() to raise in the test's thread.
+        try:
+            self._run_turn(row, pause)
+        except BaseException as exc:
+            self.failures.append(exc)
+        finally:
+            self.running.set()
+
+    def _run_turn(self, row, pause):
         from gateway.session_settlement_recovery import commit_and_publish
         if pause:
-            self.running.clear()  # Ctrl-Z mid-turn
+            self.running.clear()  # Ctrl-Z before message.start
         self.authority._stamp_claim(self.ref, self.live, row)
-        if pause:
-            # A drain can capture a whole batch before blocking. Park its writer first so the
-            # following 400 deltas fill the pending mailbox, rather than an in-flight batch.
-            assert self.blocked.wait(5), "viewer writer did not pause"
+        # The writer takes a whole batch off the queue. Pin that batch before flooding it.
+        if pause and not self.write_blocked.wait(10):
+            raise AssertionError("the paused viewer's writer never blocked: the flood cannot overflow its batch")
         for index, delta in enumerate(DELTAS):
             if pause == "live" and index == 400:
                 self.running.set()  # fg mid-turn
@@ -85,10 +96,11 @@ class Owner:
         with self.live.event_stream.lock:
             self.authority.executing.pop("s", None)
         commit_and_publish(self.authority, self.live, self.ref, row, FINAL, "completed", None, {})
-        self.running.set()
 
     def finish(self):
         self.running.set()
         for turn in self.turns:
             turn.join(10)
         self.store.close()
+        if self.failures:
+            raise self.failures[0]

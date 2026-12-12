@@ -7,7 +7,7 @@ from agent.completion_notices.rendering import format_process_notification
 
 @pytest.mark.parametrize("source", [None, "kill_all", "gateway_shutdown"])
 def test_goal_lifted_barrier_is_outcome_only(monkeypatch, source):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     outcome = None if source is None else {
         "completion_reason": "killed", "termination_source": source, "exit_code": -15,
@@ -25,7 +25,7 @@ def test_goal_lifted_barrier_is_outcome_only(monkeypatch, source):
 
 
 def test_goal_explicit_user_kill_keeps_its_attribution(monkeypatch):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     monkeypatch.setattr(goals, "_process_outcome", lambda sid: {
         "completion_reason": "killed", "termination_source": "process.kill", "exit_code": -15,

@@ -334,12 +334,12 @@ class CellAuthority:
                               "belonged to has settled, so its tool authority is retired.")
         # The cell context was copied at cell start, so a flag the RPC handler set for this
         # call is not in it. Forward the sandbox-read flag explicitly.
-        from tools.file_tools import sandbox_read_active
+        from tools.builtin.files.tool import sandbox_read_active
         return self.ctx.run(self._invoke, tool_name, tool_args, sandbox_read_active())
 
     def _invoke(self, tool_name: str, tool_args: dict, sandbox_read: bool = False) -> str:
         if sandbox_read:
-            from tools.file_tools import sandbox_read_context
+            from tools.builtin.files.tool import sandbox_read_context
             with sandbox_read_context():
                 return self._invoke(tool_name, tool_args)
         previous = None

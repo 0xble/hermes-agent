@@ -208,6 +208,7 @@ class GatewayProcessNotificationsMixin:
             Platform, asyncio, jittered_backoff, logger,
         )
         from terminal_backends.process_registry import process_registry
+        from gateway.session_finite import held_for_finite_turn
         from agent.completion_notices.rendering import acknowledge_survivor_notifications, format_process_notification
         from tools.process_registry_survival import is_restart_safe
         session_id = watcher["session_id"]
@@ -237,6 +238,8 @@ class GatewayProcessNotificationsMixin:
             if self._follow_process_route(watcher, session):
                 platform_name = watcher.get("platform", "")
                 chat_id, thread_id = watcher.get("chat_id", ""), watcher.get("thread_id", "")
+            if session.exited and held_for_finite_turn(session_id):
+                continue  # a finite turn takes its own completions
             surface = await self._process_watcher_surface(watcher, session, silent, session_id)
             if surface is None:
                 break

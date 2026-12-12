@@ -81,7 +81,7 @@ async def test_a_delivered_loop_tick_settles_despite_interference_during_its_jud
     monkeypatch.setattr(adapter, 'send', send)
     monkeypatch.setattr(runner, '_handle_message_with_agent', turn)
     monkeypatch.setattr(runner, '_post_turn_goal_continuation', slow_goal_judge)
-    monkeypatch.setattr('hermes_cli.goals.judge_goal', Mock(return_value=('done', 'x', None, None, None)))
+    monkeypatch.setattr('hermes_cli.goals.manager.judge_goal', Mock(return_value=('done', 'x', None, None, None)))
 
     def admissions():
         owner = runner.session_store.peek_session_id(key)

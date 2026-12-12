@@ -19,7 +19,7 @@ import time
 from agent.session_worktrees import note_nested_tool_call
 from agent.thread_scoped_output import thread_scoped_silence
 from tools import calls as tool_calls
-from tools.file_tools_read_tracking import programmatic_file_read
+from tools.builtin.files.tracking import programmatic_file_read
 from tools.registry import tool_error
 from tools.web_search_attribution import search_call_context
 
@@ -119,7 +119,7 @@ def _dispatch_sandbox_read(dispatch, tool_name: str, tool_args: dict):
     """Dispatch nested tools with a real read for sandbox read_file calls."""
     if tool_name != "read_file":
         return dispatch(tool_name, tool_args)
-    from tools.file_tools import sandbox_read_context
+    from tools.builtin.files.tool import sandbox_read_context
     with sandbox_read_context():
         return dispatch(tool_name, tool_args)
 

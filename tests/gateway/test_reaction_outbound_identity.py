@@ -145,6 +145,7 @@ async def test_streamed_turn_stamps_the_surviving_reply_id(tmp_path):
         runner._refresh_agent_cache_message_count = AsyncMock()
         runner._delivery_adapter_for = lambda source: adapter
         runner._event_thread_metadata = lambda event, source: {}
+        runner._voice_realtime_controller_for_event = lambda event: None
         runner._should_send_voice_reply = lambda *args, **kwargs: False
         runner._deliver_media_from_response = AsyncMock(return_value=False)
         source = SessionSource(platform=Platform.SLACK, chat_id="C1", chat_type="group")

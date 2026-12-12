@@ -353,6 +353,7 @@ async def _deliver(event, final_response, monkeypatch):
         persist_user_display_kind=display_kind_for_event(event), reply_expected=event.reply_expected,
     )
     runner._delivery_adapter_for = lambda _source: None
+    runner._voice_realtime_controller_for_event = lambda event: None
     runner._should_send_voice_reply = lambda *_args, **_kwargs: False
     return await runner._hmwa_deliver_turn_response(
         event, event.source, session, None, 0,

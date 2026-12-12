@@ -4,9 +4,9 @@ import json
 
 import pytest
 
-from tools import file_tools
+from tools.builtin.files import tool as file_tools
 from terminal_backends.local import LocalEnvironment
-from tools.file_operations import ShellFileOperations
+from tools.builtin.files.operations import ShellFileOperations
 from tools.registry import registry
 
 
@@ -27,18 +27,18 @@ def dispatch(tmp_path, monkeypatch):
 @pytest.mark.parametrize("native", ["0", "1"])
 def test_invalid_regex_retries_literal_once_without_broadening_search(dispatch, tmp_path, monkeypatch, native):
     monkeypatch.setenv("HERMES_NATIVE_FILE_READ", native)
-    if not dispatch.ops._has_command("rg"):
+    if not dispatch.ops.shell.has_command("rg"):
         pytest.skip("requires ripgrep")
     (tmp_path / "data.txt").write_text("call(\nordinary\ncall( again\n")
     (tmp_path / "ignored.py").write_text("call(\n")
     calls = []
-    run = dispatch.ops._run_search_pipeline
+    run = dispatch.ops.searcher._run_search_pipeline
 
     def recording(parts, *args, **kwargs):
         calls.append(parts)
         return run(parts, *args, **kwargs)
 
-    monkeypatch.setattr(dispatch.ops, "_run_search_pipeline", recording)
+    monkeypatch.setattr(dispatch.ops.searcher, "_run_search_pipeline", recording)
     result = dispatch("search_files", pattern="call(", path=".", file_glob="*.txt", limit=10)
     assert result.get("error") is None
     assert [item["line"] for item in result["matches"]] == [1, 3]
@@ -55,7 +55,7 @@ def test_invalid_regex_retries_literal_once_without_broadening_search(dispatch, 
         recovered = dispatch("search_files", pattern="call(", path=".", file_glob="*.txt", output_mode=mode)
         assert recovered["total_count"] == (2 if mode == "count" else 1)
         assert "fixed-string" in recovered["warning"]
-    from tools.file_operations import SearchResult
+    from tools.builtin.files.operations import SearchResult
 
     calls.clear()
 
@@ -63,21 +63,21 @@ def test_invalid_regex_retries_literal_once_without_broadening_search(dispatch, 
         calls.append(args)
         return SearchResult(error="Search failed: regex parse error.txt: Permission denied")
 
-    monkeypatch.setattr(dispatch.ops, "_run_search_pipeline", denied)
+    monkeypatch.setattr(dispatch.ops.searcher, "_run_search_pipeline", denied)
     denied_result = dispatch("search_files", pattern="call(", path=".")
     assert "Permission denied" in denied_result["error"] and len(calls) == 1
 
 
 def test_literal_retry_warning_survives_protected_folder_and_multiline_notes(dispatch, tmp_path, monkeypatch):
-    if not dispatch.ops._has_command("rg"):
+    if not dispatch.ops.shell.has_command("rg"):
         pytest.skip("requires ripgrep")
     (tmp_path / "data.txt").write_text("call(\n")
-    monkeypatch.setattr(dispatch.ops, "_macos_search_exclusions", lambda path: ["Desktop"])
+    monkeypatch.setattr(dispatch.ops.searcher, "_macos_search_exclusions", lambda path: ["Desktop"])
     broad = dispatch("search_files", pattern="call(", path=".")
     assert "fixed-string" in broad["warning"] and "Skipped macOS protected folders" in broad["warning"]
     assert broad["warning"].index("fixed-string") < broad["warning"].index("Skipped macOS")
     # A malformed multiline pattern keeps the -U note and appends the retry note.
-    monkeypatch.setattr(dispatch.ops, "_macos_search_exclusions", lambda path: [])
+    monkeypatch.setattr(dispatch.ops.searcher, "_macos_search_exclusions", lambda path: [])
     multi = dispatch("search_files", pattern="call(\\nx", path=".")
     assert multi.get("error") is None, multi
     assert multi["warning"].index("multiline") < multi["warning"].index("fixed-string"), multi

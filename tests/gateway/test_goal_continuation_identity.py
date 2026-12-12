@@ -16,9 +16,12 @@ def _runner(state, **kwargs):
     """The watcher's runner with the busy mixin's follow-up binding, which a drained follow-up turn runs under."""
     from types import MethodType
     from gateway.run_busy import GatewayBusySessionMixin
+    from gateway.run_inbound import GatewayInboundMixin
     runner = _watcher_runner(state, **kwargs)
-    runner._follow_up_turn_scope = MethodType(GatewayBusySessionMixin._follow_up_turn_scope, runner)
-    runner._carry_over_event = MethodType(GatewayBusySessionMixin._carry_over_event, runner)
+    for method in ("_follow_up_turn_scope", "_carry_over_event", "_follow_up_turn_event",
+                   "_rotate_durable_active_turn", "_turn_resume_skipped"):
+        setattr(runner, method, MethodType(getattr(GatewayBusySessionMixin, method), runner))
+    runner._reply_is_private = MethodType(GatewayInboundMixin._reply_is_private, runner)
     return runner
 
 
@@ -75,9 +78,9 @@ async def _post_turn_event(runner):
     runner._defer_goal_status_notice_after_delivery = AsyncMock()
     # The automatic turn did real (non-read-only) work, so it continues instead of
     # parking on the quiet no-progress ladder.
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "work remains", False, None, False)), \
-            patch("hermes_cli.goals._evidence_only_read_only_status", return_value=False), \
-            patch("hermes_cli.goals._goal_progress_fingerprint", side_effect=lambda _e: uuid.uuid4().hex):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "work remains", False, None, False)), \
+            patch("hermes_cli.goals.manager._evidence_only_read_only_status", return_value=False), \
+            patch("hermes_cli.goals.manager._goal_progress_fingerprint", side_effect=lambda _e: uuid.uuid4().hex):
         await runner._post_turn_goal_continuation(
             session_entry=runner.target, source=runner.target.origin, final_response="partial progress",
         )
@@ -875,7 +878,7 @@ async def test_superseded_continuation_turn_is_not_judged_against_the_new_goal(s
     runner._final_text_for_post_turn_hooks = lambda result, event=None: "finished the old objective"
     runner._is_user_turn_event = lambda event: False
     runner._post_turn_loop_completion = AsyncMock()
-    judge = patch("hermes_cli.goals.judge_goal", return_value=("done", "old work done", True, None, False))
+    judge = patch("hermes_cli.goals.manager.judge_goal", return_value=("done", "old work done", True, None, False))
     with judge as judged:
         await runner._run_post_turn_hooks(
             agent_result={"final_response": "finished the old objective"},
@@ -909,10 +912,10 @@ async def test_post_turn_judges_the_terminal_queued_turn_not_the_chain_head(stat
     manager = GoalManager("target")
     manager.state.last_automatic_continuation_at = 0.0
     manager._save()
-    with patch("hermes_cli.goals.judge_goal",
+    with patch("hermes_cli.goals.manager.judge_goal",
                return_value=("continue", "work remains", False, None, False)) as judged, \
-            patch("hermes_cli.goals._evidence_only_read_only_status", return_value=False), \
-            patch("hermes_cli.goals._goal_progress_fingerprint", side_effect=lambda _e: uuid.uuid4().hex):
+            patch("hermes_cli.goals.manager._evidence_only_read_only_status", return_value=False), \
+            patch("hermes_cli.goals.manager._goal_progress_fingerprint", side_effect=lambda _e: uuid.uuid4().hex):
         await runner._run_post_turn_hooks(
             agent_result={"final_response": "progress on the new objective"},
             source=runner.target.origin, is_internal=True, event=head,
@@ -1285,7 +1288,7 @@ async def test_ineligible_goal_does_not_probe_topic_after_turn(state, monkeypatc
     runner._enqueue_fifo = lambda key, event, adapter: adapter._pending_messages.update({key: event})
     lookup = _topic_lookup(runner, monkeypatch, [{"id": 42, "closed": False}])
 
-    with patch("hermes_cli.goals.judge_goal") as judge:
+    with patch("hermes_cli.goals.manager.judge_goal") as judge:
         await runner._post_turn_goal_continuation(
             session_entry=runner.target, source=runner.target.origin, final_response="ordinary reply",
             goal_instance=-1 if goal_state == "superseded" else None,
@@ -1365,7 +1368,7 @@ async def test_retired_topic_post_turn_preserves_goal_without_judging(state, mon
     runner._enqueue_fifo = lambda *args: queued.append(args)
     lookup = _topic_lookup(runner, monkeypatch, [])
 
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "work remains", False, None, False)) as judge:
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "work remains", False, None, False)) as judge:
         await runner._post_turn_goal_continuation(
             session_entry=runner.target, source=runner.target.origin, final_response="partial progress",
         )

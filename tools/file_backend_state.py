@@ -11,7 +11,7 @@ from tools.node_execution import current_execution
 
 
 def file_ops():
-    from tools.file_tools import _get_file_ops
+    from tools.builtin.files.tool import _get_file_ops
     execution = current_execution()
     if execution is None:
         raise RuntimeError("Remote file state requires a bound node")
@@ -29,7 +29,7 @@ def remote_home() -> str:
 
 def remote_path(path: str, *, entry: bool = False) -> str:
     ops = file_ops()
-    text = ops._expand_path(str(path))
+    text = ops.shell.expand_path(str(path))
     if text.startswith("~"):
         raise RuntimeError("Cannot expand selected-node path")
     snippet = (
@@ -78,6 +78,8 @@ def metadata(path: str) -> tuple | None:
 def version(path: str) -> tuple | None:
     state = remote_state(path, digest=True)
     if "sha256" not in state:
+        if state.get("exists"):
+            raise RuntimeError("Selected-node file could not be fingerprinted consistently. Re-read before editing.")
         return None
     return (*state["metadata"], bytes.fromhex(state["sha256"]))
 
@@ -132,7 +134,7 @@ def prefetch_policy_realpaths(paths) -> None:
     if len(missing) < 2:
         return
     ops = file_ops()
-    expanded = [ops._expand_path(text) for text in missing]
+    expanded = [ops.shell.expand_path(text) for text in missing]
     if any(text.startswith("~") for text in expanded):
         return
     result = ops._exec_python_snippet(

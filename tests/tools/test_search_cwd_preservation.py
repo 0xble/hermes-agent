@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 
 from terminal_backends.local import LocalEnvironment
-from tools.file_operations import ShellFileOperations
-from tools.file_operations_search import _filename_search_coordinates
+from tools.builtin.files.operations import ShellFileOperations
+from tools.builtin.files.search import _filename_search_coordinates
 
 pytestmark = pytest.mark.platforms("posix")
 
@@ -27,8 +27,8 @@ def test_search_preserves_cwd_across_relative_operations(tmp_path, monkeypatch, 
         (root / "a/b" / name).mkdir(parents=True)
     env = LocalEnvironment(cwd=str(root))
     ops = ShellFileOperations(env, cwd=str(root))
-    resolve = ops._resolve_command
-    monkeypatch.setattr(ops, "_resolve_command", lambda cmd: rg if cmd == "rg" else resolve(cmd))
+    resolve = ops.shell.resolve_command
+    monkeypatch.setattr(ops.shell, "resolve_command", lambda cmd: rg if cmd == "rg" else resolve(cmd))
     pattern, path = {
         "files": ("*.py", str(root)),
         "directories": ("*tests", "a/b"),
@@ -88,17 +88,17 @@ def test_backend_tilde_cwd_and_mixed_roots_are_resolved_before_scoping(tmp_path,
         (root / directory / "main.py").write_text("needle\n", encoding="utf-8")
     env = LocalEnvironment(cwd=str(root))
     ops = ShellFileOperations(env, cwd=str(root))
-    home = ops._exec('printf %s "$HOME"').stdout
+    home = ops.shell.run('printf %s "$HOME"').stdout
     # Bypass public search's path probes, as an SSH backend can reach the
     # coordinate helper before its first physical cwd marker has arrived.
     env.cwd = "~/" + os.path.relpath(root, home)
-    result = ops._search_files_rg(pattern, ["sub", str(root / "other")],
+    result = ops.searcher._search_files_rg(pattern, ["sub", str(root / "other")],
                                   limit=50, offset=0, rg_executable=rg)
     assert result.error is None, result.to_dict()
     assert {Path(name).resolve() for name in result.files} == {
         root / "sub/main.py", root / "other/main.py"}
     assert env.cwd == str(root)
-    repeat = ops._search_files_rg(pattern, ["sub", str(root / "other")],
+    repeat = ops.searcher._search_files_rg(pattern, ["sub", str(root / "other")],
                                   limit=50, offset=0, rg_executable=rg)
     assert repeat.error is None and set(repeat.files) == set(result.files)
     assert env.cwd == str(root)

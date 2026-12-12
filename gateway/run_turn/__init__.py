@@ -811,6 +811,8 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
                 _terminal_inbound = agent_result.get("queued_terminal_inbound_id")
                 if _terminal_inbound:
                     event.ledger_message_id = str(_terminal_inbound)
+                if "queued_terminal_reply_private" in agent_result:
+                    event._reply_private = agent_result["queued_terminal_reply_private"]
                 if "queued_terminal_notification_category" in agent_result:
                     event.metadata["notification_category"] = agent_result["queued_terminal_notification_category"]
                 if agent_result.get("queued_terminal_notification_origin"):
@@ -1642,7 +1644,8 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
             turn_ctx, turn_runner, source, event_message_id, disp._native_slack_task_cards,
         )
         turn_ctx.quiet_progress = quiet_activity
-        if not (quiet_activity or turn_ctx.mute_notification_reply):
+        self._voice_consult_mark_turn(turn_ctx, message_type)
+        if not (quiet_activity or turn_ctx.mute_notification_reply or turn_ctx.voice_consult_turn):
             self._run_agent_start_streaming_tts(
                 source, message_type, _status_thread_metadata, turn_ctx.streaming_tts_consumer_holder,
             )

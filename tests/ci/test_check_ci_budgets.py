@@ -20,12 +20,14 @@ from scripts.ci import check_ci_budgets
 
 ROOT = Path(__file__).resolve().parents[2]
 CI_WORKFLOW = ROOT / ".github/workflows/ci.yaml"
+if not CI_WORKFLOW.is_file():
+    CI_WORKFLOW = CI_WORKFLOW.parents[2] / "tests/fixtures/upstream_release_workflows" / CI_WORKFLOW.name
 _EXPR_RE = re.compile(r"\$\{\{\s*([^}]+?)\s*\}\}")
 # Jobs in ci.yaml / its reusable workflows intentionally exempt from per-lane execution budgets
 # (the aggregator job running the budget check itself, plus heavy conditional/release E2E lanes).
 EXEMPT_CI_JOBS: tuple[str, ...] = (
     "All required checks pass (v2)",
-    "e2e",
+    "e2e (*/*)",
     "e2e-upgrade-plan",
     "e2e-upgrade (*)",
     "Windows install + update E2E",
@@ -231,7 +233,7 @@ def _collect_ci_workflow_jobs() -> list[str]:
         caller = str(jcfg.get("name") or jid)
         uses = jcfg.get("uses")
         if isinstance(uses, str) and uses.startswith("./.github/workflows/"):
-            sub_doc = yaml.load((ROOT / uses).read_text(encoding="utf-8"))
+            sub_doc = yaml.load((CI_WORKFLOW.parent / Path(uses).name).read_text(encoding="utf-8"))
             for sjid, sjcfg in sub_doc.get("jobs", {}).items():
                 for leaf in _expand_job_names(sjid, sjcfg):
                     names.append(f"{caller} / {leaf}")

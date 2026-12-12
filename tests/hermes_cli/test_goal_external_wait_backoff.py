@@ -17,7 +17,7 @@ def hermes_home(tmp_path, monkeypatch):
     home.mkdir()
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     goals._DB_CACHE.clear()
     yield home
     goals._DB_CACHE.clear()
@@ -25,7 +25,7 @@ def hermes_home(tmp_path, monkeypatch):
 
 def test_judge_prompt_allows_external_scheduled_wait(hermes_home):
     """The judge must be told that outside services, cron, and elapsed holds are waitable."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     captured = {}
 
@@ -59,8 +59,8 @@ def test_judge_prompt_allows_external_scheduled_wait(hermes_home):
 
 
 def test_read_only_status_turns_back_off_with_varied_results(hermes_home):
-    from hermes_cli import goals
-    from hermes_cli.goals import GoalManager
+    from hermes_cli.goals import manager as goals
+    from hermes_cli.goals.manager import GoalManager
 
     mgr = GoalManager("varied-status-backoff", default_max_turns=20)
     mgr.set("wait for external consolidation", max_turns=20)
@@ -92,7 +92,7 @@ def test_read_only_status_turns_back_off_with_varied_results(hermes_home):
 
 
 def test_read_only_status_regex_rejects_redirects_and_pipes():
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     assert goals._READ_ONLY_STATUS_CALL_RE.match("gh run view 1")
     assert not goals._READ_ONLY_STATUS_CALL_RE.match("cat a > b")
@@ -101,8 +101,8 @@ def test_read_only_status_regex_rejects_redirects_and_pipes():
 
 def test_no_progress_turns_climb_the_quiet_ladder_and_persist(hermes_home):
     """Every automatic no-progress CONTINUE parks at once and the ladder climbs to its 24h cap."""
-    from hermes_cli import goals
-    from hermes_cli.goals import GoalManager
+    from hermes_cli.goals import manager as goals
+    from hermes_cli.goals.manager import GoalManager
 
     mgr = GoalManager("no-progress-backoff", default_max_turns=20)
     mgr.set("wait for external consolidation", max_turns=20)
@@ -131,8 +131,8 @@ def test_no_progress_turns_climb_the_quiet_ladder_and_persist(hermes_home):
 
 def test_live_delegation_parks_an_unproductive_automatic_turn(hermes_home):
     """An active delegation is a deterministic wake source even when the judge says CONTINUE."""
-    from hermes_cli import goals
-    from hermes_cli.goals import GoalManager
+    from hermes_cli.goals import manager as goals
+    from hermes_cli.goals.manager import GoalManager
 
     mgr = GoalManager("delegation-no-progress", default_max_turns=20)
     mgr.set("wait for delegated PR review", max_turns=20)
@@ -157,8 +157,8 @@ def test_live_delegation_parks_an_unproductive_automatic_turn(hermes_home):
 
 
 def test_read_only_status_checks_with_live_delegation_also_park(hermes_home):
-    from hermes_cli import goals
-    from hermes_cli.goals import GoalManager
+    from hermes_cli.goals import manager as goals
+    from hermes_cli.goals.manager import GoalManager
 
     mgr = GoalManager("delegation-status-only", default_max_turns=20)
     mgr.set("wait for delegated PR review", max_turns=20)
@@ -178,8 +178,8 @@ def test_read_only_status_checks_with_live_delegation_also_park(hermes_home):
 
 
 def test_progress_and_real_user_turn_reset_no_progress_streak(hermes_home):
-    from hermes_cli import goals
-    from hermes_cli.goals import GoalManager
+    from hermes_cli.goals import manager as goals
+    from hermes_cli.goals.manager import GoalManager
 
     mgr = GoalManager("no-progress-reset", default_max_turns=20)
     mgr.set("wait for external consolidation", max_turns=20)
@@ -213,8 +213,8 @@ def test_progress_and_real_user_turn_reset_no_progress_streak(hermes_home):
 
 
 def test_unchanged_continuation_reason_is_not_reposted(hermes_home):
-    from hermes_cli import goals
-    from hermes_cli.goals import GoalManager
+    from hermes_cli.goals import manager as goals
+    from hermes_cli.goals.manager import GoalManager
 
     mgr = GoalManager("continuation-notice-dedupe", default_max_turns=20)
     mgr.set("wait for external consolidation", max_turns=20)
@@ -232,7 +232,7 @@ def test_unchanged_continuation_reason_is_not_reposted(hermes_home):
 
 
 def test_quality_gate_rows_do_not_reset_no_progress(hermes_home):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     first = goals._goal_progress_fingerprint([
         {"tool": "quality gate", "call": "$ true", "timestamp": 1.0, "output": "exit 0 (passed)"},
@@ -244,7 +244,7 @@ def test_quality_gate_rows_do_not_reset_no_progress(hermes_home):
 
 
 def test_read_only_status_regex_rejects_destructive_variants(hermes_home):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     assert goals._READ_ONLY_STATUS_CALL_RE.match("git branch")
     assert goals._READ_ONLY_STATUS_CALL_RE.match("find . -name '*.tmp'")
@@ -253,7 +253,7 @@ def test_read_only_status_regex_rejects_destructive_variants(hermes_home):
 
 
 def test_legacy_goal_row_defaults_new_backoff_fields():
-    from hermes_cli.goals import GoalState
+    from hermes_cli.goals.manager import GoalState
 
     state = GoalState.from_json(json.dumps({"goal": "old", "status": "active", "turns_used": 1}))
     assert state.consecutive_no_progress == 0
@@ -264,8 +264,8 @@ def test_legacy_goal_row_defaults_new_backoff_fields():
 
 def test_timed_wait_is_not_clamped(hermes_home):
     """A judge wait longer than the old 30-minute clamp is kept as requested."""
-    from hermes_cli import goals
-    from hermes_cli.goals import GoalManager
+    from hermes_cli.goals import manager as goals
+    from hermes_cli.goals.manager import GoalManager
 
     mgr = GoalManager("external-wait-uncapped")
     mgr.set("wait for the external service", max_turns=10)
@@ -280,8 +280,8 @@ def test_timed_wait_is_not_clamped(hermes_home):
 
 def test_live_session_barrier_has_no_age_ceiling(hermes_home):
     """A live watcher barrier stays parked and active no matter how old it is."""
-    from hermes_cli import goals
-    from hermes_cli.goals import GoalManager
+    from hermes_cli.goals import manager as goals
+    from hermes_cli.goals.manager import GoalManager
 
     mgr = GoalManager("session-no-ceiling")
     mgr.set("wait for watcher signal")

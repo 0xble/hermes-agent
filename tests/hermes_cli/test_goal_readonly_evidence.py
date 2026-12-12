@@ -2,7 +2,7 @@
 
 import pytest
 
-from hermes_cli.goals import _evidence_only_read_only_status
+from hermes_cli.goals.manager import _evidence_only_read_only_status
 
 
 @pytest.mark.parametrize(

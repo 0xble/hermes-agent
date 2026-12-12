@@ -569,7 +569,6 @@ async def test_credit_notice_callback_uses_only_producer_marker(home, platform, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failed_response", [False, True])
 async def test_busy_saved_receipt_keeps_native_slash_reply_private(home, monkeypatch, failed_response):
-    import time
     from plugins.platforms.slack import adapter as slack_module
     runner, adapter = _runner(home), _adapter(Platform.SLACK)
     adapter._web_client.chat_postEphemeral = AsyncMock(return_value={"ok": True, "ts": "private"})
@@ -583,11 +582,12 @@ async def test_busy_saved_receipt_keeps_native_slash_reply_private(home, monkeyp
     factory.return_value.__aenter__ = AsyncMock(return_value=session)
     factory.return_value.__aexit__ = AsyncMock(return_value=False)
     monkeypatch.setattr(slack_module.aiohttp, "ClientSession", factory)
-    adapter._slash_command_contexts[("C1", "U1")] = {
-        "response_url": "https://slack.invalid/response", "user_id": "U1", "ts": time.monotonic()}
-    token = slack_module._slash_user_id.set("U1")
+    event = _event("/busy queue")
+    event.raw_message = {"response_url": "https://slack.invalid/response"}
+    slack_module.attach_reply_owner(event.raw_message, "U1", "C1", "")
     try:
-        result = await _command(runner, adapter, _event("/busy queue"))
+        with slack_module.reply_owner_bound(event):
+            result = await _command(runner, adapter, event)
         assert isinstance(result, EphemeralReply)
         payload = post.call_args.kwargs["json"]
         assert payload["response_type"] == "ephemeral"
@@ -603,7 +603,6 @@ async def test_busy_saved_receipt_keeps_native_slash_reply_private(home, monkeyp
         text, ttl = adapter._unwrap_ephemeral(EphemeralReply(result, ttl_seconds=37))
         assert text == result and text.notice_style == "context" and ttl == 37
     finally:
-        slack_module._slash_user_id.reset(token)
         await _close(runner)
 
 

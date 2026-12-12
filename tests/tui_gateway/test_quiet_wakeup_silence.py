@@ -13,7 +13,7 @@ from unittest.mock import MagicMock
 import tui_gateway.server as srv
 from hermes_cli.cli_chat_turn_mixin import CLIChatTurnMixin
 from hermes_cli.heartbeat import HEARTBEAT_PROMPT_TEMPLATE
-from hermes_cli.goals import CONTINUATION_PROMPT_TEMPLATE, GOAL_GATE_FAILED_PREFIX
+from hermes_cli.goals.manager import CONTINUATION_PROMPT_TEMPLATE, GOAL_GATE_FAILED_PREFIX
 from hermes_cli.loops import WAKEUP_PROMPT_TEMPLATE, WAKEUP_PROMPT_WITH_UNTIL_TEMPLATE, is_quiet_wakeup_prompt
 
 LOOP_WAKEUP = WAKEUP_PROMPT_TEMPLATE.format(tick=2, cadence=" · every 5m", prompt="check the queue")

@@ -474,43 +474,44 @@ def test_repair_outcome_is_recorded_while_cross_process_lock_is_held(
     )
 
 
-def test_exhaustion_is_rechecked_after_acquiring_repair_lock(tmp_path, monkeypatch):
-    """A queued repairer must not start surgery on a newly exhausted ledger."""
+def test_queued_repairer_only_reads_db_after_acquiring_lock(tmp_path, monkeypatch):
+    """An unlocked fingerprint fd looks like a foreign writer to the active repairer."""
     db = tmp_path / "state.db"
     _make_repair_test_db(db)
-    for _ in range(repair_module._MAX_PERSISTENT_REPAIR_ATTEMPTS - 1):
-        repair_module._record_repair_outcome(db, repaired=False)
-    assert not repair_module._persistent_repair_attempts_exhausted(db)
     original_bytes = db.read_bytes()
     real_lock = repair_module._cross_process_repair_lock
+    holding = False
 
     @contextlib.contextmanager
-    def lock_after_final_failure(path):
+    def queued_lock(path):
+        nonlocal holding
         with real_lock(path) as acquired:
             assert acquired
-            # A prior repairer can exhaust the persisted budget while this caller queues.
-            repair_module._record_repair_outcome(path, repaired=False)
-            assert repair_module._persistent_repair_attempts_exhausted(path)
-            yield acquired
+            holding = True
+            # The preceding repairer exhausted the budget while this caller queued.
+            for _ in range(repair_module._MAX_PERSISTENT_REPAIR_ATTEMPTS):
+                repair_module._record_repair_outcome(path, repaired=False)
+            try:
+                yield acquired
+            finally:
+                holding = False
 
+    def guarded_open(path, *args, **kwargs):
+        if path == db:
+            assert holding, "opened state.db before acquiring the repair lock"
+        return open(path, *args, **kwargs)
+
+    monkeypatch.setattr(repair_module, "_cross_process_repair_lock", queued_lock)
+    monkeypatch.setattr(repair_module, "open", guarded_open, raising=False)
     monkeypatch.setattr(
-        repair_module, "_cross_process_repair_lock", lock_after_final_failure
-    )
-    surgery_calls = []
-
-    def unexpected_surgery(_db_path, *, backup, report, **_kwargs):
-        surgery_calls.append(True)
-        return report
-
-    monkeypatch.setattr(
-        repair_module, "_repair_state_db_schema_locked", unexpected_surgery
+        repair_module, "_repair_state_db_schema_locked",
+        lambda *args, **kw: pytest.fail("surgery ran with an exhausted repair budget"),
     )
 
     report = repair_state_db_schema(db, backup=True)
 
     assert report["repaired"] is False
     assert "automatic repair has already failed" in report["error"]
-    assert surgery_calls == [], "surgery ran despite the under-lock exhaustion recheck"
     assert db.read_bytes() == original_bytes
     assert not list(tmp_path.glob("state.db.malformed-backup-*"))
 
@@ -748,8 +749,8 @@ def test_interrupted_snapshot_rolls_back_destination(tmp_path, monkeypatch):
         conn.execute("INSERT INTO marker VALUES ('original')")
         conn.commit()
 
-    ticks = iter((0.0, repair_module._REPAIR_LOCK_TIMEOUT_SECONDS + 1.0))
-    monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
+    # Expire the copy at its first progress callback without changing the process clock.
+    monkeypatch.setattr(repair_module, "_repair_snapshot_timeout_seconds", lambda _path: 0.0)
 
     with pytest.raises(TimeoutError):
         repair_module._copy_database_snapshot(source, destination)

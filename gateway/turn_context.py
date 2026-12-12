@@ -144,6 +144,11 @@ class TurnContext:
     user_config: Any = None
     mute_notification_reply: bool = False
     voice_turn: bool = False  # a voice-note turn: runs on auxiliary.voice_chat
+    # A Grok Voice hand-off turn (resolved once at turn start): the voice speaks for it, so no
+    # classic TTS. ``voice_consult_silent``: also no text (stream, commentary, tool progress) in the
+    # bound channel unless ``voice.grok_live.discord_text_mirror`` is on.
+    voice_consult_turn: bool = False
+    voice_consult_silent: bool = False
     enabled_toolsets: Any = None
     disabled_toolsets: Any = None
     log_mode_enabled: bool = False
@@ -214,7 +219,6 @@ class TurnContext:
     def bind_status_adapter(self, resolve: Callable[[], Any]) -> None:
         """Pin the adapter that answers the turn now, and keep *resolve* to re-ask at every send."""
         self._status_adapter_pinned, self._status_adapter_resolver = resolve(), resolve
-
     def bind_agent_lifetime(self, agent: Any) -> None:
         """Keep only drain fences on the agent, never the entire turn context. A soft machine-turn
         preemption aimed at an earlier turn is dropped here, before this turn can run the agent."""

@@ -13,7 +13,7 @@ import pytest
 from agent.memory_manager import MemoryManager
 from agent.synthetic_prompt import auto_recall_query, human_prompt_text
 from agent.turn_context import _memory_turn_start_and_prefetch
-from hermes_cli.goals import CONTINUATION_PROMPT_TEMPLATE
+from hermes_cli.goals.manager import CONTINUATION_PROMPT_TEMPLATE
 from plugins.memory.hindsight.retention import filter_retain_messages
 from tools.delegation_resume import AUTO_RESUME_NOTICE_OPEN
 from agent.completion_notices.rendering import PROCESS_NOTIFICATION_END, format_process_notification
@@ -40,7 +40,7 @@ def _goal_prompt() -> str:
 
 
 def _goal_prompt_after_wait() -> str:
-    from hermes_cli.goals import GOAL_WAIT_LIFTED_NOTE_OPEN
+    from hermes_cli.goals.manager import GOAL_WAIT_LIFTED_NOTE_OPEN
 
     return _goal_prompt() + "\n\n" + GOAL_WAIT_LIFTED_NOTE_OPEN + "pid 4242 has exited. Verify its result before continuing.]"
 
@@ -213,7 +213,7 @@ def _template_id(template: str) -> str:
 
 def test_review_repro_contract_continuation_nested_in_a_plain_goal_stays_generated():
     """Review of fb3e903: the contract matcher used to win first and end inside the outer goal."""
-    from hermes_cli.goals import CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE
+    from hermes_cli.goals.manager import CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE
 
     inner = CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE.format(goal="inner", contract_block="- c") + "\nGENERATED PAYLOAD"
     outer = CONTINUATION_PROMPT_TEMPLATE.format(goal=inner)

@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from terminal_backends.local import LocalEnvironment
-from tools.file_operations import ShellFileOperations
+from tools.builtin.files.operations import ShellFileOperations
 
 pytestmark = pytest.mark.platforms("posix")
 
@@ -28,8 +28,8 @@ def search(tmp_path, local_env, monkeypatch, request):
     monkeypatch.setenv("HERMES_NATIVE_FILE_READ", request.param)
     local_env.cwd = str(tmp_path)
     ops = ShellFileOperations(local_env, cwd=str(tmp_path))
-    resolve = ops._resolve_command
-    monkeypatch.setattr(ops, "_resolve_command", lambda cmd: rg if cmd == "rg" else resolve(cmd))
+    resolve = ops.shell.resolve_command
+    monkeypatch.setattr(ops.shell, "resolve_command", lambda cmd: rg if cmd == "rg" else resolve(cmd))
     for name in (
         "lefthook.yml", "sub/lefthook.yaml", ".lefthook.yml",
         "hooks/pre-commit", "elsewhere/pre-commit", "sub/main.py", "other.txt",
@@ -111,14 +111,14 @@ def test_multiroot_anchored_globs_keep_each_root_and_absolute_identity(
 ):
     _, root, ops = search
     native_calls = []
-    run_native = ops._run_rg_native
+    run_native = ops.searcher._run_rg_native
 
     def record_native(*args, **kwargs):
         native_calls.append(kwargs.get("cwd"))
         return run_native(*args, **kwargs)
 
-    monkeypatch.setattr(ops, "_run_rg_native", record_native)
-    native_enabled = ops._native_read_enabled()
+    monkeypatch.setattr(ops.searcher, "_run_rg_native", record_native)
+    native_enabled = ops.shell.native_read_enabled()
     for dirname in ("a", "b"):
         for name in ("main.py", "nested/main.py", "hooks/hook.py", "nested/hooks/decoy.py"):
             file = root / dirname / name
@@ -181,7 +181,7 @@ def test_filename_failures_report_bounded_diagnostics_separate_from_paths(search
         "import sys; sys.stderr.write('rg diagnostic ' + 'x' * 100000); "
         "sys.stderr.flush(); print('only-path.py'); sys.exit(2)"
     )
-    transport = ops._run_rg_bounded(
+    transport = ops.searcher._run_rg_bounded(
         [shlex.quote(sys.executable), "-c", shlex.quote(script)],
         10, timeout=10, capture_stderr=True, shell_prefix="set -o pipefail; ",
     )
@@ -189,7 +189,7 @@ def test_filename_failures_report_bounded_diagnostics_separate_from_paths(search
     assert transport.stdout == "only-path.py\n"
     assert transport.stderr.startswith("rg diagnostic ")
     assert len(transport.stderr) == 4096
-    if not ops._native_read_enabled():
+    if not ops.shell.native_read_enabled():
         assert executions[-1]["cwd_observed"] is True
 
 
@@ -282,7 +282,7 @@ def test_filename_coordinate_matrix(search, root_count, location, spelling, patt
     ops.cwd = ops.env.cwd = str(cwd)
     operands = [os.path.relpath(root, cwd) if spelling == "relative" else str(root) for root in roots]
     native_calls = []
-    native = ops._run_rg_native
+    native = ops.searcher._run_rg_native
 
     def record_native(*args, **kwargs):
         native_calls.append(kwargs.get("cwd"))
@@ -290,12 +290,12 @@ def test_filename_coordinate_matrix(search, root_count, location, spelling, patt
         assert result is not None, "matrix must exercise native rg without shell fallback"
         return result
 
-    monkeypatch.setattr(ops, "_run_rg_native", record_native)
+    monkeypatch.setattr(ops.searcher, "_run_rg_native", record_native)
     result = ops.search(pattern, ", ".join(operands), target="files", limit=200)
     assert result.error is None, result.to_dict()
     actual = {Path(cwd, file).resolve() for file in result.files}
     assert actual == _walk_oracle(pattern, roots, cwd, operands)
-    assert bool(native_calls) == ops._native_read_enabled()
+    assert bool(native_calls) == ops.shell.native_read_enabled()
     assert len(native_calls) <= root_count
     if root_count == 2:
         single = ops.search(pattern, operands[0], target="files", limit=200)
@@ -334,8 +334,8 @@ def test_non_posix_anchoring_never_changes_shell_directory(search, monkeypatch):
         calls.append(kwargs)
         raise AssertionError(f"non-POSIX anchoring must fail before execution: {kwargs}")
 
-    monkeypatch.setattr(ops, "_run_rg_bounded", forbid_execution)
-    result = ops._search_files_rg("/x", ["C:/project", "D:/other"], 50, 0)
+    monkeypatch.setattr(ops.searcher, "_run_rg_bounded", forbid_execution)
+    result = ops.searcher._search_files_rg("/x", ["C:/project", "D:/other"], 50, 0)
     assert result.error and "POSIX" in result.error
     assert calls == []
 
@@ -378,14 +378,14 @@ def test_filename_invariants_across_cwd_spelling_and_extra_roots(search, pattern
     pattern = patterns[pattern_kind]
     expected = _walk_oracle(pattern, [root], base, ["repo"])
     assert expected, pattern
-    native = ops._run_rg_native
+    native = ops.searcher._run_rg_native
     native_calls = []
     def record_native(*args, **kwargs):
         result = native(*args, **kwargs)
         assert result is not None, "property must not silently use shell fallback"
         native_calls.append(kwargs.get("cwd"))
         return result
-    monkeypatch.setattr(ops, "_run_rg_native", record_native)
+    monkeypatch.setattr(ops.searcher, "_run_rg_native", record_native)
     failures = []
     for cwd in (root, root.parent, unrelated_cwd):
         for absolute in (False, True):
@@ -401,5 +401,5 @@ def test_filename_invariants_across_cwd_spelling_and_extra_roots(search, pattern
                     failures.append((str(cwd), absolute, len(roots), result.error,
                                      sorted(map(str, actual - all_expected)),
                                      sorted(map(str, all_expected - actual))))
-    assert bool(native_calls) == ops._native_read_enabled()
+    assert bool(native_calls) == ops.shell.native_read_enabled()
     assert not failures, failures

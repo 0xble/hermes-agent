@@ -33,6 +33,10 @@ from gateway.run_restart_recovery import RestartRecoveryMixin, ResumeCandidates
 from gateway.run_startup_secrets import GatewayStartupSecretsMixin
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.relay.obligation_replay import (
+    record_delivered, relay_fronted_platforms, relay_obligation_adapter, relay_refused_before_sending,
+    resolve_obligation_adapter, send_relay_obligation,
+)
 from gateway.session import SessionSource, build_session_key
 from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_FATAL_CONFIG_EXIT_CODE,
@@ -538,12 +542,17 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
                 return []
             # Claim only rows whose exact transport owner is connected: platform-only filtering would spend
             # a disconnected bot's retry budget because another bot on that platform is online.
+            _adapters_map = getattr(self, "adapters", None) or {}
             _profile_adapters = getattr(self, "_profile_adapters", None) or {}
             _pval = lambda p: getattr(p, "value", str(p))
-            _deliverable_targets = {(_pval(p), "default") for p in self.adapters}
+            _deliverable_targets: set[tuple[str, str | None]] = {(_pval(p), "default") for p in _adapters_map}
+            _relay_targets = {str(p.value) for p in relay_fronted_platforms(_adapters_map.get(Platform.RELAY))
+                              if relay_obligation_adapter(self, p) is not None}
+            _deliverable_targets.update((p, "default") for p in _relay_targets)
             # Legacy rows (no adapter_profile) are unambiguous only without multiplexing; else fail closed.
             if not _profile_adapters:
-                _deliverable_targets.update((_pval(p), None) for p in self.adapters)
+                _deliverable_targets.update((_pval(p), None) for p in _adapters_map)
+                _deliverable_targets.update((p, None) for p in _relay_targets)
             for _profile, _adapters in _profile_adapters.items():
                 _deliverable_targets.update((_pval(p), _profile) for p in _adapters)
             claimed = await asyncio.to_thread(

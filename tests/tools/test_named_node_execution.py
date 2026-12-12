@@ -16,7 +16,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from tools import file_tools as ft, terminal_tool as tt
+from tools.builtin.files import tool as ft
+from tools import terminal_tool as tt
 from terminal_backends import process_registry as pr
 from terminal_backends import ssh
 from tools import process_manage_tool
@@ -253,6 +254,7 @@ def test_concurrent_profiles_and_raw_task_cleanup(peers, tmp_path):
     for env in tt._active_environments.values():
         env._control_sockets = list
     cleanup_vm("raw-owner")
+    ft.clear_file_ops_cache("raw-owner")
     assert len(tt._active_environments) == 1
     survivor = next(iter(tt._active_environments.values()))
     assert survivor._hermes_profile_home == str(other_home)
@@ -342,7 +344,7 @@ def test_uncertain_background_public_handle_is_recoverable_without_replay(peers,
 
 
 def test_unverified_named_write_fails_without_authorizing_rewrite(peers, monkeypatch):
-    from tools.file_operations import ShellFileOperations
+    from tools.builtin.files.operations import ShellFileOperations
     roots, path, *_ = peers
     result = call("read_file", {"node": "macstudio", "path": path + "/same.txt"})
     assert "content" in result, result
@@ -504,7 +506,7 @@ def test_profiles_and_sessions_concurrently_keep_independent_state(peers):
 
 
 def test_compaction_keeps_node_baselines_without_controller_stat(peers, monkeypatch):
-    import tools.file_tools_read_tracking as tracking
+    import tools.builtin.files.tracking as tracking
     roots, logical, _, _, _, _ = peers
     remote = roots["macstudio"] / "DIGEST.txt"
     remote.write_text("baseline\n")

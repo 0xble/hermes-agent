@@ -287,6 +287,8 @@ class SessionAuthorityDrainMixin:
             if isinstance(exc, ManagedExecutionUnknown):
                 return False
             raise
+        finally:
+            self.take_admission_raw(admission_id)  # also a claim that failed before execution
         from gateway.session_runtime_workers import track_mutation
         from gateway.session_settlement_recovery import settle_and_deliver
         delivery = track_mutation(self, settle_and_deliver(self, live, ref, row, response, outcome))

@@ -84,8 +84,13 @@ def append_redirect_correction(agent: Any, messages: list[dict], text: str, chec
 
     steer_text = agent._drain_pending_steer()
     human_text = f"{steer_text}\n\n{text}" if steer_text else text
-    correction = f"[Context from the interrupted assistant response]\n{checkpoint}\n\n{human_text}"
-    row = with_plugin_notices(agent, {"role": "user", "content": human_text, "api_content": correction})
+    from agent.interrupt_control import last_drained_steer_parts
+    from agent.voice_turn_route import flag_spoken_redirect, framed_steer_text
+    parts = last_drained_steer_parts(agent, steer_text) if steer_text else []
+    replay = f"{framed_steer_text(parts)}\n\n{text}" if parts else text
+    correction = f"[Context from the interrupted assistant response]\n{checkpoint}\n\n{replay}"
+    row = {"role": "user", "content": human_text, "api_content": correction}
+    row = with_plugin_notices(agent, flag_spoken_redirect(agent, row, steer_parts=parts))
     append_message(messages, row)
     if steer_text:
         report_steer_delivered(agent, steer_text)
@@ -122,9 +127,9 @@ def append_continuation_notice(agent: Any, messages: list[dict], steer_text: str
     if not can_append_continuation_notice(messages):
         return False
     tail_role = messages[-1].get("role")
-    from agent.prompt_builder import steer_user_row
+    from agent.voice_turn_route import spoken_steer_row
 
-    row = steer_user_row(steer_text) if steer_text else {
+    row = spoken_steer_row(agent, steer_text) if steer_text else {
         "role": "user", "content": "", "display_kind": "internal_notification"}
     row = with_plugin_notices(agent, row)
     if not row["content"]:

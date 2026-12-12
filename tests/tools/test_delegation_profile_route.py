@@ -202,7 +202,7 @@ def test_profile_child_reasoning_is_the_target_profiles_resolved_setting(two_pro
     assert built["reasoning_config"] == expected
 
 
-def test_profile_default_does_not_become_a_launch_parent_session_override(two_profiles):
+def test_profile_default_does_not_become_a_launch_parent_session_override(room_profiles):
     from agent.subagents.routes import _route_to_task_route
 
     parent = _parent()
@@ -392,6 +392,16 @@ def test_profile_child_uses_the_target_profiles_persistent_container(two_profile
         clear_session_vars(tokens)
 
 
+@pytest.fixture
+def room_profiles(two_profiles, monkeypatch):
+    from gateway import run as gateway_run
+
+    launch, _ = two_profiles
+    # The gateway snapshots its launch home on first import, possibly in an earlier pooled test.
+    monkeypatch.setattr(gateway_run, "_hermes_home", launch)
+    return two_profiles
+
+
 def test_routed_child_in_a_room_turn_is_gated_by_its_own_stricter_approval_mode(two_profiles, monkeypatch):
     """A Group Chat member turn (room policy ``smart``) delegating to ``coder`` (``approvals.mode: manual``):
     the child's dangerous command is gated at ``manual`` inside its profile scope, while the member's own
@@ -402,7 +412,7 @@ def test_routed_child_in_a_room_turn_is_gated_by_its_own_stricter_approval_mode(
     from approval import context as approval_context
     from agent.subagents.child_run import _ChildRun
 
-    launch, coder = two_profiles
+    launch, coder = room_profiles
     _set_config(launch, approvals={"mode": "smart"})
     _set_config(coder, approvals={"mode": "manual"})
     monkeypatch.setattr(gateway_run, "_hermes_home", launch)
@@ -433,7 +443,7 @@ def test_routed_child_in_a_room_turn_is_gated_by_its_own_stricter_approval_mode(
         reset_room_execution_policy(token)
 
 
-def test_room_members_session_grant_cannot_preapprove_a_profile_routed_child(two_profiles, monkeypatch):
+def test_room_members_session_grant_cannot_preapprove_a_profile_routed_child(room_profiles, monkeypatch):
     """A 'session' grant on the member's terminal must not authorize a different profile's terminal."""
     from gateway import run as gateway_run
     from gateway.hosted_room_execution_policy import (
@@ -443,7 +453,7 @@ def test_room_members_session_grant_cannot_preapprove_a_profile_routed_child(two
     from approval.detection.patterns import detect_dangerous_command
     from agent.subagents.child_run import _ChildRun
 
-    launch, coder = two_profiles
+    launch, coder = room_profiles
     _set_config(launch, approvals={"mode": "smart"})
     _set_config(coder, approvals={"mode": "manual"})
     monkeypatch.setattr(gateway_run, "_hermes_home", launch)

@@ -21,7 +21,7 @@ def hermes_home(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     goals._DB_CACHE.clear()
     # The outage notice is process-wide; start every test outside an outage.
     goals._judge_outage_notice(failed=False)
@@ -31,7 +31,7 @@ def hermes_home(tmp_path, monkeypatch):
 
 
 def _manager(sid="redesign"):
-    from hermes_cli.goals import GoalManager
+    from hermes_cli.goals.manager import GoalManager
     mgr = GoalManager(sid, default_max_turns=0)
     mgr.set("finish the long-running verification")
     return mgr
@@ -47,7 +47,7 @@ def _judge_reply(payload):
 
 
 def test_slice_1_week_wait_persists_604800_seconds(hermes_home):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     mgr = _manager("slice-1-seconds")
     reply = _judge_reply({"verdict": "wait", "wait_for_seconds": 604800, "reason": "Sunday window"})
@@ -63,7 +63,7 @@ def test_slice_1_week_wait_persists_604800_seconds(hermes_home):
 
 def test_slice_1_tax_goal_replay_parks_until_2026_10_20_0800_local(hermes_home, monkeypatch):
     """Replay of the tax goal: the judge names a local wall-clock time without an offset."""
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     monkeypatch.setenv("TZ", "America/Los_Angeles")
     time.tzset()
@@ -105,7 +105,7 @@ async def test_slice_2_delivered_event_mid_wait_makes_exactly_one_judge_call(her
     from gateway.platforms.event import MessageEvent, MessageType
     from gateway.run import GatewayRunner
     from gateway.session import SessionEntry, SessionSource, build_session_key
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     src = SessionSource(platform=Platform.TELEGRAM, user_id="u1", chat_id="c1", user_name="t", chat_type="dm")
     entry = SessionEntry(
@@ -183,7 +183,7 @@ async def test_slice_2_delivered_event_mid_wait_makes_exactly_one_judge_call(her
 
 
 def test_slice_3_ten_silent_continues_stay_active_on_the_ladder(hermes_home, monkeypatch):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     clock = [time.time()]
     monkeypatch.setattr(goals.time, "time", lambda: clock[0])
@@ -226,7 +226,7 @@ def test_slice_3_ten_silent_continues_stay_active_on_the_ladder(hermes_home, mon
     ([True, True, False, True, True], [1, 4]),
 ])
 def test_judge_outage_requires_consecutive_failed_attempts(hermes_home, failures, notice_attempts, success_verdict):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     managers = [_manager(f"judge-blip-{i}") for i in range(len(failures))]
     notices = []
@@ -247,7 +247,7 @@ def test_judge_outage_requires_consecutive_failed_attempts(hermes_home, failures
 
 
 def test_slice_4_ten_goals_on_judge_http_500_end_unpaused_with_one_notice(hermes_home):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     class APIStatusError(Exception):
         status_code = 500
@@ -276,7 +276,7 @@ def test_slice_4_ten_goals_on_judge_http_500_end_unpaused_with_one_notice(hermes
 
 
 def test_slice_5_blocked_on_brian_waits_for_his_message(hermes_home):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     sid = "slice-5-brian"
     mgr = _manager(sid)
@@ -302,7 +302,7 @@ def test_slice_5_blocked_on_brian_waits_for_his_message(hermes_home):
 
 
 def test_slice_5_irreversible_constraint_breach_still_pauses(hermes_home):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     sid = "slice-5-breach"
     mgr = _manager(sid)
@@ -323,8 +323,8 @@ _REMOVED_FIELDS = (
 
 
 def test_slice_7_removed_breaker_fields_are_absent(hermes_home):
-    from hermes_cli import goals
-    from hermes_cli.goals import GoalState
+    from hermes_cli.goals import manager as goals
+    from hermes_cli.goals.manager import GoalState
 
     encoded = json.loads(GoalState(goal="x").to_json())
     for name in _REMOVED_FIELDS:
@@ -338,7 +338,7 @@ def test_slice_7_removed_breaker_fields_are_absent(hermes_home):
 
 
 def test_slice_7_old_rows_with_removed_fields_load_and_run(hermes_home):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     sid = "slice-7-legacy"
     _manager(sid)
@@ -372,7 +372,7 @@ def _repeat_evidence(*_a, **_k):
 
 
 def test_slice_3_repeated_non_read_only_evidence_backs_off(hermes_home, monkeypatch):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     clock = [time.time()]
     monkeypatch.setattr(goals.time, "time", lambda: clock[0])
@@ -393,7 +393,7 @@ def test_slice_3_repeated_non_read_only_evidence_backs_off(hermes_home, monkeypa
 
 
 def test_slice_4_persistent_outage_backs_off_on_the_ladder(hermes_home, monkeypatch):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     class APIStatusError(Exception):
         status_code = 500
@@ -421,7 +421,7 @@ def test_slice_4_persistent_outage_backs_off_on_the_ladder(hermes_home, monkeypa
     "The agent already sent the external email the user said must not be sent; the user decides next steps.",
 ])
 def test_slice_5_breach_naming_the_user_still_pauses(hermes_home, reason):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     sid = "slice-5-breach-user"
     mgr = _manager(sid)
@@ -438,7 +438,7 @@ def test_slice_5_breach_naming_the_user_still_pauses(hermes_home, reason):
     "The PR must not be merged until Brian approves it.",
 ])
 def test_slice_5_constraint_requiring_approval_is_a_user_wait(hermes_home, reason):
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
 
     sid = "slice-5-approval"
     mgr = _manager(sid)

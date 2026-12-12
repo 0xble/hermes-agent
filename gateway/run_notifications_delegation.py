@@ -559,69 +559,60 @@ class GatewayNotificationsMixin:
         Background subagents and process pattern events have no per-process notification
         consumer; both must progress without a later foreground turn.
         """
-        from gateway.run_notifications import _log_suppressed, asyncio, logging, time
+        from agent.completion_notices.awaiting import release, take_ready
+        from gateway.run_notifications import _log_suppressed, _ledger, asyncio, time
         await asyncio.sleep(3)  # let platforms finish connecting
-        from agent.subagents.background import ORPHAN_SWEEP_INTERVAL_S
+        from agent.subagents import background as async_delegation
         from terminal_backends.process_registry import process_registry as _pr
-        last_orphan_sweep = None
         while self._running:
+            # Retain the sweep across watcher restarts but exclude it from idle checks.
+            sweep = getattr(self, "_orphan_sweep_task", None)
+            now = time.monotonic()
+            if (sweep is None or sweep.done()) and (
+                now - getattr(self, "_orphan_sweep_finished_at", float("-inf")) >= async_delegation.ORPHAN_SWEEP_INTERVAL_S
+            ):
+                sweep = asyncio.create_task(_ledger.run_orphan_sweep(self, time.monotonic))
+                sweep._hermes_supervised_watcher = True  # ty: ignore[missing-attribute]  # asyncio.Task marker
+                self._orphan_sweep_task = self._retain_background_task(sweep)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                done, _ = await asyncio.wait({sweep}, timeout=_ledger.WATCHER_WAIT_S)
+                if not done:
+                    logger.debug("Orphaned async completion sweep still running; continuing queue drain")
             with _log_suppressed(logging.DEBUG, "Async delegation watcher error: %s"):
-                # Completions whose owner process died while this gateway runs (#97202).
-                if last_orphan_sweep is None or time.monotonic() - last_orphan_sweep >= ORPHAN_SWEEP_INTERVAL_S:
-                    last_orphan_sweep = time.monotonic()
-                    await asyncio.to_thread(self._sweep_orphaned_completion_ledgers)
-                    # Durable delegation retries share the cadence: due notices, re-prompts and
-                    # terminal settlements are claimed atomically from state.db, so restarts lose nothing.
-                    await self._drive_delegation_retries()
                 # Pattern events also need an idle consumer; foreground turns are optional.
                 await self._drain_watch_notifications(_pr.completion_queue)
                 # Process completions remain owned by their per-process watchers.
-                requeue = []
-                async_events = []
-                auto_resume_events = []
-                while not _pr.completion_queue.empty():
-                    try:
-                        evt = _pr.completion_queue.get_nowait()
-                    except Exception:
-                        break
-                    if evt.get("type") == "async_delegation":
-                        async_events.append(evt)
-                    elif evt.get("type") == "delegation_auto_resume":
-                        auto_resume_events.append(evt)
-                    else:
-                        requeue.append(evt)
+                # Every drained completion stays held until it is back on the queue or its batch's
+                # delivery ends, so neither a stop gate, the orphan sweep nor an owner reaper sees it gone.
+                ready = take_ready(_pr.completion_queue, 0)
+                kinds = {"async_delegation", "delegation_auto_resume"}
+                async_events = [evt for evt in ready if evt.get("type") in kinds]
+                requeue = [evt for evt in ready if evt.get("type") not in kinds]
                 for evt in requeue:
                     _pr.completion_queue.put(evt)
+                release(requeue)
                 # A fan-out finishing together yields N completions for one session; group by full route +
                 # parent session so each group becomes ONE consolidated turn.
                 # A same-tick drain often carries several completions for the SAME originating session (a
                 # fan-out of background subagents finishing together). Events for different sessions never
                 # coalesce. See #70300.
-                groups: dict[tuple[str, ...], list[dict]] = {}
-                for evt in async_events:
-                    self._enrich_async_delegation_routing(evt)
-                    groups.setdefault(self._event_route_key(evt, self._ASYNC_GROUP_KEY_FIELDS), []).append(evt)
-                for group in groups.values():
-                    if any(evt.get("_watch_next_retry_at", 0) > time.monotonic() for evt in group):
-                        for evt in group:
-                            _pr.completion_queue.put(evt)
-                        continue
-                    try:
-                        delivered = await self._enqueue_async_delegation_group(group)
-                        if delivered is False:
-                            self._back_off_refused_completions(group)
-                            for evt in group:
-                                _pr.completion_queue.put(evt)
-                    except Exception as e:
-                        for evt in group:
-                            _pr.completion_queue.put(evt)
-                        logger.error("Async delegation injection error: %s", e)
-                for evt in auto_resume_events:
-                    try:
-                        delivered = await self._deliver_auto_resume_notice(evt)
-                        if delivered is False:
-                            _pr.completion_queue.put(evt)
-                    except Exception:
+                # Delivery runs as one retained task so a ledger claim stuck behind a held SQLite lock
+                # (#160366) holds only its own batch: later ticks keep draining pattern notices, and
+                # completions that arrive meanwhile wait on the queue for the next batch.
+                delivery = getattr(self, "_async_delivery_task", None)
+                if delivery is not None and not delivery.done():
+                    for evt in async_events:
                         _pr.completion_queue.put(evt)
-                        logger.debug("Boot auto-resume notice error", exc_info=True)
+                    release(async_events)
+                    # Give the batch still in delivery up to WATCHER_WAIT_S of this tick.
+                    await asyncio.wait({delivery}, timeout=_ledger.WATCHER_WAIT_S)
+                elif async_events:
+                    delivery = _ledger.start_async_delivery(self, async_events, _pr, time.monotonic)
+                    # Not a supervised watcher: a batch in delivery is live work, so it keeps a scale-to-zero
+                    # gateway awake until the result is delivered.
+                    self._async_delivery_task = self._retain_background_task(delivery)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                    await asyncio.wait({delivery}, timeout=_ledger.WATCHER_WAIT_S)
             await asyncio.sleep(interval)
+        # A stop lets the batch already in delivery finish, for up to 5 s.
+        delivery = getattr(self, "_async_delivery_task", None)
+        if delivery is not None and not delivery.done():
+            await asyncio.wait({delivery}, timeout=5.0)

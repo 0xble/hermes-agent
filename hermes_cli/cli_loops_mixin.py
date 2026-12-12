@@ -803,6 +803,13 @@ class CLILoopsMixin:
                 return
             # Tools write through separate managers while this CLI keeps its cached instance.
             mgr.refresh()
+            if mgr.blocker_check_due():
+                decision = mgr.start_blocker_verify()
+                if goal_notices_enabled():
+                    _print_decision_message(decision)
+                if prompt := decision.get("continuation_prompt"):
+                    self._pending_input.put(ScheduledWakeup(prompt))
+                return
             if not mgr.is_parked():
                 return
             prompt = mgr.lifted_barrier_prompt()
@@ -964,9 +971,8 @@ class CLILoopsMixin:
         via ``/goal resume``. Successful empty turns still reach the evaluator."""
         from cli import _DIM, _RST, _cprint, _looks_like_slash_command
         mgr = self._get_goal_manager()
-        if mgr is None:
-            return
-        if not mgr.is_active():
+        # A goal paused waiting on the user is judged too: this reply may clear its blocker.
+        if mgr is None or not mgr.judges_after_turn():
             return
 
         # Slash commands don't count as "real user messages": they're dispatched via
@@ -988,6 +994,13 @@ class CLILoopsMixin:
         except Exception:
             pass
         if getattr(self, "_last_turn_interrupted", False):
+            if not mgr.is_active():
+                # Already paused on the user: an interrupted reply is no blocker check, and an
+                # interrupted verify turn is a failed one (the next check is scheduled).
+                decision = mgr.abandon_blocker_verify()
+                if goal_notices_enabled():
+                    _print_decision_message(decision)
+                return
             try:
                 mgr.pause(reason="user-interrupted (Ctrl+C)")
             except Exception as exc:
@@ -996,6 +1009,11 @@ class CLILoopsMixin:
             return
 
         last_response, successful = self._post_turn_response()
+        if not mgr.is_active() and (not successful or getattr(self, "_last_turn_failed", False) or not last_response.strip()):
+            decision = mgr.abandon_blocker_verify()
+            if goal_notices_enabled():
+                _print_decision_message(decision)
+            return
         if not successful or getattr(self, "_last_turn_failed", False):
             # A user turn starts a fresh retry budget; never let an earlier continuation's failure
             # suppress the visible notice or consume this continuation's one retry.
@@ -1028,10 +1046,12 @@ class CLILoopsMixin:
             _active_deleg = count_active_delegations(getattr(self.agent, "session_id", None))
         except Exception:
             _bg_procs = None
+        # The idle verify turns are this surface's automatic blocker checks, so a reply's miss is free.
         decision = mgr.evaluate_after_turn(
             last_response, user_initiated=getattr(self, "_goal_turn_user_initiated", True),
             turn_started_at=getattr(self, "_last_turn_started_at", None),
-            background_processes=_bg_procs, active_delegations=_active_deleg)
+            background_processes=_bg_procs, active_delegations=_active_deleg,
+            count_reply_misses=False)
         if goal_notices_enabled():
             _print_decision_message(decision)
         if decision.get("should_continue"):

@@ -30,9 +30,14 @@ from gateway.session import SessionSource
 from gateway.run_profile_home import completion_event_scope_or_refuse
 from gateway.run_shutdown import _delivery_target_key, _log_suppressed, _notice_target_key, _send_error, _send_failed
 from gateway.run_notifications_update import GatewayUpdateNotificationsMixin
-from gateway.run_notifications_ledger import (  # re-exported for run_notifications_completion / _delegation
-    claim_off_loop, claim_siblings_off_loop, settle_durable_claim, settle_durable_claims,
-)
+from functools import partial
+from gateway import run_notifications_ledger as _ledger
+from gateway.run_notifications_ledger import settle_durable_claim
+
+# Gateway work uses the tracked daemon pool. Standalone calls use the caller's executor.
+claim_off_loop = partial(_ledger.claim_off_loop, tracked=True)
+claim_siblings_off_loop = partial(_ledger.claim_siblings_off_loop, tracked=True)
+settle_durable_claims = partial(_ledger.settle_durable_claims, tracked=True)
 from gateway.run_notifications_ownership import GatewayNotificationOwnershipMixin, _local_completion_card, owns_notice_work
 from gateway.run_notifications_restart import GatewayRestartNoticeMixin
 from gateway.run_notifications_sources import GatewayProcessEventSourcesMixin, _raw_process_event_session_id
@@ -570,7 +575,7 @@ class GatewayNotificationsMixin(
             # turn's, so the completion path never sees the flag: ledger it now under THIS turn's
             # inbound id, through the same adapter-owned bracket the completion path uses.
             await self._ledger_uncertain_streamed_final(
-                MessageEvent(text="", source=source, ledger_message_id=inbound_message_id),
+                self._queued_ledger_event(source, inbound_message_id, session_key),
                 session_key, response, adapter)
         note_event = MessageEvent(text="", source=source, message_id=event_message_id)
         delivered_confirmed = text_already_delivered
@@ -660,6 +665,14 @@ class GatewayNotificationsMixin(
             await adapter._reconcile_restart_note_after_delivery(note_event, session_key)
         return True
 
+    def _queued_ledger_event(self, source: SessionSource, inbound_message_id: Optional[str],
+                             session_key: Optional[str]) -> MessageEvent:
+        """The ledger event of a queued-lane final stands for the turn running now, so it carries that
+        turn's private-reply verdict: a synthetic event has no reply owner of its own."""
+        event = MessageEvent(text="", source=source, ledger_message_id=inbound_message_id)
+        event._reply_private = bool(session_key) and self._running_turn_reply_is_private(session_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        return event
+
     async def _send_queued_final_text(
         self, adapter, source: SessionSource, text_content: str, metadata: Optional[dict[str, Any]],
         event_message_id: Optional[str], transcript_message_uid: Optional[str], session_key: Optional[str],
@@ -674,8 +687,7 @@ class GatewayNotificationsMixin(
         inbound id the ledger falls back to the event's own (empty) message id. Adapters without
         the base contract and sends without a session key keep the plain send."""
         if session_key and isinstance(adapter, BasePlatformAdapter):
-            queued_event = MessageEvent(
-                text="", source=source, ledger_message_id=inbound_message_id)
+            queued_event = self._queued_ledger_event(source, inbound_message_id, session_key)
             if transcript_message_uid:
                 queued_event._transcript_message_uid = str(transcript_message_uid)  # type: ignore[attr-defined]
             result, _ = await adapter.send_final_ledgered(
@@ -1844,6 +1856,10 @@ class GatewayNotificationsMixin(
 
     # Ledger transitions write state.db: run them off the loop (see ``gateway.run_notifications_ledger``).
     _settle_durable_claim = staticmethod(settle_durable_claim)
+
+    @staticmethod
+    def _delegation_ledger_ops_live(budget: float) -> int:
+        return _ledger.quiesce(min(budget, 1.0))
 
     @owns_notice_work
     async def _drain_watch_notifications(self, completion_queue) -> None:

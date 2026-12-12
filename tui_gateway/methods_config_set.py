@@ -18,6 +18,7 @@ import time
 from hermes_cli.config_backend import ConfigWriteError
 from hermes_constants import INDICATOR_STYLES
 from .session_lifecycle import SessionNotOwned, _require_transcript_owner
+from speech.voice.live_engines import VOICE_CHAT_MODES
 
 from .method_ctx import HandlerRegistry, bind_module
 
@@ -456,7 +457,8 @@ def _word_setters() -> dict:
         "indicator": (_raw_word, INDICATOR_STYLES, "unknown indicator: {raw!r}; pick one of " + "|".join(INDICATOR_STYLES),
                       lambda w: _write_config_key("display.tui_status_indicator", w)),
         # Which engine the desktop voice button mounts; applies to the NEXT conversation.
-        "voice.voice_chat_mode": (_word, {"chained", "gpt-live"}, "unknown voice chat mode: {value}; pick chained|gpt-live",
+        "voice.voice_chat_mode": (_word, set(VOICE_CHAT_MODES),
+                                  "unknown voice chat mode: {value}; pick " + "|".join(VOICE_CHAT_MODES),
                                   lambda w: _write_config_key("voice.voice_chat_mode", w))}
 
 

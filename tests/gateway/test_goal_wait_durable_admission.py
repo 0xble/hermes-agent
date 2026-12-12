@@ -13,7 +13,7 @@ from gateway.platforms.base import SendResult
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session_results import execution_result
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 from gateway.session_authority import admission_row
 from gateway.session_persistence import authority_persistence
 from persistence.conversation.lineage import CompressionChild

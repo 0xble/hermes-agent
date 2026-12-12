@@ -337,6 +337,8 @@ class GoalRevisionsMixin:
         state.status = "active"
         state.paused_reason = None
         state.paused_by = ""
+        state.blocker_checks, state.next_blocker_check_at = 0, 0.0
+        state.blocker_verify_pending = False
         state.consecutive_no_progress = 0
         state.backoff_level = 0
         state.consecutive_continuation_failures = 0

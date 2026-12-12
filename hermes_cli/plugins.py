@@ -252,6 +252,7 @@ class LoadedPlugin:
     # Bundled platform recorded as a not-yet-imported loader (see _register_deferred_platform).
     deferred: bool = False
     context: PluginContext | None = field(default=None, repr=False, compare=False)
+    revision: Optional[str] = None  # plugins_revision.plugin_revision: its code as this load read it
 
 
 def _resolve_hook_callback_timeout() -> float:

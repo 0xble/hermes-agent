@@ -3767,7 +3767,9 @@ class TestSlashEphemeralAck:
 
     @pytest.mark.asyncio
     async def test_slash_command_stashes_response_url(self, adapter):
-        """_handle_slash_command stashes response_url for later ephemeral routing."""
+        """_handle_slash_command hands the gateway its response_url for ephemeral routing."""
+        from plugins.platforms.slack.adapter_slash_reply import REPLY_OWNER_KEY
+
         command = {
             "command": "/q",
             "text": "follow-up question",
@@ -3777,28 +3779,19 @@ class TestSlashEphemeralAck:
         }
         await adapter._handle_slash_command(command)
 
-        # The context should be stashed under (channel_id, user_id).
-        key = ("C_SLASH", "U_SLASH")
-        assert key in adapter._slash_command_contexts
-        ctx = adapter._slash_command_contexts[key]
-        assert ctx["response_url"] == "https://hooks.slack.com/commands/T123/456/abc"
-        assert "ts" in ctx
-
-
-
+        owner = adapter.handle_message.call_args[0][0].raw_message[REPLY_OWNER_KEY]
+        assert owner["response_url"] == "https://hooks.slack.com/commands/T123/456/abc"
+        assert (owner["channel_id"], owner["user_id"]) == ("C_SLASH", "U_SLASH")
 
     @pytest.mark.asyncio
     async def test_send_slash_ephemeral_fallback_on_post_failure(self, adapter):
         """Failed response_url POST falls back to chat.postEphemeral — never
         a public channel post (#19688)."""
-        import time
-        from plugins.platforms.slack.adapter import _slash_user_id
+        from plugins.platforms.slack.adapter_slash_reply import _slash_reply_context
 
-        adapter._slash_command_contexts[("C1", "U1")] = {
-            "response_url": "https://hooks.slack.com/commands/bad",
-            "user_id": "U1",
-            "ts": time.monotonic(),
-        }
+        slash_ctx = {
+            "response_url": "https://hooks.slack.com/commands/bad", "user_id": "U1",
+            "channel_id": "C1", "team_id": "", "posts": 0}
 
         mock_resp = AsyncMock()
         mock_resp.status = 500
@@ -3819,14 +3812,14 @@ class TestSlashEphemeralAck:
             return_value={"ok": True}
         )
 
-        token = _slash_user_id.set("U1")
+        token = _slash_reply_context.set(slash_ctx)
         try:
             with patch(
                 "plugins.platforms.slack.adapter.aiohttp.ClientSession", return_value=mock_session
             ):
                 result = await adapter.send("C1", "Some response")
         finally:
-            _slash_user_id.reset(token)
+            _slash_reply_context.reset(token)
 
         # Reply delivered ephemerally via postEphemeral; the public
         # chat.postMessage path must NOT be used for a slash reply.
@@ -3840,14 +3833,11 @@ class TestSlashEphemeralAck:
     ):
         """When response_url AND chat.postEphemeral both fail, the reply is
         dropped with an error — never leaked to the public channel (#19688)."""
-        import time
-        from plugins.platforms.slack.adapter import _slash_user_id
+        from plugins.platforms.slack.adapter_slash_reply import _slash_reply_context
 
-        adapter._slash_command_contexts[("C1", "U1")] = {
-            "response_url": "https://hooks.slack.com/commands/bad",
-            "user_id": "U1",
-            "ts": time.monotonic(),
-        }
+        slash_ctx = {
+            "response_url": "https://hooks.slack.com/commands/bad", "user_id": "U1",
+            "channel_id": "C1", "team_id": "", "posts": 0}
 
         mock_resp = AsyncMock()
         mock_resp.status = 500
@@ -3868,14 +3858,14 @@ class TestSlashEphemeralAck:
             return_value={"ok": False, "error": "channel_not_found"}
         )
 
-        token = _slash_user_id.set("U1")
+        token = _slash_reply_context.set(slash_ctx)
         try:
             with patch(
                 "plugins.platforms.slack.adapter.aiohttp.ClientSession", return_value=mock_session
             ):
                 result = await adapter.send("C1", "Some response")
         finally:
-            _slash_user_id.reset(token)
+            _slash_reply_context.reset(token)
 
         assert result.success is False
         assert "postEphemeral" in (result.error or "")
@@ -3885,14 +3875,11 @@ class TestSlashEphemeralAck:
     async def test_send_slash_ephemeral_fallback_on_exception(self, adapter):
         """aiohttp exception on response_url falls back to chat.postEphemeral,
         not to public channel delivery (#19688)."""
-        import time
-        from plugins.platforms.slack.adapter import _slash_user_id
+        from plugins.platforms.slack.adapter_slash_reply import _slash_reply_context
 
-        adapter._slash_command_contexts[("C1", "U1")] = {
-            "response_url": "https://hooks.slack.com/commands/timeout",
-            "user_id": "U1",
-            "ts": time.monotonic(),
-        }
+        slash_ctx = {
+            "response_url": "https://hooks.slack.com/commands/timeout", "user_id": "U1",
+            "channel_id": "C1", "team_id": "", "posts": 0}
 
         mock_session = AsyncMock()
         mock_session.post = MagicMock(side_effect=Exception("connection timeout"))
@@ -3906,14 +3893,14 @@ class TestSlashEphemeralAck:
             return_value={"ok": True}
         )
 
-        token = _slash_user_id.set("U1")
+        token = _slash_reply_context.set(slash_ctx)
         try:
             with patch(
                 "plugins.platforms.slack.adapter.aiohttp.ClientSession", return_value=mock_session
             ):
                 result = await adapter.send("C1", "Some response")
         finally:
-            _slash_user_id.reset(token)
+            _slash_reply_context.reset(token)
 
         assert result.success is True
         adapter._app.client.chat_postEphemeral.assert_awaited_once()
@@ -3922,13 +3909,6 @@ class TestSlashEphemeralAck:
     @pytest.mark.asyncio
     async def test_send_slash_ephemeral_multichunk_delivers_all_parts(self, adapter):
         """Long slash replies post every chunk instead of dropping the tail (#19688)."""
-        import time
-
-        adapter._slash_command_contexts[("C1", "U1")] = {
-            "response_url": "https://hooks.slack.com/commands/long",
-            "ts": time.monotonic(),
-        }
-
         mock_resp = AsyncMock()
         mock_resp.status = 200
         mock_resp.__aenter__ = AsyncMock(return_value=mock_resp)
@@ -3944,10 +3924,9 @@ class TestSlashEphemeralAck:
         with patch(
             "plugins.platforms.slack.adapter.aiohttp.ClientSession", return_value=mock_session
         ):
-            result = await adapter._send_slash_ephemeral(
-                {"response_url": "https://hooks.slack.com/commands/long"},
-                long_content,
-            )
+            result = await adapter._send_slash_reply("C1", {
+                "response_url": "https://hooks.slack.com/commands/long", "posts": 0},
+                long_content, None)
 
         assert result.success is True
         assert mock_session.post.call_count >= 2
@@ -3966,8 +3945,6 @@ class TestSlashEphemeralAck:
     @pytest.mark.asyncio
     async def test_send_slash_ephemeral_limits_error_body(self, adapter):
         """response_url failures should not read oversized bodies unbounded."""
-        import time
-
         class _FakeContent:
             def __init__(self, payload: bytes):
                 self._payload = payload
@@ -4003,11 +3980,9 @@ class TestSlashEphemeralAck:
             async def __aexit__(self, exc_type, exc, tb):
                 return False
 
-        adapter._slash_command_contexts[("C1", "U1")] = {
-            "response_url": "https://hooks.slack.com/commands/oversized",
-            "user_id": "U1",
-            "ts": time.monotonic(),
-        }
+        slash_ctx = {
+            "response_url": "https://hooks.slack.com/commands/oversized", "user_id": "U1",
+            "channel_id": "C1", "team_id": "", "posts": 0}
         response = _FakeResponse(
             ("slack response_url failure " * 1000) + "tail-marker"
         )
@@ -4024,9 +3999,9 @@ class TestSlashEphemeralAck:
             return_value={"ok": True}
         )
 
-        from plugins.platforms.slack.adapter import _slash_user_id
+        from plugins.platforms.slack.adapter_slash_reply import _slash_reply_context
 
-        token = _slash_user_id.set("U1")
+        token = _slash_reply_context.set(slash_ctx)
         try:
             with patch(
                 "plugins.platforms.slack.adapter.aiohttp.ClientSession",
@@ -4034,7 +4009,7 @@ class TestSlashEphemeralAck:
             ):
                 result = await adapter.send("C1", "Some response")
         finally:
-            _slash_user_id.reset(token)
+            _slash_reply_context.reset(token)
 
         assert result.success is True
         assert response.text_calls == 0
@@ -4330,25 +4305,6 @@ class TestTrackingStructureBounds:
             "T1:C1:1000.000004",
         }
 
-
-    @pytest.mark.asyncio
-    async def test_slash_command_contexts_bounded(self, adapter):
-        adapter._SLASH_CTX_MAX = 4
-        adapter.handle_hermes_command = AsyncMock(return_value=None)
-        for i in range(10):
-            command = {
-                "command": "/hermes",
-                "text": "/status",
-                "user_id": f"U{i}",
-                "channel_id": "C1",
-                "team_id": "T1",
-                "response_url": f"https://hooks.slack.com/commands/{i}",
-            }
-            await adapter._handle_slash_command(command)
-        assert len(adapter._slash_command_contexts) <= adapter._SLASH_CTX_MAX
-        # Newest stash survives. Keys are workspace-scoped 3-tuples (#20583)
-        # because the slash payload carries team_id.
-        assert ("T1", "C1", "U9") in adapter._slash_command_contexts
 
     def test_bot_message_ts_active_thread_survives_churn(self, adapter):
         """#51019 regression: an active thread registered early must survive

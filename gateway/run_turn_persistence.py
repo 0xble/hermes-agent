@@ -909,6 +909,29 @@ class GatewayTurnPersistenceMixin:
             # fragment to a separate copy message; inline degradation also keeps markers hidden.
             response_without_copy, copy_blocks = render_copy_blocks_inline(response), []
         # Copy blocks are separate finals even when the ordinary body was streamed.
+        # Realtime supervisor consult: hand the result back to the voice model (it speaks its
+        # own summary) instead of TTS-ing the reply.
+        _rt_consumed = False
+        _rt_controller = self._voice_realtime_controller_for_event(event)  # ty: ignore[missing-attribute]
+        if _rt_controller is not None:
+            try:
+                # A steer interrupts the running consult turn; when the steered follow-up is
+                # drained in-band, ``agent_result`` is the follow-up's (not interrupted) while
+                # ``event.text`` is still the original task — the controller matches both.
+                _rt_consumed = _rt_controller.on_turn_complete(
+                    event.text, response, interrupted=bool(agent_result.get("interrupted")))
+            except Exception:
+                logger.warning("realtime consult completion failed", exc_info=True)
+        if _rt_consumed:
+            # The voice model spoke its own summary. The adapter's auto-TTS would read the full
+            # reply OVER it (classic playback can't be interrupted by voice), and the text posts
+            # to the bound channel only when mirrored.
+            event.voice_reply_consumed = True
+            if self._voice_discord_text_mirror(_rt_controller):  # ty: ignore[missing-attribute]
+                event.voice_text_mirror = True
+            logger.info("[%s] consult reply handed to the realtime voice model (%d chars, text mirror %s)",
+                        source.platform.value, len(response or ""), event.voice_text_mirror)
+        # Auto voice reply (TTS audio before the text) unless streaming TTS already delivered audio.
         _streaming_tts_done = adapter is not None and bool(
             getattr(adapter, "_streaming_tts_turn_completed", lambda *_a, **_k: False)(session_key, run_generation)
         )
@@ -916,7 +939,7 @@ class GatewayTurnPersistenceMixin:
         from gateway.copy_blocks import strip_copy_blocks
         from gateway.stream_recovery import unmark_recovered_reply
         _spoken = strip_copy_blocks(unmark_recovered_reply(response, agent_result)) if response else response
-        if not _streaming_tts_done and self._should_send_voice_reply(
+        if not _rt_consumed and not _streaming_tts_done and self._should_send_voice_reply(
             event, _spoken, agent_messages, already_sent=bool(agent_result.get("already_sent")),
         ):
             await self._send_voice_reply(event, _spoken)
@@ -929,7 +952,8 @@ class GatewayTurnPersistenceMixin:
             media_delivered = False
             copy_failed = False
             copy_delivered = False
-            if (adapter and copy_blocks and not agent_result.get("interrupted")
+            if (adapter and copy_blocks and not (_rt_consumed and not event.voice_text_mirror)
+                    and not agent_result.get("interrupted")
                     and not agent_result.get("copy_already_delivered")):
                 copy_results = []
                 await adapter._send_copy_blocks(

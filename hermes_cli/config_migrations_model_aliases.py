@@ -153,18 +153,25 @@ def migrate_stores(home: Path, aliases: dict, *, dry_run: bool) -> list[str]:
     return changes
 
 
-def migrate_to_54(results: dict, quiet: bool) -> None:
-    from hermes_cli.config_migrations import _local_files_allowed, _persist_migration, read_raw_config
+def migrate_model_aliases(config: dict, results: dict, quiet: bool) -> None:
+    from hermes_cli.config_migrations import _defer, _keep, _local_files_allowed, _print
     from hermes_constants import get_hermes_home
-    before = read_raw_config()
-    after, changes = migrate_document(before)
+
+    after, changes = migrate_document(config)
     if _local_files_allowed():
-        changes += migrate_stores(Path(get_hermes_home()), after.get("model_aliases", {}), dry_run=False)
-    if before != after:
-        _persist_migration(after)
+        home = Path(get_hermes_home())
+        aliases = after.get("model_aliases", {})
+        if migrate_stores(home, aliases, dry_run=True):
+            def apply_stores() -> None:
+                results["config_added"].extend(migrate_stores(home, aliases, dry_run=False))
+            _defer(apply_stores)
+    if config != after:
+        config.clear()
+        config.update(after)
+        _keep()
     results["config_added"].extend(changes)
     if changes and not quiet:
-        print("  Migrated fork presets to upstream model_aliases and advanced-delegation model_map.")
+        _print("  Migrated fork presets to upstream model_aliases and advanced-delegation model_map.")
 
 
 def main(argv=None) -> int:

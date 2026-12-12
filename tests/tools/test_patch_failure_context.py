@@ -4,7 +4,7 @@ Every failed path must be actionable and must leave the target bytes unchanged.
 """
 
 from terminal_backends.local import LocalEnvironment
-from tools.file_operations import ShellFileOperations
+from tools.builtin.files.operations import ShellFileOperations
 
 
 def _ops(tmp_path):

@@ -53,8 +53,12 @@ class GoalStatusMixin:
                 return f"⏳ Goal (waiting for your message — {meta}): {s.goal}"
             return ContextNotice(f"⊙ Goal (active, {meta}): {s.goal}")
         if s.status == "paused":
+            from hermes_cli.goals.manager import GOAL_RESUME_HINT, NEEDS_USER_HINT, NEEDS_USER_PAUSE_PREFIX
+            if self.awaiting_user():
+                blocker = (s.paused_reason or "")[len(NEEDS_USER_PAUSE_PREFIX):]
+                return f"⏸ Goal ({NEEDS_USER_HINT}, {meta} — {blocker}): {s.goal}"
             extra = f" — {s.paused_reason}" if s.paused_reason else ""
-            return f"⏸ Goal (paused, {meta}{extra}): {s.goal}"
+            return f"⏸ Goal (paused — {GOAL_RESUME_HINT}, {meta}{extra}): {s.goal}"
         if s.status == "done":
             return ContextNotice(f"✓ Goal done ({meta}): {s.goal}")
         return f"Goal ({s.status}, {meta}): {s.goal}"

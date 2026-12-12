@@ -50,6 +50,7 @@ def _wire(user_config, *, voice_turn=False, agent=None, **runner_attrs):
             _service_tier=None,
             _session_reasoning_override=lambda key: None,
             _consume_pending_turn_sidecar_notes=lambda key: [],
+            _reply_will_be_spoken=lambda source, message_type: False,
             **runner_attrs,
         ),
         _make_bg_review_callbacks=lambda: (lambda message: None, lambda: None),

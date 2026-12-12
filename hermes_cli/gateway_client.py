@@ -361,7 +361,7 @@ def outside_restart_wait():
 
 @asynccontextmanager
 async def connect_gateway(endpoint=None, subject=None, *, one_shot: bool = False,
-                          max_size=8 * 1024 * 1024):
+                          max_size=DEFAULT_MAX_FRAME_BYTES, sessions_only=None):
     """Attach normally, or lease only a finite client's own newly spawned gateway.
 
     Existing endpoints/services are borrowed, never owned or stopped by this context.
@@ -370,7 +370,8 @@ async def connect_gateway(endpoint=None, subject=None, *, one_shot: bool = False
     from hermes_cli.gateway_client_lifetime import ClientGatewayLease
     lease = ClientGatewayLease() if one_shot else None
     try:
-        async with _connect_gateway(endpoint, subject, client_lease=lease, max_size=max_size) as client:
+        async with _connect_gateway(endpoint, subject, client_lease=lease, max_size=max_size,
+                                    sessions_only=sessions_only) as client:
             yield client
     finally:
         if lease is not None:
@@ -378,9 +379,13 @@ async def connect_gateway(endpoint=None, subject=None, *, one_shot: bool = False
 
 
 @asynccontextmanager
-async def _connect_gateway(endpoint=None, subject=None, *, client_lease=None, max_size=DEFAULT_MAX_FRAME_BYTES):
+async def _connect_gateway(endpoint=None, subject=None, *, client_lease=None, max_size=DEFAULT_MAX_FRAME_BYTES, sessions_only=None):
     """Attach to this home's owner. ``endpoint``: an already-discovered ready owner to dial as-is
     (maintenance that must never start a gateway); default ensures one, starting it if needed.
+    ``sessions_only``: a gateway this call has to start serves sessions only (no messaging platform,
+    no cron ticker, no platform plugin recovery: ``gateway.run_sessions_only``), for a one-shot run
+    that answers one prompt and exits. A running gateway is attached to as it is. None: this process
+    is such a run (the ``-q`` path's ``HERMES_SINGLE_QUERY_SESSION`` marker).
     ``subject``: mint the ticket for this principal (the caller's authenticated dashboard user)
     rather than the socket identity; only a peer the owner already trusts may name one.
     ``max_size``: the largest frame accepted; a ``session.resume`` answer carries the whole history.
@@ -410,7 +415,9 @@ async def _connect_gateway(endpoint=None, subject=None, *, client_lease=None, ma
         home = gateway_profile_home(get_hermes_home())
         # A client's own start: the daemon it may launch ends itself once idle (no client, adapter,
         # cron/kanban work or admission), and the next client starts a fresh one.
-        kwargs = {"idle_exit": True}
+        if sessions_only is None:
+            sessions_only = os.environ.get("HERMES_SINGLE_QUERY_SESSION") == "1"
+        kwargs = {"idle_exit": True, "sessions_only": sessions_only}
         if client_lease is not None:
             kwargs["client_lease"] = client_lease
         result = refused or await asyncio.to_thread(ensure_gateway_runtime, home, **kwargs)

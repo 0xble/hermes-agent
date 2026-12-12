@@ -135,7 +135,7 @@ def test_human_text_mentioning_legacy_goal_wording_remains_human(text):
     assert auto_recall_query(text) == text
     assert filter_retain_messages(text, "Answer.")[0] == text
 from string import Formatter
-from hermes_cli import goals
+from hermes_cli.goals import manager as goals
 from hermes_cli.goals_prompt_registry import CURRENT_GOAL_FORMATTER_NAMES, GOAL_PROMPT_REGISTRY
 
 def _render(template: str) -> str:

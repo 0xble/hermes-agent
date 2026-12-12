@@ -214,39 +214,6 @@ class GatewayTurnExecutionMixin:
                 for handler in tool_logger.handlers:
                     handler.flush()
 
-    def _run_agent_start_streaming_tts(
-        self, source: SessionSource, message_type: Optional[str],
-        _status_thread_metadata: Optional[dict[str, Any]], streaming_tts_consumer_holder: list,
-    ) -> None:
-        """Start the streaming-TTS consumer for a voice-input turn on an auto-TTS chat.
-
-        Created on the gateway loop thread (not run_sync's executor); an inactive consumer leaves
-        the holder None so the whole-file fallback path runs."""
-        # Skip when streaming TTS already delivered audio for this turn (#60671).
-        # This avoids a cross-scope NameError: the outer interrupt / finalisation paths reference the
-        # consumer via ``streaming_tts_consumer_holder[0]``. Gates: voice input, auto-TTS enabled for this
-        # chat, adapter supports streaming, and a usable streaming TTS provider configured. See #60671.
-        _stts_adapter = self._delivery_adapter_for(source)
-        _is_voice_input = (
-            message_type is not None
-            and str(getattr(message_type, "value", message_type)).lower() == "voice"
-        )
-        if _stts_adapter is None or not _is_voice_input or not _stts_adapter._should_auto_tts_for_chat(source.chat_id):
-            return
-        try:
-            from gateway.streaming_tts_consumer import StreamingTTSConsumer
-            from tools.tts_tool import _load_tts_config
-            _stts_consumer = StreamingTTSConsumer(
-                adapter=_stts_adapter, chat_id=source.chat_id, tts_config=_load_tts_config(),
-                loop=self._gateway_loop or asyncio.get_event_loop(),
-                metadata=_status_thread_metadata,
-            )
-            if _stts_consumer.active:
-                streaming_tts_consumer_holder[0] = _stts_consumer
-                _stts_consumer.start()
-        except Exception as _stts_err:
-            logger.debug("Could not set up streaming TTS consumer: %s", _stts_err)
-
     @staticmethod
     async def _await_stream_task(stream_task) -> None:
         """Give the stream consumer task 5s to flush, then cancel it."""
@@ -881,9 +848,10 @@ class GatewayTurnExecutionMixin:
                 next_session_key = self._session_key_for_source(next_source)
             except Exception:
                 logger.debug("Queued follow-up session-key resolution failed; reusing %s", session_key or "?", exc_info=True)
-            next_message = await self._prepare_profile_scoped_inbound_message_text(
-                event=pending_event, source=next_source, history=updated_history, session_key=next_session_key,
-            )
+            with self._follow_up_turn_event(next_source, session_key, source, pending_event, pending or "") as (hook_adapter, turn_event):
+                next_message = await self._prepare_profile_scoped_inbound_message_text(
+                    event=pending_event, source=next_source, history=updated_history, session_key=next_session_key,
+                )
             if next_message is None:
                 return None
             from gateway.run_inbound import strip_discord_triggering_note
@@ -899,7 +867,10 @@ class GatewayTurnExecutionMixin:
             next_message_type = getattr(pending_event, "message_type", None)
         else:
             next_channel_prompt = turn_ctx.channel_prompt
+            with self._follow_up_turn_event(next_source, session_key, source, None, pending or "") as (hook_adapter, turn_event):
+                pass  # the claim is for the processing hooks
         return {
+            "hook_adapter": hook_adapter, "turn_event": turn_event,
             "updated_history": updated_history, "next_source": next_source, "next_message": next_message,
             "next_session_key": next_session_key, "next_message_id": next_message_id,
             "next_inbound_id": next_inbound_id, "next_channel_prompt": next_channel_prompt,
@@ -978,6 +949,10 @@ class GatewayTurnExecutionMixin:
                 await _clear_adapter.send_typing(source.chat_id, metadata=typing_metadata_for_turn(
                     _clear_adapter, source.chat_id, next_message_id, _status_thread_metadata))
 
+        _hook_adapter, _turn_event = prepared["hook_adapter"], prepared["turn_event"]
+        _private = self._reply_is_private(_turn_event)
+        if not await self._rotate_durable_active_turn(session_key, _private, source, _turn_event, pending):
+            return result
         # Re-baseline the cached agent's message_count snapshot before recursing into the in-band queued
         # (/queue) follow-up turn. The first turn has completed and flushed its own user + assistant rows to
         # the SessionDB, so the cross-process coherence guard (#45966) — which this recursive _run_agent
@@ -992,8 +967,7 @@ class GatewayTurnExecutionMixin:
         # Resolve the adapter from the follow-up's OWN source — a multiplexed gateway can route it to a
         # different profile's adapter, and only that instance holds the per-message reaction state.
         from gateway.run_turn_followup_ack import _followup_cancel_outcome, _run_followup_processing_hook
-        _hook_adapter = self._intake_adapter_for(next_source) if pending_event is not None else None
-        await _run_followup_processing_hook(_hook_adapter, pending_event, "on_processing_start")
+        await _run_followup_processing_hook(_hook_adapter, _turn_event, "on_processing_start")
         # The re-baseline sits inside the try: a /stop landing on its DB await must still close the marker
         # (the helper's own ``except Exception`` does not catch cancellation).
         try:
@@ -1005,7 +979,7 @@ class GatewayTurnExecutionMixin:
                 if next_message is None:
                     logger.info("Discarding queued wake superseded during preparation for %s", session_key or "?")
                     await _run_followup_processing_hook(
-                        _hook_adapter, pending_event, "on_processing_complete", ProcessingOutcome.SUCCESS)
+                        _hook_adapter, _turn_event, "on_processing_complete", ProcessingOutcome.SUCCESS)
                     return result
 
             # Each drained follow-up is its own turn: bind its origin, not the chain head's.
@@ -1032,7 +1006,7 @@ class GatewayTurnExecutionMixin:
                 _followup_receipt = current_receipt()
                 # The follow-up runs under its own event, or a carry-over event for event-less
                 # steer/interrupt text: its own sender and producer, never the chain head's.
-                with self._follow_up_turn_scope(next_session_key, source, pending_event, pending or ""):
+                with self._follow_up_turn_scope(next_session_key, source, _turn_event, pending or "", private=_private):
                     loop_completion_identity = await self._run_in_executor_with_context(
                         loop_completion.capture_loop_identity, session_id)
                     followup_result = await self._run_agent(
@@ -1060,14 +1034,14 @@ class GatewayTurnExecutionMixin:
                 set_turn_origin(_head_origin)
         except asyncio.CancelledError:
             await _run_followup_processing_hook(
-                _hook_adapter, pending_event, "on_processing_complete", _followup_cancel_outcome(_hook_adapter))
+                _hook_adapter, _turn_event, "on_processing_complete", _followup_cancel_outcome(_hook_adapter))
             raise
         except BaseException:
             await _run_followup_processing_hook(
-                _hook_adapter, pending_event, "on_processing_complete", ProcessingOutcome.FAILURE)
+                _hook_adapter, _turn_event, "on_processing_complete", ProcessingOutcome.FAILURE)
             raise
         await _run_followup_processing_hook(
-            _hook_adapter, pending_event, "on_processing_complete", ProcessingOutcome.SUCCESS)
+            _hook_adapter, _turn_event, "on_processing_complete", ProcessingOutcome.SUCCESS)
         merged = _preserve_queued_followup_history_offset(result, followup_result)
         merged = loop_completion.carry_followup(
             merged, loop_completion_identity, self._post_turn_goal_identity(pending_event).get("loop_tick"))
@@ -1084,7 +1058,7 @@ class GatewayTurnExecutionMixin:
                 "queued_terminal_reply_receipt": _followup_receipt,
                 "queued_terminal_display_kind": next_display_kind,
                 "queued_terminal_reply_expected": next_reply_expected,
-                "queued_terminal_source": next_source,
+                "queued_terminal_source": next_source, "queued_terminal_reply_private": _private,
                 "queued_terminal_notification_category": (
                     (pending_event.metadata or {}).get("notification_category", "result")
                     if pending_event is not None and pending_event.internal else "result"),

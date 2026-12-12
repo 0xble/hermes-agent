@@ -31,7 +31,7 @@ def goal_topic(private_route, monkeypatch):
         judged.append(user_prompt)
         return '{"verdict": "continue", "reason": "more work remains"}'
 
-    monkeypatch.setattr("hermes_cli.goals._call_goal_judge_llm", judge)
+    monkeypatch.setattr("hermes_cli.goals.manager._call_goal_judge_llm", judge)
     GoalManager(session_id=entry.session_id).set("Finish the report")
 
     async def turn(text, message_id):

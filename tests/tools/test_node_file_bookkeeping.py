@@ -9,7 +9,7 @@ import pytest
 pytest_plugins = ("tests.tools.test_named_node_execution",)
 from tests.tools.test_named_node_execution import call, peers as _peers
 from terminal_backends import ssh
-from tools.file_operations import ShellFileOperations
+from tools.builtin.files.operations import ShellFileOperations
 
 
 @pytest.fixture
@@ -52,9 +52,9 @@ pytestmark = pytest.mark.platforms("posix")
 
 
 @pytest.mark.parametrize("mode", ["write_file", "replace", "v4a"])
-@pytest.mark.parametrize("failure", ["baseline", "timestamp", "writer"])
+@pytest.mark.parametrize("failure", ["baseline", "dedup", "writer"])
 def test_committed_result_survives_metadata_outage_without_authorizing_overwrite(checksum_peers, monkeypatch, mode, failure, record_property):
-    from tools import file_tools as ft
+    from tools.builtin.files import tool as ft
 
     roots, path, *_ = checksum_peers
     target = path + "/same.txt"
@@ -82,10 +82,17 @@ def test_committed_result_survives_metadata_outage_without_authorizing_overwrite
 
     monkeypatch.setattr(ShellFileOperations, "_atomic_write", count_write)
     with monkeypatch.context() as outage:
-        owner, method = {"baseline": (ft, "_mark_full_write_baseline" if mode == "write_file" else "_carry_full_write_baselines"),
-                         "timestamp": (ft, "_update_read_timestamp"),
-                         "writer": (ft.file_state, "note_write")}[failure]
-        outage.setattr(owner, method, unavailable)
+        original_version = ft._current_version_for_ops
+
+        def post_commit_version(*args, **kwargs):
+            if writes:
+                unavailable()
+            return original_version(*args, **kwargs)
+
+        owner, method = {"baseline": (ft, "_current_version_for_ops"),
+                         "dedup": (ft, "_invalidate_dedup_for_path"),
+                         "writer": (ft.file_state.get_ledger(), "wrote")}[failure]
+        outage.setattr(owner, method, post_commit_version if failure == "baseline" else unavailable)
         if mode == "write_file":
             result = call("write_file", {"node": "macstudio", "path": target, "content": "changed\nsecond\n"})
         elif mode == "replace":

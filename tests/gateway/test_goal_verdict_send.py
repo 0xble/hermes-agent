@@ -28,8 +28,7 @@ def hermes_home(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
 
-    from hermes_cli import goals
-
+    from hermes_cli.goals import manager as goals
     goals._DB_CACHE.clear()
     # Pre-warm the SessionDB cache from this SYNC context. The tests call
     # GoalManager.set() on the event-loop thread, where _get_session_db()
@@ -140,9 +139,9 @@ async def test_goal_verdict_continue_enqueues_continuation(hermes_home):
     mgr.set("polish the docs")
 
     # Real (non-read-only) work this turn, so pacing does not park it on the no-progress ladder.
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "still needs work", False, None, False)), \
-            patch("hermes_cli.goals._evidence_only_read_only_status", return_value=False), \
-            patch("hermes_cli.goals._goal_progress_fingerprint", side_effect=lambda _e: uuid.uuid4().hex):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "still needs work", False, None, False)), \
+            patch("hermes_cli.goals.manager._evidence_only_read_only_status", return_value=False), \
+            patch("hermes_cli.goals.manager._goal_progress_fingerprint", side_effect=lambda _e: uuid.uuid4().hex):
         await runner._post_turn_goal_continuation(
             session_entry=session_entry,
             source=src,
@@ -170,9 +169,9 @@ async def test_goal_verdict_budget_exhausted_sends_pause(hermes_home):
     save_goal(session_entry.session_id, state)
 
     # Real (non-read-only) work this turn, so pacing does not park it on the no-progress ladder.
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "keep going", False, None, False)), \
-            patch("hermes_cli.goals._evidence_only_read_only_status", return_value=False), \
-            patch("hermes_cli.goals._goal_progress_fingerprint", side_effect=lambda _e: uuid.uuid4().hex):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "keep going", False, None, False)), \
+            patch("hermes_cli.goals.manager._evidence_only_read_only_status", return_value=False), \
+            patch("hermes_cli.goals.manager._goal_progress_fingerprint", side_effect=lambda _e: uuid.uuid4().hex):
         await runner._post_turn_goal_continuation(
             session_entry=session_entry,
             source=src,
@@ -197,7 +196,7 @@ def _blocked_goal(session_id: str):
     mgr = GoalManager(session_id)
     mgr.set("run both agent sessions end to end")
     with patch(
-        "hermes_cli.goals.judge_goal",
+        "hermes_cli.goals.manager.judge_goal",
         return_value=("blocked", "the irreversible no-delete constraint would be breached", False, None, False),
     ):
         assert mgr.evaluate_after_turn("May I use your login?")["status"] == "paused"
@@ -242,7 +241,7 @@ async def test_user_turn_revives_blocked_goal_before_gateway_run(hermes_home, mo
         return {"final_response": "repair underway", "messages": [], "history_offset": 0}
 
     runner._run_agent = run_agent
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "more work", False, None, False)) as judge:
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "more work", False, None, False)) as judge:
         if outcome == "cancelled":
             with pytest.raises(asyncio.CancelledError):
                 await runner._handle_message(event)
@@ -321,7 +320,7 @@ async def test_gateway_non_user_or_rejected_input_cannot_revive(hermes_home, mon
         return {"final_response": "noted", "messages": [], "history_offset": 0}
 
     runner._run_agent = run_agent
-    with patch("hermes_cli.goals.judge_goal") as judge:
+    with patch("hermes_cli.goals.manager.judge_goal") as judge:
         await runner._handle_message(event)
     if case in {"continuation", "unauthorized", "rejected-preparation", "lease-timeout"}:
         # A paused goal's continuation is rejected at ingress, not merely barred from revival.

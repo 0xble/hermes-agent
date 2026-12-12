@@ -6,7 +6,7 @@ Extracted from ``run_agent.py``; every method resolves through ``AIAgent``'s MRO
 import contextlib
 import logging
 import threading
-from typing import Callable, NamedTuple, Optional
+from typing import Any, Callable, NamedTuple, Optional
 
 from agent.interrupt_compat import request_hard_interrupt
 from tools.context import request_yield as _request_yield
@@ -83,10 +83,19 @@ def is_user_stop(agent) -> bool:
     )
 
 
-def settle_turn_end_steer(agent) -> Optional[str]:
-    """Clear the interrupt at a turn's end and return the leftover steer to hand back, or ``None`` when
-    the pending interrupt is the user's Stop (the steer is then dropped). Agents with the mixin do it as
-    one step; ``__init__``-less stand-ins keep the separate check, drain and clear."""
+class TurnEndSettlement(NamedTuple):
+    """What a turn's end settled in one step: the steer to hand back (``None`` after a Stop) and whether the
+    pending interrupt was the user's Stop. The flags are cleared by then, so this is the turn's Stop decision,
+    a Stop that landed after the loop (during finalizer cleanup) included."""
+
+    leftover: Optional[str]
+    user_stop: bool
+
+
+def settle_turn_end_steer(agent) -> TurnEndSettlement:
+    """Clear the interrupt at a turn's end; the leftover steer to hand back is dropped when the pending
+    interrupt is the user's Stop. Agents with the mixin do it as one step; ``__init__``-less stand-ins keep
+    the separate check, drain and clear."""
     settle = getattr(agent, "_settle_turn_end_steer", None)
     if callable(settle):
         return settle()
@@ -96,7 +105,7 @@ def settle_turn_end_steer(agent) -> Optional[str]:
         agent.clear_interrupt(hard_cancel=True)
     else:
         agent.clear_interrupt()
-    return leftover
+    return TurnEndSettlement(leftover, user_stop)
 
 
 def interrupt_skip_wording(agent) -> str:
@@ -152,25 +161,37 @@ def _ic_slot(agent, lock_attr: str, slot: str):
     return getattr(agent, slot)
 
 
-class _SteerPart(NamedTuple):
-    ticket: object
+class SteerPart(NamedTuple):
+    """One buffered steer. ``ticket`` names one submission (a gateway transfer); ``voice`` is the mode the
+    surface said it was spoken in (agent/voice_turn_route.py ``VOICE_ASIDE_MODES``), None when typed."""
+    ticket: Any
     text: str
+    voice: Optional[str] = None
     on_delivered: Optional[Callable[[], None]] = None
 
 
-def _steer_parts(agent) -> list[_SteerPart]:
+def _steer_parts(agent) -> list[SteerPart]:
     """The buffered steers with submission identity and delivery callback. A ticket
     names one submission (a gateway transfer). A buffer another writer set directly is one ticketless part."""
     pending = _ic_slot(agent, "_pending_steer_lock", "_pending_steer")
     parts = vars(agent).get("_pending_steer_parts") or []
     if "\n".join(part.text for part in parts) != (pending or ""):
-        return [_SteerPart(None, pending)] if pending else []
+        return [SteerPart(None, pending)] if pending else []
     return list(parts)
 
 
 def _set_steer_parts(agent, parts: list) -> None:
     agent._pending_steer_parts = parts
     agent._pending_steer = "\n".join(part.text for part in parts) or None
+
+
+def last_drained_steer_parts(agent, steer_text: str) -> list:
+    """``(text, voice)`` per part of the text the last ``_drain_pending_steer`` returned; one typed part
+    when *steer_text* is not that drain's (a stand-in agent, a text another writer built)."""
+    drained, parts = vars(agent).get("_steer_last_drain", (None, None))
+    if drained != steer_text or not parts:
+        return [(steer_text, None)]
+    return [(part.text, part.voice) for part in parts]
 
 
 def _steer_fates(agent) -> dict:
@@ -185,7 +206,7 @@ def requeue_drained_steer(agent, steer_text: str) -> None:
     with _ic_lock(agent, "_pending_steer_lock"):
         drained, parts = vars(agent).pop("_steer_last_drain", (None, None))
         if drained != steer_text or not parts:
-            parts = [_SteerPart(None, steer_text)]
+            parts = [SteerPart(None, steer_text)]
         for part in parts:
             _steer_fates(agent).pop(part.ticket, None)
         _set_steer_parts(agent, _steer_parts(agent) + parts)
@@ -406,7 +427,7 @@ class InterruptControlMixin:
             _drop_pending_steers(self)
         return True
 
-    def _settle_turn_end_steer(self) -> Optional[str]:
+    def _settle_turn_end_steer(self) -> TurnEndSettlement:
         """Turn end: read the user's Stop, take the leftover steer and clear the interrupt as ONE step under
         the lock ``interrupt()`` publishes with. A Stop published first drops the steer (ticketed ones stay
         withdrawable); one arriving during the step waits and then stays set instead of being cleared with
@@ -420,11 +441,11 @@ class InterruptControlMixin:
             _clear_interrupt_signals(self)
             if user_stop:
                 _drop_pending_steers(self)
-        return leftover
+        return TurnEndSettlement(leftover, user_stop)
 
     def steer(
         self, text: str, *, ticket=None, on_delivered: Optional[Callable[[], None]] = None,
-        human: bool = True,
+        human: bool = True, voice: Optional[str] = None,
     ) -> bool:
         """Queue text for delivery as its own user row after the current tool batch finishes (no
         interrupt); multiple calls concatenate with newlines. ``human`` identifies a real user
@@ -436,11 +457,12 @@ class InterruptControlMixin:
             # A consumer must see the intervention flag before it can drain the human text.
             if human:
                 self._turn_user_intervened = True
-            _set_steer_parts(self, _steer_parts(self) + [_SteerPart(ticket, cleaned, on_delivered)])
+            _set_steer_parts(self, _steer_parts(self) + [SteerPart(ticket, cleaned, voice, on_delivered)])
         return True
 
     def redirect(
-        self, text: str, *, on_delivered: Optional[Callable[[], None]] = None, human: bool = True,
+        self, text: str, *, on_delivered: Optional[Callable[[], None]] = None,
+        human: bool = True, voice: Optional[str] = None,
     ) -> bool:
         """Redirect the active turn without converting it into a new task: during a model request only that
         request is cancelled (completed messages kept, partial reasoning becomes assistant context, the
@@ -472,8 +494,12 @@ class InterruptControlMixin:
         # `sleep` poller, a build), so ask the tool workers to YIELD: terminal hands the live
         # process to the background registry and returns; tools that don't yield are unaffected.
         if getattr(self, "_executing_tools", False):
-            accepted = (self.steer(cleaned, on_delivered=on_delivered, human=human)
-                        if on_delivered is not None else self.steer(cleaned, human=human))
+            options: dict[str, Any] = {"human": human}
+            if on_delivered is not None:
+                options["on_delivered"] = on_delivered
+            if voice is not None:
+                options["voice"] = voice
+            accepted = self.steer(cleaned, **options)
             if accepted:
                 tracker = getattr(self, "_tool_worker_threads", None)
                 tracker_lock = getattr(self, "_tool_worker_threads_lock", None)
@@ -494,6 +520,9 @@ class InterruptControlMixin:
             self._pending_redirect = (
                 f"{existing}\n\n[Additional user correction]\n{cleaned}" if existing else cleaned
             )
+            # How each joined correction was given (voice_turn_route.spoken_mode reads them at apply).
+            earlier = (vars(self).get("_pending_redirect_voices") or []) if existing else []
+            self._pending_redirect_voices = [*earlier, voice]
             self._interrupt_requested = True
             self._interrupt_message = None
             if human:
@@ -521,6 +550,8 @@ class InterruptControlMixin:
         with _ic_lock(self, "_pending_redirect_lock"):
             text = _ic_slot(self, "_pending_redirect_lock", "_pending_redirect")
             self._pending_redirect = None
+            # Read by voice_turn_route (the correction row's voice flag, an unapplied one's re-steer).
+            self._redirect_last_drain_voices = vars(self).pop("_pending_redirect_voices", None) or []
         return text
 
     def _drain_pending_steer(self) -> Optional[str]:
@@ -542,7 +573,9 @@ class InterruptControlMixin:
         with _ic_lock(self, "_pending_steer_lock"):
             parts = _steer_parts(self)
             _set_steer_parts(self, [part for part in parts if part.ticket is not None])
-        return "\n".join(part.text for part in parts if part.ticket is None) or None
+        leftover = [part for part in parts if part.ticket is None]
+        self._steer_leftover_voices = [part.voice for part in leftover]  # voice_turn_route.note_leftover_aside
+        return "\n".join(part.text for part in leftover) or None
 
     def withdraw_steer(self, ticket) -> bool:
         """Settle one ``steer(text, ticket=...)`` by identity (the gateway's transfer of a queued prompt):
