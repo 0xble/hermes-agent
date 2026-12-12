@@ -769,6 +769,20 @@ def _identifier_fill(classified: list, password_fill: list[dict[str, Any]], iden
 
 
 
+def _unfilled_identifier_fields(classified: list, fills: list[dict[str, Any]], expected: bool) -> tuple[str, ...]:
+    """Identifier controls beside the password that this fill leaves empty (``username`` when the
+    caller expected one filled and the page has none), so the reply can name them instead of
+    reporting a bare success while the username box is empty."""
+    ids = ("username", "email", "tel")
+    if any(f["token"] in ids for f in fills):
+        return ()
+    anchor = next((f["index"] for f in fills if f["token"] == "current-password"), None)
+    form = next((c.control.form_index for c in classified if c.control.index == anchor), None)
+    empty = sorted({c.token for c in classified
+                    if c.token in ids and c.control.empty and (anchor is None or c.control.form_index == form)})
+    return tuple(empty) or (("username",) if expected else ())
+
+
 def _fill_metadata(backend, handle):
     """Keep the saved origins separate from aliases that need per-fill consent."""
     raw_meta = backend.get_meta(handle) if backend is not None else None
@@ -1027,6 +1041,7 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, remember: boo
     if alias_only and (refusal := _alias_fill_revalidation_refusal(raw_meta, page_origin)):
         _discard_fill_metadata()
         return refusal
+    unmatched_fields: tuple[str, ...] = ()
     with backend.fill_context():
         refusal = snapshot_refusal(backend, handle, meta, page_origin)
         if refusal is not None:
@@ -1038,6 +1053,7 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, remember: boo
                 fills = select_password_fill(classified, secret["password"])
                 if with_identifier:
                     fills += _identifier_fill(classified, fills, str(meta.identifier or ""))
+                unmatched_fields = _unfilled_identifier_fields(classified, fills, with_identifier)
             elif meta.kind == "protected_field":
                 secret = backend.resolve_secret(handle)
                 fills = select_protected_field_fills(
@@ -1155,7 +1171,7 @@ def browser_vault_fill(handle: str, task_id: Optional[str] = None, remember: boo
                 }
             )
         from tools.browser_vault_results import fill_result_reply
-        return fill_result_reply(meta, backend.name, parsed, fills, page_origin)
+        return fill_result_reply(meta, backend.name, parsed, fills, page_origin, unmatched_fields, with_identifier)
 
 
 def _payment_fill_refusal(decision: str, retry_key: tuple[str, str, str]) -> str:
