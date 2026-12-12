@@ -663,6 +663,15 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         agent.request_overrides = overrides
         agent._gateway_turn_request_overrides = turn_overrides
 
+    def _apply_attended_fallback_chain(self, agent, decision, config):
+        """An attended route falls back to the configured primary first, then the configured chain."""
+        from gateway.attended_model import attended_fallback_chain
+        from gateway.session_api_turn import api_runtime_locked
+        refresh_chain = getattr(self._runner, "_refresh_fallback_model", None)
+        if callable(refresh_chain) and api_runtime_locked() is None:
+            self._runner._apply_fallback_chain_to_agent(
+                agent, attended_fallback_chain(refresh_chain(), decision, config))
+
     def _apply_attended_before_api_call(self, agent, loop_state=None, *, commit=True):
         """Apply a changed desired route at the real request boundary, never on fallback retries."""
         runner = self._runner
@@ -705,6 +714,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                 _handoff(conversation={"last_api_call_at": time.time()})
             agent._gateway_attended_decision = decision
             desired_key = decision.decision_key
+            self._apply_attended_fallback_chain(agent, decision, boundary_config)
 
             def _persist_committed_route_marker():
                 if not commit or not ctx.session_key:
