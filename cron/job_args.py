@@ -165,8 +165,9 @@ def _mode_guidance_notes(job: dict[str, Any], user_deliver: Optional[str]) -> li
         notes.append(
             "no_agent mode: stdout is delivered verbatim; EMPTY stdout sends "
             "nothing at all (watchdog pattern — script should stay quiet when "
-            "there is nothing to report). Non-zero exit or timeout sends an "
-            "error alert. prompt/skills are ignored.")
+            "there is nothing to report). Non-zero exit or timeout produces a "
+            "failure notice on the failure route (failure_deliver, else deliver; "
+            "local by default). prompt/skills are ignored.")
     _deliver = (user_deliver or "").strip().lower()
     if _deliver:
         if "all" in _deliver.split(","):

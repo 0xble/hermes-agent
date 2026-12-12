@@ -349,8 +349,8 @@ Unsupported broader answers leave gateway requests pending and decline in the
 CLI, never recording or granting a broader authorization. The keyed acceptance
 path must not reuse the unkeyed one-shot response filter.
 
-Contract tests: `tests/tools/test_mcp_trust_approval_scope.py`,
-  `tests/gateway/test_mcp_consent_scope.py`, `tests/tools/test_mcp_trust_gating.py`.
+Contract tests: `tests/tools/mcp/test_mcp_trust_approval_scope.py`,
+  `tests/gateway/test_mcp_consent_scope.py`, `tests/tools/mcp/test_mcp_trust_gating.py`.
 
 `scripts/run_tests.sh` on `tests/tools/test_browser_camofox_accounts.py`,
 `tests/agent/test_vault_connect.py`, `tests/agent/test_vault_backends.py`,
@@ -364,7 +364,7 @@ first-429 stop and cross-process cooldown),
 `tests/tools/test_browser_vault.py`, `tests/tools/test_browser_vault_manager_card.py`,
 `tests/tools/test_browser_vault_remember.py`, and
 `tests/tools/test_vault_shadow_dom_live.py` (real headless Chrome), and for card consent
-`tests/gateway/test_mcp_consent_scope.py` and `tests/tools/test_mcp_trust_gating.py`. Check for synthetic
+`tests/gateway/test_mcp_consent_scope.py` and `tests/tools/mcp/test_mcp_trust_gating.py`. Check for synthetic
 `198.18.0.0/15` DNS answers before attributing a browser fixture failure to a regression.
 
 Direct typing classifies textbox, spinbutton, combobox and select roles through

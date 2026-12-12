@@ -888,6 +888,25 @@ def test_create_happy_path(worker_env):
         conn.close()
 
 
+def test_create_prefixes_priority_reason_onto_the_body(worker_env):
+    """priority_reason is advertised by the schema as prefixed to the body, so the handler must do it
+    when the pre-tool hook that normally consumes it is not loaded."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    out = json.loads(kt._handle_create({
+        "title": "urgent child", "assignee": "peer", "priority": 150,
+        "priority_reason": "  checkout   is down\tfor customers ", "body": "Done when: x\nProof: y",
+    }))
+    assert out["ok"] is True
+    conn = kbc.connect()
+    try:
+        body = kb.get_task(conn, out["task_id"]).body
+    finally:
+        conn.close()
+    assert body == "Priority reason: checkout is down for customers\nDone when: x\nProof: y"
+
+
 @pytest.mark.parametrize("explicit", [{"workspace_kind": "scratch"}, {"project": ""}])
 @pytest.mark.parametrize("target_scoped", [False, True])
 def test_create_explicit_scratch_ignores_ambient_board_project(

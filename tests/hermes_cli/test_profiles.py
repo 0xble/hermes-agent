@@ -1968,7 +1968,7 @@ def test_profile_delete_and_rename_stop_the_profiles_bot_desktop(profile_env, op
 
 def test_profile_rename_clears_a_stale_human_lease_when_the_screen_was_already_stopped(profile_env, monkeypatch):
     """A dead screen makes runtime.stop() return False; its human lease must not move with the rename."""
-    from tools.bot_desktop import runtime
+    from bots.desktop import runtime
 
     monkeypatch.setattr(runtime, "is_supported_host", lambda: True)
     monkeypatch.setattr(runtime, "stop", lambda: False)

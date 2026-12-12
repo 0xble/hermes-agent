@@ -773,6 +773,21 @@ def _string_list_arg(args: dict[str, Any], key: str, *, dedupe: bool, max_items:
 HOSTED_LEG_DEADLINE_SECONDS = 1.5
 
 
+def _refresh_count_in_background(call: Optional[Any]) -> None:
+    """Start a connected-app count read when the remembered count is missing or stale."""
+    from tools.connectors import search_gate
+
+    if not search_gate.needs_count():
+        return
+    from agent.daemon_pool import DaemonThreadPoolExecutor
+
+    count_pool = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="tool-search-count")
+    try:
+        count_pool.submit(search_gate.read_connected_count, call=call)
+    finally:
+        count_pool.shutdown(wait=False)
+
+
 def _gated_hosted_leg(queries: list[str], *, call: Optional[Any],
                       search_token: tuple[int, int]) -> tuple[list[list[CatalogEntry]], Optional[str]]:
     """The real gateway leg behind the search gate: no search when no hosted app is connected.
@@ -780,14 +795,7 @@ def _gated_hosted_leg(queries: list[str], *, call: Optional[Any],
     local results. If the count finishes first and says zero, discard the hosted response."""
     from tools.connectors import search_gate
 
-    if search_gate.needs_count():
-        from agent.daemon_pool import DaemonThreadPoolExecutor
-
-        count_pool = DaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="tool-search-count")
-        try:
-            count_pool.submit(search_gate.read_connected_count, call=call)
-        finally:
-            count_pool.shutdown(wait=False)
+    _refresh_count_in_background(call)
     if search_gate.skip_reason() == search_gate.NONE_CONNECTED:
         return [[] for _ in queries], None
     entries, failure = connector_entries_by_group(queries, call=call)
@@ -857,7 +865,10 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
 
         # The gate guards the real gateway leg; an injected connector_search owns its own leg.
         hosted_skip = (search_gate.skip_reason() if connector_search is None else None) or "-"
-        if hosted_skip == search_gate.BREAKER_OPEN:
+        if hosted_skip == search_gate.NONE_CONNECTED and connector_search is None:
+            # A zero count past its TTL keeps skipping; refresh it off the request path.
+            _refresh_count_in_background(call)
+        elif hosted_skip == search_gate.BREAKER_OPEN:
             from tools.connectors.gateway.bridge import UNREACHABLE
 
             hosted_failure = UNREACHABLE

@@ -18,6 +18,50 @@ _TEMPLATE_MARKER_RE = re.compile(
 )
 _MIN_BATCH_GOAL_LEN = 10
 
+# A brief that tells a child to create a Kanban card cannot be carried out: child contexts have no kanban_create tool
+# and the CLI refuses Kanban mutations there. Cheap textual check at dispatch; a hit warns the parent, never refuses.
+_KANBAN_CREATE_RE = re.compile(
+    r"\bkanban[ _]create\b"
+    r"|\b(?:creat(?:e|es|ed|ing)|open(?:s|ed|ing)?|fil(?:e|es|ed|ing)|add(?:s|ed|ing)?|mak(?:e|es|ing)|new)\b"
+    r"[^.\n]{0,40}?\bkanban\s+(?:card|ticket|task)s?\b",
+    re.IGNORECASE,
+)
+# A negation suppresses a trigger only when it GOVERNS the verb: the negation word and the trigger sit in
+# one clause with nothing but filler between them ("do not create a Kanban card", "never run kanban create").
+# A bare "no"/"not"/"without" earlier in the clause with content words in between must not veto, or the
+# common "If there is no existing card, create a Kanban card" wording would silently lose its warning.
+_NEGATION_WORD_RE = re.compile(r"(?:not|never|no|without|avoid|avoiding|cannot|can't|dont|don't)", re.IGNORECASE)
+_NEGATION_FILLER_WORDS = frozenset({
+    "do", "does", "did", "be", "is", "are", "was", "were", "ever", "again", "yet", "please", "just",
+    "simply", "actually", "also", "then", "run", "running", "call", "calling", "use", "using", "invoke",
+    "invoking", "execute", "executing", "attempt", "attempting", "try", "trying", "manually", "yourself",
+    "it", "them", "the", "a", "an", "to", "of", "for", "in", "on", "with", "by", "any", "and", "or", "you",
+    "we", "i", "should", "must", "will", "would", "can", "could", "may", "might", "that", "this", "your",
+    "our", "my", "have", "has", "had", "go", "going", "start", "starting", "bother", "worry", "need",
+})
+_CLAUSE_BREAKS = ".,;:\n!?"
+_NEGATION_LOOKBACK_WORDS = 8
+
+
+def _negation_governs(text: str, start: int) -> bool:
+    """True when a negation word in the same clause governs the trigger that starts at ``start``."""
+    clause = text[:start]
+    for br in _CLAUSE_BREAKS:
+        clause = clause.rsplit(br, 1)[-1]
+    words = re.findall(r"[A-Za-z']+", clause)[-_NEGATION_LOOKBACK_WORDS:]
+    for idx, word in enumerate(words):
+        if not _NEGATION_WORD_RE.fullmatch(word):
+            continue
+        if all(w.lower() in _NEGATION_FILLER_WORDS for w in words[idx + 1:]):
+            return True
+    return False
+_KANBAN_CHILD_WARNING = (
+    "Children cannot create or edit Kanban cards (kanban_create is not in their toolset and `hermes kanban create` "
+    "is refused in child contexts), and a task-backed relay needs a card ID. The brief for {where} tells a child "
+    "to create one, so it will come back without the card. Delegate only the research and create the card (and send "
+    "any relay that needs its ID) yourself."
+)
+
 def _recover_tasks_from_json_string(tasks: Any) -> tuple[Optional[list[dict[str, Any]]], Optional[str]]:
     """``(parsed_list, None)`` for a JSON-array string, ``(None, error)`` for a bad string, ``(None, None)`` otherwise."""
     if not isinstance(tasks, str):
@@ -160,3 +204,32 @@ def _coerce_task_images(
             return [], err
         task_images.append(cleaned)
     return task_images, None
+
+
+def kanban_create_warning(task_list: list[dict[str, Any]]) -> Optional[str]:
+    """Warning text when a task's goal or context tells the child to create a Kanban card, else None."""
+    hits: list[str] = []
+    for i, task in enumerate(task_list):
+        text = f"{task.get('goal') or ''}\n{task.get('context') or ''}"
+        for m in _KANBAN_CREATE_RE.finditer(text):
+            if not _negation_governs(text, m.start()):
+                hits.append(str(i))
+                break
+    if not hits:
+        return None
+    return _KANBAN_CHILD_WARNING.format(where=f"task {', '.join(hits)}" if len(hits) == 1 else f"tasks {', '.join(hits)}")
+
+
+def _with_kanban_warning(result: str, task_list: list[dict[str, Any]]) -> str:
+    """Add ``warning`` to a delegate_task result JSON object when a brief asks a child to create a Kanban card."""
+    warning = kanban_create_warning(task_list)
+    if warning is None:
+        return result
+    try:
+        payload = json.loads(result)
+    except (TypeError, ValueError):
+        return result
+    if not isinstance(payload, dict):
+        return result
+    payload["warning"] = warning
+    return json.dumps(payload, ensure_ascii=False)

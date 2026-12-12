@@ -13,6 +13,8 @@ from persistence.sqlite.authority.runtime_privacy import require_public
 from hermes_state_write_metrics import add_write_rows, current_write_metrics
 
 MAX_BATCH = 32
+# Members faster than this stay out of the slow-write line, which names the rest.
+SLOW_MEMBER_S = 1.0
 # These operations can hold the mutex for seconds even without peers.
 SOLO_OPERATIONS = frozenset({'compression.archive', 'compression.publish', 'execution.finish'})
 _SAVEPOINT = 'worker_receipt_member'
@@ -167,6 +169,8 @@ def _execute_members(conn, batch: list[_Member]) -> None:
         if member.error is not None:
             continue  # Refused at admission, before SQLite saw this member.
         conn.execute(f'SAVEPOINT {_SAVEPOINT}')
+        member_started = time.monotonic()
+        member_cpu = time.thread_time()
         try:
             member.result = _run(member, conn)
         except Exception as exc:
@@ -174,7 +178,17 @@ def _execute_members(conn, batch: list[_Member]) -> None:
             if isinstance(exc, sqlite3.Error) and not isinstance(exc, sqlite3.IntegrityError):
                 raise  # The engine may have aborted the outer transaction.
             conn.execute(f'ROLLBACK TO {_SAVEPOINT}')
+        finally:
+            _note_slow_member(member, time.monotonic() - member_started, time.thread_time() - member_cpu)
         conn.execute(f'RELEASE {_SAVEPOINT}')
+
+
+def _note_slow_member(member: _Member, wall_s: float, cpu_s: float) -> None:
+    """Name the batch member that held the leader, so a long hold is attributable."""
+    metrics = current_write_metrics.get()
+    if metrics is not None and wall_s >= SLOW_MEMBER_S:
+        metrics.add_time(f'member[{member.operation[:60]}]', wall_s)
+        metrics.add_time(f'member[{member.operation[:60]}]_cpu', cpu_s)
 
 
 def _retry_member(member: _Member) -> None:

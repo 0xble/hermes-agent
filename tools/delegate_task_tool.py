@@ -68,9 +68,10 @@ _DESCRIPTION_HEAD = (
     "- Mechanical multi-step work with no reasoning needed -> execute_code\n"
     "- A single tool call -> call the tool directly\n"
     "- Tasks needing user interaction -> subagents cannot ask questions\n"
-    "- Durable work that must survive this session -> cronjob or terminal(background=True, notify=True, "
-    "persist_on_release=True); /stop, /new, or process exit halts running subagents (whole tree); each returns an "
-    "'interrupted' completion with partial output.\n\n"
+    "- Work someone would have to remember to redo if it were lost (anything that changes the world, runs over about "
+    "20 minutes, or must not be dropped) -> a Kanban card (kanban_create with goal_mode=true, after checking for an "
+    "existing card or task); a scheduled job -> cronjob. /stop, /new, a gateway restart or process exit "
+    "halts running subagents (whole tree); each returns an 'interrupted' completion with partial output.\n\n"
     "RULES:\n"
     "- Children know nothing of this conversation: pass everything needed via 'context', including any required "
     "output language, tone, or style (e.g. \"respond in Chinese\").\n"
@@ -78,8 +79,9 @@ _DESCRIPTION_HEAD = (
     "\"file written\" may be wrong. For external side effects (uploads, remote writes, publishing), require a "
     "verifiable handle (URL, ID, absolute path) and verify it yourself before telling the user the operation "
     "succeeded.\n"
-    "- Children cannot close tracked work: a child asked to close it returns findings instead; "
-    "the parent applies the transition.\n"
+    "- Children cannot create, edit or close Kanban cards or other tracked work, and cannot send relays that need a "
+    "card ID: a child asked to do that returns findings instead; the parent applies the transition. Delegate the "
+    "research, then create the card yourself.\n"
 )
 _DESCRIPTION_TAIL = (
     "- Children inherit the parent model unless pinned via delegation.provider / delegation.model in config.yaml."
@@ -105,8 +107,10 @@ def _build_dynamic_schema_overrides() -> dict:
 
     # The active delegation provider's per-task parameters and guidance (delegation.backend; none for the
     # built-in default). Built from config with the rest of the definition, never per turn.
-    from agent.subagents.routes import schema_extension  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    from agent.subagents.routes import core_task_parameters, schema_extension  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
     extra_params, addendum = schema_extension(delegate_tool_config._load_config())
+    # Core's explicit per-task model alias and reasoning effort come first, then the backend's (e.g. a role `option`).
+    extra_params = {**core_task_parameters(), **extra_params}
     if extra_params:
         tasks = overrides_params["properties"]["tasks"]
         tasks["items"] = {**tasks["items"], "properties": {**tasks["items"]["properties"], **extra_params}}
@@ -190,10 +194,17 @@ DELEGATE_TASK_SCHEMA: dict[str, Any] = {
                 "course-correction text into one child without stopping it; 'stop' = end one child "
                 "early (partial result still returns); 'continue' = give a FINISHED child a follow-up: "
                 "it resumes its own conversation and returns like a spawn. "
+                "'resume' = for a background delegation that was INTERRUPTED (unknown/interrupted/stalled "
+                "outcome), claim its one-shot recovery brief (subagent_id = its delegation_id); it returns "
+                "a 'recovery_context' to pass as the context of a normal spawn, it does NOT spawn anything. "
                 "Control actions return immediately; tasks are ignored unless spawning.",
-                enum=["spawn", "list", "steer", "stop", "continue"], default="spawn",
+                enum=["spawn", "list", "steer", "stop", "continue", "resume"], default="spawn",
             ),
-            "subagent_id": _p("string", "Required for action='steer'/'stop'/'continue' (ids from the spawn response or action='list')."),
+            "subagent_id": _p(
+                "string",
+                "Required for action='steer'/'stop'/'continue' (ids from the spawn response or action='list'); "
+                "the delegation_id for action='resume'.",
+            ),
             "message": _p(
                 "string",
                 "Required for action='steer': the course correction, delivered to the child as a user "

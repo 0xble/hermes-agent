@@ -510,7 +510,10 @@ def _dispatch_unit(unit: _Batch, unit_id: Optional[str], slot_key: Optional[str]
     contexts = dict.fromkeys(t["context"] for _, t, _ in unit.children if t.get("context"))
     effective_context = "\n\n".join(contexts) or unit.context
     task_contexts = {str(i): str(t.get("context") or "") for i, t, _ in unit.children if t.get("context")}
-    from tools.delegation_resume import recovery_source_id
+    # The route the parent chose per task: a resume must hand it back, or the replacement runs on the default route.
+    from tools.delegation_resume import RECOVERY_ROUTING_KEYS, recovery_source_id
+    task_routing = {str(i): route for i, t, _ in unit.children
+                    if (route := {k: str(t[k]) for k in RECOVERY_ROUTING_KEYS if t.get(k)})}
     # Choose each brief's current source before losing task boundaries. Older
     # headings nested in ORIGINAL CONTEXT cannot authorize this unit's work.
     sources = {source for context in contexts if (source := recovery_source_id(context))}
@@ -544,7 +547,7 @@ def _dispatch_unit(unit: _Batch, unit_id: Optional[str], slot_key: Optional[str]
         runner=lambda: _execute_and_aggregate(unit, honor_parent_interrupt=False),
         interrupt_fn=_interrupt, cancel_fn=_cancel_queued, delegation_id=unit_id, slot_key=slot_key,
         task_indexes=[i for (i, _, _) in unit.children] if len(unit.children) < len(unit.task_list) else None,
-        task_contexts=task_contexts, child_sessions=child_sessions,
+        task_contexts=task_contexts, task_routing=task_routing, child_sessions=child_sessions,
         # Persist locators before starting workers; live_paths omits failed writers and can be compressed.
         task_transcripts={str(i): str(unit.live_writers[i].path) for i, _, _ in unit.children
                           if i < len(unit.live_writers) and unit.live_writers[i] is not None

@@ -451,7 +451,7 @@ def _reach_sandbox_cdp(cdp: str) -> str:
             return cdp
         from urllib.parse import urlsplit, urlunsplit
         from bots.desktop import runtime as _bd_runtime, sandbox_host
-        from tools.environments import streams
+        from terminal_backends import streams
         parts = urlsplit(cdp)
         if parts.hostname not in ("127.0.0.1", "localhost") or not parts.port:
             return cdp

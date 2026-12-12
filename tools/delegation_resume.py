@@ -124,12 +124,15 @@ def _batch_recovery_candidates(record: dict[str, Any]) -> list[dict[str, Any]]:
     result = record.get("result") or {}
     recorded = {entry.get("task_index"): entry for entry in result.get("results") or []
                 if isinstance(entry, dict) and isinstance(entry.get("task_index"), int)}
+    from agent.subagents.auto_resume import waiting_on_resume
     candidates = []
     for index in indexes:
         entry = recorded.get(index) or {}
         status = str(entry.get("status") or "unknown").lower()
         if status in {"completed", "success", "succeeded"}:
             continue
+        if waiting_on_resume(entry):
+            continue  # the auto-resume scheduler owns this child; a second recovery would duplicate it
         candidates.append({
             "task_index": index,
             "goal": goals[index] if 0 <= index < len(goals) else task.get("goal", ""),
@@ -153,6 +156,28 @@ def _claim_batch_children(conn, record: dict[str, Any], claim: str) -> list[int]
         if changed == 1:
             claimed.append(child["task_index"])
     return claimed
+
+
+#: Per-task route choices a replacement must repeat. Without them it runs on the default route.
+RECOVERY_ROUTING_KEYS = ("option", "model", "reasoning_effort")
+
+
+def _task_routing(task: dict[str, Any], index: int) -> dict[str, str]:
+    routing = task.get("task_routing")
+    entry = routing.get(str(index), routing.get(index)) if isinstance(routing, dict) else None
+    return {k: entry[k] for k in RECOVERY_ROUTING_KEYS if isinstance(entry, dict) and entry.get(k)}
+
+
+def recovery_tasks(record: dict[str, Any]) -> list[dict[str, str]]:
+    """The ready ``tasks`` list for a resume: each unfinished child of a fan-out, else the one task
+    when it carried a route choice. Empty when nothing needs more than the goal and brief."""
+    if record.get("recovery_tasks"):
+        return record["recovery_tasks"]
+    task = record.get("task") or {}
+    routing = _task_routing(task, 0)
+    if not routing:
+        return []
+    return [{"goal": str(task.get("goal") or ""), "context": build_recovery_instruction(record), **routing}]
 
 
 def _batch_recovery_tasks(record: dict[str, Any], indexes: Optional[list[int]] = None) -> list[dict[str, str]]:
@@ -194,7 +219,7 @@ def _batch_recovery_tasks(record: dict[str, Any], indexes: Optional[list[int]] =
             lines += ["", "THIS CHILD'S PRIOR TRANSCRIPT TAIL:", str(tail)]
         if result.get("git_state_hint"):
             lines += ["", f"OWNER GIT STATE AT CUT: {result['git_state_hint']}"]
-        tasks.append({"goal": str(child["goal"] or ""), "context": "\n".join(lines)})
+        tasks.append({"goal": str(child["goal"] or ""), "context": "\n".join(lines), **_task_routing(task, index)})
     return tasks
 
 
@@ -786,6 +811,13 @@ def classify_outcome(record: dict[str, Any]) -> tuple[str, str]:
     if not (record["parent_session_id"] or record["origin_session_id"]):
         return RETRY_NONE, "stateless origin"  # cron/one-shot: no chat owns a recovery
     results = _child_results(record)
+    from agent.subagents.auto_resume import waiting_on_resume
+    if all(waiting_on_resume(r) for r in results or [record["result"]]):
+        # Every child's stop promised an automatic resume (agent.subagents.auto_resume). The scheduler owes the parent
+        # one report per promised child, the resumed run's result or one give-up failure (its own ledger row), whether
+        # the promise lapses, is turned off or never starts. That is the one recovery: a retry notice here would make
+        # the parent re-dispatch the same work beside it.
+        return RETRY_NONE, "automatic resume pending"
     failed = [r for r in results if r.get("status") not in _OK_STATUSES]
     if state == "completed" and not failed:
         return RETRY_NONE, REASON_COMPLETED
@@ -808,8 +840,11 @@ def classify_outcome(record: dict[str, Any]) -> tuple[str, str]:
     if _goal_count(task) > 1 or task.get("task_indexes"):
         # Lost-owner/cut batches go through the same retry claim as scalar work;
         # the claim returns state-verifying briefs only for unfinished indexes.
-        if state in RESUMABLE_STATES and _batch_recovery_candidates(record):
+        candidates = _batch_recovery_candidates(record)
+        if state in RESUMABLE_STATES and candidates:
             return "retry", state
+        if failed and not candidates and all(waiting_on_resume(r) for r in failed):
+            return RETRY_NONE, "automatic resume pending"  # only scheduler-owned children are left unfinished
         done = len(results) - len(failed)
         return RETRY_TERMINAL, f"{len(failed) or 'some'} of {_goal_count(task)} parallel tasks did not finish ({done} done); needs review"
     if state in _LOST_OWNER_STATES or (failed and all(r.get("status") == "interrupted" for r in failed)):
@@ -1518,9 +1553,18 @@ def build_retry_notice(record: dict[str, Any]) -> str:
     did = record["delegation_id"]
     attempt = record["retry_attempt"] + 1
     reprompt = record["retry_notices"] >= 1
-    spawn = ("then call delegate_task(tasks=<returned tasks list>), preserving each child's context verbatim. "
-             "Do not rerun completed children. " if _goal_count(record.get("task") or {}) > 1 else
-             "then call delegate_task with the returned goal and pass 'recovery_context' verbatim as context. ")
+    task = record.get("task") or {}
+    routed = any(_task_routing(task, i) for i in range(_goal_count(task)))
+    if _goal_count(task) > 1:
+        spawn = ("then call delegate_task(tasks=<returned tasks list>), preserving each child's context verbatim. "
+                 "Do not rerun completed children. ")
+    elif routed:
+        spawn = ("then call delegate_task(tasks=<returned tasks list>) as returned, preserving its context verbatim. ")
+    else:
+        spawn = "then call delegate_task with the returned goal and pass 'recovery_context' verbatim as context. "
+    if routed:
+        spawn += ("Keep each task's option, model and reasoning_effort exactly as returned (the returned tasks list "
+                  "carries them); dropping them reruns the work on the default route. ")
     # The first dispatch, not this attempt: what a waiting user has actually sat through.
     waited = int(max(0.0, time.time() - float(record.get("retry_root_started_at") or record["dispatched_at"])) // 60)
     return (

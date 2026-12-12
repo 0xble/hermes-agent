@@ -446,7 +446,9 @@ def _handle_resume_action(subagent_id: Optional[str], parent_agent: Any) -> str:
     normal ``delegate_task`` spawn — so the replacement child goes through every
     existing spawn gate and shows up in the parent's own transcript.
     """
-    from tools.delegation_resume import build_recovery_instruction, claim_batch_resume, claim_resume, inspect_resumable
+    from tools.delegation_resume import (
+        build_recovery_instruction, claim_batch_resume, claim_resume, inspect_resumable, recovery_tasks,
+    )
 
     sid = (subagent_id or "").strip()
     if not sid:
@@ -472,9 +474,9 @@ def _handle_resume_action(subagent_id: Optional[str], parent_agent: Any) -> str:
             "action": "resume", "delegation_id": sid, "status": "retry_claimed",
             "attempt": record["retry_attempt"] + 1, "reason": record["retry_reason"],
             "goal": (record.get("task") or {}).get("goal"),
-            **({"tasks": record["recovery_tasks"]} if record.get("recovery_tasks") else {}),
+            **({"tasks": tasks} if (tasks := recovery_tasks(record)) else {}),
             "recovery_context": build_recovery_instruction(record),
-            "note": ("Nothing has been spawned yet. If 'tasks' is present, call delegate_task(tasks=<returned tasks list>); "
+            "note": ("Nothing has been spawned yet. If 'tasks' is present, call delegate_task(tasks=<returned tasks list>) unchanged, so each task keeps its original option, model and reasoning_effort; "
                      "otherwise call delegate_task with this goal and pass 'recovery_context' verbatim as context. "
                      "That spawn is linked to this retry lineage automatically. If you do not spawn it, Hermes reports "
                      "the task as stopped."),
@@ -498,12 +500,12 @@ def _handle_resume_action(subagent_id: Optional[str], parent_agent: Any) -> str:
         "delegation_id": sid,
         "status": "recovery_claimed",
         "goal": (record.get("task") or {}).get("goal"),
-        **({"tasks": record["recovery_tasks"]} if record.get("recovery_tasks") else {}),
+        **({"tasks": tasks} if (tasks := recovery_tasks(record)) else {}),
         "recovery_context": build_recovery_instruction(record),
         "note": (
             "This claim is one-shot and already spent — no second recovery brief will be issued for "
             "this delegation. Nothing has been spawned. If 'tasks' is present, call "
-            "delegate_task(tasks=<returned tasks list>), preserving each child's context verbatim. "
+            "delegate_task(tasks=<returned tasks list>), preserving each child's context and routing (option, model, reasoning_effort) verbatim. "
             "Otherwise call delegate_task with the original goal and pass 'recovery_context' verbatim "
             "as the task's context. The replacement subagent must verify current workspace and external state before doing any "
             "new work: the interrupted run may have completed side effects it never reported."

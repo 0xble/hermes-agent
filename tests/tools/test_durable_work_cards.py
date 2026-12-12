@@ -1,6 +1,6 @@
 """Durable work routes to Kanban cards in model-facing tool guidance (fork patch ``durable-work-cards``)."""
 
-from agent.subagents.spawn import _build_top_level_description
+from tools.delegate_task_tool import _build_top_level_description
 from tools.kanban_tools_schemas import KANBAN_CREATE_SCHEMA
 
 
@@ -26,9 +26,15 @@ def test_kanban_create_guidance_invites_any_session_to_start_durable_work():
     # Check for existing work first, and key to a task only when the card delivers all of it
     # (2026-11-29: a card was created without a check and keyed task:vps-preswitch-qa-20261129).
     assert "First check for existing work" in text and "kanban_list" in text and "is:open" in text
-    assert "task:<that task's uuid>" in text and "else omit the key" in text
+    assert "task:<that task's uuid>" in text and "else card:<key>" in text
     assert "Done when:" in text and "Proof:" in text
     assert "Orchestrator workers also use it" in text
+    # The install's creation gates refuse these, so the description states them up front (#7201).
+    for rule in ("`card:<key>`", "priority is a level", "P1 Urgent 150", "`Workspace project: ~/Workspace/projects/<slug>`", "`Workspace project: none`"):
+        assert rule in text
+    # The description names the body line a reason becomes, not the parameter: priority_reason is documented
+    # on its own property, where the handler's unknown-key check reads it.
+    assert "`Priority reason: ...`" in text and "priority_reason" not in text
 
 
 def test_tool_pin_is_keyed_by_the_running_commit(monkeypatch):
@@ -38,3 +44,24 @@ def test_tool_pin_is_keyed_by_the_running_commit(monkeypatch):
 
     monkeypatch.setattr(version_info, "get_code_identity", lambda refresh=False: {"sha": "a" * 40, "version": "0.0.0"})
     assert mcp_tool_agent.tool_pin_version() == "a" * 40
+
+
+def test_kanban_create_schema_requires_what_creation_refuses_without():
+    """2026-12-08: the schema listed idempotency_key as optional while the creation gates refused without
+    it, so a first call could not succeed. The gates also refuse a body with no Done when, Proof or
+    Workspace project line, and a priority that is not a level."""
+    schema = KANBAN_CREATE_SCHEMA["parameters"]
+    # What the kanban-task-bridge and projects pre-tool gates refuse a create without.
+    assert set(schema["required"]) == {"title", "assignee", "idempotency_key", "priority"}
+    for name in ("idempotency_key", "priority"):
+        assert schema["properties"][name]["description"].startswith("Required."), name
+    assert "card:<key>" in schema["properties"]["idempotency_key"]["description"]
+    body = schema["properties"]["body"]["description"]
+    assert all(line in body for line in ("Done when:", "Proof:", "Workspace project: ~/Workspace/projects/<slug>",
+                                         "Workspace project: none"))
+    # The handler's unknown-key check reads this schema, so a reason passed as an argument is accepted.
+    assert "priority_reason" in schema["properties"]
+    text = _kanban_create_description()
+    assert all(rule in text for rule in ("idempotency_key is `card:<key>`", "assignee is set",
+                                         "priority is a level", "`Priority reason: ...`",
+                                         "Workspace project: none"))

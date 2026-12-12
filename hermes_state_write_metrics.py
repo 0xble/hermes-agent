@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
+import gc
 import time
 
 
@@ -23,6 +24,31 @@ class WriteMetrics:
         # SQLite executes the FTS triggers inside the INSERT/UPDATE statements. Separating their
         # runtime would require SQL tracing or changing the triggers on the hot writer path.
         return f"phases[{phases}] rows[{rows}] fts=inline"
+
+
+# A collection holds the GIL for every thread, so a writer that is "held" for minutes at
+# near-zero CPU may be starved by one. The hook only does arithmetic: no logging or I/O.
+_gc_clock = time.monotonic  # bound now so a patched time module never sees collector calls
+_gc_state = {"started": 0.0, "total": 0.0, "longest": 0.0}
+
+
+def _track_gc(phase: str, info: dict) -> None:
+    if phase == "start":
+        _gc_state["started"] = _gc_clock()
+    elif _gc_state["started"]:
+        elapsed = _gc_clock() - _gc_state["started"]
+        _gc_state["started"] = 0.0
+        _gc_state["total"] += elapsed
+        _gc_state["longest"] = max(_gc_state["longest"], elapsed)
+
+
+if _track_gc not in gc.callbacks:
+    gc.callbacks.append(_track_gc)
+
+
+def gc_pause_total() -> float:
+    """Process-wide seconds spent in garbage collection since import."""
+    return _gc_state["total"]
 
 
 current_write_metrics: ContextVar[WriteMetrics | None] = ContextVar("state_write_metrics", default=None)

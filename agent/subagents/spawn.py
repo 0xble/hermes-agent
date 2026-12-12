@@ -52,6 +52,7 @@ from agent.subagents.registry import (
 )
 from tools.delegate_tool_tasks import (
     _MAX_TASK_IMAGES, _coerce_task_images, _coerce_task_schemas, _normalize_task_images, _normalize_task_list,
+    _with_kanban_warning,
 )
 from agent.subagents.tuning import pin_child_service_tier
 from agent.subagents.toolsets import (
@@ -816,4 +817,4 @@ def delegate_task(
         live_deleg_id, live_writers, live_paths, *origin, overall_start,
         live_home=_live_home, refused=refused,
     )
-    return _run_batch(batch, background)
+    return _with_kanban_warning(_run_batch(batch, background), task_list)

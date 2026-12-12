@@ -46,20 +46,38 @@ def _search():
     return json.loads(ts.dispatch_tool_search({"queries": ["send gmail"]}, current_tool_defs=[MANAGE]))
 
 
+def _cold_search():
+    """A search with no known count, then wait for its background count read to land.
+
+    The cold call may race its own hosted search against the count read; whichever wins, a
+    zero count keeps hosted results out. Later calls must not depend on that race.
+    """
+    out = _search()
+    deadline = time.monotonic() + 2
+    while search_gate.needs_count() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not search_gate.needs_count()
+    return out
+
+
 def test_no_connected_app_skips_the_search_and_reads_the_count_once(monkeypatch):
     gw = Gateway(monkeypatch, connected=0)
-    for _ in range(3):
+    assert "connectors" not in _cold_search()
+    cold_searches = gw.searches
+    assert cold_searches <= 1
+    for _ in range(2):
         assert "connectors" not in _search()
-    assert (gw.count_reads, gw.searches) == (1, 0)
+    assert (gw.count_reads, gw.searches) == (1, cold_searches)
 
 
 def test_connecting_an_app_searches_on_the_next_call(monkeypatch):
     gw = Gateway(monkeypatch, connected=0)
-    _search()
+    _cold_search()
+    cold_searches = gw.searches
     gw.connected = 1
     search_gate.forget_connected_count()  # what manage_connections does on any hosted action
     _search()
-    assert (gw.count_reads, gw.searches) == (2, 1)
+    assert (gw.count_reads, gw.searches) == (2, cold_searches + 1)
 
 
 def test_connection_invalidation_probes_even_while_breaker_is_open(monkeypatch):
@@ -205,3 +223,115 @@ def test_gate_is_per_profile(monkeypatch, tmp_path):
     finally:
         reset_hermes_home_override(token)
     assert search_gate.skip_reason() == search_gate.NONE_CONNECTED
+
+
+def _new_process():
+    """Drop this process's memory of the gate, as a fresh Hermes process of the profile starts."""
+    with search_gate._lock:
+        search_gate._states.clear()
+
+
+def test_a_new_process_starts_warm_from_the_profile_state(monkeypatch):
+    gw = Gateway(monkeypatch, connected=0)
+    _cold_search()
+    cold_searches = gw.searches
+    _new_process()
+    assert search_gate.skip_reason() == search_gate.NONE_CONNECTED
+    _search()
+    assert (gw.count_reads, gw.searches) == (1, cold_searches)
+
+
+def test_a_new_process_inherits_an_open_breaker(monkeypatch):
+    gw = Gateway(monkeypatch, connected=1, failure="unreachable")
+    _search()
+    _new_process()
+    assert search_gate.skip_reason() == search_gate.BREAKER_OPEN
+    assert _search()["connectors"]["reason"] == "unreachable"
+    assert gw.searches == 1
+
+
+def test_another_process_connecting_an_app_reaches_this_process(monkeypatch):
+    gw = Gateway(monkeypatch, connected=0)
+    _cold_search()
+    cold_searches = gw.searches
+    assert search_gate.skip_reason() == search_gate.NONE_CONNECTED
+    # Another process runs manage_connections: its state file write supersedes this memory.
+    with search_gate._lock:
+        mine = dict(search_gate._states)
+        search_gate._states.clear()
+    search_gate.forget_connected_count()
+    with search_gate._lock:
+        search_gate._states.clear()
+        search_gate._states.update(mine)
+        for state in mine.values():
+            state.disk_mtime = None  # the other process's write is newer than this memory
+    gw.connected = 1
+    assert search_gate.skip_reason() is None
+    _search()
+    assert gw.searches == cold_searches + 1
+
+
+def test_a_stale_zero_count_skips_and_refreshes_in_the_background(monkeypatch):
+    gw = Gateway(monkeypatch, connected=0)
+    _cold_search()
+    cold_searches = gw.searches
+    monkeypatch.setattr(search_gate, "CONNECTED_TTL_SECONDS", 0.0)
+    assert search_gate.needs_count()
+    started = time.monotonic()
+    _search()
+    assert time.monotonic() - started < 0.5
+    deadline = time.monotonic() + 2
+    while gw.count_reads < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert (gw.count_reads, gw.searches) == (2, cold_searches)
+
+
+def test_a_zero_count_older_than_the_stale_limit_searches(monkeypatch):
+    gw = Gateway(monkeypatch, connected=0)
+    _cold_search()
+    cold_searches = gw.searches
+    monkeypatch.setattr(search_gate, "STALE_ZERO_MAX_SECONDS", 0.0)
+    monkeypatch.setattr(search_gate, "read_connected_count", lambda call=None: None)
+    assert search_gate.skip_reason() is None
+    _search()
+    assert gw.searches == cold_searches + 1
+
+
+def test_unreadable_state_file_means_unknown(monkeypatch):
+    from pathlib import Path
+    from hermes_constants import get_hermes_home
+
+    path = search_gate._state_path(Path(get_hermes_home()))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json", encoding="utf-8")
+    _new_process()
+    assert search_gate.skip_reason() is None
+    assert search_gate.needs_count()
+
+
+@pytest.mark.parametrize("field", ["counted_at", "opened_at"])
+@pytest.mark.parametrize("stamp", ["1e309", "9999999999", '"soon"', "true"])
+def test_a_future_or_invalid_persisted_timestamp_is_ignored(field, stamp, monkeypatch):
+    from pathlib import Path
+    from hermes_constants import get_hermes_home
+
+    path = search_gate._state_path(Path(get_hermes_home()))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stamps = {"counted_at": str(time.time()), "opened_at": "null"}
+    stamps[field] = stamp
+    connected = "0" if field == "counted_at" else "null"
+    counted_at, opened_at = stamps["counted_at"], stamps["opened_at"]
+    path.write_text(
+        f'{{"connected": {connected}, "counted_at": {counted_at}, "opened_at": {opened_at}}}',
+        encoding="utf-8",
+    )
+    _new_process()
+    # A freshly booted host: an unknown count must not read as a zero taken at monotonic 0.
+    monkeypatch.setattr(search_gate.time, "monotonic", lambda: 10.0)
+    if field == "counted_at":
+        assert search_gate.skip_reason() is None
+        assert search_gate.needs_count()
+    else:
+        assert search_gate.skip_reason() is None
+        with search_gate._lock:
+            assert next(iter(search_gate._states.values())).opened_at is None

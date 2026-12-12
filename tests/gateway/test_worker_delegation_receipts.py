@@ -85,3 +85,23 @@ def test_receipt_fences_wrong_session_generation_and_owner_epoch(tmp_path):
             assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 0
     finally:
         db.close()
+
+
+def test_worker_dispatch_keeps_per_task_routing_for_resume(tmp_path):
+    """A routed child dispatched from a worker process must resume on its own route, not the default."""
+    from agent.subagents.worker_ledger import WorkerDelegationLedger
+    from persistence.authority.coordination import DELEGATION_TASK_KEYS
+    assert 'task_routing' in DELEGATION_TASK_KEYS
+    sent = {}
+
+    class Store:
+        scope = {'session_id': 'parent'}
+
+        def _apply(self, op, payload):
+            sent.update(payload)
+            return {'value': None}
+
+    routing = {'0': {'option': 'frontier'}}
+    WorkerDelegationLedger(Store()).dispatch({
+        'delegation_id': 'deleg_x', 'parent_session_id': 'parent', 'goal': 'g', 'task_routing': routing})
+    assert sent['task']['task_routing'] == routing
