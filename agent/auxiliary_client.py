@@ -34,7 +34,8 @@ from agent.error_classifier import (
     is_reasoning_required_rejection,
 )
 from agent.auxiliary_custom_credentials import (
-    _normalize_api_key, declared_custom_credential_identity, declared_custom_key_for_base_url, fast_catalog_provider)
+    _main_route_credentials, _normalize_api_key, declared_custom_credential_identity,
+    declared_custom_key_for_base_url, fast_catalog_provider)
 from agent.errors import InvalidProviderResponseError
 from agent.auxiliary_fallback_recovery import reapply_repairs
 from agent.auxiliary_managed_local import _is_managed_local_endpoint
@@ -4282,40 +4283,6 @@ def _failed_backend_skip(
             BackendIdentity.build(provider=provider, model=model, base_url=base_url), failed_ident, failure_scope,
         )
     return _skip
-
-
-def _main_route_credentials(
-    main_provider: str, runtime_base_url: str, runtime_api_key: Any,
-) -> tuple[str, Optional[str], Any]:
-    """(provider, base_url, api_key) to hand ``resolve_provider_client`` so it rebuilds the main
-    runtime's own endpoint instead of re-selecting one from the bare provider name."""
-    resolved_provider = main_provider
-    explicit_base_url = runtime_base_url or None
-    explicit_api_key = None
-    if runtime_base_url and main_provider == "custom":
-        # Anonymous custom endpoint — pass through explicit base_url + api_key.
-        explicit_api_key = runtime_api_key or None
-    elif main_provider.startswith("custom:"):
-        # Named custom provider (custom_providers / providers dict entry).
-        _has_named_entry = False
-        with contextlib.suppress(ImportError):
-            from hermes_cli.runtime_provider import _get_named_custom_provider
-            _has_named_entry = _get_named_custom_provider(main_provider) is not None
-        if _has_named_entry:
-            # KEEP the full ``custom:<name>`` so the named arm honours the entry's api_mode
-            # (collapsing to "custom" strips /anthropic → 404s). base_url/api_key come from the entry.
-            explicit_base_url = None
-        elif runtime_base_url:
-            # Config-less named custom provider (live runtime only): anonymous custom arm + runtime key.
-            # See #34777.
-            resolved_provider = "custom"
-            explicit_api_key = runtime_api_key or None
-        elif runtime_api_key:
-            explicit_api_key = runtime_api_key
-    elif runtime_api_key:
-        # Pin aux to the main session's working key, not a re-selected (maybe exhausted) pool key.
-        explicit_api_key = runtime_api_key
-    return resolved_provider, explicit_base_url, explicit_api_key
 
 
 def _try_main_agent_model_fallback(

@@ -1251,10 +1251,16 @@ def _failed_title_state(session_id: str) -> _FailedTitle:
         return state
 
 
-def _runtime_still_valid(validator: RuntimeValidator) -> bool:
+def _every_model_failed(title: Optional[str], fallback_only: bool, validator: Optional[RuntimeValidator]) -> bool:
+    """``None`` from ``generate_title`` is a failed or unusable response from every title model;
+    ``""`` is an abstention. A skipped request (the user switched models) is neither."""
+    if title is not None or fallback_only:
+        return False
+    if validator is None:
+        return True
     try:
         return bool(validator())
-    except Exception:  # generate_title fails open on a broken validator, so it attempted the call
+    except Exception:  # health: allow BLE001 -- generate_title fails open on a broken validator, so it did attempt the call
         return True
 
 
@@ -1366,9 +1372,7 @@ def auto_title_session(
                 runtime_validator=runtime_validator, recent_titles=recent_titles, title_preview=title_preview,
                 link_context=link_context, reply_excerpt=reply_excerpt, **icon_kwargs,
             )
-        # None is a failed or unusable response from every title model; "" is an abstention. A skipped
-        # request (the user switched models) is neither: nothing failed.
-        model_failed = title is None and not fallback_only and (runtime_validator is None or _runtime_still_valid(runtime_validator))
+        model_failed = _every_model_failed(title, fallback_only, runtime_validator)
         if is_incognito(session_id):
             return
         source = "llm"
