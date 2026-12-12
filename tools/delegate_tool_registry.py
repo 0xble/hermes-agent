@@ -428,6 +428,11 @@ _RESUME_REFUSALS = {
         "Delegation '{sid}' was dispatched from a stateless origin (cron or a one-shot run) with no "
         "conversation to own a recovery. Re-run it from a session that can receive the result."
     ),
+    "automatic_resume_pending": (
+        "Delegation '{sid}' stopped with a promised automatic resume, so Hermes owns its recovery: it continues the "
+        "child under a new id, or reports one failure for it that you can act on. Do not re-dispatch it from this id; "
+        "use delegate_task(action='list') to watch it."
+    ),
     "already_claimed": (
         "Delegation '{sid}' has already been claimed for recovery once. Recovery is one-shot per "
         "delegation by design; if the work is still unfinished, spawn a fresh task describing the "
@@ -469,7 +474,8 @@ def _handle_resume_action(subagent_id: Optional[str], parent_agent: Any) -> str:
             state = (record or retry)["retry_state"]
             detail = {"dispatched": f"already re-dispatched as {(record or retry)['retry_replacement']}",
                       "dispatching": "another resume claim is in flight"}.get(state, f"retry state is '{state}'")
-            return tool_error(f"Delegation '{sid}' is not awaiting a retry: {detail}. Do not spawn a duplicate.")
+            return tool_error(f"Delegation '{sid}' is not awaiting a retry: {detail}. Do not spawn a duplicate.",
+                              **({"resumed_children": _resumed_children(successors)} if successors else {}))
         payload = {
             "action": "resume", "delegation_id": sid, "status": "retry_claimed",
             "attempt": record["retry_attempt"] + 1, "reason": record["retry_reason"],

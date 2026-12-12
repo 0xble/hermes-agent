@@ -67,6 +67,7 @@ INELIGIBLE_PARTIAL = "partial_results_recorded"
 INELIGIBLE_STATELESS = "stateless_origin"
 INELIGIBLE_CLAIMED = "already_claimed"
 INELIGIBLE_SEALED = "execution_sealed"
+INELIGIBLE_AUTO_RESUME = "automatic_resume_pending"
 
 
 class RetrySweepDeferred(list):
@@ -283,6 +284,11 @@ def _eligibility(record: dict[str, Any]) -> Optional[str]:
     # Successes and ambiguous/multi-child evidence must never be replayed.
     if results and not _unfinished_scalar_result(task, results):
         return INELIGIBLE_PARTIAL
+    from tools.delegate_tool_auto_resume import waiting_on_resume
+    if waiting_on_resume((results or [record["result"]])[0]):
+        # The child's stop promised an automatic resume, and the scheduler (not this one-shot claim) continues it,
+        # under a new id once it starts. A recovery brief here would dispatch a duplicate beside that run.
+        return INELIGIBLE_AUTO_RESUME
     if not (record["origin_session_id"] or record["parent_session_id"]):
         return INELIGIBLE_STATELESS
     if record["resume_state"] != RESUME_STATE_NONE or record["resume_attempts"] > 0:

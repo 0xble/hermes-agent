@@ -149,6 +149,41 @@ def test_resume_of_a_shared_old_unit_lists_every_live_resumed_child():
     ]
 
 
+def _restart_interrupted_unit(did, *, is_batch):
+    """A gateway restart stopped the unit's one child with a promised automatic resume."""
+    now = _failed_unit(did, _timeout(status="interrupted", failure_reason="interrupted", auto_resume=PROMISE),
+                       is_batch=is_batch)
+    with ad._DB_LOCK, ad._transaction() as conn:
+        conn.execute("UPDATE async_delegations SET state='interrupted' WHERE delegation_id=?", (did,))
+    assert dr.schedule_retry(did, now=now) is None
+    assert dr.retry_status(did)["retry_state"] == dr.RETRY_NONE
+
+
+@pytest.mark.parametrize("is_batch", [True, False])
+@pytest.mark.parametrize(("child_state", "status"), [("running", "resumed_running"), ("claimed", "resumed_resuming")])
+def test_resume_of_a_restart_interrupted_unit_names_its_auto_resumed_child_and_keeps_the_claim(
+        is_batch, child_state, status):
+    _restart_interrupted_unit("deleg_restart", is_batch=is_batch)
+    _resumable_child("deleg_restart", "sa-0-aaaa1111", live="deleg_live", state=child_state)
+
+    out = _resume("deleg_restart")
+
+    assert out["status"] == status, out
+    assert out["resumed_as"] == "deleg_live", out
+    record, _ = dr.inspect_resumable("deleg_restart")
+    assert record["resume_attempts"] == 0, record
+
+
+def test_resume_of_a_restart_interrupted_unit_without_its_child_record_refuses_a_recovery_brief():
+    _restart_interrupted_unit("deleg_restart", is_batch=True)
+
+    out = _resume("deleg_restart")
+
+    assert "automatic resume" in out["error"], out
+    record, reason = dr.inspect_resumable("deleg_restart")
+    assert (reason, record["resume_attempts"]) == (dr.INELIGIBLE_AUTO_RESUME, 0), record
+
+
 def _two_goal_unit(did, second, *, state="error"):
     now = time.time()
     ad._persist_dispatch({

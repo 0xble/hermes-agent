@@ -315,8 +315,10 @@ def record_start(run: Any) -> None:
                   # A promise belongs to one stop: this run's own stop (or boot recovery) makes it afresh.
                   "run_origin": origin, "run_started_at": time.time(), "auto_promised": False, **auto}
         record["repo_baselines"] = durable["baselines"]
+        # Only an automatic run adds the unit it replaces; any other run keeps the ids earlier automatic runs added.
         record["prior_unit_ids"] = durable["prior_units"] = (
-            _prior_units(prev, record) if origin == "auto" else [])
+            _prior_units(prev, record) if origin == "auto"
+            else [str(u) for u in prev.get("prior_unit_ids") or ()][-_MAX_PRIOR_UNITS:])
         # A running record pins too (its paths are resolved at sweep time): a crash before boot recovery ran must
         # not hand its tree to the sweep. Bounded by the same TTL.
         _upsert(conn, sid, record, state="running", pinned=True, expires_at=time.time() + _settings()[0] * 3600)
