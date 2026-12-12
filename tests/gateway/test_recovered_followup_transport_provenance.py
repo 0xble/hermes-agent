@@ -48,3 +48,24 @@ async def test_restored_followup_without_transport_ref_is_admitted_by_recovery_d
         assert len(rows) == 1
     finally:
         authority.db.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_queued_wire_event_without_transport_ref_is_not_stamped(monkeypatch):
+    from gateway.platforms.event import MessageEvent
+    from gateway.run import GatewayRunner
+
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "42")
+    runner = GatewayRunner(GatewayConfig())
+    adapter = RestartTestAdapter()
+    runner.adapters[Platform.TELEGRAM] = adapter
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="42", chat_type="dm", user_id="42")
+    event = MessageEvent(text="live message", source=source, user_id="42")
+    assert getattr(event, "_hermes_recovered_followup", False) is False
+
+    async def refuse(ev):
+        ev._gateway_accepted = False
+
+    adapter.handle_message = refuse
+    await runner._dispatch_startup_restore_event(event, runner._session_key_for_source(source))
+    assert getattr(source, "_transport_adapter_ref", None) is None

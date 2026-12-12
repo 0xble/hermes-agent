@@ -575,9 +575,11 @@ class RestartRecoveryMixin:
                     await self._finish_recovered_followup(event, recovery_key, "adapter-offline")
                 return False
             # A source rebuilt from durable state has no transport provenance, and durable admission
-            # refuses a source whose adapter it cannot prove. This dispatch chose the adapter, so
-            # it is the one place that may stamp it; a wire event never passes through here.
-            if source is not None and getattr(source, "_transport_adapter_ref", None) is None:
+            # refuses a source whose adapter it cannot prove. Only the runner's own recovered
+            # follow-up (built from its spool, never from the wire) may borrow the adapter this
+            # dispatch chose; a startup-queued wire event keeps the forged-source refusal.
+            if (getattr(event, "_hermes_recovered_followup", False) is True and source is not None
+                    and getattr(source, "_transport_adapter_ref", None) is None):
                 source._transport_adapter_ref = weakref.ref(adapter)
             # Mark the replay so _handle_message does not re-queue it while the restore gate is closed.
             with suppress(Exception):

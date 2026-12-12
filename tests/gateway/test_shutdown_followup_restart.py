@@ -206,8 +206,10 @@ async def test_restored_followup_accepted_without_turn_retries_once_silently(tmp
         event._gateway_accepted = True
         if len(attempts) > 1:
             event._agent_turn_succeeded = True
-            adapter._session_tasks[entry.session_key] = asyncio.get_running_loop().create_future()
-            adapter._session_tasks[entry.session_key].set_result(None)
+        # Both attempts finish a session task; only the second one ran a turn.
+        task = asyncio.get_running_loop().create_future()
+        task.set_result(None)
+        adapter._session_tasks[entry.session_key] = task
 
     adapter.handle_message = drop_first_then_run
     with caplog.at_level("INFO", logger="gateway.run"):
