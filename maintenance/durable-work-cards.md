@@ -19,6 +19,10 @@ same rule; the tool description must not contradict them.
 - Quick, disposable work whose result only matters to the conversation stays a delegate.
 - The `kanban_create` description also asks for `Done when:` and `Proof:` lines in the body, which
   the card's claim requires.
+- Children cannot create, edit or close Kanban cards or send a relay that needs a card ID, so the
+  `delegate_task` description says the parent does those itself. A goal or context that tells a
+  child to create a card (`kanban create`, `kanban_create`, "create a Kanban card") adds a
+  `warning` to the dispatch result and still dispatches.
 - Guidance changes must reach running sessions. `tool_pin_version()` keys each session's tools[] pin
   by the running commit from `hermes_cli.version_info`, so the first turn after a deploy of new code
   takes current tool definitions once. It previously read the frozen `hermes_cli.build_info` shim,
@@ -26,7 +30,7 @@ same rule; the tool description must not contradict them.
 
 ## Source surfaces
 
-`tools/delegate_tool.py` (`_DESCRIPTION_HEAD`), `tools/kanban_tools_schemas.py`
+`tools/delegate_tool.py` (`_DESCRIPTION_HEAD`), `tools/delegate_tool_tasks.py` (`kanban_create_warning`), `tools/kanban_tools_schemas.py`
 (`KANBAN_CREATE_SCHEMA`), `tools/mcp_tool_agent.py` (`tool_pin_version`), and their `tests/fixtures/prompt_surface/tools/` snapshots.
 
 ## Retirement
@@ -34,4 +38,4 @@ same rule; the tool description must not contradict them.
 Retire when upstream's delegate guidance names Kanban cards for durable work, or when the fork
 stops using Kanban cards for durable work.
 
-Contract tests: `tests/tools/test_durable_work_cards.py`.
+Contract tests: `tests/tools/test_durable_work_cards.py`, `tests/tools/test_delegate_kanban_create_warning.py`.
