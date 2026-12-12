@@ -3,7 +3,7 @@
 import pytest
 
 from hermes_cli import cli_process_dock
-from tools.process_registry_notifications import format_process_notification, process_completion_display_text
+from agent.completion_notices.rendering import format_process_notification, process_completion_display_text
 
 
 @pytest.mark.parametrize("exit_code,reason,source", [

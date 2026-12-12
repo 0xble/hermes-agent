@@ -7,7 +7,8 @@ import threading
 from types import SimpleNamespace
 
 import pytest
-
+from persistence_assembly import close_stores_under, store_location
+from tests.fixtures.storage_read import session_row
 from tests.loop_progress import LoopProgressProbe
 
 pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")  # symbolic profile ids are relative homes
@@ -51,14 +52,14 @@ async def test_a2a_forward_creation_commits_off_the_owner_loop(tmp_path, monkeyp
     monkeypatch.setattr(run, '_resolve_gateway_model', lambda config: 'fixture')
     store = SessionStore(tmp_path / 'sessions', GatewayConfig())
     runner = run.GatewayRunner.__new__(run.GatewayRunner)
-    runner.adapters, runner.session_store, runner._session_db, runner._draining = {}, store, store._db, False
+    runner.adapters, runner.session_store, runner._session_db, runner._draining = {}, store, store.persistence, False
     authority = await initialize_session_authority(runner, profile_id='target', instance_id='test')
     authority._schedule = lambda ref: None
     conn = AuthorityConnection(authority, SimpleNamespace(write=lambda frame: None), {'user_id': 'producer'})
     params = dict(agent='dev', tenant='team', peer='alice', context_id='ctx', text='hello')
     warm = await conn.dispatch({'id': 0, 'method': 'a2a.forward', 'params': dict(params, context_id='warm', input_id='w')})
     assert 'result' in warm, warm  # cold imports are not the write under test
-    release = await asyncio.to_thread(_hold, authority.db.db_path)
+    release = await asyncio.to_thread(_hold, store_location(authority.persistence.scope))
     probe = LoopProgressProbe()
     probe.slow_writes(monkeypatch, 'the A2A forward creation')
     response = await _create_while_held(
@@ -68,7 +69,7 @@ async def test_a2a_forward_creation_commits_off_the_owner_loop(tmp_path, monkeyp
         probe.assert_kept_serving('the A2A forward creation')
     finally:
         await conn.close()
-        authority.db.close()
+        close_stores_under(authority.persistence.scope.profile_dir)
 
 
 def test_hosted_member_creation_commits_off_the_owner_loop(hosted_owner, monkeypatch):
@@ -82,7 +83,7 @@ def test_hosted_member_creation_commits_off_the_owner_loop(hosted_owner, monkeyp
     coords = {'profile': 'default', 'source': 'bot_room'}
     rpc('warm').create(**coords, title='Group: warm')  # cold imports are not the write under test
     member = rpc('room')
-    release = _hold(authority.db.db_path)
+    release = _hold(store_location(authority.persistence.scope))
     probe = LoopProgressProbe(loop)
     probe.slow_writes(monkeypatch, 'the hosted member creation')
 
@@ -91,5 +92,5 @@ def test_hosted_member_creation_commits_off_the_owner_loop(hosted_owner, monkeyp
                                         release, probe)
     created = asyncio.run_coroutine_threadsafe(create(), loop).result(40)
     assert created['session_id'] == member.ref.session_id
-    assert authority.db.get_session(member.ref.session_id)['title'] == 'Group: room'
+    assert session_row(authority.persistence, member.ref.session_id)['title'] == 'Group: room'
     probe.assert_kept_serving('the hosted member creation')

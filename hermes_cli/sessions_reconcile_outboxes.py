@@ -123,7 +123,7 @@ def _scan_store(store, conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
 def _open_state(store) -> sqlite3.Connection:
     from hermes_cli.sqlite_safe_read import connect_tracked
-    from hermes_state_holders import read_only_db_uri
+    from sqlite_support import read_only_db_uri
     conn = connect_tracked(read_only_db_uri(store.db_path), uri=True, timeout=5.0, tracking_path=store.db_path)
     conn.execute("SELECT 1 FROM worker_receipts LIMIT 1")
     return conn

@@ -27,7 +27,7 @@ from hermes_cli.process_identity import (
 from hermes_constants import get_hermes_home, hermes_home_key
 from tools.browser_harness_dirs import (
     daemon_env, daemon_identity, harness_current_target, harness_pid_file, namespace_harness_dirs)
-from tools.browser_lightpanda import merge_sane_path
+from browser.lightpanda import merge_sane_path
 from utils import is_truthy_value
 
 logger = logging.getLogger(__name__)
@@ -450,8 +450,8 @@ def _reach_sandbox_cdp(cdp: str) -> str:
         if not _browser_in_sandbox():
             return cdp
         from urllib.parse import urlsplit, urlunsplit
-        from tools.bot_desktop import runtime as _bd_runtime, sandbox_host
-        from tools.environments import streams
+        from bots.desktop import runtime as _bd_runtime, sandbox_host
+        from terminal_backends import streams
         parts = urlsplit(cdp)
         if parts.hostname not in ("127.0.0.1", "localhost") or not parts.port:
             return cdp
@@ -625,7 +625,7 @@ def _attach_vault_supervisor(env: dict, task_id: Optional[str]) -> None:
     if not cdp:
         return
     try:
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY
+        from browser.supervisor import SUPERVISOR_REGISTRY
         from tools.browser_tool_cdp import _get_dialog_policy_config, _resolve_cdp_override
         policy, timeout_s = _get_dialog_policy_config()
         SUPERVISOR_REGISTRY.get_or_start(task_id=task_id or "default", cdp_url=_resolve_cdp_override(cdp),
@@ -639,7 +639,7 @@ def _record_driven_tab(env: dict, task_id: Optional[str]) -> None:
     ``browser_vault`` fill lands in that tab rather than the first one on the origin."""
     if not (env.get("BU_CDP_WS") or env.get("BU_CDP_URL")):
         return
-    from tools.browser_supervisor import SUPERVISOR_REGISTRY
+    from browser.supervisor import SUPERVISOR_REGISTRY
     supervisor = SUPERVISOR_REGISTRY.get(task_id or "default")
     if supervisor is not None:
         supervisor.set_driven_target(harness_current_target(env))
@@ -679,6 +679,8 @@ def _group_popen_kwargs() -> dict:
     timeout can take down every process that inherited the capture pipes, not just the CLI
     child. Windows also hides the console the .cmd shim would flash (as browser_tool does)."""
     def _flags() -> dict:
+        if sys.platform != "win32":
+            return {}
         from hermes_cli._subprocess_compat import windows_hide_flags
         si = subprocess.STARTUPINFO()
         si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
@@ -964,7 +966,7 @@ def _protected_exec_refusal(code: str, task_id: Optional[str]):
 def browser_exec(code: str, session: str = "", timeout_s: int = _DEFAULT_TIMEOUT_S,
                  task_id: Optional[str] = None, local: bool = False):
     """Run Python code through the browser-use CLI, and return its output"""
-    from tools.hosted_tool_policy import hosted_tool_refusal
+    from tools.context import hosted_tool_refusal
     from tools.registry import tool_error, tool_result
     if refusal := hosted_tool_refusal("browser_exec"):
         return tool_error(refusal)
@@ -1096,19 +1098,28 @@ _HEADER_VISION = (
     "with your own vision — never send browser screenshots to a separate vision tool."
 )
 
-_HEADER_TEXT_ONLY = (
-    " Your model cannot view images, so work text-first: page_info() for state, js() for "
-    "reading/extracting DOM text, fill_input(selector, text) for inputs, and "
-    "js(\"document.querySelector('…').click()\") for clicks — skip the screenshot-driven workflow described below."
+_TEXT_FIRST = (
+    "page_info() for state, js() for reading/extracting DOM text, fill_input(selector, text) for inputs, and "
+    "js(\"document.querySelector('…').click()\") for clicks."
 )
 
-# Appended when the local engine is Lightpanda: no graphical renderer, and one CDP
-# connection holds one page — a second Target.createTarget fails with
-# TargetAlreadyLoaded (drop the new_tab() sentence once lightpanda-io/browser#1962 lands).
+# The non-native header states a transport fact (screenshots do not ride back inside THIS
+# tool's results: routing is not ``native`` — e.g. an explicit ``auxiliary.vision`` pin — or
+# the route rejects tool-result media), never a verdict on the model's own vision: models
+# quote "your model cannot view images" against themselves and skip user images (#131568).
+# tools.schemas.get_tool_definitions() appends the vision_analyze pointer after
+# SCREENSHOTS_DETACHED when the session actually has that tool.
+SCREENSHOTS_DETACHED = " Screenshots are not attached to this tool's results."
+
+_HEADER_TEXT_ONLY = SCREENSHOTS_DETACHED + " Work text-first: " + _TEXT_FIRST
+
+# Lightpanda: no graphical renderer, and one CDP connection holds one page — a second
+# Target.createTarget fails with TargetAlreadyLoaded (drop the new_tab() sentence once
+# lightpanda-io/browser#1962 lands).
 _HEADER_LIGHTPANDA = (
     " The local engine is Lightpanda (no graphical renderer, one page per session): capture_screenshot() "
-    "is unavailable, so work text-first; navigate with new_tab(url) exactly once, then goto_url(url) for "
-    "every later navigation — a second new_tab() fails with TargetAlreadyLoaded."
+    "is unavailable, so work text-first: " + _TEXT_FIRST + " Navigate with new_tab(url) exactly once, then "
+    "goto_url(url) for every later navigation — a second new_tab() fails with TargetAlreadyLoaded."
 )
 
 # Pinned quick-reference for the CLI's pre-imported helpers, replacing the live
@@ -1129,14 +1140,15 @@ _HELPERS_DIGEST = (
 
 
 def _description_header() -> str:
-    """Header tailored to whether the active model can see images natively"""
-    if _lazy_call("tools.browser_tool_lightpanda_fallback", "lightpanda_engine_status", (False, ""),
+    """Header tailored to whether screenshots ride back natively in this tool's results."""
+    if _lazy_call("browser.lightpanda", "lightpanda_engine_status", (False, ""),
                   "lightpanda engine status unavailable")[0]:  # no screenshots, whatever the model sees
-        return _HEADER_BASE + _HEADER_TEXT_ONLY + _HEADER_LIGHTPANDA
+        return _HEADER_BASE + _HEADER_LIGHTPANDA
     # Descriptions are frozen at session creation. Optional capability discovery
     # must not hold startup behind catalog DNS or a background refresh lock.
-    vision = _lazy_call("tools.vision_tools", "_should_use_native_vision_fast_path", False, "", allow_network=False)
-    return _HEADER_BASE + (_HEADER_VISION if vision else _HEADER_TEXT_ONLY)
+    if _lazy_call("tools.vision_tools", "_should_use_native_vision_fast_path", False, "", allow_network=False):
+        return _HEADER_BASE + _HEADER_VISION
+    return _HEADER_BASE + _HEADER_TEXT_ONLY
 
 
 def _dynamic_schema_overrides() -> dict:
@@ -1151,13 +1163,13 @@ def _dynamic_schema_overrides() -> dict:
             "description": ("Drive the user's own local browser (a Hermes-managed copy of their real "
                             "default-Chromium profile, logins/cookies included) instead of the configured "
                             "cloud browser backend. Use when the user asks to act as themselves — their "
-                            "accounts, their sessions. No-op when the backend is already local. Default false."),
+                            "accounts, their sessions. No-op when the backend is already local."),
         }
         overrides["parameters"] = {**BROWSER_EXEC_SCHEMA["parameters"], "properties": props}
     return overrides
 
 
-BROWSER_EXEC_SCHEMA = {
+BROWSER_EXEC_SCHEMA: dict[str, Any] = {
     "name": "browser_exec",
     # Static fallback description, used only when the managed CLI is unavailable
     "description": (_HEADER_BASE + _HELPERS_DIGEST
@@ -1168,7 +1180,7 @@ BROWSER_EXEC_SCHEMA = {
             "code": {"type": "string", "description": "Python using the pre-imported browser helpers."},
             "session": {"type": "string", "description": "Named isolated browser session — its own daemon and (on cloud backends) own browser, so concurrent tasks don't share tabs. Reuse the same name on every related call; omit for the shared default session."},
             "timeout_s": {"type": "integer", "default": _DEFAULT_TIMEOUT_S,
-                          "description": f"Max seconds to wait for the code to finish (max {_MAX_TIMEOUT_S})."},
+                          "description": "Max seconds to wait for the code to finish.", "maximum": _MAX_TIMEOUT_S},
         },
         "required": ["code"],
     },
@@ -1176,7 +1188,7 @@ BROWSER_EXEC_SCHEMA = {
 
 
 # browser_exec is additionally gated at tool-definition time — sessions whose toolsets
-# lack ``terminal`` never see it (model_tools._compute_tool_definitions). check_fn only
+# lack ``terminal`` never see it (tools.schemas._compute_tool_definitions). check_fn only
 # answers "is Browser Use mode configured"; surface policy lives with the session.
 from tools.registry import registry
 

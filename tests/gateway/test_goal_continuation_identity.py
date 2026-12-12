@@ -7,8 +7,40 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from tests.gateway.test_session_control_watcher import _runner, state as _state_fixture
-state = _state_fixture
+from tests.gateway.test_session_control_watcher import _runner as _watcher_runner
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import append_message, ensure_session
+
+
+def _runner(state, **kwargs):
+    """The watcher's runner with the busy mixin's follow-up binding, which a drained follow-up turn runs under."""
+    from types import MethodType
+    from gateway.run_busy import GatewayBusySessionMixin
+    runner = _watcher_runner(state, **kwargs)
+    runner._follow_up_turn_scope = MethodType(GatewayBusySessionMixin._follow_up_turn_scope, runner)
+    runner._carry_over_event = MethodType(GatewayBusySessionMixin._carry_over_event, runner)
+    return runner
+
+
+@pytest.fixture
+def state(tmp_path, monkeypatch):
+    """The goal store: a storage interface handle on the profile's state.db with the requester and target
+    sessions, cached as the goals' handle."""
+    from hermes_cli import goals
+    from persistence_assembly import open_persistence, profile_scope
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    goals._DB_CACHE.clear()
+    db = open_persistence(profile_scope(home=home))
+    for sid in ("requester", "target"):
+        ensure_session(db, sid, "telegram", profile_name="default", chat_id=sid,
+                       chat_type="private", session_key=f"agent:main:telegram:dm:{sid}")
+    goals._DB_CACHE[str(home)] = db
+    yield db
+    goals._DB_CACHE.clear()
+    db.close()
 
 
 async def _control_event(runner, record):
@@ -69,7 +101,7 @@ def _apply(state, action, **payload):
     from hermes_cli import session_controls
 
     quote = f"Please {action} the target goal immediately"
-    state.append_message("requester", "user", quote)
+    append_message(state, "requester", "user", quote)
     result = session_controls.apply_control(
         "goal", action, "target", requester_sid="requester", user_quote=quote, payload=payload,
     )
@@ -217,8 +249,8 @@ async def test_goal_continuation_rebinds_to_compression_child_after_rotation(sta
     runner = _runner(state)
     GoalManager("target").set("same objective")
     event = await _post_turn_event(runner)
-    state.end_session("target", "compression")
-    state.create_session(
+    state.sessions.end("target", "compression")
+    ensure_session(state,
         "compression-child", "telegram", parent_session_id="target", profile_name="default",
         chat_id="target", chat_type="private", session_key="agent:main:telegram:dm:target",
     )
@@ -258,8 +290,8 @@ async def test_loop_wake_rebinds_to_compression_child_after_rotation(state):
     assert manager.fire_tick()
     event_metadata = loop_wake_metadata("target", manager.state)
 
-    state.end_session("target", "compression")
-    state.create_session(
+    state.sessions.end("target", "compression")
+    ensure_session(state,
         "compression-child", "telegram", parent_session_id="target", profile_name="default",
         chat_id="target", chat_type="private", session_key="agent:main:telegram:dm:target",
     )
@@ -274,8 +306,8 @@ def _rotate_wake(state, kind, *, parent="target", child="compression-child",
     from hermes_cli.goals import migrate_goal_to_session
     from hermes_cli.loops import migrate_loop_to_session
 
-    state.end_session(parent, reason)
-    state.create_session(child, "telegram", parent_session_id=parent,
+    state.sessions.end(parent, reason)
+    ensure_session(state, child, "telegram", parent_session_id=parent,
                          model_config={marker: parent} if marker else None,
                          profile_name="default", chat_id="target", chat_type="private",
                          session_key="agent:main:telegram:dm:target")
@@ -436,7 +468,7 @@ async def test_compression_wake_rejects_noncontinuation_rebind(state, kind, boun
     child = _rotate_wake(state, kind, reason="session_reset" if boundary == "reset" else "compression",
                          marker=marker)
     if boundary == "unrelated":
-        state.create_session("resumed", "telegram")
+        ensure_session(state, "resumed", "telegram")
         child = "resumed"
     event.metadata.update(gateway_session_strict=True, gateway_session_id="target",
                           gateway_session_key=runner.target.session_key)
@@ -484,7 +516,7 @@ async def test_compression_wake_walks_only_bounded_continuation_edges(state, kin
         if boundary == "inherited":
             # Real compression copies model_config, so a marker for some older branch root
             # must not be confused with a fork from the immediate parent being walked.
-            state._execute_write(lambda conn, sid=parent: conn.execute(
+            raw_holder(state)._execute_write(lambda conn, sid=parent: conn.execute(
                 "UPDATE sessions SET model_config = ? WHERE id = ?",
                 ('{"_branched_from": "older-root"}', sid)))
     original = dict(event.metadata)
@@ -516,9 +548,9 @@ async def test_compression_loop_requires_same_readable_live_tick(state, change):
         manager._save()
         manager.fire_tick()
     elif change == "missing":
-        state._execute_write(lambda conn: conn.execute("DELETE FROM state_meta WHERE key = ?", (f"loop:{child}",)))
+        raw_holder(state)._execute_write(lambda conn: conn.execute("DELETE FROM state_meta WHERE key = ?", (f"loop:{child}",)))
     else:
-        state.set_meta(f"loop:{child}", "unreadable")
+        state.state_meta.set(f"loop:{child}", "unreadable")
     original = dict(event.metadata)
     assert not loop_wake_is_current(event.metadata, child)
     assert event.metadata == original
@@ -543,7 +575,7 @@ async def _execute_continuation(runner, state, tmp_path, event, path):
         from gateway.session import AsyncSessionStore, SessionStore
 
         store = SessionStore(tmp_path / "gateway-sessions", GatewayConfig())
-        store._db = state
+        store._db, store._persistence_beside = state, lambda pinned: pinned
         runner.session_store = store
         runner.async_session_store = AsyncSessionStore(store)
         runner._hmwa_resolve_session = MethodType(GatewayTurnMixin._hmwa_resolve_session, runner)
@@ -765,7 +797,8 @@ async def test_idle_continuation_cannot_enter_replacement_conversation(
 
     runner = _runner(state)
     store = SessionStore(tmp_path / "gateway-sessions", GatewayConfig())
-    store._db = state  # Documented pin: route rows and goals share the fixture's SessionDB.
+    # Documented pin: route rows and goals share the fixture's store handle.
+    store._db, store._persistence_beside = state, lambda pinned: pinned
     runner.session_store = store
     runner.async_session_store = AsyncSessionStore(store)
     runner._hmwa_resolve_session = MethodType(GatewayTurnMixin._hmwa_resolve_session, runner)
@@ -789,7 +822,7 @@ async def test_idle_continuation_cannot_enter_replacement_conversation(
         if route_change == "new":
             replacement = store.reset_session(entry.session_key)
         elif route_change == "resume":
-            state.create_session("resumed", source="telegram")
+            ensure_session(state, "resumed", source="telegram")
             replacement = store.switch_session(entry.session_key, "resumed")
         else:
             replacement = entry
@@ -1204,7 +1237,7 @@ async def test_admission_still_drops_wake_superseded_by_user_or_non_compression(
         elif change == "stop_child":
             LoopManager(child).clear()
         else:
-            state.create_session("stale-sibling", "telegram", parent_session_id="target",
+            ensure_session(state, "stale-sibling", "telegram", parent_session_id="target",
                                  profile_name="default", chat_id="target", chat_type="private",
                                  session_key="agent:main:telegram:dm:target")
     runner.adapter.handle_message = AsyncMock()

@@ -18,10 +18,13 @@ import pytest
 
 from gateway.session_context import scoped_current_session_id, set_session_vars, clear_session_vars
 from tests.waiting import async_wait_until
-from tools import delegate_tool, process_registry as processes
-from tools.process_registry_wait import completion_reaches_session
+import agent.subagents.spawn as delegate_tool
+from terminal_backends import process_registry as processes
+from terminal_backends.process_registry_wait import completion_reaches_session
 from tools.registry import registry as tools
 from tools.terminal_tool import terminal_tool  # imported to register the real terminal handler
+from tests.fixtures.storage_read import session_row
+from tests.fixtures.storage_seed import seed_session
 
 
 def _call(name, args, owner):
@@ -109,7 +112,7 @@ def test_handoff_survives_child_cleanup_and_transfers_completion(
     tmp_path, monkeypatch, handoff_runtime, notify, nested, consume,
 ):
     import gateway.run as gateway_run
-    from tools.process_registry import _checkpoint_path
+    from terminal_backends.process_registry import _checkpoint_path
 
     reg = handoff_runtime
     monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: None)
@@ -124,7 +127,7 @@ def test_handoff_survives_child_cleanup_and_transfers_completion(
     assert proc is not None
     assert child.closed and not proc.exited
     assert entry["handed_off_processes"][0]["session_id"] == proc.id
-    from tools.process_registry_notifications import _process_accounting_lines
+    from agent.completion_notices.rendering import _process_accounting_lines
     from gateway.run import _parse_session_key
     assert "Handed off to you:" in "\n".join(_process_accounting_lines(entry))
     parsed_route = _parse_session_key(proc.session_key)
@@ -141,7 +144,7 @@ def test_handoff_survives_child_cleanup_and_transfers_completion(
     assert len([w for w in reg.pending_watchers if w["session_id"] == proc.id]) == 1
 
     if nested:
-        from tools.delegate_tool import _register_subagent, _unregister_subagent
+        from agent.subagents.spawn import _register_subagent, _unregister_subagent
         grandparent = _Parent("grandparent-durable")
         parent._delegate_parent_ref = weakref.ref(grandparent)
         _register_subagent({"subagent_id": parent._current_task_id, "agent": parent})
@@ -201,8 +204,8 @@ async def test_gateway_watcher_follows_handoff_without_child_pin_or_duplicate(
     runner.adapters[Platform.TELEGRAM] = adapter
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="123", thread_id="42", chat_type="group", user_id="u")
     entry = runner.session_store.get_or_create_session(source)
-    db = runner.session_store._db_for_key(entry.session_key)
-    db.create_session("child-durable-session", source="subagent", parent_session_id=entry.session_id)
+    db = runner.session_store._persistence_for_key(entry.session_key)
+    seed_session(db, "child-durable-session", "subagent", parent_session_id=entry.session_id)
     parent = _Parent(entry.session_id)
     gate, command = _command(tmp_path)
     first_poll = threading.Event()
@@ -248,7 +251,7 @@ async def test_gateway_watcher_follows_handoff_without_child_pin_or_duplicate(
             assert event.metadata["gateway_session_key"] == entry.session_key
             assert "HANDOFF_RESULT" in event.text and "collect worker result" in event.text
             assert runner.session_store.lookup_by_session_key(entry.session_key).session_id == parent.session_id
-        assert db.get_session(child.session_id)["source"] == "subagent"
+        assert session_row(db, child.session_id)["source"] == "subagent"
         adapter.send.assert_not_awaited()
         if mode == "off" and not new_session:
             assert child.proc is not None
@@ -263,4 +266,4 @@ async def test_gateway_watcher_follows_handoff_without_child_pin_or_duplicate(
             if not watcher.done():
                 watcher.cancel()
         await asyncio.gather(*watchers, return_exceptions=True)
-        db.close()
+        runner.session_store.close_all_db_handles()  # the store's cached handle, db included

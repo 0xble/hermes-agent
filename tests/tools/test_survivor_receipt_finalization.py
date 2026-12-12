@@ -7,14 +7,14 @@ import time
 
 import pytest
 
-from tools.process_registry import ProcessRegistry
+from terminal_backends.process_registry import ProcessRegistry
 
 
 @pytest.mark.platforms("posix")
 def test_shutdown_fence_does_not_wait_for_survivor_receipt_writer(tmp_path, monkeypatch):
     """Receipt IO cannot block shutdown or publish an offer into the stopped gateway."""
-    from tools import process_registry as module
-    from tools import process_registry_results as receipts
+    from terminal_backends import process_registry as module
+    from terminal_backends import process_registry_results as receipts
 
     home = tmp_path / "home"
     monkeypatch.setattr(module, "get_hermes_home", lambda: home)
@@ -90,8 +90,8 @@ def test_shutdown_fence_does_not_wait_for_survivor_receipt_writer(tmp_path, monk
 
 @pytest.mark.platforms("posix")
 def test_bounded_shutdown_cuts_only_ordinary_jobs_and_preserves_survivor_result(tmp_path, monkeypatch):
-    from tools import process_registry as module
-    from tools import process_registry_results as receipts
+    from terminal_backends import process_registry as module
+    from terminal_backends import process_registry_results as receipts
 
     home = tmp_path / "home"
     monkeypatch.setattr(module, "get_hermes_home", lambda: home)

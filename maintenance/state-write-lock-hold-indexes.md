@@ -80,13 +80,14 @@ work removed. Live latency also depends on storage and process scheduling.
 
 `hermes_state_keys.py`, `hermes_state_common.py`, `hermes_state_local.py`, `hermes_state_mutation_retirement.py`,
 `gateway/session_ingress_media.py`, `hermes_state.py`, `hermes_state_sessions.py`,
-`hermes_state_worker_context.py`, `hermes_state_worker_lifecycle.py`, `gateway/run.py`,
-`tests/hermes_state/test_lock_hold_indexes.py`, and `tests/gateway/test_spillover_sweep_housekeeping.py`.
+`persistence/sqlite/workers/_context.py`, `persistence/sqlite/conversation/_store/worker_lifecycle.py`,
+`gateway/run.py`, `tests/persistence_sqlite/core/test_lock_hold_indexes.py`, and
+`tests/gateway/test_spillover_sweep_housekeeping.py`.
 
 ## Verification
 
-**Contract tests:** `tests/hermes_state/test_lock_hold_indexes.py`,
-  `tests/hermes_state/test_local_lineage_cache.py`, and
+**Contract tests:** `tests/persistence_sqlite/core/test_lock_hold_indexes.py`,
+  `tests/persistence_sqlite/conversation/test_local_lineage_cache.py`, and
   `tests/gateway/test_spillover_sweep_housekeeping.py`.
 
 The tests record SQL and bound parameters at the production function boundary,

@@ -5,10 +5,10 @@ import time
 
 import pytest
 
-from tools import async_delegation as ad
+import agent.subagents.background as ad
 from tools import async_delegation_completion as execution_checkpoints
 from tools import delegation_resume as dr
-from tools.delegate_tool_registry import _handle_control_action
+from agent.subagents.registry import _handle_control_action
 
 
 class Parent:
@@ -18,6 +18,7 @@ class Parent:
 
 @pytest.fixture(autouse=True)
 def ledger(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
 
 
@@ -198,7 +199,7 @@ def test_restart_runner_crash_resumes_only_children_unfinished_by_checkpoint(mon
     import queue
     import threading
 
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     ad._reset_for_tests()
     monkeypatch.setattr(process_registry, "completion_queue", queue.Queue())

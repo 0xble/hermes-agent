@@ -93,7 +93,7 @@ def test_barrier_that_still_holds_yields_no_prompt(hermes_home, monkeypatch):
 
 def test_live_async_delegation_keeps_goal_wait(hermes_home, monkeypatch):
     """An in-flight async delegation is not an untracked process and must not lift its goal wait."""
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     delegation_id = "deleg_live0000"
     record = {"delegation_id": delegation_id, "status": "running"}
@@ -124,7 +124,7 @@ def test_live_async_delegation_keeps_goal_wait(hermes_home, monkeypatch):
 
 def test_restart_recovered_pending_async_completion_keeps_goal_wait(hermes_home, monkeypatch):
     """A durable completion still blocks after restart, when the in-memory delegation roster is empty."""
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     delegation_id = "deleg_restart_pending"
     monkeypatch.setattr(
@@ -145,7 +145,7 @@ def test_restart_recovered_pending_async_completion_keeps_goal_wait(hermes_home,
 
 def test_terminal_async_delegation_without_pending_completion_lifts_goal_wait(hermes_home, monkeypatch):
     """A delivered terminal delegation must not leave the goal parked forever."""
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     delegation_id = "deleg_terminal_delivered"
     monkeypatch.setattr(
@@ -178,7 +178,7 @@ def test_elapsed_timed_wait_lifts_without_a_note(hermes_home):
 def test_fresh_notify_completion_defers_to_its_own_turn(hermes_home, monkeypatch):
     """A process that exited normally in THIS gateway still has its completion notice queued; the idle
     wake must not race a duplicate continuation ahead of it."""
-    from tools.process_registry import ProcessSession, process_registry
+    from terminal_backends.process_registry import ProcessSession, process_registry
 
     proc = "proc_fresh000000"
     finished = ProcessSession(id=proc, command="completed fixture", exited=True, exit_code=0,
@@ -300,10 +300,10 @@ def test_legacy_session_wait_without_liveness_uses_automatic_floor(hermes_home, 
 
     db = goals._get_session_db()
     assert db is not None
-    raw = db.get_meta(goals._meta_key("s-legacy-floor"))
+    raw = db.state_meta.get(goals._meta_key("s-legacy-floor"))
     payload = json.loads(raw)
     payload.pop("waiting_on_session_live_at_park", None)
-    db.set_meta(goals._meta_key("s-legacy-floor"), json.dumps(payload))
+    db.state_meta.set(goals._meta_key("s-legacy-floor"), json.dumps(payload))
     reloaded = goals.GoalManager("s-legacy-floor")
 
     assert reloaded.state is not None and reloaded.state.waiting_on_session_live_at_park is None
@@ -379,19 +379,20 @@ def test_competing_writer_cannot_land_inside_the_clear(hermes_home, monkeypatch)
 
 def test_clear_is_one_write_transaction(hermes_home):
     mgr = _park_on_session("s-txn", "proc_txn00000000")
-    db = goals._get_session_db()
+    from tests.fixtures.storage_holder import raw_holder
+    holder = raw_holder(goals._get_session_db())
     calls = []
-    real = db._execute_write
+    real = holder._execute_write
 
     def spy(fn, *a, **k):
         calls.append(fn)
         return real(fn, *a, **k)
 
-    db._execute_write = spy
+    holder._execute_write = spy
     try:
         assert mgr.clear_lifted_wait(mgr.state.waiting_since) is True
     finally:
-        db._execute_write = real
+        del holder._execute_write
     assert len(calls) == 1
     assert goals.load_goal("s-txn").waiting_on_session is None
 

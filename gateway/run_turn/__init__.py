@@ -6,7 +6,6 @@ are imported lazily inside method bodies (import cycle) so ``patch("gateway.run.
 from __future__ import annotations
 
 # Imports are intentionally retained as compatibility exports for methods split into sibling mixins.
-# ruff: noqa: F401
 from pm import install_hint
 import logging
 from typing import TYPE_CHECKING
@@ -1054,10 +1053,12 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
         For non-editing adapters ``on_missing_cursor="fallback"`` streams with an empty cursor;
         ``"raise"`` raises ``RuntimeError`` so the caller skips streaming entirely."""
         from gateway.stream_consumer import StreamConsumerConfig
-        _pause_typing_before_finalize = None
+        pause_typing_before_finalize = None
         if source.platform == Platform.TELEGRAM and hasattr(adapter, "pause_typing_for_chat"):
-            def _pause_typing_before_finalize(_adapter=adapter, _chat_id=source.chat_id) -> None:
+            def pause_typing(_adapter=adapter, _chat_id=source.chat_id) -> None:
                 call_typing_with_metadata(_adapter.pause_typing_for_chat, _chat_id, metadata=self._thread_metadata_for_source(source))
+
+            pause_typing_before_finalize = pause_typing
         # Non-editing platforms (QQ, WeChat) skip streaming — the partial first message could never
         # be updated — unless they have a native-streaming transport (WeCom msgtype "stream").
         _adapter_supports_edit = getattr(adapter, "SUPPORTS_MESSAGE_EDITING", True)
@@ -1083,7 +1084,7 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
             chat_type=getattr(source, "chat_type", "") or "",
             strip_trailing_silence_markers=(source.platform != Platform.WEBHOOK),
         )
-        return _consumer_cfg, _pause_typing_before_finalize
+        return _consumer_cfg, pause_typing_before_finalize
 
     def _run_still_current_fn(self, session_key: Optional[str], run_generation: Optional[int]) -> Callable[[], bool]:
         """Predicate: does this run's generation still own ``session_key``? (always True when untracked)."""

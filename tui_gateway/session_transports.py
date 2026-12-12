@@ -1,6 +1,11 @@
 """Additive transport membership for shared live sessions."""
 from __future__ import annotations
 
+if False:
+    from .server import (
+        Transport,
+    )
+
 import threading
 from tui_gateway.method_ctx import bind_module
 

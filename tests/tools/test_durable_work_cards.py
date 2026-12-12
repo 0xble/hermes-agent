@@ -1,6 +1,6 @@
 """Durable work routes to Kanban cards in model-facing tool guidance (fork patch ``durable-work-cards``)."""
 
-from tools.delegate_tool import _build_top_level_description
+from tools.delegate_task_tool import _build_top_level_description
 from tools.kanban_tools_schemas import KANBAN_CREATE_SCHEMA
 
 
@@ -40,7 +40,7 @@ def test_kanban_create_guidance_invites_any_session_to_start_durable_work():
 def test_tool_pin_is_keyed_by_the_running_commit(monkeypatch):
     """A deploy of new code must re-derive pinned tool definitions, so guidance changes reach live sessions."""
     import hermes_cli.version_info as version_info
-    from tools import mcp_tool_agent
+    import agent.tool_snapshot as mcp_tool_agent
 
     monkeypatch.setattr(version_info, "get_code_identity", lambda refresh=False: {"sha": "a" * 40, "version": "0.0.0"})
     assert mcp_tool_agent.tool_pin_version() == "a" * 40

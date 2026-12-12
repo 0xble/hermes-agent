@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import json
 import logging
 import math
 import re
@@ -17,10 +18,26 @@ import sqlite3
 import time
 from typing import Any, Optional, Sequence
 
+from hermes_time import get_timezone
+
 logger = logging.getLogger(__name__)
 
-# Mirrors the keeper watchdog's UNTIL_RE so legacy reason markers keep parsing.
-_SCHEDULED_UNTIL_RE = re.compile(r"SCHEDULED_UNTIL=([0-9T:+.\-Z]+)")
+# The marker grammar ``kanban_schedule`` documents. Explicit rather than
+# permissive: a near-miss spelling must never turn a timed park into one nobody
+# wakes, and a stated time must never be cut down to its date (that would wake
+# the card hours early).
+_MARKER_TOKEN_RE = re.compile(r"SCHEDULED_UNTIL")
+_MARKER_SEP_RE = re.compile(r"\s*[=:]\s*")
+_MARKER_INSTANT_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}"                                # date
+    r"(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:[.,]\d{1,6})?"     # optional time
+    r"(?:Z|z|[+-]\d{2}:?\d{2})?)?"                      # optional offset
+)
+# What may follow the instant without changing it (``... - <why>``, quotes).
+_MARKER_UNREAD_RE = re.compile(r"[.,:]?\d|:|[Tt]\d")
+_MARKER_TAIL_PUNCT = ",;)]}>.\"'`"
+_MARKER_LEAD_PUNCT = "`'\"([<{"
+
 
 # Rate-limit park (``park_rate_limited``): backoff when no shared cooldown record names a
 # route of the card's chain. The base is the respawn guard's cooldown window
@@ -33,18 +50,61 @@ _RATE_LIMIT_STREAK_SCAN_LIMIT = 64
 
 
 def parse_until_iso(text: str) -> Optional[int]:
-    """ISO8601 instant -> epoch seconds; a naive stamp is machine-local.
-    ``None`` on any parse failure (callers decide whether that is an error)."""
+    """ISO8601 instant -> epoch seconds. A naive stamp is read in the configured
+    Hermes timezone (the zone workers see times in and cron schedules by), or
+    server-local when none is set. ``None`` on any parse failure (callers
+    decide whether that is an error)."""
     try:
-        return int(datetime.datetime.fromisoformat(text).timestamp())
-    except ValueError:
+        stamp = datetime.datetime.fromisoformat(text)
+        if stamp.tzinfo is None and (zone := get_timezone()) is not None:
+            stamp = stamp.replace(tzinfo=zone)
+        return int(stamp.timestamp())
+    except (ValueError, OverflowError, OSError):
         return None
+
+
+def _marker_token(value: str) -> str:
+    return re.split(r"[\s,;]", value.strip(), maxsplit=1)[0].strip("`'\"()[]<>")
+
+
+def parse_scheduled_marker(text: Optional[str]) -> tuple[Optional[str], Optional[int]]:
+    """``(raw, epoch)`` from a ``SCHEDULED_UNTIL=<ISO8601>`` marker in ``text``.
+
+    ``(None, None)``: no marker. ``(raw, None)``: a marker that cannot be read
+    with confidence (bad separator, unparseable instant, or a time that was
+    stated but not read, e.g. ``2026-10-20 9:20``). Trailing prose is ignored;
+    a date-only value means local midnight.
+    """
+    text = text or ""
+    token = _MARKER_TOKEN_RE.search(text)
+    if token is None:
+        return None, None
+    rest = text[token.end():]
+    sep = _MARKER_SEP_RE.match(rest)
+    if sep is None:
+        return _marker_token(rest), None
+    value = rest[sep.end():].lstrip(_MARKER_LEAD_PUNCT)
+    instant = _MARKER_INSTANT_RE.match(value)
+    if instant is None:
+        return _marker_token(value), None
+    tail = value[instant.end():]
+    if tail and not tail[0].isspace() and tail[0] not in _MARKER_TAIL_PUNCT:
+        return _marker_token(value), None
+    after = tail.lstrip()
+    # More instant after the match (``9:20`` after a date, ``T14:20``, a 7th
+    # fraction digit) means it was not read in full; prose after it is fine.
+    if _MARKER_UNREAD_RE.match(after):
+        return _marker_token(value), None
+    raw = instant.group(0)
+    stamp = raw.replace(",", ".")
+    return raw, parse_until_iso(stamp[:-1] + "+00:00" if stamp[-1] in "Zz" else stamp)
 
 
 def resolve_deadline(reason: Optional[str], until: Optional[str]) -> Optional[int]:
     """Park deadline: explicit ``until`` beats a ``SCHEDULED_UNTIL=<ISO8601>``
-    marker in ``reason``. A non-blank ``until`` that does not parse raises
-    ``ValueError`` (caller error); a garbage marker degrades to no timer."""
+    marker in ``reason``. A non-blank ``until`` or a marker that does not parse
+    raises ``ValueError`` before any write, so a park the caller meant to be
+    timed never silently becomes one only ``unblock`` can end."""
     until = (until or "").strip()
     if until:
         deadline = parse_until_iso(until)
@@ -52,8 +112,34 @@ def resolve_deadline(reason: Optional[str], until: Optional[str]) -> Optional[in
             raise ValueError(
                 f"unparseable until {until!r}: expected ISO8601, e.g. 2026-10-14T09:30:00+03:00")
         return deadline
-    match = _SCHEDULED_UNTIL_RE.search(reason or "")
-    return parse_until_iso(match.group(1)) if match else None
+    raw, deadline = parse_scheduled_marker(reason)
+    if raw is not None and deadline is None:
+        raise ValueError(
+            f"unreadable SCHEDULED_UNTIL marker {raw!r}: expected "
+            "SCHEDULED_UNTIL=<ISO8601>, e.g. SCHEDULED_UNTIL=2026-10-14T09:30:00+03:00")
+    return deadline
+
+
+def backfill_scheduled_deadlines(conn: sqlite3.Connection) -> None:
+    """Arm the timer of parks made before ``scheduled_until`` existed, from the
+    marker in the reason of the event that parked them (the contract the
+    ``kanban_schedule`` tool has always told workers to write). Run once, when
+    the column is first added; unreadable markers stay event-parks."""
+    rows = conn.execute(
+        # rowid, not id: a drifted legacy board still has TEXT event ids here
+        # (rebuilt later in the migration), where MAX(id) ranks e-9 over e-10.
+        "SELECT t.id, e.payload FROM tasks t JOIN task_events e ON e.rowid = ("
+        "  SELECT MAX(rowid) FROM task_events WHERE task_id = t.id AND kind = 'scheduled')"
+        " WHERE t.status = 'scheduled' AND t.scheduled_until IS NULL"
+    ).fetchall()
+    for task_id, payload in rows:
+        try:
+            reason = (json.loads(payload or "{}") or {}).get("reason")
+        except (ValueError, AttributeError):
+            continue
+        _raw, deadline = parse_scheduled_marker(reason if isinstance(reason, str) else None)
+        if deadline is not None:
+            conn.execute("UPDATE tasks SET scheduled_until = ? WHERE id = ?", (deadline, task_id))
 
 
 # Parentless ``dependency`` wait (``block_task``): a worker waiting on its own PR, CI, review
@@ -149,7 +235,8 @@ def schedule_task(
     ``SCHEDULED_UNTIL=<ISO8601>`` marker in ``reason``; with one, the dispatcher
     tick (``recompute_ready``) wakes the park once it passes. Without one,
     ``unblock_task`` is the only exit. Raises ``ValueError`` for a non-blank
-    ``until`` that does not parse; a garbage marker just parks without a timer."""
+    ``until`` or a ``SCHEDULED_UNTIL`` marker that does not parse, before any
+    write, so the caller learns its park would have had no timer."""
     from hermes_cli import kanban_db as _kb
 
     deadline = resolve_deadline(reason, until)

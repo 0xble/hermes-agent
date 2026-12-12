@@ -50,7 +50,7 @@ def test_pin_carry_keeps_react_only_for_the_capability_gate(monkeypatch):
     """A pinned react survives restore when only adapter capability removed it, never when config,
     or the desktop opt-in, disabled it."""
     import gateway.platform_registry as platforms
-    from tools.mcp_tool_agent import _config_permitted_names
+    from agent.tool_snapshot import _config_permitted_names
 
     registry = PlatformRegistry()
     _register(registry, "unsupported", _UnsupportedAdapter)

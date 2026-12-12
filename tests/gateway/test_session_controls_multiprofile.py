@@ -6,21 +6,22 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from tests.fixtures.storage_seed import ensure_session
 
 
 @pytest.fixture
 def two_homes(tmp_path, monkeypatch):
     from hermes_cli import goals
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-    from hermes_state_registry import acquire, release_or_close
+    from persistence_assembly import open_persistence, profile_scope
 
     default_home, secondary_home = tmp_path / "default", tmp_path / "secondary"
     dbs = {}
     for name, home in (("default", default_home), ("secondary", secondary_home)):
         home.mkdir()
-        db = acquire(home / "state.db")
+        db = open_persistence(profile_scope(home=home))
         for sid in ("requester", "target"):
-            db.create_session(sid, "telegram", profile_name=name, chat_id=f"{name}-{sid}",
+            ensure_session(db, sid, "telegram", profile_name=name, chat_id=f"{name}-{sid}",
                               chat_type="private", session_key=f"agent:{name}:telegram:dm:{sid}")
         dbs[name] = (home, db)
     monkeypatch.setenv("HERMES_HOME", str(default_home))
@@ -39,7 +40,7 @@ def two_homes(tmp_path, monkeypatch):
     yield dbs, scope
     goals._DB_CACHE.clear()
     for _name, (_home, db) in dbs.items():
-        release_or_close(db)
+        db.close()
 
 
 @contextlib.asynccontextmanager

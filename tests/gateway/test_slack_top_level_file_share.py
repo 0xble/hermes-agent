@@ -199,9 +199,9 @@ class _StreamingClient:
 async def test_unknown_size_stream_aborts_at_inbound_limit(adapter, monkeypatch):
     monkeypatch.setattr(_slack_mod, "_SLACK_INBOUND_DOCUMENT_MAX_BYTES", 8)
     with patch(
-        "tools.url_safety.is_safe_url", return_value=True
+        "utils.url_safety.is_safe_url", return_value=True
     ), patch(
-        "tools.url_safety.create_ssrf_safe_async_client", return_value=_StreamingClient()
+        "utils.url_safety.create_ssrf_safe_async_client", return_value=_StreamingClient()
     ), patch.object(adapter, "_is_slack_cdn_url", return_value=True):
         with pytest.raises(_slack_mod._SlackInboundFileTooLarge):
             await adapter._download_slack_file_bytes(

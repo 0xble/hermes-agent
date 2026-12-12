@@ -39,7 +39,7 @@ def open_db(
     three. Only the transient ``database is locked`` from that pragma is retried (``wal_lock_retries``):
     a first opener initializing a shared DB can make it ignore the busy timeout, notably on Windows.
     """
-    from hermes_state_wal import apply_wal_with_fallback
+    from sqlite_support import apply_wal_with_fallback
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -88,7 +88,8 @@ def open_shared_state_db(
     from hermes_constants import mkdir_under_hermes_home
     from hermes_state import (
         _connect_tracked_db, _secure_state_db_files,
-        has_invalid_sqlite_header_preopen, quarantine_cross_process_lock,
+        _has_invalid_sqlite_header_preopen as has_invalid_sqlite_header_preopen,
+        _quarantine_cross_process_lock as quarantine_cross_process_lock,
     )
 
     from hermes_state_repair import preflight_db_writability

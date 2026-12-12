@@ -135,7 +135,7 @@ async def test_pending_voice_interrupt_reuses_transcript_and_echo():
     )
 
     with patch(
-        "tools.transcription_tools.transcribe_audio",
+        "speech.transcription.transcriber.transcribe_audio",
         return_value={"success": True, "transcript": "hello once", "provider": "mock"},
     ) as mock_transcribe:
         interrupt_text, interrupt_transcripts = await runner._transcribe_pending_audio_event_once(
@@ -206,7 +206,7 @@ async def test_monitor_to_drain_transcribes_and_echoes_pending_voice_once(
         patch("gateway.run._hermes_home", tmp_path),
         patch("gateway.run._resolve_runtime_agent_kwargs", return_value={"api_key": "fake"}),
         patch(
-            "tools.transcription_tools.transcribe_audio",
+            "speech.transcription.transcriber.transcribe_audio",
             return_value={"success": True, "transcript": "hello once", "provider": "mock"},
         ) as mock_transcribe,
     ):
@@ -251,7 +251,7 @@ async def test_queued_voice_transcribes_immediately_and_drain_reuses_it():
         return {"success": True, "transcript": "queued hello", "provider": "mock"}
 
     with (
-        patch("tools.transcription_tools.transcribe_audio", side_effect=_transcribe) as mock_transcribe,
+        patch("speech.transcription.transcriber.transcribe_audio", side_effect=_transcribe) as mock_transcribe,
         patch.object(runner, "_BUSY_QUEUE_MAX_PENDING", 1),
     ):
         assert runner._queue_or_replace_pending_event(session_key, event) is True
@@ -300,7 +300,7 @@ async def test_text_merged_during_inflight_stt_is_not_lost():
         assert release_stt.wait(timeout=3)
         return {"success": True, "transcript": "spoken part", "provider": "mock"}
 
-    with patch("tools.transcription_tools.transcribe_audio", side_effect=_transcribe):
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=_transcribe):
         runner._queue_or_replace_pending_event(session_key, event)
         assert await asyncio.to_thread(stt_started.wait, 3)
         merge_pending_message_event(
@@ -326,7 +326,7 @@ async def test_fifo_voice_from_queue_command_prefetches_before_drain():
         text="/queue", message_type=MessageType.VOICE, source=source,
         media_urls=["/tmp/explicit-queue.ogg"], media_types=["audio/ogg"],
     )
-    with patch("tools.transcription_tools.transcribe_audio", return_value={
+    with patch("speech.transcription.transcriber.transcribe_audio", return_value={
         "success": True, "transcript": "explicit queue", "provider": "mock",
     }) as transcribe:
         reply = await runner._busy_queue_command(event, "telegram:dm:12345", source)
@@ -363,7 +363,7 @@ async def test_queued_voices_limit_provider_concurrency():
         text="", message_type=MessageType.VOICE, source=source,
         media_urls=[f"/tmp/queued-{i}.ogg"], media_types=["audio/ogg"],
     ) for i in range(8)]
-    with patch("tools.transcription_tools.transcribe_audio", side_effect=transcribe):
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe):
         try:
             for event in events:
                 runner._queue_or_replace_pending_event("telegram:dm:12345", event)
@@ -394,7 +394,7 @@ async def test_cancelled_prefetch_retains_result_without_second_stt():
         assert release.wait(5)
         return {"success": True, "transcript": "retained", "provider": "mock"}
 
-    with patch("tools.transcription_tools.transcribe_audio", side_effect=transcribe) as mock_stt:
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe) as mock_stt:
         runner._queue_or_replace_pending_event("telegram:dm:12345", event)
         assert await asyncio.to_thread(started.wait, 3)
         inner = event._gateway_pending_stt_task
@@ -430,7 +430,7 @@ async def test_shutdown_cancels_both_prefetch_and_inner_stt():
         assert release.wait(5)
         return {"success": True, "transcript": "too late"}
 
-    with patch("tools.transcription_tools.transcribe_audio", side_effect=transcribe):
+    with patch("speech.transcription.transcriber.transcribe_audio", side_effect=transcribe):
         runner._queue_or_replace_pending_event("telegram:dm:12345", event)
         assert await asyncio.to_thread(started.wait, 3)
         inner = event._gateway_pending_stt_task
@@ -456,8 +456,8 @@ async def test_failed_queued_voice_has_visible_note_without_fake_transcript():
         media_urls=["/tmp/failed-voice.ogg"], media_types=["audio/ogg"],
     )
     with (
-        patch("tools.transcription_tools.transcribe_audio", return_value={"success": False, "error": "provider down"}),
-        patch("tools.transcription_tools.transcribe_audio_local_fallback", return_value={"success": False, "error": "unavailable"}),
+        patch("speech.transcription.transcriber.transcribe_audio", return_value={"success": False, "error": "provider down"}),
+        patch("speech.transcription.transcriber.transcribe_audio_local_fallback", return_value={"success": False, "error": "unavailable"}),
     ):
         runner._queue_or_replace_pending_event("telegram:dm:12345", event)
         await event._gateway_pending_stt_prefetch

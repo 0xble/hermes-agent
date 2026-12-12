@@ -14,8 +14,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from tools.interpreter_shutdown import interpreter_shutting_down
-from tools.mcp_tool import MCPServerTask
+from agent.interpreter_shutdown import interpreter_shutting_down
+from tools.mcp.connection import MCPServerTask
 from tools.mcp_tool_server_run import _RetryBudget
 
 
@@ -32,8 +32,8 @@ import sys
 import threading
 sys.path.insert(0, sys.argv[1])
 os.environ["HERMES_HOME"] = sys.argv[2]
-from tools.interpreter_shutdown import interpreter_shutting_down
-from tools.mcp_tool import MCPServerTask
+from agent.interpreter_shutdown import interpreter_shutting_down
+from tools.mcp.connection import MCPServerTask
 from tools.mcp_tool_server_run import _RetryBudget
 
 loop = asyncio.new_event_loop()
@@ -91,7 +91,7 @@ def test_live_local_executor_shutdown_still_retries_and_warns(caplog):
     server._park_and_rearm = AsyncMock(return_value=False)
 
     async def drive():
-        with caplog.at_level(logging.WARNING, logger="tools.mcp_tool"):
+        with caplog.at_level(logging.WARNING, logger="tools.mcp.connection"):
             for _ in range(5):
                 assert await server._on_transport_error(error.value, _RetryBudget()) is True
             assert await server._on_transport_error(error.value, _RetryBudget()) is False
@@ -110,7 +110,7 @@ def test_known_finalization_exits_both_connect_ladders(ever_connected, monkeypat
     server._ever_connected = ever_connected
     server._backoff_sleep = AsyncMock()
     monkeypatch.setattr(sys, "is_finalizing", lambda: True)
-    with caplog.at_level(logging.DEBUG, logger="tools.mcp_tool"):
+    with caplog.at_level(logging.DEBUG, logger="tools.mcp.connection"):
         keep_running = asyncio.run(server._on_transport_error(ConnectionError("closed"), _RetryBudget()))
     assert keep_running is False
     server._backoff_sleep.assert_not_awaited()

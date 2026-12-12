@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from tools import async_delegation as ad
+from agent.subagents import background as ad
 from tools import delegation_resume as dr
 
 
@@ -15,7 +15,7 @@ def _home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
     ad._reset_for_tests()
-    monkeypatch.setattr("tools.delegate_tool_auto_resume.enabled", lambda: True)
+    monkeypatch.setattr("agent.subagents.auto_resume.enabled", lambda: True)
     yield
     ad._reset_for_tests()
 
@@ -67,7 +67,7 @@ def test_a_lapsed_promise_is_still_owned_by_the_scheduler(is_batch):
 
 
 def test_auto_resume_turned_off_after_the_stop_is_still_owned_by_the_scheduler():
-    import tools.delegate_tool_auto_resume as ar
+    import agent.subagents.auto_resume as ar
     now = _failed_unit("deleg_off", _timeout(auto_resume=PROMISE), is_batch=False)
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(ar, "enabled", lambda: False)  # the next tick gives up with its one report

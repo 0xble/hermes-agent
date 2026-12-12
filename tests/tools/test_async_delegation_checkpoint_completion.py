@@ -11,9 +11,9 @@ from typing import Any
 
 import pytest
 
-from tools import async_delegation as ad
+import agent.subagents.background as ad
 from tools import async_delegation_completion as execution_checkpoints
-from tools.process_registry import process_registry
+from terminal_backends.process_registry import process_registry
 
 
 @pytest.fixture(autouse=True)
@@ -149,7 +149,7 @@ def test_terminal_ownership_reconciles_late_checkpoints(monkeypatch, path, compl
     first = {"task_index": 4, "status": "completed", "summary": "first checkpoint"}
     late = {"task_index": 9, "status": "success", "summary": "late checkpoint"}
     if path == "budgeted_primary":
-        from tools import delegate_tool_config
+        import agent.subagents.config as delegate_tool_config
         monkeypatch.setattr(delegate_tool_config, "_load_config", lambda: {"max_summary_chars": 64})
         late["summary"] *= 1000
     execution_checkpoints.record_unit_child(did, first)
@@ -210,7 +210,8 @@ def test_terminal_ownership_reconciles_late_checkpoints(monkeypatch, path, compl
 @pytest.mark.parametrize("schema_retry", [False, True])
 def test_finished_child_checkpoint_survives_aggregate_crash(monkeypatch, schema_retry):
     from types import SimpleNamespace
-    from tools import delegate_tool, delegate_tool_dispatch as dispatch
+    import agent.subagents.spawn as delegate_tool
+    import agent.subagents.batch as dispatch
 
     did = "deleg_finished_child_checkpoint"
     sid = "child-finished-before-aggregate-crash"
@@ -469,7 +470,8 @@ def test_unit_execution_checkpoint_waits_for_real_stop_hook_completion(monkeypat
     from types import SimpleNamespace
     from hermes_cli import plugins
     from tools import async_delegation_completion as execution
-    from tools import delegate_tool, delegate_tool_dispatch as dispatch
+    import agent.subagents.spawn as delegate_tool
+    import agent.subagents.batch as dispatch
 
     did = "deleg_unit_checkpoint_after_hook"
     sid = "child-finished-before-stop-hook"

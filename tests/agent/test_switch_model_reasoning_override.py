@@ -168,7 +168,7 @@ class TestSwitchModelReasoningOverride:
         assert agent.reasoning_config == xhigh
         assert agent.reasoning_override == xhigh
 
-        from tools.delegate_tool_config import explicit_parent_reasoning
+        from agent.subagents.config import explicit_parent_reasoning
         assert explicit_parent_reasoning(agent) == xhigh
 
 

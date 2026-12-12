@@ -5,8 +5,21 @@ import pytest
 
 from gateway.session_contract import SessionRef
 from gateway.session_automation_retry import retry_state
-from hermes_state_runtime import list_session_admissions
+from gateway.session_authority import admission_row
+from gateway.session_persistence import authority_persistence
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401  (closing fixture)
 from tests.gateway.test_automation_notification_category import _native_owner
+
+
+def list_session_admissions(authority, *, session_id, pending_only=True):
+    """The session's admission rows, as the authority's store lists them."""
+    return [admission_row(row) for row in authority_persistence(authority).admissions.list(
+        session_id=session_id, pending_only=pending_only)]
+
+
+def get_session_admission(authority, *, admission_id):
+    """The admission row *admission_id* names, as the authority's store reads it, or None."""
+    return admission_row(authority_persistence(authority).admissions.get(admission_id=admission_id))
 
 
 @pytest.mark.asyncio
@@ -48,11 +61,13 @@ async def test_refuse_runtime_once_then_recover_one_durable_delivery(tmp_path, m
                    delegation_id='deleg-result', session_key=metadata['gateway_session_key'],
                    parent_session_id=metadata['gateway_session_id'])
         assert await runner._inject_watch_notification('completed work', evt) is True
-        row = list_session_admissions(authority.db, session_id=ref.session_id)[0]
+        row = list_session_admissions(authority, session_id=ref.session_id)[0]
         from gateway.session_envelope import restore_native
         expected_text = restore_native(row['payload'], runner).text
         clock = SimpleNamespace(now=1000.0)
         monkeypatch.setattr(retry, 'time', SimpleNamespace(time=lambda: clock.now))
+        # The store stamps the backoff deadline inside its own write.
+        monkeypatch.setattr('persistence.sqlite.authority._automation_retry.time', SimpleNamespace(time=lambda: clock.now))
         monkeypatch.setattr('gateway.run._gateway_config_home', lambda: tmp_path)
         attempts = []
 
@@ -78,24 +93,24 @@ async def test_refuse_runtime_once_then_recover_one_durable_delivery(tmp_path, m
         assert first['status'] == 'started'
         assert attempts == []  # Claiming never resolves a model or reads provider credentials.
         assert await authority._execute_claimed(ref, authority.sessions[ref.session_id], first) == (None, 'deferred')
-        pending = list_session_admissions(authority.db, session_id=ref.session_id)
+        pending = list_session_admissions(authority, session_id=ref.session_id)
         assert len(pending) == 1 and pending[0]['status'] == 'queued'
-        assert retry_state(authority.db, row['admission_id']) == {'attempt': 1, 'due_at': 1010.0}
+        assert retry_state(authority.persistence, row['admission_id']) == {'attempt': 1, 'due_at': 1010.0}
         assert seen == []
 
         # Recreate the authority and epoch from the store, as startup does. A queued input is
         # not an unknown/started turn and must survive recovery with the same retry deadline.
-        from hermes_state import SessionDB
         from tests.fakes.runtime_owner import initialize_session_authority
         from gateway.session_route_recovery import restore_routed_session
-        authority.db.close()
-        db = SessionDB(tmp_path / 'state.db')
+        from persistence_assembly import close_stores_under
+        close_stores_under(tmp_path)  # the recovered owner reads a cold store, not the live handle's cache
+        db = storage_handle(tmp_path)
         authority = await initialize_session_authority(runner, profile_id=ref.profile_id,
-            instance_id='recovered-owner', db=db)
+            instance_id='recovered-owner', persistence=db)
         monkeypatch.setattr(authority, '_schedule', lambda *_args: None)
         assert restore_routed_session(authority, ref.session_id) is not None
         assert retry_state(db, row['admission_id'])['due_at'] == 1010.0
-        assert list_session_admissions(db, session_id=ref.session_id)[0]['status'] == 'queued'
+        assert list_session_admissions(authority, session_id=ref.session_id)[0]['status'] == 'queued'
         clock.now = 1009.0
         assert (await authority._claim_next(ref, authority.sessions[ref.session_id]))[0] == 'automation_wait'
         assert attempts == ([1000.0] if refusal != 'claimed' else [])
@@ -105,14 +120,14 @@ async def test_refuse_runtime_once_then_recover_one_durable_delivery(tmp_path, m
         await authority._drain(ref)
         assert seen == [expected_text]
         assert attempts == ([1000.0, 1010.0] if refusal != 'claimed' else [1010.0])
-        assert list_session_admissions(authority.db, session_id=ref.session_id) == []
-        assert retry_state(authority.db, row['admission_id']) == {}
+        assert list_session_admissions(authority, session_id=ref.session_id) == []
+        assert retry_state(authority.persistence, row['admission_id']) == {}
         # The same producer result remains an ACK, not another turn, after recovery.
         assert await runner._inject_watch_notification('completed work', dict(evt)) is True
         await authority._drain(ref)
         assert seen == [expected_text]
     finally:
-        authority.db.close()
+        authority.runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -139,6 +154,8 @@ async def test_only_proven_refusals_delay_the_fifo_with_bounded_backoff(tmp_path
     monkeypatch.setattr(runner, '_handle_message', execute)
     monkeypatch.setattr(runner, '_resolve_session_agent_runtime', no_admission_probe)
     monkeypatch.setattr(retry, 'time', SimpleNamespace(time=lambda: clock.now))
+    # The store stamps the backoff deadline inside its own write.
+    monkeypatch.setattr('persistence.sqlite.authority._automation_retry.time', SimpleNamespace(time=lambda: clock.now))
     try:
         await authority._drain(ref)
         seen.clear()
@@ -148,22 +165,22 @@ async def test_only_proven_refusals_delay_the_fifo_with_bounded_backoff(tmp_path
                 session_key=metadata['gateway_session_key'], parent_session_id=ref.session_id))
 
         assert await inject('blocked result') is True
-        identity = list_session_admissions(authority.db, session_id=ref.session_id)[0]['admission_id']
+        identity = list_session_admissions(authority, session_id=ref.session_id)[0]['admission_id']
         pending = None
         for attempt, delay in enumerate((10, 20, 40, 60, 60), 1):
             row, _ = await authority._claim_next(ref, authority.sessions[ref.session_id])
             assert row['admission_id'] == identity and row['status'] == 'started'
             assert await authority._execute_claimed(ref, authority.sessions[ref.session_id], row) == (None, 'deferred')
-            assert retry_state(authority.db, identity) == {
+            assert retry_state(authority.persistence, identity) == {
                 'attempt': min(attempt, 4), 'due_at': clock.now + delay}
             if pending is None:
                 # Completions queued together fold into one batch turn, so the follower lands
                 # after the refusal: it must queue behind the held head, not fold into it and
                 # replace it with an admission that has no backoff.
                 assert await inject('queued follower') is True
-                pending = list_session_admissions(authority.db, session_id=ref.session_id)
+                pending = list_session_admissions(authority, session_id=ref.session_id)
                 assert len(pending) == 2 and pending[0]['admission_id'] == identity
-            queued = list_session_admissions(authority.db, session_id=ref.session_id)
+            queued = list_session_admissions(authority, session_id=ref.session_id)
             assert [item['admission_id'] for item in queued] == [item['admission_id'] for item in pending]
             assert all(item['status'] == 'queued' for item in queued)
             assert queued[0]['owner_epoch'] is None and queued[0]['generation'] is None
@@ -174,10 +191,10 @@ async def test_only_proven_refusals_delay_the_fifo_with_bounded_backoff(tmp_path
         unavailable = False
         await authority._drain(ref)
         assert len(seen) == 2 and 'blocked result' in seen[0] and 'queued follower' in seen[1]
-        assert list_session_admissions(authority.db, session_id=ref.session_id) == []
-        assert retry_state(authority.db, identity) == {}
+        assert list_session_admissions(authority, session_id=ref.session_id) == []
+        assert retry_state(authority.persistence, identity) == {}
     finally:
-        authority.db.close()
+        authority.runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -216,17 +233,19 @@ async def test_persistently_refused_completion_yields_its_head_to_human_input(tm
 
     monkeypatch.setattr(runner, '_handle_message', execute)
     monkeypatch.setattr(retry, 'time', SimpleNamespace(time=lambda: clock.now))
+    # The store stamps the backoff deadline inside its own write.
+    monkeypatch.setattr('persistence.sqlite.authority._automation_retry.time', SimpleNamespace(time=lambda: clock.now))
     try:
         await authority._drain(ref)
         seen.clear()
         assert await runner._inject_watch_notification('blocked result', dict(type='completion',
             event_id='blocked', session_id='blocked', started_at=1.0,
             session_key=metadata['gateway_session_key'], parent_session_id=ref.session_id)) is True
-        identity = list_session_admissions(authority.db, session_id=ref.session_id)[0]['admission_id']
+        identity = list_session_admissions(authority, session_id=ref.session_id)[0]['admission_id']
         for attempt, message_id in enumerate(('h1', 'h2', 'h3'), 1):
             row, outcome = await claim_and_run()
             assert row['admission_id'] == identity and outcome == (None, 'deferred')
-            assert retry_state(authority.db, identity)['attempt'] == attempt
+            assert retry_state(authority.persistence, identity)['attempt'] == attempt
             await human(f'human {attempt}', message_id)
             # Still inside the backoff: the person's turn runs now, the completion stays queued.
             row, (response, outcome) = await claim_and_run()
@@ -234,14 +253,14 @@ async def test_persistently_refused_completion_yields_its_head_to_human_input(tm
             from gateway.session_settlement_recovery import settle_and_deliver
             await settle_and_deliver(authority, authority.sessions[ref.session_id], ref, row, response, outcome)
             assert seen[-1] == f'human {attempt}'
-            pending = list_session_admissions(authority.db, session_id=ref.session_id)
+            pending = list_session_admissions(authority, session_id=ref.session_id)
             assert [item['admission_id'] for item in pending] == [identity]
             assert pending[0]['status'] == 'queued'
             assert (await authority._claim_next(ref, authority.sessions[ref.session_id]))[0] == 'automation_wait'
-            clock.now = retry_state(authority.db, identity)['due_at']
+            clock.now = retry_state(authority.persistence, identity)['due_at']
         assert seen == ['human 1', 'human 2', 'human 3']
     finally:
-        authority.db.close()
+        authority.runner.session_store.close_all_db_handles()
 
 
 def test_real_turn_runner_stamps_resolution_refusal_before_agent_construction(monkeypatch):
@@ -279,7 +298,6 @@ async def test_a_stop_accepted_before_a_refusal_settles_the_claim_interrupted(tm
     from gateway import session_automation_retry as retry
     from gateway.session_contract import SessionActor
     from gateway.session_results import execution_result
-    from hermes_state_runtime import get_session_admission
     runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'seed')
     ref = SessionRef(authority.profile_id, metadata['gateway_session_id'])
     actor = SessionActor('app-viewer', authority.profile_id, frozenset({'session:control'}), 'viewer')
@@ -298,19 +316,21 @@ async def test_a_stop_accepted_before_a_refusal_settles_the_claim_interrupted(tm
 
     monkeypatch.setattr(runner, '_handle_message', execute)
     monkeypatch.setattr(retry, 'time', SimpleNamespace(time=lambda: clock.now))
+    # The store stamps the backoff deadline inside its own write.
+    monkeypatch.setattr('persistence.sqlite.authority._automation_retry.time', SimpleNamespace(time=lambda: clock.now))
     try:
         await authority._drain(ref)
         seen.clear()
         assert await runner._inject_watch_notification('stopped result', dict(type='completion',
             event_id='stopped', session_id='stopped', started_at=1.0,
             session_key=metadata['gateway_session_key'], parent_session_id=ref.session_id)) is True
-        identity = list_session_admissions(authority.db, session_id=ref.session_id)[0]['admission_id']
+        identity = list_session_admissions(authority, session_id=ref.session_id)[0]['admission_id']
         live = authority.sessions[ref.session_id]
         row, _ = await authority._claim_next(ref, live)
         assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
-        assert retry_state(authority.db, identity)['attempt'] == 1
+        assert retry_state(authority.persistence, identity)['attempt'] == 1
 
-        clock.now = retry_state(authority.db, identity)['due_at']
+        clock.now = retry_state(authority.persistence, identity)['due_at']
         stop.on = True
         row, _ = await authority._claim_next(ref, live)
         assert row['admission_id'] == identity
@@ -319,13 +339,13 @@ async def test_a_stop_accepted_before_a_refusal_settles_the_claim_interrupted(tm
         assert outcome != 'deferred'
         from gateway.session_settlement_recovery import settle_and_deliver
         await settle_and_deliver(authority, live, ref, row, response, outcome)
-        settled = get_session_admission(authority.db, admission_id=identity)
+        settled = get_session_admission(authority, admission_id=identity)
         assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
-        assert list_session_admissions(authority.db, session_id=ref.session_id) == []
-        assert retry_state(authority.db, identity) == {}  # No orphaned retry clock.
+        assert list_session_admissions(authority, session_id=ref.session_id) == []
+        assert retry_state(authority.persistence, identity) == {}  # No orphaned retry clock.
         assert seen == []
     finally:
-        authority.db.close()
+        authority.runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -361,6 +381,8 @@ async def test_a_storage_failure_recording_a_refusal_retains_the_unexecuted_inpu
 
     monkeypatch.setattr(runner, '_handle_message', execute)
     monkeypatch.setattr(retry, 'time', SimpleNamespace(time=lambda: clock.now))
+    # The store stamps the backoff deadline inside its own write.
+    monkeypatch.setattr('persistence.sqlite.authority._automation_retry.time', SimpleNamespace(time=lambda: clock.now))
     monkeypatch.setattr(retry, '_record_refusal', flaky)
     try:
         await authority._drain(ref)
@@ -368,17 +390,17 @@ async def test_a_storage_failure_recording_a_refusal_retains_the_unexecuted_inpu
         assert await runner._inject_watch_notification('kept result', dict(type='completion',
             event_id='kept', session_id='kept', started_at=1.0,
             session_key=metadata['gateway_session_key'], parent_session_id=ref.session_id)) is True
-        identity = list_session_admissions(authority.db, session_id=ref.session_id)[0]['admission_id']
+        identity = list_session_admissions(authority, session_id=ref.session_id)[0]['admission_id']
         live = authority.sessions[ref.session_id]
         row, _ = await authority._claim_next(ref, live)
         assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
         assert failures == [True]
-        pending = list_session_admissions(authority.db, session_id=ref.session_id)
+        pending = list_session_admissions(authority, session_id=ref.session_id)
         assert [(item['admission_id'], item['status']) for item in pending] == [(identity, 'queued')]
-        assert retry_state(authority.db, identity) == {'attempt': 1, 'due_at': 1010.0}
+        assert retry_state(authority.persistence, identity) == {'attempt': 1, 'due_at': 1010.0}
         assert seen == []
     finally:
-        authority.db.close()
+        authority.runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -390,7 +412,6 @@ async def test_a_failed_retry_clock_cleanup_never_fails_the_executed_turn(tmp_pa
     from gateway import session_automation_retry as retry
     from gateway.session_results import execution_result
     from gateway.session_settlement_recovery import settle_and_deliver
-    from hermes_state_runtime import get_session_admission
     runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'seed')
     ref = SessionRef(authority.profile_id, metadata['gateway_session_id'])
     clock = SimpleNamespace(now=1000.0)
@@ -420,6 +441,8 @@ async def test_a_failed_retry_clock_cleanup_never_fails_the_executed_turn(tmp_pa
 
     monkeypatch.setattr(runner, '_handle_message', execute)
     monkeypatch.setattr(retry, 'time', SimpleNamespace(time=lambda: clock.now))
+    # The store stamps the backoff deadline inside its own write.
+    monkeypatch.setattr('persistence.sqlite.authority._automation_retry.time', SimpleNamespace(time=lambda: clock.now))
     monkeypatch.setattr(retry, '_clear_refusal', flaky)
     monkeypatch.setattr(_adapter, 'send', send)
 
@@ -434,12 +457,12 @@ async def test_a_failed_retry_clock_cleanup_never_fails_the_executed_turn(tmp_pa
         sent.clear()
         live = authority.sessions[ref.session_id]
         assert await inject('retried result') is True
-        identity = list_session_admissions(authority.db, session_id=ref.session_id)[0]['admission_id']
+        identity = list_session_admissions(authority, session_id=ref.session_id)[0]['admission_id']
         row, _ = await authority._claim_next(ref, live)
         assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
-        assert retry_state(authority.db, identity)['attempt'] == 1
+        assert retry_state(authority.persistence, identity)['attempt'] == 1
 
-        clock.now = retry_state(authority.db, identity)['due_at']
+        clock.now = retry_state(authority.persistence, identity)['due_at']
         unavailable = False
         row, _ = await authority._claim_next(ref, live)
         assert row['admission_id'] == identity
@@ -447,12 +470,12 @@ async def test_a_failed_retry_clock_cleanup_never_fails_the_executed_turn(tmp_pa
         assert failures == [True]
         assert (response, outcome) == ('answer 1', 'completed')
         await settle_and_deliver(authority, live, ref, row, response, outcome)
-        settled = get_session_admission(authority.db, admission_id=identity)
+        settled = get_session_admission(authority, admission_id=identity)
         assert (settled['status'], settled['outcome']) == ('terminal', 'completed')
         assert sent == ['answer 1']
-        assert retry_state(authority.db, identity)  # The lost cleanup left its clock behind.
+        assert retry_state(authority.persistence, identity)  # The lost cleanup left its clock behind.
         # The settled admission is never claimed again, whatever its leftover clock says.
-        assert list_session_admissions(authority.db, session_id=ref.session_id) == []
+        assert list_session_admissions(authority, session_id=ref.session_id) == []
         await authority._drain(ref)
         assert seen == [seen[0]] and 'retried result' in seen[0]
 
@@ -460,6 +483,6 @@ async def test_a_failed_retry_clock_cleanup_never_fails_the_executed_turn(tmp_pa
         assert await inject('later result') is True
         await authority._drain(ref)
         assert len(seen) == 2 and 'later result' in seen[1]
-        assert retry_state(authority.db, identity) == {}
+        assert retry_state(authority.persistence, identity) == {}
     finally:
-        authority.db.close()
+        authority.runner.session_store.close_all_db_handles()

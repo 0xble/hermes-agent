@@ -6,7 +6,7 @@ import time
 
 def test_queued_admission_requeues_when_retirement_fence_closes(monkeypatch):
     from hermes_cli import backend_retirement
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
     monkeypatch.setattr(async_delegation, "_STALE_CHECK_INTERVAL", 0.01)
 
     class Fence:
@@ -75,7 +75,7 @@ def test_queued_admission_requeues_when_retirement_fence_closes(monkeypatch):
 
 def test_retirement_fence_failure_terminally_settles_unsubmitted_siblings(monkeypatch):
     """A closed retirement fence settles every unsubmitted sibling, not just the first."""
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     release = threading.Event()
     first = async_delegation.dispatch_async_delegation(
@@ -116,7 +116,7 @@ def test_retirement_fence_failure_terminally_settles_unsubmitted_siblings(monkey
 
 def test_retirement_cleanup_cancels_only_unsubmitted_siblings(monkeypatch):
     """Retirement cleanup runs cancel_fn once for each sibling without a Future."""
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     release_first = threading.Event()
     release_sibling = threading.Event()
@@ -175,7 +175,7 @@ def test_retirement_cleanup_cancels_only_unsubmitted_siblings(monkeypatch):
 
 def test_monitor_exit_race_wakes_for_queue_admitted_during_final_sweep(monkeypatch):
     """A queue arriving while the monitor decides to exit must not strand."""
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     monkeypatch.setattr(async_delegation, "_STALE_CHECK_INTERVAL", 0.001)
     sweep_entered = threading.Event()
@@ -219,7 +219,7 @@ def test_monitor_exit_race_wakes_for_queue_admitted_during_final_sweep(monkeypat
 def test_async_delegations_hold_busy_accounting_through_finalization(tmp_path, monkeypatch):
     from hermes_cli import backend_retirement
     from hermes_cli.web_server_idle_proof import idle_proof
-    from tools import async_delegation
+    from agent.subagents import background as async_delegation
 
     fence = backend_retirement.RetirementFence()
     monkeypatch.setattr(backend_retirement, "retirement", fence)

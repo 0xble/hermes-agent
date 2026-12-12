@@ -222,6 +222,14 @@ def try_bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model
     # the caller never keeps a half-bound route pointing at a closed candidate client.
     from agent.fallback_route_recovery import _capture_route_state
     pre_bind = _capture_route_state(agent)
+    # The explicit-key markers are set before the install and are not in the route snapshot.
+    for name in ("_explicit_route_api_key", "_explicit_route_entry"):
+        if hasattr(agent, name):
+            pre_bind[name] = getattr(agent, name)
+    # Remember an explicitly configured key so the pre-request Anthropic refresh does not replace it.
+    from hermes_cli.fallback_config import resolve_entry_api_key
+    agent._explicit_route_api_key = resolve_entry_api_key(entry) or None
+    agent._explicit_route_entry = entry  # its key_env is re-read on refresh, so a rotated key follows
     # Clear the per-config context_length override so the new model's own context window is
     # resolved instead of the previous model's stale value (#22387).
     agent._config_context_length = None
@@ -232,7 +240,6 @@ def try_bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model
     if hasattr(agent, "_transport_cache"):
         agent._transport_cache.clear()
     reset_route_verdicts(agent)
-    agent._fallback_activated = True
 
     choice = agent._route_pool_choice = route.pool_choice
     compressor = getattr(agent, "context_compressor", None)
@@ -245,6 +252,9 @@ def try_bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model
         else:
             from agent.client_lifecycle import _swap_fallback_clients
             _swap_fallback_clients(agent, client, provider, model, base_url, api_mode)
+        # Only once the fallback client is installed: ``try_recover_primary_transport`` skips an
+        # "active" fallback, so a failed install must leave the primary's deferred rebuild owed.
+        agent._fallback_activated = True
 
         from agent.agent_runtime_helpers import sync_credential_pool_entry_id
         sync_credential_pool_entry_id(agent)
@@ -353,6 +363,7 @@ def reinstall_primary_runtime(
     agent._pre_fallback_reasoning_override = None
     from agent.route_verdicts import restore_primary_route_verdicts
     restore_primary_route_verdicts(agent, rt)
+    agent._explicit_route_api_key = agent._explicit_route_entry = None
     agent._fallback_activated = False
     agent._active_fallback_entry = None
     agent._fallback_stay_started_at = None

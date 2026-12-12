@@ -146,7 +146,7 @@ def _truncate_snapshot(snapshot_text: str, max_chars: Optional[int] = None) -> s
     stored_path = _store_full_snapshot(snapshot_text)
     if stored_path:
         # Agent-visible path: read_file runs inside the active backend (#72389).
-        from tools.credential_files import to_agent_visible_cache_path
+        from terminal_backends.credential_files import to_agent_visible_cache_path
         stored_path = to_agent_visible_cache_path(stored_path, fallback_to_host=False)
 
     lines = snapshot_text.split('\n')

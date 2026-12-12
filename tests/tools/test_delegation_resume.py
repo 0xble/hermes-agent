@@ -23,14 +23,15 @@ import time
 
 import pytest
 
-from tools import async_delegation as ad
+import agent.subagents.background as ad
 from tools import delegation_resume as dr
-from tools.delegate_tool import _handle_control_action, delegate_task
+from agent.subagents.spawn import _handle_control_action, delegate_task
 
 
 @pytest.fixture(autouse=True)
 def _ledger(tmp_path, monkeypatch):
     """Point the durable ledger at a throwaway state.db for every test."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
     yield
 
@@ -351,7 +352,7 @@ def test_resume_action_returns_brief_and_spawns_nothing(monkeypatch):
     did = _dispatch_row("deleg_action_ok")
     _mark(did, "unknown")
 
-    import tools.delegate_tool_dispatch as dtd
+    import agent.subagents.batch as dtd
 
     def _explode(*a, **k):  # pragma: no cover - must never run
         raise AssertionError("action='resume' must not reach spawn machinery")
@@ -426,7 +427,7 @@ def test_resume_routes_through_delegate_task_entrypoint():
 def test_real_single_task_dispatch_keeps_scalar_recovery_shape(monkeypatch):
     """A production one-goal background dispatch must remain resumable as scalar work."""
     import threading
-    from tools import async_delegation as ad
+    import agent.subagents.background as ad
 
     started = threading.Event()
     release = threading.Event()

@@ -37,17 +37,15 @@ def _args(**over):
 
 
 def _wire_common(main_mod, monkeypatch):
+    import hermes_logging
+
     monkeypatch.setattr(
         "hermes_cli.profiles.get_active_profile_name", lambda: "default"
     )
     monkeypatch.setattr(main_mod, "_sync_bundled_skills_quietly", lambda: None)
     monkeypatch.setitem(sys.modules, "fastapi", types.SimpleNamespace())
     monkeypatch.setitem(sys.modules, "uvicorn", types.SimpleNamespace())
-    monkeypatch.setitem(
-        sys.modules,
-        "hermes_logging",
-        types.SimpleNamespace(setup_logging=lambda **_k: None),
-    )
+    monkeypatch.setattr(hermes_logging, "setup_logging", lambda **_k: None)
     monkeypatch.setitem(
         sys.modules,
         "hermes_cli.plugins",

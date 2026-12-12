@@ -7,8 +7,8 @@ from contextlib import contextmanager
 
 import pytest
 
-from tools import async_delegation as ad
-from tools.process_registry import process_registry
+import agent.subagents.background as ad
+from terminal_backends.process_registry import process_registry
 
 
 def _record(delegation_id="deleg_race", *, session_key="synthetic-parent", parent_session_id="root"):
@@ -610,7 +610,7 @@ def test_failed_gateway_primary_requeues_permanently_rejected_sibling(tmp_path, 
 
 def test_tui_poller_never_shows_an_unproven_terminal_result(tmp_path, monkeypatch):
     import threading
-    from tools.process_registry_notifications import format_process_notification
+    from agent.completion_notices.rendering import format_process_notification
     from tui_gateway import server
 
     q = queue.Queue()

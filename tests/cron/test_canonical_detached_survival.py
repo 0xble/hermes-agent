@@ -19,6 +19,7 @@ import time
 
 import pytest
 
+from tests.fixtures.storage_holder import raw_holder
 from tests.waiting import process_alive
 
 from tests.gateway.fixtures.local_recovery_probe import child_env, daemon
@@ -111,7 +112,7 @@ def test_canonical_agent_survives_gateway_exit_without_replay(tmp_path, lose_wor
 from pathlib import Path
 from cron import scheduler
 from cron.jobs import create_job
-from tools import process_registry
+from terminal_backends import process_registry
 process_registry._is_supervised_gateway_process = lambda: True
 job = create_job(prompt='Run the requested inert tool once.', schedule='every 1h', deliver='local',
                  name='canonical survival fixture')
@@ -226,7 +227,7 @@ async def test_cron_worker_registration_still_requires_adoption_capability(tmp_p
     from types import SimpleNamespace
     from gateway import session_worker
     from gateway.session_contract import SessionActor, SessionRef
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
     from tests.cron.test_cron_recovery import _owner
 
     owner, db = _owner(tmp_path, monkeypatch)
@@ -239,10 +240,10 @@ async def test_cron_worker_registration_still_requires_adoption_capability(tmp_p
     params = {'profile_id': str(tmp_path), 'session_id': 'cron-session', 'execution_id': 'cron-worker:fire',
               'generation': 1, 'pid': 1, 'birth': 1.0, 'secret': 'x' * 32, 'kind': 'cron'}
     try:
-        with pytest.raises(RuntimeStoreError, match='permission_denied'):
+        with pytest.raises(AuthorityRefusal, match='permission_denied'):
             await session_worker.worker_request(connection, SessionRef(str(tmp_path), 'cron-session'),
                                                  params, operation='register')
-        count = db._read_one('SELECT COUNT(*) FROM worker_executions')
+        count = raw_holder(db)._read_one('SELECT COUNT(*) FROM worker_executions')
         assert count is not None and count[0] == 0
     finally:
         db.close()
@@ -272,7 +273,7 @@ def detached_observation(tmp_path, monkeypatch):
 @pytest.mark.parametrize('publication', ['existing', 'race', 'live', 'invalid', 'invalid-race'])
 def test_observer_captures_validated_result(detached_observation, monkeypatch, publication):
     from cron import detached_authority, executions
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
 
     row, path, record = detached_observation
     fire = row['request_id'].split(':', 2)[2]
@@ -308,7 +309,7 @@ def test_observer_captures_validated_result(detached_observation, monkeypatch, p
 
     monkeypatch.setattr(detached_authority, 'detached_execution', check)
     if publication.startswith('invalid'):
-        with pytest.raises(RuntimeStoreError, match='^invalid_cron_result$'):
+        with pytest.raises(AuthorityRefusal, match='^invalid_cron_result$'):
             asyncio.run(detached_authority.observe_detached(row))
     else:
         assert asyncio.run(detached_authority.observe_detached(row)) == result
@@ -321,7 +322,7 @@ def test_observer_captures_validated_result(detached_observation, monkeypatch, p
 def test_observer_lost_worker_logs_identity(detached_observation, monkeypatch, caplog, worker):
     import logging
     from cron import detached_authority, executions
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
 
     row, _, _ = detached_observation
     fire = row['request_id'].split(':', 2)[2]
@@ -347,7 +348,7 @@ def test_observer_lost_worker_logs_identity(detached_observation, monkeypatch, c
 
     monkeypatch.setattr(detached_authority, 'detached_result', read)
     with caplog.at_level(logging.WARNING, logger='cron.detached_authority'):
-        with pytest.raises(RuntimeStoreError, match='^detached_cron_worker_lost$'):
+        with pytest.raises(AuthorityRefusal, match='^detached_cron_worker_lost$'):
             asyncio.run(detached_authority.observe_detached(row))
     assert reads == [None, None]
     diagnostics = [r for r in caplog.records if r.name == 'cron.detached_authority']
@@ -390,7 +391,7 @@ def test_explicit_cancel_remains_durable_after_owner_recovery(tmp_path, monkeypa
     from cron import jobs, scheduler_authority
     from cron.detached_authority import _cancel_path
     from gateway import session_cron
-    from hermes_state_runtime import claim_session_input, recover_session_inputs
+    from gateway.session_authority import admission_row
     from tests.fakes.runtime_owner import begin_runtime_epoch
     from tests.cron.test_cron_recovery import _owner
     owner, db = _owner(tmp_path, monkeypatch)
@@ -401,12 +402,12 @@ def test_explicit_cancel_remains_durable_after_owner_recovery(tmp_path, monkeypa
             async def probe():
                 params = {'job_id': job['id'], 'request_id': 'cancel-fire', 'extra_prompt': None}
                 receipt = await session_cron.operation(owner, 'submit', params)
-                row = claim_session_input(db, epoch=owner.epoch, session_id=receipt['session_id'])
+                row = admission_row(db.admissions.claim(epoch=owner.epoch, session_id=receipt['session_id']))
                 journal = scheduler_authority.journal_path(job['id'], 'cancel-fire')
                 journal.parent.mkdir(parents=True, exist_ok=True)
                 journal.write_text(json.dumps({'params': params, 'receipt': receipt}))
                 owner.epoch = begin_runtime_epoch(db, instance_id='replacement')
-                recover_session_inputs(db, epoch=owner.epoch)
+                db.admissions.recover(epoch=owner.epoch)
                 assert (await session_cron.operation(owner, 'cancel', receipt)) == {'ok': True}
                 assert _cancel_path(job['id'], 'cancel-fire').exists()
                 assert session_cron._cancellations(owner)[row['admission_id']].is_set()
@@ -418,7 +419,6 @@ def test_explicit_cancel_remains_durable_after_owner_recovery(tmp_path, monkeypa
 def test_detached_executor_uses_the_admitted_policy(tmp_path, monkeypatch):
     from cron import detached_authority, jobs, scheduler_authority
     from gateway import session_cron
-    from hermes_state_runtime import claim_session_input
     from tests.cron.test_cron_recovery import _owner
 
     owner, db = _owner(tmp_path, monkeypatch)
@@ -430,7 +430,7 @@ def test_detached_executor_uses_the_admitted_policy(tmp_path, monkeypatch):
         if op == 'submit':
             session_id = value['session_id']
             assert isinstance(session_id, str)
-            claim_session_input(db, epoch=owner.epoch, session_id=session_id)
+            db.admissions.claim(epoch=owner.epoch, session_id=session_id)
         return value
 
     def execute(job, receipt, state, record, save, **kwargs):
@@ -470,7 +470,7 @@ def test_captured_detached_completion_is_adopted_not_replayed(tmp_path, monkeypa
     from cron.detached_authority import recover_detached
     from gateway import session_cron
     from gateway.session_results import admission_result
-    from hermes_state_runtime import claim_session_input, recover_session_inputs, get_session_admission
+    from gateway.session_authority import admission_row
     from tests.fakes.runtime_owner import begin_runtime_epoch
     from tests.cron.test_cron_recovery import _owner
     owner, db = _owner(tmp_path, monkeypatch)
@@ -481,23 +481,23 @@ def test_captured_detached_completion_is_adopted_not_replayed(tmp_path, monkeypa
             async def probe():
                 params = {'job_id': job['id'], 'request_id': 'completed-fire', 'extra_prompt': None}
                 receipt = await session_cron.operation(owner, 'submit', params)
-                row = claim_session_input(db, epoch=owner.epoch, session_id=receipt['session_id'])
+                row = admission_row(db.admissions.claim(epoch=owner.epoch, session_id=receipt['session_id']))
                 journal = scheduler_authority.journal_path(job['id'], 'completed-fire')
                 journal.parent.mkdir(parents=True, exist_ok=True)
                 result = [True, '# Output', 'ONE_RESULT', None]
                 journal.write_text(json.dumps({'params': params, 'receipt': receipt,
                     'worker_result': {'result': result, 'job_flags': {}}}))
                 owner.epoch = begin_runtime_epoch(db, instance_id='replacement')
-                recover_session_inputs(db, epoch=owner.epoch)
-                lost = get_session_admission(db, admission_id=row['admission_id'])
+                db.admissions.recover(epoch=owner.epoch)
+                lost = admission_row(db.admissions.get(admission_id=row['admission_id']))
                 assert lost['status'] == 'unknown'
                 assert recover_detached(db, owner.epoch, lost)
-                settled = get_session_admission(db, admission_id=row['admission_id'])
+                settled = admission_row(db.admissions.get(admission_id=row['admission_id']))
                 assert settled['status'] == 'terminal' and settled['outcome'] == 'completed'
                 assert admission_result(db, row['admission_id'])['result']['cron_result'] == result
                 assert recover_detached(db, owner.epoch, settled)
                 assert json.loads(journal.read_text())['canonical_settled'] is True
-                assert len(db._read_all('SELECT * FROM session_admissions')) == 1
+                assert len(raw_holder(db)._read_all('SELECT * FROM session_admissions')) == 1
             asyncio.run(probe())
     finally:
         db.close()

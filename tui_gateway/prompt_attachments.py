@@ -6,6 +6,11 @@ method_ctx.bind_module), so they reference server.py globals bare.
 
 from __future__ import annotations
 
+if False:
+    from .server import (
+        logger,
+    )
+
 import os
 import re as _re
 

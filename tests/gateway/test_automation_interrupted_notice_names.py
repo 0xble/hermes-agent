@@ -13,7 +13,7 @@ import pytest
 from agent.turn_failure_copy import AUTOMATION_INTERRUPTED_NOTICE, FAILED_TURN_DISPLAY_KIND
 from gateway.delivery_ledger import sweep_recoverable
 from gateway.session_unattended_unknown import automation_name, interrupted_notice
-from tests.gateway.test_active_turn_recovery import _close_store_db, _db_runner, _turn
+from tests.gateway.test_active_turn_recovery import _close_store_handles, _db_runner, _turn
 
 
 def _row(request_id, text="", principal="automation:agent:main:telegram:dm:1:2", **payload):
@@ -71,4 +71,4 @@ async def test_crash_left_interruption_notice_is_redelivered_without_the_duplica
         "already have run; verify their effects.": False,
         "a streamed answer": True,
     }
-    _close_store_db(store)
+    _close_store_handles(store)

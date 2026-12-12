@@ -8,10 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools import async_delegation as ad
-from tools import delegate_tool_registry as registry
+import agent.subagents.background as ad
+import agent.subagents.registry as registry
 from tools import delegation_resume as dr
-from tools.delegate_tool_child_run import _SchemaOutcome, _build_result_entry
+from agent.subagents.child_run import _SchemaOutcome, _build_result_entry
 from tests.tools.test_delegation_retry import T0, _dispatch, _ledger, _rate_limited, _row, _terminal
 
 
@@ -68,7 +68,7 @@ def test_explicit_live_child_stop_is_not_retryable(producer, state):
 
 @pytest.mark.parametrize("state", ["interrupted", "error"])
 def test_shutdown_child_remains_retryable(state):
-    from tools.delegate_tool_child_run import _signal_child_stop
+    from agent.subagents.child_run import _signal_child_stop
     child = _Child()
     _signal_child_stop(child, "gateway shutdown (final-cleanup)")
     entry = _build_result_entry(child, {"interrupted": True, "final_response": "", "messages": []},

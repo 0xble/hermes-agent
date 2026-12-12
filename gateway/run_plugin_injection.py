@@ -119,10 +119,11 @@ def wake_background_wait(authority, ref, *, person_input=False):
 
 
 def _wake_if_person_queued(authority, ref, wait):
+    from gateway.session_authority import admission_row
+    from gateway.session_persistence import authority_persistence
     from gateway.session_unattended_unknown import is_unattended
-    from hermes_state_runtime import list_session_admissions
-    if any(row["status"] == "queued" and not is_unattended(row)
-           for row in list_session_admissions(authority.db, session_id=ref.session_id)):
+    rows = authority_persistence(authority).admissions.list(session_id=ref.session_id)
+    if any(row["status"] == "queued" and not is_unattended(row) for row in map(admission_row, rows)):
         wait.set()
 
 
@@ -372,7 +373,7 @@ class GatewayPluginInjectionMixin:
         profile = self._served_profile_for_home(plugin_home)
         owner = profile
         if profile is not None and getattr(getattr(self, "config", None), "multiplex_profiles", False) is True:
-            from hermes_state_keys import profile_from_session_key
+            from session_keys import profile_from_session_key
             owner = profile_from_session_key(session_key)
         if profile is not None and owner == profile:
             return True
@@ -471,7 +472,7 @@ class GatewayPluginInjectionMixin:
             return False if reaction else None
         import json
         import uuid
-        from hermes_state_runtime import RuntimeStoreError
+        from persistence.core.errors import AuthorityRefusal
         components = [_PLUGIN_PRODUCER, plugin_id, session_key, _REACTION_TAG, reaction_id] if reaction \
             else [_PLUGIN_PRODUCER, plugin_id, session_key, uuid.uuid4().hex]
         identity = json.dumps(components, separators=(",", ":"))
@@ -485,26 +486,22 @@ class GatewayPluginInjectionMixin:
             delivery.started = True
             delivery.session_key = session_key
             delivery.session_id = session_id
-        inserted = []
-
-        def authorize_reaction(conn):
-            # The write lock covers the lookup across chat rebinds and the insert.
-            if conn.execute("SELECT 1 FROM session_admissions WHERE principal_id=? AND request_id=? LIMIT 1",
-                            ("automation:" + session_key, identity)).fetchone() is not None:
-                raise RuntimeStoreError("duplicate")
-            inserted.append(True)
+        from gateway.session_automation import AdmissionReplay
+        # The store checks the identity across chat rebinds inside the insert's own write; an exact
+        # replay of an earlier row (created False) is the same reaction again, so no new turn.
+        replay = AdmissionReplay()
 
         try:
             receipt = await authority.admit_automation(
-                adapter, event, identity, authorize_write=authorize_reaction if reaction else None,
+                adapter, event, identity, replay=replay, unique_request=reaction,
                 relay_topic=await self._relay_topic_lane(authority, source, session_key, plugin_id))
-            if reaction and not inserted:
+            if reaction and not replay.created:
                 if delivery is not None:
                     delivery.finish(False, "duplicate")
                 return False
             if delivery is not None:
                 delivery.finish(True, "adopted", admission_id=receipt.admission_id)
-        except RuntimeStoreError as exc:
+        except AuthorityRefusal as exc:
             # This error is raised before INSERT; other failures may follow a
             # shielded commit and must remain ambiguous rather than replayable.
             if delivery is not None and exc.reason in {"duplicate", "queue_full"}:
@@ -688,9 +685,9 @@ class GatewayPluginInjectionMixin:
                     logger.warning("Plugin message injection refused: plugin=%s %s has no session under "
                                    "the session authority yet", plugin_id, target)
                     return False
-                return await self._admit_plugin_injection(
+                return bool(await self._admit_plugin_injection(
                     adapter, source, session_key=session_key, session_id=entry.session_id,
-                    content=content, plugin_id=plugin_id)
+                    content=content, plugin_id=plugin_id))
             from hermes_cli.plugin_injection import active_delivery
             if delivery := active_delivery():
                 delivery.started = True

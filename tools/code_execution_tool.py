@@ -22,17 +22,18 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Set as AbstractSet
 from typing import Any, Dict, List, Optional, Tuple
 
-from tools.thread_context import propagate_context_to_thread
+from tools.context import propagate_context_to_thread
 from tools.registry import registry, tool_error
 
 from hermes_time import get_timezone_name
-from tools.code_execution_env import _resolve_child_cwd, _resolve_child_python
+from tools.code_execution_env import _child_cwd_ladder, _resolve_child_cwd, _resolve_child_python
 from tools.code_execution_rpc import (
     _execute_checked, _private_dirs_cmd, _remote_write, _rpc_poll_loop, tool_errors_since,
 )
-from tools.tool_output_truncate import head_tail_split, truncation_notice
+from tools.results import head_tail_split, truncation_notice
 
 logger = logging.getLogger(__name__)
 
@@ -92,8 +93,8 @@ def _spill_full_stdout(stdout_text: str, env: Any = None) -> Optional[str]:
     try:
         import hashlib
         from hermes_constants import get_hermes_dir
-        from tools.spill_safety import ensure_spill_dir, write_text_exclusive
-        from tools.tool_result_storage import _persist_hosted
+        from utils.spill_safety import ensure_spill_dir, write_text_exclusive
+        from tools.results import _persist_hosted
         from agent.incognito_private_dir import PrivateIntervalUnavailable, private_temp_parent
         try:
             exec_parent = private_temp_parent("exec")
@@ -126,7 +127,7 @@ def check_sandbox_requirements() -> bool:
     """check_fn: available unless the vercel_sandbox backend fails its own checks."""
     try:
         from tools.terminal_tool import _get_env_config
-        from tools.terminal_tool_backends import _check_vercel_sandbox_requirements
+        from terminal_backends.backends import _check_vercel_sandbox_requirements
         config = _get_env_config()
     except Exception:
         logger.debug("Could not resolve terminal config for execute_code availability", exc_info=True)
@@ -153,8 +154,8 @@ _TOOL_STUBS = {
     "search_files": ('pattern: str, target: str = "content", path: str = ".", file_glob: str = None, limit: int = 50, offset: int = 0, output_mode: str = "content", context: int = 0, order: str = "discovery", node: str | None = None',
         '"""Search file contents (target="content") or find files by name (target="files"). Returns dict with "matches"; tool errors raise HermesToolError."""',
         '{"pattern": pattern, "target": target, "path": path, "file_glob": file_glob, "limit": limit, "offset": offset, "output_mode": output_mode, "context": context, "order": order, **({"node": node} if node is not None else {})}'),
-    "patch": ('path: str = None, old_string: str = None, new_string: str = None, replace_all: bool = False, mode: str = "replace", patch: str = None, cross_profile: bool = False, node: str | None = None',
-        '"""Targeted find-and-replace (mode="replace") or V4A multi-file patches (mode="patch"). Returns dict with status; tool errors raise HermesToolError."""',
+    "patch": ('path: str = None, old_string: str = None, new_string: str = None, replace_all: bool = False, mode: str = None, patch: str = None, cross_profile: bool = False, node: str | None = None',
+        '"""Targeted find-and-replace (path + old_string + new_string) or a V4A multi-file patch (patch alone). Returns dict with status; tool errors raise HermesToolError."""',
         '{"path": path, "old_string": old_string, "new_string": new_string, "replace_all": replace_all, "mode": mode, "patch": patch, "cross_profile": cross_profile, **({"node": node} if node is not None else {})}'),
     "terminal": ('command: str, timeout: int = None, workdir: str = None, node: str | None = None',
         '"""Run a shell command (foreground only). Returns dict with "output" and "exit_code"."""',
@@ -460,7 +461,7 @@ def _call(tool_name, args):
 def _get_or_create_env(task_id: str):
     """``(env, env_type)`` — the environment the terminal/file tools share for *task_id*, created on
     first use (same double-checked per-task lock pattern as file_tools._get_file_ops)."""
-    from tools.terminal_tool_backends import (_container_config_from_config, _create_environment,
+    from terminal_backends.backends import (_container_config_from_config, _create_environment,
                                               _local_config_from_config, _ssh_config_from_config)
     from tools.terminal_tool import (
         _active_environments, _env_lock, _get_env_config, _last_activity,
@@ -468,7 +469,7 @@ def _get_or_create_env(task_id: str):
         _resolve_container_task_id, _resolve_task_host_cwd, _is_container_backend, _select_image,
     )
     effective_task_id = _resolve_container_task_id(task_id)
-    from tools.environments.sandbox_scope import admit_env
+    from terminal_backends.hosted_scope import admit_env
     def _cached():
         with _env_lock:
             env = admit_env(_active_environments.get(effective_task_id))
@@ -523,8 +524,11 @@ def _ship_env_file_and_launch(env, remote_dir: str, env_name: str, launch: str, 
     snapshot after each command. A plain ``set -a; . file`` in the outer shell
     would export HERMES_RPC_TOKEN/PYTHONPATH/TZ into that snapshot and re-export
     them into every later command on the backend (the #71296 snapshot-leak
-    class). The token also stays off the remote shell's argv, which co-tenant
-    users can read via ps for the command's lifetime."""
+    class). The ``cd`` stays in it too: in the outer shell the wrapper's cwd
+    marker would make *remote_dir* the session cwd, and the per-call path then
+    deletes that dir, so every later file tool fails at ``cd``. The token also
+    stays off the remote shell's argv, which co-tenant users can read via ps
+    for the command's lifetime."""
     env_map = {"HERMES_RPC_DIR": rpc_dir, "HERMES_RPC_TOKEN": rpc_token,
                "PYTHONDONTWRITEBYTECODE": "1", **extra_env}
     tz = get_timezone_name()  # routed profile's timezone, not the bridged default's
@@ -532,8 +536,8 @@ def _ship_env_file_and_launch(env, remote_dir: str, env_name: str, launch: str, 
         env_map["TZ"] = tz
     lines = "".join(f"{k}={shlex.quote(v)}\n" for k, v in env_map.items())
     _remote_write(env, f"{remote_dir}/{env_name}", lines, check=True)
-    return (f"cd {shlex.quote(remote_dir)} && "
-            f"( set -a && . ./{env_name} && set +a && {launch} )")
+    return (f"( cd {shlex.quote(remote_dir)} && "
+            f"set -a && . ./{env_name} && set +a && {launch} )")
 
 
 def _env_temp_dir(env: Any) -> str:
@@ -553,7 +557,7 @@ def _env_temp_dir(env: Any) -> str:
 
 def _format_interrupted_output(stdout_text: str) -> str:
     """Append an interruption marker without guessing who caused it."""
-    from tools.interrupt import get_interrupt_reason
+    from tools.context import get_interrupt_reason
     reason = get_interrupt_reason()
     marker = f"[execution interrupted — {reason}]" if reason else "[execution interrupted]"
     return f"{stdout_text}\n{marker}" if stdout_text else marker
@@ -562,7 +566,7 @@ def _format_interrupted_output(stdout_text: str) -> str:
 def _sanitize_output_text(text: str) -> str:
     """ANSI strip + secret redaction for tool-bound output text. Output often echoes source/config,
     so redact_code_output keeps code_file=True except on env-dump-shaped lines."""
-    from tools.ansi_strip import strip_ansi
+    from utils.text import strip_ansi
     from agent.redact import redact_code_output
     return redact_code_output(strip_ansi(text))
 
@@ -590,7 +594,7 @@ def _error_result(error: str, *, tool_calls_made: int = 0, duration: float = 0,
 def _remote_failure(exc: BaseException, exec_start: float, tool_calls_made: int) -> str:
     duration = round(time.monotonic() - exec_start, 2)
     logger.error("execute_code remote failed after %ss with %d tool calls: %s: %s",
-                 duration, tool_calls_made, type(exc).__name__, exc, exc_info=True)
+                 duration, tool_calls_made, type(exc).__name__, exc, exc_info=exc)
     return _error_result(str(exc), tool_calls_made=tool_calls_made, duration=duration)
 
 
@@ -670,7 +674,7 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
                       generate_hermes_tools_module(list(sandbox_tools), transport="file"), check=True)
         _remote_write(env, f"{sandbox_dir}/script.py", code, check=True)
         # Wrapped so the thread inherits the turn's approval context + callbacks
-        # (tools.thread_context) — else sandbox RPC tool calls lose approval routing.
+        # (tools.context) — else sandbox RPC tool calls lose approval routing.
         # See #30882.
         rpc_thread = threading.Thread(
             target=propagate_context_to_thread(_rpc_poll_loop), daemon=True,
@@ -725,7 +729,7 @@ def _execute_remote(code: str, task_id: Optional[str], enabled_tools: Optional[l
     (tools/code_kernel_remote.py) first, else the per-call script ship — the fail-open route when
     a kernel cannot be spawned and the only route for hosts that cannot sustain a background process."""
     from tools.terminal_tool import _resolve_container_task_id
-    from tools.terminal_tool_lifecycle import _call_in_flight
+    from terminal_backends.lifecycle import _call_in_flight
     _cfg = _load_config()
     timeout, max_tool_calls = _cfg.get("timeout", DEFAULT_TIMEOUT), _cfg.get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS)
     sandbox_tools, effective_task_id = _sandbox_tools_for(enabled_tools), task_id or "default"
@@ -786,7 +790,7 @@ def execute_code(
     # policy is unresolved, so refuse rather than inherit the launch process's ambient policy.
     try:
         # See #68559.
-        from tools.terminal_scope import enforce_no_refusal
+        from terminal_backends.terminal_scope import enforce_no_refusal
         enforce_no_refusal()
     except Exception as refusal:
         return tool_error(f"execute_code refused: {refusal} "
@@ -802,7 +806,7 @@ def execute_code(
     # The identity probe ends in a kernel process query that has wedged on macOS
     # (#111922); share the cell's own deadline and fail CLOSED when it renders no verdict.
     from agent.deadline import run_bounded_sync
-    from tools.process_registry import _is_supervised_gateway_process
+    from gateway.systemd_scope import _is_supervised_gateway_process
     from tools.terminal_tool import _PRE_EXEC_GUARD_MIN_TIMEOUT_S
     _probe_timeout = max(_load_config().get("timeout", DEFAULT_TIMEOUT), _PRE_EXEC_GUARD_MIN_TIMEOUT_S)
     _probe = run_bounded_sync(
@@ -824,7 +828,7 @@ def execute_code(
     # script before either dispatch path spawns it — in this (tool-executor) thread, which holds
     # the session context. A Docker sandbox with host bind mounts gets no container fast-path.
     # See #30882.
-    from tools.approval import check_execute_code_guard
+    from approval.gate import check_execute_code_guard
     _guard = check_execute_code_guard(code, env_type, has_host_access=_docker_has_host_access(_env_config))
     if not _guard.get("approved", False):
         return _error_result(_guard.get("message") or "execute_code blocked by approval guard.",
@@ -832,10 +836,10 @@ def execute_code(
     # Clear a stale interrupt bit that landed during the blocking approval-wait so it can't
     # kill the just-approved run on the first poll. A genuine post-clear interrupt re-sets it.
     if _guard.get("user_approved"):
-        from tools.interrupt import clear_current_thread_interrupt
+        from tools.context import clear_current_thread_interrupt
         clear_current_thread_interrupt()
     from hermes_cli.observability.shared_metrics_loop import record_execution_backend
-    from tools.environments.sandbox_scope import hosted_scope
+    from terminal_backends.hosted_scope import hosted_scope
     # A hosted agent's code runs only in its sandbox, never in a kernel on this host.
     if env_type != "local" or hosted_scope() is not None:
         from agent.incognito import is_incognito
@@ -844,15 +848,16 @@ def execute_code(
         return record_execution_backend("code", "remote", _execute_remote(
             code, task_id, enabled_tools, reset=bool(reset), session_id=session_id, turn_id=turn_id,
             conversation_id=conversation_id))
-    from tools.interrupt import is_interrupted as _is_interrupted
+    from tools.context import is_interrupted as _is_interrupted
     # Session kernels are always on locally (one interpreter per conversation); the guards above
     # already ran for this cell, and the kernel path shares env builder, RPC server and redaction.
     from tools.code_kernel import execute_in_session_kernel
     _cfg = _load_config()
     _mode = _get_execution_mode()
+    _child_cwd, _missing_cwd = _child_cwd_ladder(_mode, "", task_id=task_id or "")
     return record_execution_backend("code", "local", execute_in_session_kernel(
         code, task_id=task_id or "", mode=_mode, child_python=_resolve_child_python(_mode),
-        child_cwd=_resolve_child_cwd(_mode, "", task_id=task_id or ""),
+        child_cwd=_child_cwd, missing_cwd=_missing_cwd,
         sandbox_tools=frozenset(_sandbox_tools_for(enabled_tools)),
         timeout=_cfg.get("timeout", DEFAULT_TIMEOUT),
         max_tool_calls=_cfg.get("max_tool_calls", DEFAULT_MAX_TOOL_CALLS),
@@ -904,10 +909,10 @@ _TOOL_DOC_LINES = [
      "    Returns {\"results\": [{\"url\", \"title\", \"content\", \"error\"}, ...]} where content is markdown.\n"
      "    No LLM summarization. Pages over char_limit (default 15000) are head+tail truncated; full text stored on disk (path in the content footer)."),
     ("read_file", "  read_file(path: str, offset: int = 1, limit: int = 2000, node: str = None) -> dict\n"
-     "    Lines are 1-indexed. Returns {\"content\": \"...\", \"total_lines\": N}; errors raise HermesToolError."),
-    ("write_file", "  write_file(path: str, content: str, node: str = None) -> dict\n    Always overwrites the entire file; an existing file must be read_file'd first or the write is refused. Errors raise HermesToolError."),
+     "    Lines are 1-indexed. Returns {\"content\", \"text\" (no line numbers), \"total_lines\"}; errors raise HermesToolError."),
+    ("write_file", "  write_file(path: str, content: str, node: str = None) -> dict\n    Always overwrites the entire file; an existing file must be read first or the write is refused. Errors raise HermesToolError."),
     ("search_files", "  search_files(pattern: str, target=\"content\", path=\".\", file_glob=None, limit=50, order=\"discovery\", node: str = None) -> dict\n"
-     "    target: \"content\" (search inside files) or \"files\" (find files by name). Returns {\"matches\": [...]}; errors raise HermesToolError."),
+     "    target=\"content\" returns {\"matches\": [{\"path\", \"line\", \"content\"}]}; target=\"files\" returns {\"files\": [path]}; errors raise HermesToolError."),
     ("patch", "  patch(path: str, old_string: str, new_string: str, replace_all: bool = False, node: str = None) -> dict\n"
      "    Replaces old_string with new_string in the file; errors raise HermesToolError."),
     ("terminal", "  terminal(command: str, timeout=None, workdir=None, node: str = None) -> dict\n"
@@ -915,26 +920,27 @@ _TOOL_DOC_LINES = [
 ]
 
 
-def build_execute_code_schema(enabled_sandbox_tools: set | None = None,
+def build_execute_code_schema(enabled_sandbox_tools: AbstractSet[str] | None = None,
                               mode: str | None = None) -> dict:
     """execute_code schema listing only *enabled_sandbox_tools* — a disabled tool (e.g. web off)
     must not appear or the model keeps trying it. ``mode`` (None → config) picks the cwd sentence."""
-    if enabled_sandbox_tools is None:
-        enabled_sandbox_tools = SANDBOX_ALLOWED_TOOLS
+    available = SANDBOX_ALLOWED_TOOLS if enabled_sandbox_tools is None else enabled_sandbox_tools
     if mode is None:
         mode = _get_execution_mode()
-    tool_lines = "\n".join(doc for name, doc in _TOOL_DOC_LINES if name in enabled_sandbox_tools)
+    tool_lines = "\n".join(doc for name, doc in _TOOL_DOC_LINES if name in available)
     if mode == "strict":
+        file_routes = "/".join(f"{name}()" for name in ("terminal", "read_file") if name in available)
         cwd_note = (
             "Scripts run in their own temp dir, not the session's CWD — pass "
             "absolute paths for any file that lives outside the session's "
-            "working directory, or use terminal()/read_file() to reach it."
+            "working directory" + (f", or use {file_routes} to reach it." if file_routes else ".")
         )
     else:
+        terminal_hint = " — matches terminal()" if "terminal" in available else ""
         cwd_note = (
             "Scripts run in the session's working directory. Interpreter: "
             "the project's activated venv/conda python when one is active "
-            "(VIRTUAL_ENV/CONDA_PREFIX — matches terminal()); otherwise "
+            f"(VIRTUAL_ENV/CONDA_PREFIX{terminal_hint}); otherwise "
             "Hermes's own python (the common case — stdlib plus Hermes's "
             "deps; check `import x` before relying on project packages)."
         )
@@ -942,6 +948,7 @@ def build_execute_code_schema(enabled_sandbox_tools: set | None = None,
     # `kernel` field tells the truth per call.
     # Session kernels are always on (kernel_mode retired in #96787): persistence is part of the tool's one
     # description, not a bolt-on paragraph behind a dead conditional.
+
     description = (
         "Run Python that calls Hermes tools programmatically. Use when you "
         "need 3+ tool calls with logic between them: filtering/reducing "
@@ -962,13 +969,11 @@ def build_execute_code_schema(enabled_sandbox_tools: set | None = None,
         "Limits: 5-minute timeout, max 50 tool calls per call. Stdout over "
         "50KB shows head/tail inline; the FULL text is auto-saved to a file whose path rides in the result.\n\n"
         f"{cwd_note}\n\n"
-        "Tool calls return parsed dicts on success. The file tools `read_file`, "
-        "`write_file`, `patch`, and `search_files` raise `HermesToolError` "
-        "when their result contains an error; other tools keep returning their "
-        "error dicts so scripts can inspect fields such as `exit_code` or `success`. "
+        "Tool calls return parsed dicts on success. Tools that don't raise on an error "
+        "return it in their result dict. "
         "Helpers require imports: `from hermes_tools import json_parse, shell_quote, retry`. "
         "json_parse(text) — tolerant "
-        "json.loads for terminal() output; shell_quote(s) — shlex.quote for "
+        "json.loads for tool output; shell_quote(s) — shlex.quote for "
         "dynamic shell args; retry(fn, max_attempts=3, delay=2) — exponential backoff."
     )
     return {

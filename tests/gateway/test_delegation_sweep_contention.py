@@ -8,14 +8,14 @@ import time
 import pytest
 
 from gateway.run import GatewayRunner
-from tools import async_delegation as ad
+import agent.subagents.background as ad
 from tools import delegation_resume as dr
 
 
 @pytest.mark.parametrize("busy_profile", ["default", "secondary"])
 def test_busy_sweep_retains_claims_recovers_and_escalates(tmp_path, monkeypatch, caplog, busy_profile):
     from gateway.run import _profile_runtime_scope
-    from tools.async_delegation import ORPHAN_SWEEP_INTERVAL_S
+    from agent.subagents.background import ORPHAN_SWEEP_INTERVAL_S
 
     homes = {name: tmp_path / name for name in ("default", "secondary")}
     monkeypatch.setenv("HERMES_HOME", str(homes["default"]))

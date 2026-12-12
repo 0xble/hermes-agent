@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from contextlib import nullcontext
 import json
 import logging
 from pathlib import Path
@@ -57,6 +56,7 @@ class SessionIncognitoMixin:
             raise ValueError("Incognito boundary does not match the routing index")
 
     def incognito_enabled(self, session_key: str) -> bool:
+        self._ensure_loaded()  # first load reads state.db: do it before the in-memory lock is held
         with self._lock:
             self._ensure_loaded_locked()
             self._refuse_stale_incognito(session_key)
@@ -87,11 +87,11 @@ class SessionIncognitoMixin:
             return entry
         # Resolve the owning handle before taking the store lock. No DB opener or
         # store lookup may run under the writer lock/exclusive privacy gate.
-        db = self._db_for_key(session_key) if enabled else None
-        from gateway.session_incognito_boundary import idle_privacy_boundary, require_open_database, saved_prefix
+        store = self._persistence_for_key(session_key) if enabled else None
+        from gateway.session_incognito_boundary import enter_privacy, require_open_store
         if enabled:
-            require_open_database(db)
-            self._flush_public_token_counts(db)
+            require_open_store(store)
+            self._flush_public_token_counts(store)
             # A public execute_code kernel may already contain public state and use public
             # scratch. Retire both routing identities before this interval can admit a cell.
             from tools.code_kernel import shutdown_kernels_for_owners
@@ -101,9 +101,10 @@ class SessionIncognitoMixin:
                 raise ValueError("Session changed before incognito boundary")
             if bool(entry.incognito) == bool(enabled):
                 return entry
-            with idle_privacy_boundary(db, entry.session_id) if enabled else nullcontext() as conn:
-                history = saved_prefix(db, conn, entry.session_id) if enabled else None
-                return self._publish_incognito_locked(entry, enabled, history, active_override)
+            if not enabled:
+                return self._publish_incognito_locked(entry, enabled, None, active_override)
+            return enter_privacy(store, entry.session_id, lambda history: self._publish_incognito_locked(
+                entry, enabled, history, active_override))
 
     def _publish_incognito_locked(self, entry, enabled, history, active_override):
         from gateway.session import SessionEntry, sanitize_model_override
@@ -155,13 +156,11 @@ class SessionIncognitoMixin:
             discard_private_dir(session_key)
         return entry
 
-    def _flush_public_token_counts(self, db) -> None:
+    def _flush_public_token_counts(self, store) -> None:
         """Apply usage deltas queued while public before the session becomes private."""
         try:
-            flush = getattr(db, "flush_token_counts", None)
-            if callable(flush):
-                from agent.incognito import shared_worker_context
-                shared_worker_context().run(flush)
+            from agent.incognito import shared_worker_context
+            shared_worker_context().run(store.usage.flush_usage)
         except Exception:
             import logging
             logging.getLogger(__name__).warning("Incognito: public usage flush incomplete")

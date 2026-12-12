@@ -2,7 +2,7 @@
 
 A forced restart fenced a Telegram turn ``unknown``; the person's messages queued behind it never
 ran and nobody told them, because the pause notice only rode a NEW message's reply. Real runner
-dispatch, real SessionDB and SessionAuthority recovery; only the transport is stubbed."""
+dispatch, real store and SessionAuthority recovery; only the transport is stubbed."""
 import asyncio
 
 import pytest
@@ -14,18 +14,32 @@ from gateway.run import GatewayRunner
 from gateway.run_runtime import recover_profile_native_sessions
 from gateway.session_ingress_context import native_callback, register_transport_home
 from hermes_constants import get_hermes_home
-from hermes_state_runtime import admit_session_input, claim_session_input, get_session_admission
+from gateway.session_authority import admission_row
+from gateway.session_persistence import authority_persistence
 from tests.fakes.runtime_owner import initialize_session_authority
 from tests.gateway.test_command_bypass_active_session import _StubAdapter
 
 PAUSED = 'This conversation is paused'
 
 
+def admit_session_input(authority, *, epoch, principal_id, session_id, request_id, payload):
+    record, _created = authority_persistence(authority).admissions.admit(
+        epoch=epoch, principal_id=principal_id, session_id=session_id, request_id=request_id, payload=payload)
+    return admission_row(record)
+
+
+def claim_session_input(authority, *, epoch, session_id):
+    return admission_row(authority_persistence(authority).admissions.claim(epoch=epoch, session_id=session_id))
+
+
+def get_session_admission(authority, *, admission_id):
+    return admission_row(authority_persistence(authority).admissions.get(admission_id=admission_id))
+
+
 def _gateway(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', '42')
     monkeypatch.setattr('gateway.run._hermes_home', tmp_path)
-    monkeypatch.setattr('hermes_state.DEFAULT_DB_PATH', tmp_path / 'state.db')
     runner = GatewayRunner(GatewayConfig(multiplex_profiles=False, sessions_dir=tmp_path / 'sessions'))
     adapter = _StubAdapter(PlatformConfig(enabled=True, token='fixture', typing_indicator=False), Platform.TELEGRAM)
     sent = []
@@ -66,7 +80,7 @@ async def _lose_human_turn_behind_queued_message(runner, source, home):
     with native_callback(runner, head, get_hermes_home()):
         receipt = await first.admit_native(head)
     sid = receipt.ref.session_id
-    claimed = claim_session_input(first.db, epoch=first.epoch, session_id=sid)
+    claimed = claim_session_input(first, epoch=first.epoch, session_id=sid)
     follower = MessageEvent(text='queued human follow-up', source=source, message_id='follower')
     with native_callback(runner, follower, get_hermes_home()):
         queued = await first.admit_native(follower)
@@ -100,16 +114,16 @@ async def test_restart_pause_is_announced_once_and_discard_still_resumes(tmp_pat
         await adapter.handle_message(MessageEvent(text='hello?', source=source, message_id='later'))
         await _settle(recovered, adapter)
         assert len(_notices(sent)) == 1, sent
-        assert get_session_admission(recovered.db, admission_id=queued)['status'] == 'queued'
+        assert get_session_admission(recovered, admission_id=queued)['status'] == 'queued'
 
         # (d) /discard still drops the lost turn and lets the saved messages go.
         scheduled = []
         recovered._schedule = lambda ref: scheduled.append(ref.session_id)
         await adapter.handle_message(MessageEvent(text='/discard', source=source, message_id='discard'))
         await _settle(recovered, adapter)
-        row = get_session_admission(recovered.db, admission_id=lost)
+        row = get_session_admission(recovered, admission_id=lost)
         assert (row['status'], row['outcome']) == ('terminal', 'interrupted'), (row, sent)
-        assert get_session_admission(recovered.db, admission_id=queued)['status'] == 'queued'
+        assert get_session_admission(recovered, admission_id=queued)['status'] == 'queued'
         assert sid in scheduled
         assert len(_notices(sent)) == 1, sent
     finally:
@@ -133,8 +147,8 @@ async def test_a_later_restart_does_not_announce_the_same_pause_again(tmp_path, 
             assert verdicts[sid] == 'unknown_execution'  # still paused for the person to resolve
             await _settle(again)
             assert len(_notices(sent)) == 1, sent
-        assert get_session_admission(again.db, admission_id=lost)['status'] == 'unknown'
-        assert get_session_admission(again.db, admission_id=queued)['status'] == 'queued'
+        assert get_session_admission(again, admission_id=lost)['status'] == 'unknown'
+        assert get_session_admission(again, admission_id=queued)['status'] == 'queued'
     finally:
         runner.session_store.close_all_db_handles()
 
@@ -171,8 +185,8 @@ async def test_a_notice_that_never_reached_the_chat_is_not_lost_to_a_restart(tmp
             assert verdicts[sid] == 'unknown_execution'
             await _settle(again)
             assert len(_notices(sent)) == expected, sent  # told exactly once across every boot
-        assert get_session_admission(again.db, admission_id=lost)['status'] == 'unknown'
-        assert get_session_admission(again.db, admission_id=queued)['status'] == 'queued'
+        assert get_session_admission(again, admission_id=lost)['status'] == 'unknown'
+        assert get_session_admission(again, admission_id=queued)['status'] == 'queued'
     finally:
         runner.session_store.close_all_db_handles()
 
@@ -211,8 +225,8 @@ async def test_a_reply_notice_that_failed_to_send_is_not_recorded_as_told(tmp_pa
             assert verdicts[sid] == 'unknown_execution'
             await _settle(again)
             assert len(_notices(sent)) == 1, sent
-        assert get_session_admission(first.db, admission_id=lost)['status'] == 'unknown'
-        assert get_session_admission(first.db, admission_id=queued)['status'] == 'queued'
+        assert get_session_admission(first, admission_id=lost)['status'] == 'unknown'
+        assert get_session_admission(first, admission_id=queued)['status'] == 'queued'
     finally:
         runner.session_store.close_all_db_handles()
 
@@ -258,8 +272,8 @@ async def test_a_message_during_the_unprompted_send_is_not_left_silent(tmp_path,
         metadata = next(meta for _chat, content, meta in sent if PAUSED in content)
         assert (metadata.get('_interim_send') is True) is (announcement == 'delivered'), sent
         assert len(failed) == (announcement == 'fails')
-        assert get_session_admission(first.db, admission_id=lost)['status'] == 'unknown'
-        assert get_session_admission(first.db, admission_id=queued)['status'] == 'queued'
+        assert get_session_admission(first, admission_id=lost)['status'] == 'unknown'
+        assert get_session_admission(first, admission_id=queued)['status'] == 'queued'
     finally:
         runner.session_store.close_all_db_handles()
 
@@ -282,11 +296,11 @@ async def test_no_notice_when_no_person_is_waiting(tmp_path, monkeypatch, boot):
             source, '[Continuing toward your standing goal]\nGoal: finish', goal_continuation=True,
             goal_session_id=sid, goal_fingerprint='definition', goal_instance=1.0, reply_expected=False,
             internal=False)
-        head = admit_session_input(first.db, epoch=first.epoch, principal_id='messaging:42', session_id=sid,
+        head = admit_session_input(first, epoch=first.epoch, principal_id='messaging:42', session_id=sid,
                                    request_id='goal-head', payload=snapshot_native(runner, goal))
-        claim_session_input(first.db, epoch=first.epoch, session_id=sid)
+        claim_session_input(first, epoch=first.epoch, session_id=sid)
         recovered, verdicts = await _restart(runner, tmp_path)
-        status = get_session_admission(recovered.db, admission_id=head['admission_id'])['status']
+        status = get_session_admission(recovered, admission_id=head['admission_id'])['status']
         if boot == 'settled':
             assert status == 'terminal'
         else:

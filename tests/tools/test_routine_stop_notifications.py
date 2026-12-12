@@ -2,7 +2,7 @@
 import pytest
 
 from tools.delegation_resume import build_recovery_instruction
-from tools.process_registry_notifications import format_process_notification
+from agent.completion_notices.rendering import format_process_notification
 
 
 @pytest.mark.parametrize("source", [None, "kill_all", "gateway_shutdown"])

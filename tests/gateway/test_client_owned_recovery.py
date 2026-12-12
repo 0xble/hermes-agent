@@ -38,7 +38,7 @@ async def test_client_owned_exit_preserves_prior_recovery_state(tmp_path, monkey
     monkeypatch.setattr(facade.GatewayRunner, "_update_runtime_status", Mock())
     monkeypatch.setattr(facade, "_shutdown_gateway_health_export", Mock())
     monkeypatch.setattr("gateway.status.flush_runtime_status_async", AsyncMock(return_value=True))
-    monkeypatch.setattr("tools.process_registry.process_registry.recover_from_checkpoint", Mock(return_value=0))
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry.recover_from_checkpoint", Mock(return_value=0))
     runner = await asyncio.to_thread(
         facade.GatewayRunner, GatewayConfig(sessions_dir=tmp_path / "sessions"))
     runner._client_owned = True

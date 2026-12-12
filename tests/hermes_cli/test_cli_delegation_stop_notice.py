@@ -1,12 +1,12 @@
 """CLI lifecycle stops pass only the unfinished outcome to delegation consumers."""
 
 from hermes_cli.cli_shutdown import _interrupt_async_delegations
-from tools.process_registry_notifications import format_process_notification
+from agent.completion_notices.rendering import format_process_notification
 
 
 def test_cli_cleanup_delegation_reason_is_outcome_only(monkeypatch):
     reasons = []
-    monkeypatch.setattr("tools.async_delegation.interrupt_all", lambda *, reason: reasons.append(reason))
+    monkeypatch.setattr("agent.subagents.background.interrupt_all", lambda *, reason: reasons.append(reason))
 
     _interrupt_async_delegations()
 

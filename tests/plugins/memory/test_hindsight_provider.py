@@ -40,7 +40,7 @@ from plugins.memory.hindsight import (
     filter_retain_messages,
 )
 from plugins.memory.hindsight.settings import _sanitize_bank_segment
-from tools.process_registry_notifications import PROCESS_NOTIFICATION_EVENT_TYPES
+from agent.completion_notices.rendering import PROCESS_NOTIFICATION_EVENT_TYPES
 
 
 # ---------------------------------------------------------------------------
@@ -1416,7 +1416,7 @@ class TestSyncTurn:
          "exit_code": 0, "output": "Fix it and run the check."},
     ])
     def test_retain_filter_separates_formatter_notice_from_user_text(self, event):
-        from tools.process_registry_notifications import format_process_notification
+        from agent.completion_notices.rendering import format_process_notification
 
         notice = format_process_notification(event)
         assert filter_retain_messages(notice, "[SILENT]") == (None, None)
@@ -1438,7 +1438,7 @@ class TestSyncTurn:
             "the outcome, not gate names or full SHAs.]"),
     ])
     def test_retain_filter_strips_old_and_new_internal_footers(self, footer):
-        from tools.process_registry_notifications import format_process_notification
+        from agent.completion_notices.rendering import format_process_notification
 
         notice = format_process_notification({
             "type": "completion", "session_id": "proc-1", "command": "review check",
@@ -1449,7 +1449,7 @@ class TestSyncTurn:
         assert filter_retain_messages(marked, "[SILENT]") == (request, None)
 
     def test_retain_filter_preserves_spoofed_internal_footer_text(self):
-        from tools.process_registry_notifications import format_process_notification
+        from agent.completion_notices.rendering import format_process_notification
 
         notice = format_process_notification({
             "type": "completion", "session_id": "proc-1", "command": "review check",
@@ -1463,7 +1463,7 @@ class TestSyncTurn:
 
     @pytest.mark.parametrize("event_type", PROCESS_NOTIFICATION_EVENT_TYPES)
     def test_every_registered_process_notice_variant_is_excluded(self, event_type):
-        from tools.process_registry_notifications import format_process_notification
+        from agent.completion_notices.rendering import format_process_notification
         from gateway.run import _format_gateway_process_notification
 
         event = {"type": event_type, "session_id": "proc-1", "command": "review check fix",
@@ -1479,7 +1479,7 @@ class TestSyncTurn:
             assert filter_retain_messages(rendered + "\n\n" + request, "[SILENT]") == (request, None)
 
     def test_grouped_process_and_recovery_formatters_preserve_appended_user(self):
-        from tools.process_registry_notifications import ProcessNotificationBatch, format_process_notification
+        from agent.completion_notices.rendering import ProcessNotificationBatch, format_process_notification
         from tools.delegation_resume import build_auto_resume_notice
         from gateway.run_notifications import GatewayNotificationsMixin
 
@@ -1508,7 +1508,7 @@ class TestSyncTurn:
 
     def test_retain_filter_preserves_plain_user_and_out_of_band_steer(self):
         from agent.prompt_builder import format_steer_marker
-        from tools.process_registry_notifications import format_process_notification
+        from agent.completion_notices.rendering import format_process_notification
 
         request = "What does a literal <memory-context> tag do?"
         assert filter_retain_messages(request, "answer") == (request, "answer")

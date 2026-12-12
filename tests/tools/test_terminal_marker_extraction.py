@@ -6,8 +6,8 @@ import subprocess
 
 import pytest
 
-from tools.environments.base import BaseEnvironment
-from tools.environments.base_session_env import _split_cwd_marker
+from terminal_backends.environment import BaseEnvironment
+from terminal_backends.environment_session_env import _split_cwd_marker
 
 
 pytestmark = pytest.mark.platforms("linux", "macos")
@@ -25,7 +25,7 @@ def _run(env, command):
         capture_output=True, text=True, timeout=10, check=False,
     )
     result = {"output": completed.stdout, "returncode": completed.returncode}
-    env._extract_cwd_from_output(result)
+    env._parse_cwd_marker(result)
     return completed, result
 
 
@@ -52,7 +52,7 @@ def test_invalid_cwd_body_is_removed_without_replacing_previous_cwd(tmp_path, bo
     assert _split_cwd_marker(output, env._cwd_marker) == (None, "beforeafter\n")
     result = {"output": output}
 
-    env._extract_cwd_from_output(result)
+    env._parse_cwd_marker(result)
 
     assert env.cwd == str(tmp_path)
     assert result == {"output": "beforeafter\n"}

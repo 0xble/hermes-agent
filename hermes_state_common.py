@@ -6,7 +6,6 @@ import errno
 import json
 import logging
 import os
-import re
 import sys
 import time
 from pathlib import Path
@@ -15,23 +14,21 @@ from typing import Any
 from hermes_cli.timefmt import EPOCH_MAX, EPOCH_MIN
 from hermes_state_keys import CRON_PRINCIPAL_ID, POLICY_PREFIX
 from hermes_state_session_signature import SESSION_SIGNATURE_TABLE_SQL, SESSION_SIGNATURE_TRIGGER_SQL
-from hermes_state_pidns import persistent_record_pidns_checkable, pid_namespace_id
-from agent.skill_commands import AUTO_LOAD_SCAFFOLD_SQL_LIKE, SKILL_EXCERPT_JOINT, SKILL_SCAFFOLD_SQL_LIKE, describe_skill_invocation
+from process_identity import persistent_record_pidns_checkable, pid_namespace_id
+from agent.skill_commands import AUTO_LOAD_SCAFFOLD_SQL_LIKE, SKILL_EXCERPT_JOINT, SKILL_SCAFFOLD_SQL_LIKE
+from session_rules.turns import describe_skill_invocation
 from agent.context_compressor import (LEGACY_SUMMARY_PREFIX, SUMMARY_PREFIX, _MERGED_PRIOR_CONTEXT_HEADER,
     _MERGED_SUMMARY_DELIMITER, _SUMMARY_END_MARKER)
 
 
 # The held-media query and its partial index must share this exact predicate: SQLite's partial-index
 # matcher is textual and a harmless-looking rewrite would make the writer scan all admissions.
+from persistence.sqlite._state.common import (
+    ROUTING_ENTRY_SESSION_INDEX_DDL as ROUTING_ENTRY_SESSION_INDEX_DDL,
+    ROUTING_ENTRY_SESSION_SQL as ROUTING_ENTRY_SESSION_SQL,
+)
+
 HELD_MEDIA_WHERE = "status!='terminal' OR json_type(payload_json, '$.api_turn_v1.media') IS NOT NULL"
-# The session a routing entry targets. Shared verbatim by idx_gateway_routing_entry_session and
-# retire_routes: deletion fences look routes up by target, and without the index each prune
-# batch parsed every routing entry (144k rows, 205 MB on a cron-heavy store).
-ROUTING_ENTRY_SESSION_SQL = "CASE WHEN json_valid(entry_json) THEN json_extract(entry_json, '$.session_id') END"
-# Built by the first prune pass inside the deletion window, never on the writable-open path: on a
-# cold large store the build reads every routing entry (seconds warm, ~100 s cold under load).
-ROUTING_ENTRY_SESSION_INDEX_DDL = ("CREATE INDEX IF NOT EXISTS idx_gateway_routing_entry_session"
-                                   f" ON gateway_routing(({ROUTING_ENTRY_SESSION_SQL}))")
 
 
 # Persisted title provenance: automatic display labels are not user-selected identities.
@@ -1438,7 +1435,7 @@ def _write_lock_holder_record(handle) -> None:
 
     Written under the flock so contenders that time out can tell an orphaned-fd holder (recorded process
     dead, flock inherited by a forked child — issue #100108) from a live wedged holder.  ``pidns``: see
-    ``hermes_state_pidns``.
+    ``process_identity``.
     """
     record = {"pid": os.getpid(), "pidns": pid_namespace_id(),
               "start_ticks": _proc_start_ticks(os.getpid()), "acquired_at": time.time()}
@@ -1453,7 +1450,7 @@ def _clear_lock_holder_record(handle) -> None:
 def _lock_holder_provably_dead(record) -> bool:
     """True ONLY when the recorded holder is provably dead or PID-recycled.  Anything indeterminate
     (no/malformed record, PID owned by another user, /proc unavailable, foreign PID namespace)
-    is False: FAIL CLOSED and defer.  Unstamped records keep probing: see ``hermes_state_pidns``."""
+    is False: FAIL CLOSED and defer.  Unstamped records keep probing: see ``process_identity``."""
     try:
         pid = int(record["pid"])
     except (KeyError, TypeError, ValueError):
@@ -1646,70 +1643,3 @@ def path_is_under(path: Path, root: Path) -> bool:
         path_key = os.path.normcase(str(path))
         root_key = os.path.normcase(str(root))
     return path_key == root_key or path_key.startswith(root_key + os.sep)
-
-
-# Openings of the background-review harness prompts (agent/background_review.py).
-_REVIEW_HARNESS_PREFIXES = (
-    "Review the conversation above and update the skill library",
-    "Review the conversation above and consider saving to memory",
-)
-
-
-def _is_background_review_harness_message(msg: dict[str, Any]) -> bool:
-    """Persisted harness prompt (older builds wrote the forked curator's turns
-    into real sessions; replaying them hijacks the session)."""
-    if not isinstance(msg, dict) or msg.get("role") not in {"user", "system"}:
-        return False
-    content = msg.get("content")
-    return isinstance(content, str) and content.lstrip().startswith(_REVIEW_HARNESS_PREFIXES)
-
-
-def _strip_background_review_harness(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drop harness messages and the curator-mode assistant reply that immediately followed each."""
-    if not messages:
-        return messages
-    out: list[dict[str, Any]] = []
-    skip_next_assistant = False
-    previous_was_harness = False
-    for msg in messages:
-        if _is_background_review_harness_message(msg):
-            # A consecutive harness prompt occupies the preceding prompt's
-            # immediate reply slot, so it must not arm another assistant skip.
-            skip_next_assistant = not previous_was_harness
-            previous_was_harness = True
-            continue
-        if skip_next_assistant:
-            skip_next_assistant = False
-            if isinstance(msg, dict) and msg.get("role") == "assistant":
-                previous_was_harness = False
-                continue  # the curator-mode reply to the harness prompt
-        previous_was_harness = False
-        out.append(msg)
-    return out
-
-
-# Matches a bare protocol/tool-name marker such as "[memory]" or "[skill_manage]".
-_STALE_TOOL_CALL_MARKER_RE = re.compile(r"^\[[A-Za-z_][A-Za-z0-9_.-]*\]$")
-
-
-def _is_stale_tool_call_marker_message(msg: dict[str, Any]) -> bool:
-    """Assistant tool-call turn whose content is a bare ``[marker]`` (an older
-    conversation_loop persisted a local template's marker as the final response)."""
-    if not isinstance(msg, dict) or msg.get("role") != "assistant" or not msg.get("tool_calls"):
-        return False
-    content = msg.get("content")
-    return isinstance(content, str) and bool(_STALE_TOOL_CALL_MARKER_RE.fullmatch(content.strip()))
-
-
-def _strip_stale_tool_call_markers(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Blank stale ``[marker]`` assistant content (replaying it teaches the model
-    to keep emitting it); tool_call/result pairing stays intact."""
-    repaired = 0
-    for msg in filter(_is_stale_tool_call_marker_message, messages):
-        msg["content"] = ""
-        repaired += 1
-    if repaired:
-        logger.info(
-            "Cleared %d stale tool-call marker message(s) while restoring session (#78148)", repaired,
-        )
-    return messages

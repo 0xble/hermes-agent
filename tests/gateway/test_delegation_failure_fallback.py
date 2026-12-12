@@ -143,7 +143,7 @@ def test_a_child_waiting_to_resume_is_not_a_failure(runner):
 
 
 def test_a_scalar_completion_carries_its_typed_failure_reason():
-    from tools.async_delegation import completion_event
+    from agent.subagents.background import completion_event
     record = {"delegation_id": "deleg_s", "goal": GOAL, "dispatched_at": 1.0, "completed_at": 2.0}
     evt, _, _ = completion_event(record, {"status": "error", "error": "429", "failure_reason": "rate_limit"}, "failed")
     failure = notice.delegation_failure(evt)

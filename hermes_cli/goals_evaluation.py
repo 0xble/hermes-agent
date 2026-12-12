@@ -57,7 +57,7 @@ def _read_goal(session_id: str, db: SessionDB) -> GoalState | None:
     try:
         if goal_autonomy_enabled():
             return load_goal(session_id, db=db)
-        raw = db.get_meta(_meta_key(session_id))
+        raw = db.state_meta.get(_meta_key(session_id))
         return GoalState.from_json(raw) if raw else None
     except Exception as exc:
         raise GoalEvaluationPersistenceError from exc
@@ -93,10 +93,10 @@ def commit_goal_snapshot(session_id: str, expected: str, state: GoalState, db: S
         validate_peer_completion(state)
         if state.to_json() != expected:
             state.mutation_id = uuid.uuid4().hex
-            db.set_meta(_meta_key(session_id), state.to_json(), cursor=cursor)
+            cursor.set(_meta_key(session_id), state.to_json())
 
     try:
-        db._execute_write(commit)
+        db.state_meta.transaction(commit)
     except GoalEvaluationConflict:
         raise
     except Exception as exc:

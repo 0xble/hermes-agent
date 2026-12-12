@@ -11,9 +11,12 @@ import pytest
 from agent.managed_worker import outbox_dir
 from agent.runtime_session_store import RuntimeSessionStore
 from hermes_cli.sessions_repair_profiles import Store
-from hermes_state import SessionDB
-from hermes_state_runtime import mutate_worker_execution, register_worker_execution
+from persistence.sqlite.conversation._store.sessions import create_session
+from persistence.sqlite.workers._executions import register_worker_execution
+from persistence.sqlite.workers._receipt import mutate_worker_execution
+from persistence_assembly import open_persistence, profile_scope
 from tests.fakes.runtime_owner import begin_runtime_epoch
+from tests.fixtures.storage_holder import raw_holder
 
 
 def _owner(db):
@@ -36,12 +39,17 @@ class Fleet:
 
     def __init__(self, home):
         self.home = home
-        self.db = SessionDB(home / 'state.db')
-        self.epoch = begin_runtime_epoch(self.db, instance_id='boot')
+        home.mkdir(parents=True, exist_ok=True)
+        self.store = open_persistence(profile_scope(home=home))
+        self.db = raw_holder(self.store)
+        self.epoch = begin_runtime_epoch(self.store, instance_id='boot')
+
+    def close(self):
+        self.store.close()
 
     def worker(self, name, rpc, *, terminal=True):
         session = f's-{name}'
-        self.db.create_session(session, 'cli')
+        create_session(self.db, session, 'cli')
         register_worker_execution(self.db, epoch=self.epoch, execution_id=name, session_id=session,
                                   generation=0, kind='compute', adoption_secret='private')
         scope = {'epoch': self.epoch, 'execution_id': name, 'session_id': session, 'generation': 0}
@@ -91,7 +99,7 @@ def fleet(tmp_path):
                             generation=0, sequence=1, operation='usage.main', payload={'input_tokens': 99})
     f.finish('conflict')
     yield f, paths
-    f.db.close()
+    f.close()
 
 
 def test_dry_run_classifies_every_stale_entry_and_changes_nothing(fleet, tmp_path, monkeypatch):
@@ -147,7 +155,7 @@ def test_a_journal_held_by_a_live_owner_is_skipped(tmp_path, monkeypatch):
         assert _verdicts(report) == {'held': 'in_use'}
         assert report['applied'] == {} and json.loads(path.read_text()) == journal
     finally:
-        f.db.close()
+        f.close()
 
 
 def test_an_entry_appended_after_the_scan_is_never_cleared_by_a_stale_delivered_verdict(fleet, tmp_path, monkeypatch):
@@ -223,8 +231,8 @@ def test_apply_is_scoped_to_the_selected_profile_unless_all_profiles_is_given(tm
         wide = _run(tmp_path / 'mine', monkeypatch, apply=True, all_profiles=True, stores=stores)
         assert wide['applied'] == {'delivered': 1} and json.loads(other_path.read_text())['pending'] == []
     finally:
-        mine.db.close()
-        other.db.close()
+        mine.close()
+        other.close()
 
 
 def test_a_symlinked_outbox_root_or_journal_is_never_read_or_written_through(fleet, tmp_path, monkeypatch):

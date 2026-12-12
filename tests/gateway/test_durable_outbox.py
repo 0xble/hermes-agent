@@ -522,6 +522,9 @@ def _final_fixture(home, sends):
         def _resolve_profile_home_for_source(self, source):
             return home
 
+        def _authorization_home_for_source(self, source):
+            return home
+
     runner = Runner()
     runner.config = SimpleNamespace(durable_outbox_enabled=True, multiplex_profiles=False)
     adapter = _FinalAdapter(runner, sends)

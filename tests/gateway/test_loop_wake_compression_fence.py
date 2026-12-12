@@ -13,6 +13,7 @@ import pytest
 from hermes_cli import goals, loops
 from tests.gateway import test_loop_interruption_recovery as recovery
 from tests.gateway.test_loop_interruption_recovery import create_loop, native_runner, scan
+from tests.fixtures.storage_seed import seed_session
 
 control_home = recovery.control_home
 
@@ -60,8 +61,8 @@ async def test_hygiene_rotation_runs_and_settles_tick_once_on_child(control_home
     async def rotate(session_entry, session_key):
         def compress():
             db = goals._get_session_db()
-            db.end_session(parent, "compression")
-            db.create_session(child, "telegram", parent_session_id=parent)
+            db.sessions.end(parent, "compression")
+            seed_session(db, child, "telegram", parent_session_id=parent)
             assert loops.migrate_loop_to_session(parent, child, reason="compression")
         await asyncio.to_thread(compress)
         session_entry.session_id = child
@@ -90,7 +91,7 @@ async def test_resume_elsewhere_during_preparation_defers_without_settling(contr
     create_loop(entry, source)
 
     async def resume_elsewhere(session_entry, session_key):
-        await asyncio.to_thread(goals._get_session_db().create_session, "unrelated", "telegram")
+        await asyncio.to_thread(seed_session, goals._get_session_db(), "unrelated", "telegram")
         switched = await runner.async_session_store.switch_session(session_key, "unrelated")
         assert switched.session_id == "unrelated"
 

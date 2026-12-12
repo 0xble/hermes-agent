@@ -1,7 +1,7 @@
 # Managed-worker restart survival
 
 Fork patch identity: `managed-worker-restart-survival`.
-Contract tests: `tests/hermes_state/test_detached_worker_readopt.py`, `tests/gateway/test_managed_worker_detach_survival.py`, `tests/gateway/test_managed_worker_interrupt_abi.py`.
+Contract tests: `tests/persistence_sqlite/core/test_detached_worker_readopt.py`, `tests/gateway/test_managed_worker_detach_survival.py`, `tests/gateway/test_managed_worker_interrupt_abi.py`.
 
 Load when changing managed-worker detach or re-adoption, `spare_live_workers`, the cross-epoch `admission-worker:` fence in `worker.adopt`, the worker's `DetachedRPC` persist resend, or socket peer-identity checks.
 

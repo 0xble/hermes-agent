@@ -10,7 +10,16 @@ import pytest_asyncio
 from gateway import session_automation as automation
 from gateway import session_local_recovery as recovery
 from gateway.session_runtime_workers import mutation_tasks, tracked_write
-from hermes_state_runtime import RuntimeStoreError, list_session_admissions
+from gateway.session_persistence import authority_persistence
+from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
+from tests.fixtures.storage_holder import policy_key, raw_holder
+
+
+def list_session_admissions(authority, *, session_id, pending_only=True):
+    """The session's admissions as row dicts, read through the authority's storage interface handle."""
+    from gateway.session_authority import admission_row
+    return [admission_row(row) for row in authority_persistence(authority).admissions.list(
+        session_id=session_id, pending_only=pending_only)]
 
 
 @pytest.mark.asyncio
@@ -76,7 +85,7 @@ async def local_owner(tmp_path, monkeypatch):
         hermes_loop_guard.set_loop_thread(None)
         await asyncio.gather(*mutation_tasks(owner))
         await connection.close()
-        owner.db.close()
+        owner.runner.session_store.close_all_db_handles()
 
 
 def _strict(monkeypatch):
@@ -123,7 +132,7 @@ async def test_capture_io_off_loop_live_snapshot_and_publication_on_loop(local_o
     first = await owner.admit_automation(owner.runner.adapters[event.source.platform], event, 'completion-1')
     replay = await owner.admit_automation(owner.runner.adapters[event.source.platform], event, 'completion-1')
     assert first.admission_id == replay.admission_id
-    rows = await asyncio.to_thread(list_session_admissions, owner.db, session_id=ref.session_id)
+    rows = await asyncio.to_thread(list_session_admissions, owner, session_id=ref.session_id)
     assert len(rows) == 1 and rows[0]['payload']['text'] == 'real completion output'
     assert set(checks) == {'_owner', '_read_local_session', '_restore_local_entry',
                            'snapshot_automation', '_publish_local_session', 'pending'}
@@ -156,14 +165,12 @@ async def test_cold_local_restore_preserves_policy_toggle_and_publishes_on_loop(
 async def test_live_local_capture_still_refuses_invalid_durable_policy(local_owner, monkeypatch):
     owner, ref = local_owner
     event = _event(owner, ref)
-    from hermes_state_local import POLICY_PREFIX
-    import sqlite3
-    with sqlite3.connect(owner.db.db_path) as conn:
-        conn.execute('DELETE FROM state_meta WHERE key=?', (POLICY_PREFIX + ref.session_id,))
+    raw_holder(authority_persistence(owner))._execute_write(
+        lambda conn: conn.execute('DELETE FROM state_meta WHERE key=?', (policy_key(ref.session_id),)))
     _strict(monkeypatch)
     with pytest.raises(RuntimeStoreError):
         await owner.admit_automation(owner.runner.adapters[event.source.platform], event, 'completion-1')
-    rows = await asyncio.to_thread(list_session_admissions, owner.db, session_id=ref.session_id)
+    rows = await asyncio.to_thread(list_session_admissions, owner, session_id=ref.session_id)
     assert rows == []
 
 
@@ -173,7 +180,9 @@ async def test_producer_capture_cancellation_cannot_reorder_human_admission(loca
     event = _event(owner, ref)
     entered, release = threading.Event(), threading.Event()
     commits, scheduled = [], []
-    original_owner, original_admit = automation._owner, automation.admit_session_input
+    # The producer's row is committed by the store's admission verb inside the ordered write.
+    admissions = authority_persistence(owner).admissions
+    original_owner, original_admit = automation._owner, admissions.admit
     def capture(*args):
         entered.set()
         assert release.wait(10)
@@ -183,7 +192,7 @@ async def test_producer_capture_cancellation_cannot_reorder_human_admission(loca
         commits.append('producer')
         return row
     monkeypatch.setattr(automation, '_owner', capture)
-    monkeypatch.setattr(automation, 'admit_session_input', commit)
+    monkeypatch.setattr(admissions, 'admit', commit)
     owner._schedule = lambda ref: scheduled.append(ref)
     _strict(monkeypatch)
     producer = asyncio.create_task(owner.admit_automation(
@@ -203,7 +212,7 @@ async def test_producer_capture_cancellation_cannot_reorder_human_admission(loca
     await asyncio.gather(*mutation_tasks(owner))
     await asyncio.sleep(0)
     assert commits == ['producer', 'human'] and scheduled == [ref]
-    rows = await asyncio.to_thread(list_session_admissions, owner.db, session_id=ref.session_id)
+    rows = await asyncio.to_thread(list_session_admissions, owner, session_id=ref.session_id)
     assert len(rows) == 1 and event._gateway_accepted
 
 
@@ -211,7 +220,7 @@ async def test_producer_capture_cancellation_cannot_reorder_human_admission(loca
 async def test_local_reaction_row_is_pinned_and_a_reset_does_not_retarget_it(local_owner):
     import json
     from gateway.platforms.event import MessageEvent
-    from hermes_state_runtime import retarget_local_automation
+    from persistence.conversation.sessions import NewSession
     owner, ref = local_owner
     live = owner.sessions[ref.session_id]
     identity = json.dumps(['plugin', 'reaction-prompts', live.route, 'reaction-v1', 'seen:' + 'e' * 64],
@@ -220,15 +229,16 @@ async def test_local_reaction_row_is_pinned_and_a_reset_does_not_retarget_it(loc
                          allow_gateway_control=False, message_id=identity,
                          metadata={'gateway_session_key': live.route, 'gateway_session_id': ref.session_id})
     await owner.admit_automation(owner.runner.adapters[event.source.platform], event, identity)
-    [row] = await asyncio.to_thread(list_session_admissions, owner.db, session_id=ref.session_id)
+    [row] = await asyncio.to_thread(list_session_admissions, owner, session_id=ref.session_id)
     descriptor = row['payload']['local_automation_v1']
     # The committed identity, not adapter metadata, pins the conversation it was made in.
     assert descriptor['reaction_session_id'] == ref.session_id
     assert automation.restore_local_automation(owner, ref, row).allow_gateway_control is False
-    owner.db.create_session(session_id='after-reset', source='cli')
-    moved = retarget_local_automation(owner.db, epoch=owner.epoch, session_id=ref.session_id,
-                                      principal_id=row['principal_id'], old_targets=[ref.session_id],
-                                      new_target='after-reset')
+    store = authority_persistence(owner)
+    store.sessions.create(NewSession(session_id='after-reset', source='cli'))
+    moved = store.admissions.retarget_local_automation(epoch=owner.epoch, session_id=ref.session_id,
+                                                       principal_id=row['principal_id'], old_targets=[ref.session_id],
+                                                       new_target='after-reset')
     assert moved == []
 
 

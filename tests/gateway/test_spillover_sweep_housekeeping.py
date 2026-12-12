@@ -29,7 +29,7 @@ class _TickBudgetStopEvent(threading.Event):
 
 
 def test_gateway_tick_sweeps_spillover_on_the_retention_window(monkeypatch):
-    import tools.tool_result_storage as trs
+    import tools.results as trs
 
     ages = []
     monkeypatch.setattr(trs, "cleanup_spillover_cache", lambda max_age_hours=None: ages.append(max_age_hours) or 0)

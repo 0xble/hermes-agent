@@ -14,6 +14,7 @@ from agent.message_metadata import (
     CANONICAL_ROW, DATA_USE, DB_ROW_SNAPSHOT, MESSAGE_UID, PERSISTENCE_ONLY_MESSAGE_FIELDS, TOOL_CALL_UID, TOOL_CALL_UIDS,
 )
 from hermes_state_keys import admission_fingerprint
+from persistence.core.errors import AuthorityRefusal
 
 
 class SessionGoneEvent(NamedTuple):
@@ -22,16 +23,9 @@ class SessionGoneEvent(NamedTuple):
     reason: str
 
 
-class RuntimeStoreError(ValueError):
-    """A refusal by the state authority. ``reason`` is the bounded wire code (callers compare it as a
-    string); ``field`` and ``detail`` name the check that fired and why, so a client and the gateway
-    log can tell the reasons' many checks apart instead of reporting the bare code."""
-
-    def __init__(self, reason: str, *, field: str | None = None, detail: str | None = None):
-        self.reason = reason
-        self.field = _one_line(field, 80)
-        self.detail = _one_line(detail, 160)
-        super().__init__(reason)
+# The storage interface's refusal: gateway code that still names ``RuntimeStoreError`` raises and catches the very
+# class the store's verbs raise (same ``reason``/``field``/``detail`` contract).
+RuntimeStoreError = AuthorityRefusal
 
 
 #: The one ``admission_conflict`` that proves the request was already admitted: this principal's
@@ -1232,11 +1226,7 @@ def apply_worker_receipt(db, *, epoch, execution_id, session_id, generation, seq
             compact_terminal_receipts(conn, execution_id)
         return result
     write._state_operation = operation
-    from hermes_state_receipt_batch import submit
-    from hermes_state_runtime_privacy import prepare_owned_write, resolve_worker_owners, run_owned_write, worker_owners
-    declared = worker_owners(session_id, operation, payload)
-    owners, guarded = prepare_owned_write(
-        db, write, declared, resolve=lambda conn: resolve_worker_owners(conn, declared, operation, payload, execution_id))
-    # Concurrent receipts share one commit; any member that cannot is answered by this solo path.
-    return submit(db, guarded, owners, operation, execution_id, patience_s=db._TRANSCRIPT_WRITE_PATIENCE_S,
-                  solo=lambda **options: run_owned_write(db, guarded, owners, **options))
+    from hermes_state_runtime_privacy import execute_owned_write, resolve_worker_owners, worker_owners
+    owners = worker_owners(session_id, operation, payload)
+    return execute_owned_write(db, write, owners, patience_s=db._TRANSCRIPT_WRITE_PATIENCE_S,
+        resolve=lambda conn: resolve_worker_owners(conn, owners, operation, payload, execution_id))

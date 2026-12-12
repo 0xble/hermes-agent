@@ -12,7 +12,7 @@ import logging
 from dataclasses import dataclass
 from time import monotonic
 
-from hermes_state_compression import COMPRESSION_LOCK_TTL_SECONDS
+from persistence.sqlite.conversation._store.compression import COMPRESSION_LOCK_TTL_SECONDS
 
 logger = logging.getLogger("gateway.run")
 

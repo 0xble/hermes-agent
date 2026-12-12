@@ -88,7 +88,7 @@ def test_scanner_flags_unlisted_imports_even_in_blocks_with_placeholders():
     markdown = textwrap.dedent("""\
         ```python title="plugin.py"
         from agent.memory_provider import MemoryProvider
-        from tools.approval_smart import judge
+        from approval.smart import judge
         from plugins.web.my_backend.provider import MyProvider
         from agent.memory_providers import MemoryProvider as Typo
         class P(MemoryProvider): …  # prose placeholder
@@ -96,36 +96,36 @@ def test_scanner_flags_unlisted_imports_even_in_blocks_with_placeholders():
         ```
 
         ```py
-        from tools.approval import \\
+        from approval.gate import \\
             _continued
         class P: …
         ```
 
         ```python
-        if enabled: from tools.approval import _inline
+        if enabled: from approval.gate import _inline
         class P: …
         ```
 
         ```python
         from typing import TYPE_CHECKING
         if TYPE_CHECKING:
-            from tools.approval import _typing_only
+            from approval.gate import _typing_only
         class P: …
         ```
 
         ```bash
-        python -c 'from tools.approval import _private'
+        python -c 'from approval.gate import _private'
         ```
         """)
 
-    assert scan(markdown) == ({"tools.approval_smart.judge", "tools.approval._continued", "tools.approval._inline",
+    assert scan(markdown) == ({"approval.smart.judge", "approval.gate._continued", "approval.gate._inline",
                                "agent.memory_providers.MemoryProvider (core ships no agent.memory_providers)"}, [])
 
 
 def test_scanner_reports_blocks_it_cannot_parse_instead_of_guessing():
     markdown = textwrap.dedent("""\
         ```python
-        from tools.approval import _hidden
+        from approval.gate import _hidden
         success_response(image=<url>)
         ```
 
@@ -140,42 +140,42 @@ def test_scanner_reports_blocks_it_cannot_parse_instead_of_guessing():
 def test_scanner_reads_long_and_tilde_fences_to_their_matching_close():
     markdown = textwrap.dedent("""\
         ````python
-        from tools.approval import _four
+        from approval.gate import _four
         EXAMPLE = '''
         ```
         '''
-        from tools.approval import _after_inner_backticks
+        from approval.gate import _after_inner_backticks
         ````
 
         ~~~python
-        from tools.approval import _tilde
+        from approval.gate import _tilde
         EXAMPLE = '''
         ```
         '''
-        from tools.approval import _after_backticks_in_tilde
+        from approval.gate import _after_backticks_in_tilde
         ~~~
 
         ```text
         ~~~python
-        from tools.approval import _inside_text_fence
+        from approval.gate import _inside_text_fence
         ~~~
         ```
         """)
 
-    assert scan(markdown)[0] == {"tools.approval._four", "tools.approval._after_inner_backticks",
-                                 "tools.approval._tilde", "tools.approval._after_backticks_in_tilde"}
+    assert scan(markdown)[0] == {"approval.gate._four", "approval.gate._after_inner_backticks",
+                                 "approval.gate._tilde", "approval.gate._after_backticks_in_tilde"}
 
 
 def test_scanner_closes_fences_whose_indent_differs_from_the_opener():
-    markdown = ("```python\nfrom tools.approval import _hidden\n ```\n\n"
-                "  ```python\nfrom tools.approval import _opener_indented\n```\n\n"
-                "1. step\n\n   ```python\n   from tools.approval import _in_list_item\n     ```\n\n"
-                "```python\nEXAMPLE = '''\n    ```\n'''\nfrom tools.approval import _after_indented_code\n```\n\n"
-                '  ```python\n  EXAMPLE = """\n    ```\n  """\n  from tools.approval import _after_closer_two_past_opener\n  ```\n')
+    markdown = ("```python\nfrom approval.gate import _hidden\n ```\n\n"
+                "  ```python\nfrom approval.gate import _opener_indented\n```\n\n"
+                "1. step\n\n   ```python\n   from approval.gate import _in_list_item\n     ```\n\n"
+                "```python\nEXAMPLE = '''\n    ```\n'''\nfrom approval.gate import _after_indented_code\n```\n\n"
+                '  ```python\n  EXAMPLE = """\n    ```\n  """\n  from approval.gate import _after_closer_two_past_opener\n  ```\n')
 
-    assert scan(markdown) == ({"tools.approval._hidden", "tools.approval._opener_indented",
-                               "tools.approval._in_list_item", "tools.approval._after_indented_code",
-                               "tools.approval._after_closer_two_past_opener"}, [])
+    assert scan(markdown) == ({"approval.gate._hidden", "approval.gate._opener_indented",
+                               "approval.gate._in_list_item", "approval.gate._after_indented_code",
+                               "approval.gate._after_closer_two_past_opener"}, [])
 
 
 def test_scanner_reads_fences_the_mdx_site_renders():
@@ -183,7 +183,7 @@ def test_scanner_reads_fences_the_mdx_site_renders():
         <Tabs>
         <TabItem value="py">
         ```python
-        from tools.approval import _in_tab
+        from approval.gate import _in_tab
         ```
         </TabItem>
         </Tabs>
@@ -191,24 +191,24 @@ def test_scanner_reads_fences_the_mdx_site_renders():
         <details>
         <summary>Full example</summary>
         ```python
-        from tools.approval import _in_details
+        from approval.gate import _in_details
         ```
         </details>
 
         - step
 
               ```python
-              from tools.approval import _four_past_item
+              from approval.gate import _four_past_item
               ```
 
               ```python
-              from tools.approval import _unparsable_four_past_item
+              from approval.gate import _unparsable_four_past_item
               success_response(image=<url>)
               ```
         """)
 
-    assert scan(markdown) == ({"tools.approval._in_tab", "tools.approval._in_details",
-                               "tools.approval._four_past_item"}, [22])
+    assert scan(markdown) == ({"approval.gate._in_tab", "approval.gate._in_details",
+                               "approval.gate._four_past_item"}, [22])
 
 
 def test_plugin_docs_import_only_the_published_plugin_api():

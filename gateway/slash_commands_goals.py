@@ -1,4 +1,4 @@
-"""Autonomy-loop gateway commands: /goal, /subgoal, /heartbeat, /loop, /refine, /review.
+"""Autonomy-loop gateway commands: /goal, /loop, /refine, /review.
 Bound onto ``GatewayRunner`` through ``GatewaySlashCommandsMixin``."""
 
 from __future__ import annotations
@@ -30,11 +30,16 @@ def _mgr_call(prefix: str, fn, *args, errors=(RuntimeError, ValueError)):
 
 
 class GatewayGoalCommandsMixin:
-    """Autonomy-loop gateway commands: /goal, /subgoal, /heartbeat, /loop, /refine, /review."""
+    """Autonomy-loop gateway commands: /goal, /loop, /refine, /review."""
 
     async def _handle_goal_command(self, event: MessageEvent) -> str:
-        from hermes_cli.goal_command import dispatch_goal_command
+        from hermes_cli.goal_command import dispatch_goal_command, is_subgoal_form
         from hermes_cli.goals import last_user_message_from_db
+
+        # The access gate admitted /goal; its criteria forms also need their own ``goal-add`` permission.
+        if (event.source is not None and is_subgoal_form(event.get_command_args() or "")
+                and (denied := self._check_slash_access(event.source, "goal-add"))):
+            return denied
 
         mgr, _session_entry = await self._get_goal_manager_for_event(event)
         if mgr is None:
@@ -268,7 +273,7 @@ class GatewayGoalCommandsMixin:
             error = None
         if error:
             return error
-        from tools.approval_context import reset_current_session_key, set_current_session_key
+        from approval.context import reset_current_session_key, set_current_session_key
 
         def _dispatch():
             from agent.review_engine import start_review
@@ -369,13 +374,22 @@ class GatewayGoalCommandsMixin:
                 route = {k: v for k, v in route.items() if v}
         except Exception:
             route = {}
+        from hermes_cli.heartbeat import HeartbeatManager
+
         def _dispatch():
-            # Loop and goal state load and save through the shared SessionDB lock: off the loop.
+            # Loop, heartbeat and goal state load and save through the shared SessionDB lock: off the loop.
             mgr = LoopManager(session_id=sid)
-            result = dispatch_loop_command(mgr, (event.get_command_args() or "").strip(), route=route)
+            result = dispatch_loop_command(mgr, (event.get_command_args() or "").strip(), route=route,
+                                           heartbeat=HeartbeatManager(session_id=sid))
             output = result.get("output") or ""
             if result.get("created") and _quiet_bool(lambda: goal_blocks_loop_tick(mgr.session_id)):
                 output += t("gateway.loop.goal_defers_note")
-            return output
+            return output, result.get("heartbeat")
 
-        return await self._run_in_executor_with_context(_dispatch)
+        output, heartbeat = await self._run_in_executor_with_context(_dispatch)
+        quick_key = self._session_key_for_source(event.source) if event.source else None
+        if quick_key and heartbeat == "resume":
+            self._register_heartbeat_watch(quick_key, event.source, sid)
+        elif quick_key and heartbeat in {"stop", "clear", "cancel", "off"}:
+            self._unregister_heartbeat_watch(quick_key)
+        return output

@@ -6,7 +6,7 @@ receipt with an fsynced write (``save``). Both used to run on the owner loop: on
 (a network filesystem holding SQLite's WAL ``-shm`` lock for seconds) every poll stopped every
 socket, timer, Stop and liveness probe the gateway serves for as long as the read took.
 
-Real GatewayRunner + SessionAuthority + SessionDB; storage is slowed at the store's own choke points
+Real GatewayRunner + SessionAuthority + store; storage is slowed at the store's own choke points
 (and the journal write), and a stall is decided by loop progress while each slowed call waits
 (``tests.loop_progress``), not by tick lag against a wall-clock bound.
 """
@@ -26,7 +26,6 @@ async def _owner(tmp_path, monkeypatch, run_job):
     from gateway.run import GatewayRunner
     from tests.fakes.runtime_owner import initialize_session_authority
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    monkeypatch.setattr('hermes_state.DEFAULT_DB_PATH', tmp_path / 'state.db')
     monkeypatch.setattr(run, '_load_gateway_config', lambda *a: {'model': {}, 'platform_toolsets': {'cli': []}})
     monkeypatch.setattr(jobs, 'get_job', lambda jid: {'id': jid, 'prompt': 'report', 'model': 'm', 'name': 'job'})
     monkeypatch.setattr(scheduler, 'run_job', run_job)
@@ -37,25 +36,26 @@ async def _owner(tmp_path, monkeypatch, run_job):
 
 
 def _slow_store(monkeypatch, slow, probe, read_held=lambda: None):
-    """Every SessionDB read and write is held by ``probe`` while ``slow`` is set, on whatever thread.
+    """Every store read and write is held by ``probe`` while ``slow`` is set, on whatever thread.
 
     ``read_held`` runs on the reading thread after the probe held a read, so a test can record which
     of the operations it covers were measured."""
-    from hermes_state import SessionDB
-    read, write = SessionDB._read_ctx, SessionDB._execute_write
+    from tests.fixtures.storage_holder import holder_type
+    holder = holder_type()
+    read, write = holder._read_ctx, holder._execute_write
 
     def _read_ctx(self, *args, **kwargs):
         if slow.is_set():
-            probe.hold('a SessionDB read')
+            probe.hold('a store read')
             read_held()
         return read(self, *args, **kwargs)
 
     def _execute_write(self, *args, **kwargs):
         if slow.is_set():
-            probe.hold('a SessionDB write')
+            probe.hold('a store write')
         return write(self, *args, **kwargs)
-    monkeypatch.setattr(SessionDB, '_read_ctx', _read_ctx)
-    monkeypatch.setattr(SessionDB, '_execute_write', _execute_write)
+    monkeypatch.setattr(holder, '_read_ctx', _read_ctx)
+    monkeypatch.setattr(holder, '_execute_write', _execute_write)
 
 
 @pytest.mark.asyncio
@@ -79,11 +79,11 @@ async def test_cron_owner_polls_keep_the_loop_ticking_on_slow_storage(tmp_path, 
     from gateway import session_cron
     read_admission = session_cron._read_admission
 
-    def _read_admission(db, admission_id, with_result):
+    def _read_admission(store, admission_id, with_result):
         # ``status`` reads the result, ``cancel`` never does.
         current.op = 'status' if with_result else 'cancel'
         try:
-            return read_admission(db, admission_id, with_result)
+            return read_admission(store, admission_id, with_result)
         finally:
             current.op = None
     monkeypatch.setattr(session_cron, '_read_admission', _read_admission)

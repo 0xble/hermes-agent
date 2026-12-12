@@ -53,6 +53,26 @@ launch lane's deliberate unbound home/terminal state. Duplicate Telegram rich-me
 tests retain the newer superset (including inline-fence and ordered-start assertions),
 not the stale second definitions that shadowed it.
 
+## v1.0.0 sync ratchet findings
+
+The v1.0.0 merge raised the hosted ratchet on lines the fork did not author. Each class has one disposition.
+
+- **PLC0415 in `tools/`.** Upstream v1.0.0 keeps these imports inside functions, and most flagged lines
+  are byte-identical to the tag. The rule is fork-only, so hoisting would diverge from upstream across the
+  whole tree for no behavior gain, and a hoist can create import cycles the tag avoids. Each line carries
+  `# health: allow PLC0415 -- <why>` naming the upstream (or pre-sync fork) module that keeps it lazy.
+  Hoisting belongs to a later `tools/` import rework that sweeps the cycles first.
+- **BLE001.** The 5 catch-alls sit at isolation boundaries (store-error logging, migration step results,
+  MCP runtime teardown) and each allow comment names what the broad catch protects.
+- **CC and FILE_LINES.** Fork code was extracted without behavior change into sibling modules
+  (`agent/error_classifier_rules.py`, `gateway/session_authority_drain.py`,
+  `gateway/run_busy_slash_confirm.py`, `hermes_cli/goals_gate.py`, `pm/uv_cache_merge.py`,
+  `persistence/sqlite/_holder_files.py`, `tools/terminal_tool_cwd.py`). Origin modules re-import moved
+  names so existing patch seams hold, except the pm seed helpers and the state-db guard knobs, whose tests
+  now patch the owning module.
+- **Desktop TypeScript CC (3 functions).** The code is upstream's, unmodified. Each is annotated
+  `# health: allow CC` and retires with the next upstream decomposition of that file.
+
 ## Retirement and rollback
 
 Retire when a later frozen upstream baseline includes equivalent decomposition.

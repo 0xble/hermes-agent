@@ -10,8 +10,15 @@ notification.
 import pytest
 
 from gateway.session_contract import SessionActor
-from hermes_state_runtime import list_session_admissions
 from tests.gateway.test_automation_notification_category import _authority
+
+
+def list_session_admissions(authority, *, session_id, pending_only=True):
+    """The session's admissions as row dicts, read through the authority's storage interface handle."""
+    from gateway.session_authority import admission_row
+    from gateway.session_persistence import authority_persistence
+    return [admission_row(row) for row in authority_persistence(authority).admissions.list(
+        session_id=session_id, pending_only=pending_only)]
 
 
 @pytest.mark.asyncio
@@ -57,11 +64,11 @@ async def test_local_completion_admits_when_the_origin_is_rebuilt(tmp_path, monk
             raise_not_accepted=True,
         )
         assert injected is True
-        rows = list_session_admissions(authority.db, session_id=ref.session_id, pending_only=False)
+        rows = list_session_admissions(authority, session_id=ref.session_id, pending_only=False)
         assert rows, 'the completion never entered the session FIFO'
         assert live.source.message_id is None
         authority.sessions.pop(ref.session_id)
         assert runner._bind_registered_local_source(adapter, copied) is None
     finally:
         reset_hermes_home_override(token)
-        authority.db.close()
+        runner.close_all_session_db_handles()

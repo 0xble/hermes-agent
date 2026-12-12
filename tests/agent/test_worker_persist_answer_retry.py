@@ -16,10 +16,13 @@ from agent import runtime_session_store as rss
 from agent.managed_worker import worker_error_reason
 from agent.runtime_session_store import (RuntimeSessionStore, WorkerAnswerTimeout, WorkerOwnerLinkLost,
                                          WorkerPersistenceError)
-from hermes_state import SessionDB
-from hermes_state_runtime import (RuntimeStoreError, adopt_worker_execution, mutate_worker_execution,
-                                  register_worker_execution)
+from dataclasses import asdict
+
+from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
+from persistence_assembly import open_persistence, profile_scope
 from tests.fakes.runtime_owner import begin_runtime_epoch
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session
 
 EXECUTION = 'admission-worker:persist-retry'
 
@@ -58,7 +61,7 @@ class Owner:
     def __call__(self, method, **params):
         self.methods.append(method)
         if method == 'worker.adopt':
-            return adopt_worker_execution(self.db, epoch=self.epoch, **params, adoption_secret='private')
+            return asdict(self.db.worker_executions.adopt(epoch=self.epoch, **params, adoption_secret='private'))
         fault = None
         if params['operation'] == 'session.create':
             self.reserve(params['payload'])
@@ -69,7 +72,7 @@ class Owner:
             fault = fault()
         if fault in ('late', 'lost'):
             if fault == 'late':
-                commit = threading.Thread(target=mutate_worker_execution, args=(self.db,), kwargs=params)
+                commit = threading.Thread(target=self.db.worker_executions.persist_operation, kwargs=params)
                 commit.start()
                 self.late.append(commit)
             if self.clock is not None:
@@ -78,18 +81,18 @@ class Owner:
         if isinstance(fault, Exception):
             raise fault
         try:
-            return mutate_worker_execution(self.db, **params)
+            return self.db.worker_executions.persist_operation(**params)
         except RuntimeStoreError as exc:  # WorkerRPC's typing of an owner error response
             raise WorkerPersistenceError(str(exc)) from exc
 
     def reserve(self, payload):
         """The gateway reserves the worker's row with its routing identity before launch; a worker
         may only restate it. Stamp the identity this test's agent derives (cwd, repo, profile)."""
-        from hermes_state_worker_lifecycle import _IDENTITY_FIELDS
+        from persistence.sqlite.workers._lifecycle import _IDENTITY_FIELDS
         fields = {key: payload[key] for key in sorted(_IDENTITY_FIELDS) if payload.get(key) is not None}
         if fields:
             assignments = ','.join(f'{key}=?' for key in fields)
-            self.db._execute_write(lambda conn: conn.execute(
+            raw_holder(self.db)._execute_write(lambda conn: conn.execute(
                 f'UPDATE sessions SET {assignments} WHERE id=?', (*fields.values(), 's')))
 
     def stop_now(self):
@@ -103,12 +106,12 @@ class Owner:
 
 
 def _setup(tmp_path, clock, faults, *, watched=True):
-    db = SessionDB(tmp_path / 'state.db')
-    db.create_session('s', 'cli')
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, 's', 'cli')
     owner = Owner(db, clock, faults)
     owner.epoch = begin_runtime_epoch(db, instance_id='first')
     scope = dict(epoch=owner.epoch, execution_id=EXECUTION, session_id='s', generation=0)
-    register_worker_execution(db, **scope, kind='compute', adoption_secret='private')
+    db.worker_executions.register(**scope, kind='compute', adoption_secret='private')
     store = RuntimeSessionStore(owner, scope, tmp_path / 'outbox')
     if watched:
         store.stop_watch = owner.watch  # execute() hands the store its WorkerControls
@@ -116,11 +119,11 @@ def _setup(tmp_path, clock, faults, *, watched=True):
 
 
 def _contents(db):
-    return [row['content'] for row in db.get_messages('s')]
+    return [row.content for row in db.messages.read_transcript('s')]
 
 
 def _receipts(db):
-    return db._read_one('SELECT COUNT(*) FROM worker_receipts')[0]
+    return raw_holder(db)._read_one('SELECT COUNT(*) FROM worker_receipts')[0]
 
 
 def _assert_ended_as_link_loss(store, owner, failed):

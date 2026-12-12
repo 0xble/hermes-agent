@@ -6,7 +6,7 @@ Fork patch identity: `worker-receipt-group-commit`.
 
 Managed-worker receipts (`apply_worker_receipt`, every `worker.persist` family) that are waiting
 for the state.db writer at the same moment share one transaction and one commit
-(`hermes_state_receipt_batch.submit`). The first receipt with nothing in flight leads. It takes the
+(`persistence/sqlite/workers/_receipt_batch.submit`). The first receipt with nothing in flight leads. It takes the
 writer mutex through `SessionDB._execute_write` and freezes up to `MAX_BATCH` (32) queued receipts
 before entering shared privacy admission. Later receipts must wait for the next admission. Each
 admitted member runs in its own savepoint. A batch has at most 1 receipt per execution. The oldest
@@ -44,7 +44,7 @@ and a 214 ms p50 receipt latency on the previous path, and 14 commits, 0.5 s and
 
 ## Verification
 
-Contract tests: `tests/hermes_state/test_worker_receipt_group_commit.py`.
+Contract tests: `tests/persistence_sqlite/core/test_worker_receipt_group_commit.py`.
 
 The tests cover a burst committing once, a failing member failing alone with its solo error, the
 sequence and digest fences for overlapping receipts, caller context and write metrics, a queued

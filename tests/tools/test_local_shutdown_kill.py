@@ -10,9 +10,9 @@ from unittest.mock import Mock
 import psutil
 import pytest
 
-from tools.environments import base
-from tools.environments.local import LocalEnvironment
-from tools.interrupt import set_interrupt
+from terminal_backends import environment as base
+from terminal_backends.local import LocalEnvironment
+from tools.context import set_interrupt
 
 pytestmark = pytest.mark.platforms("linux", "macos")
 RECORDED = 178864182760
@@ -158,7 +158,7 @@ def test_nested_deadline_execute_still_answers_stop_on_tool_thread():
     Rebinding the inner wait to its own deadline worker would hide /stop aimed at the tool thread.
     """
     from agent.deadline import run_bounded_sync
-    from tools.interrupt import acting_for_tid
+    from tools.context import acting_for_tid
 
     env = LocalEnvironment()
     spawned = []
@@ -202,7 +202,7 @@ def test_shutdown_escalation_rechecks_group_identity(monkeypatch, owned_group, r
     proc, signals = owned_group
     children = Mock(side_effect=AssertionError("shutdown scanned descendants"))
     monkeypatch.setattr(psutil, "Process", lambda _pid: SimpleNamespace(children=children))
-    monkeypatch.setattr("tools.environments.local._wait_for_group_exit", lambda *_: False)
+    monkeypatch.setattr("terminal_backends.local._wait_for_group_exit", lambda *_: False)
     monkeypatch.setattr("gateway.status.get_process_start_time",
                         lambda _pid: RECORDED + (500000 if signals and recycled_after_term else 0))
     set_interrupt(True, reason="gateway shutdown")
@@ -240,7 +240,7 @@ def test_normal_kill_still_sweeps_identity_checked_escapees(monkeypatch, owned_g
     descendant.status.return_value = psutil.STATUS_RUNNING
     children = Mock(return_value=[descendant])
     monkeypatch.setattr(psutil, "Process", lambda _pid: SimpleNamespace(children=children))
-    monkeypatch.setattr("tools.environments.local._wait_for_group_exit", lambda _proc, _pgid, _timeout: False)
+    monkeypatch.setattr("terminal_backends.local._wait_for_group_exit", lambda _proc, _pgid, _timeout: False)
     set_interrupt(True, reason="explicit stop requested")
     try:
         object.__new__(LocalEnvironment)._kill_process(proc)

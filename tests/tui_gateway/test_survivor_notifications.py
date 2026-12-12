@@ -7,14 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from tools.process_registry import ProcessRegistry, ProcessSession
-from tools.process_registry_notifications import format_process_notification
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+from agent.completion_notices.rendering import format_process_notification
 from tui_gateway import server
 
 
 def _survivor_registry(tmp_path, monkeypatch, session_key="tui-session"):
     home = tmp_path / "home"
-    monkeypatch.setattr("tools.process_registry.get_hermes_home", lambda: home)
+    monkeypatch.setattr("terminal_backends.process_registry.get_hermes_home", lambda: home)
     registry = ProcessRegistry()
     session = ProcessSession(
         id="proc_tui_survivor", command="make test", task_id=session_key,
@@ -112,8 +112,8 @@ def test_busy_poller_keeps_survivor_for_post_turn_drain(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_emit", lambda method, sid, payload: status.append((method, sid, payload)))
     monkeypatch.setattr(server, "_notif_claim_turn", lambda current: False)
     monkeypatch.setattr(server, "_notif_submit", lambda *args, **kwargs: submitted.append((args, kwargs)))
-    monkeypatch.setattr("tools.async_delegation.claim_event_delivery", lambda evt, consumer: "claim")
-    monkeypatch.setattr("tools.async_delegation.complete_event_delivery", lambda evt, claim: None)
+    monkeypatch.setattr("agent.subagents.background.claim_event_delivery", lambda evt, consumer: "claim")
+    monkeypatch.setattr("agent.subagents.background.complete_event_delivery", lambda evt, claim: None)
 
     server._notif_handle_ready(
         "tui-sid", session, [event], set(), registry,
@@ -137,8 +137,8 @@ def test_owned_post_turn_drain_emits_and_acks_survivor(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_emit", lambda method, sid, payload: status.append((method, sid, payload)))
     monkeypatch.setattr(server, "_notif_claim_turn", lambda current: True)
     monkeypatch.setattr(server, "_notif_submit", lambda *args, **kwargs: submitted.append((args, kwargs)))
-    monkeypatch.setattr("tools.async_delegation.claim_event_delivery", lambda evt, consumer: "claim")
-    monkeypatch.setattr("tools.async_delegation.complete_event_delivery", lambda evt, claim: None)
+    monkeypatch.setattr("agent.subagents.background.claim_event_delivery", lambda evt, consumer: "claim")
+    monkeypatch.setattr("agent.subagents.background.complete_event_delivery", lambda evt, claim: None)
 
     registry.completion_queue.put(event)
     drained = registry.drain_notifications(session_key="tui-session", skip_poll_observed=False)
@@ -181,8 +181,8 @@ def test_refused_survivor_poller_is_bounded_without_blocking_other_events(tmp_pa
     for name in ("_poll_bot_live_delivery_guarded", "_maybe_fire_tui_loop_tick",
                  "_maybe_fire_tui_heartbeat_tick", "_maybe_resume_tui_parked_goal", "_notif_poll_kanban"):
         monkeypatch.setattr(server, name, lambda *args: None)
-    monkeypatch.setattr("tools.process_registry.process_registry", registry)
-    monkeypatch.setattr("tools.async_delegation.maybe_sweep_orphaned_completions", lambda queue: None)
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry", registry)
+    monkeypatch.setattr("agent.subagents.background.maybe_sweep_orphaned_completions", lambda queue: None)
     registry.completion_queue.put(event)
     worker = threading.Thread(target=server._notification_poller_scoped_loop, args=(stop, "tui-sid", session), daemon=True)
     worker.start()
@@ -220,10 +220,10 @@ def test_poller_path_acks_survivor_after_status_emission(tmp_path, monkeypatch):
     for name in ("_poll_bot_live_delivery_guarded", "_maybe_fire_tui_loop_tick",
                  "_maybe_fire_tui_heartbeat_tick", "_maybe_resume_tui_parked_goal", "_notif_poll_kanban"):
         monkeypatch.setattr(server, name, lambda *args: None)
-    monkeypatch.setattr("tools.process_registry.process_registry", registry)
-    monkeypatch.setattr("tools.async_delegation.maybe_sweep_orphaned_completions", lambda queue: None)
-    monkeypatch.setattr("tools.async_delegation.claim_event_delivery", lambda evt, consumer: "claim")
-    monkeypatch.setattr("tools.async_delegation.complete_event_delivery", lambda evt, claim: None)
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry", registry)
+    monkeypatch.setattr("agent.subagents.background.maybe_sweep_orphaned_completions", lambda queue: None)
+    monkeypatch.setattr("agent.subagents.background.claim_event_delivery", lambda evt, consumer: "claim")
+    monkeypatch.setattr("agent.subagents.background.complete_event_delivery", lambda evt, claim: None)
     registry.completion_queue.put(event)
     worker = threading.Thread(target=server._notification_poller_scoped_loop, args=(stop, "tui-sid", session), daemon=True)
     worker.start()
@@ -243,7 +243,7 @@ def test_notifications_off_mutes_repeated_dedup_key(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_background_notifications_off", lambda _: True)
     monkeypatch.setattr(server, "_notif_claim_turn", lambda current: True)
     monkeypatch.setattr(server, "_notif_dispatch_event", lambda *args: dispatched.append(args) or True)
-    monkeypatch.setattr("tools.process_registry.process_registry", registry)
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry", registry)
     match = dict(event, type="watch_match", pattern="FAIL", output="FAIL: same line")
     emitted = set()
     for _ in range(2):

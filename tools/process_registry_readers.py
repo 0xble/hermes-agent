@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
-    from tools.process_registry import ProcessRegistry as ConcreteProcessRegistry, ProcessSession
+    from terminal_backends.process_registry import ProcessRegistry as ConcreteProcessRegistry, ProcessSession
 
 class ProcessRegistry:
     def _finish_reader(self, session, decoder, append, label, wait, exit_code) -> None:
@@ -16,7 +16,7 @@ class ProcessRegistry:
         daemon thread, so it must keep waiting rather than publish a false completion
         and discard the only ``Popen`` handle that can reap the child.
         """
-        from tools.process_registry import suppress, logger
+        from terminal_backends.process_registry import suppress, logger
         with suppress(Exception):
             tail = decoder.decode(b"", final=True)
             if tail:
@@ -43,27 +43,29 @@ class ProcessRegistry:
 
         One ``execute()`` per tick: the read command also reports the process
         status (see ``log_delta_command``). Sandboxes rate-limit exec starts."""
-        from tools.process_registry import shlex, time, parse_log_delta_reply, fallback_exit_code
+        import shlex  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
+        import time  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
+        from terminal_backends.process_registry_env_log import fallback_exit_code, parse_log_delta_reply, unreachable_tick  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
         registry = cast("ConcreteProcessRegistry", self)
         q = shlex.quote
-        # Byte offset already read from the log (bytes, not chars: the shell counts bytes).
-        prev_output_bytes = 0
+        prev_output_bytes = 0  # byte offset already read from the log (bytes, not chars: the shell counts bytes)
         while not session.exited:
             time.sleep(2)
             try:
-                # Read only the bytes written since the last poll, plus the process status.
-                raw = env.execute(
+                result = env.execute(  # new bytes + status; absolute paths: "/" survives the job deleting its cwd
                     registry._log_delta_command(q(log_path), prev_output_bytes, q(pid_path), q(exit_path)),
-                    timeout=10).get("output", "")
-                reply = parse_log_delta_reply(raw)
+                    cwd="/", timeout=10)
+                if unreachable_tick(env, result, session):  # the poll never reached the process: not an exit
+                    continue
+                reply = parse_log_delta_reply(result.get("output", ""))
                 delta = reply.delta if reply else ""
                 if reply:
-                    if reply.offset < prev_output_bytes:
-                        # Log rotated/truncated: what we hold no longer lines up. Restart.
+                    if reply.offset < prev_output_bytes:  # log rotated/truncated: what we hold no longer lines up
                         with session._lock:
                             if session.exited:
                                 return
                             session.output_buffer = ""
+                            session._scrubber.flush()  # with any value prefix held back from the old log
                     prev_output_bytes = reply.size
                 if delta:
                     # A kill that landed after this fetch already published its output
@@ -71,9 +73,7 @@ class ProcessRegistry:
                     with session._lock:
                         if session.exited:
                             return
-                        session.output_buffer += delta
-                        if len(session.output_buffer) > session.max_output_chars:
-                            session.output_buffer = session.output_buffer[-session.max_output_chars:]
+                        session._append_locked(delta)
                     registry._check_watch_patterns(session, delta)
                     registry._emit_output(session, delta)
 
@@ -89,19 +89,19 @@ class ProcessRegistry:
                 return
 
     def _release_finished_handles(self, session: ProcessSession):
-        """Close a finished session's OS handles (Popen pipes / PTY master).
-
-        Best-effort and idempotent: the session may have no local Popen (env
-        backends, detached recovery), or the handles may already be closed by
-        the reader loop / kill path. Closing a Popen's stream objects does not
-        kill anything — the child has already exited — it only releases the
-        parent's pipe FDs, which is exactly the retained-resource leak.
-        """
-        from tools.process_registry import _IS_WINDOWS, suppress, threading
+        """Close a finished session's OS handles (Popen pipes / PTY master). Best-effort and idempotent:
+        no local Popen or handles already closed by the reader/kill path are fine; the close releases the
+        parent's pipe FD, the retained-resource leak. On Windows a reader blocked in ``read()`` holds that
+        stream's buffer lock, so another thread's close waits on it instead of raising into the read, and the
+        reconcile publishing a finished session would hang the exiting one-shot (#142193). That reader
+        releases the pipe itself when its read ends (as the PTY path below accepts); stdin closes here."""
+        from terminal_backends.process_registry import _IS_WINDOWS, suppress, threading
         proc = session.process
         if proc is not None:
+            reader = session._reader_thread if _IS_WINDOWS else None
+            owned = reader is not None and reader.is_alive() and reader is not threading.current_thread()
             for stream in (proc.stdout, proc.stderr, proc.stdin):
-                if stream is not None:
+                if stream is not None and not (owned and stream is not proc.stdin):
                     with suppress(OSError, ValueError):  # a stdin flush can hit EPIPE
                         stream.close()
         if session._pty is not None:

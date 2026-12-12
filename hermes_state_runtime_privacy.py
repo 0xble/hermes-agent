@@ -16,7 +16,6 @@ _ASSIGNED_ONLY = frozenset({
     'session.row_role', 'transcript.append', 'transcript.append_one', 'execution.finish',
     'usage.main', 'usage.auxiliary', 'turn.acquire', 'turn.renew', 'turn.release', 'turn.expires',
     'compression.append', 'compression.reopen', 'compression.watermark', 'compression.archive',
-    'compression.prune.rewrite',
     'compression.lock.acquire', 'compression.lock.renew', 'compression.lock.release', 'compression.lock.holder',
     'compression.cooldown.record', 'compression.cooldown.restore', 'compression.cooldown.clear',
     'compression.fallback', 'compression.ineffective', 'compression.recovery', 'child.reserve',
@@ -154,12 +153,6 @@ def execute_owned_write(db, write, owners, *, resolve=None, **kwargs):
     writer's connection: a concurrent lineage edit cannot bypass the final check.
     No privacy admission is held while waiting for the DB lock.
     """
-    owners, guarded = prepare_owned_write(db, write, owners, resolve=resolve)
-    return run_owned_write(db, guarded, owners, **kwargs)
-
-
-def prepare_owned_write(db, write, owners, *, resolve=None):
-    """Preflight ownership and return ``(owners, guarded)`` for :func:`run_owned_write`."""
     owners = tuple(owners)
     require_public(owners)
     if resolve is not None:
@@ -174,10 +167,6 @@ def prepare_owned_write(db, write, owners, *, resolve=None):
         return write(conn)
 
     guarded._state_operation = getattr(write, '_state_operation', 'runtime')
-    return owners, guarded
-
-
-def run_owned_write(db, guarded, owners, **kwargs):
     skipped = object()
     result = db._execute_write(guarded, session_ids=owners, skip_result=skipped, **kwargs)
     if result is skipped:

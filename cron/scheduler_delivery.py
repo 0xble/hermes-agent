@@ -16,16 +16,14 @@ import logging
 import os
 import time
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, List, Optional
 
 from gateway.inbound_reply_context import record_cron_delivery, recording_cron_delivery
+from gateway.outbound.targets import unknown_platform_error
+from cron import inbox as _inbox
 from cron.scheduler_delivery_media import _send_media_via_adapter
-
-
-# Log-record parity with the origin module.
-logger = logging.getLogger("cron.scheduler")
-
 from gateway.delivery_ledger import (
     SHORT_FLOOD_WAIT_BUDGET_SECONDS as _LIVE_FLOOD_WAIT_BUDGET_SECS,
     short_flood_wait as _short_flood_wait,
@@ -41,11 +39,15 @@ _LIVE_RECONNECT_WAIT_BUDGET_SECS = 120.0
 _LIVE_RECONNECT_BACKOFF_SECS = (1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 60.0)
 
 
+# Log-record parity with the origin module.
+logger = logging.getLogger("cron.scheduler")
+
+
 # Validates user-supplied delivery platform names, preventing env-var enumeration via crafted names.
-# Plugin platforms are known through ``PlatformEntry.cron_deliver_env_var``; these rows have none:
-# ``webhook`` is core-only and ``wecom_callback`` (a ``wecom`` plugin sibling) delivers only to its
-# config.yaml ``home_channel``.
-_KNOWN_DELIVERY_PLATFORMS = frozenset({"webhook", "wecom_callback"})
+# Plugin platforms are known through ``PlatformEntry.cron_deliver_env_var``, or as registered plugin
+# platforms that deliver only to their config.yaml ``home_channel`` (WeCom callback); ``webhook`` is
+# core-only and has neither.
+_KNOWN_DELIVERY_PLATFORMS = frozenset({"webhook"})
 
 # Gateway platforms whose adapter declares ``supports_async_delivery = False`` (request/response
 # only, ``send()`` is a stub) — a cron report can never reach them, so they are never a
@@ -87,35 +89,9 @@ def _origin_thread_is(job: dict, thread_id) -> bool:
     return origin_thread is not None and str(origin_thread) == str(thread_id)
 
 
-def _resolve_origin(job: dict) -> Optional[dict]:
-    """Extract origin info from a job. Non-dict origins (provenance strings, hand-edited
-    jobs.json) are treated as missing — otherwise every fire crashed on ``origin.get``.
-
-    Without this guard, a job tagged with e.g. ``"combined-digest-replaces-x-and-y"`` crashed every fire
-    attempt with ``'str' object has no attribute 'get'`` — ``mark_job_run`` recorded the failure, but the
-    next tick re-loaded the same poisoned origin and crashed identically until the field was patched
-    manually (#18722).
-    """
-    origin = job.get("origin")
-    if isinstance(origin, dict) and origin.get("platform") and origin.get("chat_id"):
-        # Jobs stamped before non-push origins stopped being captured (#69304): the api_server
-        # adapter's send() is a stub, so honouring this origin fails every fire with
-        # last_status=ok. Treat it as missing so deliver=origin takes the home-channel fallback.
-        if str(origin["platform"]).lower() in _NON_PUSH_ORIGIN_PLATFORMS:
-            return None
-        return origin
-    return None
-
-
-
-
-
-
 # Provenance rank for the dedup OR-merge in _resolve_delivery_targets (higher = stronger mirror
 # claim). Broadcasts rank 0 so "origin,all"/"all,origin" keep the origin tag regardless of order.
 _MIRROR_PROVENANCE_RANK = {"origin": 3, "origin_fallback": 2, "home": 2, "explicit": 1}
-
-
 
 
 
@@ -160,27 +136,58 @@ def _cron_job_origin_log_suffix(job: dict) -> str:
     return " " + " ".join(fields) if fields else ""
 
 
-def _plugin_cron_env_var(platform_name: str) -> str:
-    """Cron home-channel env var registered by a plugin ``PlatformEntry.cron_deliver_env_var``."""
+def _registry_entry(platform_name: str):
+    """The ``PlatformEntry`` registered for *platform_name* (plugins discovered first), else ``None``."""
     with contextlib.suppress(Exception):
         from hermes_cli.plugins import discover_plugins
         discover_plugins()  # idempotent
         from gateway.platform_registry import platform_registry
-        entry = platform_registry.get(platform_name.lower())
-        if entry and entry.cron_deliver_env_var:
-            return entry.cron_deliver_env_var
-    return ""
+        return platform_registry.get(platform_name.lower())
+    return None
+
+
+def _plugin_cron_env_var(platform_name: str) -> str:
+    """Cron home-channel env var registered by a plugin ``PlatformEntry.cron_deliver_env_var``."""
+    return getattr(_registry_entry(platform_name), "cron_deliver_env_var", None) or ""
 
 
 def _is_known_delivery_platform(platform_name: str) -> bool:
-    """Valid cron delivery platform: built-in, or plugin with a ``cron_deliver_env_var``."""
+    """Valid cron delivery platform: built-in, a plugin with a ``cron_deliver_env_var`` (read via the primary's
+    registration for a moved platform), or a registered plugin platform (its home target then comes from
+    config.yaml only)."""
     name = platform_name.lower()
-    return name in _KNOWN_DELIVERY_PLATFORMS or bool(_plugin_cron_env_var(name))
+    return (name in _KNOWN_DELIVERY_PLATFORMS or bool(_resolve_home_env_var(name))
+            or getattr(_registry_entry(platform_name), "source", None) == "plugin")
+
+
+def resolve_cron_destination(
+    job: dict, deliver_value: str, *, from_broadcast: bool = False, skipped: Optional[list] = None
+) -> tuple[Optional[dict], Optional[str]]:
+    """``(target, error)`` for one destination: delivery's resolver, and preflight's dry run of it.
+    A platform that left core and whose plugin is not loaded here is served only by the primary's
+    bot through an exact route on the parsed chat; when none serves it the error names the install.
+    A bare token for such a platform whose home is saved in config.yaml is that saved home, so its error
+    is the skipped-home one ``all``/``origin`` add to *skipped* (:func:`_note_unloaded_homes`): one per home."""
+    target = _resolve_single_delivery_target(job, deliver_value, from_broadcast=from_broadcast, skipped=skipped)
+    platform_name = str(target["platform"] if target else deliver_value.split(":", 1)[0]).strip()
+    if not _unloaded.moved_platform_hint(platform_name) or (target and _preflight.shared_route_serves(target)):
+        return target, None
+    if ":" not in deliver_value and platform_name.lower() in _unloaded._unloaded_home_platforms():
+        return None, _unloaded._unloaded_home_error(platform_name.lower())
+    return None, unknown_platform_error(platform_name)
 
 
 def _resolve_home_env_var(platform_name: str) -> str:
-    """Env var name for a platform's cron home channel (``PlatformEntry.cron_deliver_env_var``)."""
-    return _plugin_cron_env_var(platform_name.lower())
+    """Env var name for a platform's cron home channel (``PlatformEntry.cron_deliver_env_var``). A moved
+    platform whose plugin is not loaded here takes the name from the primary's registration, else from what core
+    read (a managed worker has no registration), so its home address resolves like an explicit chat and
+    ``resolve_cron_destination`` sends it only where a route serves it."""
+    name = platform_name.lower()
+    env_var = _plugin_cron_env_var(name)
+    if env_var or not _unloaded.moved_platform_hint(name):
+        return env_var
+    from hermes_cli.left_core_migration import platform_home_env_var
+    return getattr(_unloaded._primary_registration(name), "cron_deliver_env_var", None) or platform_home_env_var(name)
 
 
 def _get_config_home_channel(platform_name: str):
@@ -238,6 +245,8 @@ def _get_home_target_chat_id(platform_name: str) -> str:
     if value:
         return value
     home = _get_config_home_channel(platform_name)
+    if home is None and _unloaded.moved_platform_hint(platform_name):
+        return str(_unloaded._saved_home_channel(platform_name).get("chat_id") or "")
     return str(home.chat_id) if home is not None and home.chat_id else ""
 
 
@@ -263,9 +272,16 @@ def _get_home_target_thread_id(platform_name: str) -> Optional[str]:
     # keeps its env-provided thread semantics).
     if not _env_home_target_chat_id(platform_name):
         home = _get_config_home_channel(platform_name)
+        if home is None and _unloaded.moved_platform_hint(platform_name):
+            return str(_unloaded._saved_home_channel(platform_name).get("thread_id") or "") or None
         if home is not None and home.thread_id:
             return str(home.thread_id)
     return None
+
+
+def _home_target_order(named: list) -> list:
+    """*named* with ``_HOME_TARGET_PRIORITY`` members first, the rest in their given order."""
+    return [n for n in _HOME_TARGET_PRIORITY if n in named] + [n for n in named if n not in _HOME_TARGET_PRIORITY]
 
 
 def _iter_home_target_platforms():
@@ -274,9 +290,7 @@ def _iter_home_target_platforms():
         from hermes_cli.plugins import discover_plugins
         discover_plugins()  # idempotent
         from gateway.platform_registry import platform_registry
-        named = [e.name for e in platform_registry.plugin_entries() if e.cron_deliver_env_var]
-        yield from (n for n in _HOME_TARGET_PRIORITY if n in named)
-        yield from (n for n in named if n not in _HOME_TARGET_PRIORITY)  # registry order, as before
+        yield from _home_target_order([e.name for e in platform_registry.plugin_entries() if e.cron_deliver_env_var])
 
 
 def _relay_fronted_delivery_platforms(connected: set) -> set:
@@ -360,17 +374,20 @@ def _home_target(platform_name: str, chat_id: str, resolved_from: Optional[str] 
 
 
 def _resolve_single_delivery_target(
-    job: dict, deliver_value: str, *, from_broadcast: bool = False
+    job: dict, deliver_value: str, *, from_broadcast: bool = False, skipped: Optional[list] = None
 ) -> Optional[dict]:
     """Resolve one concrete auto-delivery target for a cron job.
 
     ``from_broadcast`` marks a bare-platform token that was produced by expanding a broadcast
     token (``all``) rather than written by the user; broadcast expansions carry no mirror
     provenance (fan-out is never continuable), while a user-written bare platform token is a
-    deliberate home-channel address and gets the ``home`` tag."""
+    deliberate home-channel address and gets the ``home`` tag. ``skipped`` collects the error of
+    each saved home the origin fallback passed over because its platform plugin is not loaded."""
     origin = _resolve_origin(job)
     if deliver_value == "local":
         return None
+    if _inbox.is_inbox_token(deliver_value):
+        return _inbox.target_for(job, lambda: _resolve_single_delivery_target(job, "origin", skipped=skipped))
     room_address = parse_room_deliver_token(deliver_value)
     if room_address is not None:
         return resolve_room_target(job, room_address)
@@ -387,8 +404,14 @@ def _resolve_single_delivery_target(
                 "thread_id": _origin_delivery_thread(origin),
                 "_resolved_from": "origin",  # provenance for _target_mirror_eligible
             }
-        # No origin (API/script job): fall back to a home channel instead of silently dropping.
-        for platform_name in _iter_home_target_platforms():
+        # No origin (API/script job): fall back to a home channel instead of silently dropping. A saved
+        # home ranked ahead of the one chosen but whose plugin is not loaded is reported, not skipped silently.
+        deliverable = list(_iter_home_target_platforms())
+        unloaded = [n for n in _unloaded._unloaded_home_platforms() if n not in deliverable]
+        for platform_name in _home_target_order(deliverable + unloaded):
+            if platform_name in unloaded:
+                _unloaded._note_unloaded_homes([platform_name], skipped)
+                continue
             chat_id = _get_home_target_chat_id(platform_name)
             if chat_id:
                 logger.info(
@@ -407,8 +430,15 @@ def _resolve_single_delivery_target(
         # must reach the adapter as written or the job's output is silently lost.
         chat_id, thread_id, resolution_error = resolve_send_target(
             platform_key, rest, pass_unresolved_references=True)
+        if resolution_error and _unloaded.moved_platform_hint(platform_key):
+            # No plugin here to parse it; resolve_cron_destination sends it only where a route serves it.
+            chat_id, thread_id, resolution_error = _unloaded._moved_platform_ref(platform_key, rest)
         if resolution_error:
+            # Recorded in the run result, not only logged: another target reaching its chat must not
+            # hide this one (a saved route to a platform that left core carries its install command).
             logger.warning("Invalid cron delivery target '%s': %s", deliver_value, resolution_error)
+            if skipped is not None:
+                skipped.append(f"delivery target '{deliver_value}' skipped: {resolution_error}")
             return None
         # Chat-only target on the origin chat adopts the origin lane where it is a durable place
         # (Telegram topic, Slack thread); Matrix/Mattermost threads are per-message ids -> top-level.
@@ -441,6 +471,11 @@ def _resolve_single_delivery_target(
             "thread_id": origin.get("thread_id"),
         }
     if not _is_known_delivery_platform(platform_name):
+        if saved := [n for n in _unloaded._unloaded_home_platforms() if n == platform_name.lower()]:
+            _unloaded._note_unloaded_homes(saved, skipped)
+        elif (hint := _unloaded.moved_platform_hint(platform_name)) and skipped is not None:
+            # A bare route to a moved platform (home in its *_HOME_CHANNEL env) is reported, never dropped.
+            skipped.append(f"delivery target '{deliver_value}' skipped: no loaded plugin provides it{hint}")
         return None
     chat_id = _get_home_target_chat_id(platform_name)
     return _home_target(platform_name, chat_id, home_provenance) if chat_id else None
@@ -450,8 +485,8 @@ def _get_standalone_send_timeout() -> int:
     """Wall-clock bound for one standalone-lane send (#115469).
 
     ``_send_to_platform``'s gateway-loop dispatch deliberately awaits its future with no
-    timeout ("the adapter and outer _run_async bound the wait") — but on this lane the
-    outer runner is a bare ``asyncio.run``, not ``model_tools._run_async``, so without a
+    timeout ("the adapter and outer run_async bound the wait") — but on this lane the
+    outer runner is a bare ``asyncio.run``, not ``tools.context.run_async``, so without a
     bound here a reconnecting transport pins the run (and the restart drain behind it)
     indefinitely. Mirrors the sibling lanes: live dispatch ``future.result(timeout=60)``,
     thread fallback ``result(timeout=30)``. ``cron.standalone_send_timeout_seconds``;
@@ -488,18 +523,18 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
     None means the target's durable receipt is settled (or a failure notice was recorded as
     ``suppressed`` — a durable disposition, never a send — and flagged on the job); anything
     else is an explicit unverified status string so Optional[str] callers cannot misreport
-    admission as delivery. ``profile`` is ``""`` for the job's own profile. There is no
-    second-writer fallback: a target whose authority is not ready gets the payload parked under
-    the same delivery id (``cron.bot_chat_legacy.defer``) and admitted by a later tick.
+    admission as delivery. ``profile`` is ``""`` for the job's own profile. No second writer: a payload
+    nothing admitted is parked under its delivery id (``cron.bot_chat_legacy.park``) for a later tick.
     """
     import hashlib
     import json
     import uuid
     from hermes_constants import get_hermes_home
     from hermes_cli.profiles import get_profile_dir
-    from tools.bot_live_delivery import (
+    from bots.live_delivery import (
         deliver_to_live_owner, find_canonical_live_owner, read_delivery_result,
     )
+    from cron.bot_chat_legacy import deferrable_failure, park
 
     job_id = job.get("id", "?")
     profile_label = profile or "(own)"
@@ -536,15 +571,16 @@ def _deliver_to_bot_chat(job: dict, content: str, profile: str, *,
             try:
                 owner = find_canonical_live_owner(home)
             except ValueError:  # the target's gateway is down or starting: not a disposition
-                from cron.bot_chat_legacy import defer
-                defer(key, job, content, home, for_failure=for_failure)
-                job.setdefault("_bot_chat_delivery_receipts", {})[target] = {"status": "queued", "delivery_id": key}
-                return f"{target} queued (receipt {key}): target profile not running; admitted once it is"
+                return park(job, key, content, home, target, for_failure=for_failure, why="target profile not running")
             if owner is None:
                 return f"bot-chat delivery to profile '{profile_label}' unverified: no canonical Bot Chat"
-            # A failure notice rides as ``diagnostic`` so the target's reply stays muted.
-            receipt = deliver_to_live_owner(home, owner, message, delivery_id=key,
-                **({"notification_category": "diagnostic"} if for_failure else {}))
+            try:  # A failure notice rides as ``diagnostic`` so the target's reply stays muted.
+                receipt = deliver_to_live_owner(home, owner, message, delivery_id=key,
+                    **({"notification_category": "diagnostic"} if for_failure else {}))
+            except Exception as exc:
+                if (why := deferrable_failure(exc)) is None:
+                    raise  # possibly admitted: keeps the unverified outcome
+                return park(job, key, content, home, target, for_failure=for_failure, why=why)
         if (receipt["message"] != message
                 or receipt.get("notification_category", "result") != ("diagnostic" if for_failure else "result")):
             raise ValueError("delivery id already belongs to a different payload")
@@ -641,12 +677,32 @@ def _delivery_lane_value(job: dict, *, for_failure: bool = False):
     return job.get("deliver", "local")
 
 
-def _resolve_delivery_targets(job: dict, *, for_failure: bool = False) -> list[dict]:
+def _snapshot_delivery_job(job: Mapping[str, Any]) -> dict[str, Any]:
+    """Capture the fields used by normal target resolution so mid-run edits do not affect hooks."""
+    snapshot: dict[str, Any] = {
+        "id": str(job["id"]),
+        "name": str(job.get("name") or job["id"]),
+    }
+    if "deliver" in job:
+        deliver = job["deliver"]
+        snapshot["deliver"] = list(deliver) if isinstance(deliver, (list, tuple)) else deliver
+    if "origin" in job:
+        origin = job["origin"]
+        snapshot["origin"] = dict(origin) if isinstance(origin, Mapping) else origin
+    return snapshot
+
+
+def _resolve_delivery_targets(
+    job: dict, *, for_failure: bool = False, skipped: Optional[list] = None
+) -> list[dict]:
     """Resolve auto-delivery targets from comma-separated ``deliver``; ``all`` expands to every
     platform with a home channel and combines with explicit targets. Dedup by (platform, chat_id,
     thread_id). ``for_failure=True`` (failure summaries, interrupted-run notices, drift/preflight
     alerts) resolves from ``failure_deliver`` INSTEAD when the job carries one —
-    ``failure_deliver: local`` is the structural opt-out; absent, failures follow ``deliver``."""
+    ``failure_deliver: local`` is the structural opt-out; absent, failures follow ``deliver``.
+    ``skipped`` collects, once each, the error of every destination its platform plugin not being loaded
+    left unreached: a saved home channel ``all``/``origin`` could not reach, and a destination whose platform
+    left core with no route serving it (it names the install), so a run that reached the others reports it."""
     deliver = _normalize_deliver_value(_delivery_lane_value(job, for_failure=for_failure))
     if deliver == "local":
         return []
@@ -658,8 +714,12 @@ def _resolve_delivery_targets(job: dict, *, for_failure: bool = False) -> list[d
         if not raw:
             continue
         from_broadcast = raw.lower() in _ROUTING_TOKENS
+        if from_broadcast:
+            _unloaded._note_unloaded_homes(_unloaded._unloaded_home_platforms(), skipped)
         for part in _expand_routing_tokens(raw):
-            target = _resolve_single_delivery_target(job, part, from_broadcast=from_broadcast)
+            target, error = resolve_cron_destination(job, part, from_broadcast=from_broadcast, skipped=skipped)
+            if error and skipped is not None and error not in skipped:
+                skipped.append(error)
             if not target:
                 continue
             key = (target["platform"].lower(), str(target["chat_id"]), target.get("thread_id"))
@@ -674,6 +734,16 @@ def _resolve_delivery_targets(job: dict, *, for_failure: bool = False) -> list[d
             ):
                 kept["_resolved_from"] = target.get("_resolved_from")
     return targets
+
+
+def _origin_unresolved(job: dict, *, for_failure: bool = False) -> bool:
+    """``deliver: origin`` with nothing to deliver to (no origin, no home): not a failure. An origin
+    ``resolve_cron_destination`` refused (its platform left core, no route serves it) is not this
+    case, nor a saved home skipped because its platform plugin is not loaded; the run still reports it."""
+    skipped: list = []
+    return (_normalize_deliver_value(_delivery_lane_value(job, for_failure=for_failure)) == "origin"
+            and not _resolve_delivery_targets(job, for_failure=for_failure, skipped=skipped)
+            and not skipped)
 
 
 def _resolve_delivery_target(job: dict) -> Optional[dict]:
@@ -832,6 +902,7 @@ class _TargetDelivery:
     standalone_in_flight: bool = False  # the standalone send may have delivered (timeout, lost answer, partial)
     live_delivered_text: bool = False
     live_delivered_copy_count: int = 0
+    run_session_id: Optional[str] = None  # the agent run's own session when this send is its answer (#165500)
 
     @property
     def is_relay(self) -> bool:
@@ -924,7 +995,7 @@ def _resolve_target_transport(
             from gateway.config import PlatformConfig
             pconfig = PlatformConfig(enabled=True)
     elif not pconfig or not pconfig.enabled:
-        return None, f"platform '{platform_name}' not configured/enabled"
+        return None, f"platform '{platform_name}' not configured/enabled{_unloaded.moved_platform_hint(platform_name)}"
     return (transport, pconfig, runtime_adapter, target_adapters), None
 
 
@@ -1003,9 +1074,8 @@ def _live_route_metadata(t: _TargetDelivery) -> tuple[Optional[str], dict, dict]
 
     media_metadata.update({key: route_metadata[key] for key in (
         "job_id", "telegram_topic_owner_key", "telegram_topic_allow_parallel") if key in route_metadata})
-    # Relay egress discriminators (scope_id / user_id) from the persisted origin: the adapter's caches are cold
-    # after a restart. See cron/scheduler_delivery_origin.py.
     _origin.stamp_origin_discriminators(t, route_metadata, media_metadata)
+    route_metadata.update({"session_id": t.run_session_id} if t.run_session_id else {})
     return route_thread_id, route_metadata, media_metadata
 
 
@@ -1359,82 +1429,6 @@ class _StandaloneTimeout(str):
     """Ambiguous standalone outcome: the Bot API request may still be in flight."""
 
 
-def _standalone_send(
-    t: _TargetDelivery, content: str, media_files: list, *, copy_block: bool = False) -> tuple[Any, Optional[str]]:
-    """Run the standalone sender for one target: ``(result, None)`` or ``(None, error)`` (already
-    logged — WARNING for a shutdown race, ERROR with traceback otherwise)."""
-    from gateway.outbound.send import _send_to_platform
-    job = t.job
-    shutdown_msg = f"delivery to {t.where} skipped — interpreter is shutting down"
-
-    send_timeout = _get_standalone_send_timeout()
-
-    async def _send():
-        # The bound lives inside the coroutine: the running-loop fallback below closes ``coro``
-        # unstarted, and a wait_for wrapper created out here would be left never awaited.
-        # notify: the live lane's metadata["notify"] (cron.delivery.notify), so a brief rings either way.
-        return await asyncio.wait_for(_send_to_platform(
-            t.platform, t.pconfig, t.chat_id, content, thread_id=t.thread_id,
-            media_files=media_files, notify=t.notify_delivery,
-            args={"copy_block": True} if copy_block else None), timeout=send_timeout)
-
-    def _warned(msg: str) -> tuple[None, str]:
-        logger.warning("Job '%s': %s", job["id"], msg)
-        return None, msg
-
-    def _failed(e) -> tuple[None, str]:
-        msg = f"delivery to {t.where} failed: {e}"
-        logger.error("Job '%s': %s", job["id"], msg, exc_info=True)
-        return None, msg
-
-    def _timed_out(seconds: int) -> tuple[None, str]:
-        msg = _StandaloneTimeout(
-            f"standalone send to {t.where} timed out after {seconds}s "
-            "(the send may still be in flight)"
-        )
-        logger.error("Job '%s': %s", job["id"], msg)
-        return None, msg
-
-    # Interpreter finalizing (SIGTERM/restart/OOM): asyncio.run and a fresh ThreadPoolExecutor both
-    # raise "cannot schedule new futures after interpreter shutdown" — warn, not ERROR traceback.
-    if _sched._interpreter_shutting_down():
-        return _warned(shutdown_msg)
-    # The live lane failed closed on an empty payload; standalone senders don't (Telegram returns
-    # success=True for empty content WITHOUT an API call) — a phantom delivery would result.
-    if not content.strip() and not media_files:
-        return _warned(f"standalone send skipped (empty text and no media) for {t.where}")
-    coro = _send()
-    try:
-        return asyncio.run(coro), None
-    except TimeoutError:
-        # The send may still complete on the gateway loop (the dispatch shield keeps an in-flight
-        # send un-cancelled); the run is released instead of waiting on it unbounded (#115469).
-        return _timed_out(send_timeout)
-    except RuntimeError as run_err:
-        # asyncio.run() refuses inside a running loop; close the unstarted coro, retry in a thread.
-        coro.close()
-        if _sched._interpreter_shutting_down(run_err):
-            return _warned(shutdown_msg)
-        # The fallback can itself raise (SMTP, result timeout); catch it or remaining targets skip.
-        try:
-            pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            try:
-                # A fresh thread does NOT inherit the profile ContextVars (home override + secret
-                # scope); run in the active context or the sender reads the default bot token.
-                return pool.submit(contextvars.copy_context().run, asyncio.run, _send()).result(
-                    timeout=30), None
-            finally:
-                pool.shutdown(wait=False)
-        except TimeoutError:
-            return _timed_out(30)
-        except Exception as e:
-            if _sched._interpreter_shutting_down(e):
-                return _warned(shutdown_msg)
-            return _failed(e)
-    except Exception as e:
-        return _failed(e)
-
-
 def _mark_formatting_degraded(t: _TargetDelivery) -> None:
     """Record when Telegram had to use standalone after a transient live-path rejection."""
     if t.platform_name.lower() != "telegram":
@@ -1584,7 +1578,8 @@ def _prepare_target_delivery(
     try:
         platform = Platform(platform_name.lower())
     except (ValueError, KeyError):
-        _note_target_error(job, f"unknown platform '{platform_name}'", delivery_errors)
+        from gateway.outbound.targets import unknown_platform_error
+        _note_target_error(job, unknown_platform_error(platform_name), delivery_errors)
         return None
 
     resolved, resolve_err = _resolve_target_transport(
@@ -1655,18 +1650,19 @@ def _uses_external_delivery_queue(job: dict, adapters, targets: list, external_e
     return bool(
         external_execution and adapters is None
         and external_execution == str(job.get("execution_id") or "")
-        and any(target["platform"] not in (BOT_CHAT_PLATFORM, ROOM_PLATFORM) for target in targets)
+        and any(target["platform"] not in (BOT_CHAT_PLATFORM, ROOM_PLATFORM, _inbox.INBOX_PLATFORM)
+                for target in targets)
     )
 
 
-def _unresolved_delivery_outcome(job: dict, for_failure: bool) -> Optional[str]:
+def _unresolved_delivery_outcome(job: dict, for_failure: bool, skipped: list) -> Optional[str]:
     """``_deliver_result`` outcome when no target resolved: None (not a failure) for ``local`` and
     origin-less ``origin`` (CLI jobs never capture an origin — a spurious error every run), else
-    an error string."""
+    an error string carrying ``skipped`` (destinations whose platform plugin is not loaded)."""
     deliver_value = _normalize_deliver_value(_delivery_lane_value(job, for_failure=for_failure))
     if deliver_value == "local":
         return None
-    if deliver_value == "origin":
+    if deliver_value == "origin" and not skipped:
         logger.info(
             # deliver=origin with no resolvable origin and no configured home channels: treat as local
             # rather than reporting an error. CLI-created jobs never capture a {platform, chat_id} origin,
@@ -1677,7 +1673,7 @@ def _unresolved_delivery_outcome(job: dict, for_failure: bool) -> Optional[str]:
             "skipping delivery (output saved in last_output)",
             job.get("name", job.get("id", "?")))
         return None
-    msg = f"no delivery target resolved for deliver={deliver_value}"
+    msg = "; ".join([f"no delivery target resolved for deliver={deliver_value}", *skipped])
     logger.warning("Job '%s': %s", job["id"], msg)
     return msg
 
@@ -1707,10 +1703,16 @@ def _deliver_result(
     job.pop("_bot_chat_delivery_receipts", None)
     job.pop("_notification_all_targets_suppressed", None)
     job.pop("_formatting_degraded_targets", None)
-    targets = _resolve_delivery_targets(job, for_failure=for_failure)
+    if (not for_failure and isinstance(job.get("review"), dict)
+            and str(job.get("deliver", "local")).strip().lower() == "local"):
+        from cron.scheduler_review import _deliver_reviewed_result
+        return _deliver_reviewed_result(job, content, adapters, loop)
+    skipped: list = []
+    targets = _resolve_delivery_targets(job, for_failure=for_failure, skipped=skipped)
     if not targets:
         from cron.scheduler_delivery_origin import unresolved_delivery_outcome
-        outcome = unresolved_delivery_outcome(job, for_failure)
+        outcome = (unresolved_delivery_outcome(job, for_failure)
+                   if not skipped else _unresolved_delivery_outcome(job, for_failure, skipped))
         job["_delivery_reached_none"] = outcome is not None  # picked up by _record_delivery_verification
         _record_delivery_verification(job, [])
         return outcome
@@ -1722,11 +1724,10 @@ def _deliver_result(
     # and that nested delivery must not be keyed under the outer execution id.
     external_execution = os.environ.get("_HERMES_CRON_EXTERNAL_WORKER", "")
     if _uses_external_delivery_queue(job, adapters, targets, external_execution):
-        from cron.delivery_queue import enqueue_and_wait
+        from cron.delivery_queue import enqueue_and_wait, get_status
 
         _record_delivery_verification(job, [])
         error = enqueue_and_wait(external_execution, job, content, for_failure=for_failure)
-        from cron.delivery_queue import get_status
         delivery_status = get_status(external_execution)
         if delivery_status and delivery_status["status"] == "suppressed":
             job["_notification_all_targets_suppressed"] = True
@@ -1811,7 +1812,9 @@ def _deliver_result(
         logger.error("Job '%s': %s", job["id"], msg)
         return msg
 
-    delivery_errors = []
+    for error in skipped:
+        logger.warning("Job '%s': %s", job["id"], error)
+    delivery_errors = list(skipped)
     reached = 0  # targets that received the text (bot chat / room / local count when error-free)
     suppressed_targets = 0  # local: `job` is snapshotted into durable deferred records mid-loop
     for target in targets:
@@ -1835,18 +1838,18 @@ def _deliver_result(
             reached += len(delivery_errors) == errors_before or bool(
                 receipt and receipt["status"] in ("queued", "claimed", "ambiguous"))
             continue
-        if target["platform"] == ROOM_PLATFORM:
-            room_error = deliver_to_room(job, content, target["chat_id"], for_failure=for_failure)
-            delivery_errors.extend([room_error] if room_error else [])
-            reached += not room_error
+        if target["platform"] in (ROOM_PLATFORM, _inbox.INBOX_PLATFORM):  # local stores, no adapter
+            store_error = (deliver_to_room(job, content, target["chat_id"], for_failure=for_failure)
+                           if target["platform"] == ROOM_PLATFORM else _inbox.file_run(job, mirror_text))
+            delivery_errors.extend([store_error] if store_error else [])
+            reached += not store_error
             continue
         if target["platform"] == "local":
             from gateway.session_cron import deliver_to_local_chat
             from hermes_constants import get_hermes_home
             local_error = deliver_to_local_chat(get_hermes_home(), target["chat_id"],
                                                 cleaned_delivery_content, diagnostic=for_failure)
-            if local_error:
-                delivery_errors.append(local_error)
+            delivery_errors.extend([local_error] if local_error else [])
             reached += not local_error
             continue
 
@@ -1857,6 +1860,7 @@ def _deliver_result(
         if t is None:
             continue
         t.force_document = "[[as_document]]" in content  # the job output, never the wrapped job name
+        t.run_session_id = None if for_failure else job.get("_run_session_id")  # a notice is not the run's text
         target_errors: list = []
         target_content, target_blocks = cleaned_delivery_content, copy_blocks
         if copy_blocks and not platform_sends_copy_blocks(t.platform_name):
@@ -1911,3 +1915,4 @@ from cron.scheduler_delivery_sessions import (
     _cron_mirror_message, _maybe_mirror_cron_delivery, _open_continuable_cron_thread,
     _seed_cron_session, _seed_cron_thread_session, _seed_cron_channel_session,
 )
+from cron import scheduler_delivery_unloaded as _unloaded

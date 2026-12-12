@@ -3,7 +3,7 @@
 `GatewayRunner._stop_impl()` tears down every adapter by awaiting
 `cancel_background_tasks()` then `disconnect()`. Both calls can block
 indefinitely when a platform's network state is half-dead (e.g. a wedged
-Feishu/Lark WebSocket thread waiting on I/O). An unbounded await stalls the
+Mattermost WebSocket thread waiting on I/O). An unbounded await stalls the
 whole shutdown past systemd's TimeoutStopSec; the resulting SIGKILL skips
 atexit PID-file cleanup, so the next start dies with "PID file race lost"
 (#14128).
@@ -74,7 +74,7 @@ async def test_teardown_bounds_hanging_cancel(bare_runner, monkeypatch, caplog):
 
     with caplog.at_level(logging.WARNING, logger="gateway.run"):
         await asyncio.wait_for(
-            bare_runner._bounded_adapter_teardown(adapter, Platform.FEISHU),
+            bare_runner._bounded_adapter_teardown(adapter, Platform.MATTERMOST),
             timeout=5.0,
         )
 
@@ -94,7 +94,7 @@ async def test_teardown_reuses_one_shared_deadline_after_cancel_consumes_budget(
     adapter.cancel_background_tasks = AsyncMock(side_effect=hang)
     adapter.disconnect = AsyncMock(side_effect=hang)
     started = asyncio.get_running_loop().time()
-    await bare_runner._bounded_adapter_teardown(adapter, Platform.FEISHU)
+    await bare_runner._bounded_adapter_teardown(adapter, Platform.MATTERMOST)
     elapsed = asyncio.get_running_loop().time() - started
 
     # The old implementation spent a second full 50ms timeout in disconnect.
@@ -112,7 +112,7 @@ async def test_teardown_attempts_bounded_disconnect_after_expired_deadline(bare_
     adapter.disconnect = AsyncMock()
 
     await bare_runner._bounded_adapter_teardown(
-        adapter, Platform.FEISHU, deadline=asyncio.get_running_loop().time() - 1.0,
+        adapter, Platform.MATTERMOST, deadline=asyncio.get_running_loop().time() - 1.0,
     )
     await asyncio.sleep(0)
 
@@ -148,7 +148,7 @@ async def test_teardown_continues_after_cancellation_swallowing_background_cance
     adapter.cancel_background_tasks = AsyncMock(side_effect=swallow_cancellation)
     adapter.disconnect = AsyncMock(return_value=None)
     operation = asyncio.create_task(
-        bare_runner._bounded_adapter_teardown(adapter, Platform.FEISHU)
+        bare_runner._bounded_adapter_teardown(adapter, Platform.MATTERMOST)
     )
     await started.wait()
     done, _pending = await asyncio.wait({operation}, timeout=0.2)
@@ -174,7 +174,7 @@ async def test_adapter_teardown_bounds_each_operation_without_skipping_disconnec
         await asyncio.Event().wait()
 
     adapters = {}
-    for platform in (Platform.TELEGRAM, Platform.FEISHU):
+    for platform in (Platform.TELEGRAM, Platform.MATTERMOST):
         adapter = MagicMock()
         adapter._pending_messages = {}
         adapter.cancel_background_tasks = AsyncMock(side_effect=hang_cancel)
@@ -580,7 +580,7 @@ async def test_teardown_env_zero_awaits_cancel_and_disconnect(bare_runner, monke
     adapter.cancel_background_tasks = AsyncMock(side_effect=slow_cancel)
     adapter.disconnect = AsyncMock(side_effect=slow_disconnect)
 
-    await bare_runner._bounded_adapter_teardown(adapter, Platform.FEISHU)
+    await bare_runner._bounded_adapter_teardown(adapter, Platform.MATTERMOST)
 
     assert done == ["cancel", "disconnect"]
 
@@ -602,7 +602,7 @@ async def test_teardown_env_zero_still_honours_expired_shared_deadline(bare_runn
     try:
         await asyncio.wait_for(
             bare_runner._bounded_adapter_teardown(
-                adapter, Platform.FEISHU, deadline=time.monotonic() - 1.0,
+                adapter, Platform.MATTERMOST, deadline=time.monotonic() - 1.0,
             ),
             timeout=1.0,
         )

@@ -22,6 +22,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional
 
+if False:
+    from .agent_factory import _config_model_target, _resolve_model, _scoped_session_provider
+    from .session_lifecycle import _ws_session_is_detached
+    from .session_reaper import _shutdown_live_sessions
+    from .session_transports import _new_session_publisher, _publish_session_frame
+    from .session_workdir import _host_cwd_is_terminal_cwd
+    from .slash_worker_client import _SlashWorker
+
 # Several of these look unused here but are resolved BARE by split-module bodies rebound onto this
 # namespace (method_ctx.bind_module) — deleting one breaks a handler at call time, not import time.
 from agent.secret_scope import build_profile_secret_scope, reset_secret_scope, set_secret_scope
@@ -35,17 +43,17 @@ from hermes_cli.env_loader import load_hermes_dotenv
 from hermes_cli.process_identity import release_process_group_once_empty, spawn_owned
 from tui_gateway.pet_sheet import _clone_pet_payload, _pet_row_frame_counts, _pet_sheet_revision, _pet_state_rows
 from utils import is_truthy_value
-from hermes_state_ids import new_session_id
-from tools.environments.local import hermes_subprocess_env
+from session_rules.session_ids import new_session_id
+from terminal_backends.local import hermes_subprocess_env
 from agent.fast_mode import STATIC_TIERS
 from agent.replay_cleanup import canonicalize_replay_history
-from agent.reasoning_effort import clamp_effort, route_supported_efforts
+from agent.reasoning_effort import session_effort_wire
 from agent.voice_turn_route import session_runtime_view
 from agent.compaction_display import project_compaction_message_for_display
-from agent.skill_commands import describe_skill_invocation
+from session_rules.turns import describe_skill_invocation
 from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
-from tui_gateway import git_probe, pending_moa, stream_segments
-from hermes_state import _BARE_BILLING_PROVIDERS
+from tui_gateway import git_probe, pending_moa, stream_segments, user_device_sidecar  # user_device_sidecar: for the method modules
+from persistence.gateway.routing import BARE_BILLING_PROVIDERS as _BARE_BILLING_PROVIDERS
 from tui_gateway.checkpoints import (_load_checkpoints_enabled, _resolve_checkpoint_hash,
                                      resolve_checkpoints_enabled as _resolve_checkpoints_enabled)
 from tui_gateway._env import env_float, env_int
@@ -61,19 +69,6 @@ from hermes_cli._startup_fast import project_root_str
 
 logger = logging.getLogger(__name__)
 
-
-def _bootstrap_served_profile_store(db_path: Path) -> None:
-    """A served profile whose first RPC is a read (Bot Chat registry lookup on a fresh bot) has no
-    ``state.db`` yet. Browsing never creates a store, but THIS process is the profile's session
-    owner (``_open_profile_session_db`` acquires the writer for every agent build), so it seeds the
-    store it is about to own instead of answering ``storage_unavailable`` until a turn happens."""
-    try:
-        if db_path.stat().st_size > 0:
-            return
-    except FileNotFoundError:
-        pass
-    from hermes_state_registry import acquire, release_or_close
-    release_or_close(acquire(db_path))
 
 _hermes_home = _HERMES_HOME_AT_IMPORT = get_hermes_home()
 load_hermes_dotenv(hermes_home=_hermes_home, project_env=Path(project_root_str()) / ".env")
@@ -198,7 +193,9 @@ _DETAIL_MODES = frozenset({"hidden", "collapsed", "expanded"})
 # interrupts); voice.*/wake.* = SYNCHRONOUS faster-whisper install (300s); session.workspace.move =
 # git subprocess probes on an arbitrary (maybe slow) mount; session.save = a full stored-session read + JSON
 # render (up to sessions.max_export_messages rows, ~0.8s at the default cap); onboarding.start = session
-# creation + a prompt.submit; onboarding.state = a bounded wait on the boot-time due answer.
+# creation + a prompt.submit; onboarding.state = a bounded wait on the boot-time due answer (classic);
+# sessionless onboarding.state/set_run retire legacy setup metadata and read/write the installation's
+# guide progress.
 _LONG_HANDLERS = frozenset({
     "session.foreign.list", "session.foreign.preview", "session.foreign.import",
     "billing.state", "subscription.state", "subscription.preview", "subscription.change",
@@ -214,7 +211,7 @@ _LONG_HANDLERS = frozenset({
     "setup.runtime_check", "setup.status", "free_tier.provision", "voice.toggle", "voice.record", "voice.tts", "wake.start",
     "wake.status", "session.active_list", "session.branch", "session.compress", "session.list",
     "session.resume", "session.save", "session.workspace.move", "shell.exec", "skills.manage", "slash.exec",
-    "onboarding.start", "onboarding.state", "subagent.roster",
+    "onboarding.start", "onboarding.state", "onboarding.set_run", "subagent.roster",
     "command.dispatch",  # /goal draft invokes the auxiliary model; never block the RPC reader
     "shared_metrics.set",  # consent reconcile waits on the metrics store's write lock
 })
@@ -249,7 +246,7 @@ class _DropTransport:
 
 # Module-level stdio transport — fallback sink when no transport is bound via contextvar or session.
 # Stream resolved through a lambda so test monkey-patches of `_real_stdout` still land.
-_stdio_transport = StdioTransport(lambda: _real_stdout, _stdout_lock)
+_stdio_transport: Any = StdioTransport(lambda: _real_stdout, _stdout_lock)
 
 # Detached websocket sessions use a drop sink instead of stdio: Desktop embeds the gateway in-process
 # and captures stdout into logs, so stale frames must not fall through while a session awaits resume/reap.
@@ -316,19 +313,14 @@ def _launch_home() -> Path:
     return Path(home)
 
 
-def _launch_state_db_path() -> Path:
-    """Launch profile's ``state.db`` (see :func:`_launch_home`)."""
-    return _launch_home() / "state.db"
-
-
 def _get_db():
     global _db, _db_error
     if _db is None:
-        from hermes_state_registry import acquire
+        from persistence_assembly import open_persistence, profile_scope
         try:
             # Launch home, never the context-local override (#102526); resolved at first
-            # use, not import time (#112692). See _launch_state_db_path.
-            _db, _db_error = acquire(_launch_state_db_path()), None
+            # use, not import time (#112692). See _launch_home.
+            _db, _db_error = open_persistence(profile_scope(home=_launch_home()), eager=True), None
         except Exception as exc:
             _db_error = str(exc)
             logger.warning("TUI session store unavailable — continuing without state.db features: %s", exc)
@@ -349,7 +341,7 @@ def _transfer_db_to_agent(agent, db) -> bool:
         # down the process-wide database every other session shares. Refuse it explicitly even if a caller
         # invokes the transfer incorrectly; the caller's own `owns_db` gate is the first line of defense.
         if db is _get_db():
-            logger.warning("Refused transfer of the shared launch SessionDB to a session "
+            logger.warning("Refused transfer of the shared launch store to a session "
                            "agent — the caller's owns_db gate should have prevented this.")
             return False
         agent._owns_session_db = True
@@ -361,17 +353,18 @@ def _open_profile_session_db(profile_home):
     """Open a DEDICATED handle on ``profile_home``'s ``state.db`` — FAIL CLOSED: a silent fallback to the
     launch ``state.db`` would bleed rows into the wrong profile's store exactly when the profile store is
     briefly unopenable (locked, mid-restore); callers let the error abort the build (→ ``agent_error``)."""
-    from hermes_state_registry import acquire
-    db_path = Path(profile_home) / "state.db"
+    from persistence_assembly import open_persistence, profile_scope, store_location
+    scope = profile_scope(home=Path(profile_home))
     try:
-        return acquire(db_path)
+        return open_persistence(scope, eager=True)
     except Exception as exc:
-        raise RuntimeError(f"profile session store unavailable: {db_path}: {exc}") from exc
+        raise RuntimeError(
+            f"profile session store unavailable: {store_location(scope) or scope.profile_dir}: {exc}") from exc
 
 
 @contextlib.contextmanager
 def _profile_db(params: dict | None = None, *, writer: bool = False):
-    """Yield the SessionDB for ``params['profile']`` (None when unavailable); closes dedicated
+    """Yield the store for ``params['profile']`` (None when unavailable); closes dedicated
     profile handles, leaves the launch-profile shared handle open.
 
     Foreign-profile handles are read-only unless ``writer=True``: that store belongs to ITS
@@ -385,12 +378,17 @@ def _profile_db(params: dict | None = None, *, writer: bool = False):
     else:
         try:
             if writer:
-                from hermes_state_registry import acquire
-                db = acquire(Path(profile_home) / "state.db")
+                from persistence_assembly import open_persistence, profile_scope
+                db = open_persistence(profile_scope(home=Path(profile_home)), eager=True)
             else:
                 from hermes_cli.web_server_sessions import _open_session_db_at_path
-                _bootstrap_served_profile_store(Path(profile_home) / "state.db")
-                db = _open_session_db_at_path(Path(profile_home) / "state.db", read_only=True)
+                from persistence_assembly import profile_scope, store_location
+                scope = profile_scope(home=Path(profile_home))
+                if (db_path := store_location(scope)) is None:
+                    raise RuntimeError("Browsing a profile's sessions needs a file-backed session store; "
+                                       "this profile's store has no file.")
+                _bootstrap_served_profile_store(scope.profile_dir)
+                db = _open_session_db_at_path(db_path, read_only=True)
             owns = True
         except Exception as exc:
             logger.warning("TUI profile session store unavailable for %s: %s", profile, exc)
@@ -431,7 +429,7 @@ def _response_profile_name(profile: str | None = None) -> str:
 
 
 def _db_unavailable_error(rid, *, code: int):
-    from hermes_state_user_copy import describe_storage_failure, storage_failure_details
+    from storage_user_copy import describe_storage_failure, storage_failure_details
     failure = describe_storage_failure(_db_error)
     return _err(
         rid, code,
@@ -607,7 +605,7 @@ _live_transports_lock = threading.Lock()
 # `hermes serve` / dashboard processes speak JSON-RPC over WS only: their stdout is captured into
 # desktop.log, so a peer-less global broadcast (the change watcher keeps ticking after the last WS client
 # leaves) must be dropped there, not printed.
-_stdio_is_rpc_channel = False
+_stdio_is_rpc_channel: bool = False
 
 
 def register_live_transport(transport: Transport | None) -> None:
@@ -632,9 +630,10 @@ def _broadcast_global_event(event: str, payload: dict | None = None, *, skip=fro
         targets = [transport for transport in _live_transports if transport not in skip]
     if not targets and not skip:
         if _stdio_is_rpc_channel:
-            return _emit(event, "", payload)
+            _emit(event, "", payload)
+            return
         logger.debug("global-event broadcast dropped (no connected client) type=%s", event)
-        return None
+        return
     frame = _event_frame(event, "", payload)
     for transport in targets:
         try:
@@ -654,7 +653,7 @@ def _approval_request_payload(data: dict | None) -> dict:
                 choices.append("always")
         payload["choices"] = choices + ["deny"]
     from gateway.run import _redact_approval_command  # description too: consent prompts carry MCP/vault text
-    payload.update({k: _redact_approval_command(payload[k]) for k in ("command", "description") if k in payload})
+    payload.update({k: _redact_approval_command(payload[k]) for k in ("command", "description", "path", "host", "label", "risk") if k in payload})
     return payload
 
 
@@ -688,7 +687,7 @@ def _pending_connection_request_payload(sid: str) -> dict | None:
 def _pending_approval_request_payload(session_key: str) -> dict | None:
     """Read the oldest unresolved approval in a session, if there is one."""
     try:
-        from tools.approval import get_pending_gateway_approval
+        from approval.gate import get_pending_gateway_approval
         approval = get_pending_gateway_approval(session_key)
     except Exception:
         logger.debug("failed to read pending approval for %s", session_key, exc_info=True)
@@ -701,11 +700,11 @@ def _emit_approval_request(sid: str, data: dict | None) -> None:
     would otherwise echo verbatim to the TUI (third egress alongside chat platforms and the SSE/API stream).
     See #48456, #50767.
 
-    The wait is owned by ``tools.approval``'s queue (its own timeout, ``/approve all``, coalescing), so the request
+    The wait is owned by ``approval.gate``'s queue (its own timeout, ``/approve all``, coalescing), so the request
     is queue-backed: the response resolves the queue entry, and the entry's own resolution (any surface, timeout,
     interrupt) withdraws the request with ``request.cancel``."""
     from tui_gateway import server_requests
-    from tools import approval as _approval
+    from approval import gate as _approval
     payload = _approval_request_payload(data)
     request_id = str(payload.get("request_id") or "")
     session_key = str((_sessions.get(sid) or {}).get("session_key") or "")
@@ -888,7 +887,7 @@ def _bind_build_profile_scopes(profile_home: str | None) -> "_TurnScopes | None"
     if profile_home:  # secret/terminal helper failed: keep at least the home + terminal refusal scope
         scopes.home = set_hermes_home_override(profile_home)
         with contextlib.suppress(Exception):
-            from tools.terminal_scope import install_profile_terminal_scope
+            from terminal_backends.terminal_scope import install_profile_terminal_scope
             scopes.terminal = install_profile_terminal_scope(Path(profile_home))
     return scopes
 
@@ -925,7 +924,7 @@ def _wire_session_agent(sid: str, key: str, agent) -> bool:
     display.memory_notifications."""
     notify_registered = False
     with contextlib.suppress(Exception):
-        from tools.approval import load_permanent_allowlist, register_gateway_notify
+        from approval.gate import load_permanent_allowlist, register_gateway_notify
         register_gateway_notify(key, lambda data: _emit_approval_request(sid, data))
         notify_registered = True
         load_permanent_allowlist()
@@ -1002,7 +1001,7 @@ def _finish_agent_build(sid: str, key: str, current: dict, *, notify_registered:
         replaced = _sessions.get(sid) is not current
     if replaced and notify_registered:
         with contextlib.suppress(Exception):
-            from tools.approval import unregister_gateway_notify
+            from approval.gate import unregister_gateway_notify
             unregister_gateway_notify(key)
     # Dedicated profile handle: hand it to the agent that will be torn down, else close it (build
     # failed, or `replaced`: this agent is discarded and _teardown_session never reaches it).
@@ -1303,7 +1302,7 @@ def _clarify_timeout_seconds() -> float | None:
     """Clarify wait for the TUI/desktop bridge from the canonical config (gateway/CLI parity); 300s
     historical default if config can't be read; ``<= 0`` = unlimited → None (never auto-skip)."""
     with contextlib.suppress(Exception):
-        from tools.clarify_gateway import get_clarify_timeout
+        from approval.clarify_gateway import get_clarify_timeout
         timeout = get_clarify_timeout()
         return timeout if timeout > 0 else None
     return 300
@@ -1401,7 +1400,8 @@ def _preview_action_request(sid: str, payload: dict) -> str:
             session = {}
         state = session.get("preview_action_bridge")
         now = time.monotonic()
-        if state == "unanswered" and now < session.get("preview_action_bridge_retry_at", 0):
+        retry_at = session.get("preview_action_bridge_retry_at", 0)
+        if state == "unanswered" and isinstance(retry_at, (int, float)) and now < retry_at:
             return _PREVIEW_ACTION_BRIDGE_UNAVAILABLE
         if state == "unanswered":
             with _preview_action_reprobe_lock:
@@ -1541,15 +1541,13 @@ def _stored_session_runtime_overrides(row: dict | None) -> dict:
     if room_plumbing or (_row_follows_profile(row) and not composer_profile_matches):
         return {}
     overrides: dict = {}
-    model = str(row.get("model") or model_config.get("model") or "").strip()
-    # Canonical route reader shared with CLI --resume: nested ``gateway_runtime`` (the route the messaging
-    # gateway last ran) before the TUI's top-level keys, then a routable ``billing_provider`` (#125942).
-    from hermes_state import SessionDB
-    route = SessionDB.session_gateway_runtime(row)
-    if not route.get("provider"):
-        route = {"provider": row.get("billing_provider"), "base_url": row.get("billing_base_url"),
-                 "api_mode": model_config.get("api_mode")}
-    provider, base_url, api_mode = (str(route.get(k) or "").strip() for k in ("provider", "base_url", "api_mode"))
+    # Canonical model + route readers shared with CLI --resume: the pick, not a fallback that rewrote the
+    # billing column; then nested ``gateway_runtime`` before the TUI's top-level keys, then a routable
+    # ``billing_provider`` (#125942).
+    from persistence.gateway.routing import resume_route
+    model, route = resume_route(model_config, model=row.get("model"), billing_provider=row.get("billing_provider"),
+                                billing_base_url=row.get("billing_base_url"))
+    provider, base_url, api_mode = (str(value or "").strip() for value in (route.provider, route.base_url, route.api_mode))
     service_tier = str(model_config.get("service_tier") or "").strip()
     reasoning_config = model_config.get("reasoning_config")
     from hermes_cli.runtime_provider import is_foreign_provider_endpoint
@@ -1658,22 +1656,25 @@ def _live_session_agent_db(session: dict | None):
 def _persist_live_session_system_prompt(session: dict | None) -> None:
     """Refresh the stored system prompt after a live runtime identity change."""
     live = _live_session_agent_db(session)
-    if live is None or not hasattr(live[0], "_build_system_prompt") or not hasattr(live[2], "update_system_prompt"):
+    if live is None or not hasattr(live[0], "_build_system_prompt"):
         return
     agent, session_key, db = live
-    # Re-bind the session's profile runtime scope (the build's finally reset it → root profile's SOUL.md/skills,
-    # #50233) and session context (on the RPC thread _SESSION_CWD is unset → the process TERMINAL_CWD would
-    # persist). The full scope, not HERMES_HOME alone: the external memory provider's system_prompt_block()
-    # reads its credential through get_secret, which fails closed once this process multiplexes (#112927).
-    session_tokens = _set_session_context(session_key, cwd=_session_cwd(session))
-    try:
-        with _session_profile_runtime_scope(session):
-            prompt = agent._cached_system_prompt = agent._build_system_prompt(None)
-        db.update_system_prompt(getattr(agent, "session_id", None) or session_key, prompt)
-    except Exception:
-        logger.warning("failed to persist live session system prompt for session %s", session_key, exc_info=True)
-    finally:
-        _clear_session_context(session_tokens)
+    with _persistence_for(db) as persistence:
+        if persistence is None:
+            return
+        # Re-bind the session's profile runtime scope (the build's finally reset it → root profile's SOUL.md/skills,
+        # #50233) and session context (on the RPC thread _SESSION_CWD is unset → the process TERMINAL_CWD would
+        # persist). The full scope, not HERMES_HOME alone: the external memory provider's system_prompt_block()
+        # reads its credential through get_secret, which fails closed once this process multiplexes (#112927).
+        session_tokens = _set_session_context(session_key, cwd=_session_cwd(session))
+        try:
+            with _session_profile_runtime_scope(session):
+                prompt = agent._cached_system_prompt = agent._build_system_prompt(None)
+            persistence.sessions.update_system_prompt(getattr(agent, "session_id", None) or session_key, prompt)
+        except Exception:
+            logger.warning("failed to persist live session system prompt for session %s", session_key, exc_info=True)
+        finally:
+            _clear_session_context(session_tokens)
 
 
 # Stable leading text of the model-switch marker (builder + dedup); only the newest marker is meaningful.
@@ -1703,7 +1704,9 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
 
     See #65891.
     """
-    session_key = str((session or {}).get("session_key") or "").strip()
+    if session is None:
+        return
+    session_key = str(session.get("session_key") or "").strip()
     if not session_key:
         return
     provider_part = f" via provider {provider}" if provider else ""
@@ -1723,20 +1726,21 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
         db = getattr(agent, "_session_db", None) if agent is not None else None
         if db is None:
             _ensure_session_db_row(session)
-        with (contextlib.nullcontext(db) if db is not None else _session_db(session)) as db:
-            if db is not None:
+        with (contextlib.nullcontext(db) if db is not None else _session_db(session)) as db, \
+                _persistence_for(db) as persistence:
+            if persistence is not None:
                 from agent.context_compressor import _DB_PERSISTED_MARKER
+                from persistence.conversation.messages import NewMessage
                 # Same stale-key hazard as the submit row: this durable pivot must land in the session the
                 # live agent writes to, or a model switch between turns on a rotated session files the notice
                 # under a parent the conversation no longer reads from (#123545).
                 target = _submit_row_target_key(session)
                 # The in-memory strip above keeps one marker; the durable rows need the same invariant or N
                 # switches leave N active rows that all replay on resume (#65891 kept it in memory only).
-                db.deactivate_messages_by_display_kind(target, "model_switch")
+                persistence.messages.deactivate_messages_by_display_kind(target, "model_switch")
                 from agent.message_metadata import stamp_message_uid
-                entry["_row_id"] = db.append_message(
-                    session_id=target, role="user", content=marker, display_kind="model_switch",
-                    message_uid=stamp_message_uid(entry))
+                entry["_row_id"] = persistence.messages.append(target, NewMessage(
+                    role="user", content=marker, display_kind="model_switch", message_uid=stamp_message_uid(entry)))
                 entry[_DB_PERSISTED_MARKER] = True
     except Exception:
         # warning, not debug: filing the pivot in the LIVE session (#123545) means this write can now hit
@@ -1795,7 +1799,7 @@ _BOOL_WORDS = {
 def _load_approval_mode() -> str:
     """Effective ``approvals.mode`` via the gate's own ``_get_approval_mode`` (a raw re-read missed the
     managed overlay and ``${VAR}`` expansion)."""
-    from tools.approval_context import _get_approval_mode
+    from approval.context import _get_approval_mode
     mode = _get_approval_mode()
     return mode if mode in _APPROVAL_MODES else "manual"
 
@@ -1923,7 +1927,7 @@ def _resolve_explicit_toolsets(explicit: list[str], validate_toolset) -> list[st
         return built_in
     try:  # (enabled, disabled) MCP server names from raw config; both empty on any failure
         from hermes_cli.config import read_raw_config
-        from tools.mcp_tool_common import mcp_server_enabled
+        from tools.mcp.models import mcp_server_enabled
         raw_cfg = read_raw_config()
         mcp_servers = raw_cfg.get("mcp_servers") if isinstance(raw_cfg.get("mcp_servers"), dict) else {}
         mcp_names, mcp_disabled = set(), set()
@@ -2119,13 +2123,12 @@ def _get_usage(agent) -> dict:
             for _key, _val in (("avg_latency_s", _total_lat / _n), ("avg_tps", _avg_vel)):
                 if _val is not None and _val == _val and 0 < _val < 1e6:  # guard NaN/negative/absurd provider timings
                     usage[_key] = round(float(_val), 1)
-    # Window plans only: the desktop status bar's allowance (the canonical feed carries the same one).
-    from gateway.session_usage import plan_gauge
-    if (gauge := plan_gauge(agent)) is not None:
-        usage["plan_gauge"] = gauge
+    # The window plan's allowance and the prompt cache's live/cold end, as the canonical feed carries them.
+    from gateway.session_usage import status_bar_extras
+    usage.update(status_bar_extras(agent))
     # Live count of background/async subagents (CLI status bar ⛓ parity, same async_delegation registry).
     with contextlib.suppress(Exception):
-        from tools.async_delegation import active_count as _async_active_count
+        from agent.subagents.background import active_count as _async_active_count
         usage["active_subagents"] = _async_active_count()
     # Dev-only live credits-spent readout, gated on HERMES_DEV_CREDITS so the payload stays clean otherwise.
     if is_truthy_value(os.environ.get("HERMES_DEV_CREDITS")):
@@ -2267,7 +2270,7 @@ def _session_info(agent, session: dict | None = None) -> dict:
     # yolo ORs the same three sources check_all_command_guards() does (approvals.mode=off, the process
     # --yolo env, the per-session flag): the session flag alone would show "off" while config auto-approves.
     try:
-        from tools.approval import _YOLO_MODE_FROZEN, is_session_yolo_enabled
+        from approval.gate import _YOLO_MODE_FROZEN, is_session_yolo_enabled
         session_yolo = bool(is_session_yolo_enabled(session_key)) if session_key else False
         approval_mode = _load_approval_mode()
         yolo = bool(_YOLO_MODE_FROZEN) or session_yolo or approval_mode == "off"
@@ -2285,10 +2288,8 @@ def _session_info(agent, session: dict | None = None) -> dict:
     # The level the route's entry clamp actually sends (== reasoning_effort when verbatim), so the
     # Desktop can say "ultra sends max on this route" like `/reasoning` does instead of presenting a
     # Hermes-internal step (#61634) as a wire level the route does not have.
-    reasoning_effort_wire = ""
-    if reasoning_effort and reasoning_effort != "none":
-        reasoning_effort_wire = str(clamp_effort(reasoning_effort, route_supported_efforts(
-            pending_provider or provider, model, getattr(agent, "api_mode", None), getattr(agent, "base_url", None))) or "")
+    reasoning_effort_wire = session_effort_wire(
+        reasoning_effort, pending_provider or provider, model, getattr(agent, "api_mode", None), getattr(agent, "base_url", None))
     info: dict = {
         "model": model,
         "provider": pending_provider or provider,
@@ -2326,7 +2327,7 @@ def _session_info(agent, session: dict | None = None) -> dict:
             info["skills"] = get_available_skills()
     info["mcp_servers"] = []
     with contextlib.suppress(Exception):
-        from tools.mcp_tool_discovery import get_mcp_status
+        from tools.mcp.manager import get_mcp_status
         info["mcp_servers"] = get_mcp_status()
     with contextlib.suppress(Exception):
         info["system_prompt"] = (
@@ -2371,8 +2372,8 @@ def broadcast_session_info() -> None:
 def _schedule_mcp_late_refresh(sid: str, agent) -> None:
     """Refresh a session's tool snapshot when MCP discovery lands late (``_make_agent`` waits only a bounded
     ``mcp_discovery_timeout``, so a slow server's tools would be missing all session): a daemon joins discovery,
-    rebuilds like ``/reload-mcp`` and re-emits ``session.info``. Only pre-first-turn (nothing cached to
-    invalidate); afterwards late tools need an explicit, consent-gated ``/reload-mcp``."""
+    rebuilds like ``/reload mcp`` and re-emits ``session.info``. Only pre-first-turn (nothing cached to
+    invalidate); afterwards late tools need an explicit, consent-gated ``/reload mcp``."""
     try:
         from tui_gateway.entry import mcp_discovery_in_flight, join_mcp_discovery
     except Exception:
@@ -2390,7 +2391,7 @@ def _schedule_mcp_late_refresh(sid: str, agent) -> None:
             if int(getattr(agent, "_user_turn_count", 0) or 0) > 0 or int(getattr(agent, "_api_call_count", 0) or 0) > 0:
                 return  # conversation started: a rebuild would invalidate the cached prompt prefix
             try:
-                from tools.mcp_tool_agent import refresh_agent_mcp_tools
+                from agent.tool_snapshot import refresh_agent_mcp_tools
                 added = refresh_agent_mcp_tools(agent, quiet_mode=True)
             except Exception as exc:
                 logger.warning("Late MCP refresh: tool snapshot rebuild failed for %s: %s", sid, exc)
@@ -2653,31 +2654,28 @@ def _hydrate_session_cwd(sid: str, key: str, session_db, profile_home: str | Non
             logger.warning("profile session store unavailable for %s — skipping cwd hydration instead of "
                            "touching the launch state.db", profile_home, exc_info=True)
     try:
-        if db is not None:
-            row = db.get_session(key) if hasattr(db, "get_session") else None
-            if row and _resumable_stored_cwd(row.get("cwd"), profile_home):
+        with _persistence_for(db) as persistence:
+            row = persistence.sessions.get(key) if persistence is not None else None
+            if row and _resumable_stored_cwd(row.cwd, profile_home):
                 # An ssh or sandbox session's stored cwd is its workspace: explicit, so the remote terminal uses it
                 # instead of the backend default (an unpicked launch dir is never persisted for them). Host backends
                 # keep main's semantics (resolved outside the sessions lock: I/O).
                 remote = not _host_cwd_is_terminal_cwd(profile_home)
                 with _sessions_lock:
                     if sid in _sessions:
-                        _sessions[sid]["cwd"] = row["cwd"]
+                        _sessions[sid]["cwd"] = row.cwd
                         if remote:
                             _sessions[sid]["explicit_cwd"] = True
                 # Lazy desktop rows already carry their explicitly chosen cwd, so they never reach the fresh-cwd
                 # branch below. Claim a generation before probing to keep an older probe from overwriting a later
                 # workspace move; complete rows do not need another probe on every resume.
-                if (not row.get("git_branch") or not row.get("git_repo_root")) and hasattr(
-                    db, "update_session_cwd"
-                ):
+                if not row.git_branch or not row.git_repo_root:
                     try:
-                        _persist_session_cwd_and_schedule_git_meta(_sessions[sid], row["cwd"], db=db)
+                        _persist_session_cwd_and_schedule_git_meta(_sessions[sid], row.cwd, db=db)
                     except Exception:
                         logger.debug("failed to enrich resumed session git metadata", exc_info=True)
-            elif (not (row and row.get("cwd")) or _is_other_profiles_cwd(row["cwd"], profile_home)) and hasattr(
-                db, "update_session_cwd"
-            ) and not _is_remote_launch_cwd(_sessions.get(sid)):
+            elif persistence is not None and (not (row and row.cwd) or _is_other_profiles_cwd(row.cwd, profile_home)) \
+                    and not _is_remote_launch_cwd(_sessions.get(sid)):
                 # A stored cwd that was set aside (Hermes's own host tree) stays as stored: only an empty row is filled,
                 # or a named profile's row holding another profile's dir (#87584), repaired to this session's own.
                 try:
@@ -3288,7 +3286,7 @@ def _pet_is_cancelled(token: str) -> bool:
         return token in _pet_cancelled
 
 
-# ── Spawn-tree snapshots: the TUI owns subagent state (/agents overlay; registry in tools/delegate_tool), posts
+# ── Spawn-tree snapshots: the TUI owns subagent state (/agents overlay; registry in agent/subagents/registry.py), posts
 # the final tree on turn-complete and /replay fetches by session_id + filename. Layout: spawn-trees/<sid>/<ts>.json
 
 
@@ -3372,33 +3370,11 @@ def _start_usage_ticker(sid: str, agent, interval: float = 1.0) -> tuple[threadi
 # ── Methods: tools & system ──────────────────────────────────────────
 
 
-def _session_processes(session: dict) -> list:
-    """Background processes owned by this session (registry session_key match)."""
-    # Drain completion notifications that arrived during this turn. The background poller handles
-    # between-turn delivery; this is the safety net for events that arrived mid-turn. Ownership filter
-    # (#42674, #35652): a turn finishing in session B must not consume an event that belongs to session A.
-    # The registry requeues every addressed event this session cannot positively claim; the poller then
-    # delivers it to a live owner or drops an orphan.
-    from tools.process_registry import process_registry
-    key = str(session.get("session_key") or "")
-    owned = []
-    for entry in process_registry.list_sessions():
-        proc = process_registry.get(entry["session_id"])
-        if proc is not None and str(getattr(proc, "session_key", "") or "") == key:
-            entry["output_tail"] = (proc.output_buffer or "")[-4000:]  # the 200-char list preview is too thin for the viewer
-            owned.append(entry)
-    return owned
-
-
 # Serialize reload.mcp (runs on the pool): overlapping shutdown+discover pairs would leave the registry half-built.
 _mcp_reload_lock = threading.Lock()
-# Bumped per SUCCESSFUL reload; a follower skips only if it advanced while it waited (a leader that threw
-# leaves it unchanged → the follower reloads itself).
 _mcp_reload_gen = 0
-# The mcp_rev the last successful reload actually LOADED (re-hashed after discovery); a follower coalesces
-# only when its requested rev matches, otherwise the config changed under the leader.
 _mcp_reload_loaded_rev = ""
-# Bounded convergence for a config edit racing a slow reload: the leader re-hashes until the hash is stable.
+_mcp_reload_loaded_scope: str | None = None
 _MCP_RELOAD_MAX_PASSES = 3
 
 
@@ -3408,7 +3384,7 @@ def _compute_mcp_rev() -> str:
     with contextlib.suppress(Exception):
         cfg = _load_cfg()
         rev_src = json.dumps({k: cfg.get(k) for k in ("mcp", "mcp_servers", "tools")}, sort_keys=True, default=str)
-        return hashlib.sha1(rev_src.encode()).hexdigest()[:12]
+        return hashlib.sha1(rev_src.encode(), usedforsecurity=False).hexdigest()[:12]
     return ""
 
 
@@ -3439,58 +3415,7 @@ _PENDING_INPUT_COMMANDS: frozenset[str] = frozenset({
     "init", "compress", "compact",
 })
 
-_WORKER_BLOCKED_COMMANDS: frozenset[str] = frozenset({"snapshot", "snap"})
-
-
-def _skill_usage_lookup():
-    """``(usage, origin)`` callables for the skill catalog: activity count (use + view + patch) and
-    "hub" / "bundled" / "local" (``/api/skills`` ``provenance``, "local" spelled "agent"). Failure → 0 / "local"."""
-    try:
-        from tools.skill_usage import (
-            _read_bundled_names, _read_hub_installed_names, activity_count, load_usage)
-        records, bundled, hub = load_usage(), _read_bundled_names(), _read_hub_installed_names()
-    except Exception as e:
-        logger.debug("skill usage lookup unavailable: %s", e)
-        return (lambda _name: 0), (lambda _name: "local")
-
-    def usage(name: str) -> int:
-        with contextlib.suppress(Exception):
-            return activity_count(records.get(name) or {})
-        return 0
-
-    def origin(name: str) -> str:
-        return "hub" if name in hub else "bundled" if name in bundled else "local"
-    return usage, origin
-
-
-_SLASH_COMPLETION_LIMIT = 30
-
-
-def _rank_slash_completions(items: list[dict], usage, origin_of, *, browsing: bool, score_of=None,
-                            registry_command_names: frozenset[str] | None = None) -> list[dict]:
-    """Registry commands keep their order; only skills reorder: fuzzy ``score_of`` first, then most-used, then
-    A-Z. The limit is spent PER KIND (a flat cut on a large install offered no skill at all). ``browsing``
-    (bare ``/``) drops never-used bundled skills as noise; a typed query is SEARCHING — nothing pruned, only reordered.
-    While browsing, only names in ``registry_command_names`` (default ``GATEWAY_KNOWN_COMMANDS``) skip the cap:
-    plugin-registered commands are also ``kind != "skill"`` but unbounded, so they stay capped like skills."""
-    def name_of(item: dict) -> str:
-        return str(item.get("text", "")).strip().lstrip("/").lower()
-    commands = [item for item in items if item.get("kind") != "skill"]
-    skills = [item for item in items if item.get("kind") == "skill"]
-    if browsing:
-        skills = [item for item in skills if origin_of(name_of(item)) != "bundled" or usage(name_of(item)) > 0]
-    skills.sort(key=lambda item: (
-        *(() if score_of is None else (score_of(item),)), -usage(name_of(item)), name_of(item)))
-    if browsing:
-        if registry_command_names is None:
-            from hermes_cli.commands import GATEWAY_KNOWN_COMMANDS
-            registry_command_names = GATEWAY_KNOWN_COMMANDS
-        fixed = [c for c in commands if name_of(c) in registry_command_names]
-        other = [c for c in commands if name_of(c) not in registry_command_names]
-        ranked_commands = fixed + other[:_SLASH_COMPLETION_LIMIT]
-    else:
-        ranked_commands = commands[:_SLASH_COMPLETION_LIMIT]
-    return ranked_commands + skills[:_SLASH_COMPLETION_LIMIT]
+_WORKER_BLOCKED_COMMANDS: frozenset[str] = frozenset({"backup"})
 
 
 # argv shapes that must not run headless in the gateway process → user hint.
@@ -3530,7 +3455,7 @@ from . import (
     session_registry as _session_registry, agent_factory as _agent_factory,
     slash_worker_client as _slash_worker_client, methods_voice as _methods_voice, methods_browser as _methods_browser, methods_slash as _methods_slash,
     methods_complete_helpers as _methods_complete_helpers, session_auto_continue as _session_auto_continue,
-    plugin_inject as _plugin_inject,
+    plugin_inject as _plugin_inject, store_handles as _store_handles,
     rpc_dispatch as _rpc_dispatch,
     agent_callbacks as _agent_callbacks, session_history as _session_history,
     prompt_attachments as _prompt_attachments, session_notifications as _session_notifications,
@@ -3544,6 +3469,7 @@ from . import (
     methods_config_set as _methods_config_set, methods_images as _methods_images,
     methods_profiles as _methods_profiles, methods_prompt as _methods_prompt, methods_session as _methods_session,
     methods_tools as _methods_tools, methods_tools_plugin_servers as _methods_tools_plugin_servers,
+    methods_tools_processes as _methods_tools_processes,
     methods_projects as _methods_projects, methods_session_foreign as _methods_session_foreign,
     methods_session_control as _methods_session_control, methods_subagents as _methods_subagents,
     methods_vault as _methods_vault, methods_free_tier as _methods_free_tier,
@@ -3555,13 +3481,14 @@ from . import (
 _server_stored_session_runtime_overrides = _stored_session_runtime_overrides
 
 for _m in (
-    _session_registry, _agent_factory, _slash_worker_client,
+    _session_registry, _agent_factory, _slash_worker_client, _store_handles,
     _session_transports, _session_reaper, _session_lifecycle, _session_workdir, _compute_host_bridge, _model_switch,
     _session_compression, _change_watcher, _tool_progress, _session_notifications,
     _prompt_attachments, _session_history, _agent_callbacks, _session_auto_continue, _plugin_inject, _rpc_dispatch,
     _methods_complete_helpers, _methods_slash, _methods_voice, _methods_browser,
     _methods_browser_control, _methods_session, _methods_prompt, _methods_config,
-    _methods_config_set, _methods_complete, _methods_tools, _methods_tools_plugin_servers, _methods_profiles, _methods_images,
+    _methods_config_set, _methods_complete, _methods_tools, _methods_tools_plugin_servers, _methods_tools_processes,
+    _methods_profiles, _methods_images,
     _methods_bot_relay, _prompt_turn, _billing_view, _methods_projects, _methods_session_foreign,
     _methods_session_control, _methods_subagents, _methods_vault, _methods_free_tier, _methods_connectors,
     _methods_connectors_account, _methods_display, _methods_display_watch, _methods_onboarding,

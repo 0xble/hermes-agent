@@ -1,6 +1,6 @@
 """Real-import E2E for provider pacing (agent/quota_pacing.py, agent/quota_routing.py).
 
-Everything runs against the sandboxed HERMES_HOME with a real ``SessionDB``, the real mapping resolver, the
+Everything runs against the sandboxed HERMES_HOME with a real storage interface handle, the real mapping resolver, the
 real pool and cost readers and the real call sites. The CPA document is replaced at ``quota_pacing._fetch``,
 except in the 2 tests that serve it from a local socket through the real reader and its cache.
 """
@@ -12,12 +12,14 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
 import pytest
+from tests.fixtures.storage_holder import raw_holder
 
 from agent import quota_pacing as qp
 from agent import quota_routing as qr
 from hermes_cli import kanban_mapping as km
 from hermes_constants import get_hermes_home
-from hermes_state import SessionDB
+from persistence.conversation.sessions import NewSession
+from persistence_assembly import open_persistence, profile_scope
 
 SOL_P, CLAUDE_P, GLM_P = "custom:openai-proxy", "custom:claude-proxy", "custom:glm"
 
@@ -86,7 +88,7 @@ def fresh_pool_cache():
 
 @pytest.fixture()
 def db():
-    store = SessionDB(db_path=get_hermes_home() / "state.db")
+    store = open_persistence(profile_scope(), eager=True)
     yield store
     store.close()
 
@@ -201,7 +203,7 @@ def test_restart_replays_the_record_without_re_picking(db, serve):
     serve(pool("sol", 0), pool("claude", 30))
     first = qr.admit(chain_work(), CONFIG, db)
     db.close()
-    reopened = SessionDB(db_path=get_hermes_home() / "state.db")
+    reopened = open_persistence(profile_scope(), eager=True)
     try:
         serve(pool("sol", 60), pool("claude", 0))  # a fresh pick would now go the other way
         replay = qr.admit(chain_work(), CONFIG, reopened)
@@ -213,10 +215,10 @@ def test_restart_replays_the_record_without_re_picking(db, serve):
 def test_compressed_continuation_resolves_to_its_admission(db, serve):
     costs(claude=(1.0, 40))
     serve(pool("sol", 0), pool("claude", 30))
-    db.create_session("root", "cli")
+    db.sessions.create(NewSession(session_id="root", source="cli"))
     first = qr.admit(chain_work(session_id="root"), CONFIG, db)
-    db.end_session("root", "compression")
-    db.create_session("tip", "cli", parent_session_id="root")
+    db.sessions.end("root", "compression")
+    db.sessions.create(NewSession(session_id="tip", source="cli", parent_session_id="root"))
     replay = qr.admit(chain_work(session_id="tip"), CONFIG, db)
     assert replay.reused and replay.execution_id == first.execution_id and replay.route == first.route
 
@@ -262,7 +264,7 @@ def test_two_concurrent_starts_agree_on_route_and_execution_id_with_one_route_wr
     [t.join() for t in threads]
     assert len(writes) == 1
     assert results[0] == results[1]
-    assert db._read_one("SELECT COUNT(*) FROM quota_admissions WHERE admission_key=?", (key,))[0] == 1
+    assert raw_holder(db)._read_one("SELECT COUNT(*) FROM quota_admissions WHERE admission_key=?", (key,))[0] == 1
 
 
 def test_two_concurrent_admissions_reading_opposite_gaps_agree(db):
@@ -279,7 +281,7 @@ def test_two_concurrent_admissions_reading_opposite_gaps_agree(db):
     [t.join() for t in threads]
     assert results[0].route == results[1].route
     assert results[0].execution_id == results[1].execution_id
-    assert db._read_one("SELECT COUNT(*) FROM quota_admissions")[0] == 1
+    assert raw_holder(db)._read_one("SELECT COUNT(*) FROM quota_admissions")[0] == 1
 
 
 # ── burst control ──────────────────────────────────────────────────────────────────────────────
@@ -323,7 +325,7 @@ def test_a_burst_against_a_pool_with_no_cost_estimate_makes_no_paced_picks(db, s
     costs(sol=(1.0, 40), glm=(1.0, 5))  # glm: under 20 sessions, no usable estimate
     serve(pool("sol", 0), pool("glm", 60))
     assert _burst(db, "newpool", 90) == {"sol": 90}
-    assert db._read_one("SELECT COUNT(*) FROM quota_admissions WHERE reason LIKE 'pace:paced%'")[0] == 0
+    assert raw_holder(db)._read_one("SELECT COUNT(*) FROM quota_admissions WHERE reason LIKE 'pace:paced%'")[0] == 0
 
 
 def test_missing_cost_removes_first_pool_from_competition(db, serve):
@@ -346,8 +348,9 @@ def test_child_can_bind_an_included_fallback_after_pacing(db, serve, monkeypatch
 
 
 def test_parent_can_see_pacing_skips_and_cooldown_on_the_active_model(db, serve, monkeypatch):
+    
     from agent.chat_completion_helpers import _should_skip_fallback_candidate
-    from tools import delegate_tool_registry as registry
+    from agent.subagents import registry
     parent = _parent(db)
     admit_child, _ = _delegation(monkeypatch)
     costs(claude=(1.0, 40))
@@ -461,7 +464,7 @@ def test_a_kanban_goal_loop_continues_the_cards_admission(db, serve):
     serve(pool("sol", 60), pool("claude", 0))
     agent = SimpleNamespace(session_id="card_s", _session_db=db, _quota_fence=qr.Fence(claim.route, CONFIG))
     _admit_goal_loop(agent, {"mapping": "coder", "board": "board", "task_id": "t_k", "run_id": 7})
-    rows = [tuple(r) for r in db._read_all("SELECT execution_id, family FROM quota_admissions")]
+    rows = [tuple(r) for r in raw_holder(db)._read_all("SELECT execution_id, family FROM quota_admissions")]
     assert rows == [(claim.execution_id, "claude")]
 
 
@@ -469,7 +472,7 @@ def test_a_kanban_goal_loop_continues_the_cards_admission(db, serve):
 
 def _kanban_call(db, override=None, mapping="coder", config=CONFIG):
     from gateway.session_kanban import _admit_kanban
-    connection = SimpleNamespace(authority=SimpleNamespace(profile_id="/p", db=db),
+    connection = SimpleNamespace(authority=SimpleNamespace(profile_id="/p", persistence=db),
                                  actor=SimpleNamespace(subject="owner"))
     task = SimpleNamespace(id="t_k", model_override=override, provider_override=None)
     policy = SimpleNamespace(provider=SOL_P, model="gpt-6.2-sol")
@@ -549,12 +552,13 @@ def test_a_cron_replay_off_the_edited_chain_takes_no_other_entrys_endpoint(db, s
 
 
 def _task_route(provider=SOL_P, model="gpt-6.2-sol", label="coder"):
-    from tools.delegate_tool_routes import TaskRoute
+    from agent.subagents.routes import TaskRoute
     return TaskRoute(creds={"provider": provider, "model": model}, routing_cfg={}, label=label)
 
 
 def _delegation(monkeypatch):
-    from tools import delegate_tool_quota, delegate_tool_routes
+    from tools import delegate_tool_quota
+    import agent.subagents.routes as delegate_tool_routes
     monkeypatch.setattr(delegate_tool_routes, "_full_config", lambda: CONFIG)
     monkeypatch.setattr("agent.runtime_session_store.is_worker_process", lambda: False)
     resolved = []
@@ -601,21 +605,24 @@ def _worker_parent(db, tmp_path):
     import os
     from functools import partial
     import psutil
-    import hermes_state_runtime as rt
     from agent.runtime_session_store import RuntimeSessionStore
-    from gateway.session_worker_child import reserve_child_execution
     from hermes_cli.process_identity import worker_birth
+    from persistence.sqlite.conversation._store.sessions import create_session
+    from persistence.sqlite.workers._executions import register_worker_execution
+    from persistence.sqlite.workers._gateway import reserve_child_execution
+    from persistence.sqlite.workers._receipt import apply_worker_receipt
     from tests.fakes.runtime_owner import begin_runtime_epoch
-    db.create_session("parent", source="kanban", profile_name="coder")
-    epoch = begin_runtime_epoch(db, instance_id="boot")
-    rt.register_worker_execution(db, epoch=epoch, execution_id="worker", session_id="parent", generation=0,
-                                 kind="compute", adoption_secret="private-fixture")
+    holder = db._bound_store().holder()
+    create_session(holder, "parent", "kanban", profile_name="coder")
+    epoch = begin_runtime_epoch(holder, instance_id="boot")
+    register_worker_execution(holder, epoch=epoch, execution_id="worker", session_id="parent", generation=0,
+                              kind="compute", adoption_secret="private-fixture")
     identity = {"profile_id": "home", "pid": os.getpid(), "birth": worker_birth(psutil.Process())}
 
     def owner(method, **params):
         handler = partial(reserve_child_execution, epoch=params["epoch"], execution_id=params["execution_id"],
                           identity=identity, principal="local", limits=(100, 1), refused=None)
-        return rt.apply_worker_receipt(db, **{k: params[k] for k in (
+        return apply_worker_receipt(holder, **{k: params[k] for k in (
             "epoch", "execution_id", "session_id", "generation", "sequence", "operation", "payload")},
             handlers={"child.reserve": handler})
     scope = dict(epoch=epoch, execution_id="worker", session_id="parent", generation=0)

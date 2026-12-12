@@ -71,11 +71,13 @@ def test_sigterm_flushes_populated_session_into_state_db(
 ):
     """A populated in-memory session survives a SIGTERM into state.db."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_read import transcript_rows
+    from tests.fixtures.storage_seed import seed_messages, seed_session
 
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     sid = "sess-sigterm-flush"
-    db.create_session(sid, source="tui")
+    seed_session(db, sid, "tui")
 
     class _DbAgent(_FlushAgent):
         def _persist_session(self, messages, conversation_history=None):
@@ -83,7 +85,7 @@ def test_sigterm_flushes_populated_session_into_state_db(
             for msg in messages:
                 if msg.get("_db_persisted"):
                     continue
-                db.append_message(sid, msg["role"], msg["content"])
+                seed_messages(db, sid, {"role": msg["role"], "content": msg["content"]})
                 msg["_db_persisted"] = True
 
     agent = _DbAgent(messages=[{"role": "user", "content": "survive the kill"}])
@@ -108,7 +110,7 @@ def test_sigterm_flushes_populated_session_into_state_db(
 
     assert chained["called"], "previous SIGTERM handler must still be chained"
     assert agent.flush_calls, "SIGTERM must flush in-memory sessions"
-    rows = db.get_messages(sid)
+    rows = transcript_rows(db, sid)
     assert any("survive the kill" in str(r.get("content", "")) for r in rows)
     db.close()
 
@@ -116,7 +118,7 @@ def test_ignored_sigint_leaves_terminal_commands_runnable():
     """SIGINT inherited as SIG_IGN (a server started as ``cmd &`` from a non-interactive shell) ends
     nothing, so it must not raise the one-way exit fence: the process lives on and every later
     terminal command would return 'host is exiting' rc 130."""
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
 
     prev = {signal.SIGTERM: signal.getsignal(signal.SIGTERM),
             signal.SIGINT: signal.signal(signal.SIGINT, signal.SIG_IGN)}
@@ -184,8 +186,8 @@ def test_shutdown_mid_tool_kills_the_command_and_keeps_its_result(monkeypatch):
 
     import psutil
 
-    from tools.environments.local import LocalEnvironment
-    from tools.interrupt import set_interrupt
+    from terminal_backends.local import LocalEnvironment
+    from tools.context import set_interrupt
 
     env = LocalEnvironment(cwd=os.getcwd())
     messages = [{"role": "assistant", "tool_calls": [{"id": "call-1"}]}]
@@ -245,7 +247,7 @@ def test_sigterm_grace_hard_exit_kills_a_sigterm_ignoring_command(monkeypatch):
 
     import psutil
 
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
     from tui_gateway import entry
 
     env = LocalEnvironment(cwd=os.getcwd())

@@ -280,7 +280,7 @@ input commits a `session_admissions` row (`hermes_state_runtime.admit_session_in
 via `gateway/session_authority.py`) before it is accepted. After a hard kill, the
 replacement runtime's `recover_session_inputs` marks only the started turn `unknown`
 (never replayed) and leaves queued rows with their payloads; once the lost turn is
-resolved, the next claim runs them. `tests/hermes_state/test_runtime_admission.py`
+resolved, the next claim runs them. `tests/persistence_sqlite/authority/test_runtime_admission.py`
 covers that recovery, including queued input surviving a kill with no shutdown flush.
 
 Input held in an adapter's in-process slot instead (internal events, one-turn model

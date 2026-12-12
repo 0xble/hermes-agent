@@ -764,7 +764,7 @@ def test_prompt_submit_rpc_marks_turn_as_user_turn(server, session, monkeypatch)
 @pytest.mark.parametrize("isolated", [False, True])
 @pytest.mark.parametrize("origin", ["hidden", "relay"])
 def test_queued_non_user_does_not_become_a_user_answer(server, session, monkeypatch, isolated, origin):
-    from tools.bot_relay import DeliveryAuthor
+    from bots.relay import DeliveryAuthor
 
     sid, _, record = session
     record["running"] = True
@@ -799,10 +799,7 @@ def test_goal_draft_uses_session_profile_without_blocking_rpc_reader(
 ):
     from hermes_cli import goals
     from hermes_constants import get_hermes_home
-    import hermes_state
 
-    # Restore call-time profile resolution; conftest pins this constant to one DB.
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", hermes_state._IMPORT_DEFAULT_DB_PATH)
     sid, key, record = session
     secondary = tmp_path / "secondary"
     secondary.mkdir()
@@ -872,7 +869,9 @@ def test_isolated_submit_keeps_preview_separate_from_user_provenance(server, ses
 def test_user_turn_completes_over_a_corrupt_goal_row(server, turn_env, monkeypatch):
     """Regression for the PR #551 review: an unreadable goal row errored every TUI user turn."""
     session_key = "goal-corrupt-row"
-    goals._get_session_db().set_meta(f"goal:{session_key}", "{corrupt")
+    store = goals._get_session_db()
+    assert store is not None
+    store.state_meta.set(f"goal:{session_key}", "{corrupt")
     seen = []
 
     def run_conversation(message, **_kwargs):
@@ -888,4 +887,4 @@ def test_user_turn_completes_over_a_corrupt_goal_row(server, turn_env, monkeypat
     assert seen == ["hello"]
     assert not [event for event, _sid, _payload in turn_env if event == "error"]
     assert any(event == "message.complete" for event, _sid, _payload in turn_env)
-    assert goals._get_session_db().get_meta(f"goal:{session_key}") == "{corrupt"
+    assert store.state_meta.get(f"goal:{session_key}") == "{corrupt"

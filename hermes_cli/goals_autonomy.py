@@ -299,7 +299,7 @@ def _mcp_tool_is_read_only(name: str) -> bool:
     if not name.startswith("mcp__"):
         return False
     try:
-        from tools.mcp_tool_discovery import is_mcp_tool_read_only
+        from tools.mcp.manager import is_mcp_tool_read_only
         return is_mcp_tool_read_only(name)
     except (ImportError, AttributeError, KeyError, TypeError):
         return False

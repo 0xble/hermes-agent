@@ -10,10 +10,10 @@ import hashlib
 import json
 import logging
 import re
-from dataclasses import replace
+from dataclasses import asdict, replace
 from hermes_platform.resolver import locate_command
 
-from gateway.telegram_retire import save
+from gateway.telegram_retire import save, topic_store
 from gateway.telegram_retire_context import authored_definition, context_identity, task_context
 
 
@@ -36,7 +36,7 @@ class HandoffPending(RuntimeError):
 
 
 async def cli(runner, source, *args, timeout=30):
-    from tools.environments.local import served_profile_child_env
+    from terminal_backends.local import served_profile_child_env
     home = runner._resolve_profile_home_for_source(source)
     env = served_profile_child_env(target_home=home, inherit_credentials=True)
     session_id = await asyncio.to_thread(
@@ -98,8 +98,8 @@ async def _fyi_task_resolved(runner, source, task_id, origin_address, original_a
 
 async def inventory(runner, source, state) -> list[dict]:
     from cron.jobs import list_jobs, is_terminal_job
-    from tools.async_delegation import retirement_inventory
-    from tools.process_registry import process_registry
+    from agent.subagents.background import retirement_inventory
+    from terminal_backends.process_registry import process_registry
 
     sid, key = state["session_id"], state["session_key"]
     items = []
@@ -157,8 +157,11 @@ async def inventory(runner, source, state) -> list[dict]:
 
 async def destination(runner, source, selector):
     """Use the existing exact-title/live-binding lookup, not recency or word overlap."""
-    candidates = await runner._session_db.list_live_telegram_topic_title_candidates(
+    store = await asyncio.to_thread(topic_store, runner)
+    matches = await store.aio.routing.live_topic_title_candidates(
         chat_id=str(source.chat_id), topic_name=selector, profile_name=source.profile or "default")
+    # The destination is recorded in the retirement state (JSON): the binding row plus the matched title.
+    candidates = [{**asdict(match.binding), "title": match.title} for match in matches]
     candidates = [candidate for candidate in candidates if str(candidate["thread_id"]) != str(source.thread_id)]
     if len(candidates) != 1:
         raise ValueError(f"Owner '{selector}' is not 1 unambiguous live topic in this chat.")
@@ -171,7 +174,6 @@ async def destination(runner, source, selector):
     if pending and pending["phase"] not in {"cancelled", "done", "failed"}:
         raise ValueError(f"Owner '{selector}' is also retiring.")
     return candidate
-
 
 def handoff_key(state, item):
     # Relay accepts a <=200-character plain token, not task/route addresses.
@@ -424,7 +426,7 @@ def _handoff_definition(record):
 async def transfer(runner, source, state, item, dest):
     """Change the actual owner. Refuse conflicts rather than overwrite obligations."""
     from cron.jobs import get_job, update_job
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     old_sid, new_sid = state["session_id"], dest["session_id"]
     kind = item["kind"]
     if kind == "cron":
@@ -458,7 +460,7 @@ async def transfer(runner, source, state, item, dest):
         if before == json.dumps(readback) and (old_address in before or old_delivery in before):
             raise RuntimeError(f"Cron {job_id} has no supported movable destination")
     elif kind == "delegation":
-        from tools.async_delegation import transfer_retirement_owner
+        from agent.subagents.background import transfer_retirement_owner
         await asyncio.to_thread(transfer_retirement_owner, item["record"]["delegation_id"],
                                state["session_key"], old_sid, dest["session_key"], new_sid)
     elif kind == "process":

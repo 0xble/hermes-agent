@@ -31,7 +31,6 @@ def validate_prepared(db, conn, session_id, prepared):
 
 def _commit_policy(db, conn, session_id, prepared):
     """Write the prepared policy over the snapshot it was derived from and bump the generation."""
-    from hermes_state_runtime import _json
     snapshot = validate_prepared(db, conn, session_id, prepared)
     saved = snapshot['receipt']
     saved['policy'] = prepared['policy']

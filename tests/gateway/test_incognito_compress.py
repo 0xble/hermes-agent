@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from gateway.incognito import event_scope
-from hermes_state import AsyncSessionDB
+from tests.fixtures.storage_holder import raw_holder
 from gateway.platforms.event import MessageEvent, MessageType
 from tests.gateway.test_incognito_commands import harness
 
@@ -63,7 +63,7 @@ def compression_boundary(harness, monkeypatch, tmp_path, request):
         )])
 
     monkeypatch.setattr("agent.context_compressor.call_llm", summarize)
-    runner._session_db = AsyncSessionDB(db)
+    runner._session_db = db
     return runner, db, home, client, summary_calls, summary_text, make_event("").source
 
 
@@ -89,11 +89,16 @@ def append_turn(runner, src, sid, user, assistant):
         runner.session_store.append_to_transcript(sid, {"role": "assistant", "content": assistant})
 
 
+def saved_messages(db, sid):
+    return [message.as_openai_message() for message in db.messages.read_conversation(sid)]
+
+
 def disk_snapshot(db):
-    tables = [row[0] for row in db._conn.execute(
+    conn = raw_holder(db)._conn
+    tables = [row[0] for row in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
     )]
-    return {table: sorted((tuple(row) for row in db._conn.execute(f'SELECT * FROM "{table}"')), key=repr)
+    return {table: sorted((tuple(row) for row in conn.execute(f'SELECT * FROM "{table}"')), key=repr)
             for table in tables}
 
 
@@ -115,7 +120,7 @@ async def test_manual_compress_keeps_private_handoff_in_ram_and_off_restores_pre
         append_turn(runner, src, sid, f"Saved user {turn}: " + "ordinary detail " * 80,
                     f"Saved assistant {turn}: " + "ordinary answer " * 80)
     saved = deepcopy(runner.session_store.load_transcript(sid))
-    saved_db = deepcopy(db.get_messages(sid))
+    saved_db = deepcopy(saved_messages(db, sid))
     assert "ON" in await dispatch(runner, src, "/incognito on")
     before = disk_snapshot(db)
     private_canary = "private manual compression canary"
@@ -135,7 +140,7 @@ async def test_manual_compress_keeps_private_handoff_in_ram_and_off_restores_pre
     assert entry.session_id == sid
     assert runner.session_store.get_or_create_session(src).session_id == sid
     assert runner.session_store.load_transcript(sid) == saved
-    assert db.get_messages(sid) == saved_db
+    assert saved_messages(db, sid) == saved_db
     assert after_compress == before
     hindsight.aretain.assert_not_called()
     hindsight.aretain_batch.assert_not_called()
@@ -170,5 +175,5 @@ async def test_manual_compress_default_off_still_persists_in_place(compression_b
     assert entry.session_id == sid
     assert len(after) < len(before)
     assert summary in json.dumps(after)
-    assert summary in json.dumps(db.get_messages(sid))
+    assert summary in json.dumps(saved_messages(db, sid))
     assert any(summary.encode() in path.read_bytes() for path in home.rglob("*") if path.is_file())

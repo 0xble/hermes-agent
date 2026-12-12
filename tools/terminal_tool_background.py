@@ -156,7 +156,7 @@ def _stamp_gateway_routing(proc_session, get_session_env, *, parent_session_id="
 
 
 def _spawn(process_registry, *, env, env_type, command, cwd, effective_task_id, task_id,
-           session_key, effective_pty, persist_on_release: bool = False,
+           session_key, effective_pty, persist_on_release: bool = False, allow_cwd_fallback: bool = False,
            survive_restart: bool = False):
     common = dict(command=command, cwd=cwd, task_id=effective_task_id,
                   owner_task_id=task_id or effective_task_id, session_key=session_key,
@@ -168,7 +168,7 @@ def _spawn(process_registry, *, env, env_type, command, cwd, effective_task_id, 
             restore_login_path=True, **common)
     from tools.process_registry_ssh import SSHLaunchUncertain
     try:
-        return process_registry.spawn_via_env(env=env, **common)
+        return process_registry.spawn_via_env(env=env, allow_cwd_fallback=allow_cwd_fallback, **common)
     except SSHLaunchUncertain as exc:
         return exc.session  # Reconcile this handle, never launch the command again.
 
@@ -180,7 +180,7 @@ def _apply_async_support(proc_session, result_data, notify_on_complete, watch_pa
     if not (notify_on_complete or watch_patterns):
         return notify_on_complete, watch_patterns
     from gateway.session_context import async_delivery_supported, get_session_env
-    from tools.environments.sandbox_scope import hosted_scope
+    from terminal_backends.hosted_scope import hosted_scope
 
     # A hosted agent's process is invisible outside its scope, and no notification consumer binds
     # that scope (the gateway watcher and every drain pass over it), so its notice could never land.
@@ -205,8 +205,8 @@ def handoff_process(session_id: str, args: dict, task_id: Optional[str]) -> dict
     parent was promised the result even if the child launched it silently) and a gateway watcher is armed when the
     process has none."""
     from gateway.session_context import async_delivery_supported, get_session_env
-    from tools.process_registry import process_registry, _MAX_HANDOFFS_PER_CHILD
-    from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock
+    from terminal_backends.process_registry import process_registry, _MAX_HANDOFFS_PER_CHILD
+    from agent.subagents.registry import _active_subagents, _active_subagents_lock
     from tools.terminal_tool import _resolve_container_task_id
     with _active_subagents_lock:
         record = _active_subagents.get(str(task_id or ""))
@@ -286,9 +286,9 @@ def _annotate_launch_hint(
                                else _HOMEBREW_CI_POLLER_HINT)
 
 
-def _annotate_local_cwd_fallback(proc_session, result_data: dict, requested_cwd: str) -> None:
-    """Report when the local spawner substituted a fallback for a dead cwd."""
-    from tools.environments.local import _msys_to_windows_path
+def _annotate_cwd_fallback(proc_session, result_data: dict, requested_cwd: str) -> None:
+    """Report when the spawner substituted a fallback for a dead cwd."""
+    from terminal_backends.local import _msys_to_windows_path  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
 
     used = getattr(proc_session, "cwd", None)
     if used and used not in (requested_cwd, _msys_to_windows_path(requested_cwd)):
@@ -316,7 +316,7 @@ def spawn_background_process(
     Never inline-polls ``is_interrupted()``: the spawn detaches and returns
     exit_code 0 immediately, so the stale-interrupt kill cannot occur here.
     """
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     from agent.delegation_context import is_delegated_child_context
 
     if survive_restart and is_delegated_child_context():
@@ -339,6 +339,7 @@ def spawn_background_process(
             effective_task_id=effective_task_id, task_id=task_id, session_key=session_key,
             effective_pty=effective_pty, persist_on_release=persist_on_release,
             survive_restart=survive_restart,
+            allow_cwd_fallback=not workdir,  # a named workdir is refused, never swapped for a parent
         )
         result_data = {"output": "Background process started", "session_id": proc_session.id,
                        "pid": proc_session.pid, "exit_code": 0, "error": None}
@@ -346,8 +347,9 @@ def spawn_background_process(
             result_data["persist_on_release"] = True
         if survive_restart:
             result_data["survive_restart"] = True
-        if env_type == "local" and effective_cwd:
-            _annotate_local_cwd_fallback(proc_session, result_data, effective_cwd)
+        if effective_cwd:
+            # spawn_local resolves a dead cwd itself; spawn_via_env records where the sandbox fell back.
+            _annotate_cwd_fallback(proc_session, result_data, effective_cwd)
         if approval_note:
             result_data["approval"] = approval_note
         if pty_disabled_reason:
@@ -456,12 +458,12 @@ def yield_to_background_handler(
     if env_type != "local":
         return None
 
-    def _handler(proc, output_so_far: str) -> dict:
-        from tools.process_registry import process_registry
+    def _handler(proc, output_so_far: str, held_back: str) -> dict:
+        from terminal_backends.process_registry import process_registry
         session = process_registry.adopt_local(
             proc, command=command, cwd=cwd, task_id=effective_task_id,
             owner_task_id=task_id or effective_task_id, session_key=session_key,
-            output_so_far=output_so_far)
+            output_so_far=output_so_far + held_back)
         _stamp_routing_if_gateway(process_registry, session, session_key)
         logger.info("foreground command yielded to background as %s (pid %s)", session.id, session.pid)
         return {

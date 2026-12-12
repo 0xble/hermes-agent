@@ -25,10 +25,18 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
-def _store_epoch(db) -> tuple[int, str] | None:
-    with db._read_ctx() as conn:
-        row = conn.execute('SELECT epoch, instance_id FROM runtime_epoch WHERE singleton=1').fetchone()
-    return (int(row[0]), str(row[1])) if row is not None else None
+def _store_epoch(authority) -> tuple[int, str] | None:
+    from gateway.session_persistence import authority_persistence
+    return authority_persistence(authority).runtime.epoch_holder()
+
+
+def _store_home(authority) -> Path:
+    """The profile home whose ``state.db`` *authority* writes (the store's directory)."""
+    from gateway.session_persistence import authority_persistence
+    from persistence_assembly import store_location
+    scope = authority_persistence(authority).scope
+    location = store_location(scope)
+    return Path(location).resolve().parent if location is not None else Path(scope.profile_dir).resolve()
 
 
 #: Ticks (one per housekeeping interval) an unanswered sibling ``identify`` stays pending during an
@@ -65,10 +73,10 @@ def lost_runtime_epochs(runner) -> list[dict]:
     for authority in all_authorities(runner):
         if authority is None or getattr(authority, 'retired', False) or authority.epoch == UNCLAIMED_EPOCH:
             continue
-        current = _store_epoch(authority.db)
+        current = _store_epoch(authority)
         if current is None or current[0] == authority.epoch:
             continue
-        home = Path(authority.db.db_path).resolve().parent
+        home = _store_home(authority)
         if not held_in_process(home):
             continue  # ownership already released: this authority is shutting down, not robbed
         if getattr(authority, '_epoch_handed_over', None) == current:

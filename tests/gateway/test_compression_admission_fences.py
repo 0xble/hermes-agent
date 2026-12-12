@@ -13,8 +13,8 @@ from tests.gateway.test_compression_admission_retry import _cleanup, _owner, _ro
 @pytest.mark.parametrize('fence', ['restart', 'new-epoch'])
 async def test_compression_release_rechecks_fences(monkeypatch, tmp_path, fence):
     runner, adapter, owner, source, ref, _key = await _owner(monkeypatch, tmp_path)
-    sid, db = ref.session_id, owner.db
-    assert db.try_acquire_compression_lock(sid, 'fixture-compressor')
+    sid, db = ref.session_id, owner.persistence
+    assert db.coordination.try_acquire_compression_lock(session_id=sid, holder='fixture-compressor')
     deferred, checking, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     defer = runner._defer_compression_locked_event
     check = runner._session_has_compression_in_flight
@@ -46,7 +46,7 @@ async def test_compression_release_rechecks_fences(monkeypatch, tmp_path, fence)
             runner._draining = True
         else:
             await initialize_session_authority(runner, profile_id='default', instance_id='successor')
-        db.release_compression_lock(sid, 'fixture-compressor')
+        db.coordination.release_compression_lock(session_id=sid, holder='fixture-compressor')
         release.set()
         await asyncio.wait_for(asyncio.shield(old_task), 10)
         assert model.await_count == 0
@@ -55,5 +55,5 @@ async def test_compression_release_rechecks_fences(monkeypatch, tmp_path, fence)
         assert not any('compression' in reply.lower() for reply in adapter.sent)
     finally:
         release.set()
-        db.release_compression_lock(sid, 'fixture-compressor')
+        db.coordination.release_compression_lock(session_id=sid, holder='fixture-compressor')
         await _cleanup(runner, adapter, owner)

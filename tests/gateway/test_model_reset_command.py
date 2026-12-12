@@ -10,6 +10,7 @@ from gateway.config import GatewayConfig, Platform
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource, SessionStore, build_session_key
+from tests.fixtures.storage_read import session_row
 
 pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")  # symbolic profile ids are relative homes
 
@@ -31,14 +32,16 @@ async def test_reset_clears_a_persisted_override_after_restart(tmp_path, monkeyp
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="c1", user_id="u1", chat_type="dm")
     key = build_session_key(source)
     store = SessionStore(tmp_path / "sessions", GatewayConfig())
-    store.get_or_create_session(source)
+    entry = store.get_or_create_session(source)
     store.set_model_override(key, {"model": "pinned-model", "provider": "pinned-prov"})
+    # The previous switch also published the route on the row used by the dashboard.
+    store.persistence.sessions.update_model(entry.session_id, "pinned-model", provider="pinned-prov")
 
     # A fresh runner: the override exists only in the store, as after a gateway restart.
     runner = object.__new__(GatewayRunner)
     runner.config = SimpleNamespace(multiplex_profiles=False)
     runner.session_store = store
-    runner._session_db = None
+
     evicted = []
     runner._evict_cached_agent = lambda k, **_kw: evicted.append(k)
     runner._normalize_source_for_session_key = lambda s: s
@@ -50,6 +53,8 @@ async def test_reset_clears_a_persisted_override_after_restart(tmp_path, monkeyp
     from agent.i18n import t
     assert reply == t("gateway.model.reset_done", model="cfg-model")
     assert store.get_model_override(key) is None
+    row = store.persistence.sessions.get(entry.session_id)
+    assert (row.model, row.model_config.get("provider")) == ("cfg-model", "cfg-prov")
     assert runner._session_model_overrides.get(key) is None
     assert runner._session_state(key).conversation.one_turn_restore is None  # an armed --once can't re-plant it
     assert evicted == [key]
@@ -86,7 +91,7 @@ async def test_owner_reset_returns_a_local_session_to_the_configured_default_rea
         live = authority.sessions[sid]
 
         async def pick(model):
-            snap = authority.db.get_session(sid)
+            snap = session_row(authority.persistence, sid)
             response = await owner.dispatch({"id": model, "method": "session.mutate", "params": dict(
                 session_id=sid, request_id=f"{model}-{snap['runtime_revision']}", operation="model",
                 payload={"model": model}, expected_revision=snap["runtime_revision"],
@@ -98,10 +103,10 @@ async def test_owner_reset_returns_a_local_session_to_the_configured_default_rea
         _profile(home, "cfg-b", 1, "k")  # edited after launch: reset reads config.yaml now
         await pick("reset")
         assert policy_for_source(runner, live.source).model == "cfg-b"
-        revision = authority.db.get_session(sid)["runtime_revision"]
+        revision = session_row(authority.persistence, sid)["runtime_revision"]
         again = await pick("reset")
         assert again["status"] == "noop" and "cfg-b" in again["note"]  # nothing to reset, nothing written
-        assert authority.db.get_session(sid)["runtime_revision"] == revision
+        assert session_row(authority.persistence, sid)["runtime_revision"] == revision
     finally:
         await owner.close()
         store.close_all_db_handles()

@@ -8,7 +8,7 @@ import shutil
 
 import pytest
 
-from tools.process_registry import ProcessRegistry
+from terminal_backends.process_registry import ProcessRegistry
 
 
 def _spawn_gated(registry, tmp_path, **kwargs):
@@ -44,7 +44,7 @@ def test_shutdown_fence_only_leaves_restart_safe_exit_for_adoption(tmp_path, mon
     shell = shutil.which("zsh")
     if shell is None:
         pytest.skip("zsh is required for exact command-output assertions")
-    monkeypatch.setattr("tools.process_registry._find_shell", lambda: shell)
+    monkeypatch.setattr("terminal_backends.process_registry._find_shell", lambda: shell)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     registry = ProcessRegistry()
     session, gate = _spawn_gated(registry, tmp_path, **({kind: True} if kind != "ordinary" else {}))
@@ -138,7 +138,7 @@ def test_persistent_completion_during_shutdown_drain_reaches_successor(tmp_path,
         if prune_expired:
             # A long-running job can already exceed normal finished-result TTL
             # when it exits. Another drain operation must not erase its handoff.
-            monkeypatch.setattr("tools.process_registry.FINISHED_TTL_SECONDS", -1)
+            monkeypatch.setattr("terminal_backends.process_registry.FINISHED_TTL_SECONDS", -1)
             with registry._lock:
                 registry._prune_if_needed()
         assert registry.kill_all(source="gateway_shutdown", deadline=time.monotonic() + 5) == 0
@@ -170,7 +170,7 @@ def test_persistent_completion_during_shutdown_drain_reaches_successor(tmp_path,
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize("delivery_timing", ["before_shutdown", "during_drain"])
 def test_acknowledged_persistent_completion_is_not_handed_off(tmp_path, monkeypatch, delivery_timing):
-    from tools.process_registry_notifications import acknowledge_survivor_notifications
+    from agent.completion_notices.rendering import acknowledge_survivor_notifications
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     registry = ProcessRegistry()

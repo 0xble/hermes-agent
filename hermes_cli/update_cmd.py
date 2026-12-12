@@ -887,12 +887,9 @@ def _source_update_channel(args=None, *, channel=None, branch_explicit=False) ->
     if transient is not None:
         from hermes_cli.release_channels import validate_name
         return validate_name(transient)
-    from hermes_cli.update_channel import resolve_update_channel
+    from hermes_cli.update_channel import read_channel_config, resolve_update_channel
 
-    from hermes_cli.config import get_config_path, require_readable_config_before_write
-
-    config = require_readable_config_before_write(get_config_path())
-    return resolve_update_channel(config, _m().PROJECT_ROOT)
+    return resolve_update_channel(read_channel_config(), _m().PROJECT_ROOT)
 
 
 def _cmd_update_check(branch: str = "main", *, branch_explicit: bool = False, channel=None):
@@ -934,9 +931,10 @@ def _cmd_update_check(branch: str = "main", *, branch_explicit: bool = False, ch
 
     selected_channel = _source_update_channel(channel=channel, branch_explicit=branch_explicit)
     if not branch_explicit:
-        branch = _check.channel_compare_branch(selected_channel, git_cmd, root)
-        if branch is None:
+        resolved_branch = _check.channel_compare_branch(selected_channel, git_cmd, root)
+        if resolved_branch is None:
             return
+        branch = resolved_branch
 
     # Installer checkouts are shallow (`git clone --depth 1`). A plain fetch would unshallow
     # the repo (the exact cost the shallow clone avoided) and rev-list would then report a
@@ -1016,7 +1014,8 @@ def _resume_paused_gateways_at_exit(token: dict | None, request: dict | None) ->
     """The command's last resume of gateways it paused; a failure is reported, never raised.
 
     Raising here would replace the run's own exit (a committed update's 0, or the original
-    failure) with the restart's error. Skipped when the post-commit attempt already ran.
+    failure, e.g. the fetch that stopped it) with the restart's error. Skipped when the
+    post-commit attempt already ran.
     """
     if not token or not token.get("resume_needed") or (request or {}).get("windows_resume_settled"):
         return
@@ -1024,6 +1023,9 @@ def _resume_paused_gateways_at_exit(token: dict | None, request: dict | None) ->
         _m()._resume_windows_gateways_after_update(token)
     except Exception as exc:  # health: allow BLE001 -- a restart failure is owed, not the update's status
         from hermes_cli.update_receipt import owe_followup
+
+        print(f"  ⚠ The gateway(s) paused for this update did not come back: {exc}")
+        print("    Start them again with: hermes gateway restart")
 
         owe_followup(request["receipt"]["update_id"] if request else None, "windows_resume",
                      f"Windows gateway recovery failed: {exc}")
@@ -1292,8 +1294,8 @@ def _verify_head_after_pull(
             "  Reattach to the branch and retry: "
             f"git -C {_m().PROJECT_ROOT} checkout {branch} && hermes update")
         _commit.disarm_commit_obligations()  # nothing moved: no tail is owed (refused if HEAD did)
-        _m()._resume_windows_gateways_after_update(_windows_gateway_resume)
         _record_stop("detached_head")
+        _resume_paused_gateways_at_exit(_windows_gateway_resume, None)
         sys.exit(1)
 
     # HEAD must be on the target or "Code updated!" is a lie; an IN-PLACE update is the one
@@ -1307,8 +1309,8 @@ def _verify_head_after_pull(
         print(
             "  Switch to the target branch and retry: "
             f"git -C {_m().PROJECT_ROOT} checkout {branch} && hermes update")
-        _m()._resume_windows_gateways_after_update(_windows_gateway_resume)
         _record_stop("unexpected_branch")
+        _resume_paused_gateways_at_exit(_windows_gateway_resume, None)
         sys.exit(1)
     return post_pull_sha
 
@@ -1553,6 +1555,11 @@ def _finish_already_up_to_date(
         completion_request["completion_message"] = held_message or (
             "✓ Already up to date!" if _plan.upstream_checked
             else "✓ Up to date with your fork (official repo not checked).")
+    if refused := _commit.claim_no_move_commit_or_refuse():
+        print(f"✗ {refused}.")
+        _record_stop("commit_point_refused")
+        _resume_paused_gateways_at_exit(_windows_gateway_resume, completion_request)
+        sys.exit(1)
     _complete_source_update(completion_request)
 
 
@@ -1626,8 +1633,8 @@ def _apply_pulled_update(
         pinned = completion_request.get("expected_sha")
         if pinned is not None and observed != pinned:
             print("✗ Checkout no longer matches the selected channel commit. No completion was applied.")
-            _m()._resume_windows_gateways_after_update(_windows_gateway_resume)
             _record_stop("head_moved")
+            _resume_paused_gateways_at_exit(_windows_gateway_resume, completion_request)
             sys.exit(1)
         completion_request["expected_sha"] = pinned or observed
     _complete_source_update(completion_request)

@@ -147,6 +147,9 @@ async def _await_receipt(client, params, board_db, claim):
         receipt = await _receipt(client, claim)
     claim.answered = time.monotonic()
     while receipt['status'] not in {'terminal', 'unknown'}:
+        # 1 s, not 0.2 s: every poll is an RPC the owner dispatches on its loop, and N workers
+        # polling 5x/s is precisely the loop load that stalls fleet hosts (#145022 field data:
+        # 21 profiles on one gateway, one tick spawned=6/crashed=6).
         await asyncio.sleep(RECEIPT_POLL_S)
         receipt = await _receipt(client, claim)
         claim.answered = time.monotonic()
@@ -185,37 +188,48 @@ async def _receipt(client, claim):
     return await client.rpc('prompt.receipt', session_id=claim.session_id, admission_id=claim.admission_id)
 
 
+def _register_worker(params, board_db) -> bool:
+    """Adopt this worker's pid on its run if the dispatcher died before ``_set_worker_pid``.
+
+    Returns False when the run is already reclaimed/closed so the caller exits without
+    contacting the owner or appending a trailer to the replacement run's log.
+    """
+    path = Path(board_db).resolve(strict=True)
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_dispatch as kbd
+    with kbc.connect_closing(path) as conn:
+        return kbd.adopt_worker_pid(
+            conn, params['task_id'], params['run_id'], os.getpid(), claim_lock=params['claim_lock'],
+        )
+
+
 def main():
     # The dead-worker sweep books this process's exit from the trailer in its log (it never
     # reaps us), so every exit path writes it — the same contract as a quiet one-shot worker.
     from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
     rc = 1
+    write_trailer = True
     try:
-        rc = _submit()
+        submitted = _submit()
+        if submitted is None:
+            write_trailer = False
+            return 0
+        rc = submitted
     finally:
-        print(f'\n{KANBAN_WORKER_EXIT_TRAILER}{int(rc)} pid={os.getpid()}', file=sys.stderr, flush=True)
+        if write_trailer:
+            print(f'\n{KANBAN_WORKER_EXIT_TRAILER}{int(rc)} pid={os.getpid()}', file=sys.stderr, flush=True)
     return rc
 
 
-def _submit():
+def _submit() -> Optional[int]:
     try:
         params = {'board': os.environ['HERMES_KANBAN_BOARD'], 'task_id': os.environ['HERMES_KANBAN_TASK'],
             'run_id': int(os.environ['HERMES_KANBAN_RUN_ID']), 'claim_lock': os.environ['HERMES_KANBAN_CLAIM_LOCK']}
         board_db = os.environ['HERMES_KANBAN_DB']
-        # Dispatch may die after spawn but before publishing our PID. Register the submitter
-        # before contacting the owner, so TTL recovery sees its live handle during admission.
-        from hermes_cli.kanban_db_connect import connect_closing
-        from hermes_cli.kanban_db_dispatch import adopt_worker_pid
-        # Lock contention deliberately counts against the card.
-        try:
-            with connect_closing(Path(board_db).resolve(strict=True)) as conn:
-                if not adopt_worker_pid(conn, params['task_id'], params['run_id'], os.getpid()):
-                    print('Kanban owner refused: stale dispatcher claim', file=sys.stderr)
-                    return 1
-        except (sqlite3.Error, OSError, RuntimeError) as exc:
-            print(f'Kanban owner refused: {exc}', file=sys.stderr)
-            return 1
-
+        if not _register_worker(params, board_db):
+            # No exit trailer: the task log now belongs to the run that replaced this one.
+            print("kanban: this worker's run was reclaimed before it started; exiting", file=sys.stderr)
+            return None
         # Owner startup must never inherit this worker's task/tool/goal identity.
         for key in list(os.environ):
             # The busy timeout is a host tuning knob, not task identity: the answer budget reads it.
@@ -224,7 +238,7 @@ def _submit():
         for key in ('HERMES_SESSION_SOURCE', 'HERMES_TENANT', 'TERMINAL_CWD'):
             os.environ.pop(key, None)
         return asyncio.run(run(params, board_db))
-    except (KeyError, ValueError, OSError) as exc:
+    except (KeyError, ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
         print(f'Kanban owner refused: {exc}', file=sys.stderr)
         return 1
 

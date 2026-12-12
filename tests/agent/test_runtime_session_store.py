@@ -66,15 +66,16 @@ def test_outbox_capacity_failure_does_not_advance_or_discard(tmp_path):
 
 
 def test_worker_turn_wait_callbacks_remain_local(tmp_path):
-    attempts, notices = [], []
+    attempts, notices, holders = [], [], []
     def rpc(method, **params):
         attempts.append(params)
         return {'value': len(attempts) > 1}
     store = RuntimeSessionStore(rpc, {'session_id': 's'}, tmp_path / 'private')
     try:
         assert store.acquire_session_turn_lease('s', 'holder', wait_seconds=3,
-            poll_interval_seconds=.01, on_wait=notices.append)
+            poll_interval_seconds=.01, on_wait=notices.append, on_held=holders.append)
         assert notices and len(attempts) == 2
+        assert not holders  # the worker RPC does not expose the other holder's identity
         assert all(set(row['payload']) == {'holder', 'ttl_seconds'} for row in attempts)
         assert not store.acquire_session_turn_lease('s', 'holder', should_abort=lambda: True)
     finally:
@@ -122,26 +123,31 @@ def test_worker_store_persists_and_restores_the_tools_prefix_pin(tmp_path):
     agent reads it back from the same row (F26). Without the facade method the pin stays NULL
     and a config flip between turns silently forks the cached tools[] prefix."""
     from types import SimpleNamespace
-    from hermes_state import SessionDB
-    from hermes_state_runtime import mutate_worker_execution, register_worker_execution
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_read import session_row
+    from tests.fixtures.storage_seed import seed_session
     from tests.fakes.runtime_owner import begin_runtime_epoch
-    from tools.mcp_tool_agent import persist_agent_tool_names
-    db = SessionDB(tmp_path / 'state.db')
+    from agent.tool_snapshot import persist_agent_tool_names
+    db = open_persistence(profile_scope(home=tmp_path))
     try:
-        db.create_session('owned', 'cli', system_prompt='prefix')
+        seed_session(db, 'owned', 'cli', system_prompt='prefix')
         epoch = begin_runtime_epoch(db, instance_id='fixture')
         scope = dict(epoch=epoch, execution_id='worker', session_id='owned', generation=0)
-        register_worker_execution(db, **scope, kind='compute', adoption_secret='test-secret')
-        store = RuntimeSessionStore(lambda method, **p: mutate_worker_execution(db, **p), scope, tmp_path / 'outbox')
+        db.worker_executions.register(**scope, kind='compute', adoption_secret='test-secret')
+        store = RuntimeSessionStore(lambda method, **p: db.worker_executions.persist_operation(**p), scope,
+                                    tmp_path / 'outbox')
         try:
             tools = [{'type': 'function', 'function': {'name': n, 'parameters': {}}}
                      for n in ('terminal', 'tool_search', 'tool_describe', 'tool_call')]
             persist_agent_tool_names(SimpleNamespace(_session_db=store, session_id='owned', tools=tools))
-            db.create_session('direct', 'cli', system_prompt='prefix')
-            persist_agent_tool_names(SimpleNamespace(_session_db=db, session_id='direct', tools=tools))
+            seed_session(db, 'direct', 'cli', system_prompt='prefix')
+            with open_persistence(profile_scope(home=tmp_path)) as persistence:
+                persist_agent_tool_names(SimpleNamespace(_session_db=db, persistence=persistence,
+                                                         session_id='direct', tools=tools))
             # The same pin the direct store writes (the RPC canonicalizes key order for its receipt
             # digest): a worker-pinned session rebuilt in-process reads back version + tools intact.
-            assert json.loads(db.get_session('owned')['tool_names']) == json.loads(db.get_session('direct')['tool_names'])
+            assert (json.loads(session_row(db, 'owned')['tool_names'])
+                    == json.loads(session_row(db, 'direct')['tool_names']))
             assert json.loads(store.get_session('owned')['tool_names'])['tools'] == tools
             with pytest.raises(WorkerPersistenceError, match='permission_denied'):
                 store.update_session_tool_names('foreign', ['terminal'])

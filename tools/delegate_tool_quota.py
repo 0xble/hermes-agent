@@ -38,7 +38,7 @@ def _chain(route: Any, task: Mapping[str, Any], config: Mapping[str, Any]) -> qr
 
 
 def resolve_pin(route: Any, target: qr.Route, parent_agent: Any) -> Any:
-    from tools.delegate_tool_routes import route_for_config
+    from agent.subagents.routes import route_for_config
     expected = (target.provider, target.model)
     if route is not None and (route.creds.get("provider"), route.creds.get("model")) == expected:
         return route
@@ -55,7 +55,7 @@ def resolve_pin(route: Any, target: qr.Route, parent_agent: Any) -> Any:
 def admit_child(parent_agent: Any, task: Mapping[str, Any], index: int, route: Any,
                 deleg_id: Optional[str]) -> tuple[Any, dict[str, Any]]:
     """``(route, builder kwargs)`` for one child; unchanged when quota routing is off or pinned."""
-    from tools.delegate_tool_routes import _full_config
+    from agent.subagents.routes import _full_config
     config = _full_config()
     if not qr.enabled(config):
         return route, {}
@@ -122,7 +122,7 @@ def _admit_worker_child(work: qr.Work, config: Mapping[str, Any], db: Any, paren
 
 def resume_pin(spec: Mapping[str, Any], parent_agent: Any, route: Any = None) -> tuple[qr.AgentPin, Any]:
     """Rebuild the original admission without picking a family or minting another execution id."""
-    from tools.delegate_tool_routes import _full_config
+    from agent.subagents.routes import _full_config
     pin = qr.pin_from_payload(spec.get("quota_admission"), _full_config())
     if pin is None or pin.route is None or not qr.Fence(pin.route, pin.config).allows(pin.route.provider, pin.route.model):
         raise qr.RouteRefused("The delegated session's admitted route is no longer available")
@@ -136,5 +136,5 @@ def resume_pin(spec: Mapping[str, Any], parent_agent: Any, route: Any = None) ->
 
 
 def _new_session_id() -> str:
-    from hermes_state_ids import new_session_id
+    from session_rules.session_ids import new_session_id
     return new_session_id()

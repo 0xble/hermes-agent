@@ -13,8 +13,8 @@ import pytest
 
 from tests.waiting import kill_if_alive
 
-from tools import mcp_tool_lifecycle as lifecycle
-from tools import mcp_tool_transport as transport
+import tools.mcp.runtime as lifecycle
+import tools.mcp.connection as transport
 
 
 @pytest.fixture(autouse=True)

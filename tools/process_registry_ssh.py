@@ -255,7 +255,7 @@ class SSHProcessMixin:
 
     def _ssh_environment(self, session):
         if session.env_ref is None:
-            from tools.environments.ssh import SSHEnvironment
+            from terminal_backends.ssh import SSHEnvironment
             # Never consult nodes.default or a mutable named-node registry here.
             session.env_ref = SSHEnvironment(host=session.ssh_binding.ssh, user="", sync_files=False)
             from tools.nodes import Node
@@ -412,7 +412,7 @@ class SSHProcessMixin:
                 **process_provenance(session)}
 
     def _recover_ssh(self, entry):
-        from tools.process_registry import ProcessSession, _CHECKPOINT_FIELDS, _CHECKPOINT_DEFAULTS
+        from terminal_backends.process_registry import ProcessSession, _CHECKPOINT_FIELDS, _CHECKPOINT_DEFAULTS
         fields = {key: entry.get(key, _CHECKPOINT_DEFAULTS[key]) for key in _CHECKPOINT_FIELDS}
         fields["ssh_binding"] = restore_binding(fields["ssh_binding"])
         if fields["ssh_binding"] is None:
@@ -425,7 +425,8 @@ class SSHProcessMixin:
 
 
 def handle_process(args, **kw):
-    from tools import process_registry as source
+    from terminal_backends import process_registry as registry_module
+    from tools import process_manage_tool as source  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     from tools.nodes import NodeError
 
     action = args.get("action", "")
@@ -443,7 +444,7 @@ def handle_process(args, **kw):
         if action == "list":
             result = _list_processes(source, node, kw.get("task_id"))
         elif not allowed:
-            result = source._not_found(session_id)
+            result = registry_module._not_found(session_id)
         else:
             # Act on the checked session's full id, never on a prefix the gate did not resolve.
             session = _lookup_process_session(source, action, full_id, node)
@@ -451,7 +452,7 @@ def handle_process(args, **kw):
     except NodeError as exc:
         result = {"status": "error", "error": str(exc)}
         if session is None and session_id and allowed:
-            session = source.process_registry._lookup_session(session_id)
+            session = registry_module.process_registry._lookup_session(session_id)
     return _annotate_process_result(args, result, node, session)
 
 
@@ -468,7 +469,7 @@ def _resolve_process_node(args):
     # original connection is part of the handle, including after recovery.
     if "node" not in args:
         return None
-    from tools.terminal_scope import enforce_no_refusal, TerminalPolicyUnavailable
+    from terminal_backends.terminal_scope import enforce_no_refusal, TerminalPolicyUnavailable
     try:
         enforce_no_refusal()
     except TerminalPolicyUnavailable as exc:
@@ -479,18 +480,19 @@ def _resolve_process_node(args):
 
 
 def _lookup_process_session(source, action, session_id, node):
+    from terminal_backends import process_registry as registry_module  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     from tools.nodes import NodeError
 
     if action not in {*source._SESSION_ACTIONS, "handoff"}:
         raise NodeError(f"Unknown process action: {action}. Use: list, poll, log, wait, kill, write, submit, close, handoff")
     if not session_id:
         raise NodeError(f"session_id is required for {action}")
-    session = source.process_registry._lookup_session(session_id)
+    session = registry_module.process_registry._lookup_session(session_id)
     if session is not None and session.ssh_binding is not None:
         from hermes_constants import get_hermes_home
         if session.ssh_binding.profile_home != str(get_hermes_home()):
             raise NodeError("Process handle belongs to a different profile")
-        from tools.terminal_scope import enforce_no_refusal, TerminalPolicyUnavailable
+        from terminal_backends.terminal_scope import enforce_no_refusal, TerminalPolicyUnavailable
         try:
             enforce_no_refusal()
         except TerminalPolicyUnavailable as exc:
@@ -512,7 +514,7 @@ def _list_processes(source, node, task_id):
 
 
 def _dispatch_process_action(source, action, session_id, args, kw, session):
-    from tools.registry import tool_error
+    from terminal_backends import process_registry as registry_module  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     from tools.process_registry_wait_policy import apply_wait_poll_policy
 
     try:
@@ -520,7 +522,7 @@ def _dispatch_process_action(source, action, session_id, args, kw, session):
             return source._handoff_process(session_id, args, kw.get("task_id"))
         handler, redact = source._SESSION_ACTIONS[action]
         result = apply_wait_poll_policy(action, session_id, handler(session_id, args))
-        return source._redact_process_result(result) if redact else result
+        return registry_module._redact_process_result(result) if redact else result
     finally:
         if session is not None and session.ssh_binding is not None:
             from tools.node_execution import record_result_environment, UnavailableResultEnvironment

@@ -40,7 +40,9 @@ def test_text_password_candidate_never_outranks_real_password(monkeypatch, mixed
     if mixed:
         controls.append({'type': 'password', 'name': 'password', 'index': 1})
     monkeypatch.setattr(vault, '_eval_js', lambda *_: {'success': True, 'result': controls})
-    secret_eval = Mock(return_value={'success': True, 'result': '{"filled":1}'})
+    # The write, then the read-back that proves the page kept it.
+    secret_eval = Mock(side_effect=lambda _t, expression: {'success': True, 'result': (
+        '{"landed":1,"reverted":0,"missing":[]}' if 'reverted' in expression else '{"filled":1}')})
     monkeypatch.setattr(vault, '_eval_js_secret', secret_eval)
     from tools.registry import registry
     result = json.loads(registry.dispatch('browser_vault', {'action': 'fill', 'handle': 'op:test'}, task_id='synthetic'))

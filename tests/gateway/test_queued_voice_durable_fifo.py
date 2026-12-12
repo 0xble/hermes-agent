@@ -14,6 +14,14 @@ import threading
 import pytest
 
 
+
+def list_session_admissions(authority, *, session_id, pending_only=True):
+    """The session's admissions as row dicts, read through the authority's storage interface handle."""
+    from gateway.session_authority import admission_row
+    from gateway.session_persistence import authority_persistence
+    return [admission_row(row) for row in authority_persistence(authority).admissions.list(
+        session_id=session_id, pending_only=pending_only)]
+
 @pytest.mark.asyncio
 async def test_voice_queued_behind_running_turn_echoes_before_it_finishes_and_is_transcribed_once(
         tmp_path, monkeypatch):
@@ -21,7 +29,6 @@ async def test_voice_queued_behind_running_turn_echoes_before_it_finishes_and_is
     from gateway.platforms.base import SendResult
     from gateway.platforms.event import MessageEvent, MessageType
     from gateway.run import GatewayRunner
-    from hermes_state_runtime import list_session_admissions
     from plugins.platforms.telegram.adapter import TelegramAdapter
     from tests.fakes.runtime_owner import initialize_session_authority
 
@@ -51,7 +58,7 @@ async def test_voice_queued_behind_running_turn_echoes_before_it_finishes_and_is
         assert release_stt.wait(timeout=10)
         return {'success': True, 'transcript': 'queued hello', 'provider': 'fixture'}
 
-    monkeypatch.setattr('tools.transcription_tools.transcribe_audio', transcribe_audio)
+    monkeypatch.setattr('speech.transcription.transcriber.transcribe_audio', transcribe_audio)
 
     first_running, release_first = asyncio.Event(), asyncio.Event()
     prepared = {}
@@ -94,7 +101,7 @@ async def test_voice_queued_behind_running_turn_echoes_before_it_finishes_and_is
     assert '🎙️ "queued hello"' in sent
     assert not release_first.is_set() and runner._is_session_running(key)
     sid = runner.session_store.peek_session_id(key)
-    assert 'queued' in [row['status'] for row in list_session_admissions(authority.db, session_id=sid)]
+    assert 'queued' in [row['status'] for row in list_session_admissions(authority, session_id=sid)]
     assert 'voice' not in prepared  # the model has not seen it: FIFO order holds
 
     # The running turn ends; the queued turn runs from the committed row and reuses the transcript.

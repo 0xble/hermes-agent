@@ -11,21 +11,56 @@ from gateway.config import Platform
 from gateway.platforms.base import MessageEvent, SendResult
 from gateway.session import SessionSource
 from gateway import telegram_retire as retire
-from hermes_state import AsyncSessionDB, SessionDB
+from persistence_assembly import open_persistence, profile_scope
+
+
+class _MetaCursor:
+    """The open state-meta write a retirement transaction reads and writes its keys through."""
+
+    def __init__(self, meta):
+        self._meta = meta
+
+    def execute(self, sql, params=()):
+        assert sql == "SELECT epoch FROM runtime_epoch WHERE singleton = 1", sql
+        value = None
+        return SimpleNamespace(fetchone=lambda: None if value is None else (value,))
+
+    def get(self, key):
+        return self._meta.get(key)
+
+    def set(self, key, value):
+        self._meta[key] = value
+
+    def delete(self, key):
+        self._meta.pop(key, None)
+
+
+def _persistence(meta):
+    """A storage interface handle whose async state_meta is ``meta`` and whose routing holds one ``monitor``
+    owner on the retiring thread."""
+    async def transaction(fn):
+        return fn(_MetaCursor(meta))
+
+    owner = SimpleNamespace(owner_key="monitor", topic_name="Monitor", status="active", thread_id="42",
+                            canonical_owner_key=None)
+    state_meta = SimpleNamespace(
+        get=AsyncMock(side_effect=lambda key: meta.get(key)),
+        set=AsyncMock(side_effect=lambda key, value: meta.__setitem__(key, value)),
+        list_prefix=AsyncMock(side_effect=lambda prefix: tuple(
+            SimpleNamespace(key=key, value=value) for key, value in meta.items() if key.startswith(prefix))),
+        transaction=transaction)
+    routing = SimpleNamespace(
+        get_topic_owner=AsyncMock(return_value=owner), get_topic_owner_for_thread=AsyncMock(return_value=owner),
+        set_topic_owner_state=AsyncMock(), delete_topic_binding=AsyncMock(),
+        unbind_session_peer=AsyncMock(return_value=True), live_topic_title_candidates=AsyncMock(return_value=()))
+    return SimpleNamespace(aio=SimpleNamespace(state_meta=state_meta, routing=routing))
 
 
 @pytest.fixture
-def setup_retire(monkeypatch, tmp_path):
+def setup_retire(monkeypatch):
     monkeypatch.setattr("hermes_platform.resolver.locate_command", lambda _: SimpleNamespace(command=("telegram",)))
-    raw = SessionDB(tmp_path / "test-retirement.db")
-    db = AsyncSessionDB(raw)
-    methods = dict(
-        get_telegram_topic_owner_for_thread=AsyncMock(return_value={"owner_key": "monitor"}),
-        set_telegram_topic_owner_state=AsyncMock(), delete_telegram_topic_binding=AsyncMock(),
-        unbind_gateway_session_peer=AsyncMock(return_value=True),
-    )
-    for name, mock in methods.items():
-        setattr(db, name, mock)
+    meta = {}
+    persistence = _persistence(meta)
     present = [{"id": 42}]
     bot = SimpleNamespace(delete_forum_topic=AsyncMock(return_value=True), send_message=AsyncMock(),
                           get_me=AsyncMock(return_value=SimpleNamespace(username="HermesBot", id=900)))
@@ -37,14 +72,13 @@ def setup_retire(monkeypatch, tmp_path):
     monkeypatch.setattr("gateway.telegram_retire_work.inventory", AsyncMock(return_value=[]))
     adapter = SimpleNamespace(send=AsyncMock(return_value=SendResult(True, message_id="10")), _bot=bot,
                               _session_tasks={}, cancel_session_processing=AsyncMock())
-    runner = SimpleNamespace(_session_db=db, session_store=SimpleNamespace(
+    runner = SimpleNamespace(persistence=persistence, session_store=SimpleNamespace(
         peek_session_id=MagicMock(return_value="session-1"), unbind_session=MagicMock(return_value=True)),
         _session_key_for_source=lambda source: "topic-key", _is_session_running=MagicMock(return_value=False),
         _delivery_adapter_for=lambda source: adapter, _running_agents={})
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="100", thread_id="42", chat_type="dm", user_id="100")
     monkeypatch.setattr("gateway.telegram_retire_work.prepare", AsyncMock(return_value=True))
-    yield runner, source, adapter, raw
-    raw.close()
+    return runner, source, adapter, meta
 
 
 @pytest.fixture
@@ -65,7 +99,7 @@ async def test_delivery_persist_delete_probe_unbind_order(setup_retire):
         assert not adapter._bot.delete_forum_topic.called
         return SendResult(True, message_id="10")
     async def delete(**kwargs):
-        state = json.loads(meta.get_meta(retire.state_key(source)))
+        state = json.loads(meta[retire.state_key(source)])
         assert state["closing_receipt"]["message_id"] == "10"
         assert state["closing_receipt"]["thread_id"] == "42"
         order.append("delete")
@@ -76,9 +110,9 @@ async def test_delivery_persist_delete_probe_unbind_order(setup_retire):
     await retire.advance(runner, source)
     assert order == ["close", "delete"]
     assert (await retire.load(runner, source))["phase"] == "done"
-    runner._session_db.delete_telegram_topic_binding.assert_awaited_once_with(chat_id="100", thread_id="42", profile_name="default")
+    runner.persistence.aio.routing.delete_topic_binding.assert_awaited_once_with(chat_id="100", thread_id="42", profile_name="default")
     runner.session_store.unbind_session.assert_called_once_with("topic-key", "session-1")
-    runner._session_db.set_telegram_topic_owner_state.assert_awaited_once()
+    runner.persistence.aio.routing.set_topic_owner_state.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -96,7 +130,7 @@ async def test_nonconfirmed_send_never_deletes(setup_retire, result):
     await retire.request(runner, source)
     await retire.advance(runner, source)
     adapter._bot.delete_forum_topic.assert_not_awaited()
-    runner._session_db.delete_telegram_topic_binding.assert_not_awaited()
+    runner.persistence.aio.routing.delete_topic_binding.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -181,7 +215,7 @@ async def test_delete_failure_keeps_binding_and_posts_failure(setup_retire, monk
     monkeypatch.setattr("gateway.telegram_retire_work.cli", lookup_or_delete)
     await retire.request(runner, source)
     await retire.advance(runner, source)
-    runner._session_db.delete_telegram_topic_binding.assert_not_awaited()
+    runner.persistence.aio.routing.delete_topic_binding.assert_not_awaited()
     assert "not enough rights" in adapter.send.call_args.args[1]
 
 
@@ -405,7 +439,7 @@ async def test_housekeeping_reconciles_confirmed_deleted_topic_without_sending(r
     assert runtime.bot.delete_forum_topic.await_count == deletes == 1
     runtime.bot.send_message.assert_not_awaited()
     runtime.session_store.unbind_session.assert_called_once_with("topic-key", "session-1")
-    runtime._session_db.delete_telegram_topic_binding.assert_awaited_once_with(
+    runtime.persistence.aio.routing.delete_topic_binding.assert_awaited_once_with(
         chat_id="100", thread_id="42", profile_name="default")
     assert lookup.await_count == 8  # recovery probe, 6 backoff readbacks, then the confirming one
     assert lookup.await_args is not None
@@ -468,7 +502,7 @@ async def test_passive_reconciliation_keeps_unproven_state_without_sends(runtime
     runtime.adapter.send.assert_not_awaited()
     runtime.bot.send_message.assert_not_awaited()
     runtime.bot.delete_forum_topic.assert_not_awaited()
-    runtime._session_db.delete_telegram_topic_binding.assert_not_awaited()
+    runtime.persistence.aio.routing.delete_topic_binding.assert_not_awaited()
     runtime.session_store.unbind_session.assert_not_called()
     if outcome in {"no_cli", "disconnected"}:
         lookup.assert_not_awaited()
@@ -499,7 +533,7 @@ async def test_passive_reconciliation_requires_exact_closing_receipt(runtime, mo
     runtime.adapter.send.assert_not_awaited()
     runtime.bot.send_message.assert_not_awaited()
     runtime.bot.delete_forum_topic.assert_not_awaited()
-    runtime._session_db.delete_telegram_topic_binding.assert_not_awaited()
+    runtime.persistence.aio.routing.delete_topic_binding.assert_not_awaited()
     runtime.session_store.unbind_session.assert_not_called()
 
 
@@ -522,7 +556,7 @@ async def test_passive_reconciliation_does_not_unbind_superseded_generation(runt
     runtime.adapter.send.assert_not_awaited()
     runtime.bot.send_message.assert_not_awaited()
     runtime.bot.delete_forum_topic.assert_not_awaited()
-    runtime._session_db.delete_telegram_topic_binding.assert_not_awaited()
+    runtime.persistence.aio.routing.delete_topic_binding.assert_not_awaited()
     runtime.session_store.unbind_session.assert_not_called()
 
 
@@ -560,30 +594,25 @@ async def test_flood_wait_during_preparation_retries_instead_of_failing(runtime,
 async def test_preparation_refusal_commit_is_fenced(runtime, tmp_path, monkeypatch, promoted):
     from tests.fakes.runtime_owner import begin_runtime_epoch
 
-    with SessionDB(tmp_path / "retirement-race.db") as db, SessionDB(tmp_path / "retirement-race.db") as other:
+    with open_persistence(profile_scope(home=tmp_path)) as db, open_persistence(profile_scope(home=tmp_path)) as other:
         old_epoch = begin_runtime_epoch(db, instance_id="predecessor")
         entered, release = asyncio.Event(), asyncio.Event()
 
-        class PausedWriter(AsyncSessionDB):
-            async def set_meta(self, *args, **kwargs):
-                entered.set()
-                await release.wait()
-                await asyncio.to_thread(db.set_meta, *args, **kwargs)
+        async def paused_transaction(fn):
+            entered.set()
+            await release.wait()
+            return await db.aio.state_meta.transaction(fn)
 
-            async def _execute_write(self, *args, **kwargs):
-                entered.set()
-                await release.wait()
-                return await asyncio.to_thread(db._execute_write, *args, **kwargs)
-
-        runtime._session_db = AsyncSessionDB(db)
+        runtime.persistence = db
         runtime.session_authority = SimpleNamespace(epoch=old_epoch, db=db)
         await retire.request(runtime, runtime.source)
         waiting = await retire.load(runtime, runtime.source)
         assert waiting is not None
         waiting["phase"] = "waiting"
         await retire.save(runtime, runtime.source, waiting)
-        runtime._session_db = PausedWriter(db)
-        successor = SimpleNamespace(_session_db=AsyncSessionDB(other))
+        runtime.persistence = SimpleNamespace(aio=SimpleNamespace(state_meta=SimpleNamespace(
+            get=db.aio.state_meta.get, transaction=paused_transaction)))
+        successor = SimpleNamespace(persistence=other)
         event = MessageEvent(text="", source=runtime.source, metadata={
             "retirement_generation": waiting["generation"], "gateway_session_id": waiting["session_id"]})
         schedule = MagicMock()
@@ -606,29 +635,24 @@ async def test_preparation_refusal_commit_is_fenced(runtime, tmp_path, monkeypat
 
 @pytest.mark.asyncio
 async def test_preparation_exhaustion_posts_once_across_runners(runtime, tmp_path):
-    with SessionDB(tmp_path / "retirement-exhausted.db") as db, SessionDB(tmp_path / "retirement-exhausted.db") as other:
+    with open_persistence(profile_scope(home=tmp_path)) as db, open_persistence(profile_scope(home=tmp_path)) as other:
         entered, release = asyncio.Event(), asyncio.Event()
 
-        class PausedWriter(AsyncSessionDB):
-            async def set_meta(self, *args, **kwargs):
-                entered.set()
-                await release.wait()
-                await asyncio.to_thread(db.set_meta, *args, **kwargs)
+        async def paused_transaction(fn):
+            entered.set()
+            await release.wait()
+            return await db.aio.state_meta.transaction(fn)
 
-            async def _execute_write(self, *args, **kwargs):
-                entered.set()
-                await release.wait()
-                return await asyncio.to_thread(db._execute_write, *args, **kwargs)
-
-        runtime._session_db = AsyncSessionDB(db)
+        runtime.persistence = db
         await retire.request(runtime, runtime.source)
         state = await retire.load(runtime, runtime.source)
         assert state is not None
         state.update(phase="waiting", transient_retries=retire._TRANSIENT_RETRY_LIMIT)
         await retire.save(runtime, runtime.source, state)
 
-        runtime._session_db = PausedWriter(db)
-        successor = SimpleNamespace(_session_db=AsyncSessionDB(other),
+        runtime.persistence = SimpleNamespace(aio=SimpleNamespace(state_meta=SimpleNamespace(
+            get=db.aio.state_meta.get, transaction=paused_transaction)))
+        successor = SimpleNamespace(persistence=other,
                                     _delivery_adapter_for=runtime._delivery_adapter_for,
                                     _is_session_running=runtime._is_session_running,
                                     _async_profile_scope_for_source=runtime._async_profile_scope_for_source,
@@ -807,7 +831,8 @@ async def test_working_in_a_failed_topic_keeps_it(runtime, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cancel_during_an_automatic_retry_wins(runtime, monkeypatch):
+async def test_cancel_during_an_automatic_retry_wins(runtime, setup_retire, monkeypatch):
+    _, _, _, meta = setup_retire
     clock = [1000.0]
     monkeypatch.setattr(retire.time, "time", lambda: clock[0])
     monkeypatch.setattr("gateway.telegram_retire_work.prepare", AsyncMock(side_effect=RuntimeError("handoff failed")))
@@ -819,9 +844,9 @@ async def test_cancel_during_an_automatic_retry_wins(runtime, monkeypatch):
     def peek(_key):
         calls["n"] += 1
         if calls["n"] == 2:  # inside request(), after the retry read the failed generation
-            raw = runtime._session_db._db.get_meta(meta_key)
+            raw = meta[meta_key]
             cancelled = {**json.loads(raw), "phase": "cancelled", "generation": "user-cancel"}
-            runtime._session_db._db.set_meta(meta_key, json.dumps(cancelled))
+            meta[meta_key] = json.dumps(cancelled)
         return "session-1"
     runtime.session_store.peek_session_id = MagicMock(side_effect=peek)
     clock[0] += retire._AUTO_RETRY_BASE_SECONDS
@@ -847,7 +872,8 @@ async def test_unresolved_closing_note_is_retried_automatically_with_a_fresh_gen
 
 
 @pytest.mark.asyncio
-async def test_user_message_during_an_automatic_retry_wins(runtime, monkeypatch):
+async def test_user_message_during_an_automatic_retry_wins(runtime, setup_retire, monkeypatch):
+    _, _, _, meta = setup_retire
     clock = [1000.0]
     monkeypatch.setattr(retire.time, "time", lambda: clock[0])
     monkeypatch.setattr("gateway.telegram_retire_work.prepare", AsyncMock(side_effect=RuntimeError("handoff failed")))
@@ -860,8 +886,8 @@ async def test_user_message_during_an_automatic_retry_wins(runtime, monkeypatch)
     def peek(_key):
         calls["n"] += 1
         if calls["n"] == 2:  # inside request(): the user's message is recorded meanwhile
-            raw = runtime._session_db._db.get_meta(meta_key)
-            runtime._session_db._db.set_meta(meta_key, json.dumps({**json.loads(raw), "user_active_at": clock[0]}))
+            raw = meta[meta_key]
+            meta[meta_key] = json.dumps({**json.loads(raw), "user_active_at": clock[0]})
         return "session-1"
     runtime.session_store.peek_session_id = MagicMock(side_effect=peek)
     clock[0] += retire._AUTO_RETRY_BASE_SECONDS
@@ -896,8 +922,8 @@ async def test_a_refused_retry_keeps_activity_recorded_meanwhile(runtime, monkey
     meta_key = retire.state_key(runtime.source)
 
     async def refused(*_args, **_kwargs):
-        raw = runtime._session_db._db.get_meta(meta_key)
-        runtime._session_db._db.set_meta(meta_key, json.dumps({**json.loads(raw), "user_active_at": clock[0]}))
+        raw = await runtime.persistence.aio.state_meta.get(meta_key)
+        await runtime.persistence.aio.state_meta.set(meta_key, json.dumps({**json.loads(raw), "user_active_at": clock[0]}))
         raise RuntimeError("no unambiguous destination")
     monkeypatch.setattr(retire, "request", refused)
     clock[0] += retire._AUTO_RETRY_BASE_SECONDS

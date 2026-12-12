@@ -18,12 +18,15 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run_pending_recovery import _defer_followup, _recovered_followup_event
 from gateway.session import SessionStore
 from gateway.shutdown_flush import flush_pending_to_file, recover_pending_to_db
+from tests.fixtures.storage_seed import ensure_session
 from tests.gateway.restart_test_helpers import RestartTestAdapter, make_restart_runner, make_restart_source
 from tests.waiting import async_wait_until
 
 
 def _setup(tmp_path, monkeypatch):
+    import gateway.run as gateway_run
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)  # frozen at import to the launch home
     monkeypatch.setenv("HERMES_MANAGED_DIR", str(tmp_path / "managed"))
     runner, adapter = make_restart_runner()
     source = make_restart_source()
@@ -102,7 +105,8 @@ async def test_recovered_spool_reuses_one_durable_native_admission(monkeypatch):
     from gateway.session_authority import SessionAuthority
     from gateway.session_ingress_context import native_callback
     from hermes_constants import get_hermes_home
-    from hermes_state_runtime import list_session_admissions
+    from gateway.session_authority import admission_row
+    from gateway.session_persistence import authority_persistence
     from tests.fakes.runtime_owner import initialize_session_authority
 
     monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "42")
@@ -123,11 +127,12 @@ async def test_recovered_spool_reuses_one_durable_native_admission(monkeypatch):
             recovered = _recovered_followup_event(data, source, "42")
             with native_callback(runner, recovered, get_hermes_home()):
                 receipts.append(await authority.admit_native(recovered))
-        row, = list_session_admissions(authority.db, session_id=receipts[0].ref.session_id)
+        row, = [admission_row(record) for record in authority_persistence(authority).admissions.list(
+            session_id=receipts[0].ref.session_id, pending_only=True)]
         assert row["request_id"] == data["recovery_id"]
         assert row["payload"]["native_text_v1"]["event"]["message_id"] is None
     finally:
-        authority.db.close()
+        runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -896,13 +901,13 @@ async def test_followup_already_durable_in_compression_continuation_is_not_repla
     runner, adapter, entry, source = _setup(tmp_path, monkeypatch)
     event = MessageEvent(text="do the side effect", source=source, user_id=source.user_id, message_id="m-tip")
     assert flush_pending_to_file({entry.session_key: event}, reason="shutdown_follow_up") == 1
-    db = runner.session_store._db_for_session_id(entry.session_id)
-    db.end_session(entry.session_id, "compression")
-    db.create_session("continuation-1", "telegram", parent_session_id=entry.session_id)
-    assert db.get_compression_tip(entry.session_id) == "continuation-1"
+    db = runner.session_store._persistence_for_session_id(entry.session_id)
+    db.sessions.end(entry.session_id, "compression")
+    ensure_session(db, "continuation-1", "telegram", parent_session_id=entry.session_id)
+    assert db.lineage.tip(entry.session_id) == "continuation-1"
     runner.session_store.append_to_transcript("continuation-1", {
         "role": "user", "content": event.text, "platform_message_id": event.message_id})
-    assert not db.has_platform_message_id(entry.session_id, event.message_id)
+    assert not db.messages.has_platform_message_id(entry.session_id, event.message_id)
     claimed = []
 
     async def handle(recovered):

@@ -3,7 +3,7 @@
 Every failed path must be actionable and must leave the target bytes unchanged.
 """
 
-from tools.environments.local import LocalEnvironment
+from terminal_backends.local import LocalEnvironment
 from tools.file_operations import ShellFileOperations
 
 

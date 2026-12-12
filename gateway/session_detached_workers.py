@@ -29,8 +29,11 @@ import time
 
 from agent.managed_worker import encode_frame, outbox_dir, read_frame
 from gateway.session_contract import SessionRef
-from hermes_state_runtime import RuntimeStoreError, get_session_admission
-from hermes_state_runtime_workers import DETACHED_RECORD_PREFIX as RECORD_PREFIX, descendant_range
+from gateway.session_authority import admission_row
+from gateway.session_persistence import authority_persistence
+from persistence.core.errors import AuthorityRefusal
+from persistence.sqlite.workers._runtime_workers import (
+    DETACHED_RECORD_PREFIX as RECORD_PREFIX, descendant_range, drop_detached_record)
 
 logger = logging.getLogger(__name__)
 
@@ -62,28 +65,13 @@ def socket_path(home, execution_id):
     return str(Path(tempfile.mkdtemp(prefix='hmw-', dir=root)) / 'w.sock')
 
 
-def write_record(conn, scope, admission_id, path):
-    """Inside the reservation's transaction: what the next owner needs to find and verify it."""
-    record = {'pid': scope['pid'], 'birth': scope['birth'], 'execution_id': scope['execution_id'],
-              'generation': scope['generation'], 'session_id': scope['session_id'],
-              'admission_id': admission_id, 'socket': path}
-    conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)',
-                 (RECORD_PREFIX + scope['execution_id'], json.dumps(record)))
-
-
-def drop_record(conn, execution_id):
-    """A record whose worker is gone (``compact_terminal_receipts`` drops it at every terminal
-    transition too)."""
-    conn.execute('DELETE FROM state_meta WHERE key=?', (RECORD_PREFIX + execution_id,))
-
-
-def fence_stop(db, execution_id, pid, birth):
+def fence_stop(authority, execution_id, pid, birth):
     """A Stop reached this worker: mark its record so no later owner re-adopts the turn (the Stop
     itself lives only in this owner's memory, which a crash loses). An UPDATE, never an insert: a
     record the terminal transition already dropped stays gone. A fence that cannot be written
     ends the worker's group instead, so a later owner finds it dead rather than spares it."""
     try:
-        db._execute_write(lambda conn: conn.execute(
+        authority_persistence(authority)._bound_store().holder()._execute_write(lambda conn: conn.execute(
             "UPDATE state_meta SET value=json_set(value,'$.stopped',json('true')) WHERE key=?",
             (RECORD_PREFIX + execution_id,)))
     except Exception:  # health: allow BLE001 -- any failed fence write ends the worker instead
@@ -110,7 +98,7 @@ def _fenced(conn, execution_id):
 
 
 def _record_shape(value):
-    """A detached record as ``write_record`` wrote it, or None: a malformed row (a partial or
+    """A detached record as ``write_detached_record`` wrote it, or None: a malformed row (a partial or
     hand-edited ``state_meta`` value) is dropped, never a boot failure for every later owner."""
     try:
         record = json.loads(value)
@@ -137,11 +125,12 @@ def cleanup_socket_dir(path):
         shutil.rmtree(parent, ignore_errors=True)
 
 
-def spare_live_workers(db, epoch):
+def spare_live_workers(authority, epoch):
     """Boot fence, before ``recover_session_inputs``: move each live recorded worker's execution,
     its delegated children and its still-started admission to ``epoch``; forget dead records. A
     worker a Stop reached (``fence_stop``) is never spared: its group is ended and its admission
     recovers ``unknown``. Returns the spared records."""
+    db = authority_persistence(authority)._bound_store().holder()
     with db._read_ctx() as conn:
         rows = conn.execute(
             'SELECT key,value FROM state_meta WHERE key>=? AND key<?', (RECORD_PREFIX, RECORD_PREFIX[:-1] + '/')).fetchall()
@@ -174,7 +163,7 @@ def spare_live_workers(db, epoch):
                 "UPDATE session_admissions SET owner_epoch=? WHERE admission_id=? AND generation=? AND status='started'",
                 (epoch, record['admission_id'], record['generation'])).rowcount
             if not admitted:
-                drop_record(conn, execution_id)
+                drop_detached_record(conn, execution_id)
                 if moved:  # its admission settled without it: recovery decides as before
                     conn.execute("UPDATE worker_executions SET status='unknown' WHERE execution_id=?", (execution_id,))
                 continue
@@ -214,7 +203,8 @@ async def resume_live_workers(authority, records):
     from gateway.session_runtime_workers import persist_work_count
     resumes = authority.detached_resumes = {}
     for record in records:
-        row = await asyncio.to_thread(get_session_admission, authority.db, admission_id=record['admission_id'])
+        store = authority_persistence(authority)
+        row = admission_row(await asyncio.to_thread(store.admissions.get, admission_id=record['admission_id']))
         live = authority.sessions.get(row['target_session_id'])
         if live is None or (live.task is not None and not live.task.done()):
             logger.warning('Detached managed worker %s has no session to resume into', record['execution_id'])
@@ -230,7 +220,7 @@ async def resume_live_workers(authority, records):
 async def lose_recorded(authority, row, record):
     """Today's verdict for a spared turn this owner cannot run: ``unknown``, worker group ended."""
     from gateway.session_worker_reservation import lose_admission_worker
-    with contextlib.suppress(RuntimeStoreError):
+    with contextlib.suppress(AuthorityRefusal):
         await asyncio.to_thread(lose_admission_worker, authority, row, resume_scope(authority, record))
     await asyncio.to_thread(kill_recorded, record)
 
@@ -281,10 +271,10 @@ async def drop_unresumed(authority, row):
     def write(conn):
         conn.execute("UPDATE worker_executions SET status='terminal' WHERE execution_id=? AND status!='terminal'",
                      (record['execution_id'],))
-        from hermes_state_runtime_workers import compact_terminal_receipts
+        from persistence.sqlite.workers._runtime_workers import compact_terminal_receipts
         compact_terminal_receipts(conn, record['execution_id'])
 
-    await asyncio.to_thread(authority.db._execute_write, write)
+    await asyncio.to_thread(authority_persistence(authority)._bound_store().holder()._execute_write, write)
 
 
 def resume_scope(authority, record):
@@ -388,17 +378,17 @@ def _handshake(authority, record):
         if (socket_peer_pid(sock) != record['pid']
                 or socket_peer_uid(sock) != os.getuid()  # windows-footgun: ok — POSIX only (detach_enabled)
                 or not _worker_alive(record)):
-            raise RuntimeStoreError('permission_denied')
+            raise AuthorityRefusal('permission_denied')
         # A Stop the predecessor fenced after this owner spared the record still wins.
-        with authority.db._read_ctx() as conn:
+        with authority_persistence(authority)._bound_store().holder()._read_ctx() as conn:
             if _fenced(conn, record['execution_id']):
-                raise RuntimeStoreError('managed_worker_stopped')
+                raise AuthorityRefusal('managed_worker_stopped')
         reader = sock.makefile('rb', buffering=0)  # unbuffered: nothing past the hello is consumed here
         hello = read_frame(reader)
         reader.close()
         expected = {k: record[k] for k in ('pid', 'birth', 'execution_id', 'generation')}
         if hello != {'type': 'hello', **expected}:
-            raise RuntimeStoreError('permission_denied')
+            raise AuthorityRefusal('permission_denied')
         sock.sendall(encode_frame({'type': 'reattached', 'epoch': authority.epoch}))
         sock.settimeout(None)
         return sock
@@ -412,10 +402,10 @@ async def reattach(authority, ref, row, record, worker_class):
     try:
         sock = await asyncio.to_thread(_handshake, authority, record)
     except (OSError, ValueError, EOFError) as exc:
-        raise RuntimeStoreError('managed_worker_lost') from exc
+        raise AuthorityRefusal('managed_worker_lost') from exc
     worker = worker_class(AdoptedProcess(sock, record))
     worker.worker, worker.detachable = (record['pid'], record['birth']), True
-    worker.on_stop = functools.partial(fence_stop, authority.db, record['execution_id'], record['pid'], record['birth'])
+    worker.on_stop = functools.partial(fence_stop, authority, record['execution_id'], record['pid'], record['birth'])
     workers = getattr(authority, '_managed_workers', None)
     if workers is None:
         workers = authority._managed_workers = {}

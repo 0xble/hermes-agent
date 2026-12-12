@@ -11,15 +11,15 @@ from gateway.platforms.base import merge_pending_message_event
 from gateway.platforms.event import MessageEvent
 from gateway.run_goals import GatewayGoalsMixin
 from gateway.session import SessionSource
-from gateway.session_authority import LiveSession
+from gateway.session_authority import LiveSession, admission_row
 from gateway.session_contract import SessionRef, Submission
 from gateway.session_controls import AuthorityConnection
 from gateway.session_envelope import restore_native, snapshot_native
 from gateway.session_unattended_unknown import is_unattended, settle_recovered_unattended
-from hermes_state_runtime import (
-    RuntimeStoreError, admit_session_input, claim_session_input,
-)
+from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
 from tests.fakes.runtime_owner import initialize_session_authority
+from tests.fixtures.storage_read import transcript_rows
+from tests.fixtures.storage_seed import append_message, ensure_session
 from tests.gateway.test_unknown_automation_settles import Peer, _runner, _statuses
 from tests.waiting import async_wait_until
 
@@ -227,8 +227,8 @@ async def test_lost_native_head_preserves_human_work_and_drains_only_synthetic(
     executed = []
     store, runner = _runner(tmp_path, monkeypatch, executed)
     _codec(runner)
-    db = store._db
-    db.create_session('s', source='telegram')
+    db = store.persistence
+    ensure_session(db, 's', source='telegram')
     authority = await initialize_session_authority(runner, profile_id='p', instance_id='owner-1')
     authority.sessions['s'] = LiveSession(SOURCE, 's')
     ref = SessionRef('p', 's')
@@ -237,13 +237,13 @@ async def test_lost_native_head_preserves_human_work_and_drains_only_synthetic(
              else _unstamped_mixed(kind) if kind in UNSTAMPED else _mixed(kind, True))
     payload = snapshot_native(runner, event)
     assert 'automation' not in payload['native_text_v1']
-    head = admit_session_input(db, epoch=authority.epoch, principal_id='messaging:test',
-                               session_id='s', request_id='native-head', payload=payload)
+    head = admission_row(db.admissions.admit(epoch=authority.epoch, principal_id='messaging:test',
+                                             session_id='s', request_id='native-head', payload=payload)[0])
     actor = AuthorityConnection(authority, Peer(), {'user_id': 'human'}).actor
     follower = await authority.submit(actor, Submission('follower', ref, {'text': 'FOLLOWER'}, 'queue'))
-    claimed = claim_session_input(db, epoch=authority.epoch, session_id='s')
+    claimed = admission_row(db.admissions.claim(epoch=authority.epoch, session_id='s'))
     assert claimed['admission_id'] == head['admission_id']
-    db.append_message('s', 'user', event.text)
+    append_message(db, 's', 'user', event.text)
     try:
         if recovery == 'boot':
             old_epoch = authority.epoch
@@ -260,7 +260,7 @@ async def test_lost_native_head_preserves_human_work_and_drains_only_synthetic(
         live = authority.sessions['s']
         await async_wait_until(lambda: live.task is not None and live.task.done(), what='FIFO drain')
         statuses = _statuses(db)
-        notices = [m for m in db.get_messages('s') if m.get('display_kind') == 'failed_turn']
+        notices = [m for m in transcript_rows(db, 's') if m.get('display_kind') == 'failed_turn']
         if kind == 'goal':
             assert statuses[head['admission_id']] == ('terminal', 'interrupted')
             assert statuses[follower.admission_id] == ('terminal', 'completed')
@@ -272,13 +272,12 @@ async def test_lost_native_head_preserves_human_work_and_drains_only_synthetic(
             authority._schedule(ref)
             await async_wait_until(lambda: live.task.done(), what='second FIFO drain')
             assert executed == ['FOLLOWER']
-            assert len([m for m in db.get_messages('s') if m.get('display_kind') == 'failed_turn']) == 1
+            assert len([m for m in transcript_rows(db, 's') if m.get('display_kind') == 'failed_turn']) == 1
         else:
             # The pause must preserve the entire human-containing admission, not settle it
             # interrupted and silently omit the person's resend decision.
-            from hermes_state_runtime import list_session_admissions
-            saved = next(row for row in list_session_admissions(db, session_id='s', pending_only=False)
-                         if row['admission_id'] == head['admission_id'])
+            saved = next(admission_row(row) for row in db.admissions.list(session_id='s', pending_only=False)
+                         if row.admission_id == head['admission_id'])
             assert saved['payload']['text'] == event.text
             assert 'HUMAN' in saved['payload']['text']
             assert statuses[head['admission_id']] == ('unknown', None)

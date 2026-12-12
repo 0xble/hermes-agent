@@ -312,7 +312,7 @@ def _terminate_verified_daemon(daemon_pid: int, session_name: str, log) -> bool:
     between check and kill is refused); False (logged via ``log``) when no fingerprint.
     Raises on OS errors."""
     from gateway.status import get_process_start_time
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     daemon_start = get_process_start_time(daemon_pid)
     if daemon_start is None:
         log("Refusing to reap browser daemon PID %d (session %s): no start-time fingerprint available",
@@ -788,7 +788,7 @@ def cleanup_profile_browsers(home_key: str) -> None:
         _drop_last_active_binding(task_id)
 
     def _stop_supervisors():
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
+        from browser.supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
         SUPERVISOR_REGISTRY.stop_home(home_key)
     _best_effort("CDP supervisor stop", _stop_supervisors)
 
@@ -809,7 +809,7 @@ def cleanup_all_browsers() -> None:
         cleanup_browser(task_id)
 
     try:  # tear down CDP supervisors so background threads exit
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
+        from browser.supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
         SUPERVISOR_REGISTRY.stop_all()
     except Exception:
         pass

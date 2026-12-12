@@ -8,7 +8,10 @@ import pytest
 
 from agent.vault_store import VaultItemMeta
 from gateway.session_context import clear_session_vars, set_session_vars
-from tools import approval, approval_context, approval_prompt, browser_vault_tool as vault
+from tools import browser_vault_tool as vault
+import approval.gate as approval
+import approval.context as approval_context
+import approval.prompt as approval_prompt
 from tools.registry import registry
 
 

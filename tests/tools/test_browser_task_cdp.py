@@ -32,7 +32,7 @@ def boundary(monkeypatch, public_dns):
         return {"success": True, "data": {"url": "https://example.com", "snapshot": "fixture", "result": "https://example.com"}}
 
     monkeypatch.setattr(session, "_spawn_and_collect", spawn)
-    from tools.browser_supervisor import SUPERVISOR_REGISTRY
+    from browser.supervisor import SUPERVISOR_REGISTRY
     supervisor = Mock()
     supervisor.get_or_start.return_value = None
     monkeypatch.setattr(SUPERVISOR_REGISTRY, "get_or_start", supervisor.get_or_start)

@@ -18,6 +18,7 @@ from gateway.platforms.base import merge_pending_message_event
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner, _AGENT_PENDING_SENTINEL
 from gateway.session import SessionSource, build_session_key
+from tests.waiting import async_wait_until
 
 
 class _FakeAdapter:
@@ -208,7 +209,7 @@ async def test_start_command_is_noop_during_active_session():
     ("command_text", "handler_attr", "handler_result"),
     [
         ("/help", "_handle_help_command", "Help text"),
-        ("/commands", "_handle_commands_command", "Commands text"),
+        ("/help 2", "_handle_help_command", "Commands text"),
         ("/update", "_handle_update_command", "Update text"),
         ("/profile", "_handle_profile_command", "Profile text"),
     ],
@@ -307,11 +308,11 @@ async def test_stop_during_sentinel_force_cleans_session():
 
     with patch.object(GatewayRunner, "_handle_message_with_agent", slow_inner):
         task1 = asyncio.create_task(runner._handle_message(event1))
+        # The turn reaches the sentinel after executor hops; a cold one starts its worker on
+        # another thread, so wait on the clock, not a fixed number of loop ticks.
+        await async_wait_until(lambda: runner._running_agents.get(session_key) is _AGENT_PENDING_SENTINEL,
+                               timeout=5, what="the pending sentinel")
         try:
-            await asyncio.wait_for(setup_entered.wait(), timeout=10)
-            # Sentinel should be set before agent setup can start.
-            assert runner._running_agents.get(session_key) is _AGENT_PENDING_SENTINEL
-
             # Send /stop — should force-clean the sentinel
             stop_event = _make_event(text="/stop")
             result = await runner._handle_message(stop_event)

@@ -166,11 +166,12 @@ def _prepare_update_attempt(args, gateway_mode: bool):
     return opts
 
 
-def _fetch_source_update(git_cmd, branch, release_sha, target_is_head, target_ref, windows_gateway_resume) -> None:
+def _fetch_source_update(
+        git_cmd, branch, release_sha, target_is_head, target_ref, windows_gateway_resume, completion_request) -> None:
     """Repair shallow history and fetch the selected target before checkout preparation."""
     from hermes_cli.update_cmd import (
-        _check, _m, _heal_stale_shallow_checkout, _git_run, _print_fetch_failure, _record_stop, subprocess,
-        sys,
+        _check, _m, _heal_stale_shallow_checkout, _git_run, _print_fetch_failure, _record_stop,
+        _resume_paused_gateways_at_exit, subprocess, sys,
     )
     _check.report_pack_tidy(_m().PROJECT_ROOT)
     # Shallow installer checkouts collect one `.git/shallow` graft per past depth-1 fetch
@@ -218,9 +219,9 @@ def _fetch_source_update(git_cmd, branch, release_sha, target_is_head, target_re
             print("✗ git still crashed after marking this checkout's packs. See 'Fetch fails with"
                   " should_include_obj' in https://hermes-agent.nousresearch.com/docs/getting-started/updating")
         _print_fetch_failure(fetch_result.stderr, git_cmd=git_cmd, root=_m().PROJECT_ROOT)
-        _m()._resume_windows_gateways_after_update(windows_gateway_resume)
         _record_stop("git_timeout" if fetch_result.returncode == 124 else "disk_full"
                      if "No space left on device" in (fetch_result.stderr or "") else "fetch_failed")
+        _resume_paused_gateways_at_exit(windows_gateway_resume, completion_request)
         sys.exit(1)
 
 
@@ -289,7 +290,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
     completion_request["branch"] = branch
     target_ref, release_sha, target_is_head, target_repository = _check.select_apply_target(
         args, branch, completion_request, git_cmd=None if use_zip_update else git_cmd,
-        stop=lambda: _m()._resume_windows_gateways_after_update(_windows_gateway_resume))
+        stop=lambda: _resume_paused_gateways_at_exit(_windows_gateway_resume, completion_request))
     branch = completion_request["branch"]
 
     if use_zip_update:
@@ -305,7 +306,8 @@ def _cmd_update_impl(args, gateway_mode: bool):
 
     try:
         _fetch_source_update(
-            git_cmd, branch, release_sha, target_is_head, target_ref, _windows_gateway_resume)
+            git_cmd, branch, release_sha, target_is_head, target_ref, _windows_gateway_resume,
+            completion_request)
 
         _check.fetch_release_tag(git_cmd, _m().PROJECT_ROOT, completion_request)
         if not isinstance(release_sha, str):

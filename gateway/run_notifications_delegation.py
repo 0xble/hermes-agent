@@ -91,7 +91,7 @@ class GatewayNotificationsMixin:
         # A retirement can move a subset while this batch waits. Re-resolve the
         # durable routes and regroup before taking any delivery claim.
         from gateway.run_profile_home import completion_event_scope_or_refuse
-        from tools.async_delegation import refresh_retirement_route
+        from agent.subagents.background import refresh_retirement_route
         buckets = {}
         for evt in group:
             scope = await completion_event_scope_or_refuse(self, evt, "async delegation")
@@ -231,7 +231,7 @@ class GatewayNotificationsMixin:
                 for evt in unclaimed:
                     forget(evt)
             return False if retry_needed or group else outcome
-        from tools.process_registry_notifications import PROCESS_NOTICE_OPEN
+        from agent.completion_notices.rendering import PROCESS_NOTICE_OPEN
         header = (
             f"{PROCESS_NOTICE_OPEN}{len(blocks)} background subagent delegations "
             "completed for this session. Treat these results as one "
@@ -242,7 +242,7 @@ class GatewayNotificationsMixin:
         admission_evt = primary_evt
         if getattr(self, 'session_authority', None) is not None:
             from gateway.session_automation import producer_identity
-            from tools.process_registry_notifications import completion_resumes_parent, delegation_wakes_parent
+            from agent.completion_notices.rendering import completion_resumes_parent, delegation_wakes_parent
             events = [primary_evt, *(e for e, _ in siblings)]
             admission_evt = dict(primary_evt, _automation_identities=[
                 producer_identity(self, event) for event in events],
@@ -265,8 +265,8 @@ class GatewayNotificationsMixin:
         """Re-queue undelivered async completions from every SECONDARY profile's ledger. The process
         registry's ``restore_completions()`` covers only the launch profile's ``state.db``; a
         secondary's rows would otherwise never be replayed after a restart."""
-        from tools.async_delegation import restore_undelivered_completions
-        from tools.process_registry import process_registry as _pr
+        from agent.subagents.background import restore_undelivered_completions
+        from terminal_backends.process_registry import process_registry as _pr
         self._each_secondary_ledger(profile_homes, lambda: restore_undelivered_completions(_pr.completion_queue),
                                     "Restored")
 
@@ -276,8 +276,8 @@ class GatewayNotificationsMixin:
         ledger in the launch scope, each served secondary under its own. Startup replay only covers
         owners that were already gone when the gateway started."""
         from gateway.run_notifications import _log_suppressed, logging
-        from tools.async_delegation import sweep_orphaned_completions
-        from tools.process_registry import process_registry as _pr
+        from agent.subagents.background import sweep_orphaned_completions
+        from terminal_backends.process_registry import process_registry as _pr
         sweep = lambda: sweep_orphaned_completions(_pr.completion_queue)
         with _log_suppressed(logging.DEBUG, "Orphaned async completion sweep failed: %s"):
             if count := sweep():
@@ -313,7 +313,7 @@ class GatewayNotificationsMixin:
         import math
         import sqlite3
         from hermes_constants import hermes_home_key
-        from tools.async_delegation import ORPHAN_SWEEP_INTERVAL_S
+        from agent.subagents.background import ORPHAN_SWEEP_INTERVAL_S
         from tools.delegation_resume import RETRY_CLAIM_TTL_S, RetrySweepDeferred, sweep_retries
 
         key = hermes_home_key()
@@ -561,8 +561,8 @@ class GatewayNotificationsMixin:
         """
         from gateway.run_notifications import _log_suppressed, asyncio, logging, time
         await asyncio.sleep(3)  # let platforms finish connecting
-        from tools.async_delegation import ORPHAN_SWEEP_INTERVAL_S
-        from tools.process_registry import process_registry as _pr
+        from agent.subagents.background import ORPHAN_SWEEP_INTERVAL_S
+        from terminal_backends.process_registry import process_registry as _pr
         last_orphan_sweep = None
         while self._running:
             with _log_suppressed(logging.DEBUG, "Async delegation watcher error: %s"):

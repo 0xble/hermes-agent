@@ -7,7 +7,6 @@ Worker identity is supplied by the caller, not inferred from a daemon's environm
 TRANSIENT_PROVIDER_REASONS = frozenset({
     "rate_limit", "upstream_rate_limit", "billing", "overloaded", "server_error", "timeout",
     "quota_deferred",  # CPA's typed pre-send defer to a Kanban retry owner (agent/kanban_defer.py)
-    "judge_unavailable",  # The goal judge's provider wall stopped the loop before a board handoff.
 })
 # These failures need an operator change; the dispatcher parks the task immediately.
 TERMINAL_PROVIDER_REASONS = frozenset({
@@ -20,17 +19,6 @@ TERMINAL_PROVIDER_REASONS = frozenset({
 KANBAN_OWNER_STOP_EXIT_CODE = 79
 # EX_IOERR, matching upstream #146324. The dispatcher must still prove no admission.
 KANBAN_OWNER_SILENT_EXIT_CODE = 74
-
-
-def apply_goal_loop_outcome(result, loop_result):
-    """A judge transport outage is a transient failed turn, never a clean exit without a handoff."""
-    if not (isinstance(loop_result, dict) and loop_result.get("outcome") == "stopped"
-            and loop_result.get("reason") == "judge transport failure"):
-        return result
-    failed = dict(result) if isinstance(result, dict) else {}
-    failed.update(completed=False, failed=True, failure_reason="judge_unavailable",
-                  error="Goal judge unavailable; retry after the provider cooldown")
-    return failed
 
 
 def turn_exit_code(

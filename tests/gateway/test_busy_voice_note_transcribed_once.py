@@ -14,10 +14,9 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import SendResult
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
-from gateway.session_authority import SessionAuthority
+from gateway.session_authority import SessionAuthority, admission_row
 from tests.fakes.runtime_owner import initialize_session_authority
 from gateway.session_envelope import restore_native
-from hermes_state_runtime import list_session_admissions
 from tests.waiting import async_wait_until
 
 CHAT = '15551234567@s.whatsapp.net'
@@ -64,8 +63,8 @@ async def _busy_rig(tmp_path, monkeypatch):
 
 
 def _rows(authority):
-    return [row for sid in authority.sessions
-            for row in list_session_admissions(authority.db, session_id=sid, pending_only=False)]
+    return [admission_row(row) for sid in authority.sessions
+            for row in authority.persistence.admissions.list(session_id=sid, pending_only=False)]
 
 
 @pytest.mark.asyncio
@@ -77,7 +76,7 @@ async def test_busy_voice_note_is_transcribed_and_echoed_once(tmp_path, monkeypa
         return {'success': True, 'transcript': 'stop and check the logs', 'provider': 'fake'}
 
     runner, authority, source, agent, sent = await _busy_rig(tmp_path, monkeypatch)
-    monkeypatch.setattr('tools.transcription_tools.transcribe_audio', transcribe_audio)
+    monkeypatch.setattr('speech.transcription.transcriber.transcribe_audio', transcribe_audio)
     clip = tmp_path / 'note.ogg'
     clip.write_bytes(b'OggS voice note bytes')
     try:
@@ -91,13 +90,13 @@ async def test_busy_voice_note_is_transcribed_and_echoed_once(tmp_path, monkeypa
         assert calls == [True]
         assert _echoes(sent) == [(CHAT, '🎙️ "stop and check the logs"')]
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
 async def test_same_voice_note_sent_again_while_idle_is_echoed_again(tmp_path, monkeypatch):
     """The hand-off is consumed by the one turn it was for: the clip resent later echoes anew."""
-    monkeypatch.setattr('tools.transcription_tools.transcribe_audio',
+    monkeypatch.setattr('speech.transcription.transcriber.transcribe_audio',
                         lambda path, model=None, source=None: {'success': True, 'transcript': 'hi', 'provider': 'f'})
     runner, authority, source, _agent, sent = await _busy_rig(tmp_path, monkeypatch)
     clip = tmp_path / 'note.ogg'
@@ -111,7 +110,7 @@ async def test_same_voice_note_sent_again_while_idle_is_echoed_again(tmp_path, m
 
         assert _echoes(sent) == [(CHAT, '🎙️ "hi"')] * 2
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 def _echoes(sent):
@@ -140,7 +139,7 @@ async def _admit_busy_voice(runner, authority, source, *clips):
 async def test_same_clip_forwarded_to_another_chat_still_echoes_there(tmp_path, monkeypatch):
     """The same clip arriving idle in another chat before the busy message's FIFO turn runs is
     echoed in that chat, and the busy message's own turn echoes it once in its chat."""
-    monkeypatch.setattr('tools.transcription_tools.transcribe_audio',
+    monkeypatch.setattr('speech.transcription.transcriber.transcribe_audio',
                         lambda path, model=None, source=None: {'success': True, 'transcript': 'hi', 'provider': 'f'})
     runner, authority, source, _agent, sent = await _busy_rig(tmp_path, monkeypatch)
     clip = tmp_path / 'note.ogg'
@@ -158,7 +157,7 @@ async def test_same_clip_forwarded_to_another_chat_still_echoes_there(tmp_path, 
             await runner._prepare_inbound_message_text(event=restored, source=restored.source, history=[])
             assert _echoes(sent) == [(CHAT, '🎙️ "hi"'), (other.chat_id, '🎙️ "hi"')]
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 
@@ -171,7 +170,7 @@ async def test_a_forwarded_copy_never_takes_the_busy_messages_transcript(tmp_pat
         calls.append(path)
         return {'success': True, 'transcript': 'paid words' if len(calls) == 1 else 'different words', 'provider': 'f'}
 
-    monkeypatch.setattr('tools.transcription_tools.transcribe_audio', transcribe)
+    monkeypatch.setattr('speech.transcription.transcriber.transcribe_audio', transcribe)
     runner, authority, source, agent, sent = await _busy_rig(tmp_path, monkeypatch)
     clip = tmp_path / 'note.ogg'
     clip.write_bytes(b'OggS forwarded busy clip')
@@ -186,7 +185,7 @@ async def test_a_forwarded_copy_never_takes_the_busy_messages_transcript(tmp_pat
             forwarded_text = await runner._prepare_inbound_message_text(event=forwarded, source=other, history=[])
             text = await runner._prepare_inbound_message_text(event=restored, source=restored.source, history=[])
     finally:
-        authority.db.close()
+        authority.persistence.close()
     assert [i[0].startswith('[User sent') for i in agent.interrupts] == [True]
     assert text is not None and '"paid words"' in text and 'different words' not in text
     assert forwarded_text is not None and '"different words"' in forwarded_text and 'paid words' not in forwarded_text
@@ -202,7 +201,7 @@ async def test_a_clip_listed_twice_in_one_message_echoes_once(tmp_path, monkeypa
         calls.append(path)
         return {'success': True, 'transcript': 'twice', 'provider': 'f'}
 
-    monkeypatch.setattr('tools.transcription_tools.transcribe_audio', transcribe_audio)
+    monkeypatch.setattr('speech.transcription.transcriber.transcribe_audio', transcribe_audio)
     runner, authority, source, _agent, sent = await _busy_rig(tmp_path, monkeypatch)
     clip = tmp_path / 'note.ogg'
     clip.write_bytes(b'OggS current and quoted media')
@@ -214,13 +213,13 @@ async def test_a_clip_listed_twice_in_one_message_echoes_once(tmp_path, monkeypa
         assert len(calls) == 1
         assert _echoes(sent) == [(CHAT, '🎙️ "twice"')]
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
 async def test_a_refused_busy_echo_is_sent_by_the_turn(tmp_path, monkeypatch):
     """Flood control refusing the busy path's echo must not mark the clip shown: the FIFO turn echoes it."""
-    monkeypatch.setattr('tools.transcription_tools.transcribe_audio',
+    monkeypatch.setattr('speech.transcription.transcriber.transcribe_audio',
                         lambda path, model=None, source=None: {'success': True, 'transcript': 'hi', 'provider': 'f'})
     runner, authority, source, _agent, _sent = await _busy_rig(tmp_path, monkeypatch)
     shown, refuse, attempts = [], [True], []
@@ -246,14 +245,14 @@ async def test_a_refused_busy_echo_is_sent_by_the_turn(tmp_path, monkeypatch):
         assert attempts == ['🎙️ "hi"'] * 2
         assert [m for m in shown if '"hi"' in m] == ['🎙️ "hi"']
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
 async def test_a_partly_refused_busy_echo_repeats_no_shown_clip(tmp_path, monkeypatch):
     """The admitted turn retries only the middle clip whose prefetch echo was refused."""
     words = {'a.ogg': 'one', 'b.ogg': 'two', 'c.ogg': 'three'}
-    monkeypatch.setattr('tools.transcription_tools.transcribe_audio',
+    monkeypatch.setattr('speech.transcription.transcriber.transcribe_audio',
                         lambda path, model=None, source=None: {
                             'success': True, 'transcript': words[os.path.basename(path)], 'provider': 'f'})
     runner, authority, source, _agent, _sent = await _busy_rig(tmp_path, monkeypatch)
@@ -282,4 +281,4 @@ async def test_a_partly_refused_busy_echo_repeats_no_shown_clip(tmp_path, monkey
 
         assert echoes() == ['🎙️ "one"', '🎙️ "three"', '🎙️ "two"']
     finally:
-        authority.db.close()
+        authority.persistence.close()

@@ -9,7 +9,7 @@ from gateway import zero_cut_handover_drain as drain
 from tests.gateway.test_handover_owned_notices import owned_route, release_handover
 from tests.gateway.test_wake_during_restart_drain_authority import start_human_turn
 from tests.waiting import async_wait_until
-from tools.process_registry import ProcessRegistry, ProcessSession
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
 
 def owned_process(runner, source):
@@ -23,7 +23,7 @@ def owned_process(runner, source):
 
 
 def exhaust_watch_budget(registry, process, budget):
-    from tools.process_registry import WATCH_LIFETIME_MAX_HITS, WATCH_STRIKE_LIMIT
+    from terminal_backends.process_registry import WATCH_LIFETIME_MAX_HITS, WATCH_STRIKE_LIMIT
 
     process.notify_on_complete = False
     process.watcher_interval = 0
@@ -48,7 +48,7 @@ async def test_promoted_watch_completion_has_a_delivery_owner(monkeypatch, budge
     await asyncio.gather(*(live.task for live in authority.sessions.values() if live.task))
     await async_wait_until(lambda: not adapter._active_sessions, what='initial send to settle')
     registry = ProcessRegistry()
-    monkeypatch.setattr('tools.process_registry.process_registry', registry)
+    monkeypatch.setattr('terminal_backends.process_registry.process_registry', registry)
     # Use startup/post-turn pending-watcher delivery rather than fabricating a watcher.
     monkeypatch.setattr('gateway.run._gateway_runner_ref', lambda: None)
     monkeypatch.setattr(runner, '_load_background_notifications_mode', lambda: 'off')
@@ -84,7 +84,7 @@ async def test_promoted_watch_completion_has_a_delivery_owner(monkeypatch, budge
 
 @pytest.mark.asyncio
 async def test_unrouted_promotion_keeps_its_queue_consumer_contract(monkeypatch):
-    from tools.process_registry_notifications import acknowledge_survivor_notifications
+    from agent.completion_notices.rendering import acknowledge_survivor_notifications
 
     executed = []
     runner, adapter, authority, source = await owned_route(monkeypatch, executed)
@@ -92,7 +92,7 @@ async def test_unrouted_promotion_keeps_its_queue_consumer_contract(monkeypatch)
     await asyncio.gather(*(live.task for live in authority.sessions.values() if live.task))
     await async_wait_until(lambda: not adapter._active_sessions, what='initial send to settle')
     registry = ProcessRegistry()
-    monkeypatch.setattr('tools.process_registry.process_registry', registry)
+    monkeypatch.setattr('terminal_backends.process_registry.process_registry', registry)
     process = owned_process(runner, source)
     process.watcher_platform = ''  # Standalone CLI/TUI use the queue, not a gateway watcher.
     registry._running[process.id] = process
@@ -117,7 +117,7 @@ async def test_handover_waits_for_process_result_publication(monkeypatch):
     await asyncio.gather(*(live.task for live in authority.sessions.values() if live.task))
     await async_wait_until(lambda: not adapter._active_sessions, what="initial adapter send to settle")
     registry = ProcessRegistry()
-    monkeypatch.setattr('tools.process_registry.process_registry', registry)
+    monkeypatch.setattr('terminal_backends.process_registry.process_registry', registry)
     process = owned_process(runner, source)
     registry._running[process.id] = process
     publishing, release = threading.Event(), threading.Event()
@@ -157,7 +157,7 @@ async def test_queue_drain_leaves_completion_owned_until_watcher_sends(monkeypat
 
     monkeypatch.setattr(adapter, 'send', send)
     registry = ProcessRegistry()
-    monkeypatch.setattr('tools.process_registry.process_registry', registry)
+    monkeypatch.setattr('terminal_backends.process_registry.process_registry', registry)
     monkeypatch.setattr(runner, '_load_background_notifications_mode', lambda: 'off')
     runner._completion_notification_batch_window = 0
     process = owned_process(runner, source)
@@ -190,7 +190,7 @@ async def test_suppressed_child_completion_is_settled(monkeypatch):
     await asyncio.gather(*(live.task for live in authority.sessions.values() if live.task))
     await async_wait_until(lambda: not adapter._active_sessions, what="initial adapter send to settle")
     registry = ProcessRegistry()
-    monkeypatch.setattr('tools.process_registry.process_registry', registry)
+    monkeypatch.setattr('terminal_backends.process_registry.process_registry', registry)
     monkeypatch.setattr(runner, '_load_background_notifications_mode', lambda: 'concise')
     process = owned_process(runner, source)
     process.owner_task_id = 'sa-child'
@@ -218,7 +218,7 @@ async def test_failed_plain_notice_keeps_handover_owned_until_delivered(monkeypa
     await asyncio.gather(*(live.task for live in authority.sessions.values() if live.task))
     await async_wait_until(lambda: not adapter._active_sessions, what="initial adapter send to settle")
     registry = ProcessRegistry()
-    monkeypatch.setattr('tools.process_registry.process_registry', registry)
+    monkeypatch.setattr('terminal_backends.process_registry.process_registry', registry)
     monkeypatch.setattr(runner, '_load_background_notifications_mode', lambda: 'concise')
     retry_started, allow_delivery = asyncio.Event(), asyncio.Event()
     attempts = 0
@@ -274,9 +274,9 @@ async def test_empty_completion_notice_is_settled(monkeypatch):
     await asyncio.gather(*(live.task for live in authority.sessions.values() if live.task))
     await async_wait_until(lambda: not adapter._active_sessions, what="initial adapter send to settle")
     registry = ProcessRegistry()
-    monkeypatch.setattr('tools.process_registry.process_registry', registry)
+    monkeypatch.setattr('terminal_backends.process_registry.process_registry', registry)
     monkeypatch.setattr(runner, '_load_background_notifications_mode', lambda: 'off')
-    monkeypatch.setattr('tools.process_registry_notifications.format_process_notification', lambda _event: '')
+    monkeypatch.setattr('agent.completion_notices.rendering.format_process_notification', lambda _event: '')
     process = owned_process(runner, source)
     registry._running[process.id] = process
     registry._finish_exited(process, 0)

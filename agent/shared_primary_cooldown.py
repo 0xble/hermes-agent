@@ -27,6 +27,7 @@ import math
 import os
 import threading
 import time
+import hermes_time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -895,7 +896,7 @@ def settle_primary_probe_on_exit(agent, *, reason=None, reset_at=None) -> bool:
                 agent._shared_primary_cooldown_record = current
                 agent._fallback_episode_cooled = True
                 remaining = max(0, math.ceil(float(current.get("reset_at", 0) or 0) - time.time()))
-                agent._rate_limited_until = time.monotonic() + remaining
+                agent._rate_limited_until = hermes_time.deadline_clock() + remaining
                 agent._rate_limit_backoff_count = int(current.get("backoff_count", 0) or 0)
     return settled
 

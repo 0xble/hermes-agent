@@ -2,7 +2,7 @@
 rebuilds it from after the process is gone, the record says how it may resume, and its worktree is kept from the
 startup sweep for the record's life.
 
-Only the model is scripted; the child build, registry, SessionDB, async dispatch, boot recovery and the worktree
+Only the model is scripted; the child build, registry, store, async dispatch, boot recovery and the worktree
 sweep are the real ones, against a temp HERMES_HOME.
 """
 
@@ -15,22 +15,19 @@ from unittest.mock import patch
 
 import pytest
 
+from tests.fixtures.storage_holder import raw_holder
 from tests.tools.test_delegate_continue import _completion, _parent, _ScriptedModel, _spawn
 
 
 def _db_rows(parent):
-    import sqlite3
-    conn = sqlite3.connect(parent._session_db.db_path)  # health: allow HX015 -- test reads a temp-home store
-    try:
+    with raw_holder(parent.persistence)._read_ctx() as conn:
         return {sid: (state, pinned, {**json.loads(raw), "stop_cause": cause}) for sid, state, pinned, raw, cause in
                 conn.execute("SELECT subagent_id, state, pinned, record_json, stop_cause FROM resumable_subagents")}
-    finally:
-        conn.close()
 
 
 def _forget_process_state():
     """What a restart loses: the in-process registry of finished children."""
-    from tools.delegate_tool_registry import _active_subagents_lock, _recent_subagents
+    from agent.subagents.registry import _active_subagents_lock, _recent_subagents
     with _active_subagents_lock:
         _recent_subagents.clear()
 
@@ -58,7 +55,7 @@ class _FailingModel(_ScriptedModel):
 
 
 def test_a_limit_stopped_child_is_continued_after_a_restart_on_its_own_transcript():
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
 
     resets = time.time() + 3600
     model = _FailingModel(resets_at=resets)
@@ -89,8 +86,8 @@ def test_a_gateway_shutdown_leaves_a_resumable_record_and_a_user_stop_does_not(c
     import threading
 
     from gateway.run_shutdown import GatewayShutdownMixin
-    from tools.delegate_tool import delegate_task
-    from tools.delegate_tool_registry import _active_subagents, _active_subagents_lock, interrupt_subagent
+    from agent.subagents.spawn import delegate_task
+    from agent.subagents.registry import _active_subagents, _active_subagents_lock, interrupt_subagent
 
     started, release = threading.Event(), threading.Event()
     model = _ScriptedModel()
@@ -114,12 +111,12 @@ def test_a_gateway_shutdown_leaves_a_resumable_record_and_a_user_stop_does_not(c
         assert started.wait(10)
         if cause == "gateway":
             # The real restart sweep, with its unrelated process/cron/env/browser teardown stubbed out.
-            import tools.process_registry as _pr
+            import terminal_backends.process_registry as _pr
             monkeypatch.setattr(_pr.process_registry, "kill_all", lambda *a, **k: 0)
             monkeypatch.setattr("cron.scheduler.mark_running_jobs_interrupted", lambda *a, **k: [])
-            monkeypatch.setattr("tools.environments.base.kill_live_foreground_processes", lambda **k: None)
-            monkeypatch.setattr("tools.terminal_tool_lifecycle.cleanup_all_environments", lambda: None)
-            monkeypatch.setattr("tools.browser_tool_lifecycle.cleanup_all_browsers", lambda: None)
+            monkeypatch.setattr("terminal_backends.environment_foreground.kill_live_foreground_processes", lambda **k: None)
+            monkeypatch.setattr("terminal_backends.lifecycle.cleanup_all_environments", lambda: None)
+            monkeypatch.setattr("browser.session_lifecycle.cleanup_all_browsers", lambda: None)
             GatewayShutdownMixin._stop_kill_tool_subprocesses("post-interrupt", restart=True)
         else:
             with _active_subagents_lock:
@@ -145,8 +142,8 @@ def test_a_resumable_childs_isolation_worktree_survives_its_stop_and_continue_ru
     """Found live: the stop path archived and removed the worktree of a child that was about to be continued."""
     import threading
 
-    from tools.async_delegation import interrupt_all
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.background import interrupt_all
+    from agent.subagents.spawn import delegate_task
 
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -154,9 +151,9 @@ def test_a_resumable_childs_isolation_worktree_survives_its_stop_and_continue_ru
     (repo / "a.txt").write_text("a")
     _git("add", "a.txt", cwd=repo)
     _git("commit", "-qm", "init", cwd=repo)
-    monkeypatch.setattr("tools.delegate_tool_child_run._get_worktree_isolation", lambda: True)
-    monkeypatch.setattr("tools.delegate_tool._resolve_workspace_hint", lambda _p: str(repo))
-    monkeypatch.setattr("tools.delegate_tool_child_run._resolve_workspace_hint", lambda _p: str(repo))
+    monkeypatch.setattr("agent.subagents.child_run._get_worktree_isolation", lambda: True)
+    monkeypatch.setattr("agent.subagents.spawn._resolve_workspace_hint", lambda _p: str(repo))
+    monkeypatch.setattr("agent.subagents.child_run._resolve_workspace_hint", lambda _p: str(repo))
     started, release = threading.Event(), threading.Event()
     model = _ScriptedModel()
 
@@ -202,9 +199,9 @@ def test_crashed_childs_worktree_survives_the_sweep_until_its_record_expires(tmp
     import sqlite3
 
     from hermes_cli.worktree_sweep import plan_sweep, run_sweep, sweep_settings
-    from hermes_state import SessionDB
-    from tools.async_delegation import recover_abandoned_delegations
-    from tools.delegate_tool_resumable import _upsert
+    from persistence_assembly import open_persistence, profile_scope
+    from agent.subagents.background import recover_abandoned_delegations
+    from agent.subagents.resumable import _upsert, _write
     from hermes_constants import get_hermes_home
 
     repo = tmp_path / "repo"
@@ -216,15 +213,13 @@ def test_crashed_childs_worktree_survives_the_sweep_until_its_record_expires(tmp
     tree = repo / ".worktrees" / "subagent-sa-crash"
     _git("worktree", "add", "-q", str(tree), "-b", "subagent-sa-crash", cwd=repo)
     (tree / "work.txt").write_text("unsaved child work")
-    SessionDB(db_path=get_hermes_home() / "state.db").close()
+    open_persistence(profile_scope(home=get_hermes_home()), eager=True).close()
 
     db = get_hermes_home() / "state.db"
-    conn = sqlite3.connect(db)  # health: allow HX015 -- test seeds a temp-home store
-    with conn:
-        _upsert(conn, "sa-crash", {"session_id": "s", "cwd": str(tree), "owner_pid": 2 ** 22 + 7,
-                                   "owners": ["parent-sess"], "worktrees_at_start": [str(repo)]},
-                state="running", pinned=True, expires_at=time.time() + 3600)
-    conn.close()
+    assert _write(db, lambda ledger: _upsert(ledger, "sa-crash", {
+        "session_id": "s", "cwd": str(tree), "owner_pid": 2 ** 22 + 7, "owners": ["parent-sess"],
+        "worktrees_at_start": [str(repo)]}, state="running", pinned=True, expires_at=time.time() + 3600,
+        expected=None))
     recover_abandoned_delegations()
     old = time.time() - 30 * 3600
     git_dir = repo / ".git" / "worktrees" / "subagent-sa-crash"

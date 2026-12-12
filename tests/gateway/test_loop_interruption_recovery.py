@@ -28,8 +28,8 @@ def control_home(tmp_path, monkeypatch):
     goals._get_session_db()  # initialise in sync context, not on the event loop
     yield tmp_path
     goals._DB_CACHE.clear()
-    from hermes_state_registry import close_all_under
-    close_all_under(tmp_path)
+    from persistence_assembly import close_stores_under
+    close_stores_under(tmp_path)
 
 
 def native_runner(home):
@@ -105,7 +105,7 @@ async def test_legacy_claim_with_unknown_effect_is_skipped_not_replayed(control_
     raw.pop("claim_phase", None)
     runner._run_in_executor_with_context = asyncio.to_thread
     db = goals._get_session_db()
-    db.set_meta("loop:" + entry.session_id, json.dumps(raw))
+    db.state_meta.set("loop:" + entry.session_id, json.dumps(raw))
     await scan(runner, entry.session_id)
     parked = loops.load_loop(entry.session_id)
     assert parked.status == "active"
@@ -247,7 +247,7 @@ async def test_post_turn_requires_exact_loop_wake_identity(control_home, phase, 
         loops.save_loop(entry.session_id, state)
         db = goals._get_session_db()
         assert db is not None
-        before = db.get_meta("loop:" + entry.session_id)
+        before = db.state_meta.get("loop:" + entry.session_id)
         # The same session may answer a human or unrelated autonomous event while
         # an interrupted wake is still claimed. Text (even LOOP_COMPLETE) is not identity.
         for internal, metadata in [
@@ -261,11 +261,11 @@ async def test_post_turn_requires_exact_loop_wake_identity(control_home, phase, 
             await runner._run_post_turn_hooks(
                 agent_result=response, source=source, is_internal=internal, event=event,
             )
-            assert db.get_meta("loop:" + entry.session_id) == before
+            assert db.state_meta.get("loop:" + entry.session_id) == before
         await runner._post_turn_loop_completion(
             session_entry=entry, source=None, final_response=response, loop_tick=None,
         )
-        assert db.get_meta("loop:" + entry.session_id) == before
+        assert db.state_meta.get("loop:" + entry.session_id) == before
         # The owning wake still settles, including silent or interrupted replies.
         event = MessageEvent(
             text="loop wake", source=source, internal=True,
@@ -309,7 +309,7 @@ async def test_public_new_retires_goal_and_claim_without_carryover(control_home)
 
 @pytest.mark.asyncio
 async def test_due_loop_cannot_answer_live_human_clarification(control_home):
-    from tools import clarify_gateway
+    from approval import clarify_gateway
 
     runner, adapter, source, entry = native_runner(control_home)
     create_loop(entry, source)
@@ -850,7 +850,7 @@ async def test_interrupted_effectful_loop_command_is_skipped_not_refunded(contro
 @pytest.mark.asyncio
 @pytest.mark.parametrize("race", ["owner_before_claim", "owner_after_claim", "wake_already_admitted"])
 async def test_loop_wake_never_answers_clarification_registered_after_claim(control_home, race):
-    from tools import clarify_gateway
+    from approval import clarify_gateway
 
     runner, adapter, source, entry = native_runner(control_home)
     create_loop(entry, source)
@@ -1547,7 +1547,7 @@ async def test_matching_compression_tip_rehomes_loop_without_losing_claim(contro
     tip = "compressed-child"
     current = SimpleNamespace(session_id=tip)
     runner.session_store.lookup_by_session_key = lambda key: current
-    runner.session_store._db_for_key = lambda key: SimpleNamespace(get_compression_tip=lambda sid: tip)
+    runner.session_store._persistence_for_key = lambda key: SimpleNamespace(lineage=SimpleNamespace(tip=lambda sid: tip))
     if migration_fails:
         monkeypatch.setattr(loops, "migrate_loop_to_session", Mock(return_value=False))
     try:
@@ -1603,14 +1603,23 @@ def test_compression_loop_migration_rolls_back_child_when_parent_retirement_fail
     assert mgr.fire_tick(7)
     before = loops.load_loop("parent").to_json()
     db = loops._get_session_db()
-    set_meta = db.set_meta
+    transaction = db.state_meta.transaction
 
-    def fail_retirement(key, value, **kwargs):
-        if key == "loop:parent":
-            raise RuntimeError("retirement write unavailable")
-        return set_meta(key, value, **kwargs)
+    class _FailingRetirementCursor:
+        # The migration writes both rows through one state_meta transaction's cursor.
+        def __init__(self, conn):
+            self._conn = conn
 
-    monkeypatch.setattr(db, "set_meta", fail_retirement)
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+        def set(self, key, value, **kwargs):
+            if key == "loop:parent":
+                raise RuntimeError("retirement write unavailable")
+            return self._conn.set(key, value, **kwargs)
+
+    monkeypatch.setattr(db.state_meta, "transaction",
+                        lambda fn: transaction(lambda conn: fn(_FailingRetirementCursor(conn))))
     assert loops.migrate_loop_to_session("parent", "child", reason="compression") is False
     assert loops.load_loop("child") is None
     assert loops.load_loop("parent").to_json() == before

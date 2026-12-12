@@ -31,9 +31,15 @@ There is nothing to set up.
 a masked password field. *Save & sign in* stores it and continues; *Don't save*
 tells the agent to stop asking for this turn.
 
-From then on the agent lists your saved logins, types the identifier itself and
-fills the password through Hermes. The tool result it sees is
-`{filled_fields: 1, origin: "https://github.com"}`; the password is also
+From then on the agent lists your saved logins and fills the identifier and the
+password through Hermes: the identifier is typed as trusted browser input so
+framework-controlled forms keep it, and the password is written straight into
+its field, never as keystrokes another frame on the page could catch. A fill counts only once the page has held every value for a
+moment; a page that reverts it, moves focus while it is being typed, or leaves
+the login's site before the fill is checked gets a refusal instead. The tool result it sees is
+`{filled_fields: 2, identifier_filled: true, origin: "https://github.com"}`
+(when the form has no single box for the identifier, the fill skips it and
+tells the agent to type it before submitting); the password is also
 registered with the redactor so a later page read cannot echo it back.
 
 ### Protected date fields
@@ -166,7 +172,7 @@ unanswered prompts must not be routed around. Address fills need no confirmation
 - **CLI**: `hermes vault list`, `hermes vault add`, `hermes vault rm <handle>`,
   `hermes vault sources`, `hermes vault key`.
 
-Items live encrypted under `~/.hermes/vault/`, scoped to the profile. Labels,
+Items live encrypted under `~/.hermes/vault/`, scoped to the agent. Labels,
 site origins and login identifiers are visible metadata. On the vault-fill path,
 passwords and card values go directly from the vault to the page. Card `type_field`
 keeps the value out of model context and the session record. Directly typed passwords
@@ -197,20 +203,20 @@ vault:
 
 With `keychain` and no reachable keychain (a headless Linux server, an SSH
 session without a desktop keyring), a new vault's key goes to `vault.key` as
-before, with a warning in the log. Each profile gets its own keychain entry,
-named in `~/.hermes/vault/vault.keyref` (which holds no secret). A profile
+before, with a warning in the log. Each agent gets its own keychain entry,
+named in `~/.hermes/vault/vault.keyref` (which holds no secret). An agent
 made with `hermes profile create --clone-all` gets an entry of its own while it
 is being created, so the original moving its key back to a file later cannot
 leave the copy without a key; if the keychain cannot be reached at that moment,
 the clone is refused with a message instead of sharing the original's entry. A
-renamed profile switches to an entry of its own the first time it opens its
+renamed agent switches to an entry of its own the first time it opens its
 vault, and never deletes the entry it came from.
 
 What changes in keychain mode:
 
 - **Backups and copies hold the vault without its key.** `hermes backup`, a
   synced or copied `~/.hermes`, or a disk image no longer carries everything
-  needed to open the vault. Before moving a profile to another machine, run
+  needed to open the vault. Before moving an agent to another machine, run
   `hermes vault key migrate --to file`.
 - **The keychain may ask.** macOS can ask whether Hermes may use the entry
   (for example after an update replaces Hermes' Python), and a locked Linux
@@ -337,6 +343,11 @@ inside the page immediately before the write. Native Camofox uses its protected
 evaluate transport on HTTPS or loopback HTTP. The Desktop preview uses its
 authenticated channel bound to the exact tab and origin. Authorized direct entry
 accepts the model, session-record and provider-log exposure described above.
+A browser with no CDP endpoint Hermes can attach to (a direct Browser Use Cloud
+session started without one) and the Lightpanda engine cannot be filled: the
+vault refuses with `supervisor_required` or `engine_unsupported` instead of
+asking you to open a page that is already open. Use the local browser,
+`/browser connect`, or `browser.engine: auto` for saved logins.
 
 **Does not:** protect against the page itself. Once a password is typed into a
 site, that site (and any script it runs) has it, exactly as when you type it

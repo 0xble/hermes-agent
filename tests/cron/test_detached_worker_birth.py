@@ -51,7 +51,7 @@ def _gateway_fence(monkeypatch, db):
 
     # The owner and this worker share a test process; the fence refuses its own PID.
     monkeypatch.setattr(session_worker, 'os', SimpleNamespace(getpid=lambda: -1))
-    authority = SimpleNamespace(db=db)
+    authority = SimpleNamespace(persistence=db)
     return lambda params: session_worker.worker_identity_claim(authority, params, 'cron')
 
 
@@ -63,15 +63,17 @@ def test_linux_detached_cron_registers_and_reaches_durable_receipt(tmp_path, mon
     from gateway import session_cron
     from hermes_cli import gateway_client, gateway_runtime, gateway_runtime_discovery as discovery
     import hermes_constants
-    from hermes_state import SessionDB
-    from hermes_state_runtime import (
-        RuntimeStoreError, adopt_worker_execution, mutate_worker_execution, register_worker_execution,
-    )
-    from tests.fakes.runtime_owner import begin_runtime_epoch
-    from tools import async_delegation_worker
+    import sqlite3
+    from dataclasses import asdict
 
-    db = SessionDB(tmp_path / 'owner.db')
-    db.create_session('s', 'cli')
+    from persistence.core.errors import AuthorityRefusal
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fakes.runtime_owner import begin_runtime_epoch
+    from tests.fixtures.storage_seed import seed_session
+    import agent.subagents.worker_ledger as async_delegation_worker
+
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, 's', 'cli')
     epoch = begin_runtime_epoch(db, instance_id='owner')
     claim = _gateway_fence(monkeypatch, db)
     state = SimpleNamespace(requests=[], stores=[], computes=0)
@@ -95,17 +97,17 @@ def test_linux_detached_cron_registers_and_reaches_durable_receipt(tmp_path, mon
             assignment = {key: params[key] for key in ('execution_id', 'session_id', 'generation')}
             try:
                 if method == 'worker.register':
-                    result = register_worker_execution(db, epoch=epoch, **assignment,
-                        kind=params['kind'], adoption_secret=claim(params))
+                    result = asdict(db.worker_executions.register(epoch=epoch, **assignment,
+                        kind=params['kind'], adoption_secret=claim(params)))
                 elif method == 'worker.adopt':
-                    result = adopt_worker_execution(db, epoch=epoch, **assignment,
-                                                    adoption_secret=claim(params))
+                    result = asdict(db.worker_executions.adopt(epoch=epoch, **assignment,
+                                                               adoption_secret=claim(params)))
                 else:
-                    result = mutate_worker_execution(db, **assignment,
+                    result = db.worker_executions.persist_operation(**assignment,
                         **{key: params[key] for key in ('epoch', 'sequence', 'operation', 'payload')})
                 response = {'result': result}
-            except RuntimeStoreError as exc:
-                response = {'error': {'message': str(exc)}}
+            except AuthorityRefusal as exc:
+                response = {'error': {'message': exc.reason}}
             ws.send(json.dumps({'id': request['id'], **response}))
 
     def compute(*args, **kwargs):
@@ -136,8 +138,9 @@ def test_linux_detached_cron_registers_and_reaches_durable_receipt(tmp_path, mon
         assert state.computes == 1
         registrations = [params for method, params in state.requests if method == 'worker.register']
         assert len(registrations) == 1 and registrations[0]['birth'] == BOOT_START
-        assert [row['content'] for row in db.get_messages('s')] == ['computed once']
-        assert db._read_one('SELECT COUNT(*) FROM worker_receipts')[0] == 1
+        assert [row.content for row in db.messages.read_conversation('s')] == ['computed once']
+        with sqlite3.connect(tmp_path / 'state.db') as conn:
+            assert conn.execute('SELECT COUNT(*) FROM worker_receipts').fetchone()[0] == 1
     finally:
         for store in state.stores:
             store._outbox_owner.close()
@@ -148,15 +151,15 @@ def test_linux_detached_cron_registers_and_reaches_durable_receipt(tmp_path, mon
 def test_linux_fence_still_refuses_a_mismatched_birth(tmp_path, monkeypatch, linux_births, birth):
     import os
 
-    from hermes_state import SessionDB
-    from hermes_state_runtime import RuntimeStoreError
+    from persistence.core.errors import AuthorityRefusal
+    from persistence_assembly import open_persistence, profile_scope
 
-    db = SessionDB(tmp_path / 'owner.db')
+    db = open_persistence(profile_scope(home=tmp_path))
     try:
         claim = _gateway_fence(monkeypatch, db)
         params = dict(profile_id='p', session_id='s', execution_id='cron:inert', generation=0,
                       pid=os.getpid(), birth=birth, secret='s' * 32)
-        with pytest.raises(RuntimeStoreError, match='permission_denied'):
+        with pytest.raises(AuthorityRefusal, match='permission_denied'):
             claim(params)
         assert claim(params | {'birth': BOOT_START})
     finally:

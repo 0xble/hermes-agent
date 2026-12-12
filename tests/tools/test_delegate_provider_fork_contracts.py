@@ -6,8 +6,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tools import delegate_tool as delegate
-from tools import delegate_tool_routes as routes
+import agent.subagents.spawn as delegate
+import agent.subagents.routes as routes
 from tests.tools.alias_route_fixtures import (
     HIGH,
     SOL,
@@ -140,24 +140,27 @@ def test_provider_spawn_keeps_depth_derived_live_model_role(config_file, depth, 
 
 
 def test_provider_child_keeps_its_own_handle_on_parent_profile_database(config_file, tmp_path):
-    from hermes_state import SessionDB
-    from hermes_state_registry import release
+    from persistence_assembly import open_persistence, profile_scope, store_location
+    from tests.fixtures.storage_read import session_row
+    from tests.fixtures.storage_seed import seed_session
 
-    db = SessionDB(tmp_path / "parent-profile.db")
-    db.create_session("parent", "cli")
+    (tmp_path / "parent-profile").mkdir()
+    db = open_persistence(profile_scope(home=tmp_path / "parent-profile"))
+    seed_session(db, "parent", "cli")
     parent = _parent()
     parent.session_id = "parent"
     parent._session_db = db
+    parent.persistence = db
     child_db = None
     try:
         built, _ = _spawn(parent)
         child_db = built["session_db"]
         assert child_db is not db
-        assert child_db.db_path == db.db_path
+        assert store_location(child_db.scope) == store_location(db.scope)
         db.close()
-        child_db.create_session("surviving-child", "cli", parent_session_id="parent")
-        assert child_db.get_session("surviving-child")["parent_session_id"] == "parent"
+        seed_session(child_db, "surviving-child", "cli", parent_session_id="parent")
+        assert session_row(child_db, "surviving-child")["parent_session_id"] == "parent"
     finally:
         if child_db is not None:
-            release(child_db)
+            child_db.close()
         db.close()

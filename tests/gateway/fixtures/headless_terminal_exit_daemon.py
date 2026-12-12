@@ -4,7 +4,7 @@ import os
 import runpy
 
 from hermes_constants import get_hermes_home
-from tools.process_registry import ProcessRegistry
+from terminal_backends.process_registry import ProcessRegistry
 
 
 finish_reader = ProcessRegistry._finish_reader

@@ -9,18 +9,18 @@ from unittest.mock import Mock
 import psutil
 import pytest
 
-from tools.process_registry import ProcessRegistry, ProcessSession
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
 
 @pytest.fixture
 def local_registry(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setattr("tools.process_registry._checkpoint_path", lambda _p=tmp_path / "processes.json": _p)
-    monkeypatch.setattr("tools.process_registry.worker_output_log", lambda _: None)
+    monkeypatch.setattr("terminal_backends.process_registry._checkpoint_path", lambda _p=tmp_path / "processes.json": _p)
+    monkeypatch.setattr("terminal_backends.process_registry.worker_output_log", lambda _: None)
     # Use the platform's supported shell (macOS's bash 3.2 stays interactive).
     shell = shutil.which("zsh" if sys.platform == "darwin" else "bash")
     assert shell is not None
-    monkeypatch.setattr("tools.process_registry._find_shell", lambda: shell)
+    monkeypatch.setattr("terminal_backends.process_registry._find_shell", lambda: shell)
     return ProcessRegistry()
 
 
@@ -100,7 +100,7 @@ def test_recorded_outliving_exit_precedes_pid_reuse(local_registry, tmp_path, mo
     fate = Mock(return_value="reused")
     signal = Mock()
     stop_scope = Mock()
-    monkeypatch.setattr("tools.process_registry._stop_systemd_unit", stop_scope)
+    monkeypatch.setattr("terminal_backends.process_registry._stop_systemd_unit", stop_scope)
     if not late:
         local_registry = ProcessRegistry()
     monkeypatch.setattr(local_registry, "_detached_host_fate", fate)

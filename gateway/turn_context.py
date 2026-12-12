@@ -80,7 +80,7 @@ class TurnContext:
     quiet_progress: bool = False
     # Gateway-only continuation budget/provenance; never enters model history or compression flags.
     silence_retry: bool = False
-    _run_still_current: Callable[[], bool] = None  # type: ignore[assignment]
+    _run_still_current: Callable[[], bool] = field(default=lambda: True)
     _live_status_adapter: Any = None
     _live_status_mode: str = "off"
     _thinking_enabled: bool = False

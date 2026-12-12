@@ -6,7 +6,7 @@ fresh turn one second later. That turn's post-turn judge queued goal continuatio
 kept talking after the user stopped it. The CLI already paused the goal on Ctrl+C.
 
 Real ``GatewayRunner`` + real ``BasePlatformAdapter`` subclass, real goal SQLite state, real
-``tools.async_delegation`` durable rows; no Telegram or LLM traffic.
+``agent.subagents.background`` durable rows; no Telegram or LLM traffic.
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 import pytest
 
-import tools.async_delegation as ad
+import agent.subagents.background as ad
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType

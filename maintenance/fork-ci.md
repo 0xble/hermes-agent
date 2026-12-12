@@ -1267,7 +1267,7 @@ so that test now slows only the head-selection reads it covers.
 loop thread fails at once. An off-loop call holds its worker until the loop runs
 callbacks it scheduled through `call_soon_threadsafe`, so a loop blocked behind the
 call fails after its patience and a merely slow runner passes. Held-writer tests
-put it on `SessionDB._execute_write` (`slow_writes`) and wait for a measured write
+put it on `StoreHolder._execute_write` (`slow_writes`) and wait for a measured write
 instead of sleeping a fixed stall window. The thread-tracker test decides by
 ordering: the worker in the rename waits for the loop's membership check. No
 production behavior changes. Do not convert a probe back to a tick bound or widen

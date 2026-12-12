@@ -7,14 +7,14 @@ import time
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from tools.process_registry import ProcessSession
+    from terminal_backends.process_registry import ProcessSession
 
 
 class EnvironmentProcessMixin:
     def _kill_nonhost_targets(self, targets, kill_one) -> int:
         if any(session.pid_scope == "ssh" for session in targets):
             from concurrent.futures import ThreadPoolExecutor
-            from tools.process_registry import _SWEEP_MAX_WORKERS
+            from terminal_backends.process_registry import _SWEEP_MAX_WORKERS
             with ThreadPoolExecutor(max_workers=min(_SWEEP_MAX_WORKERS, len(targets)), thread_name_prefix="process-kill") as pool:
                 return sum(bool(future.result()) for future in [pool.submit(kill_one, s) for s in targets])
         # Opaque registry-only records retain the legacy serial kill contract.
@@ -29,19 +29,18 @@ class EnvironmentProcessMixin:
         if remaining is not None and remaining <= 0:
             return False
         with suppress(Exception):
-            session.env_ref.execute(f"kill -{int(sig)} {session.pid} 2>/dev/null",
+            session.env_ref.execute(f"kill -{int(sig)} {session.pid} 2>/dev/null", cwd="/",
                                     timeout=remaining if remaining is not None else 5)
             return True
         return False
 
     def spawn_via_env(
         self, env: Any, command: str, cwd: str | None = None, task_id: str = "", session_key: str = "",
-        timeout: int = 10, owner_task_id: str = "", persist_on_release: bool = False) -> ProcessSession:
-        """Spawn a background process inside a non-local backend's sandbox.
-        The command is wrapped to capture its in-sandbox PID and redirect output to a
-        log file that later execute() calls poll. No live pipe or stdin, but it runs in
-        the correct sandbox context. ``persist_on_release`` keeps the process out of
-        agent-lifecycle kill sweeps (#41225)."""
+        timeout: int = 10, owner_task_id: str = "", persist_on_release: bool = False, allow_cwd_fallback: bool = False,
+    ) -> ProcessSession:
+        """Spawn a background process inside a non-local backend's sandbox: wrapped to capture its in-sandbox PID
+        and log to a file later execute() calls poll (no live pipe/stdin). ``persist_on_release`` keeps it out of
+        agent-lifecycle kill sweeps (#41225). ``allow_cwd_fallback`` is ``execute``'s; a fallback sets ``session.cwd``."""
         from tools.nodes import Node
         node = getattr(env, "_hermes_node", None)
         if isinstance(node, Node):
@@ -53,11 +52,12 @@ class EnvironmentProcessMixin:
         log_path, pid_path, exit_path = (f"{temp_dir}/hermes_bg_{session.id}.{ext}" for ext in ("log", "pid", "exit"))
         q = shlex.quote
         bg_command = (
-            f"mkdir -p {q(temp_dir)} && "
-            f"( nohup bash -lc {q(command)} > {q(log_path)} 2>&1; "
-            f"rc=$?; printf '%s\\n' \"$rc\" > {q(exit_path)} ) & "
-            f"echo $! > {q(pid_path)} && cat {q(pid_path)}")
-        result = env.execute(bg_command, cwd=cwd or "", timeout=timeout, rewrite_compound_background=False)
+            f"mkdir -p {q(temp_dir)} && {{ set -m; ( nohup bash -lc {q(command)} > {q(log_path)} 2>&1; "  # own group
+            f"rc=$?; printf '%s\\n' \"$rc\" > {q(exit_path)} ) </dev/null >/dev/null 2>&1 & "  # never holds exec's pipes
+            f"echo $! > {q(pid_path)} && cat {q(pid_path)}; }}")
+        result = env.execute(bg_command, cwd=cwd or "", timeout=timeout, rewrite_compound_background=False,
+                             allow_cwd_fallback=allow_cwd_fallback)
+        session.cwd = (result.get("cwd_fallback") or {}).get("used") or session.cwd
         output = result.get("output", "").strip()
         session.pid = next((int(ln) for ln in map(str.strip, output.splitlines()) if ln.isdigit()), None)
         # No PID from the wrapper (no bash in the image, sandbox gone, broken redirect): the
@@ -78,8 +78,8 @@ class EnvironmentProcessMixin:
             time.sleep(2)
             try:
                 # Read only the bytes written since the last poll.
-                raw = env.execute(self._log_delta_command(q(log_path), prev_output_bytes),
-                                  timeout=10).get("output", "")
+                raw = env.execute(self._log_delta_command(q(log_path), prev_output_bytes),  # absolute paths only
+                                  cwd="/", timeout=10).get("output", "")
                 header, _, delta = raw.partition("\n")
                 try:
                     size_str, offset_str = header.split()
@@ -112,11 +112,11 @@ class EnvironmentProcessMixin:
                     self._emit_output(session, delta)
 
                 check = env.execute(
-                    f"kill -0 \"$(cat {q(pid_path)} 2>/dev/null)\" 2>/dev/null; echo $?", timeout=5)
+                    f"kill -0 \"$(cat {q(pid_path)} 2>/dev/null)\" 2>/dev/null; echo $?", cwd="/", timeout=5)
                 check_output = check.get("output", "").strip()
                 if check_output and check_output.splitlines()[-1].strip() != "0":
                     # Exited -- read the exit code captured by the wrapper shell.
-                    exit_str = env.execute(f"cat {q(exit_path)} 2>/dev/null", timeout=5).get("output", "").strip()
+                    exit_str = env.execute(f"cat {q(exit_path)} 2>/dev/null", cwd="/", timeout=5).get("output", "").strip()
                     try:
                         exit_code = int(exit_str.splitlines()[-1].strip())
                     except (ValueError, IndexError):

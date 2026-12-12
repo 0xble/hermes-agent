@@ -88,7 +88,7 @@ def test_hybrid_task_fills_only_the_checked_local_browser(monkeypatch):
     """Regression: a hybrid task keeps its cloud supervisor under the bare task id while its
     private-URL local sidecar has its own key. The privacy check approves the sidecar, so focus,
     inspection, write and redaction must all target the sidecar, never the cloud supervisor."""
-    from tools.browser_supervisor import SUPERVISOR_REGISTRY
+    from browser.supervisor import SUPERVISOR_REGISTRY
     task = "hybrid-task"
     local_key = f"{task}{browser_tool._LOCAL_SUFFIX}"
     local = {"session_key": local_key, "owner_task_id": task, "session_name": "local-hybrid",
@@ -106,7 +106,9 @@ def test_hybrid_task_fills_only_the_checked_local_browser(monkeypatch):
 
     def supervisor(label):
         sup = Mock(name=label)
-        sup.focus_page.return_value = {"ok": True, "url": "https://example.com/"}
+        session_id = f"{label}-page"
+        sup.focus_page.return_value = {"ok": True, "url": "https://example.com/", "session_id": session_id}
+        sup.current_page_session.return_value = session_id
 
         def evaluate(expression, **_):
             if expression == "window.location.href":
@@ -143,6 +145,7 @@ def test_hybrid_task_fills_only_the_checked_local_browser(monkeypatch):
 
 def test_protected_fill_refuses_when_selected_browser_changes_before_write(monkeypatch):
     """The browser pinned at the start of the fill must still be the task's selection at the write."""
+    from browser.supervisor import SUPERVISOR_REGISTRY
     task = "switch-task"
     local_key = f"{task}{browser_tool._LOCAL_SUFFIX}"
     local = {"session_key": local_key, "owner_task_id": task, "session_name": "local-switch",
@@ -152,6 +155,10 @@ def test_protected_fill_refuses_when_selected_browser_changes_before_write(monke
     last = {task: local_key}
     monkeypatch.setattr(browser_tool, "_active_sessions", {task: cloud, local_key: local})
     monkeypatch.setattr(browser_tool, "_last_active_session_key", last)
+    supervisor = Mock()
+    supervisor.focus_page.return_value = {"ok": True, "session_id": "local-page"}
+    supervisor.current_page_session.return_value = "local-page"
+    monkeypatch.setattr(SUPERVISOR_REGISTRY, "_by_task", {local_key: supervisor})
     monkeypatch.setattr("tools.browser_tool_cdp._get_cdp_override", lambda: None)
     monkeypatch.setattr("tools.browser_camofox.is_camofox_mode", lambda: False)
     monkeypatch.setattr("tools.browser_tool_session._shares_bot_desktop_browser", lambda _: False)
@@ -172,11 +179,11 @@ def test_protected_fill_refuses_when_selected_browser_changes_before_write(monke
     backend.resolve_secret = Mock(return_value={"value": "1990-04-12"})
     try:
         with patch("agent.vault_backends.backend_for_handle", return_value=backend), \
-             patch.object(browser_vault_tool, "_focus_bound_origin", return_value=meta.origin), \
              patch.object(browser_vault_tool, "_eval_js", side_effect=inspect), \
              patch.object(browser_vault_tool, "_eval_js_secret") as write:
             result = json.loads(browser_vault_tool.browser_vault_fill("fixture", task_id=task))
         assert result["error_type"] == "private_browser_required"
+        backend.resolve_secret.assert_not_called()
         write.assert_not_called()
     finally:
         clear_vault_date_components(local_key)

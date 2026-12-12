@@ -10,19 +10,20 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
-from tools import async_delegation as ad
+import agent.subagents.background as ad
 from tools import async_delegation_completion as execution_checkpoints
-from tools import delegate_tool
-from tools import delegate_tool_dispatch as dispatch
+import agent.subagents.spawn as delegate_tool
+import agent.subagents.batch as dispatch
 from tools import delegation_resume as dr
-from tools.delegate_tool_registry import _handle_control_action
-from tools.process_registry import process_registry
-from tools.process_registry_notifications import format_process_notification
+from agent.subagents.registry import _handle_control_action
+from terminal_backends.process_registry import process_registry
+from agent.completion_notices.rendering import format_process_notification
 from tests.tools.test_delegation_resume_children import _Parent, _batch_row
 
 
 @pytest.fixture(autouse=True)
 def ledger(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
     ad._reset_for_tests()
     yield
@@ -378,7 +379,7 @@ def _cut_live_batch(did, *, tui=False):
 
 
 def _dispatch_recovery_tasks(tasks, did, monkeypatch, *, tui=False):
-    import tools.delegate_tool_dispatch as dispatch
+    import agent.subagents.batch as dispatch
     # Credential/LLM and transcript I/O boundaries only; admission and stop are real.
     tasks = [dict(task, group="recovery") for task in tasks]
     batch = dispatch._Batch(

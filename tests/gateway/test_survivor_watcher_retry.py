@@ -7,10 +7,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-import tools.process_registry as registry_module
+import terminal_backends.process_registry as registry_module
 from gateway.platforms.base import SendResult
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
-from tools.process_registry import ProcessRegistry, ProcessSession
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
 
 @pytest.mark.asyncio

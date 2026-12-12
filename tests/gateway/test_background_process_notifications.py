@@ -128,7 +128,7 @@ class TestLoadBackgroundNotificationsMode:
 @pytest.mark.parametrize("busy", [False, True])
 @pytest.mark.parametrize("exit_code", [0, 1])
 async def test_off_hides_receipts_but_keeps_explicit_completion(monkeypatch, tmp_path, notify, mode, busy, exit_code):
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     registry = _FakeRegistry([
         SimpleNamespace(output_buffer="running\n", exited=False),
@@ -153,7 +153,7 @@ async def test_off_hides_receipts_but_keeps_explicit_completion(monkeypatch, tmp
 @pytest.mark.parametrize("mode", ["off", "'off'"])
 @pytest.mark.parametrize("busy", [False, True])
 async def test_off_refused_explicit_completion_stops_after_eight_without_receipt(monkeypatch, tmp_path, mode, busy):
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     running = SimpleNamespace(output_buffer="running\n", exited=False)
     finished = SimpleNamespace(output_buffer="done\n", exited=True, exit_code=1, command="build", started_at=None)
@@ -181,7 +181,7 @@ async def test_off_refused_explicit_completion_stops_after_eight_without_receipt
 @pytest.mark.parametrize("mode", ["off", "'off'"])
 @pytest.mark.parametrize("notify", [False, True])
 async def test_off_keeps_local_client_watcher_silent(monkeypatch, tmp_path, mode, notify):
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     registry = _FakeRegistry([
         SimpleNamespace(output_buffer="running\n", exited=False),
@@ -209,7 +209,7 @@ async def test_consumed_completion_skips_raw_notification(monkeypatch, tmp_path)
     skip fell through to the text-notification branch, double-delivering the
     same output to the chat (observed on Slack with
     background_process_notifications: all)."""
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     sessions = [SimpleNamespace(
         output_buffer="done\n", exited=True, exit_code=0, command="sleep 1; echo done",
@@ -243,7 +243,7 @@ async def test_agent_notify_receipt_only_while_launching_turn_is_busy(
     """#112033: with notify_on_complete the agent reports the result itself, so the chat gets no
     separate receipt — except while the launching turn is still running, when the injection only
     queues a follow-up and the concise receipt is the only thing the user would see."""
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     sessions = [SimpleNamespace(
         output_buffer="done\n", exited=True, exit_code=0, command="echo done", started_at=None,
@@ -344,7 +344,7 @@ async def test_consumed_completion_skips_raw_notification_without_agent_notify(
     """#65379 variant: same double-delivery guard for plain watchers
     (notify_on_complete=False) — wait/log consumption suppresses the raw
     completion message in every mode."""
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     sessions = [SimpleNamespace(
         output_buffer="done\n", exited=True, exit_code=0, command="echo done",
@@ -657,7 +657,7 @@ async def test_agent_notify_refused_completion_backs_off_then_sends_plain_notice
     """A refused completion injection must not poll an exited process forever, and must not be
     dropped either: bounded backoff, then the plain completion notice (#138940). A last refusal
     whose admission actually committed (lost ACK) must not add a second notice."""
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
     from gateway import session_automation
     from gateway import run_notifications as rn
 
@@ -707,7 +707,7 @@ async def test_agent_notify_refused_completion_backs_off_then_sends_plain_notice
 @pytest.mark.asyncio
 async def test_concise_mode_no_interim_output_updates(monkeypatch, tmp_path):
     """concise never pushes 'is still running~ New output' interim updates."""
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     running = SimpleNamespace(
         output_buffer="chunk one\n", exited=False, exit_code=None,
@@ -853,7 +853,7 @@ async def test_async_delegation_batch_wake_carries_footer(monkeypatch, tmp_path)
         origin=SessionSource(platform=Platform.TELEGRAM, chat_id="123", chat_type="dm", thread_id="43")
     )
     import gateway.run as gateway_run
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     group = [
         {"type": "async_delegation", "session_key": session_key, "delegation_id": "deleg-push-1"},
@@ -1075,7 +1075,7 @@ async def test_raw_output_modes_are_human_facing(monkeypatch, tmp_path):
     """#54266: the chat-facing watcher messages (final in all/result/error, interim in all) carry a
     status header and the (ANSI-stripped) output, never the internal ``proc_*`` id or the bracketed
     ``[Background process …~ …]`` debug wrapper. Full output stays available via the process tool."""
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     running = SimpleNamespace(output_buffer="\x1b[32mstep 1 ok\x1b[0m\n", exited=False, exit_code=None,
                               command="make -j8 all", started_at=None)
@@ -1114,7 +1114,7 @@ async def test_raw_output_modes_are_human_facing(monkeypatch, tmp_path):
 async def test_unknown_exit_is_not_success_and_error_mode_delivers(
     monkeypatch, tmp_path, platform, mode, agent_notify, exit_code, reason, source,
 ):
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     session = SimpleNamespace(
         output_buffer="last collected output\n", exited=True, exit_code=exit_code,
@@ -1141,7 +1141,7 @@ async def test_unknown_exit_is_not_success_and_error_mode_delivers(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["concise", "error", "off"])
 async def test_text_watcher_settles_persistent_notification_handoff(monkeypatch, tmp_path, mode):
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
     from unittest.mock import Mock
 
     session = SimpleNamespace(output_buffer="ok\n", exited=True, exit_code=0, command="build", started_at=None)

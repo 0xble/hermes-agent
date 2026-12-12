@@ -10,7 +10,8 @@ from gateway.run import GatewayRunner
 from tests.fakes.runtime_owner import initialize_session_authority
 from gateway.session_envelope import check_native_route, prepare_native, restore_native, snapshot_native
 from gateway.session_synthetic import is_synthetic, mark_synthetic
-from hermes_state_runtime import RuntimeStoreError, list_session_admissions
+from gateway.session_authority import admission_row
+from persistence.core.errors import AuthorityRefusal
 from tests.gateway.test_telegram_rich_message_ingress import _adapter, _message, _rich_payload, _update
 
 
@@ -34,7 +35,8 @@ async def test_rich_handler_metadata_is_admitted_and_rehydrated(tmp_path, monkey
     monkeypatch.setattr(authority, '_schedule', lambda ref: None)
     try:
         receipt = await authority.admit_native(event)
-        rows = list_session_admissions(authority.db, session_id=receipt.ref.session_id, pending_only=False)
+        rows = [admission_row(row) for row in authority.persistence.admissions.list(
+            session_id=receipt.ref.session_id, pending_only=False)]
         assert len(rows) == 1
         payload = json.loads(json.dumps(rows[0]['payload']))
         assert payload['native_text_v1']['event']['metadata'] == expected
@@ -62,7 +64,7 @@ async def test_rich_handler_metadata_is_admitted_and_rehydrated(tmp_path, monkey
         assert restored_synthetic.internal is True and is_synthetic(restored_synthetic)
         assert restored_synthetic.metadata == expected
     finally:
-        authority.db.close()
+        runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -92,13 +94,13 @@ async def test_rich_metadata_refuses_invalid_shapes_and_unknown_keys(tmp_path):
         ['telegram_rich_message'],
     ])
     for metadata in invalid:
-        with pytest.raises(RuntimeStoreError) as caught:
+        with pytest.raises(AuthorityRefusal) as caught:
             await prepare_native(runner, replace(event, metadata=metadata))
         assert (caught.value.reason, caught.value.field) == ('invalid_params', 'metadata'), metadata
 
     for platform in (Platform.DISCORD, Platform.SLACK, Platform.WHATSAPP):
         foreign = replace(event, source=replace(event.source, platform=platform))
         for metadata in (event.metadata, {'unknown': True}):
-            with pytest.raises(RuntimeStoreError) as caught:
+            with pytest.raises(AuthorityRefusal) as caught:
                 await prepare_native(runner, replace(foreign, metadata=metadata))
             assert (caught.value.reason, caught.value.field) == ('invalid_params', 'metadata')

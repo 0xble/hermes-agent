@@ -3,10 +3,10 @@
 import time
 from unittest.mock import Mock
 
-import tools.process_registry as process_registry_module
+import terminal_backends.process_registry as process_registry_module
 from tools import terminal_tool
-from tools.process_registry import ProcessRegistry, ProcessSession
-from tools.terminal_tool_lifecycle import _cleanup_inactive_envs
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+from terminal_backends.lifecycle import _cleanup_inactive_envs
 
 
 def test_cleanup_inactive_env_keeps_container_with_owner_spawned_process(monkeypatch):

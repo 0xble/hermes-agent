@@ -75,7 +75,7 @@ print(json.dumps({{
 @pytest.mark.platforms("linux", "macos", "windows")
 @pytest.mark.parametrize("mode", ["strict", "project"])
 def test_credential_policy_and_whitelist_in_real_child(child_env, monkeypatch, mode):
-    from tools.env_passthrough import register_env_passthrough
+    from terminal_backends.env_passthrough import register_env_passthrough
     blocked = (
         "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GITHUB_TOKEN", "MY_SECRET",
         "DB_PASSWORD", "VAULT_CREDENTIAL", "LDAP_PASSWD", "AUTH_TOKEN",
@@ -157,3 +157,12 @@ def test_mode_schema_matches_config_without_claiming_isolation(mode, description
         text = build_execute_code_schema()["description"].lower()
     assert description in text
     assert not any(word in text for word in ("sandbox", "isolated", "cloud"))
+
+
+@pytest.mark.parametrize("mode", ["strict", "project"])
+def test_narrowed_schema_describes_only_available_calls(mode):
+    text = build_execute_code_schema({"write_file"}, mode=mode)["description"]
+
+    assert "write_file(" in text
+    assert "Errors raise HermesToolError" in text
+    assert all(name not in text for name in ("read_file", "search_files", "patch", "terminal()"))

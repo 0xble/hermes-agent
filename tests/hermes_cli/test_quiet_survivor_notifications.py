@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import quiet_single_query as qsq
-import tools.process_registry as registry_module
-from tools.process_registry import ProcessRegistry, ProcessSession
+import terminal_backends.process_registry as registry_module
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
 
 def _pending_result(tmp_path, monkeypatch):
@@ -36,7 +36,7 @@ def test_quiet_success_acknowledges_before_fresh_successor(tmp_path, monkeypatch
     child = subprocess.run([sys.executable, "-c", textwrap.dedent(f"""
         import json
         from pathlib import Path
-        import tools.process_registry as module
+        import terminal_backends.process_registry as module
         from hermes_cli.quiet_single_query import continue_quiet_notify_completions
         module.get_hermes_home = lambda: Path({str(home)!r})
         registry = module.ProcessRegistry()

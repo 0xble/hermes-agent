@@ -94,7 +94,7 @@ def _model_switch(agent):
 
 
 def _inactive_exhaustion(agent):
-    from agent.chat_completion_helpers import _fallback_chain_exhausted
+    from agent.fallback_cooldown import _fallback_chain_exhausted
 
     assert not getattr(agent, "_provider_fallback_active", False)
     assert not _fallback_chain_exhausted(agent, FailoverReason.server_error)
@@ -102,7 +102,7 @@ def _inactive_exhaustion(agent):
 
 @pytest.mark.parametrize("shared", [False, True], ids=["local", "shared-record"])
 def test_active_alias_exhaustion_preserves_silence_through_next_turn_restore(agent, shared):
-    from agent.chat_completion_helpers import _fallback_chain_exhausted
+    from agent.fallback_cooldown import _fallback_chain_exhausted
     from agent.shared_primary_cooldown import arm_cooldown, get_cooldown, route_from_agent
 
     agent._primary_runtime["provider"] = "custom:primary"
@@ -122,7 +122,7 @@ def test_active_alias_exhaustion_preserves_silence_through_next_turn_restore(age
     assert agent._provider_fallback_silent_retry is True
 
     with (
-        patch("agent.agent_runtime_helpers.time.monotonic", return_value=agent._rate_limited_until + 1),
+        patch("hermes_time.deadline_clock", return_value=agent._rate_limited_until + 1),
         patch("agent.shared_primary_cooldown.time.time", return_value=(record or {}).get("reset_at", 0) + 1),
         patch("agent.agent_runtime_helpers._rebuild_primary_client"),
     ):

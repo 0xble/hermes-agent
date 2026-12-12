@@ -13,9 +13,9 @@ import logging
 import sqlite3
 import time
 
-from hermes_state_runtime import RuntimeStoreError, _admission, _epoch
+from gateway.session_persistence import authority_persistence
+from persistence.core.errors import STORE_FAILURES
 
-_PREFIX = 'automation_refusal:'
 _WRITE_RETRY_MIN_S, _WRITE_RETRY_MAX_S = 0.25, 5.0
 
 
@@ -39,7 +39,8 @@ async def defer_claimed_refusal(authority, ref, row, result):
         # A claim does not prove execution. Keep the attempt count until the executor
         # succeeds, so repeated refusals grow the same admission's backoff.
         try:
-            if await asyncio.to_thread(_clock_cleanup_due, authority.db, row['admission_id']):
+            store = authority_persistence(authority)
+            if await asyncio.to_thread(store.admissions.retry_clock_cleanup_due, admission_id=row['admission_id']):
                 await tracked_write(authority, lambda: _clear_refusal(authority, row))
         except Exception:
             # The turn already ran: its result settles whatever happens to this metadata. A clock
@@ -120,7 +121,7 @@ async def _commit_refusal(authority, ref, row):
         try:
             return await tracked_write(authority, lambda retried=retried: _record_refusal(
                 authority, ref, row, retried=retried))
-        except (OSError, sqlite3.OperationalError) as exc:
+        except (OSError, sqlite3.OperationalError, *STORE_FAILURES) as exc:
             if authority._drain_stopping(ref, authority.sessions.get(ref.session_id)):
                 raise AutomationRuntimeDeferred() from exc
             backoff = min(max(backoff * 2, _WRITE_RETRY_MIN_S), _WRITE_RETRY_MAX_S)
@@ -144,15 +145,9 @@ def is_automation(row):
             or 'automation' in (payload.get('native_text_v1') or {}))
 
 
-def refusal_held(conn, admission_id):
-    """True inside a write when this queued admission carries a proven refusal's backoff."""
-    return conn.execute('SELECT 1 FROM state_meta WHERE key=?', (_PREFIX + admission_id,)).fetchone() is not None
-
-
-def retry_state(db, admission_id):
-    with db._read_ctx() as conn:
-        row = conn.execute('SELECT value FROM state_meta WHERE key=?', (_PREFIX + admission_id,)).fetchone()
-    return json.loads(row[0]) if row else {}
+def retry_state(store, admission_id):
+    """The admission's retry clock (``attempt``, ``due_at``), ``{}`` without one."""
+    return dict(store.admissions.retry_clock(admission_id=admission_id))
 
 
 class AutomationRuntimeDeferred(Exception):
@@ -165,50 +160,15 @@ def _record_refusal(authority, ref, row, *, retried=False):
     retry clock, when a Stop was accepted for the claim; it is checked inside the write, so a Stop
     that lands while the write waits for the writer lock is honored too. ``retried``: an earlier
     attempt reported failure; finding the claim already requeued means that attempt committed."""
-    def write(conn):
-        _epoch(conn, authority.epoch)
-        current = _admission(conn, row['admission_id'])
-        if (retried and current['status'] == 'queued' and current['owner_epoch'] is None
-                and current['generation'] is None and refusal_held(conn, row['admission_id'])):
-            return True
-        if (current['status'] != 'started' or current['owner_epoch'] != authority.epoch
-                or current['generation'] != row['generation']):
-            raise RuntimeStoreError('stale_generation')
-        if _stop_accepted(authority, ref, row):
-            conn.execute('DELETE FROM state_meta WHERE key=?', (_PREFIX + row['admission_id'],))
-            return False
-        conn.execute("UPDATE session_admissions SET status='queued',owner_epoch=NULL,generation=NULL "
-                     "WHERE admission_id=?", (row['admission_id'],))
-        old = conn.execute('SELECT value FROM state_meta WHERE key=?', (_PREFIX + row['admission_id'],)).fetchone()
-        attempt = min(4, int(json.loads(old[0]).get('attempt', 0)) + 1) if old else 1
-        state = {'attempt': attempt, 'due_at': time.time() + min(60.0, 10.0 * 2 ** (attempt - 1))}
-        conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
-                     'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                     (_PREFIX + row['admission_id'], json.dumps(state)))
-        return True
-    return authority.db._execute_write(write)
-
-
-# Clocks no claim can read again: their admission settled (or is gone). A row back in the FIFO
-# (``queued``), under a live claim (``started``) or handed to one as a steer, which can return to
-# its FIFO place, keeps its clock.
-_ORPHANED = (f"key>'{_PREFIX}' AND key<'{_PREFIX[:-1]};' AND substr(key,{len(_PREFIX) + 1}) NOT IN "
-             "(SELECT admission_id FROM session_admissions "
-             "WHERE status IN ('queued','started') OR outcome='steering')")
-
-
-def _clock_cleanup_due(db, admission_id):
-    with db._read_ctx() as conn:
-        return conn.execute(f'SELECT 1 FROM state_meta WHERE key=? OR ({_ORPHANED}) LIMIT 1',
-                            (_PREFIX + admission_id,)).fetchone() is not None
+    return authority_persistence(authority).admissions.defer_refused(
+        epoch=authority.epoch, admission_id=row['admission_id'], generation=row['generation'], retried=retried,
+        stop_accepted=lambda: _stop_accepted(authority, ref, row))
 
 
 def _clear_refusal(authority, row):
     """Delete this executed admission's clock, and any a failed cleanup left on a settled one."""
-    def write(conn):
-        _epoch(conn, authority.epoch)
-        conn.execute(f'DELETE FROM state_meta WHERE key=? OR ({_ORPHANED})', (_PREFIX + row['admission_id'],))
-    authority.db._execute_write(write)
+    authority_persistence(authority).admissions.clear_retry_clock(epoch=authority.epoch,
+                                                                  admission_id=row['admission_id'])
 
 
 async def claimable_head(authority, queued):
@@ -260,5 +220,5 @@ async def retry_ready(authority, row):
     """
     if not is_automation(row):
         return True
-    state = await asyncio.to_thread(retry_state, authority.db, row['admission_id'])
+    state = await asyncio.to_thread(retry_state, authority_persistence(authority), row['admission_id'])
     return state.get('due_at', 0) <= time.time()

@@ -11,9 +11,9 @@ from unittest.mock import patch
 
 import pytest
 
-from tools import async_delegation as ad
-from tools.process_registry import process_registry
-from tools.process_registry_notifications import format_process_notification
+from agent.subagents import background as ad
+from terminal_backends.process_registry import process_registry
+from agent.completion_notices.rendering import format_process_notification
 
 
 def _drain_completion_queue():
@@ -26,6 +26,7 @@ def _drain_completion_queue():
 
 @pytest.fixture(autouse=True)
 def _home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
     _drain_completion_queue()
@@ -89,7 +90,7 @@ def test_real_dispatched_multi_child_terminal_notice_uses_persisted_retry_row(re
             conn.execute("UPDATE async_delegations SET retry_attempt=?, retry_root_started_at=? WHERE delegation_id=?",
                          (retry_attempt, ad._records[delegation_id]["dispatched_at"] - root_age, delegation_id))
         q = queue.Queue()
-        with patch("tools.process_registry.process_registry") as reg:
+        with patch("terminal_backends.process_registry.process_registry") as reg:
             reg.completion_queue = q
             ad.push_task_failure_notice(delegation_id, entry, n_tasks=2)
             assert q.qsize() == 1
@@ -107,7 +108,7 @@ def test_real_dispatched_scalar_notice_uses_persisted_classifier_and_budget(retr
             conn.execute("UPDATE async_delegations SET retry_attempt=?, retry_root_started_at=? WHERE delegation_id=?",
                          (retry_attempt, ad._records[delegation_id]["dispatched_at"] - root_age, delegation_id))
         q = queue.Queue()
-        with patch("tools.process_registry.process_registry") as reg:
+        with patch("terminal_backends.process_registry.process_registry") as reg:
             reg.completion_queue = q
             ad.push_task_failure_notice(delegation_id, entry, n_tasks=1)
             assert q.qsize() == int(notice)
@@ -118,7 +119,7 @@ def test_real_dispatched_scalar_notice_uses_persisted_classifier_and_budget(retr
 def test_each_terminal_child_with_the_same_failure_reason_gets_a_durable_notice(reason):
     q = queue.Queue()
     with _real_running_batch(["a", "b"]) as (delegation_id, _release), \
-            patch("tools.process_registry.process_registry") as reg:
+            patch("terminal_backends.process_registry.process_registry") as reg:
         reg.completion_queue = q
         for index in range(2):
             entry = {"task_index": index, "status": "failed", "failure_reason": reason, "error": reason}
@@ -141,7 +142,7 @@ def test_failure_notice_reaches_the_queue_while_the_batch_keeps_running_and_form
     entry = {"task_index": 1, "status": "error", "error": "401 authentication_error: key invalid", "duration_seconds": 12.5,
              "live_transcript": "/tmp/live/task-1.log"}
     with patch.object(ad, "_records", {"deleg_x": _record()}), \
-         patch("tools.process_registry.process_registry") as reg:
+         patch("terminal_backends.process_registry.process_registry") as reg:
         reg.completion_queue = q
         ad.push_task_failure_notice("deleg_x", entry, n_tasks=3)
         assert ad._records["deleg_x"]["status"] == "running"  # not finalized
@@ -159,7 +160,7 @@ def test_failure_notice_is_durable_and_does_not_claim_the_terminal_row(tmp_path,
     record = _record()
     ad._persist_dispatch(record)
     with patch.object(ad, "_records", {"deleg_x": record}), \
-         patch("tools.process_registry.process_registry") as reg:
+         patch("terminal_backends.process_registry.process_registry") as reg:
         reg.completion_queue = queue.Queue()
         ad.push_task_failure_notice("deleg_x", {"task_index": 1, "status": "error", "error": "401"}, n_tasks=3)
         notice = reg.completion_queue.get_nowait()
@@ -209,7 +210,7 @@ def test_terminal_write_failure_keeps_completion_replayable(tmp_path, monkeypatc
 def test_notice_is_not_sent_for_a_finished_batch():
     q = queue.Queue()
     with patch.object(ad, "_records", {"deleg_x": _record(status="completed")}), \
-         patch("tools.process_registry.process_registry") as reg:
+         patch("terminal_backends.process_registry.process_registry") as reg:
         reg.completion_queue = q
         ad.push_task_failure_notice("deleg_x", {"task_index": 0, "status": "error"}, n_tasks=3)
     assert q.empty()

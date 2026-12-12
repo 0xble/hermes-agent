@@ -215,7 +215,7 @@ async def test_private_reply_media_stays_in_private_lane(adapter, private_lane, 
 async def test_clarify_callbacks_keep_answers_functional_without_private_logs(
     adapter, monkeypatch, tmp_path, choice, private,
 ):
-    from tools import clarify_gateway as clarify
+    from approval import clarify_gateway as clarify
     msg = message(text="PRIVATE_QUESTION")
     key = key_for(adapter, msg)
     clarify_id = f"privacy-{choice}-{private}"

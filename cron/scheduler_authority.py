@@ -4,6 +4,7 @@ import hashlib
 import json
 import time
 import uuid
+from typing import Any
 
 # A submit normally answers in 30s; even two contended SQLite writes take 20s each.
 # Leave room for ordered-admission queueing, and require repeated successful owner reads.
@@ -75,6 +76,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
     from gateway.session_cron import owner_for_home, operation
     from cron.scheduler_transport import recovering_cron_client
     from hermes_constants import get_hermes_home
+    from storage_user_copy import error_type_name
     from utils import atomic_json_write
     from cron.jobs import _jobs_lock
 
@@ -85,7 +87,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
               'extra_prompt': extra_prompt}
     root = get_hermes_home() / 'cron' / 'admissions'
     journal = journal_path(params['job_id'], params['request_id'])
-    record = {'params': params, 'receipt': None, 'job': dict(job), 'submit_started_at': time.time()}
+    record: dict[str, Any] = {'params': params, 'receipt': None, 'job': dict(job), 'submit_started_at': time.time()}
     if journal.exists():
         record = json.loads(journal.read_text(encoding='utf-8-sig'))
         if record['params'] != params:
@@ -122,7 +124,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
             if owner is not None or isinstance(exc, GatewayRPCError):
                 state = await call('recover', params)
                 if state['status'] == 'missing':
-                    error = f'{type(exc).__name__}: {exc}'
+                    error = f'{error_type_name(exc)}: {exc}'
                     result = [False, f'# Cron Job: {job["id"]} (FAILED)\n\n{error}\n', '', error]
                     record['refusal'] = result
                     record['job'] = dict(job)
@@ -179,6 +181,8 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                 await asyncio.to_thread(touch_execution_progress, request_id)
             if state['status'] == 'terminal':
                 job.update(state.get('job_flags') or {})
+                # The run's own session holds its answer; delivery names it (see _deliver_result).
+                job['_run_session_id'] = receipt.get('session_id')
                 return tuple(state['result'])
             if state['status'] == 'unknown':
                 raise CronExecutionUnknown('unknown_execution: cron admission was not replayed')
@@ -211,7 +215,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                 f'{type(exc).__name__}: {exc}') from exc
         from cron.dependency_timeout import name_gateway_handshake_timeout
         exc = name_gateway_handshake_timeout(exc)
-        error = f'{type(exc).__name__}: {exc}'
+        error = f'{error_type_name(exc)}: {exc}'
         if _handshake_failure(exc):
             # Nothing reached the owner: the firing scheduler may defer this fire, not fail it.
             job[NOT_STARTED_FLAG] = True
@@ -317,19 +321,63 @@ def _reset_missing_reads(journal):
                 atomic_json_write(journal, record, mode=0o600, fsync_dir=True)
 
 
+def _retire_deleted_job(state, params, journal):
+    """Retire the admission of a job deleted before its receipt was recovered, publishing nothing.
+
+    The live tail refuses a deleted job's output and delivery through its fire-claim fence, and
+    lets them through only for a run that removed its own record (``self_removal_delivery_allowed``,
+    a marker local to that run). Recovery fences on no claim and is never that run, so a missing
+    record means the operator deleted the job: saving would re-create the output directory
+    ``remove_job`` deleted and delivering would announce a job that no longer exists."""
+    from cron.executions import recover_receipted_execution
+    from cron.jobs import get_job
+    if state['status'] not in {'missing', 'terminal'} or get_job(params['job_id']) is not None:
+        return False
+    if state['status'] == 'terminal':
+        recover_receipted_execution(params['request_id'], params['job_id'], success=False,
+                                    error='Cron job removed before its result was recovered')
+    journal.unlink(missing_ok=True)
+    return True
+
+
+def _recovery_state(journal, record, params, allow_connect):
+    """The admission state a recovery pass observes: the recorded refusal, else the owning
+    gateway's ``recover`` answer. None leaves the journal for the next live owner."""
+    from gateway.session_cron import owner_for_home, operation
+    from hermes_constants import get_hermes_home
+    from hermes_cli.gateway_client import connect_gateway
+
+    if 'refusal' in record:
+        return {'status': 'terminal', 'result': record['refusal'], 'job': record['job']}
+    owner = owner_for_home(get_hermes_home())
+    if owner is None and not allow_connect:
+        return None
+
+    async def observe():
+        if owner is not None:
+            return await operation(owner[0], 'recover', params)
+        async with connect_gateway() as client:
+            return await client.rpc('cron.recover', **params)
+    try:
+        if owner is not None:
+            return asyncio.run_coroutine_threadsafe(observe(), owner[1]).result(timeout=20)
+        return asyncio.run(observe())
+    except Exception:
+        _reset_missing_reads(journal)
+        raise
+
+
 def reconcile_pending(*, allow_connect=True):
     """Observe prepared fires; never submit missing or interrupted work.
 
     With allow_connect=False, a headless tick leaves durable receipts for the next
     live owner instead of ensuring or spawning a gateway.
     """
-    from gateway.session_cron import owner_for_home, operation
     from hermes_constants import get_hermes_home
-    from hermes_cli.gateway_client import connect_gateway
     from cron.executions import FIRER_FINISHED_STATES, execution_owner_live, get_execution
     from cron.jobs import get_job
     from cron.scheduler import (_RunDelivery, _FireOwnership, _apply_agent_failure_marker,
-                                _save_compose_deliver)
+                                _fire_secret_scope, _save_compose_deliver)
     from cron.scheduler_bookkeeping import fail_empty_response, finish_completed_run
     import logging
 
@@ -364,25 +412,9 @@ def reconcile_pending(*, allow_connect=True):
             if (terminal_execution or booked_completion) and not pending_canonical:
                 retire_completed_journal(params['job_id'], params['request_id'])
                 continue
-            if 'refusal' in record:
-                state = {'status': 'terminal', 'result': record['refusal'], 'job': record['job']}
-            else:
-                owner = owner_for_home(get_hermes_home())
-                if owner is None and not allow_connect:
-                    continue
-                async def observe():
-                    if owner is not None:
-                        return await operation(owner[0], 'recover', params)
-                    async with connect_gateway() as client:
-                        return await client.rpc('cron.recover', **params)
-                try:
-                    if owner is not None:
-                        state = asyncio.run_coroutine_threadsafe(observe(), owner[1]).result(timeout=20)
-                    else:
-                        state = asyncio.run(observe())
-                except Exception:
-                    _reset_missing_reads(journal)
-                    raise
+            state = _recovery_state(journal, record, params, allow_connect)
+            if state is None:
+                continue
             if terminal_execution or booked_completion:
                 # The worker already booked output/delivery, but the replacement
                 # owner must import its captured result before deleting the only link.
@@ -397,6 +429,8 @@ def reconcile_pending(*, allow_connect=True):
                         journal.unlink(missing_ok=True)
                     journal.with_suffix('.cancel').unlink(missing_ok=True)
                 continue
+            if _retire_deleted_job(state, params, journal):
+                continue
             if state['status'] != 'terminal':
                 record, state = _observe_unverified(journal, state, current)
                 if state['status'] != 'terminal':
@@ -405,6 +439,7 @@ def reconcile_pending(*, allow_connect=True):
             success, output, answer, error = received
             job = dict(state['job'], **(state.get('job_flags') or {}))
             job['execution_id'] = params['request_id']
+            job['_run_session_id'] = state.get('session_id')
             # The same result verdicts as the ordinary tail: an agent-declared [CRON_FAILURE] and a
             # blank answer are failures, whichever process books them.
             success, error, declared = _apply_agent_failure_marker(job, success, error, answer)
@@ -412,9 +447,14 @@ def reconcile_pending(*, allow_connect=True):
             # The canonical receipt supplies the result; a dead scheduler's fire claim does not
             # authorize replay and must not prevent finishing its durable bookkeeping.
             fence = _FireOwnership(dict(job, fire_claim=None))
-            _save_compose_deliver(delivery, fence, answer, output if output.strip() else None, adapters=None, loop=None,
-                                 verbose=False, execution_token=None)
-            fail_empty_response(delivery, answer)
+            # The fire body resolves delivery inside the firing profile's secret scope
+            # (_install_fire_secret_scope); recovery runs on the tick path, which installs none, so
+            # the recovery tail must bind the same scope itself: the delivery lookup reads
+            # <PLATFORM>_HOME_CHANNEL through get_secret and fails closed under multiplexing (#151918).
+            with _fire_secret_scope():
+                _save_compose_deliver(delivery, fence, answer, output if output.strip() else None, adapters=None,
+                                     loop=None, verbose=False, execution_token=None)
+                fail_empty_response(delivery, answer)
             if finish_completed_run(delivery, None, params['request_id'], recovered=True):
                 # No execution row may remain to fence the next tick (legacy or
                 # pruned runs). Successful recovery is itself terminal bookkeeping.

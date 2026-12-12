@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from tools.process_registry import ProcessRegistry, ProcessSession
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 from tools.process_registry_survival import (
     SURVIVOR_POLL_INITIAL_SECONDS,
     SURVIVOR_POLL_MAX_SECONDS,
@@ -16,7 +16,7 @@ from tools.process_registry_survival import (
 
 
 def _home(monkeypatch, tmp_path):
-    import tools.process_registry as registry_module
+    import terminal_backends.process_registry as registry_module
 
     home = tmp_path / "home"
     monkeypatch.setattr(registry_module, "get_hermes_home", lambda: home)
@@ -175,7 +175,7 @@ def test_survive_restart_rejected_in_delegated_children(tmp_path, monkeypatch):
     from agent.delegation_context import delegated_child_context
     from tools.terminal_tool_background import spawn_background_process
     from unittest.mock import Mock
-    import tools.process_registry as module
+    import terminal_backends.process_registry as module
 
     registry = Mock()
     monkeypatch.setattr(module, "process_registry", registry)
@@ -208,7 +208,7 @@ def test_survivor_run_dir_pruned_after_delivered_session_ages_out(tmp_path, monk
     home = _home(monkeypatch, tmp_path)
     registry = ProcessRegistry()
     session = _checkpoint_survivor(registry, home, pid=999999, exit_code=0)
-    from tools.process_registry import FINISHED_TTL_SECONDS
+    from terminal_backends.process_registry import FINISHED_TTL_SECONDS
     session.started_at = time.time() - FINISHED_TTL_SECONDS - 1
     assert registry._claim_survivor_delivery(session) is True
     registry._mark_survivor_delivered(session)
@@ -222,7 +222,7 @@ def test_survivor_run_dir_pruned_after_delivered_session_ages_out(tmp_path, monk
 def test_survivor_delivered_artifacts_are_pruned_on_boot_after_ttl(tmp_path, monkeypatch):
     import os
     from pathlib import Path
-    from tools.process_registry import FINISHED_TTL_SECONDS
+    from terminal_backends.process_registry import FINISHED_TTL_SECONDS
 
     home = _home(monkeypatch, tmp_path)
     producer = ProcessRegistry()
@@ -241,7 +241,7 @@ def test_survivor_delivered_artifacts_are_pruned_on_boot_after_ttl(tmp_path, mon
 @pytest.mark.parametrize("notify", [True, False], ids=["agent", "text-watcher"])
 def test_survivor_pending_artifacts_and_results_are_not_pruned(tmp_path, monkeypatch, notify):
     from pathlib import Path
-    from tools.process_registry import FINISHED_TTL_SECONDS
+    from terminal_backends.process_registry import FINISHED_TTL_SECONDS
 
     home = _home(monkeypatch, tmp_path)
     registry = ProcessRegistry()
@@ -261,7 +261,7 @@ def test_survivor_pending_artifacts_and_results_are_not_pruned(tmp_path, monkeyp
 def test_survivor_artifact_sweeps_are_throttled_per_home(tmp_path, monkeypatch):
     import os
     from pathlib import Path
-    from tools.process_registry import FINISHED_TTL_SECONDS
+    from terminal_backends.process_registry import FINISHED_TTL_SECONDS
 
     home = _home(monkeypatch, tmp_path)
     run_dir = home / "process-runs" / "proc_aged"
@@ -297,10 +297,10 @@ def test_survivor_artifact_sweeps_are_throttled_per_home(tmp_path, monkeypatch):
     delivered_text = marker.read_text(encoding="utf-8-sig")
     second_marker.write_text(delivered_text, encoding="utf-8")
     os.utime(second_marker, (expired, expired))
-    monkeypatch.setattr("tools.process_registry.get_hermes_home", lambda: second_home)
+    monkeypatch.setattr("terminal_backends.process_registry.get_hermes_home", lambda: second_home)
     registry._prune_if_needed()
     assert not second_run.exists()
-    monkeypatch.setattr("tools.process_registry.get_hermes_home", lambda: home)
+    monkeypatch.setattr("terminal_backends.process_registry.get_hermes_home", lambda: home)
     clock[0] += 1
     registry._prune_if_needed()
     assert scans == [run_dir.parent]
@@ -308,7 +308,7 @@ def test_survivor_artifact_sweeps_are_throttled_per_home(tmp_path, monkeypatch):
 
 
 def test_survivor_spawn_failure_prunes_run_dir(tmp_path, monkeypatch):
-    import tools.process_registry as registry_module
+    import terminal_backends.process_registry as registry_module
 
     home = _home(monkeypatch, tmp_path)
     monkeypatch.setattr(registry_module.subprocess, "Popen", lambda *args, **kwargs: (_ for _ in ()).throw(OSError("boom")))
@@ -364,7 +364,7 @@ def test_killed_survivor_replays_as_killed_after_restart(tmp_path, monkeypatch):
 def test_scoped_survivor_spawn_gets_user_bus_env(monkeypatch, tmp_path):
     from types import SimpleNamespace
     from unittest.mock import MagicMock
-    import tools.process_registry as registry_module
+    import terminal_backends.process_registry as registry_module
 
     registry = ProcessRegistry()
     seen = {}
@@ -475,7 +475,7 @@ def test_stop_all_source_still_kills_survivors(tmp_path, monkeypatch):
 
 def test_terminal_opt_in_reaches_wrapper_and_checkpoints_notification_route(tmp_path, monkeypatch):
     from types import SimpleNamespace
-    import tools.process_registry as registry_module
+    import terminal_backends.process_registry as registry_module
     import tools.terminal_tool as terminal
     from tools.terminal_tool_background import _spawn
     from unittest.mock import Mock
@@ -529,7 +529,7 @@ def test_real_wrapper_survives_producer_exit_and_reports_one_recovered_result(tm
     producer = subprocess.run([sys.executable, "-c", textwrap.dedent(f"""
         import os
         from pathlib import Path
-        import tools.process_registry as module
+        import terminal_backends.process_registry as module
         module.get_hermes_home = lambda: Path({str(home)!r})
         registry = module.ProcessRegistry()
         session = registry.spawn_local(
@@ -715,7 +715,7 @@ def test_survivor_claim_by_crashed_owner_is_reclaimed_once(tmp_path, monkeypatch
     crashed = subprocess.run([sys.executable, "-c", textwrap.dedent(f"""
         import os
         from pathlib import Path
-        import tools.process_registry as module
+        import terminal_backends.process_registry as module
         module.get_hermes_home = lambda: Path({str(home)!r})
         registry = module.ProcessRegistry()
         assert registry.recover_from_checkpoint() == 1

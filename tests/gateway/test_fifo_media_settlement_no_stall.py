@@ -13,6 +13,14 @@ import pytest
 from tests.waiting import async_wait_until
 
 
+def list_session_admissions(authority, *, session_id, pending_only=True):
+    """The session's admissions as row dicts, read through the authority's storage interface handle."""
+    from gateway.session_authority import admission_row
+    from gateway.session_persistence import authority_persistence
+    return [admission_row(row) for row in authority_persistence(authority).admissions.list(
+        session_id=session_id, pending_only=pending_only)]
+
+
 def _harness(monkeypatch):
     from gateway.config import GatewayConfig, Platform, PlatformConfig
     from gateway.platforms.base import SendResult
@@ -54,14 +62,12 @@ def _media_event(source, kind, message_id):
 async def test_text_queued_behind_a_media_turn_runs_while_its_media_release_scans(monkeypatch, kind):
     """Both rows are committed before the drain starts (a restart's recovered FIFO): the text row
     runs, and the media turn's reply is delivered, while the media release is still scanning."""
-    from gateway import session_ingress_media
     from gateway.platforms.event import MessageEvent
     from gateway.session_authority import SessionAuthority
     from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_ingress_context import native_callback
     from gateway.session_results import execution_result
     from hermes_constants import get_hermes_home
-    from hermes_state_runtime import list_session_admissions
 
     runner, adapter, sent = _harness(monkeypatch)
     authority = await initialize_session_authority(runner, profile_id='default', instance_id='owner')
@@ -80,13 +86,15 @@ async def test_text_queued_behind_a_media_turn_runs_while_its_media_release_scan
 
     # The history-owner scan over every transcript row: held open, as on a large store.
     scanning, finish_scan = threading.Event(), threading.Event()
-    real_mentions = session_ingress_media._history_mentions
+    from gateway.session_persistence import authority_persistence
+    admissions = authority_persistence(authority).admissions
+    real_mentions = admissions.history_mentions
 
     def slow_mentions(*args, **kwargs):
         scanning.set()
         assert finish_scan.wait(30), 'the scan was never released'
         return real_mentions(*args, **kwargs)
-    monkeypatch.setattr(session_ingress_media, '_history_mentions', slow_mentions)
+    monkeypatch.setattr(admissions, 'history_mentions', slow_mentions)
 
     schedule = SessionAuthority._schedule
     monkeypatch.setattr(SessionAuthority, '_schedule', lambda self, ref: None)
@@ -99,8 +107,8 @@ async def test_text_queued_behind_a_media_turn_runs_while_its_media_release_scan
 
     def rows():
         return [(r['request_id'], r['status'], r['outcome'])
-                for r in list_session_admissions(authority.db, session_id=ref.session_id, pending_only=False)]
-    media_row, = [r for r in list_session_admissions(authority.db, session_id=ref.session_id)
+                for r in list_session_admissions(authority, session_id=ref.session_id, pending_only=False)]
+    media_row, = [r for r in list_session_admissions(authority, session_id=ref.session_id)
                   if r['request_id'] == 'M']
     assert media_row['payload']['native_text_v1']['media'], 'the media turn must own captured bytes'
     monkeypatch.setattr(SessionAuthority, '_schedule', schedule)

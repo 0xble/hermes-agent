@@ -220,7 +220,7 @@ def test_startup_queues_parent_notice_without_reconstructing_child(monkeypatch):
         "parent_session_id": "parent-4",
         "task": {"goal": "sensitive goal", "scope_id": "scope-4"},
     }
-    monkeypatch.setattr("tools.process_registry.process_registry", _Registry())
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry", _Registry())
     monkeypatch.setattr("tools.delegation_resume.list_boot_candidates", lambda: [record])
     monkeypatch.setattr("hermes_cli.profiles.get_active_profile_name", lambda: "default")
     monkeypatch.setattr("gateway.run._multiplex_profile_homes", lambda _config: [])
@@ -243,7 +243,7 @@ def test_startup_auto_resume_can_be_disabled_by_gateway_config(monkeypatch):
     class _Registry:
         completion_queue = queue.Queue()
 
-    monkeypatch.setattr("tools.process_registry.process_registry", _Registry())
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry", _Registry())
     monkeypatch.setattr("tools.delegation_resume.list_boot_candidates", lambda: [{"delegation_id": "must-not-queue"}])
     runner = object.__new__(GatewayStartupMixin)
     runner.config = SimpleNamespace(auto_resume_on_boot=False)

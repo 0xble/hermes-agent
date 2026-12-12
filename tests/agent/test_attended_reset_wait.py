@@ -236,7 +236,7 @@ def _planning_agent(**attrs):
 
 
 def test_local_cooldown_expiry_counts_when_it_is_a_real_window(monkeypatch):
-    monkeypatch.setattr(wait_mod.time, "monotonic", lambda: 500.0)
+    monkeypatch.setattr(wait_mod, "_mono", lambda: 500.0)
     monkeypatch.setattr("agent.shared_primary_cooldown.earliest_available", lambda routes: (None, None))
     agent = _planning_agent(_rate_limited_until=500.0 + 240.0)
 

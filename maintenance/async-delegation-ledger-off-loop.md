@@ -97,7 +97,7 @@ lost-work recovery, fork PR 864). Proofs: `tests/gateway/test_completion_deliver
 `tests/gateway/test_completion_owner_retry.py`
 (`test_unconfirmed_owner_while_admission_ack_is_pending_offers_the_completion_again`,
 `test_cancelled_delivery_keeps_admission_claim_until_its_ack_finishes`) and
-`tests/tools/test_async_delegation_requeue.py`. The upstream PR head is still `7f07e97465`
+`tests/agent/subagents/test_async_delegation_requeue.py`. The upstream PR head is still `7f07e97465`
 (2026-10-16): refreshing it onto current upstream is a public action that needs the owner's OK.
 
 **Retire** the shared part once an upstream release includes the contribution and passes
@@ -110,4 +110,4 @@ The completion pre-flight marks a claim settled before awaiting a terminal `drop
 worker-thread settle is blocked cannot issue a competing `release` and strand the completion.
 The regression `test_cancelled_preflight_settle_is_not_released_again` covers both dispositions.
 
-Contract tests: `tests/gateway/test_completion_delivery.py`, `tests/gateway/test_claim_refund_context.py`, `tests/gateway/test_completion_owner_retry.py`, `tests/tools/test_async_delegation_requeue.py`.
+Contract tests: `tests/gateway/test_completion_delivery.py`, `tests/gateway/test_claim_refund_context.py`, `tests/gateway/test_completion_owner_retry.py`, `tests/agent/subagents/test_async_delegation_requeue.py`.

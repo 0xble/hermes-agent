@@ -19,7 +19,9 @@ from gateway.control_socket import GatewayControlServer, query_gateway_control
 from gateway.session import SessionSource, SessionStore
 from gateway.session_snapshot import _digest, _json, make_session_snapshot_handler
 from gateway.session_state import SessionState
-from hermes_state import SessionDB
+from persistence.conversation.messages import ConversationRequest
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 from plugins.memory.hindsight import HindsightMemoryProvider
 from plugins.memory.hindsight.private_reads import PrivateReadResponse
 from tests.home_io_guard import HomeIOGuard
@@ -41,12 +43,22 @@ class ResidentAgent(IncognitoMixin):
         self.incognito = False
 
 
+def _saved(db, session_id):
+    """The saved conversation as live replay loads it (``read_conversation`` with ``repair_alternation``)."""
+    return [message.as_openai_message() for message in
+            db.messages.read_conversation(session_id, ConversationRequest(repair_alternation=True))]
+
+
+def _resident_read(db, session_id):
+    return [message.as_openai_message() for message in db.messages.read_resident_conversation(session_id)]
+
+
 @pytest.fixture
 def resident(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
-    db = SessionDB(db_path=home / "state.db")
+    db = open_persistence(profile_scope(home=home))
     store = SessionStore(home / "sessions", GatewayConfig())
     store._db = db
     source = SessionSource(
@@ -59,7 +71,7 @@ def resident(tmp_path, monkeypatch):
         {"role": "assistant", "content": "Public reply"},
     ):
         store.append_to_transcript(entry.session_id, message)
-    saved = db.get_messages_as_conversation(entry.session_id, repair_alternation=True)
+    saved = _saved(db, entry.session_id)
     manager = MemoryManager()
     manager._session_id = entry.session_id
     provider = HindsightMemoryProvider()
@@ -76,6 +88,7 @@ def resident(tmp_path, monkeypatch):
     case = SimpleNamespace(
         home=home,
         db=db,
+        raw=raw_holder(db),
         store=store,
         source=source,
         entry=entry,
@@ -142,9 +155,9 @@ async def request(case, *, probe=True):
 
 def test_real_protocol_witness_is_content_free_and_observational(resident, monkeypatch):
     enter_and_recall(resident)
-    before = resident.db._conn.total_changes
+    before = resident.raw._conn.total_changes
     statements = []
-    resident.db._conn.set_trace_callback(statements.append)
+    resident.raw._conn.set_trace_callback(statements.append)
 
     def forbidden(*args, **kwargs):
         raise AssertionError("Snapshot attempted a loader, resolver or new connection")
@@ -155,17 +168,17 @@ def test_real_protocol_witness_is_content_free_and_observational(resident, monke
             "load_transcript",
             "_load_saved_transcript",
             "_private_history",
-            "_db_for_key",
-            "_open_session_db_for_active_scope",
+            "_persistence_for_key",
+            "_open_persistence_for_active_scope",
             "_profile_home_for_key",
         ):
             guarded.setattr(resident.store, name, forbidden)
-        guarded.setattr(resident.db, "_get_read_conn", forbidden)
-        guarded.setattr(resident.db, "_reopen_after_close_locked", forbidden)
+        guarded.setattr(resident.raw, "_get_read_conn", forbidden)
+        guarded.setattr(resident.raw, "_reopen_after_close_locked", forbidden)
         guard = HomeIOGuard(lambda: (resident.home,))
         guard.install(guarded)
         response = asyncio.run(request(resident))
-    resident.db._conn.set_trace_callback(None)
+    resident.raw._conn.set_trace_callback(None)
     assert response["ok"] is True
     observed = response["result"]
     assert (
@@ -177,12 +190,7 @@ def test_real_protocol_witness_is_content_free_and_observational(resident, monke
     assert observed["agent"]["route_source"] == "cached"
     assert observed["history"]["count"] == len(resident.agent._session_messages)
     assert observed["history"]["source"] == "private_ram"
-    assert (
-        resident.db.get_messages_as_conversation(
-            resident.entry.session_id, repair_alternation=True
-        )
-        == resident.saved
-    )
+    assert _saved(resident.db, resident.entry.session_id) == resident.saved
     assert all(
         observed["recall"][name] is True
         for name in (
@@ -197,7 +205,7 @@ def test_real_protocol_witness_is_content_free_and_observational(resident, monke
         value not in json.dumps(response)
         for value in (MARKER, FACT, QUERY, CALL, "A frozen fixture prompt")
     )
-    assert resident.db._conn.total_changes == before
+    assert resident.raw._conn.total_changes == before
     assert statements and all(
         sql.lstrip().upper().startswith("SELECT ") for sql in statements
     )
@@ -297,7 +305,7 @@ def test_capture_rejects_changed_generations_and_aba_transitions(
     resident, monkeypatch, mutation
 ):
     enter_and_recall(resident)
-    original = resident.db.get_messages_as_conversation
+    original = resident.db.messages.read_resident_conversation
     fired = False
 
     def changed(*args, **kwargs):
@@ -333,7 +341,7 @@ def test_capture_rejects_changed_generations_and_aba_transitions(
             resident.entry.session_id = "different-fixture-session"
         return rows
 
-    monkeypatch.setattr(resident.db, "get_messages_as_conversation", changed)
+    monkeypatch.setattr(resident.db.messages, "read_resident_conversation", changed)
     response = asyncio.run(request(resident))
     assert (
         response["ok"] is False
@@ -391,13 +399,13 @@ def test_resident_profile_handles_follow_a_b_a_and_fail_closed_on_a_cache_miss(
 
     store = resident.store
     store._db = _DB_UNPINNED
-    store._db_handles[resident.home / "state.db"] = resident.db
+    store._db_handles[resident.home] = resident.db
     store.config.multiplex_profiles = True
     other_home = resident.home.parent / "secondary"
     other_home.mkdir()
-    other_db = SessionDB(db_path=other_home / "state.db")
+    other_db = open_persistence(profile_scope(home=other_home))
     store._profile_home_cache["fixture-secondary"] = other_home
-    store._db_handles[other_home / "state.db"] = other_db
+    store._db_handles[other_home] = other_db
     try:
         source = SessionSource(
             platform=Platform.TELEGRAM,
@@ -411,9 +419,7 @@ def test_resident_profile_handles_follow_a_b_a_and_fail_closed_on_a_cache_miss(
             other_entry.session_id,
             {"role": "user", "content": "Secondary public prefix"},
         )
-        other_saved = other_db.get_messages_as_conversation(
-            other_entry.session_id, repair_alternation=True
-        )
+        other_saved = _saved(other_db, other_entry.session_id)
         assert other_saved and other_saved != resident.saved
         other = SimpleNamespace(
             home=resident.home, entry=other_entry, runner=resident.runner
@@ -439,31 +445,20 @@ def test_resident_profile_handles_follow_a_b_a_and_fail_closed_on_a_cache_miss(
 def test_resident_only_read_uses_no_pool_and_refuses_closed_or_locked_handles(
     resident, monkeypatch
 ):
+    from persistence import StoreContention, StoreUnavailable
+
     def forbidden(*args, **kwargs):
         raise AssertionError("Resident read attempted to open or reopen a connection")
 
-    monkeypatch.setattr(resident.db, "_get_read_conn", forbidden)
-    monkeypatch.setattr(resident.db, "_reopen_after_close_locked", forbidden)
-    assert (
-        resident.db.get_messages_as_conversation(
-            resident.entry.session_id, repair_alternation=True, resident_only=True
-        )
-        == resident.saved
-    )
-    resident.db._lock.acquire()
+    monkeypatch.setattr(resident.raw, "_get_read_conn", forbidden)
+    monkeypatch.setattr(resident.raw, "_reopen_after_close_locked", forbidden)
+    assert _resident_read(resident.db, resident.entry.session_id) == resident.saved
+    resident.raw._lock.acquire()
     try:
-        with pytest.raises(RuntimeError, match="Resident session read unavailable"):
-            resident.db.get_messages_as_conversation(
-                resident.entry.session_id, resident_only=True
-            )
+        with pytest.raises(StoreContention):
+            _resident_read(resident.db, resident.entry.session_id)
     finally:
-        resident.db._lock.release()
-    resident.db.close()
-    with pytest.raises(RuntimeError, match="Resident session read unavailable"):
-        resident.db.get_messages_as_conversation(
-            resident.entry.session_id, resident_only=True
-        )
-    with pytest.raises(ValueError, match="do not discover ancestors"):
-        resident.db.get_messages_as_conversation(
-            resident.entry.session_id, include_ancestors=True, resident_only=True
-        )
+        resident.raw._lock.release()
+    resident.raw.close()
+    with pytest.raises(StoreUnavailable):
+        _resident_read(resident.db, resident.entry.session_id)

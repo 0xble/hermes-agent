@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- file carries upstream v0.23.5 plus retained fork code from the sync; the folder extraction lands as follow-up, not inside the merge
 """Lifecycle-scoped gateway delivery regressions for terminal completions.
 
 The gateway contract here is deliberately narrower than exactly-once: one live
@@ -19,7 +20,7 @@ from gateway import run_notifications
 from gateway.config import Platform
 from gateway.run import GatewayRunner
 from tests.module_clock import install_module_clock
-from tools.process_registry import ProcessRegistry, ProcessSession
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
 
 class AdmittingHandler(AsyncMock):
@@ -35,7 +36,7 @@ class AdmittingHandler(AsyncMock):
 def isolated_registry(tmp_path, monkeypatch):
     """Any current/future durable compatibility path must stay in tmp state."""
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     monkeypatch.setattr(pr_module, "_checkpoint_path", lambda: tmp_path / "processes.json")
     registry = pr_module.ProcessRegistry()
@@ -197,7 +198,7 @@ def test_failed_async_injection_is_retried_and_only_success_is_acked(
     runner = _runner(adapter)
     _stop_after_sleeps(monkeypatch, runner, count=3, minutes_apart=True)
 
-    from tools import async_delegation
+    from agent.subagents import background as async_delegation
 
     acknowledgements = []
     monkeypatch.setattr(
@@ -214,7 +215,7 @@ def test_failed_async_injection_is_retried_and_only_success_is_acked(
 
 
 def _persist_pending_completion(event):
-    from tools import async_delegation
+    from agent.subagents import background as async_delegation
 
     async_delegation._persist_dispatch({
         "delegation_id": event["delegation_id"],
@@ -230,7 +231,7 @@ def _persist_pending_completion(event):
 
 
 def test_explicit_kill_returns_output_before_consuming_notification(monkeypatch):
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     registry = ProcessRegistry()
     session = ProcessSession(
@@ -274,7 +275,8 @@ def test_explicit_kill_returns_output_before_consuming_notification(monkeypatch)
 
 
 def test_process_tool_redacts_explicit_kill_output(monkeypatch):
-    from tools import process_registry as pr_module
+    from tools import process_manage_tool
+    from terminal_backends import process_registry as pr_module
 
     registry = ProcessRegistry()
     session = ProcessSession(
@@ -288,15 +290,16 @@ def test_process_tool_redacts_explicit_kill_output(monkeypatch):
     )
     registry._finished[session.id] = session
     monkeypatch.setattr(pr_module, "process_registry", registry)
+    monkeypatch.setattr(process_manage_tool, "process_registry", registry)
 
     def _redact(result):
         assert result["output"] == "PRIVATE_TOKEN=opaque-value\n"
         result["output"] = "PRIVATE_TOKEN=<redacted>\n"
         return result
 
-    monkeypatch.setattr(pr_module, "_redact_process_result", _redact)
+    monkeypatch.setattr(process_manage_tool, "_redact_process_result", _redact)
 
-    result = json.loads(pr_module._handle_process({
+    result = json.loads(process_manage_tool._handle_process({
         "action": "kill",
         "session_id": session.id,
     }))
@@ -305,7 +308,7 @@ def test_process_tool_redacts_explicit_kill_output(monkeypatch):
 
 def test_autonomous_completion_redacts_real_command_and_output_secrets(monkeypatch):
     import agent.redact as redact_module
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     secret = "abc123randomopaquetokenvalue999"
     registry = ProcessRegistry()
@@ -347,7 +350,7 @@ def test_autonomous_completion_redacts_real_command_and_output_secrets(monkeypat
 
 def test_concurrent_process_watchers_coalesce_one_session_completion_turn(monkeypatch):
     """Concurrent terminal watchers for one session must re-enter the agent once."""
-    import tools.process_registry as pr_module
+    import terminal_backends.process_registry as pr_module
 
     registry = ProcessRegistry()
     watchers = []
@@ -824,7 +827,7 @@ def test_same_tick_async_batch_coalesces_into_one_turn_and_acks_all_rows(
     All three durable delegation rows must be honestly acknowledged only
     after the single consolidated injection was accepted by the adapter.
     """
-    from tools import async_delegation
+    from agent.subagents import background as async_delegation
 
     isolated = queue.Queue()
     monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
@@ -902,7 +905,7 @@ def test_failed_coalesced_async_batch_releases_claims_and_retries(
     monkeypatch, isolated_registry,
 ):
     """A rejected consolidated injection leaves every durable row pending."""
-    from tools import async_delegation
+    from agent.subagents import background as async_delegation
 
     isolated = queue.Queue()
     monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
@@ -932,7 +935,7 @@ def test_sibling_claimed_by_other_consumer_is_not_double_delivered(
     monkeypatch, isolated_registry,
 ):
     """A sibling owned elsewhere is excluded from the consolidated turn."""
-    from tools import async_delegation
+    from agent.subagents import background as async_delegation
 
     isolated = queue.Queue()
     monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
@@ -963,8 +966,9 @@ def test_sibling_claimed_by_other_consumer_is_not_double_delivered(
 @pytest.mark.parametrize("batch_size", [1, 2])
 def test_unavailable_delivery_preserves_budget_across_restarts(tmp_path, unavailable, batch_size):
     """Unavailable owners/transports cannot consume any sibling's durable attempts."""
-    from hermes_state import SessionDB
-    from tools import async_delegation
+    from tests.fixtures.storage_read import transcript_rows
+    from tests.fixtures.storage_seed import seed_session
+    from agent.subagents import background as async_delegation
 
     events = [_async_event(f"deleg_unavailable_{i}") for i in range(batch_size)]
     raw = unavailable in {"raw_adapter", "api_db"}
@@ -976,7 +980,7 @@ def test_unavailable_delivery_preserves_budget_across_restarts(tmp_path, unavail
         _persist_pending_completion(event)
 
     adapter = SimpleNamespace(handle_message=AdmittingHandler())
-    api = SimpleNamespace(supports_async_delivery=False, _ensure_session_db=lambda: None)
+    api = SimpleNamespace(supports_async_delivery=False, _ensure_store=lambda: None)
     for _restart in range(3):
         runner = _runner(adapter)
         runner.adapters = {Platform.API_SERVER: api} if unavailable == "api_db" else {}
@@ -987,28 +991,31 @@ def test_unavailable_delivery_preserves_budget_across_restarts(tmp_path, unavail
             row = async_delegation.get_durable_delegation(event["delegation_id"])
             assert (row["delivery_state"], row["delivery_attempts"]) == ("pending", 0)
 
+    from persistence_assembly import open_persistence, profile_scope
     runner = _runner(adapter)
-    db = SessionDB(tmp_path / "owner.db")
+    store = open_persistence(profile_scope(home=tmp_path / "owner"))
     try:
         if raw:
-            db.create_session("opaque-client-session", "api_server")
-            api._ensure_session_db = lambda: db
+            seed_session(store, "opaque-client-session", "api_server")
+            api._ensure_store, api._store_beside = (lambda: store), (lambda _db: store)
             runner.adapters = {Platform.API_SERVER: api}
         if unavailable == "owner_db":
-            runner._session_db = SimpleNamespace(get_session=AsyncMock(return_value={"ended_at": None}))
+            live = SimpleNamespace(ended_at=None, end_reason=None, source=None, created_source=None, model_config={})
+            runner.session_store.persistence = SimpleNamespace(
+                aio=SimpleNamespace(sessions=SimpleNamespace(get=AsyncMock(return_value=live))))
         assert asyncio.run(runner._deliver_async_delegation_group(events)) is True
         for event in events:
             row = async_delegation.get_durable_delegation(event["delegation_id"])
             assert (row["delivery_state"], row["delivery_attempts"]) == ("delivered", 1)
         if raw:
-            rows = db.get_messages("opaque-client-session")
+            rows = transcript_rows(store, "opaque-client-session")
             assert len(rows) == 1
             assert rows[0]["display_kind"] == "async_delegation_complete"
             adapter.handle_message.assert_not_awaited()
         else:
             adapter.handle_message.assert_awaited_once()
     finally:
-        db.close()
+        store.close()
 
 
 @pytest.mark.parametrize("available", [False, True])
@@ -1072,7 +1079,7 @@ def test_slow_ledger_transaction_does_not_block_the_event_loop(monkeypatch, isol
 
     from hermes_cli import sqlite_util
     from tests.loop_progress import LoopProgressProbe
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     events = [_distinct_async_event(f"deleg_slow_{i}") for i in range(2)]
     for event in events:
@@ -1113,7 +1120,7 @@ def test_cancelled_claim_refunds_during_executor_shutdown(monkeypatch, siblings)
     import threading
 
     from gateway.run_notifications_ledger import claim_off_loop, claim_siblings_off_loop
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     events = [_distinct_async_event(f"deleg_shutdown_{i}") for i in range(2 if siblings else 1)]
     for event in events:
@@ -1169,7 +1176,7 @@ def test_cancelled_finished_claim_refunds_after_executor_shutdown(monkeypatch):
     import threading
 
     from gateway.run_notifications_ledger import claim_off_loop
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     event = _distinct_async_event("deleg_finished_shutdown")
     _persist_pending_completion(event)
@@ -1219,7 +1226,7 @@ def test_cancelled_sibling_claim_releases_its_lease(monkeypatch, isolated_regist
     cancelled (shutdown): the row stays immediately claimable instead of waiting out the lease."""
     import threading
 
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     events = [_distinct_async_event(f"deleg_cancel_{i}") for i in range(2)]
     for event in events:
@@ -1257,7 +1264,7 @@ def test_cancelled_primary_claim_is_refunded_not_released(monkeypatch, isolated_
     exactly once; releasing it as a failed delivery would spend the budget on every restart."""
     import threading
 
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     event = _distinct_async_event("deleg_cancel_primary")
     _persist_pending_completion(event)
@@ -1353,7 +1360,7 @@ def test_gateway_main_path_acknowledges_exact_outbox_event_and_restart_does_not_
     monkeypatch, isolated_registry, event_kind,
 ):
     """Gateway admission settles the outbox event, not the delegation lifecycle row."""
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     event = _async_event(f"deleg_outbox_{event_kind}")
     if event_kind == "task_failure":
@@ -1471,7 +1478,7 @@ def test_unresolvable_async_event_is_consumed_once_and_dropped(
     with caplog.at_level("WARNING", logger="gateway.run"):
         asyncio.run(runner._async_delegation_watcher(interval=0))
 
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     adapter.handle_message.assert_not_awaited()
     assert isolated.empty()
@@ -1486,7 +1493,7 @@ def test_unresolvable_async_drop_settles_off_the_event_loop(
     """The terminal drop settle writes state.db, so it must run in a worker thread."""
     import threading
 
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     isolated = queue.Queue()
     monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
@@ -1533,7 +1540,7 @@ def test_resolvable_async_event_without_adapter_remains_retryable(
 
     asyncio.run(runner._async_delegation_watcher(interval=0))
 
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     assert not isolated.empty()
     row = async_delegation.get_durable_delegation("deleg_transient_route")
@@ -1550,7 +1557,7 @@ def test_raw_api_session_async_event_routes_to_api_dispatcher(
     event.pop("origin_profile", None)
     isolated.put(event)
 
-    api_adapter = SimpleNamespace(handle_message=AdmittingHandler(), _ensure_session_db=lambda: object())
+    api_adapter = SimpleNamespace(handle_message=AdmittingHandler(), _ensure_store=lambda: object())
     runner = _runner(api_adapter)
     runner.adapters = {Platform.API_SERVER: api_adapter}
     runner._self_post_api_server = AsyncMock(return_value=True)
@@ -1595,7 +1602,7 @@ def test_routed_async_event_with_unresolved_source_remains_retryable(
 
     asyncio.run(runner._async_delegation_watcher(interval=0))
 
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     adapter.handle_message.assert_not_awaited()
     assert [isolated.get_nowait()["delegation_id"]] == ["deleg_unresolved_source"]
@@ -1608,7 +1615,7 @@ def test_routed_async_event_with_unresolved_source_remains_retryable(
 @pytest.mark.parametrize("event_kind", ["lifecycle", "task_failure", "terminal_fallback"])
 async def test_terminal_drop_sql_failure_retries_exact_event(monkeypatch, isolated_registry, route, event_kind):
     """A real SQL rejection is not a terminal receipt, and must preserve the queue copy."""
-    from tools import async_delegation as ad
+    import agent.subagents.background as ad
 
     evt = _async_event("drop_sql_failure")
     if route == "route-free":
@@ -1631,7 +1638,8 @@ async def test_terminal_drop_sql_failure_retries_exact_event(monkeypatch, isolat
     adapter = SimpleNamespace(handle_message=AdmittingHandler())
     runner = _runner(adapter)
     if route == "closed-parent":
-        runner._session_db = SimpleNamespace(get_session=AsyncMock(return_value=None))
+        runner.session_store.persistence = SimpleNamespace(
+            aio=SimpleNamespace(sessions=SimpleNamespace(get=AsyncMock(return_value=None))))
     isolated_registry.completion_queue.put(evt)
     _stop_after_sleeps(monkeypatch, runner, count=2, minutes_apart=True)
     await runner._async_delegation_watcher(interval=0)
@@ -1656,7 +1664,7 @@ async def test_terminal_drop_sql_failure_retries_exact_event(monkeypatch, isolat
 @pytest.mark.parametrize("failure", ["drop-sql", "claim-sql"])
 async def test_mixed_group_retains_only_unsettled_real_delivery(monkeypatch, isolated_registry, failure):
     """Settled siblings leave the mutable retry group even when another drop cannot finish."""
-    from tools import async_delegation as ad
+    import agent.subagents.background as ad
 
     unsettled, delivered, settled = [_async_event(name) for name in ("unsettled", "delivered", "settled")]
     unsettled["session_key"] = settled["session_key"] = ""
@@ -1690,7 +1698,7 @@ async def test_mixed_group_retains_only_unsettled_real_delivery(monkeypatch, iso
     ("platform", "telegram"), ("chat_id", "123"), ("user_id", "456"),
 ])
 def test_partial_route_hints_are_not_terminal(monkeypatch, isolated_registry, field, value):
-    from tools import async_delegation as ad
+    import agent.subagents.background as ad
 
     evt = _async_event("partial_route")
     evt["session_key"] = ""
@@ -1706,7 +1714,7 @@ def test_partial_route_hints_are_not_terminal(monkeypatch, isolated_registry, fi
 
 
 def test_route_free_outbox_siblings_drop_exact_rows_without_restart_replay(monkeypatch, isolated_registry):
-    from tools import async_delegation as ad
+    import agent.subagents.background as ad
 
     lifecycle = _async_event("route_free_outbox")
     lifecycle["session_key"] = ""
@@ -1783,7 +1791,7 @@ async def test_failed_batch_injection_still_releases_delivered_sibling_claims(is
 def test_sibling_claim_failure_refunds_prior_partial_claims(monkeypatch):
     """A later claim error must not strand claims already taken in the same worker hop."""
     from gateway import run_notifications_ledger as ledger
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     events = [_async_event("deleg_partial_0"), _async_event("deleg_partial_1")]
     refunded = []
@@ -1814,7 +1822,7 @@ def test_sibling_claim_failure_refunds_prior_partial_claims(monkeypatch):
 
 def test_cancelled_primary_delivery_refunds_all_claimed_batch_rows(monkeypatch, isolated_registry):
     """Cancellation after sibling and primary claims are held refunds every row without spending attempts."""
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     events = [_distinct_async_event(f"deleg_cancel_batch_{i}") for i in range(2)]
     for event in events:
@@ -1852,7 +1860,7 @@ def test_cancelled_primary_delivery_refunds_all_claimed_batch_rows(monkeypatch, 
 
 def test_lost_primary_claim_refunds_requeued_batch_siblings(monkeypatch, isolated_registry):
     """Ledger-backed: siblings requeued because the primary lost its claim keep their attempts."""
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     events = [_distinct_async_event(f"deleg_lost_primary_{i}") for i in range(2)]
     for event in events:
@@ -1880,7 +1888,7 @@ def test_unadmitted_delivery_unpublishes_its_admission_claim(monkeypatch, isolat
     transport failure, cancellation mid-injection) must still forget them once its refund settles,
     or a later owner retry could reopen a row this delivery no longer holds."""
     from gateway.wake import WakeNotAccepted
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
 
     event = _distinct_async_event(f"deleg_unpublish_{outcome}")
     _persist_pending_completion(event)

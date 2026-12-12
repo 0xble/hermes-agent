@@ -68,7 +68,7 @@ def test_install_and_uninstall_are_seen_without_waiting(roots):
     assert locate_skill("alpha", None, rs)[2] is None
 
 
-def test_clear_skills_cache_drops_the_index_and_ttl_bounds_in_place_edits(roots, monkeypatch):
+def test_clear_skills_cache_drops_the_index_and_in_place_edits_are_seen(roots, monkeypatch):
     root, rs = roots
     d = _skill(root, "cat/alpha")
     assert locate_skill("alpha", None, rs)[2] is not None
@@ -79,14 +79,18 @@ def test_clear_skills_cache_drops_the_index_and_ttl_bounds_in_place_edits(roots,
     assert not st._SKILL_LOCATION_CACHE
     assert locate_skill("renamed", None, rs)[2] == d / "SKILL.md"
 
+    # The signature keys on SKILL.md's (mtime_ns, size, ino, ctime_ns), so an in-place edit
+    # invalidates the index on the next lookup rather than waiting out the TTL (#163930, #165447).
     clock = {"now": 1000.0}
     monkeypatch.setattr(st.time, "monotonic", lambda: clock["now"])
     st.clear_skills_cache()
     assert locate_skill("renamed", None, rs)[2] is not None
     (d / "SKILL.md").write_text("---\nname: again\n---\n", encoding="utf-8")
-    assert locate_skill("again", None, rs)[2] is None
+    assert locate_skill("again", None, rs)[2] == d / "SKILL.md"
+    assert locate_skill("renamed", None, rs)[2] is None
+    # An unchanged tree past its TTL is served stale while a background refresh runs.
     clock["now"] += st._SKILLS_CACHE_TTL_SECONDS + 1
-    locate_skill("again", None, rs)  # expired: served stale while a background refresh runs
+    locate_skill("again", None, rs)
     for _ in range(100):
         if not st._SKILL_LOCATION_LOCK.locked():
             break

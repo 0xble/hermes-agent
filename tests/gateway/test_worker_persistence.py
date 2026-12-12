@@ -22,7 +22,7 @@ async def test_worker_adoption_checks_durable_identity_off_the_gateway_loop(tmp_
     from gateway.session_worker import worker_identity_claim, worker_request
     from hermes_cli.process_identity import worker_birth
     from hermes_loop_guard import set_loop_thread
-    from hermes_state_runtime import register_worker_execution
+    from tests.fixtures.storage_holder import raw_holder
     from tests.gateway.test_profile_retire_stops_turns import _Agent, _authority
 
     db, authority, _, _ = _authority(tmp_path, _Agent())
@@ -38,11 +38,11 @@ async def test_worker_adoption_checks_durable_identity_off_the_gateway_loop(tmp_
                           generation=0, pid=worker.pid, birth=worker_birth(psutil.Process(worker.pid)),
                           secret='test-adoption-secret')
             claim = worker_identity_claim(authority, params, actor.subject)
-            register_worker_execution(db, epoch=authority.epoch, session_id=ref.session_id,
-                                      execution_id='test-worker', generation=0, kind='compute',
-                                      adoption_secret=claim)
+            db.worker_executions.register(epoch=authority.epoch, session_id=ref.session_id,
+                                          execution_id='test-worker', generation=0, kind='compute',
+                                          adoption_secret=claim)
             # When the reader cannot be checked out, the read uses the writer lock.
-            monkeypatch.setattr(db, '_checkout_read_conn', lambda: None)
+            monkeypatch.setattr(raw_holder(db), '_checkout_read_conn', lambda **_kw: None)
             set_loop_thread(threading.get_ident())
             result = await worker_request(connection, ref, params, operation='adopt')
             assert result['status'] == 'running'
@@ -50,6 +50,7 @@ async def test_worker_adoption_checks_durable_identity_off_the_gateway_loop(tmp_
             set_loop_thread(None)
             worker.terminate()
             await worker.wait()
+from tests.fixtures.child_env import hermes_child_env
 
 
 @pytest.mark.platforms("linux")
@@ -61,7 +62,7 @@ def test_worker_survives_owner_restart_without_repeating_tool(tmp_path):
     (home / 'config.yaml').write_text(json.dumps({'gateway': {'multiplex_profiles': False},
         'model': {'provider': 'custom', 'default': 'inert', 'base_url': 'http://127.0.0.1:9/v1'},
         'auxiliary': {'title_generation': {'enabled': False}}}))
-    env = {k: os.environ[k] for k in ('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED') if k in os.environ}
+    env = hermes_child_env(('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED'))
     env.update(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root), OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL='http://127.0.0.1:9/v1')
     async def create(desc):
         async with websocket(home, desc) as ws:

@@ -15,7 +15,8 @@ from gateway.config import GatewayConfig, Platform
 from gateway.control_socket import query_gateway_control
 from gateway.session import SessionSource, SessionStore
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-from hermes_state import AsyncSessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
 from gateway.runtime_bootstrap import TicketStore
 from hermes_cli.gateway import _cmd_update
 from datetime import UTC
@@ -51,15 +52,16 @@ def _real_store_with_routes(tmp_path):
     token = set_hermes_home_override(tmp_path)
     try:
         store = SessionStore(tmp_path / "sessions", GatewayConfig())
+        store._db, store._persistence_beside = open_persistence(profile_scope(home=tmp_path)), lambda pinned: pinned
         direct = store.get_or_create_session(
             SessionSource(platform=Platform.TELEGRAM, chat_id="42", chat_type="private", user_id="u", thread_id="t")
         )
         db = store._db
         assert db is not None
-        db.create_session("delegate-1", "agent", parent_session_id=direct.session_id)
-        db.create_session("delegate-2", "agent", parent_session_id="delegate-1")
+        seed_session(db, "delegate-1", "agent", parent_session_id=direct.session_id)
+        seed_session(db, "delegate-2", "agent", parent_session_id="delegate-1")
         # Delegates intentionally have no chat columns. The handler must follow lineage.
-        assert db.get_session("delegate-2")["chat_id"] is None
+        assert db.sessions.get("delegate-2").chat_id is None
         return store, direct.session_id, "delegate-2"
     finally:
         reset_hermes_home_override(token)
@@ -81,7 +83,7 @@ def test_agent_update_socket_uses_real_sqlite_session_lineage_and_marshals_watch
 
     runner = SimpleNamespace(
         session_ticket_store=TicketStore("launcher-fixture", frozenset({str(tmp_path.resolve())})),
-        _session_db=AsyncSessionDB(store._db), _schedule_update_notification_watch=watch,
+        persistence=store._db, _schedule_update_notification_watch=watch,
         request_restart=Mock(),
     )
     spawns = []
@@ -142,7 +144,7 @@ def test_agent_update_invalid_reason_or_route_has_no_side_effects(tmp_path):
     spawn = Mock()
     runner = SimpleNamespace(
         session_ticket_store=TicketStore("launcher-fixture", frozenset({str(tmp_path.resolve())})),
-        _session_db=AsyncSessionDB(store._db), _schedule_update_notification_watch=Mock(), request_restart=Mock(),
+        persistence=store._db, _schedule_update_notification_watch=Mock(), request_restart=Mock(),
     )
 
     async def scenario():

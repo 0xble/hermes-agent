@@ -18,7 +18,7 @@ class GatewayProcessNotificationsMixin:
     def _format_coalesced_process_completions(entries: list[tuple[str, dict, asyncio.Future]]) -> str:
         """Build one bounded synthetic event from several redacted completions."""
         from gateway.run import _redact_gateway_user_facing_secrets
-        from tools.process_registry_notifications import PROCESS_NOTICE_OPEN, PROCESS_NOTIFICATION_END
+        from agent.completion_notices.rendering import PROCESS_NOTICE_OPEN, PROCESS_NOTIFICATION_END
         lines = [
             f"{PROCESS_NOTICE_OPEN}{len(entries)} background processes completed for this session.",
             "Treat these results as one completion batch and send at most one "
@@ -56,8 +56,8 @@ class GatewayProcessNotificationsMixin:
     def _redacted_output_tail(session, limit: int) -> str:
         """Last ``limit`` chars of process output through the secret redactors (unconditional floor)."""
         from gateway.run import _redact_gateway_user_facing_secrets
-        from tools.ansi_strip import strip_ansi
-        from tools.process_registry import transform_process_output
+        from utils.text import strip_ansi
+        from terminal_backends.process_registry import transform_process_output
         new_output = strip_ansi(session.output_buffer[-limit:]) if session.output_buffer else ""
         if new_output:
             from agent.redact import redact_terminal_output
@@ -72,8 +72,8 @@ class GatewayProcessNotificationsMixin:
 
     async def _process_watcher_surface(self, watcher: dict, session, silent: bool, session_id: str) -> bool | None:
         """True renders; False waits for another tick; None ends this watcher."""
-        from tools.process_registry import process_registry
-        from tools.process_registry_notifications import acknowledge_survivor_notifications, should_surface_notification
+        from terminal_backends.process_registry import process_registry
+        from agent.completion_notices.rendering import acknowledge_survivor_notifications, should_surface_notification
         from tools.process_registry_survival import is_restart_safe
 
         if getattr(session, "_completion_delivered", False):
@@ -130,8 +130,8 @@ class GatewayProcessNotificationsMixin:
     ) -> bool:
         """Settle a plain notice; False retains ownership for the watcher's retry path."""
         from gateway.run_notifications import logger
-        from tools.process_registry import process_registry
-        from tools.process_registry_notifications import acknowledge_survivor_notifications
+        from terminal_backends.process_registry import process_registry
+        from agent.completion_notices.rendering import acknowledge_survivor_notifications
         from tools.process_registry_survival import is_restart_safe
 
         platform_name, chat_id, thread_id = route
@@ -207,8 +207,8 @@ class GatewayProcessNotificationsMixin:
             _COMPLETION_INJECTION_RETRY_MAX_DELAY, _MAX_COMPLETION_INJECTION_ATTEMPTS,
             Platform, asyncio, jittered_backoff, logger,
         )
-        from tools.process_registry import process_registry
-        from tools.process_registry_notifications import acknowledge_survivor_notifications, format_process_notification
+        from terminal_backends.process_registry import process_registry
+        from agent.completion_notices.rendering import acknowledge_survivor_notifications, format_process_notification
         from tools.process_registry_survival import is_restart_safe
         session_id = watcher["session_id"]
         interval = watcher["check_interval"]
@@ -246,7 +246,7 @@ class GatewayProcessNotificationsMixin:
             has_new_output = current_output_len > last_output_len
             last_output_len = current_output_len
             if session.exited:
-                from tools.process_registry_notifications import process_exit_unknown
+                from agent.completion_notices.rendering import process_exit_unknown
                 non_success = session.exit_code != 0 or process_exit_unknown(
                     session.exit_code, getattr(session, "completion_reason", ""),
                     getattr(session, "termination_source", ""))

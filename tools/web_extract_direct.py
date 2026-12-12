@@ -10,7 +10,7 @@ from typing import Any, Optional
 from urllib.parse import unquote, urljoin, urlsplit
 
 from tools import website_policy
-from tools.url_safety import async_is_safe_url, create_ssrf_safe_async_client
+from utils.url_safety import async_is_safe_url, create_ssrf_safe_async_client
 
 _MAX_BYTES = 5 * 1024 * 1024
 _TIMEOUT_SECONDS = 15

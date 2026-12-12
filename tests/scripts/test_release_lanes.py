@@ -4,15 +4,20 @@ import pytest
 from scripts.releases import lanes as lane_set
 
 
-def test_the_default_builds_everything_but_termux():
-    assert lane_set.DEFAULT == set(lane_set.NAMES) - {"termux"}
+def test_the_default_builds_everything_but_termux_and_diagnostic_linux():
+    assert lane_set.DEFAULT == set(lane_set.NAMES) - {"termux", "linux"}
     assert lane_set.select() == lane_set.DEFAULT
+    assert "linux" in lane_set.CANARY
+    assert "termux" not in lane_set.CANARY
+    assert "termux" in lane_set.select(policy="canary", with_=["termux"])
+    assert not lane_set.has_bundles(["linux"])
+    assert lane_set.DIAGNOSTIC_CALLS.isdisjoint(lane_set.CANDIDATE_CALLS)
 
 
 @pytest.mark.parametrize("kwargs,expected", [
     # The request that motivated lanes: only the Windows bundles and the image, no tests.
     ({"only": ["windows", "docker"]}, {"windows", "docker"}),
-    ({"with_": ["termux"]}, set(lane_set.NAMES)),
+    ({"with_": ["termux", "linux"]}, set(lane_set.NAMES)),
     ({"without": ["macos-arm64", "upgrade"]}, set(lane_set.DEFAULT) - {"macos-arm64", "upgrade"}),
     ({"only": ["windows"], "with_": ["smoke"], "without": ["windows"]}, {"smoke"}),
     ({"only": []}, set()),
@@ -29,6 +34,22 @@ def test_select_refuses_unknown_and_contradictory_lanes():
         lane_set.select(with_=["macos-intel"])
     with pytest.raises(ValueError, match="both name ci"):
         lane_set.select(with_=["ci"], without=["ci"])
+
+
+def test_commit_policy_admits_only_bundle_and_smoke_lanes():
+    assert lane_set.COMMIT == frozenset({"windows", "macos-arm64", "smoke"})
+    for forbidden in set(lane_set.NAMES) - {"windows", "macos-arm64", "smoke", "termux"}:
+        assert forbidden in lane_set.POLICY_REFUSED["commit"]
+        with pytest.raises(ValueError, match="commit"):
+            lane_set.select(with_=[forbidden], policy="commit")
+
+    with_termux = lane_set.select(with_=["termux"], policy="commit")
+    assert with_termux == frozenset({"windows", "macos-arm64", "smoke", "termux"})
+    runs = lane_set.jobs_to_run(with_termux, "commit")
+    assert {job for job, active in runs.items() if active} == {
+        "candidates-darwin-arm64", "candidates-win32-arm64", "candidates-win32-x64",
+        "candidates-win32-bundle", "candidates-termux", "candidate-manifest", "publish-commit",
+    }
 
 
 def test_options_flatten_repeats_and_commas():

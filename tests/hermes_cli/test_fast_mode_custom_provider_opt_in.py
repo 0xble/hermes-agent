@@ -11,7 +11,7 @@ import hermes_yaml as yaml
 
 from agent.anthropic_adapter import build_anthropic_kwargs
 from hermes_cli.models import fast_mode_route_ignored, resolve_fast_mode_overrides
-from tools.delegate_tool_config import _resolve_child_request_overrides
+from agent.subagents.config import _resolve_child_request_overrides
 
 PROXY = "http://127.0.0.1:8317/v1"
 CODEX_MODEL = "gpt-6-sol"
@@ -108,7 +108,7 @@ def test_unconfigured_custom_url_and_other_resellers_stay_closed():
 def test_delegated_child_on_an_opted_in_proxy_inherits_priority(monkeypatch):
     from types import SimpleNamespace
 
-    import tools.delegate_tool_config as cfg
+    import agent.subagents.config as cfg
 
     _write_providers(codex_fast=True, claude_fast=None)
     monkeypatch.setattr(cfg, "_inherit_service_tier", lambda: True)

@@ -46,8 +46,8 @@ Known gap: config rows are never deleted. They grow by one row per distinct froz
 config, about 50 KB each, which tracks config edits rather than session volume: about
 1 MB a day at the November 2026 rate.
 
-Contract tests: `tests/hermes_state/test_local_policy_config_dedupe.py` (encoder and decoder) and
-  `tests/hermes_state/test_local_receipt_writer_dedupe.py` (every writer stores the shared form).
+Contract tests: `tests/persistence_sqlite/core/test_local_policy_config_dedupe.py` (encoder and decoder) and
+  `tests/persistence_sqlite/core/test_local_receipt_writer_dedupe.py` (every writer stores the shared form).
 
 Retirement: remove when upstream stores frozen session config without a full copy
 per receipt.

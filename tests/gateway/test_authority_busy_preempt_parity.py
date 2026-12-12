@@ -9,7 +9,7 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session_authority import SessionAuthority
 from tests.fakes.runtime_owner import initialize_session_authority
-from hermes_state_runtime import list_session_admissions
+from gateway.session_authority import admission_row
 
 CHAT = '15551234567@s.whatsapp.net'
 
@@ -58,7 +58,7 @@ async def _setup(tmp_path, monkeypatch, mode, *, run_drain=False):
 
 def _admitted(authority):
     return [row for sid in authority.sessions
-            for row in list_session_admissions(authority.db, session_id=sid, pending_only=False)]
+            for row in map(admission_row, authority.persistence.admissions.list(session_id=sid, pending_only=False))]
 
 
 @pytest.mark.asyncio
@@ -84,7 +84,7 @@ async def test_busy_voice_note_steers_with_transcript_folds_and_acks(tmp_path, m
         assert sent, 'no busy ack'
         assert _admitted(authority) == []  # steered text is inside the run, never replayed
     finally:
-        authority.db.close()
+        runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -106,7 +106,7 @@ async def test_busy_voice_note_interrupts_at_once_in_interrupt_mode(tmp_path, mo
         assert agent.interrupts == [((f'[User sent audio: {voice}]',), {})], agent.interrupts
         assert sent, 'no busy ack'
     finally:
-        authority.db.close()
+        runner.session_store.close_all_db_handles()
 
 
 def _goal_turn(runner, source, turn, agent):
@@ -177,7 +177,7 @@ async def _queued_behind(tmp_path, monkeypatch, opener, message_id, *, publish_p
         task.cancel()
         return _admitted(authority), agent.steers, agent.interrupts, sent
     finally:
-        authority.db.close()
+        runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -296,7 +296,7 @@ async def test_agent_origin_text_behind_machine_turn_does_not_preempt(tmp_path, 
         assert not await runner._hm_busy_preempt(event, source, runner._session_key_for_source(source))
         assert agent.interrupts == []
     finally:
-        authority.db.close()
+        runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -312,7 +312,7 @@ async def test_relay_event_behind_machine_turn_does_not_preempt(tmp_path, monkey
         assert not await runner._hm_busy_preempt(event, source, runner._session_key_for_source(source))
         assert agent.interrupts == []
     finally:
-        authority.db.close()
+        runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio
@@ -388,7 +388,7 @@ async def test_webhook_media_behind_machine_turn_never_preempts(tmp_path, monkey
         assert agent.interrupts == [] and agent.steers == []
         assert not any('Interrupting' in str(x) for x in sent), sent
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -410,7 +410,7 @@ async def test_notification_media_behind_machine_turn_never_preempts(tmp_path, m
         assert agent.interrupts == [] and agent.steers == []
         assert not any('Interrupting' in str(x) for x in sent), sent
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -432,7 +432,7 @@ async def test_upstream_relay_media_behind_machine_turn_never_preempts(tmp_path,
         assert agent.interrupts == [] and agent.steers == []
         assert not any('Interrupting' in str(x) for x in sent), sent
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -496,7 +496,7 @@ async def test_machine_origin_attachment_behind_machine_turn_never_preempts(tmp_
         assert agent.interrupts == [] and agent.steers == []
         assert not any('Interrupting' in str(x) for x in sent), sent
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -533,7 +533,7 @@ async def test_queued_voice_note_behind_machine_turn_is_transcribed_once_after_d
         calls.append(path)
         return {'success': True, 'transcript': 'queued words', 'provider': 'fake'}
 
-    monkeypatch.setattr('tools.transcription_tools.transcribe_audio', transcribe_audio)
+    monkeypatch.setattr('speech.transcription.transcriber.transcribe_audio', transcribe_audio)
     _HANDED_OFF.clear()
     runner, authority, source, agent, sent, turn = await _setup(
         tmp_path, monkeypatch, 'queue', run_drain=True,
@@ -579,7 +579,7 @@ async def test_queued_voice_note_behind_machine_turn_is_transcribed_once_after_d
         release_preparation.set()
         if task is not None and not task.done():
             task.cancel()
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -642,7 +642,7 @@ async def test_steer_mode_redirects_a_live_machine_turn_at_once(tmp_path, monkey
             assert agent.redirects == [] and len(agent.steers) == 1, (agent.redirects, agent.steers)
         assert _admitted(authority) == []  # inside the run, never replayed as its own turn
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -814,7 +814,7 @@ async def test_preemption_after_the_machine_agent_finished_does_not_interrupt_th
         assert finished._interrupt_requested is False
         assert finished.run_first_iteration() is True and finished.api_calls == 1
     finally:
-        authority.db.close()
+        runner.session_store.close_all_db_handles()
 
 
 @pytest.mark.asyncio

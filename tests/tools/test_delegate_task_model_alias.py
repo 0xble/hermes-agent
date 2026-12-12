@@ -10,8 +10,8 @@ from unittest.mock import patch
 import pytest
 
 from agent.delegation_provider import DelegationProvider
-from tools import delegate_tool_routes as routes
-from tools.delegate_tool_config import _child_reasoning
+import agent.subagents.routes as routes
+from agent.subagents.config import _child_reasoning
 
 ALIASES = {
     "fable": {"model": "claude-fable-5-2", "provider": "custom:claude-proxy",
@@ -39,7 +39,7 @@ def cfg(monkeypatch):
     config = {"model_aliases": json.loads(json.dumps(ALIASES))}
     monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: config)
     monkeypatch.setattr(routes, "_active_provider", lambda _cfg: _Roles())
-    monkeypatch.setattr("tools.delegate_tool_routes._resolve_delegation_credentials",
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials",
                         lambda route, parent: {"model": route["model"], "provider": route["provider"],
                                                "base_url": None, "api_key": None, "api_mode": None,
                                                "request_overrides": {}})
@@ -51,7 +51,7 @@ def _parent():
 
 
 def _task_props():
-    from tools.delegate_tool import _build_dynamic_schema_overrides
+    from agent.subagents.spawn import _build_dynamic_schema_overrides
     return _build_dynamic_schema_overrides()["parameters"]["properties"]["tasks"]["items"]["properties"]
 
 
@@ -152,14 +152,14 @@ def test_keyed_alias_without_a_url_keeps_its_own_key(cfg, monkeypatch):
     inherited one, through to the runtime provider resolver."""
     cfg["model_aliases"]["keyed"] = {"model": "m-k", "provider": "openrouter", "api_key": "alias-key"}
     seen = []
-    monkeypatch.setattr("tools.delegate_tool_routes._resolve_delegation_credentials",
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials",
                         lambda route, parent: seen.append(dict(route)) or {"model": route["model"],
                                                                             "provider": route["provider"]})
     (route,), err = routes.resolve_task_routes([{"goal": "g", "model": "keyed"}], {}, _parent())
     assert err is None and route.error is None
     assert (seen[0]["provider"], seen[0]["api_key"]) == ("openrouter", "alias-key") and "base_url" not in seen[0]
 
-    from tools import delegate_tool_config
+    import agent.subagents.config as delegate_tool_config
     calls = []
     monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider",
                         lambda **kw: calls.append(kw) or {"api_key": kw.get("explicit_api_key") or "env-key",
@@ -174,7 +174,7 @@ def test_endpoint_alias_without_a_key_cannot_inherit_parent_key(cfg, monkeypatch
     cfg["model_aliases"]["remote"] = {"model": "m-remote", "provider": "custom:remote",
                                          "base_url": "https://remote.example/v1"}
     captured = []
-    monkeypatch.setattr("tools.delegate_tool_routes._resolve_delegation_credentials",
+    monkeypatch.setattr("agent.subagents.routes._resolve_delegation_credentials",
                         lambda route, parent: captured.append(dict(route)) or {
                             "model": route["model"], "provider": route["provider"], "base_url": route["base_url"],
                             "api_key": None, "api_mode": "chat_completions", "request_overrides": {},
@@ -183,11 +183,11 @@ def test_endpoint_alias_without_a_key_cannot_inherit_parent_key(cfg, monkeypatch
     (route,), err = routes.resolve_task_routes([{"goal": "g", "model": "remote"}], {}, _parent())
     assert err is None and route.error is None
     assert captured[0]["_no_parent_api_key"] is True
-    from tools.delegate_tool import _credential_overrides
+    from agent.subagents.spawn import _credential_overrides
     overrides = _credential_overrides(route.creds, route.routing_cfg)
     assert overrides["prevent_parent_api_key"] is True
 
-    from tools.delegate_tool_config import _resolve_child_runtime
+    from agent.subagents.config import _resolve_child_runtime
     parent = SimpleNamespace(model="parent", provider="custom:parent", base_url="https://parent.example/v1",
                              api_mode="chat_completions", api_key="parent-secret", acp_command=None,
                              acp_args=[], reasoning_config={"enabled": True, "effort": "medium"},
@@ -225,16 +225,16 @@ def test_real_spawn_hands_the_child_the_alias_model_and_effort(cfg):
 
     parent = SimpleNamespace(reasoning_config={"enabled": True, "effort": "high"}, reasoning_override=None)
     with (
-        patch("tools.delegate_tool._load_config", return_value={}),
-        patch("tools.delegate_tool._build_child_preserving_parent_tools",
+        patch("agent.subagents.spawn._load_config", return_value={}),
+        patch("agent.subagents.spawn._build_child_preserving_parent_tools",
               side_effect=lambda **kw: construct(model=kw["model"], provider=kw["override_provider"],
                                                  reasoning_config=_child_reasoning(
                                                      parent, kw["reasoning_cfg"], kw["override_reasoning_effort"]))),
-        patch("tools.delegate_tool.pin_child_service_tier"),
-        patch("tools.delegate_tool._run_batch", side_effect=lambda batch, background: json.dumps({"ok": True})),
-        patch("tools.delegate_tool._oneshot_spawn_budget", return_value=None),
+        patch("agent.subagents.spawn.pin_child_service_tier"),
+        patch("agent.subagents.spawn._run_batch", side_effect=lambda batch, background: json.dumps({"ok": True})),
+        patch("agent.subagents.spawn._oneshot_spawn_budget", return_value=None),
     ):
-        from tools.delegate_tool import delegate_task
+        from agent.subagents.spawn import delegate_task
         out = json.loads(delegate_task(tasks=[{"goal": "write the thing", "model": "fable",
                                                "reasoning_effort": "low"}], parent_agent=parent))
     assert out == {"ok": True}

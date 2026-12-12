@@ -18,10 +18,17 @@ from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session_results import execution_result
 from hermes_cli import loops
-from hermes_state_runtime import list_session_admissions
 from tests.fakes.runtime_owner import initialize_session_authority
 from tests.waiting import async_wait_until
 
+
+
+def list_session_admissions(authority, *, session_id, pending_only=True):
+    """The session's admissions as row dicts, read through the authority's storage interface handle."""
+    from gateway.session_authority import admission_row
+    from gateway.session_persistence import authority_persistence
+    return [admission_row(row) for row in authority_persistence(authority).admissions.list(
+        session_id=session_id, pending_only=pending_only)]
 
 async def _native_discord(tmp_path, monkeypatch, instance_id):
     from plugins.platforms.discord.adapter import DiscordAdapter
@@ -44,7 +51,7 @@ async def _teardown(runner, adapter, authority):
         await asyncio.gather(*pending, return_exceptions=True)
     for task in list(adapter._background_tasks):
         task.cancel()
-    authority.db.close()
+    authority.runner.session_store.close_all_db_handles()
     runner.session_store.close_all_db_handles()
 
 
@@ -78,7 +85,7 @@ async def test_a_delivered_loop_tick_settles_despite_interference_during_its_jud
 
     def admissions():
         owner = runner.session_store.peek_session_id(key)
-        return list_session_admissions(authority.db, session_id=owner, pending_only=False) if owner else []
+        return list_session_admissions(authority, session_id=owner, pending_only=False) if owner else []
 
     try:
         await adapter.handle_message(MessageEvent(text='seed', source=source, message_id='seed'))

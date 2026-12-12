@@ -47,7 +47,7 @@ async def gateway(monkeypatch, tmp_path):
     from gateway.platforms.event import MessageEvent
     from gateway.run import GatewayRunner
     from gateway.session_results import execution_result
-    from hermes_state_runtime import list_session_admissions
+    from gateway.session_persistence import authority_persistence
     from plugins.platforms.telegram.adapter import TelegramAdapter
     from tests.fakes.runtime_owner import initialize_session_authority
 
@@ -83,8 +83,8 @@ async def gateway(monkeypatch, tmp_path):
     sid = runner.session_store.lookup_by_session_key(key).session_id
     owner = authority.logical_owner(sid)
     await async_wait_until(
-        lambda: any(r["status"] == "terminal" and r["outcome"] == "completed"
-                    for r in list_session_admissions(authority.db, session_id=owner, pending_only=False)),
+        lambda: any(r.status == "terminal" and r.outcome == "completed"
+                    for r in authority_persistence(authority).admissions.list(session_id=owner, pending_only=False)),
         timeout=10, what="the initial human turn")
     live = authority.sessions[owner]
     await async_wait_until(lambda: live.task is not None and live.task.done(),
@@ -92,9 +92,9 @@ async def gateway(monkeypatch, tmp_path):
     turns.clear()
 
     def rows(session_id):
-        return [r for r in list_session_admissions(authority.db, session_id=authority.logical_owner(session_id),
-                                                   pending_only=False)
-                if r["request_id"].startswith('["plugin"')]
+        return [r for r in authority_persistence(authority).admissions.list(
+                    session_id=authority.logical_owner(session_id), pending_only=False)
+                if r.request_id.startswith('["plugin"')]
 
     def plugin(name):
         ctx, manager = _load(tmp_path, name)

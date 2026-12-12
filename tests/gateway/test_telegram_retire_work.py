@@ -12,26 +12,26 @@ from gateway.session import SessionSource
 from gateway.platforms.base import SendResult
 from gateway import telegram_retire as retire
 from gateway import telegram_retire_work as work
-from hermes_state import AsyncSessionDB, SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
 
 
 @pytest.fixture
 def runtime(tmp_path, monkeypatch):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="101", thread_id="17", chat_type="dm", user_id="101")
-    db.create_session("old", source="telegram")
-    meta = AsyncSessionDB(db)
+    seed_session(db, "old", "telegram")
     adapter = SimpleNamespace(send=AsyncMock(return_value=SendResult(success=True, message_id="19",
                                                                     raw_response={"requested_thread_id": "17"})))
-    runner = SimpleNamespace(_session_db=meta, _session_key_for_source=lambda s: "old-key" if s.thread_id == "17" else "next-key",
+    runner = SimpleNamespace(persistence=db, _session_key_for_source=lambda s: "old-key" if s.thread_id == "17" else "next-key",
                              _delivery_adapter_for=lambda _: adapter,
                              session_store=SimpleNamespace(peek_session_id=lambda key: "old" if key == "old-key" else "next"))
     state = {"generation": "gen", "phase": "pending", "session_id": "old", "session_key": "old-key",
              "target": "", "handoffs": {}, "reason": "Current work is finished."}
     monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=()))
     from cron import jobs
-    import tools.async_delegation as delegation
-    from tools.process_registry import process_registry
+    import agent.subagents.background as delegation
+    from terminal_backends.process_registry import process_registry
     monkeypatch.setattr(jobs, "list_jobs", lambda **_: [])
     monkeypatch.setattr(delegation, "retirement_inventory", lambda *_: [])
     monkeypatch.setattr(process_registry, "list_sessions", lambda **_: [])
@@ -43,10 +43,10 @@ def runtime(tmp_path, monkeypatch):
 async def test_inventory_exact_routes_all_native_stores(runtime, monkeypatch):
     r = runtime
     from cron import jobs
-    import tools.async_delegation as delegation
-    from tools.process_registry import process_registry
-    r.db.set_meta("goal:old", json.dumps({"status": "active", "goal": "Maintain Service"}))
-    r.db.set_meta("loop:old", json.dumps({"status": "paused", "prompt": "Watch Service"}))
+    import agent.subagents.background as delegation
+    from terminal_backends.process_registry import process_registry
+    r.db.state_meta.set("goal:old", json.dumps({"status": "active", "goal": "Maintain Service"}))
+    r.db.state_meta.set("loop:old", json.dumps({"status": "paused", "prompt": "Watch Service"}))
     monkeypatch.setattr(jobs, "list_jobs", lambda **_: [
         {"id": "owned", "enabled": True, "deliver": "telegram:101:17"},
         {"id": "list", "enabled": False, "deliver": ["telegram:101:17", "telegram:101:19"]},
@@ -56,7 +56,7 @@ async def test_inventory_exact_routes_all_native_stores(runtime, monkeypatch):
     ])
     # Use the real registry filter: list_sessions(session_key=...) never returns
     # another topic, and its public records intentionally omit session_key.
-    from tools.process_registry import ProcessRegistry, ProcessSession
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
     registry = ProcessRegistry()
     registry._running = {
         "proc1": ProcessSession(id="proc1", command="build", owner_task_id="old", session_key="old-key"),
@@ -82,7 +82,7 @@ async def test_inventory_exact_routes_all_native_stores(runtime, monkeypatch):
     (b'{"error":{"message":"unavailable"}}', None, "unavailable"),
 ])
 async def test_cli_parses_raw_subprocess_json(runtime, monkeypatch, tmp_path, raw, expected, error):
-    from tools.environments import local
+    from terminal_backends import local
     r = runtime
     r.runner._resolve_profile_home_for_source = lambda _: tmp_path
     monkeypatch.setattr(local, "served_profile_child_env", lambda **_: {"HERMES_HOME": str(tmp_path)})
@@ -102,7 +102,7 @@ async def test_cli_parses_raw_subprocess_json(runtime, monkeypatch, tmp_path, ra
 
 @pytest.mark.asyncio
 async def test_done_goal_not_open_work(runtime):
-    runtime.db.set_meta("goal:old", json.dumps({"status": "done", "goal": "Finished"}))
+    runtime.db.state_meta.set("goal:old", json.dumps({"status": "done", "goal": "Finished"}))
     assert await work.inventory(runtime.runner, runtime.source, runtime.state) == []
 
 
@@ -154,7 +154,7 @@ async def test_obvious_owner_moves_and_unknown_owner_gets_one_internal_preparati
 @pytest.mark.parametrize("kind", ["process", "cron"])
 async def test_unchanged_live_work_does_not_repeat_preparation(runtime, monkeypatch, kind):
     from cron import jobs
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     r = runtime
     samples = iter(range(3))
@@ -408,7 +408,7 @@ async def test_receipt_accepts_actual_direct_relay_shape(runtime, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_cli_honors_a_longer_deadline_for_waiting_reads(runtime, monkeypatch, tmp_path):
-    from tools.environments import local
+    from terminal_backends import local
     r = runtime
     r.runner._resolve_profile_home_for_source = lambda _: tmp_path
     monkeypatch.setattr(local, "served_profile_child_env", lambda **_: {})
@@ -528,7 +528,7 @@ async def test_native_handoff_is_created_under_destination_not_reassigned_on_ret
 @pytest.fixture
 def accepted_handoff(runtime, monkeypatch):
     r = runtime
-    r.db.create_session("next", source="telegram")
+    seed_session(r.db, "next", "telegram")
     r.item = {"id": "cron:ideas", "kind": "cron", "title": "Mine ideas",
               "record": {"id": "ideas", "prompt": "Mine ideas", "schedule": "0 */6 * * *"}}
     r.dest = {"session_id": "next", "session_key": "next-key", "thread_id": "18"}
@@ -644,7 +644,7 @@ def test_handoff_key_is_bounded_stable_and_keeps_distinct_original_bindings():
 
 
 def test_live_process_transfer_updates_watcher_and_checkpoint(monkeypatch):
-    from tools.process_registry import ProcessRegistry, ProcessSession
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
     registry = ProcessRegistry()
     session = ProcessSession(id="proc-retire", command="build", task_id="session:old-key",
                              owner_task_id="old", session_key="old-key", parent_session_id="old")
@@ -665,8 +665,8 @@ def test_live_process_transfer_updates_watcher_and_checkpoint(monkeypatch):
 async def test_process_watcher_delivers_only_to_transferred_topic(monkeypatch):
     from contextlib import nullcontext
     from tests.gateway.restart_test_helpers import make_restart_runner
-    import tools.process_registry as registry_module
-    from tools.process_registry import ProcessRegistry, ProcessSession
+    import terminal_backends.process_registry as registry_module
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
     registry = ProcessRegistry()
     session = ProcessSession(
@@ -688,7 +688,7 @@ async def test_process_watcher_delivers_only_to_transferred_topic(monkeypatch):
     send = AsyncMock(return_value=True)
     monkeypatch.setattr(runner, "_send_watcher_message", send)
     monkeypatch.setattr("gateway.run_notifications.asyncio.sleep", AsyncMock())
-    monkeypatch.setattr("tools.process_registry_notifications.should_surface_notification", lambda _: True)
+    monkeypatch.setattr("agent.completion_notices.rendering.should_surface_notification", lambda _: True)
     await runner._run_process_watcher({
         "session_id": session.id, "session_key": "old-key", "check_interval": 1,
         "platform": "telegram", "chat_id": "101", "thread_id": "17"})
@@ -701,7 +701,7 @@ async def test_process_watcher_delivers_only_to_transferred_topic(monkeypatch):
 async def test_queued_batch_regroups_transferred_sibling_and_retries_only_new_route(tmp_path, monkeypatch):
     from contextlib import nullcontext
     from tests.gateway.restart_test_helpers import make_restart_runner
-    from tools import async_delegation as delegation
+    import agent.subagents.background as delegation
 
     old_key = "agent:main:telegram:dm:101:17"
     new_key = "agent:main:telegram:dm:101:18"
@@ -732,7 +732,7 @@ async def test_queued_batch_regroups_transferred_sibling_and_retries_only_new_ro
 
 
 def test_retirement_ignores_completed_delegation_without_a_completion_event(tmp_path, monkeypatch):
-    from tools import async_delegation as delegation
+    import agent.subagents.background as delegation
 
     monkeypatch.setattr(delegation, "_db_path", lambda: tmp_path / "state.db")
     with delegation._transaction() as conn:
@@ -755,7 +755,7 @@ def test_retirement_ignores_completed_delegation_without_a_completion_event(tmp_
 
 
 def test_durable_delegation_handoff_and_queued_snapshot_refresh(tmp_path, monkeypatch):
-    from tools import async_delegation as delegation
+    import agent.subagents.background as delegation
     monkeypatch.setattr(delegation, "_db_path", lambda: tmp_path / "state.db")
     with delegation._transaction() as conn:
         conn.execute("""INSERT INTO async_delegations
@@ -780,8 +780,8 @@ def test_durable_delegation_handoff_and_queued_snapshot_refresh(tmp_path, monkey
 @pytest.mark.asyncio
 @pytest.mark.parametrize("gone", ["exited", "pruned"])
 async def test_process_that_finished_after_its_handoff_settles(runtime, monkeypatch, gone):
-    from tools.process_registry import ProcessRegistry, ProcessSession
-    import tools.process_registry as registry_module
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+    import terminal_backends.process_registry as registry_module
     r = runtime
     registry = ProcessRegistry()
     session = ProcessSession(id="proc-done", command="build", task_id="session:old-key",
@@ -798,8 +798,8 @@ async def test_process_that_finished_after_its_handoff_settles(runtime, monkeypa
 
 @pytest.mark.asyncio
 async def test_running_process_owned_elsewhere_still_refuses(runtime, monkeypatch):
-    from tools.process_registry import ProcessRegistry, ProcessSession
-    import tools.process_registry as registry_module
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+    import terminal_backends.process_registry as registry_module
     r = runtime
     registry = ProcessRegistry()
     registry._running["proc-x"] = ProcessSession(id="proc-x", command="build", task_id="t", owner_task_id="someone-else",

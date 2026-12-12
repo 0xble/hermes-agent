@@ -22,7 +22,7 @@ def test_wal_copy_finishes_from_one_snapshot_while_writers_continue(
     import threading
     from contextlib import closing
 
-    real_connect = backup_mod.sqlite3.connect
+    real_connect = sqlite3.connect
     remaining_values = []
     writes = 0
     start_writer, committed, stop_writer = threading.Event(), threading.Event(), threading.Event()
@@ -85,7 +85,7 @@ def test_wal_copy_finishes_from_one_snapshot_while_writers_continue(
             return SourceConnection(connection)
         return connection
 
-    monkeypatch.setattr(backup_mod.sqlite3, "connect", connect)
+    monkeypatch.setattr(sqlite3, "connect", connect)
     worker = threading.Thread(target=write_continuously, daemon=True)
     worker.start()
     try:

@@ -11,9 +11,10 @@ from unittest.mock import Mock
 
 import pytest
 
-from tools import process_registry as pr
+from terminal_backends import process_registry as pr
+from tools import process_manage_tool
 from tools.nodes import Node
-from tools.process_registry_notifications import format_process_notification
+from agent.completion_notices.rendering import format_process_notification
 from tools.process_registry_ssh import binding_record
 from tests.waiting import wait_until
 
@@ -56,6 +57,8 @@ class RecordedSSH:
 def registry(monkeypatch, tmp_path):
     result = pr.ProcessRegistry()
     monkeypatch.setattr(pr, "process_registry", result)
+    # The tool binds its own name at import, so it needs the same instance.
+    monkeypatch.setattr(process_manage_tool, "process_registry", result)
     monkeypatch.setattr(pr, "_checkpoint_path", lambda _p=tmp_path / "processes.json": _p)
     monkeypatch.setattr(result, "_start_ssh_poller", lambda session: None)
     return result
@@ -118,7 +121,7 @@ def test_poll_transport_failure_is_unavailable_not_a_fake_exit(spawn, registry, 
     peer = RecordedSSH(node)
     session = spawn(peer)
     peer.error = OSError("offline")
-    result = json.loads(pr._handle_process({"action": "poll", "session_id": session.id}))
+    result = json.loads(process_manage_tool._handle_process({"action": "poll", "session_id": session.id}))
     assert result["node"] == "alpha" and result["ssh"] == "alpha-ssh"
     assert result["status"] == "running" and result["remote_status"] == "unavailable"
     assert not session.exited and session.exit_code is None
@@ -134,12 +137,12 @@ def test_conflicting_explicit_node_is_rejected_before_action(spawn, node, monkey
     session = spawn()
     from tools import nodes
     monkeypatch.setattr(nodes, "resolve_node", lambda name: Node("alpha", "replacement-ssh", "linux"))
-    if action in pr._SESSION_ACTIONS:
+    if action in process_manage_tool._SESSION_ACTIONS:
         handler = Mock(side_effect=AssertionError("conflicting action ran"))
-        monkeypatch.setitem(pr._SESSION_ACTIONS, action, (handler, False))
+        monkeypatch.setitem(process_manage_tool._SESSION_ACTIONS, action, (handler, False))
     else:
         monkeypatch.setattr(pr, "_handoff_process", Mock(side_effect=AssertionError("conflicting handoff ran")))
-    result = json.loads(pr._handle_process({"action": action, "session_id": session.id, "node": "alpha"}))
+    result = json.loads(process_manage_tool._handle_process({"action": action, "session_id": session.id, "node": "alpha"}))
     assert result["status"] == "error"
     assert "conflicts" in result["error"]
     assert result["node"] == "alpha" and result["ssh"] == "alpha-ssh"
@@ -151,13 +154,13 @@ def test_omitted_node_uses_handle_and_list_only_filters_when_requested(spawn, re
     from tools import nodes
     resolver = Mock(side_effect=AssertionError("configured default must not be resolved"))
     monkeypatch.setattr(nodes, "resolve_node", resolver)
-    result = json.loads(pr._handle_process({"action": "poll", "session_id": session.id}))
+    result = json.loads(process_manage_tool._handle_process({"action": "poll", "session_id": session.id}))
     assert result["node"] == "alpha"
-    assert len(json.loads(pr._handle_process({"action": "list"}))["processes"]) == 2
+    assert len(json.loads(process_manage_tool._handle_process({"action": "list"}))["processes"]) == 2
     resolver.assert_not_called()
     resolver.side_effect = None
     resolver.return_value = Node("alpha", "alpha-ssh", "linux")
-    result = json.loads(pr._handle_process({"action": "list", "node": "alpha"}))
+    result = json.loads(process_manage_tool._handle_process({"action": "list", "node": "alpha"}))
     assert [item["session_id"] for item in result["processes"]] == [session.id]
     assert result["node"] == "alpha"
 
@@ -165,7 +168,7 @@ def test_omitted_node_uses_handle_and_list_only_filters_when_requested(spawn, re
 @pytest.mark.parametrize("action", ["write", "submit", "close"])
 def test_ssh_stdin_is_explicitly_unsupported_with_provenance(spawn, action):
     session = spawn()
-    result = json.loads(pr._handle_process({"action": action, "session_id": session.id, "data": "hi"}))
+    result = json.loads(process_manage_tool._handle_process({"action": action, "session_id": session.id, "data": "hi"}))
     assert result["status"] == "error" and "stdin" in result["error"]
     assert result["node"] == "alpha" and result["ssh"] == "alpha-ssh"
 
@@ -224,7 +227,7 @@ def test_recovery_preserves_connection_and_owner_without_current_nodes(spawn, re
     adopted = successor._running[session.id]
     assert adopted.ssh_binding == session.ssh_binding
     assert adopted.owner_task_id == "raw-caller" and adopted.session_key == "chat-route"
-    from tools.environments import ssh
+    from terminal_backends import ssh
     peer = RecordedSSH(node)
     constructor = Mock(return_value=peer)
     monkeypatch.setattr(ssh, "SSHEnvironment", constructor)
@@ -237,8 +240,8 @@ def test_recovery_preserves_connection_and_owner_without_current_nodes(spawn, re
 @pytest.mark.parametrize("action", ["poll", "log", "kill"])
 def test_recovered_offline_handle_keeps_unknown_outcome_and_archive_owner(spawn, monkeypatch, node, action):
     from model_tools import handle_function_call
-    from tools.environments import ssh
-    from tools.environments.base import EnvironmentConnectionError
+    from terminal_backends import ssh
+    from terminal_backends.environment import EnvironmentConnectionError
     from tools.node_execution import collect_result_environment, UnavailableResultEnvironment
 
     original = spawn()
@@ -246,6 +249,7 @@ def test_recovered_offline_handle_keeps_unknown_outcome_and_archive_owner(spawn,
     monkeypatch.setattr(successor, "_start_ssh_poller", lambda session: None)
     assert successor.recover_from_checkpoint() == 1
     monkeypatch.setattr(pr, "process_registry", successor)
+    monkeypatch.setattr(process_manage_tool, "process_registry", successor)
     recovered = successor._lookup_session(original.id)
     assert recovered is not None and recovered.env_ref is None
     monkeypatch.setattr(ssh, "_ensure_ssh_available", lambda: None)
@@ -432,7 +436,7 @@ def test_invalid_explicit_node_never_resolves_default(registry, monkeypatch, val
     from tools import nodes
     resolver = Mock(side_effect=AssertionError("invalid node resolved a default"))
     monkeypatch.setattr(nodes, "resolve_node", resolver)
-    result = json.loads(pr._handle_process({"action": "list", "node": value}))
+    result = json.loads(process_manage_tool._handle_process({"action": "list", "node": value}))
     assert result["status"] == "error"
     resolver.assert_not_called()
 

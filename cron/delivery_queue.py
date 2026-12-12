@@ -361,14 +361,16 @@ def get_status(execution_id: str) -> Optional[dict]:
     }
 
 
-def claim_next() -> Optional[dict]:
+def claim_next(*, execution_id: Optional[str] = None) -> Optional[dict]:
     """Atomically claim one pending send before touching the transport."""
     pid = os.getpid()
     started = _process_start_time(pid)
     with _transaction() as conn:
+        # created_at carries a DST-varying offset: order by instant, not text.
         rows = conn.execute(
-            "SELECT execution_id, job_json, for_failure, terminal_gate, created_at FROM deliveries WHERE status='pending' "
-            "ORDER BY julianday(created_at), created_at, execution_id"
+            "SELECT execution_id, job_json, for_failure, status, owner_process_id, owner_pid, owner_started_at "
+            "FROM deliveries WHERE status IN ('reviewing','delivering')",
+            (execution_id, execution_id),
         ).fetchall()
         row = None
         suppressed_missing = False
@@ -479,13 +481,18 @@ def _finish(execution_id: str, *, error: Optional[str], suppressed: bool = False
 
 
 def recover_abandoned() -> int:
-    """Requeue legacy ``reviewing`` rows, but never replay uncertain final sends."""
+    """Requeue legacy ``reviewing`` rows; fence dead delivery owners as unknown, never replay
+    uncertain sends.
+
+    The firer settled long ago against a ``queued`` row, so each fenced row's outcome is written
+    back here (job ``delivery_failed`` + error, ledger ``failed``) instead of leaving the run at
+    ``delivery_queued`` forever."""
     changed = 0
     terminal_ids: list[str] = []
-    terminal_jobs: list[tuple[str | None, str]] = []
+    fenced: list[tuple[dict, str, str, bool]] = []
     with _transaction() as conn:
         rows = conn.execute(
-            "SELECT execution_id, job_json, status, owner_process_id, owner_pid, owner_started_at "
+            "SELECT execution_id, job_json, for_failure, status, owner_process_id, owner_pid, owner_started_at "
             "FROM deliveries WHERE status IN ('reviewing','delivering')"
         ).fetchall()
         for row in rows:
@@ -523,14 +530,16 @@ def recover_abandoned() -> int:
             changed += cur.rowcount
             if cur.rowcount == 1:
                 terminal_ids.append(row["execution_id"])
-                job = json.loads(row["job_json"])
-                terminal_jobs.append((job.get("id"), row["execution_id"]))
+                # Retain routing until the failure notice is queued; pruning redacts job_json.
+                fenced.append((json.loads(row["job_json"] or "{}"), row["execution_id"],
+                               error, bool(row["for_failure"])))
         _prune_terminal_unlocked(conn)
     _reflect_terminal_deliveries(terminal_ids, "unknown")
     _mark_terminal_projected(terminal_ids)
-    from cron.delivery_outcome import settle_quietly
-    for job_id, receipt_id in terminal_jobs:
-        settle_quietly(job_id, receipt_id)
+    from cron.delivery_outcome import record_delivery_result, settle_quietly
+    for job, receipt_id, error, for_failure in fenced:
+        record_delivery_result(job, receipt_id, error, for_failure=for_failure, uncertain=True)
+        settle_quietly(job.get("id"), receipt_id)
     return changed
 
 
@@ -545,7 +554,10 @@ def _send_claimed(row, send):
                            suppressed=bool(row["job"].get("_notification_all_targets_suppressed")),
                            job_id=row["job"].get("id"))
         if finished:
-            from cron.delivery_outcome import settle_quietly
+            from cron.delivery_outcome import record_delivery_result, settle_quietly
+            if error or not row["job"].get("_notification_all_targets_suppressed"):
+                record_delivery_result(row["job"], row["execution_id"], error,
+                                       for_failure=bool(row["for_failure"]))
             settle_quietly(row["job"].get("id"), row["execution_id"])
     finally:
         with _lock:
@@ -553,14 +565,15 @@ def _send_claimed(row, send):
 
 
 def drain(
-    send: Callable[[dict, str, bool], Optional[str]], *, limit: int = 20
+    send: Callable[[dict, str, bool], Optional[str]], *, limit: int = 20,
+    execution_id: Optional[str] = None
 ) -> int:
     """Deliver pending rows through *send*, terminalizing every claimed row."""
     reconcile_terminal_deliveries()
     recover_abandoned()
     processed = 0
     for _ in range(max(0, limit)):
-        row = claim_next()
+        row = claim_next(execution_id=execution_id)
         if row is None:
             break
         with _lock:

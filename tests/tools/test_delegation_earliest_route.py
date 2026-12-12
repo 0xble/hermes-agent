@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent import shared_primary_cooldown as spc
-from tools import async_delegation as ad
+import agent.subagents.background as ad
 from tools import delegation_resume as dr
 
 PRIMARY = ("openai", "https://primary.invalid/v1", "gpt-primary")
@@ -18,6 +18,7 @@ CHAIN = [list(PRIMARY), list(FALLBACK)]
 
 @pytest.fixture(autouse=True)
 def _home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
     ad._reset_for_tests()
@@ -71,7 +72,7 @@ def test_retry_follows_earliest_route_not_last_fallback():
 
 def test_batch_chain_includes_every_childs_fallbacks():
     """A sibling on another route (model-map option) must contribute its fallbacks to the retry chain."""
-    from tools.delegate_tool_dispatch import _dispatch_unit
+    from agent.subagents.batch import _dispatch_unit
 
     other = ("anthropic", "https://other.invalid/v1", "claude-other")
     other_fallback = ("zai", "https://zai.invalid/v1", "glm-recovering")
@@ -264,7 +265,7 @@ def test_exhausted_copy_does_not_tell_user_to_wait_out_a_far_reset_when_primary_
 def test_batch_route_chain_keeps_each_distinct_route_once_in_order():
     from types import SimpleNamespace
     from agent.shared_primary_cooldown import route_from_agent
-    from tools.delegate_tool_dispatch import batch_route_chain
+    from agent.subagents.batch import batch_route_chain
 
     def child(model, fallbacks=()):
         return SimpleNamespace(provider="custom:openai-proxy", base_url="http://p", model=model,

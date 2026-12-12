@@ -50,10 +50,10 @@ Read-only query plans on that store: the routing probe went from `SCAN gateway_r
 
 ## Verification
 
-Contract tests: `tests/hermes_state/test_state_db_lock_holds.py` and
-  `tests/hermes_state/test_read_pool_slot_wait.py`.
+Contract tests: `tests/persistence_sqlite/core/test_state_db_lock_holds.py` and
+  `tests/persistence_sqlite/core/test_read_pool_slot_wait.py`.
 
-`tests/hermes_state/test_state_db_lock_holds.py` pins both query plans, unbind's multi-scope and
+`tests/persistence_sqlite/core/test_state_db_lock_holds.py` pins both query plans, unbind's multi-scope and
 refusal behavior, lineage numbering with LIKE wildcards in the base, and the search slot cap and
 release. Run it with the title, telegram-retire, routing-save and search suites.
 `tests/hermes_state/test_read_pool_slot_wait.py` pins the bounded slot wait, the loop-thread and

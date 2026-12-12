@@ -3,14 +3,16 @@
 import pytest
 
 from hermes_cli import goals
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 
 
 @pytest.mark.parametrize("timing", ["before", "evidence", "commit", "noop_commit"])
 @pytest.mark.parametrize("change", ["pause", "clear", "replace", "revise", "pause_resume"])
 def test_revision_preserves_the_durable_winner(tmp_path, monkeypatch, timing, change):
-    db = SessionDB(tmp_path / "state.db")
-    monkeypatch.setattr(goals, "_get_session_db", lambda: db)
+    handle = open_persistence(profile_scope(home=tmp_path))
+    monkeypatch.setattr(goals, "_get_session_db", lambda: handle)
+    db = raw_holder(handle)
     try:
         manager = goals.GoalManager("revision-race")
         original = manager.set("original task")
@@ -62,15 +64,16 @@ def test_revision_preserves_the_durable_winner(tmp_path, monkeypatch, timing, ch
         assert manager.state.to_json() == saved[-1]
         assert original.to_json() == before  # no staged edits leaked to callers
     finally:
-        db.close()
+        handle.close()
 
 
 @pytest.mark.parametrize("operation", ["revise", "evaluate"])
 @pytest.mark.parametrize("owner", ["same", "other"])
 @pytest.mark.parametrize("change", ["pause", "clear", "replace"])
 def test_revision_preserves_same_manager_controls_after_commit(tmp_path, monkeypatch, operation, owner, change):
-    db = SessionDB(tmp_path / "state.db")
-    monkeypatch.setattr(goals, "_get_session_db", lambda: db)
+    handle = open_persistence(profile_scope(home=tmp_path))
+    monkeypatch.setattr(goals, "_get_session_db", lambda: handle)
+    db = raw_holder(handle)
     try:
         manager = goals.GoalManager("revision-after-commit")
         manager.set("original task")
@@ -106,13 +109,14 @@ def test_revision_preserves_same_manager_controls_after_commit(tmp_path, monkeyp
             assert after.status == ("paused" if change == "pause" else "active")
             assert after.goal == ("replacement task" if change == "replace" else "original task")
     finally:
-        db.close()
+        handle.close()
 
 
 @pytest.mark.parametrize("failure", ["read", "write", "unavailable", "ephemeral"])
 def test_revision_persistence_failure_is_not_ephemeral_success(tmp_path, monkeypatch, caplog, failure):
-    db = SessionDB(tmp_path / "state.db")
-    monkeypatch.setattr(goals, "_get_session_db", lambda: db)
+    handle = open_persistence(profile_scope(home=tmp_path))
+    monkeypatch.setattr(goals, "_get_session_db", lambda: handle)
+    db = raw_holder(handle)
     try:
         manager = goals.GoalManager("" if failure == "ephemeral" else "revision-failure")
         original = manager.set("original task")
@@ -141,15 +145,16 @@ def test_revision_persistence_failure_is_not_ephemeral_success(tmp_path, monkeyp
             assert read("goal:revision-failure") == before
             assert "could not read or commit" in caplog.text
     finally:
-        db.close()
+        handle.close()
 
 
 @pytest.mark.parametrize("operation", ["stop_waiting", "clear_lifted_wait"])
 def test_wait_controls_serialize_with_snapshot_publication(tmp_path, monkeypatch, operation):
     from contextlib import contextmanager
 
-    db = SessionDB(tmp_path / "state.db")
-    monkeypatch.setattr(goals, "_get_session_db", lambda: db)
+    handle = open_persistence(profile_scope(home=tmp_path))
+    monkeypatch.setattr(goals, "_get_session_db", lambda: handle)
+    raw_holder(handle)
     try:
         manager = goals.GoalManager("wait-control-lock")
         manager.set("original task")
@@ -188,4 +193,4 @@ def test_wait_controls_serialize_with_snapshot_publication(tmp_path, monkeypatch
         assert not entered
         assert manager.state.to_json() == goals.load_goal(manager.session_id).to_json()
     finally:
-        db.close()
+        handle.close()

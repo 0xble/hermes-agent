@@ -22,6 +22,8 @@ from typing import List, Optional
 
 from hermes_cli.fs_utils import rmtree_with_handler
 
+from utils.git import run_git
+
 logger = logging.getLogger(__name__)
 
 # Branches never considered for deletion, in any mode.
@@ -116,7 +118,9 @@ def _git(args: list, cwd: str, timeout: int = 15, *, binary: bool = False) -> su
         return subprocess.CompletedProcess(args=argv, returncode=1, stdout=b"" if binary else "",
                                            stderr=FILTER_DISCOVERY_FAILED)
     try:
-        return _run(argv, timeout, cwd, env=env, binary=binary)
+        if binary:  # run_git decodes text; the NUL-delimited porcelain reads need raw bytes
+            return _run(argv, timeout, cwd, env=env, binary=True)
+        return run_git(["-c", "core.excludesFile=", *args], cwd=cwd, env=env, timeout=timeout)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(args=argv, returncode=124,
                                            stdout=b"" if binary else "", stderr=f"timeout after {timeout}s")

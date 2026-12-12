@@ -47,7 +47,7 @@ def test_voice_toggle_still_leaks_the_env_var_but_speech_is_stubbed(monkeypatch)
     monkeypatch.setattr(server, "_load_cfg", lambda: {"voice": {}})
     monkeypatch.setitem(
         sys.modules,
-        "tools.voice_mode",
+        "speech.voice.mode",
         types.SimpleNamespace(
             check_voice_requirements=lambda: {"available": True, "details": ""}
         ),
@@ -106,7 +106,7 @@ def test_voice_env_does_not_leak_into_the_next_test():
 
 def test_voice_mode_playback_sink_is_stubbed():
     """Late-import playback paths are covered by the same guard."""
-    from tools import voice_mode
+    import speech.voice.mode as voice_mode
 
     assert voice_mode.play_audio_file.__name__ == "_blocked_play_audio_file"
     assert voice_mode._play_int16_via_tempfile(None, 24000) is None

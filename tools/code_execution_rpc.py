@@ -16,8 +16,12 @@ import socket
 import threading
 import time
 
+from agent.session_worktrees import note_nested_tool_call
 from agent.thread_scoped_output import thread_scoped_silence
+from tools import calls as tool_calls
+from tools.file_tools_read_tracking import programmatic_file_read
 from tools.registry import tool_error
+from tools.web_search_attribution import search_call_context
 
 # Logger name kept as the origin module's so existing log expectations hold.
 logger = logging.getLogger("tools.code_execution_tool")
@@ -39,23 +43,21 @@ def nested_tool_call_id(task_id) -> str:
     return f"execute_code:{task_id}:{secrets.token_urlsafe(18)}"
 
 
+def dispatch_sandbox_call(tool_name: str, tool_args: dict, task_id: str, **identity) -> str:
+    """Run one tool call a sandbox script made, then record it like the same call made directly.
+
+    Nested calls carry a fresh ``tool_call_id`` and are attributed to the execute_code RPC."""
+    with search_call_context("execute_code_rpc"), programmatic_file_read():
+        result = tool_calls.handle_function_call(
+            tool_name, tool_args, task_id=task_id, tool_call_id=nested_tool_call_id(task_id), **identity)
+    note_nested_tool_call(tool_name, tool_args, task_id, result)
+    return result
+
+
 def _default_dispatch(task_id, session_id=None, turn_id=None, conversation_id=None):
-    from model_tools import handle_function_call
-    from tools.file_tools_read_tracking import programmatic_file_read
-    from tools.web_search_attribution import search_call_context
-
     def dispatch(tool_name, tool_args):
-        with search_call_context("execute_code_rpc"), programmatic_file_read():
-            return handle_function_call(
-                tool_name,
-                tool_args,
-                task_id=task_id,
-                tool_call_id=nested_tool_call_id(task_id),
-                session_id=session_id,
-                turn_id=turn_id,
-                conversation_id=conversation_id,
-            )
-
+        return dispatch_sandbox_call(tool_name, tool_args, task_id, session_id=session_id,
+                                     turn_id=turn_id, conversation_id=conversation_id)
     return dispatch
 
 

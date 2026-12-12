@@ -4,7 +4,7 @@ When FTS5 corruption blocks ``INSERT INTO messages``, ``_pending_messages`` and 
 ``agent._session_messages`` are the only surviving copies; shutdown ``.clear()`` would drop them.
 All hooks write atomic JSON payloads under ``<hermes_home>/pending_messages/``:
 ``flush_pending_to_file`` / ``flush_overflow_to_file`` (queue head / FIFO tail, before clear),
-``recover_pending_to_db`` (after ``runner.start()``; replays via ``SessionDB.append_message``;
+``recover_pending_to_db`` (after ``runner.start()``; replays via ``messages.append``;
 claimed follow-ups remain spooled until their adapter accepts replay; other files delete
 on success), ``flush_agent_history_to_file`` (DB flush raised),
 ``spool_dropped_transcript_message`` / ``drain_transcript_spool``.
@@ -23,8 +23,9 @@ import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 from hermes_dir_acl import make_user_dir
+from persistence.core.errors import PersistenceError
 
 logger = logging.getLogger(__name__)
 outcome_logger = logging.getLogger("gateway.run")
@@ -90,6 +91,9 @@ def _flush_value(flush_dir: Path, kind: str, session_key: str, value: Any, **ext
         serialised = _serialise_value(value)
         if serialised is None or not has_user_content(serialised):
             return False
+        source = _source_dict(value)
+        if source is not None:
+            extra["source"] = source
         # Any id-less follow-up needs a stable recovery-only dedupe key. This includes ordinary
         # MessageEvents flushed from a non-internal queue: leaving those on the legacy content
         # fallback lets a later identical message destroy the only recovery copy. The key reuses
@@ -112,6 +116,21 @@ def _pending_arrival_ts(value: Any, fallback: int) -> int | float:
     if isinstance(stamp, datetime):
         return stamp.timestamp()
     return fallback
+
+
+def _source_dict(value: Any) -> Optional[dict[str, Any]]:
+    """The event's ``SessionSource`` as a dict, so boot recovery can derive the store's key (#136189).
+
+    The slot key a value was queued under follows the adapter's own isolation flags
+    (``PlatformConfig.extra``), which may differ from the gateway-wide ones the store routes by.
+    Recording the source defers that derivation to boot, where the store can read what it needs;
+    shutdown must not wait on the database to save the only copy.
+    """
+    to_dict = getattr(getattr(value, "source", None), "to_dict", None)
+    if not callable(to_dict):
+        return None
+    source = to_dict()
+    return source if isinstance(source, dict) and _json_safe(source) else None
 
 
 def flush_pending_to_file(pending: dict[str, Any], *, reason: str = "shutdown") -> int:
@@ -353,8 +372,11 @@ def is_row_rejection(exc: BaseException) -> bool:
     cannot bind (an unsupported type, or an int outside 64 bits), or a malformed field that fails
     before the write. Lock, I/O, corruption and routing failures stay retryable, and so do constraint
     failures, which can be session-wide. Only a binding message counts among sqlite errors:
-    ``InterfaceError("no more rows available")`` is WAL contention that ``SessionDB`` retries and
-    re-raises unchanged once its patience runs out."""
+    ``InterfaceError("no more rows available")`` is WAL contention that the store retries and
+    re-raises unchanged once its patience runs out. A storage interface error raised from a sqlite
+    error is judged by that sqlite error."""
+    if isinstance(exc, PersistenceError) and isinstance(exc.__cause__, sqlite3.Error):
+        exc = exc.__cause__
     if isinstance(exc, sqlite3.Error):
         return (isinstance(exc, (sqlite3.InterfaceError, sqlite3.ProgrammingError))
                 and "binding parameter" in str(exc).lower())
@@ -407,7 +429,7 @@ _RETAINED_PAYLOAD_BUDGET = 512 * 1024
 
 def _scan_flush_files(paths) -> tuple[list[tuple[Path, Any]], bool]:
     """Order recovery payloads by :func:`_spool_sort_key`, as :func:`drain_transcript_spool` does,
-    reading each file once. ``SessionDB`` restores a conversation by AUTOINCREMENT id and spool files
+    reading each file once. The store restores a conversation by AUTOINCREMENT id and spool files
     have random names, so any other order permanently scrambles the recovered transcript.
 
     Returns the ordered ``(path, retained)`` pairs and whether any payload needs the shared default
@@ -445,88 +467,6 @@ def _payload_needs_ambient_db(payload: dict[str, Any]) -> bool:
     data = payload.get("data")
     return payload.get("reason") == TRANSCRIPT_CAP_DROP_REASON or bool(
         isinstance(data, dict) and data.get("session_id"))
-
-
-def recover_pending_to_db(session_db=None, *, session_resolver=None, deferred_followup=None) -> int:
-    """Replay flush-dir ``*.json`` files into state.db; return the number of messages recovered.
-    See :func:`recover_pending_spool`, which also reports the sessions it held back."""
-    return recover_pending_spool(
-        session_db, session_resolver=session_resolver, deferred_followup=deferred_followup)[0]
-
-
-def recover_pending_spool(session_db=None, *, session_resolver=None, deferred_followup=None) -> tuple[int, set[str]]:
-    """Replay flush-dir ``*.json`` files via ``SessionDB.append_message``, deleting each on success.
-
-    ``session_db=None`` opens (and afterwards releases) the shared default ``state.db``.
-    ``session_resolver`` (optional ``(session_key, not_after=ts) -> (session_id, db) | None``, e.g.
-    ``SessionStore.resolve_session_id_for_key``) is required for real flush files: adapter
-    ``MessageEvent`` objects carry no ``session_id``, so without it every recovery lands in the skip
-    branch. A returned ``db`` routes the append to the profile store owning the key (multiplexed
-    gateways); ``None`` falls back to ``session_db``. ``deferred_followup`` may claim a resolved
-    payload as a separate turn before it is appended to history. Returns ``(recovered, held_back)``:
-    the number of messages recovered, and the session ids whose spool files this pass held back
-    after a failed replay, so the live writer can drain them before that session's next row.
-    """
-    flush_files, needs_ambient_db = _scan_flush_files(_get_flush_dir().glob("*.json"))
-    if not flush_files:
-        return 0, set()
-    own_db = session_db is None
-    # Recovery callers that provide a session resolver normally route every ordinary pending
-    # message to its profile-owned SessionDB. Do not open the shared default state.db just to
-    # discover that fact: on a loaded gateway the registry acquisition can take several seconds,
-    # delaying claim-and-queue of follow-ups. Payloads that inherently need the ambient DB (legacy
-    # session_id rows and transcript-cap drops) still opt into the existing eager path.
-    if own_db and session_resolver is not None and not needs_ambient_db:
-        own_db = False
-    if own_db:
-        from hermes_state_registry import acquire
-        session_db = acquire()
-    recovered = 0
-    # Sessions whose spool replay already failed this pass -> files held back for them. Ordering is a
-    # per-session property, so one unhealthy session must not hold back the others.
-    blocked_sessions: dict[str, int] = {}
-    try:
-        for path, retained in flush_files:
-            if path in _REPLAYED_UNREMOVABLE:
-                continue
-            # One unparseable payload or rejected append must only skip THIS file: the file is
-            # never unlinked, so aborting the pass would re-poison every later boot.
-            try:
-                if isinstance(retained, Exception):
-                    raise retained
-                payload = retained if retained is not None else json.loads(path.read_text(encoding="utf-8-sig"))
-                # Agent-history snapshots use a different schema (reason +
-                # messages list) and are meant for manual operator recovery,
-                # not automatic DB insertion. Skip them silently.
-                if payload.get("reason") == AGENT_HISTORY_REASON:
-                    continue
-                result = _recover_one_payload(session_db, path, payload,
-                                              session_resolver=session_resolver,
-                                              deferred_followup=deferred_followup,
-                                              blocked_sessions=blocked_sessions)
-                if result is DROP_PENDING:
-                    path.unlink(missing_ok=True)
-                    continue
-                if result:
-                    recovered += 1
-                    if result is not CLAIMED_FOLLOWUP:
-                        _remove_replayed(path, payload.get("session_key", ""))
-            # health: allow BLE001 -- per-file boundary moved unchanged from recover_pending_to_db; a traceback per locked-DB file would only add noise
-            except Exception as exc:
-                logger.warning("Failed to recover pending message from %s: %s", path, exc)
-    finally:
-        if own_db and session_db is not None:  # shutdown cancellation/interrupt must not strand an owned DB
-            with contextlib.suppress(Exception):
-                from hermes_state_registry import release_or_close
-                release_or_close(session_db)
-    if recovered:
-        logger.info("Recovered %d pending message(s) from shutdown flush", recovered)
-    if blocked_sessions:
-        # Otherwise a spool dir that never empties gives an operator no reason why.
-        logger.info("Held back %d spooled transcript file(s) for the next start after a failed replay: %s",
-                    sum(blocked_sessions.values()),
-                    ", ".join(f"{sid} ({count})" for sid, count in blocked_sessions.items()))
-    return recovered, set(blocked_sessions)
 
 
 OTHER_PLATFORM_PENDING = object()  # retained for a different adapter's reconnect, not a failure
@@ -582,12 +522,134 @@ def _drop_drain_deferred(path: Path, text: str, data: dict[str, Any], *, keep_ex
     return False
 
 
-def _recover_one_payload(session_db, path: Path, payload: dict[str, Any], *,
-                         session_resolver=None, deferred_followup=None,
+def _resolve_payload_session(session_resolver, source_key, payload: dict[str, Any], session_key: str):
+    """``(session_id, persistence)`` for a pending payload, or None to preserve its file.
+
+    The recorded slot key is tried first: when the store knows it, it names the session the event
+    was queued for, and re-deriving from a source that no longer carries the receiving bot's
+    identity could pick another conversation. Only a confirmed miss (the resolver answers None)
+    falls back to the store's key for the recorded ``source``. A failed lookup is not a miss: it
+    stops here and keeps the file for the next boot, or a transient read error on the slot key
+    would land the message in whichever other conversation the derived key names.
+    """
+    keys = [session_key]
+    source = payload.get("source")
+    if callable(source_key) and isinstance(source, dict):
+        try:
+            keys.append(source_key(source))
+        # health: allow BLE001 -- an underivable source still recovers through the recorded key
+        except Exception as exc:
+            logger.debug("Could not derive the store key for %s: %s", session_key, exc)
+    for key in dict.fromkeys(keys):
+        if not isinstance(key, str) or not key:
+            continue
+        try:
+            resolved = session_resolver(key, not_after=payload.get("ts"))
+        # health: allow BLE001 -- a failing lookup preserves the flush file for the next boot
+        except Exception as exc:
+            logger.debug("Session key->id resolution failed for %s: %s", key, exc)
+            return None
+        if not resolved:
+            continue
+        return resolved if resolved[1] is not None else None
+    return None
+
+
+def recover_pending_to_db(persistence=None, *, session_resolver=None, source_key=None, deferred_followup=None) -> int:
+    """Replay flush-dir ``*.json`` files into state.db; return the number of messages recovered.
+    See :func:`recover_pending_spool`, which also reports the sessions it held back."""
+    return recover_pending_spool(
+        persistence, session_resolver=session_resolver, source_key=source_key,
+        deferred_followup=deferred_followup)[0]
+
+
+def recover_pending_spool(persistence=None, *, session_resolver=None, source_key=None,
+                          deferred_followup=None) -> tuple[int, set[str]]:
+    """Replay flush-dir ``*.json`` files via ``messages.append``, deleting each on success.
+
+    ``persistence`` is a storage interface handle; ``None`` opens (and afterwards closes) one on the
+    current home's store. ``session_resolver`` (optional ``(session_key, not_after=ts) ->
+    (session_id, persistence) | None``, as :func:`recover_gateway_pending` builds from the session
+    store) is required for real flush files: adapter ``MessageEvent`` objects carry no
+    ``session_id``, so without it every recovery lands in the skip branch. A returned handle routes
+    the append to the profile store owning the key (multiplexed gateways); ``None`` preserves the
+    file. ``source_key`` (optional ``source dict -> session_key``) derives the store's own key from
+    a payload's recorded ``source``; it is tried when the recorded slot key, which follows the
+    queuing adapter's isolation flags, names no session the store knows (#136189).
+    Returns ``(recovered, held_back)``: the number of
+    messages recovered, and the session ids whose spool files this pass held back after a failed
+    replay, so the live writer can drain them before that session's next row.
+    """
+    flush_files, needs_ambient_db = _scan_flush_files(_get_flush_dir().glob("*.json"))
+    if not flush_files:
+        return 0, set()
+    own_store = persistence is None
+    # Recovery callers that provide a session resolver normally route every ordinary pending
+    # message to its profile-owned store. Do not open the shared default state.db just to
+    # discover that fact: on a loaded gateway the acquisition can take several seconds,
+    # delaying claim-and-queue of follow-ups. Payloads that inherently need the ambient store (legacy
+    # session_id rows and transcript-cap drops) still opt into the existing eager path.
+    if own_store and session_resolver is not None and not needs_ambient_db:
+        own_store = False
+    if own_store:
+        from persistence_assembly import open_persistence, profile_scope
+        persistence = open_persistence(profile_scope(), eager=True)
+    recovered = 0
+    # Sessions whose spool replay already failed this pass -> files held back for them. Ordering is a
+    # per-session property, so one unhealthy session must not hold back the others.
+    blocked_sessions: dict[str, int] = {}
+    try:
+        for path, retained in flush_files:
+            if path in _REPLAYED_UNREMOVABLE:
+                continue
+            # One unparseable payload or rejected append must only skip THIS file: the file is
+            # never unlinked, so aborting the pass would re-poison every later boot.
+            try:
+                if isinstance(retained, Exception):
+                    raise retained
+                payload = retained if retained is not None else json.loads(path.read_text(encoding="utf-8-sig"))
+                # Agent-history snapshots use a different schema (reason +
+                # messages list) and are meant for manual operator recovery,
+                # not automatic DB insertion. Skip them silently.
+                if payload.get("reason") == AGENT_HISTORY_REASON:
+                    continue
+                result = _recover_one_payload(persistence, path, payload,
+                                              session_resolver=session_resolver, source_key=source_key,
+                                              deferred_followup=deferred_followup,
+                                              blocked_sessions=blocked_sessions)
+                if result is DROP_PENDING:
+                    path.unlink(missing_ok=True)
+                    continue
+                if result:
+                    recovered += 1
+                    if result is not CLAIMED_FOLLOWUP:
+                        _remove_replayed(path, payload.get("session_key", ""))
+            # health: allow BLE001 -- per-file boundary moved unchanged from recover_pending_to_db; a traceback per locked-DB file would only add noise
+            except Exception as exc:
+                logger.warning("Failed to recover pending message from %s: %s", path, exc)
+    finally:
+        if own_store and persistence is not None:  # shutdown cancellation/interrupt must not strand an owned store
+            with contextlib.suppress(Exception):
+                persistence.close()
+    if recovered:
+        logger.info("Recovered %d pending message(s) from shutdown flush", recovered)
+    if blocked_sessions:
+        # Otherwise a spool dir that never empties gives an operator no reason why.
+        logger.info("Held back %d spooled transcript file(s) for the next start after a failed replay: %s",
+                    sum(blocked_sessions.values()),
+                    ", ".join(f"{sid} ({count})" for sid, count in blocked_sessions.items()))
+    return recovered, set(blocked_sessions)
+
+
+def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
+                         session_resolver=None, source_key=None, deferred_followup=None,
                          blocked_sessions: dict[str, int]) -> bool | object:
-    """Append a flush payload or retain a claimed follow-up until adapter admission."""
-    # Cap-dropped transcript payloads carry the full message dict keyed by session_id — replay directly
-    # (#78182). This handles spool files that were never drained before a restart.
+    """Append a flush payload through ``persistence`` or retain a claimed follow-up until adapter
+    admission; False when it was not replayed (the file is kept, or quarantined when the database
+    rejected the row itself)."""
+    from persistence.conversation.messages import NewMessage
+    # Cap-dropped transcript payloads carry the full message dict keyed by session_id: replay it
+    # directly (#78182). This handles spool files that were never drained before a restart.
     if payload.get("reason") == TRANSCRIPT_CAP_DROP_REASON:
         from gateway.session_transcript import transcript_append_kwargs
         data = payload.get("data", {}) or {}
@@ -603,7 +665,10 @@ def _recover_one_payload(session_db, path: Path, payload: dict[str, Any], *,
             blocked_sessions[spooled_sid] += 1
             return False
         try:
-            session_db.append_message(**transcript_append_kwargs(spooled_sid, message, fallback_ts=payload.get("ts")))
+            fields = transcript_append_kwargs(spooled_sid, message, fallback_ts=payload.get("ts"))
+            del fields["session_id"]
+            # The row the live writer builds (``_append_transcript_message``): one conversion for both.
+            persistence.messages.append(spooled_sid, NewMessage.from_live(fields))
         except Exception as exc:
             if is_row_rejection(exc):  # no retry can write it, so it must not hold the session back
                 _quarantine_spool_file(path, spooled_sid, exc)
@@ -629,18 +694,14 @@ def _recover_one_payload(session_db, path: Path, payload: dict[str, Any], *,
         return False
     # session_key is a gateway routing key (e.g. "agent:main:telegram:..."); appending a row
     # needs the real session_id, which real payloads lack — the resolver supplies it together with
-    # the store owning the key. ``session_db`` (the owned default) serves only payloads that already
-    # carry a session_id; a resolver-resolved payload goes to the resolver's db alone, never the
-    # ambient root store (a None db from the resolver is not a fallback signal — it is "preserve").
-    session_id, target_db = data.get("session_id", ""), session_db
+    # the store owning the key. ``persistence`` (the owned default) serves only payloads that already
+    # carry a session_id; a resolver-resolved payload goes to the resolver's handle alone, never the
+    # ambient root store (a None handle from the resolver is not a fallback signal — it is "preserve").
+    session_id, target = data.get("session_id", ""), persistence
     if not session_id and session_resolver is not None:
-        try:
-            resolved = session_resolver(session_key, not_after=payload.get("ts"))
-        except Exception as exc:
-            logger.debug("Session key->id resolution failed for %s: %s", session_key, exc)
-            resolved = None
-        if resolved and resolved[1] is not None:
-            session_id, target_db = resolved
+        resolved = _resolve_payload_session(session_resolver, source_key, payload, session_key)
+        if resolved:
+            session_id, target = resolved
     if not session_id:
         if data.get("_recovery_abandoned") is True:
             return _drop_stale_followup(session_key)  # pruned session: no note route will return
@@ -685,8 +746,10 @@ def _recover_one_payload(session_db, path: Path, payload: dict[str, Any], *,
         text = _build_media_placeholder(SimpleNamespace(
             media_urls=payload_media_urls(data), media_types=data.get("media_types") or [],
             message_type=recovered_message_type(data)))
-    target_db.append_message(session_id=session_id, role="user", content=text,
-                             timestamp=payload.get("ts", int(time.time())), **row_display)
+    target.messages.append(session_id, NewMessage(role="user", content=text,
+                                                  timestamp=payload.get("ts", int(time.time())),
+                                                  display_kind=row_display.get("display_kind"),
+                                                  display_metadata=row_display.get("display_metadata")))
     return True
 
 
@@ -700,10 +763,21 @@ def recover_gateway_pending(runner) -> int:
     holds back are marked on the session store, so their next live row drains the spool first.
     """
     from gateway.run import _multiplex_profile_homes
+    from gateway.session import SessionSource
     from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 
     store = runner.session_store
-    recovered, held_back = recover_pending_spool(session_resolver=store.resolve_session_id_for_key)
+
+    def resolve(session_key, *, not_after=None):
+        # The id the session store resolves, with the handle beside the store owning the key.
+        resolved = store.resolve_session_id_for_key(session_key, not_after=not_after)
+        return (resolved[0], store._persistence_for_key(session_key)) if resolved else None
+
+    def source_key(source):
+        # The store's own key for the queued event's source, whatever the adapter keyed it by.
+        return store._generate_session_key(SessionSource.from_dict(source))
+
+    recovered, held_back = recover_pending_spool(session_resolver=resolve, source_key=source_key)
     store.mark_spooled_drop_sessions(held_back)
     if not getattr(runner.config, "multiplex_profiles", False):
         return recovered
@@ -713,7 +787,7 @@ def recover_gateway_pending(runner) -> int:
             continue
         token = set_hermes_home_override(str(home))
         try:
-            count, held_back = recover_pending_spool(session_resolver=store.resolve_session_id_for_key)
+            count, held_back = recover_pending_spool(session_resolver=resolve, source_key=source_key)
         except Exception:  # one profile's unreadable spool must not strand the others'
             logger.warning("Pending-message recovery failed for profile %s", name, exc_info=True)
             continue

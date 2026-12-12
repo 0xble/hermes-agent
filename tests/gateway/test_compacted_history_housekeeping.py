@@ -8,16 +8,23 @@ import pytest
 from gateway.state_db_maintenance import StateDbMaintenancePass, housekeeping_state_db_maintenance
 from gateway.runtime_ownership import process_ownership
 from hermes_constants import get_hermes_home
-from hermes_state_registry import acquire, release_or_close
+from persistence.sqlite.admin import compacted_retention as retention
+from persistence.sqlite.conversation._store.compression import publish_compression_child
+from persistence.sqlite.conversation._store.media import SPILLOVER_PREFIX, retire_spillover
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import seed_session
+
+_RETENTION = "persistence.sqlite.admin.compacted_retention"
 
 
 def _verified_receipt(path, *, age_hours=1, verified=True, matching_size=True, store=None):
     """A backup receipt for the store at *store* (default: ``state.db`` beside the receipt)."""
     import sqlite3
-    from hermes_state import SessionDB
     store = store or path.parent / "state.db"
     if not store.exists():
-        SessionDB(store).close()
+        with open_persistence(profile_scope(home=store.parent), eager=True):
+            pass
     with sqlite3.connect(store) as conn:
         store_id = conn.execute("SELECT value FROM state_meta WHERE key='store_instance_id'").fetchone()[0]
     now = datetime.now(UTC)
@@ -52,7 +59,6 @@ def test_scheduled_compacted_history_pass(tmp_path, monkeypatch, caplog, gate):
     receipt = tmp_path / "backup.json"
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     assert get_hermes_home().resolve() == tmp_path.resolve()
-    monkeypatch.setattr("hermes_state.DEFAULT_DB_PATH", db_path)
     monkeypatch.setattr("gateway.zero_cut_standby.is_standby", lambda: gate == "standby")
     if gate != "missing":
         _verified_receipt(receipt, age_hours=40 if gate == "stale" else 1, verified=gate != "unverified",
@@ -60,7 +66,8 @@ def test_scheduled_compacted_history_pass(tmp_path, monkeypatch, caplog, gate):
     assert not process_ownership.owns(tmp_path)
     if gate != "owner_missing":
         process_ownership.reserve([tmp_path])
-    db = acquire()
+    store = open_persistence(profile_scope(), eager=True)
+    db = raw_holder(store)
     try:
         assert db.db_path.resolve() == db_path.resolve()
         monkeypatch.setattr(hermes_cli.config, "load_config", lambda: {
@@ -69,11 +76,11 @@ def test_scheduled_compacted_history_pass(tmp_path, monkeypatch, caplog, gate):
         monkeypatch.setattr(hermes_cli.maintenance_window, "deletion_window_open",
                             lambda: gate != "window_closed")
 
-        monkeypatch.setattr("hermes_state_compacted_retention._MIN_FREE_BYTES", 1 << 80 if gate == "low_disk" else 0)
+        monkeypatch.setattr(f"{_RETENTION}._MIN_FREE_BYTES", 1 << 80 if gate == "low_disk" else 0)
         old = time.time() - 15 * 86400
         young = time.time() - 86400
-        db.create_session("main", source="cli")
-        db.create_session("pinned", source="cli")
+        seed_session(store, "main", source="cli")
+        seed_session(store, "pinned", source="cli")
         db._write_sql("UPDATE sessions SET pinned=1 WHERE id='pinned'")
         for sid, content, age, active, compacted in (
             ("main", "deletable redotter", old, 0, 1),
@@ -103,22 +110,22 @@ def test_scheduled_compacted_history_pass(tmp_path, monkeypatch, caplog, gate):
             assert "page_count=" in caplog.text
             assert "freelist_count=" in caplog.text
     finally:
-        release_or_close(db)
+        store.close()
         process_ownership.release(tmp_path)
 
 
 def test_partial_pass_yields_to_foreground_writer_and_resumes(tmp_path, monkeypatch, caplog):
-    from hermes_state_compacted_retention import run_compacted_history_retention
-    from hermes_state_prune_budget import PruneBudgetExpired
-    from hermes_state_prune_pacing import PrunePacer
+    from persistence.sqlite.admin.prune_budget import PruneBudgetExpired
+    from persistence.sqlite.admin.prune_pacing import PrunePacer
 
     receipt = tmp_path / "backup.json"
     _verified_receipt(receipt)
-    monkeypatch.setattr("hermes_state_compacted_retention._MIN_FREE_BYTES", 0)
+    monkeypatch.setattr(f"{_RETENTION}._MIN_FREE_BYTES", 0)
     monkeypatch.setattr("hermes_cli.maintenance_window.deletion_window_open", lambda: True)
-    db = acquire(tmp_path / "state.db")
+    store = open_persistence(profile_scope(home=tmp_path), eager=True)
+    db = raw_holder(store)
     try:
-        db.create_session("topic", source="cli")
+        seed_session(store, "topic", source="cli")
         db._execute_write(lambda conn: conn.executemany(
             "INSERT INTO messages(session_id, role, content, timestamp, active, compacted) "
             "VALUES ('topic', 'user', ?, ?, 0, 1)",
@@ -144,30 +151,30 @@ def test_partial_pass_yields_to_foreground_writer_and_resumes(tmp_path, monkeypa
         with caplog.at_level("INFO"):
             with monkeypatch.context() as mp:
                 mp.setattr(PrunePacer, "pause", pause_at_slice_end)
-                run_compacted_history_retention(db, receipt)
-            run_compacted_history_retention(db, receipt)
+                retention.run_compacted_history_retention(db, receipt)
+            retention.run_compacted_history_retention(db, receipt)
         with db._read_ctx() as conn:
             assert [row[0] for row in conn.execute("SELECT content FROM messages")] == ["new foreground turn"]
         assert "outcome=partial rows_deleted=16" in caplog.text
         assert "outcome=complete rows_deleted=1" in caplog.text
     finally:
-        release_or_close(db)
+        store.close()
 
 
 @pytest.mark.parametrize("blocker", ["over_ceiling", "private_session"])
 def test_one_blocked_session_does_not_pin_the_sweep(tmp_path, monkeypatch, caplog, blocker):
-    import hermes_state_compacted_retention as retention
     import hermes_state_incognito
 
     receipt = tmp_path / "backup.json"
     _verified_receipt(receipt)
     monkeypatch.setattr(retention, "_MIN_FREE_BYTES", 0)
     monkeypatch.setattr("hermes_cli.maintenance_window.deletion_window_open", lambda: True)
-    db = acquire(tmp_path / "state.db")
+    store = open_persistence(profile_scope(home=tmp_path), eager=True)
+    db = raw_holder(store)
     try:
         old = time.time() - 16 * 86400
         for sid in ("a-blocked", "b-later"):
-            db.create_session(sid, source="cli")
+            seed_session(store, sid, source="cli")
             db._execute_write(lambda conn, sid=sid: conn.executemany(
                 "INSERT INTO messages(session_id, role, content, timestamp, active, compacted) "
                 "VALUES (?, 'user', ?, ?, 0, 1)", [(sid, f"{sid} {i}", old + i) for i in range(2)]))
@@ -190,30 +197,30 @@ def test_one_blocked_session_does_not_pin_the_sweep(tmp_path, monkeypatch, caplo
             assert {row[0] for row in conn.execute("SELECT content FROM messages")} == kept
         assert f"outcome=complete rows_deleted={4 - len(kept)}" in caplog.text
     finally:
-        release_or_close(db)
+        store.close()
 
 
 @pytest.mark.parametrize("pinned_segment", ["root", "tip"])
 def test_a_pin_spares_every_unpinned_segment_of_its_chat(tmp_path, monkeypatch, caplog, pinned_segment):
-    import hermes_state_compacted_retention as retention
 
     receipt = tmp_path / "backup.json"
     _verified_receipt(receipt)
     monkeypatch.setattr(retention, "_MIN_FREE_BYTES", 0)
     monkeypatch.setattr("hermes_cli.maintenance_window.deletion_window_open", lambda: True)
-    db = acquire(tmp_path / "state.db")
+    store = open_persistence(profile_scope(home=tmp_path), eager=True)
+    db = raw_holder(store)
     try:
         old = time.time() - 16 * 86400
-        db.create_session("keep", source="cli")
-        assert db.set_session_pinned("keep", True)
-        db.publish_compression_child(parent_session_id="keep", child_session_id="keep-2", source="cli",
-                                     messages=[{"role": "user", "content": "[summary]", "timestamp": old}],
+        seed_session(store, "keep", source="cli")
+        assert store.sessions.set_pinned("keep", True)
+        publish_compression_child(db, parent_session_id="keep", child_session_id="keep-2", source="cli",
+                              messages=[{"role": "user", "content": "[summary]", "timestamp": old}],
                                      require_compression_lease=False)
         # Stores written before pins followed compression, and row-by-row imports, can hold
         # one pinned segment beside unpinned ones of the same chat.
         unpinned = "keep-2" if pinned_segment == "root" else "keep"
         db._write_sql(f"UPDATE sessions SET pinned=0 WHERE id='{unpinned}'")
-        db.create_session("other", source="cli")
+        seed_session(store, "other", source="cli")
         db._execute_write(lambda conn: conn.executemany(
             "INSERT INTO messages(session_id, role, content, timestamp, active, compacted) "
             "VALUES (?, 'user', ?, ?, 0, 1)",
@@ -225,19 +232,19 @@ def test_a_pin_spares_every_unpinned_segment_of_its_chat(tmp_path, monkeypatch, 
         assert "pinned chat history" in contents and "unpinned history" not in contents
         assert "outcome=complete rows_deleted=1" in caplog.text
     finally:
-        release_or_close(db)
+        store.close()
 
 
 @pytest.mark.parametrize("analyzed", [False, True])
 def test_write_lock_queries_stay_on_primary_keys(tmp_path, analyzed):
-    import hermes_state_compacted_retention as retention
-    from hermes_state_media import retire_spillover
 
-    db = acquire(tmp_path / "state.db")
+
+    store = open_persistence(profile_scope(home=tmp_path), eager=True)
+    db = raw_holder(store)
     try:
         if analyzed:
             # One huge session in the stats invites the planner onto a session index range.
-            db.create_session("s", source="cli")
+            seed_session(store, "s", source="cli")
             db._execute_write(lambda conn: conn.executemany(
                 "INSERT INTO messages(session_id, role, content, timestamp, active, compacted) "
                 "VALUES ('s', 'user', 'spillover x', ?, 0, 1)", [(float(i),) for i in range(2000)]))
@@ -269,20 +276,20 @@ def test_write_lock_queries_stay_on_primary_keys(tmp_path, analyzed):
             assert any("SEARCH child USING INDEX idx_sessions_parent" in step for step in pinned), pinned
             assert eligible[0] == "SEARCH messages USING INTEGER PRIMARY KEY (rowid=?)", eligible
     finally:
-        release_or_close(db)
+        store.close()
 
 
 def test_a_backup_of_another_store_does_not_open_the_gate(tmp_path, monkeypatch, caplog):
-    import hermes_state_compacted_retention as retention
 
     (tmp_path / "other").mkdir()
     receipt = tmp_path / "backup.json"
     _verified_receipt(receipt, store=tmp_path / "other" / "state.db")
     monkeypatch.setattr(retention, "_MIN_FREE_BYTES", 0)
     monkeypatch.setattr("hermes_cli.maintenance_window.deletion_window_open", lambda: True)
-    db = acquire(tmp_path / "state.db")
+    store = open_persistence(profile_scope(home=tmp_path), eager=True)
+    db = raw_holder(store)
     try:
-        db.create_session("main", source="cli")
+        seed_session(store, "main", source="cli")
         db._write_sql("INSERT INTO messages(session_id, role, content, timestamp, active, compacted) "
                       "VALUES ('main', 'user', 'old', ?, 0, 1)", (time.time() - 16 * 86400,))
         assert not retention._backup_verified(receipt, retention._store_id(db))
@@ -296,21 +303,21 @@ def test_a_backup_of_another_store_does_not_open_the_gate(tmp_path, monkeypatch,
         with db._read_ctx() as conn:
             assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
     finally:
-        release_or_close(db)
+        store.close()
 
 
 def test_delete_retires_spillover_and_keeps_display_and_search_indexes(tmp_path, monkeypatch):
-    import hermes_state_compacted_retention as retention
-    from hermes_state_media import SPILLOVER_PREFIX
+
 
     receipt = tmp_path / "backup.json"
     _verified_receipt(receipt)
     monkeypatch.setattr(retention, "_MIN_FREE_BYTES", 0)
     monkeypatch.setattr("hermes_cli.maintenance_window.deletion_window_open", lambda: True)
-    db = acquire(tmp_path / "state.db")
+    store = open_persistence(profile_scope(home=tmp_path), eager=True)
+    db = raw_holder(store)
     try:
         old = time.time() - 16 * 86400
-        db.create_session("indexed", source="cli")
+        seed_session(store, "indexed", source="cli")
         db._execute_write(lambda conn: conn.executemany(
             "INSERT INTO messages(session_id, role, content, timestamp, active, compacted, "
             "display_identity, display_order) VALUES ('indexed', 'user', ?, ?, ?, ?, x'aa', ?)",
@@ -328,20 +335,20 @@ def test_delete_retires_spillover_and_keeps_display_and_search_indexes(tmp_path,
             assert conn.execute("SELECT value FROM state_meta WHERE key=?",
                                 (SPILLOVER_PREFIX + "retired-output.txt",)).fetchone() is not None
     finally:
-        release_or_close(db)
+        store.close()
 
 
 def test_a_crash_inside_the_delete_rolls_back_and_the_next_pass_resumes(tmp_path, monkeypatch, caplog):
-    import hermes_state_compacted_retention as retention
 
     receipt = tmp_path / "backup.json"
     _verified_receipt(receipt)
     monkeypatch.setattr(retention, "_MIN_FREE_BYTES", 0)
     monkeypatch.setattr("hermes_cli.maintenance_window.deletion_window_open", lambda: True)
-    db = acquire(tmp_path / "state.db")
+    store = open_persistence(profile_scope(home=tmp_path), eager=True)
+    db = raw_holder(store)
     try:
         old = time.time() - 16 * 86400
-        db.create_session("crash", source="cli")
+        seed_session(store, "crash", source="cli")
         db._execute_write(lambda conn: conn.executemany(
             "INSERT INTO messages(session_id, role, content, timestamp, active, compacted) "
             "VALUES ('crash', 'user', ?, ?, 0, 1)", [(f"crash {i}", old + i) for i in range(3)]))
@@ -371,4 +378,4 @@ def test_a_crash_inside_the_delete_rolls_back_and_the_next_pass_resumes(tmp_path
         # The second call inside the weekly interval is a no-op, not a second sweep.
         assert caplog.text.count("outcome=complete rows_deleted=3") == 1
     finally:
-        release_or_close(db)
+        store.close()

@@ -7,7 +7,7 @@ import pytest
 
 from tests.agent import _shared_cooldown_stub as harness
 from tests.tools.test_delegate import _make_mock_parent
-from tools.delegate_tool import _build_child_agent
+from agent.subagents.spawn import _build_child_agent
 
 
 _BILLING_BODY = {
@@ -35,7 +35,7 @@ def _build_pinned_child(
     routing_cfg = {"model": harness.PRIMARY_MODEL, "allow_billing_fallback": allow_billing_fallback}
     if owned_chain:
         routing_cfg["fallback_providers"] = fallback
-    with patch("tools.delegate_tool._load_config", return_value={}):
+    with patch("agent.subagents.spawn._load_config", return_value={}):
         child: Any = _build_child_agent(
             task_index=0, goal="say hello", context=None, toolsets=[],
             model=harness.PRIMARY_MODEL, max_iterations=2, parent_agent=parent, task_count=1,
@@ -212,7 +212,7 @@ def test_delegation_fallback_result_and_log(caplog, served):
     from types import SimpleNamespace
 
     from agent.fallback_attribution import note_fallback
-    from tools.delegate_tool_child_run import _SchemaOutcome, _build_result_entry
+    from agent.subagents.child_run import _SchemaOutcome, _build_result_entry
 
     child = SimpleNamespace(model="other-model", provider="custom", _fallback_activated=True)
     caplog.set_level("INFO")

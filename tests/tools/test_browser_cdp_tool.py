@@ -219,7 +219,7 @@ class _FakeSupervisor:
 
 @pytest.fixture
 def fake_supervisor(monkeypatch):
-    from tools import browser_supervisor
+    from browser import supervisor as browser_supervisor
 
     loop = asyncio.new_event_loop()
     running = threading.Event()

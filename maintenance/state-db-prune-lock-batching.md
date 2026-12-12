@@ -49,10 +49,10 @@ The next explicit delete or retention prune resumes pending work. Spillover poin
 
 Runtime session resolution and the shared compression/branch/reset child-row publisher check the existing retirement fence inside their write transaction. A retained physical row cannot authorize new admissions, workers or child publication. Pending cleanup isolates and logs each marker's integrity failure, retaining its fence and retry work rather than disabling a guard. Unrelated deletes and prunes continue, but failures reclaiming the caller's requested ids still propagate after the pass.
 
-`tests/hermes_state/test_session_delete_batches.py` covers a 1,025-message single/chain/prune regression, another SQLite writer committing between pages, interruption immediately after retirement and after a committed page, restart/next-prune recovery, invisibility through FTS and LIKE, propagated database errors, pending-marker expiry, snapshot fences, and message-byte bounds. Existing guard, cascade, compression, retirement, media and prune tests remain authoritative.
+`tests/persistence_sqlite/core/test_session_delete_batches.py` covers a 1,025-message single/chain/prune regression, another SQLite writer committing between pages, interruption immediately after retirement and after a committed page, restart/next-prune recovery, invisibility through FTS and LIKE, propagated database errors, pending-marker expiry, snapshot fences, and message-byte bounds. Existing guard, cascade, compression, retirement, media and prune tests remain authoritative.
 
-Contract tests: `tests/hermes_state/test_compaction_prepare_snapshot.py`, `tests/hermes_state/test_compaction_prepare_fallback.py`,
-  `tests/gateway/test_session_prune_budget.py`, `tests/hermes_cli/test_sessions_owner.py`, `tests/hermes_state/test_prune_cleanup_progress.py`, `tests/hermes_state/test_prune_pacing_regressions.py`, `tests/hermes_state/test_prune_sql_deadline.py`, `tests/hermes_state/test_prune_write_recovery.py`.
+Contract tests: `tests/persistence_sqlite/core/test_compaction_prepare_snapshot.py`, `tests/persistence_sqlite/core/test_compaction_prepare_fallback.py`,
+  `tests/gateway/test_session_prune_budget.py`, `tests/hermes_cli/test_sessions_owner.py`, `tests/persistence_sqlite/core/test_prune_cleanup_progress.py`, `tests/persistence_sqlite/core/test_prune_pacing_regressions.py`, `tests/persistence_sqlite/core/test_prune_sql_deadline.py`, `tests/persistence_sqlite/core/test_prune_write_recovery.py`.
 
 ## Compaction Attribution
 
@@ -154,7 +154,7 @@ The state.db maintenance chore used to run every 60 housekeeping ticks, so a nig
 ## Focused regression
 
 ```text
-scripts/run_tests.sh tests/hermes_state/test_prune_pass_bounds.py tests/hermes_state/test_auto_prune_window_close.py tests/hermes_state/test_cron_only_retention.py tests/gateway/test_background_housekeeping_chore.py tests/hermes_cli/test_sessions_prune_window.py tests/gateway/test_state_db_maintenance_window.py tests/hermes_cli/test_session_vacuum_config.py tests/hermes_state/test_hermes_state.py tests/hermes_state/test_write_lock_owner_attribution.py tests/hermes_state/test_compaction_write_metrics.py tests/hermes_state/test_compaction_prepare_snapshot.py tests/hermes_state/test_compaction_prepare_fallback.py tests/hermes_state/test_transcript_write_diagnostics.py tests/hermes_state/test_compression_lease_refresh_before_publish.py
+scripts/run_tests.sh tests/persistence_sqlite/core/test_prune_pass_bounds.py tests/persistence_sqlite/core/test_auto_prune_window_close.py tests/persistence_sqlite/core/test_cron_only_retention.py tests/gateway/test_background_housekeeping_chore.py tests/hermes_cli/test_sessions_prune_window.py tests/gateway/test_state_db_maintenance_window.py tests/hermes_cli/test_session_vacuum_config.py tests/persistence_sqlite/core/test_hermes_state.py tests/persistence_sqlite/core/test_write_lock_owner_attribution.py tests/persistence_sqlite/core/test_compaction_write_metrics.py tests/persistence_sqlite/core/test_compaction_prepare_snapshot.py tests/persistence_sqlite/core/test_compaction_prepare_fallback.py tests/persistence_sqlite/core/test_transcript_write_diagnostics.py tests/persistence_sqlite/conversation_store/test_compression_lease_refresh_before_publish.py
 ```
 
 ## Retirement

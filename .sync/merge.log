@@ -1,0 +1,1845 @@
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review cli-commands.md_99gTwxFW
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review context-compression-and-caching.md_odMBG3g8
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review submissionCore.ts_zipT1spn
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review session_workdir.py_TU1Qojx8
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review prompt_turn.py_JAkaeBfU
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review file_tools_write_guards.py_2KPxctDR
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review file_tools.py_iaHpg01U
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review local_env_policy.py_gtg6ycGU
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review delegate_tool_child_run.py_wrBWeuKq
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review delegate_tool.py_S7Np8bpG
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_ssh_session_cwd_persistence.py_r3gokqLC
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review test_session_git_metadata_generation.py_F9hSMICv
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_reap_respects_canonical_ledger.py_Set9Kp1a
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_notification_refusal_backoff.py_lNhfWwk9
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_lazy_session_regressions.py_8H4kc9ms
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_hosted_room_driver_runtime_wait_budget.py_FRoEv5Nc
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_hosted_room_driver_runtime.py_FXswNYSx
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_search_budget_truncation.py_ZkcecFwt
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_reaction_session_identity.py_Yj32cMdV
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_bot_mode_dm_outcomes.py_cS3oa2XX
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_async_delegation.py_3eTL5Spn
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_runtime_worker_metadata.py_eD3GcEnj
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_runtime_worker_compression_annotations.py_juRZewjc
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_runtime_worker_compression_admission.py_5Ka39W3E
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_runtime_worker_compaction.py_lGnrTwyX
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_zeroed_db_quarantine_race.py_yik24cuY
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_state_db_holders.py_215DThFL
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_state_db_darwin_fd_scan_hang.py_McEzFWBX
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_holder_read_conn_pool.py_uZ00z6Pd
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review test_fts_runtime_rebuild.py_YkutjN7r
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review test_compression_lease_refresh_before_publish.py_clkL20Go
+INFO Mergiraf: Solved 4 conflicts. Review with: mergiraf review test_append_messages_batch.py_xVK2lWpz
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_update_finish.py_G1hp4NYa
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_sessions_export_retention.py_Nqjtwlb8
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_session_vacuum_config.py_kDckA99S
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_session_mutation_standalone.py_NA16IAp4
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_kanban_managed_worker_loss.py_3O1fcnhx
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_goals.py_j7Up4pZi
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_gateway_resume_launch_key.py_70babMAX
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_cli_undo_rollback_hint.py_T7RSSDZ2
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_cli_queue_gateway_fifo.py_jDG5IDBV
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_worker_reservation_automation_principal.py_3OSLyFKk
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_worker_register_restriction.py_6e8GoVpI
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review test_worker_delegation_bridge.py_OPCBbtyx
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_webhook_session_close.py_kvVCGSQx
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_webhook_authority.py_ocm58uxK
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_unviewed_completion_notes.py_p5cBAe76
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review test_unknown_automation_settles.py_pmnqzqSy
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review test_telegram_topic_profile_isolation.py_53fkzPyK
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_telegram_thread_fallback.py_TxHMy8fA
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_session_viewer_automation.py_VkGtV1fI
+INFO Mergiraf: Solved 3 conflicts. Review with: mergiraf review test_session_transcript_snapshot.py_P8BzX1Z4
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review test_session_policy_shadowed_custom_create.py_f4tTmY98
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_session_local_title.py_0cympEpw
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_session_hosted_controls.py_tIN91t6c
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_session_bot_target_lifecycle.py_1N6FYYZh
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_session_bot_state.py_X2M1coTI
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_session_authority_cancel_settlement.py_CZbmf560
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review test_run_runtime_hot_serve_cleanup.py_10Kq7iM0
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_restart_wait_prompt_reach.py_ThIcck6E
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_profile_retire_stops_turns.py_fqxWA2uy
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_pending_queue_spool.py_qeDLiILg
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_native_media_ownership.py_BdYPCSn4
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_native_media_history_retention.py_GJDDaDFB
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review test_native_media_budget.py_vn5pG7Yg
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_native_admission_edit.py_lk2AYeoT
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review test_native_admission_arrival_order.py_VcFGIjBv
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_media_release_after_delivery.py_p2v3KD3S
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_mcp_reload_new_server.py_QUdvCdPJ
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_managed_worker_trampoline.py_jBn9WtqH
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_managed_worker_tool_events.py_IB4HUYgk
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_managed_worker_fencing.py_Am1h4zCr
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_managed_worker_drain.py_2DoYC5aR
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review test_loop_command.py_KIMUtB9x
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_local_session_orphan_end.py_aoNGRCLL
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_local_recovery_pre_profile_origin.py_mB51zUSF
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_local_producer_admission.py_H4b13zqY
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_local_post_delivery.py_KP7C5tuP
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_local_closed_retirement.py_KDQcdFQL
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review test_lifecycle_state_db_check.py_npVTrTAr
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_hosted_rooms.py_WSETVaS4
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_hosted_room_retired_admission.py_yQiM2Lzk
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_hosted_room_member_binding.py_jQNtsSpO
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_hosted_document_custody.py_HLwXDffg
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_heartbeat_inflight_owner_scan.py_9P1nPsOa
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review test_gateway_shutdown.py_rbsaAFlx
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_completion_fold.py_moPu92Do
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_busy_voice_note_transcribed_once.py_a8Ctszqw
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_busy_burst_serial_reader.py_Gg0Ni6yW
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_branch_thread_command.py_qU88ygyb
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_branch_routing_columns.py_cqodsDfy
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_bot_result_recovery.py_0sZxDqoX
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review test_background_command.py_8LHB46YR
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_automation_retry.py_dQ3FW913
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_automation_notification_category.py_omn3nQey
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_authority_busy_plaintext_approval.py_tY1GC6ZV
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_api_unknown_resolution.py_uDhFj3cn
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_api_session_chat_store_error.py_Hax9KpG8
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_api_server.py_uqAuqRyj
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_api_runs_admission_storage_error.py_wbtJwjOF
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_api_run_steer_before_adopt.py_huKqpdZB
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_api_admission_off_loop.py_q0RunodV
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review test_adversarial_settlement_review.py_PwviNoZ8
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_relay_late_native_recovery.py_K8w0TnYm
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review webapp_listener_peer.py_b78k6kTg
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review webapp_gated_sign_out_peer.py_yFsU9Pyf
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review webapp_fallback_peer.py_CAwjQZrG
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review native_role_peer.py_TmLdKVeL
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review native_ingress_trust_peer.py_jYx7Ptgm
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review native_ingress_media_peer.py_l3tqvfRH
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review authority_stream_peer.py_L5ugBeMJ
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review authority_events_peer.py_h8W2kMkt
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review authority_controls_peer.py_VqLDj6dC
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review api_authority_peer.py_JcuMsVFU
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_fresh_process_entrypoints.py_BbKgRn1k
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_run_error_diagnostics.py_YtCqFS4a
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_messaging_gated_selection.py_js0nbfWL
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_vault_keychain_native.py_grm50Z3G
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_vault_backend_browser.py_tnGJX7h0
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_session_snapshot_removal.py_Qbob39tg
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_session_prompt_refresh.py_r1Yk85Gw
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review test_runtime_scope.py_NQq9Stb4
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_reference_handoff_active_turn.py_gsgZmtCU
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_memory_provider_unavailable_warning.py_asq1MHqJ
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_compression_concurrent_fork.py_52Tjist0
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review test_gateway_submit_retry.py_ytmjviyn
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_gateway_retry_command.py_h3rlvQiS
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_gateway_compressed_reopen.py_BgVrPVue
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_gateway_acp_session_end.py_EpsvhspH
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review test_failed_turn_closure.py_TzMdUpfM
+INFO Mergiraf: Solved 5 conflicts. Review with: mergiraf review boundary_lint_baseline.json_NyU1E0fd
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review workspace.py_DPfQVhCT
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review operations.py_5ph1OAp8
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review environment.py_aeGmrQ7v
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review adapter.py_vwkunmF3
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review disk_cleanup.py_Biz8xFFt
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review timeline.py_9mvpA4lM
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review _reconcile.py_7SjURp9d
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review dbfile.py_X0gsF3mL
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review worktree_ops.py_jipDVVA0
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review plugins.py_XFr8JVCe
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review models.py_IS6a2XpK
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review kanban_db_dispatch.py_7lTugWnd
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review gateway_client.py_kej7QYHB
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review cli_init_mixin.py_W2vsLxQ1
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review session_worker_delegation.py_MPQqnCgi
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review session_worker_child.py_2jWAozSm
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review session_viewer_automation.py_iKkbXvhO
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review session_route_recovery.py_B1sq0QKi
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review session_retry_admission.py_6VqQUDlc
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review session_managed_worker.py_I16ZKiKJ
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review session_ingress.py_mBoZBhsJ
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review session_controls.py_B51zQ5Ep
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review session_completion_notes.py_P5c5gaQs
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review session_busy_controls.py_mXiQuNKc
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review session_authorities.py_5CEmtbep
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review session_api.py_Xo023Mhl
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review run_topics.py_GBiO3h5i
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review run_shutdown.py_SCNJyrdh
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review run_plugin_injection.py_ktZGENru
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review run_notifications_ownership.py_2stHVR2V
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review run_inbound_hooks.py_CETyrMAE
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review run_busy.py_qpnYCoYY
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review webhook_ingress.py_ACUbGjoY
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review api_server_runs.py_7EICFwed
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review api_server_response_admissions.py_K5vfwYtX
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review config.py_t0wHfqsp
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review scheduler_authority.py_4kjLHLkf
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review queue-if-busy.ts_8eH6wnah
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review turn_preflight.py_B65eqn6s
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review turn_facade_lease.py_ABOAj4IH
+INFO Mergiraf: Solved 2 conflicts. Review with: mergiraf review turn_context.py_O4PbZ8Nu
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review turn_api_request.py_PxyMrPlV
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review session_persistence.py_ZxTQBIpi
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review moa_loop.py_ED7IwEBN
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review inline_tool_executors.py_jmekjAyl
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review image_routing.py_aD9dMOUg
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review conversation_compression_archive.py_QDCHu2Mw
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review compaction_events.py_q6BKChI7
+INFO Mergiraf: Solved 1 conflict. Review with: mergiraf review codex_responses_adapter.py_KvTHxKNP
+CONFLICT (modify/delete): .github/actionlint.yaml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/actionlint.yaml left in tree.
+CONFLICT (modify/delete): .github/workflows/canary-release.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/canary-release.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/catalog-tests.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/catalog-tests.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/ci.yaml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/ci.yaml left in tree.
+CONFLICT (modify/delete): .github/workflows/deploy-site.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/deploy-site.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/desktop-bundle-smoke.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/desktop-bundle-smoke.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/desktop-bundled-release.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/desktop-bundled-release.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/docker.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/docker.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/docs-search-monitor.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/docs-search-monitor.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/docs-site-checks.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/docs-site-checks.yml left in tree.
+Auto-merging .github/workflows/e2e-desktop-core.yml
+CONFLICT (content): Merge conflict in .github/workflows/e2e-desktop-core.yml
+CONFLICT (modify/delete): .github/workflows/e2e-desktop-update.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/e2e-desktop-update.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/e2e-desktop.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/e2e-desktop.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/install-e2e-red.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/install-e2e-red.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/install-e2e-run.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/install-e2e-run.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/install-e2e-windows-run.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/install-e2e-windows-run.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/install-e2e.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/install-e2e.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/js-tests.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/js-tests.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/lint.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/lint.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/pm-bundle.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/pm-bundle.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/remote-backends.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/remote-backends.yml left in tree.
+Auto-merging .github/workflows/repo-guards.yml
+CONFLICT (content): Merge conflict in .github/workflows/repo-guards.yml
+CONFLICT (modify/delete): .github/workflows/rust-tests.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/rust-tests.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/sandbox-image.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/sandbox-image.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/stable-release-publication.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/stable-release-publication.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/stable-release.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/stable-release.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/tests-os.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/tests-os.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/tests.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/tests.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/windows-bundle-sdk.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/windows-bundle-sdk.yml left in tree.
+CONFLICT (modify/delete): .github/workflows/windows-install-update-e2e.yml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of .github/workflows/windows-install-update-e2e.yml left in tree.
+Auto-merging AGENTS.md
+Auto-merging CONTRIBUTING.md
+Auto-merging acp_adapter/commands.py
+Auto-merging acp_adapter/gateway_server.py
+Auto-merging acp_adapter/model_catalog.py
+Auto-merging acp_adapter/server.py
+Auto-merging acp_adapter/session.py
+Auto-merging agent/AGENTS.md
+Auto-merging agent/agent_init.py
+CONFLICT (content): Merge conflict in agent/agent_init.py
+Auto-merging agent/agent_runtime_helpers.py
+CONFLICT (content): Merge conflict in agent/agent_runtime_helpers.py
+Auto-merging agent/auxiliary_client.py
+CONFLICT (content): Merge conflict in agent/auxiliary_client.py
+Auto-merging agent/auxiliary_hooks.py
+Auto-merging agent/background_review.py
+Auto-merging agent/chat_completion_helpers.py
+CONFLICT (content): Merge conflict in agent/chat_completion_helpers.py
+Auto-merging agent/chat_completion_helpers_relay.py
+Auto-merging agent/codex_responses_adapter.py
+Auto-merging agent/codex_runtime.py
+Auto-merging agent/compaction_events.py
+Auto-merging agent/context_compressor.py
+CONFLICT (content): Merge conflict in agent/context_compressor.py
+Auto-merging agent/context_compressor_prune.py
+CONFLICT (content): Merge conflict in agent/context_compressor_prune.py
+Auto-merging agent/conversation_compression.py
+CONFLICT (content): Merge conflict in agent/conversation_compression.py
+Auto-merging agent/conversation_compression_archive.py
+Auto-merging agent/conversation_compression_manual.py
+Auto-merging agent/conversation_loop.py
+CONFLICT (content): Merge conflict in agent/conversation_loop.py
+Auto-merging agent/credential_pool.py
+Auto-merging agent/curator.py
+Auto-merging agent/error_classifier.py
+Auto-merging agent/error_surface.py
+Auto-merging agent/fallback_notice.py
+CONFLICT (add/add): Merge conflict in agent/fallback_notice.py
+Auto-merging agent/file_safety.py
+Auto-merging agent/image_routing.py
+Auto-merging agent/inline_tool_executors.py
+Auto-merging agent/memory_context.py
+CONFLICT (content): Merge conflict in agent/memory_context.py
+Auto-merging agent/memory_manager.py
+CONFLICT (content): Merge conflict in agent/memory_manager.py
+Auto-merging agent/message_metadata.py
+Auto-merging agent/message_sanitization.py
+Auto-merging agent/micro_compaction.py
+CONFLICT (content): Merge conflict in agent/micro_compaction.py
+Auto-merging agent/moa_loop.py
+Auto-merging agent/model_metadata.py
+Auto-merging agent/models_dev.py
+Auto-merging agent/plugin_live_notes.py
+CONFLICT (content): Merge conflict in agent/plugin_live_notes.py
+Auto-merging agent/process_bootstrap.py
+Auto-merging agent/prompt_builder.py
+Auto-merging agent/prompt_refresh.py
+CONFLICT (content): Merge conflict in agent/prompt_refresh.py
+Auto-merging agent/reasoning_effort.py
+Auto-merging agent/reasoning_summaries.py
+Auto-merging agent/replay_cleanup.py
+Auto-merging agent/runtime_session_child.py
+Auto-merging agent/runtime_session_compression.py
+Auto-merging agent/runtime_session_store.py
+Auto-merging agent/session_persistence.py
+Auto-merging agent/side_question_request.py
+Auto-merging agent/skill_utils.py
+Auto-merging agent/status_output.py
+CONFLICT (content): Merge conflict in agent/status_output.py
+Auto-merging agent/stream_delivery.py
+Auto-merging agent/system_prompt.py
+Auto-merging agent/title_generator.py
+CONFLICT (content): Merge conflict in agent/title_generator.py
+Auto-merging agent/tool_call_batches.py
+Auto-merging agent/tool_dispatch_helpers.py
+Auto-merging agent/tool_executor/__init__.py
+CONFLICT (content): Merge conflict in agent/tool_executor/__init__.py
+Auto-merging agent/transcript_repair.py
+CONFLICT (content): Merge conflict in agent/transcript_repair.py
+Auto-merging agent/transports/chat_completions.py
+Auto-merging agent/turn_api_error.py
+Auto-merging agent/turn_api_request.py
+Auto-merging agent/turn_context.py
+Auto-merging agent/turn_context_compaction.py
+Auto-merging agent/turn_explainers.py
+Auto-merging agent/turn_facade.py
+Auto-merging agent/turn_facade_lease.py
+Auto-merging agent/turn_failure_copy.py
+Auto-merging agent/turn_final_response.py
+Auto-merging agent/turn_finalizer.py
+CONFLICT (content): Merge conflict in agent/turn_finalizer.py
+Auto-merging agent/turn_iteration_prep.py
+Auto-merging agent/turn_preflight.py
+Auto-merging agent/turn_recovery.py
+Auto-merging agent/turn_request_assembly.py
+Auto-merging agent/turn_response_check.py
+Auto-merging agent/turn_tool_round.py
+Auto-merging agent/turn_truncation.py
+Auto-merging agent/turn_usage.py
+Auto-merging agent/usage_pricing.py
+Auto-merging agent/vault_backends/onepassword.py
+Auto-merging agent/vault_login_classifier.py
+CONFLICT (content): Merge conflict in agent/vault_login_classifier.py
+Auto-merging agent/vision_message_prep.py
+Auto-merging apps/desktop/e2e/core/webapp-stale-journal.spec.ts
+CONFLICT (content): Merge conflict in apps/desktop/e2e/core/webapp-stale-journal.spec.ts
+Auto-merging apps/desktop/electron/fixtures/source-backend.py
+CONFLICT (content): Merge conflict in apps/desktop/electron/fixtures/source-backend.py
+Auto-merging apps/desktop/electron/git-review-ops.test.ts
+Auto-merging apps/desktop/electron/updater/checkout-source.test.ts
+Auto-merging apps/desktop/src/api/client.ts
+Auto-merging apps/desktop/src/app/chat/composer/hooks/use-composer-queue.test.tsx
+Auto-merging apps/desktop/src/app/chat/composer/hooks/use-composer-queue.ts
+Auto-merging apps/desktop/src/app/chat/composer/hooks/use-composer-submit.ts
+Auto-merging apps/desktop/src/app/chat/composer/types.ts
+Auto-merging apps/desktop/src/app/chat/index.tsx
+Auto-merging apps/desktop/src/app/session/hooks/use-background-queue-drain.test.tsx
+Auto-merging apps/desktop/src/app/session/hooks/use-background-queue-drain.ts
+Auto-merging apps/desktop/src/app/session/hooks/use-prompt-actions/index.test.tsx
+Auto-merging apps/desktop/src/app/session/hooks/use-prompt-actions/queue-if-busy.ts
+Auto-merging apps/desktop/src/app/session/hooks/use-prompt-actions/slash.ts
+Auto-merging apps/desktop/src/app/session/hooks/use-prompt-actions/submit.ts
+Auto-merging apps/desktop/src/app/session/hooks/use-prompt-actions/utils.ts
+Auto-merging apps/desktop/src/lib/chat-messages/hydration.ts
+Auto-merging apps/desktop/src/lib/chat-messages/types.ts
+Auto-merging apps/desktop/src/store/composer-queue.ts
+Auto-merging apps/shared/src/gateway-contract.generated.ts
+CONFLICT (content): Merge conflict in apps/shared/src/gateway-contract.generated.ts
+Auto-merging apps/shared/src/gateway-contract.openrpc.json
+Auto-merging apps/shared/src/gateway-types.ts
+CONFLICT (content): Merge conflict in apps/shared/src/gateway-types.ts
+Auto-merging cli-config.yaml.example
+CONFLICT (content): Merge conflict in cli-config.yaml.example
+Auto-merging cli.py
+Auto-merging contributors/emails/ghgoodreau@protonmail.com
+CONFLICT (add/add): Merge conflict in contributors/emails/ghgoodreau@protonmail.com
+Auto-merging contributors/emails/kvnloo@users.noreply.github.com
+CONFLICT (add/add): Merge conflict in contributors/emails/kvnloo@users.noreply.github.com
+Auto-merging cron/constants.py
+Auto-merging cron/scheduler.py
+CONFLICT (content): Merge conflict in cron/scheduler.py
+Auto-merging cron/scheduler_authority.py
+Auto-merging cron/scheduler_bookkeeping.py
+Auto-merging cron/scheduler_delivery.py
+CONFLICT (content): Merge conflict in cron/scheduler_delivery.py
+Auto-merging cron/scheduler_detached_worker.py
+Auto-merging cron/scheduler_provider.py
+Auto-merging cron/scheduler_tick.py
+Auto-merging evals/prefix_rediet/worker.py
+Auto-merging gateway/config.py
+Auto-merging gateway/control_socket.py
+Auto-merging gateway/delivery_ledger.py
+CONFLICT (content): Merge conflict in gateway/delivery_ledger.py
+Auto-merging gateway/kanban_watchers_notifier.py
+Auto-merging gateway/lifecycle_ledger.py
+CONFLICT (content): Merge conflict in gateway/lifecycle_ledger.py
+Auto-merging gateway/platform_registry.py
+Auto-merging gateway/platforms/api_server.py
+CONFLICT (content): Merge conflict in gateway/platforms/api_server.py
+Auto-merging gateway/platforms/api_server_openai_routes.py
+Auto-merging gateway/platforms/api_server_response_admissions.py
+Auto-merging gateway/platforms/api_server_runs.py
+Auto-merging gateway/platforms/event.py
+CONFLICT (content): Merge conflict in gateway/platforms/event.py
+Auto-merging gateway/platforms/webhook.py
+Auto-merging gateway/platforms/webhook_ingress.py
+Auto-merging gateway/plugin_keyless_inject.py
+Auto-merging gateway/readiness.py
+Auto-merging gateway/response_filters.py
+Auto-merging gateway/restart.py
+Auto-merging gateway/restart_when_idle.py
+CONFLICT (content): Merge conflict in gateway/restart_when_idle.py
+Auto-merging gateway/run.py
+CONFLICT (content): Merge conflict in gateway/run.py
+Auto-merging gateway/run_adapters.py
+CONFLICT (content): Merge conflict in gateway/run_adapters.py
+Auto-merging gateway/run_adapters_recovery.py
+Auto-merging gateway/run_agent_cache.py
+Auto-merging gateway/run_auto_resume.py
+Auto-merging gateway/run_background.py
+Auto-merging gateway/run_bootstrap.py
+CONFLICT (content): Merge conflict in gateway/run_bootstrap.py
+Auto-merging gateway/run_busy.py
+Auto-merging gateway/run_config_loaders.py
+Auto-merging gateway/run_idle_gates.py
+Auto-merging gateway/run_inbound.py
+CONFLICT (content): Merge conflict in gateway/run_inbound.py
+Auto-merging gateway/run_inbound_hooks.py
+Auto-merging gateway/run_notifications.py
+CONFLICT (content): Merge conflict in gateway/run_notifications.py
+Auto-merging gateway/run_notifications_ownership.py
+Auto-merging gateway/run_notifications_update.py
+Auto-merging gateway/run_plugin_injection.py
+Auto-merging gateway/run_profile_reconcile.py
+Auto-merging gateway/run_runtime.py
+CONFLICT (content): Merge conflict in gateway/run_runtime.py
+Auto-merging gateway/run_shutdown.py
+Auto-merging gateway/run_startup.py
+CONFLICT (content): Merge conflict in gateway/run_startup.py
+Auto-merging gateway/run_topics.py
+CONFLICT (modify/delete): gateway/run_turn.py deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of gateway/run_turn.py left in tree.
+Auto-merging gateway/run_turn_hygiene.py
+CONFLICT (content): Merge conflict in gateway/run_turn_hygiene.py
+Auto-merging gateway/run_turn_persistence.py
+Auto-merging gateway/run_turn_prepare.py
+CONFLICT (content): Merge conflict in gateway/run_turn_prepare.py
+Auto-merging gateway/run_turn_runner.py
+CONFLICT (content): Merge conflict in gateway/run_turn_runner.py
+Auto-merging gateway/run_watchers.py
+Auto-merging gateway/runtime_ownership.py
+Auto-merging gateway/session.py
+CONFLICT (content): Merge conflict in gateway/session.py
+Auto-merging gateway/session_acp_lifecycle.py
+CONFLICT (content): Merge conflict in gateway/session_acp_lifecycle.py
+Auto-merging gateway/session_api.py
+Auto-merging gateway/session_api_turn.py
+CONFLICT (content): Merge conflict in gateway/session_api_turn.py
+Auto-merging gateway/session_authorities.py
+Auto-merging gateway/session_authority.py
+CONFLICT (content): Merge conflict in gateway/session_authority.py
+Auto-merging gateway/session_automation.py
+CONFLICT (content): Merge conflict in gateway/session_automation.py
+Auto-merging gateway/session_busy_controls.py
+Auto-merging gateway/session_cli_turn.py
+Auto-merging gateway/session_cold_review.py
+Auto-merging gateway/session_completion_notes.py
+Auto-merging gateway/session_context.py
+CONFLICT (content): Merge conflict in gateway/session_context.py
+Auto-merging gateway/session_controls.py
+Auto-merging gateway/session_cron.py
+CONFLICT (content): Merge conflict in gateway/session_cron.py
+Auto-merging gateway/session_detached.py
+CONFLICT (content): Merge conflict in gateway/session_detached.py
+Auto-merging gateway/session_envelope.py
+CONFLICT (content): Merge conflict in gateway/session_envelope.py
+Auto-merging gateway/session_execution.py
+Auto-merging gateway/session_ingress.py
+Auto-merging gateway/session_ingress_context.py
+CONFLICT (content): Merge conflict in gateway/session_ingress_context.py
+Auto-merging gateway/session_ingress_media.py
+CONFLICT (content): Merge conflict in gateway/session_ingress_media.py
+Auto-merging gateway/session_kanban.py
+CONFLICT (content): Merge conflict in gateway/session_kanban.py
+Auto-merging gateway/session_lifecycle.py
+Auto-merging gateway/session_llm_oneshot.py
+Auto-merging gateway/session_local.py
+Auto-merging gateway/session_local_migration.py
+CONFLICT (content): Merge conflict in gateway/session_local_migration.py
+Auto-merging gateway/session_local_recovery.py
+CONFLICT (content): Merge conflict in gateway/session_local_recovery.py
+Auto-merging gateway/session_managed_worker.py
+Auto-merging gateway/session_messaging_picks.py
+Auto-merging gateway/session_mutation_model.py
+Auto-merging gateway/session_persistence.py
+CONFLICT (content): Merge conflict in gateway/session_persistence.py
+Auto-merging gateway/session_picker_fields.py
+CONFLICT (content): Merge conflict in gateway/session_picker_fields.py
+Auto-merging gateway/session_policy.py
+Auto-merging gateway/session_prune.py
+CONFLICT (content): Merge conflict in gateway/session_prune.py
+Auto-merging gateway/session_queued_controls.py
+CONFLICT (content): Merge conflict in gateway/session_queued_controls.py
+Auto-merging gateway/session_recovery.py
+Auto-merging gateway/session_refine.py
+Auto-merging gateway/session_results.py
+Auto-merging gateway/session_retirement.py
+Auto-merging gateway/session_retry_admission.py
+Auto-merging gateway/session_route_recovery.py
+Auto-merging gateway/session_settlement_recovery.py
+CONFLICT (content): Merge conflict in gateway/session_settlement_recovery.py
+Auto-merging gateway/session_transcript.py
+CONFLICT (content): Merge conflict in gateway/session_transcript.py
+Auto-merging gateway/session_tui_ops.py
+Auto-merging gateway/session_tui_side.py
+Auto-merging gateway/session_unattended_unknown.py
+CONFLICT (content): Merge conflict in gateway/session_unattended_unknown.py
+Auto-merging gateway/session_viewer_automation.py
+Auto-merging gateway/session_viewer_close.py
+Auto-merging gateway/session_worker.py
+CONFLICT (content): Merge conflict in gateway/session_worker.py
+Auto-merging gateway/session_worker_child.py
+Auto-merging gateway/session_worker_construct.py
+Auto-merging gateway/session_worker_delegation.py
+Auto-merging gateway/session_worker_reservation.py
+CONFLICT (content): Merge conflict in gateway/session_worker_reservation.py
+Auto-merging gateway/shutdown_flush.py
+CONFLICT (content): Merge conflict in gateway/shutdown_flush.py
+Auto-merging gateway/shutdown_watchdog.py
+CONFLICT (content): Merge conflict in gateway/shutdown_watchdog.py
+Auto-merging gateway/slash_commands.py
+Auto-merging gateway/slash_commands_model.py
+Auto-merging gateway/slash_commands_session.py
+CONFLICT (content): Merge conflict in gateway/slash_commands_session.py
+Auto-merging gateway/slash_commands_status.py
+Auto-merging gateway/status.py
+Auto-merging gateway/turn_thread_reset.py
+Auto-merging gateway/wake.py
+Auto-merging hermes_cli/AGENTS.md
+Auto-merging hermes_cli/_early_recovery.py
+Auto-merging hermes_cli/_subprocess_compat.py
+Auto-merging hermes_cli/auth_constants.py
+Auto-merging hermes_cli/backup.py
+CONFLICT (content): Merge conflict in hermes_cli/backup.py
+Auto-merging hermes_cli/backup_restore.py
+Auto-merging hermes_cli/backup_sqlite.py
+Auto-merging hermes_cli/chat_launch.py
+Auto-merging hermes_cli/cli_agent_setup_mixin.py
+Auto-merging hermes_cli/cli_auto_maintenance.py
+Auto-merging hermes_cli/cli_chat_turn_mixin.py
+Auto-merging hermes_cli/cli_commands_mixin.py
+Auto-merging hermes_cli/cli_commands_session_tools.py
+Auto-merging hermes_cli/cli_config_load.py
+Auto-merging hermes_cli/cli_init_mixin.py
+Auto-merging hermes_cli/cli_loops_mixin.py
+Auto-merging hermes_cli/cli_model_switch_mixin.py
+CONFLICT (content): Merge conflict in hermes_cli/cli_model_switch_mixin.py
+Auto-merging hermes_cli/cli_session_mixin.py
+CONFLICT (content): Merge conflict in hermes_cli/cli_session_mixin.py
+Auto-merging hermes_cli/cli_shutdown.py
+Auto-merging hermes_cli/cli_terminal_mixin.py
+Auto-merging hermes_cli/cli_tui_runtime_mixin.py
+Auto-merging hermes_cli/codex_models.py
+Auto-merging hermes_cli/config.py
+Auto-merging hermes_cli/config_backend.py
+Auto-merging hermes_cli/config_defaults.py
+Auto-merging hermes_cli/config_home.py
+Auto-merging hermes_cli/config_migrations.py
+CONFLICT (content): Merge conflict in hermes_cli/config_migrations.py
+Auto-merging hermes_cli/context_switch_guard.py
+Auto-merging hermes_cli/data_cleanup.py
+Auto-merging hermes_cli/default_plugins.py
+CONFLICT (content): Merge conflict in hermes_cli/default_plugins.py
+Auto-merging hermes_cli/doctor_state.py
+Auto-merging hermes_cli/doctor_tools.py
+Auto-merging hermes_cli/gateway.py
+CONFLICT (content): Merge conflict in hermes_cli/gateway.py
+Auto-merging hermes_cli/gateway_agent.py
+Auto-merging hermes_cli/gateway_chat.py
+Auto-merging hermes_cli/gateway_client.py
+Auto-merging hermes_cli/gateway_launchd.py
+Auto-merging hermes_cli/gateway_runtime.py
+CONFLICT (content): Merge conflict in hermes_cli/gateway_runtime.py
+Auto-merging hermes_cli/gateway_runtime_service.py
+Auto-merging hermes_cli/gateway_runtime_service_identity.py
+Auto-merging hermes_cli/gateway_runtime_start.py
+Auto-merging hermes_cli/gateway_setup_service.py
+Auto-merging hermes_cli/gateway_setup_wizard.py
+Auto-merging hermes_cli/goals.py
+CONFLICT (content): Merge conflict in hermes_cli/goals.py
+Auto-merging hermes_cli/heartbeat.py
+Auto-merging hermes_cli/kanban_db_dispatch.py
+Auto-merging hermes_cli/kanban_owner_recovery.py
+Auto-merging hermes_cli/kanban_worker_log.py
+CONFLICT (content): Merge conflict in hermes_cli/kanban_worker_log.py
+Auto-merging hermes_cli/left_core_migration.py
+CONFLICT (content): Merge conflict in hermes_cli/left_core_migration.py
+Auto-merging hermes_cli/loops.py
+CONFLICT (content): Merge conflict in hermes_cli/loops.py
+Auto-merging hermes_cli/main.py
+CONFLICT (content): Merge conflict in hermes_cli/main.py
+Auto-merging hermes_cli/memory_provider_migration.py
+Auto-merging hermes_cli/models.py
+Auto-merging hermes_cli/observability/schemas/hermes.shared_metrics.v4.schema.json
+Auto-merging hermes_cli/observability/shared_metrics.py
+Auto-merging hermes_cli/observability/shared_metrics_contract.py
+CONFLICT (content): Merge conflict in hermes_cli/observability/shared_metrics_contract.py
+Auto-merging hermes_cli/observability/shared_metrics_fields.py
+Auto-merging hermes_cli/plugin_capabilities.py
+Auto-merging hermes_cli/plugin_host.py
+CONFLICT (content): Merge conflict in hermes_cli/plugin_host.py
+Auto-merging hermes_cli/plugin_validate.py
+Auto-merging hermes_cli/plugins.py
+Auto-merging hermes_cli/plugins_context.py
+Auto-merging hermes_cli/plugins_ledger.py
+Auto-merging hermes_cli/profile_memory_config.py
+Auto-merging hermes_cli/profiles.py
+Auto-merging hermes_cli/profiles_remove.py
+Auto-merging hermes_cli/runtime_provider.py
+Auto-merging hermes_cli/runtime_provider_custom.py
+Auto-merging hermes_cli/runtime_state.py
+CONFLICT (content): Merge conflict in hermes_cli/runtime_state.py
+Auto-merging hermes_cli/session_recovery.py
+CONFLICT (content): Merge conflict in hermes_cli/session_recovery.py
+Auto-merging hermes_cli/sessions_cmd.py
+CONFLICT (content): Merge conflict in hermes_cli/sessions_cmd.py
+Auto-merging hermes_cli/sqlite_util.py
+Auto-merging hermes_cli/status.py
+Auto-merging hermes_cli/subcommands/gateway.py
+Auto-merging hermes_cli/subcommands/sessions.py
+CONFLICT (content): Merge conflict in hermes_cli/subcommands/sessions.py
+Auto-merging hermes_cli/update_cmd_fleet_verify.py
+CONFLICT (content): Merge conflict in hermes_cli/update_cmd_fleet_verify.py
+Auto-merging hermes_cli/update_cmd_maint.py
+Auto-merging hermes_cli/update_cmd_posix_pause.py
+Auto-merging hermes_cli/update_cmd_windows.py
+Auto-merging hermes_cli/venv_sync.py
+Auto-merging hermes_cli/version_info.py
+CONFLICT (content): Merge conflict in hermes_cli/version_info.py
+Auto-merging hermes_cli/web_git.py
+Auto-merging hermes_cli/web_models.py
+Auto-merging hermes_cli/web_routers/actions.py
+Auto-merging hermes_cli/web_routers/models.py
+CONFLICT (content): Merge conflict in hermes_cli/web_routers/models.py
+Auto-merging hermes_cli/web_routers/sessions.py
+CONFLICT (content): Merge conflict in hermes_cli/web_routers/sessions.py
+Auto-merging hermes_cli/web_server.py
+Auto-merging hermes_cli/web_server_chat.py
+Auto-merging hermes_cli/web_server_cron.py
+Auto-merging hermes_cli/welcome_trial.py
+Auto-merging hermes_cli/worktree_ops.py
+Auto-merging hermes_constants.py
+Auto-merging hermes_startup_watchdog.py
+Auto-merging hermes_state.py
+CONFLICT (content): Merge conflict in hermes_state.py
+Auto-merging hermes_state_common.py
+CONFLICT (content): Merge conflict in hermes_state_common.py
+CONFLICT (modify/delete): hermes_state_compression.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_compression.py left in tree.
+CONFLICT (modify/delete): hermes_state_coverage.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_coverage.py left in tree.
+CONFLICT (modify/delete): hermes_state_detached_results.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_detached_results.py left in tree.
+CONFLICT (modify/delete): hermes_state_fts.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_fts.py left in tree.
+CONFLICT (modify/delete): hermes_state_gateway.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_gateway.py left in tree.
+CONFLICT (modify/delete): hermes_state_local.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_local.py left in tree.
+CONFLICT (modify/delete): hermes_state_local_lineage.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_local_lineage.py left in tree.
+CONFLICT (modify/delete): hermes_state_maintenance.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_maintenance.py left in tree.
+CONFLICT (modify/delete): hermes_state_media.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_media.py left in tree.
+CONFLICT (modify/delete): hermes_state_messages.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_messages.py left in tree.
+CONFLICT (modify/delete): hermes_state_mutation_chat_pick.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_mutation_chat_pick.py left in tree.
+CONFLICT (modify/delete): hermes_state_mutation_prepared.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_mutation_prepared.py left in tree.
+CONFLICT (modify/delete): hermes_state_mutation_retirement.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_mutation_retirement.py left in tree.
+CONFLICT (modify/delete): hermes_state_portability.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_portability.py left in tree.
+CONFLICT (modify/delete): hermes_state_prune_rewrite.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_prune_rewrite.py left in tree.
+CONFLICT (modify/delete): hermes_state_rewind.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_rewind.py left in tree.
+CONFLICT (modify/delete): hermes_state_runtime.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_runtime.py left in tree.
+CONFLICT (modify/delete): hermes_state_schema.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_schema.py left in tree.
+CONFLICT (modify/delete): hermes_state_search.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_search.py left in tree.
+CONFLICT (modify/delete): hermes_state_sessions.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_sessions.py left in tree.
+CONFLICT (modify/delete): hermes_state_stored_reads.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_stored_reads.py left in tree.
+CONFLICT (modify/delete): hermes_state_telegram.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_telegram.py left in tree.
+CONFLICT (modify/delete): hermes_state_titles.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_titles.py left in tree.
+CONFLICT (modify/delete): hermes_state_todo.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_todo.py left in tree.
+CONFLICT (modify/delete): hermes_state_usage.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of hermes_state_usage.py left in tree.
+Auto-merging locales/af.yaml
+Auto-merging locales/ar.yaml
+Auto-merging locales/de.yaml
+Auto-merging locales/en.yaml
+Auto-merging locales/es.yaml
+Auto-merging locales/fr.yaml
+Auto-merging locales/ga.yaml
+Auto-merging locales/hu.yaml
+Auto-merging locales/it.yaml
+Auto-merging locales/ja.yaml
+Auto-merging locales/ko.yaml
+Auto-merging locales/pt.yaml
+Auto-merging locales/ru.yaml
+Auto-merging locales/tr.yaml
+Auto-merging locales/uk.yaml
+Auto-merging locales/zh-hant.yaml
+Auto-merging locales/zh.yaml
+Auto-merging model_tools.py
+CONFLICT (content): Merge conflict in model_tools.py
+Auto-merging persistence/sqlite/_state/dbfile.py
+Auto-merging persistence/sqlite/_state/errors.py
+CONFLICT (content): Merge conflict in persistence/sqlite/_state/errors.py
+Auto-merging persistence/sqlite/_state/health.py
+Auto-merging persistence/sqlite/_state/holders.py
+Auto-merging persistence/sqlite/_state/keys.py
+Auto-merging persistence/sqlite/_state/lockowners.py
+Auto-merging persistence/sqlite/_state/readpool.py
+Auto-merging persistence/sqlite/_state/repair.py
+Auto-merging persistence/sqlite/admin/_reconcile.py
+Auto-merging persistence/sqlite/admin/profile_repair.py
+CONFLICT (content): Merge conflict in persistence/sqlite/admin/profile_repair.py
+Auto-merging persistence/sqlite/conversation/_store/identity.py
+CONFLICT (content): Merge conflict in persistence/sqlite/conversation/_store/identity.py
+Auto-merging persistence/sqlite/conversation/_store/model_config.py
+Auto-merging persistence/sqlite/conversation/_store/mutation_transcript.py
+Auto-merging persistence/sqlite/conversation/_store/timeline.py
+Auto-merging persistence/sqlite/workers/_compression.py
+CONFLICT (content): Merge conflict in persistence/sqlite/workers/_compression.py
+Auto-merging persistence/sqlite/workers/_context.py
+CONFLICT (content): Merge conflict in persistence/sqlite/workers/_context.py
+Auto-merging persistence/sqlite/workers/_lifecycle.py
+CONFLICT (content): Merge conflict in persistence/sqlite/workers/_lifecycle.py
+CONFLICT (modify/delete): plugin-catalog/camofox.yaml deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of plugin-catalog/camofox.yaml left in tree.
+Auto-merging plugin-catalog/hermes-cron.yaml
+Auto-merging plugin-catalog/holographic.yaml
+Auto-merging plugin-catalog/nextcloud-talk-platform.yaml
+Auto-merging plugins/disk-cleanup/__init__.py
+Auto-merging plugins/disk-cleanup/disk_cleanup.py
+Auto-merging plugins/platforms/discord/adapter.py
+Auto-merging plugins/platforms/feishu/adapter.py
+Auto-merging plugins/platforms/google_chat/adapter.py
+Auto-merging plugins/platforms/matrix/adapter.py
+Auto-merging plugins/platforms/photon/adapter.py
+Auto-merging plugins/platforms/telegram/adapter.py
+CONFLICT (content): Merge conflict in plugins/platforms/telegram/adapter.py
+Auto-merging plugins/platforms/telegram/telegram_dm_topic_send.py
+CONFLICT (modify/delete): plugins/platforms/telegram/telegram_flood_window.py deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of plugins/platforms/telegram/telegram_flood_window.py left in tree.
+Auto-merging plugins/platforms/whatsapp/adapter.py
+Auto-merging plugins/platforms/whatsapp_cloud/adapter.py
+Auto-merging plugins/plugin_storage.py
+CONFLICT (content): Merge conflict in plugins/plugin_storage.py
+Auto-merging pm/client.py
+Auto-merging pm/environment.py
+Auto-merging pm/environments.py
+Auto-merging pm/filesystem.py
+Auto-merging pm/install.py
+CONFLICT (content): Merge conflict in pm/install.py
+Auto-merging pm/install_states.py
+CONFLICT (content): Merge conflict in pm/install_states.py
+Auto-merging pm/lock.json
+Auto-merging pm/operations.py
+Auto-merging pm/packages.py
+Auto-merging pm/plugin_eviction.py
+CONFLICT (content): Merge conflict in pm/plugin_eviction.py
+Auto-merging pm/recovery.py
+Auto-merging pm/runtime.py
+CONFLICT (content): Merge conflict in pm/runtime.py
+Auto-merging pm/workspace.py
+Auto-merging providers/base.py
+Auto-merging pyproject.toml
+Auto-merging run_agent.py
+Auto-merging scripts/boundary_lint_baseline.json
+Auto-merging scripts/ci/classify_changes.py
+Auto-merging scripts/ci/prompt_surface.py
+CONFLICT (content): Merge conflict in scripts/ci/prompt_surface.py
+Auto-merging scripts/msix-shared.mjs
+CONFLICT (content): Merge conflict in scripts/msix-shared.mjs
+Auto-merging scripts/run_tests.sh
+CONFLICT (content): Merge conflict in scripts/run_tests.sh
+Auto-merging scripts/run_tests_parallel.py
+Auto-merging storage_user_copy.py
+Auto-merging tests-js/bundle-smoke-metadata.test.mjs
+CONFLICT (content): Merge conflict in tests-js/bundle-smoke-metadata.test.mjs
+Auto-merging tests-js/desktop-builder.test.mjs
+Auto-merging tests-js/setup-pm-cache.test.mjs
+CONFLICT (content): Merge conflict in tests-js/setup-pm-cache.test.mjs
+Auto-merging tests/_fixtures/live_system_guard.py
+Auto-merging tests/acp_adapter/test_failed_turn_closure.py
+Auto-merging tests/acp_adapter/test_gateway_acp_session_end.py
+Auto-merging tests/acp_adapter/test_gateway_catalog_reset_owner.py
+CONFLICT (content): Merge conflict in tests/acp_adapter/test_gateway_catalog_reset_owner.py
+Auto-merging tests/acp_adapter/test_gateway_compressed_reopen.py
+Auto-merging tests/acp_adapter/test_gateway_editor_mcp.py
+CONFLICT (content): Merge conflict in tests/acp_adapter/test_gateway_editor_mcp.py
+Auto-merging tests/acp_adapter/test_gateway_retry_command.py
+Auto-merging tests/acp_adapter/test_gateway_submit_retry.py
+Auto-merging tests/acp_adapter/test_gateway_unacked_slash.py
+Auto-merging tests/acp_adapter/test_named_provider_catalogs.py
+Auto-merging tests/acp_adapter/test_retained_identity_retirement.py
+Auto-merging tests/acp_adapter/test_server.py
+Auto-merging tests/acp_adapter/test_session_mcp_branch_gate.py
+Auto-merging tests/agent/checkpoints/test_checkpoint_manager.py
+Auto-merging tests/agent/conftest.py
+Auto-merging tests/agent/lsp/test_lsp_owned_server.py
+CONFLICT (content): Merge conflict in tests/agent/lsp/test_lsp_owned_server.py
+Auto-merging tests/agent/test_413_compression.py
+Auto-merging tests/agent/test_auxiliary_error_policy.py
+Auto-merging tests/agent/test_compaction_events.py
+Auto-merging tests/agent/test_compression_attempt_lifecycle.py
+Auto-merging tests/agent/test_compression_concurrent_fork.py
+Auto-merging tests/agent/test_compression_stall_deterministic_fallback.py
+Auto-merging tests/agent/test_compression_stall_fallback.py
+Auto-merging tests/agent/test_context_compressor.py
+Auto-merging tests/agent/test_context_engine_message_uid.py
+Auto-merging tests/agent/test_conversation_compression_manual.py
+Auto-merging tests/agent/test_empty_response_recovery_persistence.py
+Auto-merging tests/agent/test_memory_provider.py
+Auto-merging tests/agent/test_memory_provider_unavailable_warning.py
+Auto-merging tests/agent/test_micro_compaction.py
+Auto-merging tests/agent/test_plugin_conversation_id.py
+CONFLICT (content): Merge conflict in tests/agent/test_plugin_conversation_id.py
+Auto-merging tests/agent/test_plugin_prompt_sections.py
+CONFLICT (content): Merge conflict in tests/agent/test_plugin_prompt_sections.py
+Auto-merging tests/agent/test_pre_llm_block_hook.py
+CONFLICT (content): Merge conflict in tests/agent/test_pre_llm_block_hook.py
+Auto-merging tests/agent/test_proactive_prune_config.py
+Auto-merging tests/agent/test_proactive_prune_restart_safety.py
+Auto-merging tests/agent/test_prompt_builder.py
+Auto-merging tests/agent/test_prompt_cache_clock_persistence.py
+CONFLICT (content): Merge conflict in tests/agent/test_prompt_cache_clock_persistence.py
+Auto-merging tests/agent/test_provider_fallback.py
+Auto-merging tests/agent/test_reference_handoff_active_turn.py
+Auto-merging tests/agent/test_replay_cleanup.py
+Auto-merging tests/agent/test_run_agent.py
+Auto-merging tests/agent/test_run_agent_codex_responses.py
+Auto-merging tests/agent/test_runtime_scope.py
+Auto-merging tests/agent/test_runtime_session_store.py
+CONFLICT (content): Merge conflict in tests/agent/test_runtime_session_store.py
+Auto-merging tests/agent/test_runtime_session_store_surface_parity.py
+CONFLICT (content): Merge conflict in tests/agent/test_runtime_session_store_surface_parity.py
+Auto-merging tests/agent/test_session_prompt_refresh.py
+Auto-merging tests/agent/test_session_snapshot_removal.py
+Auto-merging tests/agent/test_side_question_request.py
+Auto-merging tests/agent/test_steer.py
+Auto-merging tests/agent/test_system_prompt.py
+Auto-merging tests/agent/test_system_prompt_restore.py
+Auto-merging tests/agent/test_title_generator.py
+CONFLICT (content): Merge conflict in tests/agent/test_title_generator.py
+Auto-merging tests/agent/test_turn_context.py
+Auto-merging tests/agent/test_turn_facade_lease.py
+CONFLICT (content): Merge conflict in tests/agent/test_turn_facade_lease.py
+Auto-merging tests/agent/test_turn_usage_log_line.py
+Auto-merging tests/agent/test_usage_pricing.py
+Auto-merging tests/agent/test_vault_backend_browser.py
+Auto-merging tests/agent/test_vault_backends.py
+CONFLICT (content): Merge conflict in tests/agent/test_vault_backends.py
+Auto-merging tests/agent/test_vault_keychain_native.py
+Auto-merging tests/agent/test_voice_turn_route.py
+Auto-merging tests/agent/test_worker_outbox_adoption.py
+CONFLICT (content): Merge conflict in tests/agent/test_worker_outbox_adoption.py
+CONFLICT (modify/delete): tests/ci/_gha_expr.py deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of tests/ci/_gha_expr.py left in tree.
+CONFLICT (modify/delete): tests/ci/test_channel_build_publication.py deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of tests/ci/test_channel_build_publication.py left in tree.
+CONFLICT (modify/delete): tests/ci/test_classify_changes.py deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of tests/ci/test_classify_changes.py left in tree.
+CONFLICT (modify/delete): tests/ci/test_commit_build_staging.py deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of tests/ci/test_commit_build_staging.py left in tree.
+CONFLICT (modify/delete): tests/ci/test_desktop_bundle_smoke.py deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of tests/ci/test_desktop_bundle_smoke.py left in tree.
+Auto-merging tests/ci/test_desktop_release_tag_admission.py
+CONFLICT (content): Merge conflict in tests/ci/test_desktop_release_tag_admission.py
+CONFLICT (modify/delete): tests/ci/test_desktop_store_eligibility.py deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of tests/ci/test_desktop_store_eligibility.py left in tree.
+Auto-merging tests/ci/test_messaging_gated_selection.py
+CONFLICT (modify/delete): tests/ci/test_protected_canary_publication.py deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of tests/ci/test_protected_canary_publication.py left in tree.
+CONFLICT (modify/delete): tests/ci/test_stable_release_commit_threading.py deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of tests/ci/test_stable_release_commit_threading.py left in tree.
+CONFLICT (modify/delete): tests/ci/test_stable_release_graph.py deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of tests/ci/test_stable_release_graph.py left in tree.
+CONFLICT (modify/delete): tests/ci/test_termux_input_archive.py deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of tests/ci/test_termux_input_archive.py left in tree.
+CONFLICT (modify/delete): tests/ci/test_update_ci_routing.py deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of tests/ci/test_update_ci_routing.py left in tree.
+CONFLICT (modify/delete): tests/ci/test_windows_update_crash_oracles.py deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of tests/ci/test_windows_update_crash_oracles.py left in tree.
+CONFLICT (modify/delete): tests/ci/workflow_steps.py deleted in HEAD and modified in a428f5344f777ccafe389c79d5b09384abef1437.  Version a428f5344f777ccafe389c79d5b09384abef1437 of tests/ci/workflow_steps.py left in tree.
+Auto-merging tests/conftest.py
+CONFLICT (content): Merge conflict in tests/conftest.py
+Auto-merging tests/cron/conftest.py
+Auto-merging tests/cron/test_cron_pinned_job_fallback.py
+Auto-merging tests/cron/test_cron_pre_agent_fallback_notice.py
+Auto-merging tests/cron/test_cron_reconnect_only_rejection.py
+Auto-merging tests/cron/test_cron_recovery.py
+CONFLICT (content): Merge conflict in tests/cron/test_cron_recovery.py
+Auto-merging tests/cron/test_cron_workdir.py
+Auto-merging tests/cron/test_quota_hold.py
+CONFLICT (content): Merge conflict in tests/cron/test_quota_hold.py
+Auto-merging tests/cron/test_restart_safe_worker.py
+Auto-merging tests/cron/test_run_error_diagnostics.py
+Auto-merging tests/cron/test_scheduler.py
+CONFLICT (content): Merge conflict in tests/cron/test_scheduler.py
+Auto-merging tests/cron/test_scheduler_completion_verification.py
+Auto-merging tests/cron/test_sessiondb_init_hang.py
+CONFLICT (content): Merge conflict in tests/cron/test_sessiondb_init_hang.py
+Auto-merging tests/e2e/core/dashboard/_helpers.py
+Auto-merging tests/e2e/core/dashboard/test_dashboard_sessions.py
+Auto-merging tests/e2e/core/providers/_catalog_helpers.py
+Auto-merging tests/e2e/core/security/test_attach_handshake.py
+Auto-merging tests/e2e/core/upgrade/test_fresh_process_entrypoints.py
+Auto-merging tests/fakes/cron_owner.py
+CONFLICT (content): Merge conflict in tests/fakes/cron_owner.py
+Auto-merging tests/fixtures/prompt_surface/surfaces.json
+CONFLICT (content): Merge conflict in tests/fixtures/prompt_surface/surfaces.json
+Auto-merging tests/fixtures/prompt_surface/tools/delegate_task.json
+Auto-merging tests/fixtures/prompt_surface/tools/execute_code.json
+CONFLICT (content): Merge conflict in tests/fixtures/prompt_surface/tools/execute_code.json
+Auto-merging tests/fixtures/prompt_surface/tools/read_file.json
+Auto-merging tests/fixtures/prompt_surface/tools/terminal.json
+CONFLICT (content): Merge conflict in tests/fixtures/prompt_surface/tools/terminal.json
+Auto-merging tests/fixtures/resolution_allowlist.json
+Auto-merging tests/gateway/conftest.py
+CONFLICT (content): Merge conflict in tests/gateway/conftest.py
+Auto-merging tests/gateway/fixtures/ancillary_reads_peer.py
+Auto-merging tests/gateway/fixtures/api_authority_peer.py
+Auto-merging tests/gateway/fixtures/authority_controls_peer.py
+Auto-merging tests/gateway/fixtures/authority_events_peer.py
+Auto-merging tests/gateway/fixtures/authority_stream_peer.py
+Auto-merging tests/gateway/fixtures/control_boundaries.py
+CONFLICT (content): Merge conflict in tests/gateway/fixtures/control_boundaries.py
+Auto-merging tests/gateway/fixtures/execution_frames_capture.py
+Auto-merging tests/gateway/fixtures/kanban_recovery_probe.py
+Auto-merging tests/gateway/fixtures/local_session_peer.py
+Auto-merging tests/gateway/fixtures/native_ingress_media_peer.py
+Auto-merging tests/gateway/fixtures/native_ingress_trust_peer.py
+Auto-merging tests/gateway/fixtures/native_role_peer.py
+Auto-merging tests/gateway/fixtures/replay_gap_owner.py
+CONFLICT (content): Merge conflict in tests/gateway/fixtures/replay_gap_owner.py
+Auto-merging tests/gateway/fixtures/session_policy_peer.py
+Auto-merging tests/gateway/fixtures/shared_authority_peer.py
+Auto-merging tests/gateway/fixtures/shared_authority_recovery.py
+Auto-merging tests/gateway/fixtures/subagent_transcript_peer.py
+Auto-merging tests/gateway/fixtures/tui_desktop_routes_peer.py
+Auto-merging tests/gateway/fixtures/webapp_fallback_peer.py
+Auto-merging tests/gateway/fixtures/webapp_gated_sign_out_peer.py
+Auto-merging tests/gateway/fixtures/webapp_listener_peer.py
+Auto-merging tests/gateway/fixtures/webhook_route_authority.py
+Auto-merging tests/gateway/relay/test_relay_attachment_filenames.py
+Auto-merging tests/gateway/relay/test_relay_component_replay.py
+Auto-merging tests/gateway/relay/test_relay_connector_profile_admission.py
+Auto-merging tests/gateway/relay/test_relay_discord_command_answer_authority.py
+Auto-merging tests/gateway/relay/test_relay_late_native_recovery.py
+Auto-merging tests/gateway/relay/test_relay_native_recovery_and_passthrough.py
+CONFLICT (content): Merge conflict in tests/gateway/relay/test_relay_native_recovery_and_passthrough.py
+Auto-merging tests/gateway/relay/test_relay_native_refusal_ack.py
+Auto-merging tests/gateway/relay/test_relay_native_turn_lifecycle.py
+Auto-merging tests/gateway/relay/test_relay_passthrough_authority.py
+Auto-merging tests/gateway/relay/test_relay_status_anchor_per_turn.py
+Auto-merging tests/gateway/test_active_turn_recovery.py
+Auto-merging tests/gateway/test_admission_results.py
+CONFLICT (content): Merge conflict in tests/gateway/test_admission_results.py
+Auto-merging tests/gateway/test_adversarial_responses_pending.py
+CONFLICT (content): Merge conflict in tests/gateway/test_adversarial_responses_pending.py
+Auto-merging tests/gateway/test_adversarial_settlement_review.py
+Auto-merging tests/gateway/test_agent_cache.py
+Auto-merging tests/gateway/test_agent_cache_pressure.py
+Auto-merging tests/gateway/test_api_admission_off_loop.py
+Auto-merging tests/gateway/test_api_authority_execution.py
+Auto-merging tests/gateway/test_api_authority_store.py
+CONFLICT (content): Merge conflict in tests/gateway/test_api_authority_store.py
+Auto-merging tests/gateway/test_api_canonical_projection.py
+Auto-merging tests/gateway/test_api_cutover_contract.py
+Auto-merging tests/gateway/test_api_media_profile_scope.py
+CONFLICT (content): Merge conflict in tests/gateway/test_api_media_profile_scope.py
+Auto-merging tests/gateway/test_api_run_steer_before_adopt.py
+Auto-merging tests/gateway/test_api_runs_admission_storage_error.py
+Auto-merging tests/gateway/test_api_runs_legacy_declared_key.py
+Auto-merging tests/gateway/test_api_server.py
+Auto-merging tests/gateway/test_api_server_active_work_drain.py
+Auto-merging tests/gateway/test_api_session_chat_store_error.py
+Auto-merging tests/gateway/test_api_session_compression_exhaustion.py
+Auto-merging tests/gateway/test_api_unknown_resolution.py
+Auto-merging tests/gateway/test_authenticated_session_identity.py
+Auto-merging tests/gateway/test_authority_active_list.py
+Auto-merging tests/gateway/test_authority_approval_projection.py
+CONFLICT (content): Merge conflict in tests/gateway/test_authority_approval_projection.py
+Auto-merging tests/gateway/test_authority_busy_plaintext_approval.py
+Auto-merging tests/gateway/test_authority_busy_preempt_parity.py
+CONFLICT (content): Merge conflict in tests/gateway/test_authority_busy_preempt_parity.py
+Auto-merging tests/gateway/test_authority_cold_route_recovery.py
+Auto-merging tests/gateway/test_authority_complete_persisted_turn.py
+CONFLICT (content): Merge conflict in tests/gateway/test_authority_complete_persisted_turn.py
+Auto-merging tests/gateway/test_authority_complete_reused_final.py
+CONFLICT (content): Merge conflict in tests/gateway/test_authority_complete_reused_final.py
+Auto-merging tests/gateway/test_authority_connection.py
+CONFLICT (content): Merge conflict in tests/gateway/test_authority_connection.py
+Auto-merging tests/gateway/test_authority_events.py
+Auto-merging tests/gateway/test_authority_lane_moves_on.py
+Auto-merging tests/gateway/test_authority_listing_loop_turns.py
+Auto-merging tests/gateway/test_authority_pause_recovery.py
+CONFLICT (content): Merge conflict in tests/gateway/test_authority_pause_recovery.py
+Auto-merging tests/gateway/test_authority_principal.py
+CONFLICT (content): Merge conflict in tests/gateway/test_authority_principal.py
+Auto-merging tests/gateway/test_authority_reconnect_gap.py
+Auto-merging tests/gateway/test_authority_stream.py
+Auto-merging tests/gateway/test_authority_unknown_resolution.py
+Auto-merging tests/gateway/test_auto_reset_clean_context.py
+Auto-merging tests/gateway/test_auto_skill_title_input.py
+Auto-merging tests/gateway/test_automation_compression_media.py
+Auto-merging tests/gateway/test_automation_notification_category.py
+Auto-merging tests/gateway/test_automation_retry.py
+Auto-merging tests/gateway/test_background_command.py
+Auto-merging tests/gateway/test_bootstrap_deferred_integrity_scan.py
+Auto-merging tests/gateway/test_bot_dm_held_by_session_writer.py
+Auto-merging tests/gateway/test_bot_mailbox_async.py
+CONFLICT (content): Merge conflict in tests/gateway/test_bot_mailbox_async.py
+Auto-merging tests/gateway/test_bot_receipt_corruption.py
+CONFLICT (content): Merge conflict in tests/gateway/test_bot_receipt_corruption.py
+Auto-merging tests/gateway/test_bot_receipt_recovery_logs.py
+CONFLICT (content): Merge conflict in tests/gateway/test_bot_receipt_recovery_logs.py
+Auto-merging tests/gateway/test_bot_receipt_tombstone_expiry.py
+CONFLICT (content): Merge conflict in tests/gateway/test_bot_receipt_tombstone_expiry.py
+Auto-merging tests/gateway/test_bot_result_recovery.py
+Auto-merging tests/gateway/test_boundary_evict_commits_memory.py
+Auto-merging tests/gateway/test_branch_routing_columns.py
+Auto-merging tests/gateway/test_branch_thread_command.py
+Auto-merging tests/gateway/test_busy_burst_merge_shared.py
+Auto-merging tests/gateway/test_busy_burst_serial_reader.py
+Auto-merging tests/gateway/test_busy_followup_guard_release.py
+Auto-merging tests/gateway/test_busy_photo_interrupt_once.py
+Auto-merging tests/gateway/test_busy_voice_note_transcribed_once.py
+Auto-merging tests/gateway/test_canonical_complete_path.py
+CONFLICT (content): Merge conflict in tests/gateway/test_canonical_complete_path.py
+Auto-merging tests/gateway/test_canonical_file_attach_staged_sources.py
+Auto-merging tests/gateway/test_canonical_resume_display_projection.py
+Auto-merging tests/gateway/test_canonical_resume_reasoning_snapshot.py
+Auto-merging tests/gateway/test_canonical_session_inventory.py
+Auto-merging tests/gateway/test_canonical_typed_voice_stop.py
+Auto-merging tests/gateway/test_canonical_wire_contract.py
+CONFLICT (content): Merge conflict in tests/gateway/test_canonical_wire_contract.py
+Auto-merging tests/gateway/test_canonical_wire_contracts.py
+CONFLICT (content): Merge conflict in tests/gateway/test_canonical_wire_contracts.py
+Auto-merging tests/gateway/test_claim_reopen_off_loop.py
+CONFLICT (content): Merge conflict in tests/gateway/test_claim_reopen_off_loop.py
+Auto-merging tests/gateway/test_classic_slot_holds_fifo_head.py
+Auto-merging tests/gateway/test_completion_delivery.py
+Auto-merging tests/gateway/test_completion_fold.py
+Auto-merging tests/gateway/test_completion_missing_origin.py
+Auto-merging tests/gateway/test_completion_owner_retry.py
+Auto-merging tests/gateway/test_compress_command.py
+Auto-merging tests/gateway/test_config_policy_recovery.py
+Auto-merging tests/gateway/test_config_secret_scope.py
+Auto-merging tests/gateway/test_control_socket.py
+CONFLICT (content): Merge conflict in tests/gateway/test_control_socket.py
+Auto-merging tests/gateway/test_cron_owner_progress_stamp.py
+CONFLICT (content): Merge conflict in tests/gateway/test_cron_owner_progress_stamp.py
+Auto-merging tests/gateway/test_delivery_ledger.py
+CONFLICT (content): Merge conflict in tests/gateway/test_delivery_ledger.py
+Auto-merging tests/gateway/test_delivery_ledger_fd_leak.py
+CONFLICT (content): Merge conflict in tests/gateway/test_delivery_ledger_fd_leak.py
+Auto-merging tests/gateway/test_derived_session_after_delete.py
+Auto-merging tests/gateway/test_detached_conversation_lifecycle.py
+Auto-merging tests/gateway/test_detached_conversation_results.py
+Auto-merging tests/gateway/test_duplicate_user_message.py
+Auto-merging tests/gateway/test_email_redelivery_timestamp.py
+Auto-merging tests/gateway/test_feishu.py
+Auto-merging tests/gateway/test_gateway_shutdown.py
+Auto-merging tests/gateway/test_goal_max_turns_config.py
+Auto-merging tests/gateway/test_handoff_local_receipt.py
+Auto-merging tests/gateway/test_heartbeat_inflight_owner_scan.py
+Auto-merging tests/gateway/test_hosted_document_custody.py
+Auto-merging tests/gateway/test_hosted_group_members.py
+Auto-merging tests/gateway/test_hosted_room_attempt_home_moves.py
+CONFLICT (content): Merge conflict in tests/gateway/test_hosted_room_attempt_home_moves.py
+Auto-merging tests/gateway/test_hosted_room_member_binding.py
+Auto-merging tests/gateway/test_hosted_room_retired_admission.py
+Auto-merging tests/gateway/test_hosted_room_unserved_member_stop.py
+CONFLICT (content): Merge conflict in tests/gateway/test_hosted_room_unserved_member_stop.py
+Auto-merging tests/gateway/test_hosted_rooms.py
+Auto-merging tests/gateway/test_hosted_rooms_gateway_import.py
+CONFLICT (content): Merge conflict in tests/gateway/test_hosted_rooms_gateway_import.py
+Auto-merging tests/gateway/test_hosted_stop_executor_recovery.py
+CONFLICT (content): Merge conflict in tests/gateway/test_hosted_stop_executor_recovery.py
+Auto-merging tests/gateway/test_housekeeping_profile_scope.py
+Auto-merging tests/gateway/test_hygiene_compaction_keeps_seeded_prompt.py
+CONFLICT (content): Merge conflict in tests/gateway/test_hygiene_compaction_keeps_seeded_prompt.py
+Auto-merging tests/gateway/test_idle_reset_drops_held_burst.py
+Auto-merging tests/gateway/test_inactivity_timeout_receipt.py
+Auto-merging tests/gateway/test_ingress_admission_off_loop.py
+Auto-merging tests/gateway/test_internal_event_pin_wiring.py
+Auto-merging tests/gateway/test_internal_notification_marker.py
+Auto-merging tests/gateway/test_internal_wake_never_interrupts.py
+Auto-merging tests/gateway/test_kanban_finite_admission.py
+CONFLICT (content): Merge conflict in tests/gateway/test_kanban_finite_admission.py
+Auto-merging tests/gateway/test_launch_key_resume_rebind.py
+Auto-merging tests/gateway/test_launch_secret_retirement.py
+Auto-merging tests/gateway/test_legacy_acp_route.py
+Auto-merging tests/gateway/test_legacy_client_label_adoption.py
+Auto-merging tests/gateway/test_legacy_desktop_source.py
+CONFLICT (content): Merge conflict in tests/gateway/test_legacy_desktop_source.py
+Auto-merging tests/gateway/test_legacy_session_continue_label.py
+Auto-merging tests/gateway/test_legacy_session_migration.py
+Auto-merging tests/gateway/test_legacy_session_route_turn.py
+Auto-merging tests/gateway/test_legacy_session_row_parity.py
+Auto-merging tests/gateway/test_lifecycle_state_db_check.py
+Auto-merging tests/gateway/test_local_authority_transitions.py
+Auto-merging tests/gateway/test_local_closed_retirement.py
+Auto-merging tests/gateway/test_local_create_env_refs.py
+Auto-merging tests/gateway/test_local_desktop_identity.py
+Auto-merging tests/gateway/test_local_moa_routing.py
+Auto-merging tests/gateway/test_local_post_delivery.py
+Auto-merging tests/gateway/test_local_producer_admission.py
+Auto-merging tests/gateway/test_local_receipt_untracked_compression.py
+CONFLICT (content): Merge conflict in tests/gateway/test_local_receipt_untracked_compression.py
+Auto-merging tests/gateway/test_local_recovery_pre_profile_origin.py
+Auto-merging tests/gateway/test_local_reset_lineage_one_conversation.py
+Auto-merging tests/gateway/test_local_resume_compression_child.py
+Auto-merging tests/gateway/test_local_route_orphan_reap_stamp.py
+Auto-merging tests/gateway/test_local_session.py
+Auto-merging tests/gateway/test_local_session_lineage.py
+Auto-merging tests/gateway/test_local_session_orphan_end.py
+Auto-merging tests/gateway/test_local_session_recovery.py
+CONFLICT (content): Merge conflict in tests/gateway/test_local_session_recovery.py
+Auto-merging tests/gateway/test_local_source_labels.py
+Auto-merging tests/gateway/test_local_turn_origin_execute_code_gate.py
+Auto-merging tests/gateway/test_local_viewer_events_submit.py
+CONFLICT (content): Merge conflict in tests/gateway/test_local_viewer_events_submit.py
+Auto-merging tests/gateway/test_local_viewer_events_turn.py
+Auto-merging tests/gateway/test_local_viewer_reasoning.py
+Auto-merging tests/gateway/test_local_viewer_status_notice.py
+Auto-merging tests/gateway/test_local_yolo_cold_restore.py
+Auto-merging tests/gateway/test_loop_command.py
+Auto-merging tests/gateway/test_lost_worker_receipt_compaction.py
+CONFLICT (content): Merge conflict in tests/gateway/test_lost_worker_receipt_compaction.py
+Auto-merging tests/gateway/test_managed_worker_drain.py
+Auto-merging tests/gateway/test_managed_worker_fencing.py
+Auto-merging tests/gateway/test_managed_worker_finished_exit.py
+CONFLICT (content): Merge conflict in tests/gateway/test_managed_worker_finished_exit.py
+Auto-merging tests/gateway/test_managed_worker_hard_stop_frame_fence.py
+CONFLICT (content): Merge conflict in tests/gateway/test_managed_worker_hard_stop_frame_fence.py
+Auto-merging tests/gateway/test_managed_worker_launch.py
+CONFLICT (content): Merge conflict in tests/gateway/test_managed_worker_launch.py
+Auto-merging tests/gateway/test_managed_worker_reservation_off_loop.py
+CONFLICT (content): Merge conflict in tests/gateway/test_managed_worker_reservation_off_loop.py
+Auto-merging tests/gateway/test_managed_worker_stop_before_hello.py
+CONFLICT (content): Merge conflict in tests/gateway/test_managed_worker_stop_before_hello.py
+Auto-merging tests/gateway/test_managed_worker_tool_events.py
+Auto-merging tests/gateway/test_managed_worker_trampoline.py
+Auto-merging tests/gateway/test_managed_worker_unknown_status.py
+CONFLICT (content): Merge conflict in tests/gateway/test_managed_worker_unknown_status.py
+Auto-merging tests/gateway/test_mattermost_native_admission.py
+Auto-merging tests/gateway/test_mcp_reload_new_server.py
+Auto-merging tests/gateway/test_media_release_after_delivery.py
+Auto-merging tests/gateway/test_message_timestamps.py
+Auto-merging tests/gateway/test_messaging_discard_reach.py
+Auto-merging tests/gateway/test_messaging_moa_admission.py
+Auto-merging tests/gateway/test_messaging_new_drops_claimed_turn.py
+Auto-merging tests/gateway/test_messaging_session_picks.py
+Auto-merging tests/gateway/test_messaging_slash_command_fifo.py
+Auto-merging tests/gateway/test_messaging_stop_new_cancel_queued.py
+Auto-merging tests/gateway/test_messaging_stop_owner_turn.py
+Auto-merging tests/gateway/test_model_confirmation_clients.py
+CONFLICT (content): Merge conflict in tests/gateway/test_model_confirmation_clients.py
+Auto-merging tests/gateway/test_model_reset_command.py
+Auto-merging tests/gateway/test_moved_profile_store_receipts.py
+Auto-merging tests/gateway/test_msgraph_authority.py
+Auto-merging tests/gateway/test_multiplex_adapter_registry.py
+Auto-merging tests/gateway/test_multiplex_hot_serve.py
+Auto-merging tests/gateway/test_multiplex_pairing_stores.py
+Auto-merging tests/gateway/test_multiplex_unserved_shared_ingress.py
+Auto-merging tests/gateway/test_mutation_prepare_off_loop.py
+CONFLICT (content): Merge conflict in tests/gateway/test_mutation_prepare_off_loop.py
+Auto-merging tests/gateway/test_named_custom_provider_session_identity.py
+Auto-merging tests/gateway/test_native_admission_arrival_order.py
+Auto-merging tests/gateway/test_native_admission_edit.py
+Auto-merging tests/gateway/test_native_admission_metadata.py
+Auto-merging tests/gateway/test_native_admission_named_refusal.py
+Auto-merging tests/gateway/test_native_admission_path_text.py
+Auto-merging tests/gateway/test_native_admission_remote_media.py
+Auto-merging tests/gateway/test_native_epoch_timestamp.py
+Auto-merging tests/gateway/test_native_execution_secret_scope_off_loop.py
+Auto-merging tests/gateway/test_native_fifo_compression_identity.py
+Auto-merging tests/gateway/test_native_fifo_context_exhaustion.py
+CONFLICT (content): Merge conflict in tests/gateway/test_native_fifo_context_exhaustion.py
+Auto-merging tests/gateway/test_native_ingress_media.py
+Auto-merging tests/gateway/test_native_ingress_trust.py
+Auto-merging tests/gateway/test_native_media_budget.py
+Auto-merging tests/gateway/test_native_media_capture_off_loop.py
+Auto-merging tests/gateway/test_native_media_history_retention.py
+Auto-merging tests/gateway/test_native_media_ownership.py
+Auto-merging tests/gateway/test_native_media_redelivery.py
+Auto-merging tests/gateway/test_native_operator_provenance.py
+CONFLICT (content): Merge conflict in tests/gateway/test_native_operator_provenance.py
+Auto-merging tests/gateway/test_native_recovery_viewer_queue.py
+CONFLICT (content): Merge conflict in tests/gateway/test_native_recovery_viewer_queue.py
+Auto-merging tests/gateway/test_native_redelivery_after_restart.py
+Auto-merging tests/gateway/test_native_role_reauthorization.py
+Auto-merging tests/gateway/test_new_moves_automation_wake.py
+Auto-merging tests/gateway/test_offloop_write_retirement_join.py
+CONFLICT (content): Merge conflict in tests/gateway/test_offloop_write_retirement_join.py
+Auto-merging tests/gateway/test_onboarding_on_the_authority.py
+Auto-merging tests/gateway/test_owner_loop_claim_read.py
+CONFLICT (content): Merge conflict in tests/gateway/test_owner_loop_claim_read.py
+Auto-merging tests/gateway/test_owner_loop_cron_polling.py
+Auto-merging tests/gateway/test_owner_loop_writes_a2a_hosted_create.py
+Auto-merging tests/gateway/test_owner_loop_writes_class.py
+CONFLICT (content): Merge conflict in tests/gateway/test_owner_loop_writes_class.py
+Auto-merging tests/gateway/test_owner_loop_writes_cron_create.py
+CONFLICT (content): Merge conflict in tests/gateway/test_owner_loop_writes_cron_create.py
+Auto-merging tests/gateway/test_peer_dm_bot_chat_authority.py
+Auto-merging tests/gateway/test_peer_dm_bot_chat_headless.py
+Auto-merging tests/gateway/test_peer_dm_into_open_bot_chat.py
+Auto-merging tests/gateway/test_pending_queue_spool.py
+Auto-merging tests/gateway/test_plugin_gateway_session_parity.py
+CONFLICT (content): Merge conflict in tests/gateway/test_plugin_gateway_session_parity.py
+Auto-merging tests/gateway/test_plugin_injected_turn.py
+Auto-merging tests/gateway/test_plugin_message_injection.py
+Auto-merging tests/gateway/test_plugin_origin_injection_authority.py
+Auto-merging tests/gateway/test_post_gateway_admission.py
+Auto-merging tests/gateway/test_pre_gateway_dispatch.py
+Auto-merging tests/gateway/test_pre_gateway_dispatch_relay_reader.py
+Auto-merging tests/gateway/test_producer_owner_continuity.py
+Auto-merging tests/gateway/test_profile_retire_stops_turns.py
+Auto-merging tests/gateway/test_project_plugins_warning.py
+Auto-merging tests/gateway/test_prompt_attachments.py
+CONFLICT (content): Merge conflict in tests/gateway/test_prompt_attachments.py
+Auto-merging tests/gateway/test_prompt_queued_controls.py
+CONFLICT (content): Merge conflict in tests/gateway/test_prompt_queued_controls.py
+Auto-merging tests/gateway/test_prompt_queued_transfer.py
+CONFLICT (content): Merge conflict in tests/gateway/test_prompt_queued_transfer.py
+Auto-merging tests/gateway/test_queued_final_ledger.py
+Auto-merging tests/gateway/test_refused_delete_read_detach.py
+Auto-merging tests/gateway/test_refused_followup_reply.py
+Auto-merging tests/gateway/test_relay_authority.py
+Auto-merging tests/gateway/test_relay_injection_egress_priming.py
+Auto-merging tests/gateway/test_reset_tip_unknown_barrier.py
+CONFLICT (content): Merge conflict in tests/gateway/test_reset_tip_unknown_barrier.py
+Auto-merging tests/gateway/test_response_filters.py
+CONFLICT (content): Merge conflict in tests/gateway/test_response_filters.py
+Auto-merging tests/gateway/test_restart_drain.py
+Auto-merging tests/gateway/test_restart_interrupt_notice.py
+CONFLICT (content): Merge conflict in tests/gateway/test_restart_interrupt_notice.py
+Auto-merging tests/gateway/test_restart_wait_prompt_reach.py
+Auto-merging tests/gateway/test_resume_command.py
+Auto-merging tests/gateway/test_resume_display_history.py
+Auto-merging tests/gateway/test_resume_dm_topic_scope.py
+Auto-merging tests/gateway/test_resume_latest_local_cli.py
+CONFLICT (content): Merge conflict in tests/gateway/test_resume_latest_local_cli.py
+Auto-merging tests/gateway/test_resume_omit_messages.py
+Auto-merging tests/gateway/test_retained_response_chain_after_delete.py
+CONFLICT (content): Merge conflict in tests/gateway/test_retained_response_chain_after_delete.py
+Auto-merging tests/gateway/test_retry_authority_refusal.py
+Auto-merging tests/gateway/test_retry_native_provenance.py
+Auto-merging tests/gateway/test_retry_replacement.py
+CONFLICT (content): Merge conflict in tests/gateway/test_retry_replacement.py
+Auto-merging tests/gateway/test_room_work_service_capture.py
+CONFLICT (content): Merge conflict in tests/gateway/test_room_work_service_capture.py
+Auto-merging tests/gateway/test_run_runtime_hot_serve_cleanup.py
+Auto-merging tests/gateway/test_runner_startup_failures.py
+CONFLICT (content): Merge conflict in tests/gateway/test_runner_startup_failures.py
+Auto-merging tests/gateway/test_runtime_api.py
+Auto-merging tests/gateway/test_runtime_listener_supervision.py
+Auto-merging tests/gateway/test_runtime_token_identity.py
+Auto-merging tests/gateway/test_runtime_worker_shutdown.py
+Auto-merging tests/gateway/test_scalar_model_config_policy.py
+Auto-merging tests/gateway/test_session_a2a.py
+Auto-merging tests/gateway/test_session_api.py
+Auto-merging tests/gateway/test_session_authority.py
+Auto-merging tests/gateway/test_session_authority_cancel_settlement.py
+Auto-merging tests/gateway/test_session_bot_retry.py
+Auto-merging tests/gateway/test_session_bot_state.py
+Auto-merging tests/gateway/test_session_bot_target_lifecycle.py
+Auto-merging tests/gateway/test_session_client_env.py
+Auto-merging tests/gateway/test_session_commands.py
+Auto-merging tests/gateway/test_session_create_tier_cwd.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_create_tier_cwd.py
+Auto-merging tests/gateway/test_session_cron.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_cron.py
+Auto-merging tests/gateway/test_session_db_recovery.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_db_recovery.py
+Auto-merging tests/gateway/test_session_detach_end_reason.py
+Auto-merging tests/gateway/test_session_edit_policy.py
+Auto-merging tests/gateway/test_session_end_delegations.py
+Auto-merging tests/gateway/test_session_events_overflow.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_events_overflow.py
+Auto-merging tests/gateway/test_session_follow_profile_config.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_follow_profile_config.py
+Auto-merging tests/gateway/test_session_group_local_observation.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_group_local_observation.py
+Auto-merging tests/gateway/test_session_group_peers.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_group_peers.py
+Auto-merging tests/gateway/test_session_handoff_owner.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_handoff_owner.py
+Auto-merging tests/gateway/test_session_hosted_controls.py
+Auto-merging tests/gateway/test_session_hosted_rpc.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_hosted_rpc.py
+Auto-merging tests/gateway/test_session_hosted_service.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_hosted_service.py
+Auto-merging tests/gateway/test_session_hosted_transport.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_hosted_transport.py
+Auto-merging tests/gateway/test_session_hygiene.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_hygiene.py
+Auto-merging tests/gateway/test_session_hygiene_turnhold_adoption.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_hygiene_turnhold_adoption.py
+Auto-merging tests/gateway/test_session_identity_restore.py
+Auto-merging tests/gateway/test_session_images.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_images.py
+Auto-merging tests/gateway/test_session_images_profile.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_images_profile.py
+Auto-merging tests/gateway/test_session_import_chain_ownership.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_import_chain_ownership.py
+Auto-merging tests/gateway/test_session_kanban.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_kanban.py
+Auto-merging tests/gateway/test_session_kanban_run_off_loop.py
+Auto-merging tests/gateway/test_session_list_cursor.py
+Auto-merging tests/gateway/test_session_listener_lazy_dashboard.py
+Auto-merging tests/gateway/test_session_local_reopen_on_turn.py
+Auto-merging tests/gateway/test_session_local_title.py
+Auto-merging tests/gateway/test_session_model_override_persistence.py
+Auto-merging tests/gateway/test_session_mutation_branch_boundary.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_mutation_branch_boundary.py
+Auto-merging tests/gateway/test_session_mutation_compress_preview.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_mutation_compress_preview.py
+Auto-merging tests/gateway/test_session_mutation_coordinator.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_mutation_coordinator.py
+Auto-merging tests/gateway/test_session_mutation_delete_fences.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_mutation_delete_fences.py
+Auto-merging tests/gateway/test_session_mutation_model.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_mutation_model.py
+Auto-merging tests/gateway/test_session_mutation_model_busy.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_mutation_model_busy.py
+Auto-merging tests/gateway/test_session_mutation_retirement.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_mutation_retirement.py
+Auto-merging tests/gateway/test_session_mutation_retry_repair.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_mutation_retry_repair.py
+Auto-merging tests/gateway/test_session_mutation_rpc.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_mutation_rpc.py
+Auto-merging tests/gateway/test_session_operator_scope.py
+Auto-merging tests/gateway/test_session_picker_fields.py
+Auto-merging tests/gateway/test_session_policy.py
+Auto-merging tests/gateway/test_session_policy_coding_posture.py
+Auto-merging tests/gateway/test_session_policy_refusal_fields.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_policy_refusal_fields.py
+Auto-merging tests/gateway/test_session_policy_shadowed_custom_create.py
+Auto-merging tests/gateway/test_session_policy_verbs.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_policy_verbs.py
+Auto-merging tests/gateway/test_session_resume_config_refresh.py
+Auto-merging tests/gateway/test_session_row_cwd.py
+Auto-merging tests/gateway/test_session_shell.py
+CONFLICT (content): Merge conflict in tests/gateway/test_session_shell.py
+Auto-merging tests/gateway/test_session_store_lock_io.py
+Auto-merging tests/gateway/test_session_stored_reads.py
+Auto-merging tests/gateway/test_session_stored_reads_consistency.py
+Auto-merging tests/gateway/test_session_title_rename_lane.py
+Auto-merging tests/gateway/test_session_transcript_poll.py
+Auto-merging tests/gateway/test_session_transcript_snapshot.py
+Auto-merging tests/gateway/test_session_tui_ops.py
+Auto-merging tests/gateway/test_session_viewer_automation.py
+Auto-merging tests/gateway/test_sessiondb_loop_guard.py
+Auto-merging tests/gateway/test_settlement_lock_liveness.py
+CONFLICT (content): Merge conflict in tests/gateway/test_settlement_lock_liveness.py
+Auto-merging tests/gateway/test_shared_busy_receive_loop.py
+Auto-merging tests/gateway/test_shared_clarify.py
+Auto-merging tests/gateway/test_shared_session_controls.py
+Auto-merging tests/gateway/test_shutdown_executor_quiesce.py
+Auto-merging tests/gateway/test_shutdown_flush.py
+Auto-merging tests/gateway/test_shutdown_flush_recovery.py
+Auto-merging tests/gateway/test_shutdown_inflight_transcript_flush.py
+Auto-merging tests/gateway/test_silence_reply_composed_stream.py
+Auto-merging tests/gateway/test_single_profile_flip_keeps_launch_work.py
+Auto-merging tests/gateway/test_slack_approval_buttons.py
+Auto-merging tests/gateway/test_slack_replay_display_name.py
+CONFLICT (content): Merge conflict in tests/gateway/test_slack_replay_display_name.py
+Auto-merging tests/gateway/test_startup_recovery_parks_profile.py
+Auto-merging tests/gateway/test_startup_restart_race.py
+Auto-merging tests/gateway/test_status_command.py
+Auto-merging tests/gateway/test_status_next_turn_route.py
+Auto-merging tests/gateway/test_stop_claim_race_class.py
+CONFLICT (content): Merge conflict in tests/gateway/test_stop_claim_race_class.py
+Auto-merging tests/gateway/test_stored_history_mount.py
+Auto-merging tests/gateway/test_stored_picker_routed_sources.py
+Auto-merging tests/gateway/test_stored_session_picker.py
+Auto-merging tests/gateway/test_surface_admission.py
+Auto-merging tests/gateway/test_telegram_send_path_recovery_sweep.py
+CONFLICT (content): Merge conflict in tests/gateway/test_telegram_send_path_recovery_sweep.py
+Auto-merging tests/gateway/test_telegram_thread_fallback.py
+Auto-merging tests/gateway/test_telegram_topic_profile_isolation.py
+Auto-merging tests/gateway/test_telegram_topic_session_switch.py
+Auto-merging tests/gateway/test_title_command.py
+Auto-merging tests/gateway/test_tui_detach_end_stamp.py
+Auto-merging tests/gateway/test_tui_session_reads.py
+Auto-merging tests/gateway/test_turn_origin.py
+CONFLICT (add/add): Merge conflict in tests/gateway/test_turn_origin.py
+Auto-merging tests/gateway/test_turn_result_retention.py
+CONFLICT (content): Merge conflict in tests/gateway/test_turn_result_retention.py
+Auto-merging tests/gateway/test_turn_scope_fence.py
+Auto-merging tests/gateway/test_unknown_automation_settles.py
+Auto-merging tests/gateway/test_unknown_receipt_boundaries.py
+CONFLICT (content): Merge conflict in tests/gateway/test_unknown_receipt_boundaries.py
+Auto-merging tests/gateway/test_unknown_resolution_physical_worker.py
+CONFLICT (content): Merge conflict in tests/gateway/test_unknown_resolution_physical_worker.py
+Auto-merging tests/gateway/test_unmanaged_idle_exit.py
+CONFLICT (content): Merge conflict in tests/gateway/test_unmanaged_idle_exit.py
+Auto-merging tests/gateway/test_unviewed_completion_notes.py
+Auto-merging tests/gateway/test_unviewed_completion_resumes_parent.py
+CONFLICT (content): Merge conflict in tests/gateway/test_unviewed_completion_resumes_parent.py
+Auto-merging tests/gateway/test_update_command.py
+Auto-merging tests/gateway/test_upstream_native_admission.py
+Auto-merging tests/gateway/test_viewer_close_lifecycle.py
+Auto-merging tests/gateway/test_wake_admitted_before_drain_authority.py
+Auto-merging tests/gateway/test_wake_during_restart_drain_authority.py
+Auto-merging tests/gateway/test_watch_notification_reset_pin.py
+Auto-merging tests/gateway/test_webapp_owner_identity.py
+CONFLICT (content): Merge conflict in tests/gateway/test_webapp_owner_identity.py
+Auto-merging tests/gateway/test_webhook_authority.py
+Auto-merging tests/gateway/test_webhook_durable_destination.py
+CONFLICT (content): Merge conflict in tests/gateway/test_webhook_durable_destination.py
+Auto-merging tests/gateway/test_webhook_finalization_recovery.py
+Auto-merging tests/gateway/test_webhook_session_close.py
+Auto-merging tests/gateway/test_worker_admission_reservation.py
+CONFLICT (content): Merge conflict in tests/gateway/test_worker_admission_reservation.py
+Auto-merging tests/gateway/test_worker_delegation_bridge.py
+Auto-merging tests/gateway/test_worker_delegation_receipts.py
+CONFLICT (content): Merge conflict in tests/gateway/test_worker_delegation_receipts.py
+Auto-merging tests/gateway/test_worker_register_restriction.py
+Auto-merging tests/gateway/test_worker_reservation_automation_principal.py
+Auto-merging tests/hermes_cli/serve_handler_ledger.json
+CONFLICT (content): Merge conflict in tests/hermes_cli/serve_handler_ledger.json
+Auto-merging tests/hermes_cli/test_backup.py
+Auto-merging tests/hermes_cli/test_backup_stability.py
+CONFLICT (content): Merge conflict in tests/hermes_cli/test_backup_stability.py
+Auto-merging tests/hermes_cli/test_browse_schema_drift.py
+Auto-merging tests/hermes_cli/test_cli_queue_gateway_fifo.py
+Auto-merging tests/hermes_cli/test_cli_undo_rollback_hint.py
+Auto-merging tests/hermes_cli/test_config_retired_key_migrations.py
+CONFLICT (content): Merge conflict in tests/hermes_cli/test_config_retired_key_migrations.py
+Auto-merging tests/hermes_cli/test_dashboard_admin_endpoints.py
+Auto-merging tests/hermes_cli/test_foreign_sessions.py
+CONFLICT (content): Merge conflict in tests/hermes_cli/test_foreign_sessions.py
+Auto-merging tests/hermes_cli/test_gateway.py
+Auto-merging tests/hermes_cli/test_gateway_automation.py
+Auto-merging tests/hermes_cli/test_gateway_chat_retry_lost_refresh.py
+Auto-merging tests/hermes_cli/test_gateway_chat_retry_validate.py
+Auto-merging tests/hermes_cli/test_gateway_resume_launch_key.py
+Auto-merging tests/hermes_cli/test_gateway_service_choice.py
+Auto-merging tests/hermes_cli/test_goals.py
+Auto-merging tests/hermes_cli/test_kanban_db.py
+Auto-merging tests/hermes_cli/test_kanban_managed_worker_loss.py
+Auto-merging tests/hermes_cli/test_loops.py
+Auto-merging tests/hermes_cli/test_model_info_probe_timeout.py
+Auto-merging tests/hermes_cli/test_plugin_capabilities.py
+Auto-merging tests/hermes_cli/test_plugin_host.py
+Auto-merging tests/hermes_cli/test_plugin_validate.py
+Auto-merging tests/hermes_cli/test_profiles.py
+Auto-merging tests/hermes_cli/test_relay_shared_metrics_runtime.py
+Auto-merging tests/hermes_cli/test_resume_alias_remote_config.py
+Auto-merging tests/hermes_cli/test_resume_compressed_gateway_id.py
+Auto-merging tests/hermes_cli/test_runtime_maintenance_exclusion.py
+CONFLICT (content): Merge conflict in tests/hermes_cli/test_runtime_maintenance_exclusion.py
+Auto-merging tests/hermes_cli/test_session_mutation_http.py
+CONFLICT (content): Merge conflict in tests/hermes_cli/test_session_mutation_http.py
+Auto-merging tests/hermes_cli/test_session_mutation_snapshot.py
+CONFLICT (content): Merge conflict in tests/hermes_cli/test_session_mutation_snapshot.py
+Auto-merging tests/hermes_cli/test_session_mutation_standalone.py
+Auto-merging tests/hermes_cli/test_session_recovery.py
+Auto-merging tests/hermes_cli/test_session_recovery_lost_and_found.py
+Auto-merging tests/hermes_cli/test_session_skill_previews.py
+Auto-merging tests/hermes_cli/test_session_vacuum_config.py
+Auto-merging tests/hermes_cli/test_sessions_delete.py
+CONFLICT (content): Merge conflict in tests/hermes_cli/test_sessions_delete.py
+Auto-merging tests/hermes_cli/test_sessions_export_retention.py
+Auto-merging tests/hermes_cli/test_sessions_failure_exit_codes.py
+Auto-merging tests/hermes_cli/test_sessions_held_store_gate.py
+CONFLICT (content): Merge conflict in tests/hermes_cli/test_sessions_held_store_gate.py
+Auto-merging tests/hermes_cli/test_sessions_prune_via_owner.py
+CONFLICT (content): Merge conflict in tests/hermes_cli/test_sessions_prune_via_owner.py
+Auto-merging tests/hermes_cli/test_sessions_repair_prompts.py
+CONFLICT (content): Merge conflict in tests/hermes_cli/test_sessions_repair_prompts.py
+Auto-merging tests/hermes_cli/test_shared_metrics_busy.py
+Auto-merging tests/hermes_cli/test_source_release_channels.py
+Auto-merging tests/hermes_cli/test_tui_worktree_resume_recreate.py
+Auto-merging tests/hermes_cli/test_update_channel.py
+Auto-merging tests/hermes_cli/test_update_channel_release_hold.py
+CONFLICT (content): Merge conflict in tests/hermes_cli/test_update_channel_release_hold.py
+Auto-merging tests/hermes_cli/test_update_check_exit_reaps_git.py
+CONFLICT (content): Merge conflict in tests/hermes_cli/test_update_check_exit_reaps_git.py
+Auto-merging tests/hermes_cli/test_update_downgrade_guard.py
+CONFLICT (content): Merge conflict in tests/hermes_cli/test_update_downgrade_guard.py
+Auto-merging tests/hermes_cli/test_update_finish.py
+Auto-merging tests/hermes_cli/test_web_routers_destructive_profile_scope.py
+Auto-merging tests/hermes_cli/test_web_server.py
+CONFLICT (content): Merge conflict in tests/hermes_cli/test_web_server.py
+Auto-merging tests/hermes_cli/test_web_server_cron_profiles.py
+Auto-merging tests/hermes_cli/test_web_server_sessiondb_eventloop.py
+CONFLICT (content): Merge conflict in tests/hermes_cli/test_web_server_sessiondb_eventloop.py
+Auto-merging tests/hermes_cli/test_web_server_sessions_compression.py
+CONFLICT (content): Merge conflict in tests/hermes_cli/test_web_server_sessions_compression.py
+Auto-merging tests/hermes_cli/test_web_server_update_status.py
+Auto-merging tests/hermes_cli/test_webapp_socket_profile_scope.py
+CONFLICT (content): Merge conflict in tests/hermes_cli/test_webapp_socket_profile_scope.py
+Auto-merging tests/hermes_cli/test_webapp_ticket_profile.py
+CONFLICT (content): Merge conflict in tests/hermes_cli/test_webapp_ticket_profile.py
+CONFLICT (modify/delete): tests/hermes_state/conftest.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/conftest.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_bot_chat_archive_retire.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_bot_chat_archive_retire.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_compaction_carried_tail_not_cloned.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_compaction_carried_tail_not_cloned.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_delete_branched_root_leftovers.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_delete_branched_root_leftovers.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_display_read_removed_rows.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_display_read_removed_rows.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_display_set_one_generation.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_display_set_one_generation.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_hermes_state.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_hermes_state.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_history_binding_moved_store.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_history_binding_moved_store.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_import_deleted_session.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_import_deleted_session.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_ledger_delete_consistency.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_ledger_delete_consistency.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_live_db_isolation_guard.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_live_db_isolation_guard.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_reset_lineage_delete_queued_work.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_reset_lineage_delete_queued_work.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_reset_owner_housekeeping.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_reset_owner_housekeeping.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_resume_summary_carrier_once.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_resume_summary_carrier_once.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_retired_fence_outlives_horizon.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_retired_fence_outlives_horizon.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_runtime_admission.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_runtime_admission.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_runtime_adoption.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_runtime_adoption.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_runtime_destructive_mutations.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_runtime_destructive_mutations.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_runtime_epoch_ownership.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_runtime_epoch_ownership.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_runtime_import_mutations.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_runtime_import_mutations.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_runtime_mutation_actions.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_runtime_mutation_actions.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_runtime_mutation_retired_import.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_runtime_mutation_retired_import.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_runtime_mutations.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_runtime_mutations.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_runtime_recovery.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_runtime_recovery.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_runtime_rewind_carrier_handoff.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_runtime_rewind_carrier_handoff.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_runtime_rewind_mutations.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_runtime_rewind_mutations.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_runtime_schema.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_runtime_schema.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_runtime_worker.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_runtime_worker.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_runtime_worker_context.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_runtime_worker_context.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_runtime_worker_history.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_runtime_worker_history.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_runtime_worker_lifecycle.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_runtime_worker_lifecycle.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_runtime_worker_operations.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_runtime_worker_operations.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_runtime_worker_usage.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_runtime_worker_usage.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_session_delete_hook.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_session_delete_hook.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_session_turn_lease.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_session_turn_lease.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_target_advance_fence.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_target_advance_fence.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_terminal_retirement.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_terminal_retirement.py left in tree.
+CONFLICT (modify/delete): tests/hermes_state/test_worker_lineage_exclusion.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/hermes_state/test_worker_lineage_exclusion.py left in tree.
+Auto-merging tests/persistence_sqlite/conversation/test_session_workspace_binding.py
+CONFLICT (content): Merge conflict in tests/persistence_sqlite/conversation/test_session_workspace_binding.py
+Auto-merging tests/persistence_sqlite/conversation_store/test_append_messages_batch.py
+Auto-merging tests/persistence_sqlite/conversation_store/test_compression_created_source.py
+CONFLICT (content): Merge conflict in tests/persistence_sqlite/conversation_store/test_compression_created_source.py
+Auto-merging tests/persistence_sqlite/conversation_store/test_compression_lease_refresh_before_publish.py
+CONFLICT (file location): tests/hermes_state/test_active_conversation_replay.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_active_conversation_replay.py.
+CONFLICT (file location): tests/hermes_state/test_adoption_indexed_lookup.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_adoption_indexed_lookup.py.
+CONFLICT (file location): tests/hermes_state/test_append_message_archive.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_append_message_archive.py.
+CONFLICT (file location): tests/hermes_state/test_archive_compact_off_writer_lock.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_archive_compact_off_writer_lock.py.
+CONFLICT (file location): tests/hermes_state/test_auto_title_collisions.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_auto_title_collisions.py.
+Auto-merging tests/persistence_sqlite/core/test_clean_close_residual_poison.py
+CONFLICT (content): Merge conflict in tests/persistence_sqlite/core/test_clean_close_residual_poison.py
+CONFLICT (file location): tests/hermes_state/test_commit_tail_attribution.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_commit_tail_attribution.py.
+CONFLICT (file location): tests/hermes_state/test_compact_at_next_start.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_compact_at_next_start.py.
+CONFLICT (file location): tests/hermes_state/test_compaction_active_uid.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_compaction_active_uid.py.
+CONFLICT (file location): tests/hermes_state/test_compaction_insert_batches.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_compaction_insert_batches.py.
+CONFLICT (file location): tests/hermes_state/test_compaction_prepare_fallback.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_compaction_prepare_fallback.py.
+CONFLICT (file location): tests/hermes_state/test_compaction_prepare_snapshot.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_compaction_prepare_snapshot.py.
+CONFLICT (file location): tests/hermes_state/test_compaction_write_metrics.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_compaction_write_metrics.py.
+Auto-merging tests/persistence_sqlite/core/test_cross_vm_fs_wal_refusal.py
+CONFLICT (file location): tests/hermes_state/test_darwin_scan_bounds.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_darwin_scan_bounds.py.
+CONFLICT (file location): tests/hermes_state/test_db_identity_probe_off_lock.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_db_identity_probe_off_lock.py.
+CONFLICT (file location): tests/hermes_state/test_delegation_startup_race.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_delegation_startup_race.py.
+Auto-merging tests/persistence_sqlite/core/test_deleted_wal_generation_guard.py
+CONFLICT (file location): tests/hermes_state/test_direct_probe_isolation.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_direct_probe_isolation.py.
+CONFLICT (file location): tests/hermes_state/test_display_fold_incremental.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_display_fold_incremental.py.
+CONFLICT (file location): tests/hermes_state/test_display_fold_one_step.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_display_fold_one_step.py.
+CONFLICT (file location): tests/hermes_state/test_display_fold_writer_steps.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_display_fold_writer_steps.py.
+CONFLICT (file location): tests/hermes_state/test_fts_automerge.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_fts_automerge.py.
+Auto-merging tests/persistence_sqlite/core/test_fts_runtime_rebuild.py
+CONFLICT (file location): tests/hermes_state/test_gateway_routing_replace_diff.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_gateway_routing_replace_diff.py.
+CONFLICT (file location): tests/hermes_state/test_generation_checkpoint_durability.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_generation_checkpoint_durability.py.
+Auto-merging tests/persistence_sqlite/core/test_guest_durability_barriers.py
+Auto-merging tests/persistence_sqlite/core/test_holder_read_conn_pool.py
+CONFLICT (file location): tests/hermes_state/test_holder_scan_bounded.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_holder_scan_bounded.py.
+CONFLICT (file location): tests/hermes_state/test_incognito_off_regression.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_incognito_off_regression.py.
+CONFLICT (file location): tests/hermes_state/test_incognito_state.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_incognito_state.py.
+CONFLICT (file location): tests/hermes_state/test_incognito_worker_write_contract.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_incognito_worker_write_contract.py.
+CONFLICT (file location): tests/hermes_state/test_lock_hold_indexes.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_lock_hold_indexes.py.
+CONFLICT (file location): tests/hermes_state/test_loop_guard.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_loop_guard.py.
+CONFLICT (file location): tests/hermes_state/test_loop_reader_at_pool_capacity.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_loop_reader_at_pool_capacity.py.
+CONFLICT (file location): tests/hermes_state/test_outbound_platform_message.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_outbound_platform_message.py.
+CONFLICT (file location): tests/hermes_state/test_provider_reported_cost.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_provider_reported_cost.py.
+CONFLICT (file location): tests/hermes_state/test_prune_cleanup_progress.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_prune_cleanup_progress.py.
+CONFLICT (file location): tests/hermes_state/test_prune_pacing_regressions.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_prune_pacing_regressions.py.
+CONFLICT (file location): tests/hermes_state/test_prune_pass_bounds.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_prune_pass_bounds.py.
+CONFLICT (file location): tests/hermes_state/test_prune_sql_deadline.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_prune_sql_deadline.py.
+CONFLICT (file location): tests/hermes_state/test_prune_write_recovery.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_prune_write_recovery.py.
+CONFLICT (file location): tests/hermes_state/test_publication_rowcounts.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_publication_rowcounts.py.
+CONFLICT (file location): tests/hermes_state/test_publication_wait_budget.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_publication_wait_budget.py.
+CONFLICT (file location): tests/hermes_state/test_restart_recovery_bounded.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_restart_recovery_bounded.py.
+CONFLICT (file location): tests/hermes_state/test_runtime_epoch_foreign_owner.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_runtime_epoch_foreign_owner.py.
+CONFLICT (file location): tests/hermes_state/test_runtime_privacy_journal.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_runtime_privacy_journal.py.
+CONFLICT (file location): tests/hermes_state/test_runtime_privacy_ownership.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_runtime_privacy_ownership.py.
+CONFLICT (file location): tests/hermes_state/test_search_isolation.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_search_isolation.py.
+CONFLICT (file location): tests/hermes_state/test_search_isolation_review.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_search_isolation_review.py.
+CONFLICT (file location): tests/hermes_state/test_search_query_budget.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_search_query_budget.py.
+CONFLICT (file location): tests/hermes_state/test_session_delete_batches.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_session_delete_batches.py.
+CONFLICT (file location): tests/hermes_state/test_session_signature_triggers.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_session_signature_triggers.py.
+CONFLICT (file location): tests/hermes_state/test_sidecar_permissions.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_sidecar_permissions.py.
+CONFLICT (file location): tests/hermes_state/test_stale_held_generation_guard.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_stale_held_generation_guard.py.
+Auto-merging tests/persistence_sqlite/core/test_state_db_darwin_fd_scan_hang.py
+Auto-merging tests/persistence_sqlite/core/test_state_db_fts_segment_collision_probe.py
+Auto-merging tests/persistence_sqlite/core/test_state_db_holders.py
+Auto-merging tests/persistence_sqlite/core/test_state_db_holders_windows_live.py
+Auto-merging tests/persistence_sqlite/core/test_state_db_malformed_repair.py
+CONFLICT (content): Merge conflict in tests/persistence_sqlite/core/test_state_db_malformed_repair.py
+Auto-merging tests/persistence_sqlite/core/test_state_db_repair_loop_cap.py
+CONFLICT (content): Merge conflict in tests/persistence_sqlite/core/test_state_db_repair_loop_cap.py
+Auto-merging tests/persistence_sqlite/core/test_state_db_repair_loop_mtime.py
+CONFLICT (content): Merge conflict in tests/persistence_sqlite/core/test_state_db_repair_loop_mtime.py
+Auto-merging tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py
+CONFLICT (content): Merge conflict in tests/persistence_sqlite/core/test_state_db_repair_non_destructive.py
+CONFLICT (file location): tests/hermes_state/test_telegram_icon_migration.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_telegram_icon_migration.py.
+CONFLICT (file location): tests/hermes_state/test_title_lineage.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_title_lineage.py.
+CONFLICT (file location): tests/hermes_state/test_transcript_write_diagnostics.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_transcript_write_diagnostics.py.
+Auto-merging tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py
+CONFLICT (content): Merge conflict in tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py
+CONFLICT (file location): tests/hermes_state/test_worker_admission_index.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_worker_admission_index.py.
+CONFLICT (file location): tests/hermes_state/test_worker_message_archive.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_worker_message_archive.py.
+Auto-merging tests/persistence_sqlite/core/test_write_lock_owner_attribution.py
+Auto-merging tests/persistence_sqlite/core/test_write_lock_patience.py
+CONFLICT (content): Merge conflict in tests/persistence_sqlite/core/test_write_lock_patience.py
+CONFLICT (file location): tests/hermes_state/test_write_stall_lifecycle.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_write_stall_lifecycle.py.
+CONFLICT (file location): tests/hermes_state/test_write_stall_native.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_write_stall_native.py.
+CONFLICT (file location): tests/hermes_state/test_write_stall_sampling.py added in HEAD inside a directory that was renamed in a428f5344f777ccafe389c79d5b09384abef1437, suggesting it should perhaps be moved to tests/persistence_sqlite/core/test_write_stall_sampling.py.
+Auto-merging tests/persistence_sqlite/core/test_zeroed_db_quarantine_race.py
+Auto-merging tests/persistence_sqlite/core/test_zeroed_state_db.py
+Auto-merging tests/persistence_sqlite/gateway/test_telegram_topic_selfheal.py
+CONFLICT (content): Merge conflict in tests/persistence_sqlite/gateway/test_telegram_topic_selfheal.py
+Auto-merging tests/persistence_sqlite/housekeeping/test_downgrade_delete_guard.py
+CONFLICT (content): Merge conflict in tests/persistence_sqlite/housekeeping/test_downgrade_delete_guard.py
+Auto-merging tests/persistence_sqlite/workers/test_runtime_worker_children.py
+CONFLICT (content): Merge conflict in tests/persistence_sqlite/workers/test_runtime_worker_children.py
+Auto-merging tests/persistence_sqlite/workers/test_runtime_worker_compaction.py
+Auto-merging tests/persistence_sqlite/workers/test_runtime_worker_compression_admission.py
+Auto-merging tests/persistence_sqlite/workers/test_runtime_worker_compression_annotations.py
+Auto-merging tests/persistence_sqlite/workers/test_runtime_worker_metadata.py
+Auto-merging tests/plugins/config_backends/test_remote_unavailable_consumers.py
+CONFLICT (content): Merge conflict in tests/plugins/config_backends/test_remote_unavailable_consumers.py
+Auto-merging tests/plugins/test_disk_cleanup_plugin.py
+Auto-merging tests/plugins/test_irc_inbound_identity.py
+Auto-merging tests/plugins/test_kanban_model_override.py
+Auto-merging tests/plugins/test_telegram_update_admission.py
+Auto-merging tests/pm/test_lease_reselection.py
+CONFLICT (content): Merge conflict in tests/pm/test_lease_reselection.py
+Auto-merging tests/scripts/test_bundle_native.py
+Auto-merging tests/scripts/test_bundle_payload.py
+Auto-merging tests/scripts/test_contributor_map.py
+Auto-merging tests/scripts/test_desktop_build_cache.py
+Auto-merging tests/scripts/test_dispatch_log.py
+Auto-merging tests/scripts/test_release_artifacts.py
+CONFLICT (content): Merge conflict in tests/scripts/test_release_artifacts.py
+Auto-merging tests/scripts/test_run_tests_parallel.py
+Auto-merging tests/scripts/test_run_tests_shell.py
+Auto-merging tests/scripts/test_termux_build_driver.py
+CONFLICT (content): Merge conflict in tests/scripts/test_termux_build_driver.py
+Auto-merging tests/test_session_spillover_cleanup.py
+CONFLICT (content): Merge conflict in tests/test_session_spillover_cleanup.py
+Auto-merging tests/test_tests_tree_layout.py
+CONFLICT (content): Merge conflict in tests/test_tests_tree_layout.py
+Auto-merging tests/tools/test_async_delegation.py
+Auto-merging tests/tools/test_async_delegation_fd_leak.py
+CONFLICT (content): Merge conflict in tests/tools/test_async_delegation_fd_leak.py
+Auto-merging tests/tools/test_async_delegation_requeue.py
+CONFLICT (modify/delete): tests/tools/test_async_delegation_schema_once.py deleted in a428f5344f777ccafe389c79d5b09384abef1437 and modified in HEAD.  Version HEAD of tests/tools/test_async_delegation_schema_once.py left in tree.
+Auto-merging tests/tools/test_base_environment.py
+Auto-merging tests/tools/test_bot_desktop_browser_fence.py
+Auto-merging tests/tools/test_bot_live_owner_delivery.py
+Auto-merging tests/tools/test_bot_mode_dm_outcomes.py
+Auto-merging tests/tools/test_browser_eval_supervisor_path.py
+Auto-merging tests/tools/test_browser_vault.py
+CONFLICT (content): Merge conflict in tests/tools/test_browser_vault.py
+Auto-merging tests/tools/test_browser_vault_preview.py
+CONFLICT (content): Merge conflict in tests/tools/test_browser_vault_preview.py
+Auto-merging tests/tools/test_completed_process_results.py
+Auto-merging tests/tools/test_connector_local_batches.py
+Auto-merging tests/tools/test_cron_run_notice_usage.py
+CONFLICT (content): Merge conflict in tests/tools/test_cron_run_notice_usage.py
+Auto-merging tests/tools/test_delegate.py
+CONFLICT (content): Merge conflict in tests/tools/test_delegate.py
+Auto-merging tests/tools/test_delegate_auto_resume_silent.py
+Auto-merging tests/tools/test_delegate_continue.py
+Auto-merging tests/tools/test_delegate_control_actions.py
+Auto-merging tests/tools/test_delegate_resumable.py
+Auto-merging tests/tools/test_delegated_output_redaction.py
+Auto-merging tests/tools/test_docker_environment.py
+Auto-merging tests/tools/test_file_read_guards.py
+Auto-merging tests/tools/test_file_tools.py
+Auto-merging tests/tools/test_local_env_blocklist.py
+Auto-merging tests/tools/test_local_env_windows_msys.py
+Auto-merging tests/tools/test_model_tools.py
+Auto-merging tests/tools/test_react_tool.py
+Auto-merging tests/tools/test_reaction_session_identity.py
+Auto-merging tests/tools/test_search_budget_truncation.py
+Auto-merging tests/tools/test_session_search.py
+CONFLICT (content): Merge conflict in tests/tools/test_session_search.py
+Auto-merging tests/tools/test_session_tool_env.py
+Auto-merging tests/tools/test_skill_manager_tool.py
+Auto-merging tests/tools/test_sudo_askpass_delivery.py
+Auto-merging tests/tui_gateway/contracts/test_generated.py
+Auto-merging tests/tui_gateway/test_adversarial_sidecar_availability.py
+CONFLICT (content): Merge conflict in tests/tui_gateway/test_adversarial_sidecar_availability.py
+Auto-merging tests/tui_gateway/test_auto_continue.py
+Auto-merging tests/tui_gateway/test_busy_compression_demotion.py
+Auto-merging tests/tui_gateway/test_composite_carrier_rewind.py
+Auto-merging tests/tui_gateway/test_compression_config_hot_reload.py
+Auto-merging tests/tui_gateway/test_desktop_session_row_git_meta.py
+Auto-merging tests/tui_gateway/test_goal_command.py
+Auto-merging tests/tui_gateway/test_hosted_room_attachment_routes.py
+CONFLICT (content): Merge conflict in tests/tui_gateway/test_hosted_room_attachment_routes.py
+Auto-merging tests/tui_gateway/test_hosted_room_driver_runtime.py
+Auto-merging tests/tui_gateway/test_hosted_room_driver_runtime_wait_budget.py
+Auto-merging tests/tui_gateway/test_hosted_room_peer_recovery.py
+Auto-merging tests/tui_gateway/test_hosted_room_prepare_fence.py
+CONFLICT (content): Merge conflict in tests/tui_gateway/test_hosted_room_prepare_fence.py
+Auto-merging tests/tui_gateway/test_launch_db_home_override_race.py
+Auto-merging tests/tui_gateway/test_lazy_session_regressions.py
+Auto-merging tests/tui_gateway/test_legacy_submit_forwards_to_owner.py
+CONFLICT (content): Merge conflict in tests/tui_gateway/test_legacy_submit_forwards_to_owner.py
+Auto-merging tests/tui_gateway/test_legacy_turn_canonical_barrier.py
+CONFLICT (content): Merge conflict in tests/tui_gateway/test_legacy_turn_canonical_barrier.py
+Auto-merging tests/tui_gateway/test_notification_refusal_backoff.py
+Auto-merging tests/tui_gateway/test_out_of_band_history_adoption.py
+Auto-merging tests/tui_gateway/test_profile_resume_cwd.py
+Auto-merging tests/tui_gateway/test_reap_respects_canonical_ledger.py
+Auto-merging tests/tui_gateway/test_routing_provenance_reopen.py
+Auto-merging tests/tui_gateway/test_serve_exit_flush.py
+CONFLICT (content): Merge conflict in tests/tui_gateway/test_serve_exit_flush.py
+Auto-merging tests/tui_gateway/test_session_git_metadata_generation.py
+Auto-merging tests/tui_gateway/test_ssh_session_cwd_persistence.py
+Auto-merging tests/tui_gateway/test_submit_time_user_row.py
+Auto-merging tests/tui_gateway/test_tui_gateway_server.py
+CONFLICT (content): Merge conflict in tests/tui_gateway/test_tui_gateway_server.py
+Auto-merging tests/tui_gateway/test_tui_gateway_server_deep_truncate.py
+CONFLICT (content): Merge conflict in tests/tui_gateway/test_tui_gateway_server_deep_truncate.py
+Auto-merging tests/tui_gateway/test_tui_gateway_ws.py
+CONFLICT (content): Merge conflict in tests/tui_gateway/test_tui_gateway_ws.py
+Auto-merging tests/tui_gateway/test_turn_finished_failure_cause.py
+Auto-merging tests/tui_gateway/test_vault_preview_fill.py
+CONFLICT (content): Merge conflict in tests/tui_gateway/test_vault_preview_fill.py
+Auto-merging tests/tui_gateway/test_ws_orphan_races.py
+Auto-merging tests/website/test_extract_plugins.py
+Auto-merging tools/AGENTS.md
+CONFLICT (content): Merge conflict in tools/AGENTS.md
+Auto-merging tools/approval_home_fold.py
+Auto-merging tools/async_delegation.py
+CONFLICT (content): Merge conflict in tools/async_delegation.py
+Auto-merging tools/browser_supervisor.py
+Auto-merging tools/browser_vault_tool.py
+CONFLICT (content): Merge conflict in tools/browser_vault_tool.py
+Auto-merging tools/code_execution_tool.py
+CONFLICT (content): Merge conflict in tools/code_execution_tool.py
+Auto-merging tools/computer_use/cua_backend_capture.py
+Auto-merging tools/computer_use/cua_backend_session.py
+Auto-merging tools/credential_files.py
+Auto-merging tools/cronjob_tools.py
+Auto-merging tools/delegate_tool.py
+Auto-merging tools/delegate_tool_auto_resume.py
+Auto-merging tools/delegate_tool_child_run.py
+Auto-merging tools/delegate_tool_dispatch.py
+Auto-merging tools/delegate_tool_registry.py
+Auto-merging tools/delegate_tool_results.py
+Auto-merging tools/delegate_tool_resumable.py
+CONFLICT (content): Merge conflict in tools/delegate_tool_resumable.py
+Auto-merging tools/environments/base.py
+CONFLICT (content): Merge conflict in tools/environments/base.py
+Auto-merging tools/environments/base_output.py
+Auto-merging tools/environments/base_session_env.py
+CONFLICT (content): Merge conflict in tools/environments/base_session_env.py
+Auto-merging tools/environments/docker.py
+Auto-merging tools/environments/local.py
+CONFLICT (content): Merge conflict in tools/environments/local.py
+Auto-merging tools/environments/local_env_policy.py
+Auto-merging tools/environments/managed_modal.py
+Auto-merging tools/file_operations_common.py
+Auto-merging tools/file_operations_search.py
+CONFLICT (content): Merge conflict in tools/file_operations_search.py
+Auto-merging tools/file_tools.py
+Auto-merging tools/file_tools_read_tracking.py
+Auto-merging tools/file_tools_write_guards.py
+Auto-merging tools/kanban_tools.py
+Auto-merging tools/mcp_tool.py
+Auto-merging tools/mcp_tool_agent.py
+Auto-merging tools/mcp_tool_discovery.py
+Auto-merging tools/mcp_tool_handlers.py
+CONFLICT (content): Merge conflict in tools/mcp_tool_handlers.py
+Auto-merging tools/mcp_tool_health.py
+Auto-merging tools/mcp_tool_registration.py
+Auto-merging tools/mcp_tool_server_run.py
+Auto-merging tools/process_registry.py
+CONFLICT (content): Merge conflict in tools/process_registry.py
+Auto-merging tools/process_registry_notifications.py
+Auto-merging tools/process_registry_results.py
+CONFLICT (content): Merge conflict in tools/process_registry_results.py
+Auto-merging tools/react_tool.py
+Auto-merging tools/registry.py
+Auto-merging tools/session_search_tool.py
+CONFLICT (content): Merge conflict in tools/session_search_tool.py
+Auto-merging tools/skill_manager_tool.py
+Auto-merging tools/skills_tool_dedup.py
+CONFLICT (content): Merge conflict in tools/skills_tool_dedup.py
+Auto-merging tools/terminal_hints.py
+Auto-merging tools/terminal_tool.py
+CONFLICT (content): Merge conflict in tools/terminal_tool.py
+Auto-merging tools/terminal_tool_backends.py
+Auto-merging tools/terminal_tool_background.py
+CONFLICT (content): Merge conflict in tools/terminal_tool_background.py
+Auto-merging tools/tool_result_storage.py
+CONFLICT (content): Merge conflict in tools/tool_result_storage.py
+Auto-merging tools/tts_command_provider.py
+Auto-merging tools/url_safety.py
+Auto-merging tui_gateway/agent_callbacks.py
+Auto-merging tui_gateway/agent_factory.py
+CONFLICT (content): Merge conflict in tui_gateway/agent_factory.py
+Auto-merging tui_gateway/change_watcher.py
+CONFLICT (content): Merge conflict in tui_gateway/change_watcher.py
+Auto-merging tui_gateway/compute_host.py
+Auto-merging tui_gateway/contracts/canonical.py
+Auto-merging tui_gateway/contracts/canonical_sessions.py
+CONFLICT (content): Merge conflict in tui_gateway/contracts/canonical_sessions.py
+Auto-merging tui_gateway/contracts/config_free_tier_control.py
+Auto-merging tui_gateway/contracts/events.py
+Auto-merging tui_gateway/contracts/groups_bot_relay.py
+CONFLICT (content): Merge conflict in tui_gateway/contracts/groups_bot_relay.py
+Auto-merging tui_gateway/contracts/prompt_voice.py
+Auto-merging tui_gateway/contracts/sessions.py
+Auto-merging tui_gateway/contracts/tools_commands.py
+Auto-merging tui_gateway/launch_profile_policy.py
+Auto-merging tui_gateway/methods_config_set.py
+Auto-merging tui_gateway/methods_prompt.py
+CONFLICT (content): Merge conflict in tui_gateway/methods_prompt.py
+Auto-merging tui_gateway/methods_session.py
+Auto-merging tui_gateway/methods_session_interrupt.py
+Auto-merging tui_gateway/methods_subagents.py
+Auto-merging tui_gateway/methods_tools.py
+CONFLICT (content): Merge conflict in tui_gateway/methods_tools.py
+Auto-merging tui_gateway/model_switch.py
+Auto-merging tui_gateway/prompt_turn.py
+Auto-merging tui_gateway/server.py
+CONFLICT (content): Merge conflict in tui_gateway/server.py
+Auto-merging tui_gateway/session_auto_continue.py
+Auto-merging tui_gateway/session_compression.py
+CONFLICT (content): Merge conflict in tui_gateway/session_compression.py
+Auto-merging tui_gateway/session_history.py
+Auto-merging tui_gateway/session_lifecycle.py
+Auto-merging tui_gateway/session_notifications.py
+Auto-merging tui_gateway/session_reaper.py
+CONFLICT (content): Merge conflict in tui_gateway/session_reaper.py
+Auto-merging tui_gateway/session_registry.py
+Auto-merging tui_gateway/session_workdir.py
+Auto-merging tui_gateway/tool_progress.py
+Auto-merging tui_gateway/ws.py
+Auto-merging ui-tui/scripts/gateway_bootstrap.py
+Auto-merging ui-tui/src/app/submissionCore.ts
+Auto-merging uv.lock
+CONFLICT (content): Merge conflict in uv.lock
+Auto-merging website/docs/developer-guide/context-compression-and-caching.md
+Auto-merging website/docs/developer-guide/gateway-internals.md
+Auto-merging website/docs/developer-guide/plugins/index.md
+Auto-merging website/docs/developer-guide/programmatic-integration.md
+CONFLICT (content): Merge conflict in website/docs/developer-guide/programmatic-integration.md
+Auto-merging website/docs/developer-guide/relay-shared-metrics.md
+Auto-merging website/docs/getting-started/updating.md
+Auto-merging website/docs/reference/cli-commands.md
+Auto-merging website/docs/reference/environment-variables.md
+Auto-merging website/docs/reference/mcp-config-reference.md
+CONFLICT (content): Merge conflict in website/docs/reference/mcp-config-reference.md
+Auto-merging website/docs/reference/tools-reference.md
+Auto-merging website/docs/user-guide/configuration.md
+CONFLICT (content): Merge conflict in website/docs/user-guide/configuration.md
+Auto-merging website/docs/user-guide/features/credential-vault.md
+CONFLICT (content): Merge conflict in website/docs/user-guide/features/credential-vault.md
+Auto-merging website/docs/user-guide/features/cron.md
+Auto-merging website/docs/user-guide/features/delegation.md
+Auto-merging website/docs/user-guide/features/fallback-providers.md
+Auto-merging website/docs/user-guide/features/goals.md
+Auto-merging website/docs/user-guide/features/heartbeat.md
+Auto-merging website/docs/user-guide/features/hooks.md
+Auto-merging website/docs/user-guide/features/kanban.md
+Auto-merging website/docs/user-guide/features/mcp.md
+Auto-merging website/docs/user-guide/features/plugins.md
+CONFLICT (content): Merge conflict in website/docs/user-guide/features/plugins.md
+Auto-merging website/docs/user-guide/messaging/index.md
+Auto-merging website/docs/user-guide/multi-profile-gateways.md
+Auto-merging website/docs/user-guide/sessions.md
+Auto-merging website/sidebars.ts
+Automatic merge failed; fix conflicts and then commit the result.
+
+[proof] merge_exit_status=1
+[proof] rerere_replay_count=0
+[proof] conflicted_files=495

@@ -11,7 +11,9 @@ from gateway.run import GatewayRunner
 from tests.fakes.runtime_owner import initialize_session_authority
 from gateway.session_results import execution_result
 from hermes_cli import loops
-from hermes_state_runtime import list_session_admissions
+from gateway.session_authority import admission_row
+from tests.fixtures.storage_read import transcript_rows
+from tests.fixtures.storage_seed import append_message
 from tests.waiting import async_wait_until
 
 
@@ -53,7 +55,7 @@ async def test_stamped_loop_reply_settles_through_native_admission(tmp_path, mon
 
     def admissions():
         owner = runner.session_store.peek_session_id(key)
-        return list_session_admissions(authority.db, session_id=owner, pending_only=False) if owner else []
+        return [admission_row(r) for r in authority.persistence.admissions.list(session_id=owner, pending_only=False)] if owner else []
 
     async def idle(count):
         await async_wait_until(
@@ -84,13 +86,13 @@ async def test_stamped_loop_reply_settles_through_native_admission(tmp_path, mon
             from gateway.session_contract import SessionRef
             from gateway.session_unattended_unknown import interrupted_notice
             from gateway.session_settlement_recovery import recover_failed_settlement
-            from hermes_state_runtime import claim_session_input
 
-            lost = claim_session_input(authority.db, epoch=authority.epoch, session_id=owner)
+            claimed = authority.persistence.admissions.claim(epoch=authority.epoch, session_id=owner)
+            lost = admission_row(claimed) if claimed else claimed
             assert isinstance(lost, dict)
             assert lost['principal_id'] == f'automation:{key}'
             assert 'synthetic' in lost['payload']['native_text_v1']
-            authority.db.append_message(owner, 'user', lost['payload']['text'])
+            append_message(authority.persistence, owner, 'user', lost['payload']['text'])
             await recover_failed_settlement(authority, lost)
             del authority._schedule
             authority._schedule(SessionRef('default', owner))
@@ -100,7 +102,7 @@ async def test_stamped_loop_reply_settles_through_native_admission(tmp_path, mon
             )
             settled = admissions()[-1]
             assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
-            notices = [m['content'] for m in authority.db.get_messages(owner)
+            notices = [m['content'] for m in transcript_rows(authority.persistence, owner)
                        if m.get('display_kind') == 'failed_turn']
             assert notices == [interrupted_notice(lost)]
             assert notices[0].startswith('The /loop wakeup'), notices
@@ -132,5 +134,4 @@ async def test_stamped_loop_reply_settles_through_native_admission(tmp_path, mon
         from gateway.session_runtime_workers import mutation_tasks
         while pending := mutation_tasks(authority):
             await asyncio.gather(*pending, return_exceptions=True)
-        authority.db.close()
-        runner.session_store.close_all_db_handles()
+        runner.session_store.close_all_db_handles()  # closes the authority's store handle too

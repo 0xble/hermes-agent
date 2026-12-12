@@ -9,6 +9,7 @@ import pytest
 from hermes_cli import goals
 from hermes_cli.goal_command import dispatch_goal_command
 from hermes_cli.goals import GoalContract, GoalManager, load_goal
+from tests.fixtures.storage_seed import append_message, ensure_session
 
 
 @pytest.fixture
@@ -30,12 +31,12 @@ def _dispatch(mgr: GoalManager, text: str):
 
 def _tool(db, sid: str, output: str) -> None:
     call_id = "evidence"
-    db.append_message(sid, "assistant", "", tool_calls=[{
+    append_message(db, sid, "assistant", "", tool_calls=[{
         "id": call_id,
         "type": "function",
         "function": {"name": "terminal", "arguments": json.dumps({"command": "release verify"})},
     }])
-    db.append_message(sid, "tool", output, tool_name="terminal", tool_call_id=call_id)
+    append_message(db, sid, "tool", output, tool_name="terminal", tool_call_id=call_id)
 
 
 def _capture_judge(monkeypatch):
@@ -152,7 +153,7 @@ def test_evidence_verification_revision_prompt_uses_current_contract_only(hermes
     sid = "round3-evidence-prompt"
     db = goals._get_session_db()
     assert db is not None
-    db.ensure_session(sid, source="telegram")
+    ensure_session(db, sid, source="telegram")
     mgr = GoalManager(session_id=sid)
     mgr.set("Ship X", contract=GoalContract(verification="Old gate passes."))
     _tool(db, sid, "Signed release v2 is published and verified.")

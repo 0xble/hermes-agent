@@ -53,10 +53,10 @@ async def test_auto_transfer_creates_opening_title_without_later_rename(
         (reply,) = _reply_calls(adapter)
         assert reply.kwargs.get("message_thread_id") == NEW_TOPIC_ID
         assert reply.kwargs.get("reply_to_message_id") is None
-        binding = db.get_telegram_topic_binding(
+        binding = db.routing.get_topic_binding(
             chat_id="208214988", thread_id=str(NEW_TOPIC_ID)
         )
-        assert binding is not None and binding["user_id"] == "208214988"
+        assert binding is not None and binding.user_id == "208214988"
     finally:
         db.close()
 

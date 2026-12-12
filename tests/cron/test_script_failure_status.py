@@ -38,8 +38,9 @@ def script_run(tmp_path, monkeypatch):
         from gateway.session_contract import SessionRef
         from gateway.session_cron import execute
 
+        from persistence_assembly import open_persistence, profile_scope
         authority = SimpleNamespace(
-            db=SimpleNamespace(db_path=str(tmp_path / "owner.sqlite")), pending_results={},
+            persistence=open_persistence(profile_scope(home=tmp_path)), pending_results={},
             sessions={"script-test-session": SimpleNamespace(source=SimpleNamespace(user_id="cron-owner"))})
         row = {"admission_id": "script-test", "request_id": execution_id,
                "principal_id": "cron-owner", "owner_epoch": 1, "generation": 1, "payload": {"text": extra_prompt or ""}}

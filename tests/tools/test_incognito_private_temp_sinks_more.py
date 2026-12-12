@@ -20,10 +20,10 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import tools.transcription_audio as transcription_audio
-import tools.transcription_cloud as transcription_cloud
+import speech.transcription.cloud as transcription_cloud
 import tools.transcription_command as transcription_command
 import tools.transcription_local as transcription_local
-import tools.transcription_tools as transcription_tools
+import speech.transcription.transcriber as transcription_tools
 import tools.tts_command_provider as tts_command_provider
 import tools.tts_tool_delivery as tts_tool_delivery
 import tools.tts_tool_speaker as tts_tool_speaker
@@ -373,7 +373,7 @@ def speaker(monkeypatch):
         seen["requested"] = output_path
         return json.dumps({"success": True, "file_path": output_path})
 
-    monkeypatch.setattr("tools.voice_mode.play_audio_file", play)
+    monkeypatch.setattr("speech.voice.mode.play_audio_file", play)
     monkeypatch.setattr(tts_tool_speaker, "_origin", lambda: SimpleNamespace(text_to_speech_tool=fake_tts))
     return seen
 
@@ -499,7 +499,7 @@ def shrink(monkeypatch):
 
 
 def _shrink(resize):
-    from agent.conversation_compression import _shrink_data_url
+    from agent.conversation_compression_image_shrink import _shrink_data_url
     big = "data:image/png;base64," + "A" * (5 * 1024 * 1024)
     return _shrink_data_url(big, max_dimension=2000, resize_fn=resize)
 
@@ -595,8 +595,9 @@ def _run_save(runner):
 
 
 @pytest.fixture
-def save_runner():
+def save_runner(tmp_path):
     from gateway.config import Platform
+    from tests.gateway.fixtures.storage_handles import _HANDLES
     from tests.gateway.test_save_command_delivery import _entry, _runner
     seen = {}
 
@@ -606,7 +607,13 @@ def save_runner():
 
     adapter = MagicMock()
     adapter.send_document = AsyncMock(side_effect=capture)
-    return _runner(_entry(Platform.TELEGRAM), {Platform.TELEGRAM: adapter}), seen
+    home = tmp_path / "save-home"
+    home.mkdir()
+    try:
+        yield _runner(_entry(Platform.TELEGRAM), {Platform.TELEGRAM: adapter}, home), seen
+    finally:
+        while _HANDLES:
+            _HANDLES.pop().close()
 
 
 def test_save_export_in_interval(interval, save_runner, public_tmp):

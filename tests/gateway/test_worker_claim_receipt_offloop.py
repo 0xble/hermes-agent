@@ -37,12 +37,11 @@ async def test_receipt_admission_read_runs_off_the_loop(monkeypatch):
     loop_thread = threading.get_ident()
     seen = {}
 
-    def read(db, admission_id):
+    def read(*, admission_id):
         seen["thread"] = threading.get_ident()
-        return None
 
-    monkeypatch.setattr(session_authority, "get_session_admission", read)
-    authority = SimpleNamespace(authorize=lambda *a: None, sessions={"s": object()}, db=None)
+    authority = SimpleNamespace(authorize=lambda *a: None, sessions={"s": object()},
+                                persistence=SimpleNamespace(admissions=SimpleNamespace(get=read)))
     ref = SimpleNamespace(session_id="s")
     with pytest.raises(Exception):
         await session_authority.SessionAuthority.receipt(authority, SimpleNamespace(), ref, "a")

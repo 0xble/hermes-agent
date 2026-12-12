@@ -162,7 +162,7 @@ async def test_breaker_decision_survives_refresh_and_reconnect(tmp_path, monkeyp
     runner._await_mcp_discovery = AsyncMock()
     runner._schedule_auto_resume_delegations = Mock()
     runner._send_session_db_warning_notifications = AsyncMock()
-    monkeypatch.setattr("tools.process_registry.process_registry.pending_watchers", [])
+    monkeypatch.setattr("terminal_backends.process_registry.process_registry.pending_watchers", [])
     # No real cron-store subscriptions are necessary for this boot-path recovery contract.
     monkeypatch.setattr("gateway.cron_store_notices.install_cron_store_notices", lambda *_: None)
     with caplog.at_level("INFO", logger="gateway.run"):

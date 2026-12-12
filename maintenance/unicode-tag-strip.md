@@ -23,7 +23,7 @@ disk bytes, so a display that hides TAG characters still on disk makes an exact
 - `agent/tool_dispatch_helpers.py`
 - `tools/ansi_strip.py`
 - `tests/agent/test_tool_dispatch_helpers.py`
-- `tests/tools/test_unicode_tag_strip.py`
+- `tests/utils/test_unicode_tag_strip.py`
 
 ## Upstream status
 
@@ -36,7 +36,7 @@ web, browser, or file results. No equivalent model-facing strip was found.
 
 ## Focused regression
 
-`scripts/run_tests.sh tests/agent/test_tool_dispatch_helpers.py tests/tools/test_unicode_tag_strip.py`
+`scripts/run_tests.sh tests/agent/test_tool_dispatch_helpers.py tests/utils/test_unicode_tag_strip.py`
 
 ## Retirement
 
@@ -47,4 +47,4 @@ through one shared helper and preserves only RGI subdivision flag sequences.
 
 Revert the commit carrying `Fork-Patch: unicode-tag-strip`.
 
-Contract tests: `tests/agent/test_tool_dispatch_helpers.py`, `tests/tools/test_unicode_tag_strip.py`.
+Contract tests: `tests/agent/test_tool_dispatch_helpers.py`, `tests/utils/test_unicode_tag_strip.py`.

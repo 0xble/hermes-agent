@@ -129,7 +129,7 @@ def test_a_settled_approval_leaves_no_prompt_to_replay(monkeypatch):
     import agent.managed_worker as mw
     channel, _stream = _channel()
     observers = {}
-    monkeypatch.setattr('tools.approval.observe_gateway_settle',
+    monkeypatch.setattr('approval.gate.observe_gateway_settle',
                         lambda route, prompt_id, observer: observers.setdefault(prompt_id, observer) or True)
     controls = object.__new__(mw.WorkerControls)
     controls.channel, controls.route = channel, 'route'

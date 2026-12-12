@@ -114,7 +114,7 @@ class TestSessionStatePersistence(unittest.TestCase):
         from gateway.config import GatewayConfig, Platform
         from gateway.session import SessionSource, SessionStore
 
-        from tools.approval_context import reset_current_session_key, set_current_session_key
+        from approval.context import reset_current_session_key, set_current_session_key
 
         with tempfile.TemporaryDirectory(prefix="hermes-kernel-boundary-") as root:
             store = SessionStore(Path(root) / "sessions", GatewayConfig())
@@ -168,7 +168,7 @@ class TestSessionStatePersistence(unittest.TestCase):
         from agent.delegation_context import delegated_child_context
         from agent.incognito import incognito_scope, register_session
         from agent.incognito_private_dir import bind_private_session, discard_private_dir
-        from tools.approval_context import reset_current_session_key, set_current_session_key
+        from approval.context import reset_current_session_key, set_current_session_key
         from tools.code_kernel import shutdown_kernels_for_owners
 
         sid = "private-delegated-child"
@@ -395,7 +395,7 @@ class TestKernelOwnershipAndLifecycle(unittest.TestCase):
     """
 
     def _run_as(self, session_key, code, task_id, **kwargs):
-        from tools.approval_context import reset_current_session_key, set_current_session_key
+        from approval.context import reset_current_session_key, set_current_session_key
 
         token = set_current_session_key(session_key)
         try:
@@ -514,7 +514,7 @@ class TestKernelOwnershipAndLifecycle(unittest.TestCase):
         self.assertIn("2", still["output"])
 
     def test_session_clear_disposes_the_owners_kernels(self):
-        from tools.approval import clear_session
+        from approval.gate import clear_session
 
         with _kernel_config():
             self._run_as("conv-a", "x = 41", task_id="turn-1")
@@ -565,7 +565,7 @@ class TestKernelOwnershipAndLifecycle(unittest.TestCase):
         self.assertIn("re-create variables", after["kernel"]["note"])
 
     def test_conversation_reset_drops_eviction_signal(self):
-        from tools.approval import clear_session
+        from approval.gate import clear_session
 
         with _kernel_config(max_session_kernels=1):
             self._run_as("conv-a", "x = 41", task_id="turn-a")
@@ -591,7 +591,7 @@ class TestKernelOwnershipAndLifecycle(unittest.TestCase):
     def test_reset_during_failing_recovery_call_does_not_restore_note(self):
         from unittest.mock import patch
 
-        from tools.approval import clear_session
+        from approval.gate import clear_session
 
         def _spawn_then_reset(*_args, **_kwargs):
             clear_session("conv-a")
@@ -671,7 +671,7 @@ class TestInScriptToolErrors(unittest.TestCase):
                 return json.dumps({"error": "Refusing to overwrite a.py: never read"})
             return json.dumps({"ok": True})
 
-        with _kernel_config(), patch("model_tools.handle_function_call", new=_handle):
+        with _kernel_config(), patch("tools.calls.handle_function_call", new=_handle):
             failed = _run("import hermes_tools\nhermes_tools.write_file('a.py', 'x')\nprint('done')\n")
             clean = _run("import hermes_tools\nhermes_tools.web_search(query='q')\n")
         self.assertEqual(failed["status"], "error", failed)
@@ -685,9 +685,9 @@ class TestPerCellRpcAuthority(unittest.TestCase):
 
     def _recorder(self, seen):
         def _handle(tool_name, tool_args, task_id=None, **_ids):
-            from tools.thread_context import _callback_api
+            from tools.context import prompt_callback_accessors
 
-            (get_approval, _set_a), *_rest = _callback_api()
+            (get_approval, _set_a), *_rest = prompt_callback_accessors()
             seen.append(
                 {
                     "tool": tool_name,
@@ -705,7 +705,7 @@ class TestPerCellRpcAuthority(unittest.TestCase):
         seen = []
         cell = "import hermes_tools\nhermes_tools.web_search(query='q')\n"
         with _kernel_config(), patch(
-            "model_tools.handle_function_call", new=self._recorder(seen)
+            "tools.calls.handle_function_call", new=self._recorder(seen)
         ):
             def cb_one():
                 return "one"
@@ -737,7 +737,7 @@ class TestPerCellRpcAuthority(unittest.TestCase):
 
         seen = []
         with _kernel_config(), patch(
-            "model_tools.handle_function_call", new=self._recorder(seen)
+            "tools.calls.handle_function_call", new=self._recorder(seen)
         ):
             def cb_one():
                 return "one"
@@ -768,7 +768,7 @@ class TestPerCellRpcAuthority(unittest.TestCase):
             return json.dumps({"ok": True})
 
         authority = CellAuthority("turn-1", session_id="sess-A", turn_id="turn-A")
-        with patch("model_tools.handle_function_call", new=_handle):
+        with patch("tools.calls.handle_function_call", new=_handle):
             assert json.loads(authority.dispatch("web_search", {"query": "q"})) == {"ok": True}
         self.assertEqual(
             seen,
@@ -790,7 +790,7 @@ class TestPerCellRpcAuthority(unittest.TestCase):
         from tools.code_kernel import CellAuthority
 
         authority = CellAuthority("turn-1")
-        with patch("model_tools.handle_function_call", return_value='{"ok": true}') as handle:
+        with patch("tools.calls.handle_function_call", return_value='{"ok": true}') as handle:
             authority.dispatch("read_file", {"path": "a"})
             authority.dispatch("read_file", {"path": "b"})
         ids = [c.kwargs.get("tool_call_id") for c in handle.call_args_list]
@@ -815,7 +815,7 @@ class TestBackgroundIdleReaper(unittest.TestCase):
     on its own schedule, and staging dirs that outlived a dead host are swept by age."""
 
     def _run_as(self, session_key, code, task_id, **kwargs):
-        from tools.approval_context import reset_current_session_key, set_current_session_key
+        from approval.context import reset_current_session_key, set_current_session_key
 
         token = set_current_session_key(session_key)
         try:

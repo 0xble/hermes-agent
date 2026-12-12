@@ -13,13 +13,10 @@ from hermes_cli.goals_relay_receipts import (
 
 
 import asyncio
-import hashlib
 import json
 import logging
 import math
-import os
 import re
-import subprocess
 import threading
 import time
 import unicodedata
@@ -473,11 +470,6 @@ _BLOCKED_PAUSE_PREFIX = "judge blocked: "
 _LEGACY_BLOCKED_PAUSE_PREFIX = "judged unachievable: "
 
 
-# Quality gates: deterministic shell commands that must pass before the judge may declare DONE. A
-# failed gate short-circuits the judge — its output IS the continuation prompt, so the agent works
-# on concrete evidence instead of a vibe check.
-DEFAULT_GATE_TIMEOUT_SECONDS = 300
-DEFAULT_GATE_MAX_RETRIES = 3
 # Automatic no-progress waits are one quiet ladder. They are not a failure
 # condition: a goal remains active and a real event resets the ladder.
 _NO_PROGRESS_BACKOFF_S = (15 * 60, 60 * 60, 4 * 60 * 60, 24 * 60 * 60)
@@ -485,8 +477,6 @@ _NO_PROGRESS_BACKOFF_S = (15 * 60, 60 * 60, 4 * 60 * 60, 24 * 60 * 60)
 # a typo'd year. Events (user message, delivered notification) still pierce any wait.
 _MAX_TIMED_WAIT_S = 30 * 24 * 60 * 60
 DEFAULT_MAX_CONSECUTIVE_NO_PROGRESS = 1
-# Bounded tail of a failed gate's combined stdout/stderr fed back to the agent.
-_GATE_OUTPUT_TAIL_CHARS = 3000
 
 
 # Shared autonomous-wakeup reply contract. Goal continuations and /loop wakeups are machinery,
@@ -558,7 +548,7 @@ CONTINUATION_PROMPT_WITH_CONTRACT_TEMPLATE = (
 )
 
 
-# With /subgoal criteria: surfaced verbatim to the agent and to the judge.
+# With /goal add criteria: surfaced verbatim to the agent and to the judge.
 CONTINUATION_PROMPT_WITH_SUBGOALS_TEMPLATE = (
     f"{GOAL_CONTINUATION_PREFIX} {{goal}}\n\n"
     "Additional criteria the user added mid-loop:\n"
@@ -750,7 +740,7 @@ JUDGE_USER_PROMPT_TEMPLATE = (
     "Is the goal satisfied — done, blocked, continue, or wait?"
 )
 
-# With /subgoal criteria: the judge must see ALL of them met, not just the original goal.
+# With /goal add criteria: the judge must see ALL of them met, not just the original goal.
 JUDGE_USER_PROMPT_WITH_SUBGOALS_TEMPLATE = (
     "Goal:\n{goal}\n\n"
     "Additional criteria the user added mid-loop (all must also be "
@@ -951,35 +941,12 @@ def _render_extra_criteria(subgoals: list[str]) -> str:
 
 # ── Quality gates ─────────────────────────────────────────────────────
 
-@dataclass
-class GoalGate:
-    """A deterministic shell command that must pass before a goal can be done.
 
-    Gates run at turn boundary BEFORE the LLM judge; a failing gate short-circuits judging and its
-    bounded output becomes the continuation prompt.
-    """
-    command: str
-    timeout_seconds: int = DEFAULT_GATE_TIMEOUT_SECONDS
-    max_retries: int = DEFAULT_GATE_MAX_RETRIES
-    attempts: int = 0
-    last_exit_code: Optional[int] = None
-    last_output_tail: str = ""
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
 
-    @classmethod
-    def from_dict(cls, data: Optional[dict[str, Any]]) -> GoalGate:
-        if not isinstance(data, dict):
-            return cls(command="")
-        return cls(
-            command=str(data.get("command") or ""),
-            timeout_seconds=int(data.get("timeout_seconds") or DEFAULT_GATE_TIMEOUT_SECONDS),
-            max_retries=int(data.get("max_retries") or DEFAULT_GATE_MAX_RETRIES),
-            attempts=int(data.get("attempts") or 0),
-            last_exit_code=(int(data["last_exit_code"]) if data.get("last_exit_code") is not None else None),
-            last_output_tail=str(data.get("last_output_tail") or ""),
-        )
+
+
+
 
 
 def _gate_workspace() -> tuple[Optional[str], Optional[str]]:
@@ -1004,25 +971,8 @@ def _gate_workspace() -> tuple[Optional[str], Optional[str]]:
         return None, None  # deleted launch directory: subprocess reports it per gate
 
 
-def run_gate(gate: GoalGate, *, cwd: Optional[str] = None) -> tuple[bool, int, str]:
-    """Run one gate through the shell. Returns ``(passed, exit_code, output_tail)``; a timeout kills
-    the process and counts as exit code -1."""
-    try:
-        # utf-8/replace: operator-configured output is arbitrary bytes; strict codepage decoding of
-        # one unmappable byte (emoji/CJK on a non-UTF-8 Windows console) kills the reader thread and
-        # the tail the agent needs arrives empty.
-        proc = subprocess.run(
-            gate.command, shell=True, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=max(1, int(gate.timeout_seconds)), cwd=cwd or None,
-            check=False,
-        )
-        combined = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
-        return proc.returncode == 0, proc.returncode, combined[-_GATE_OUTPUT_TAIL_CHARS:]
-    except subprocess.TimeoutExpired as exc:
-        out = "".join(c if isinstance(c, str) else c.decode("utf-8", "replace") for c in (exc.stdout, exc.stderr) if c)
-        return False, -1, (out + f"\n[gate timed out after {gate.timeout_seconds}s]")[-_GATE_OUTPUT_TAIL_CHARS:]
-    except Exception as exc:
-        return False, -1, f"[gate could not run: {type(exc).__name__}: {exc}]"
+
+
 
 
 # ── Goal state ────────────────────────────────────────────────────────
@@ -1047,7 +997,7 @@ class GoalState:
     consecutive_transport_failures: int = 0
     # Continuations that ended without a usable final response (gateway re-arm streak).
     consecutive_continuation_failures: int = 0
-    # User-added criteria (/subgoal). Both the judge and continuation prompts include them.
+    # User-added criteria (/goal add). Both the judge and continuation prompts include them.
     subgoals: list[str] = field(default_factory=list)
     # Wait barrier (judge ``wait`` verdict or ``/goal wait``): parks the loop instead of re-poking the
     # agent into busy-work. pid → until exit; session → until that process_registry session's OWN
@@ -1204,7 +1154,7 @@ class GoalState:
             self.last_continuation_notice_key = None
 
 
-# ── Persistence (SessionDB state_meta) ────────────────────────────────
+# ── Persistence (state_meta) ──────────────────────────────────────────
 
 def _meta_key(session_id: str) -> str:
     return f"goal:{session_id}"
@@ -1215,7 +1165,7 @@ _DB_BOOTSTRAP_LOCK = threading.Lock()
 _DB_BOOTSTRAP_INFLIGHT: dict[str, threading.Event] = {}
 
 # How long a loop-thread caller waits for an ALREADY-RUNNING bootstrap before degrading to None.
-# Normal SessionDB init is ~10-100ms so a mid-bootstrap call usually picks the cached instance up;
+# A normal store open is ~10-100ms so a mid-bootstrap call usually picks the cached handle up;
 # a contended init (locked state.db mid-migration) exceeds it and degrades. Far under the
 # watchdog's probe window.
 _DB_BOOTSTRAP_LOOP_WAIT_S = 0.25
@@ -1228,11 +1178,11 @@ _DB_BOOTSTRAP_INIT_WAIT_S = 1.5
 
 
 def _bootstrap_session_db(home: str, done: threading.Event) -> None:
-    """Construct SessionDB off-loop and populate the cache (worker thread)."""
+    """Open the store handle off-loop and populate the cache (worker thread)."""
     try:
         db = _acquire_session_db(home)
     except Exception as exc:  # pragma: no cover
-        logger.debug("GoalManager: background SessionDB() raised (%s)", exc)
+        logger.debug("GoalManager: background store open raised (%s)", exc)
         db = None
     with _DB_BOOTSTRAP_LOCK:
         if db is not None and home not in _DB_CACHE:
@@ -1245,9 +1195,9 @@ def _bootstrap_session_db(home: str, done: threading.Event) -> None:
 
 
 def _get_session_db() -> Optional[Any]:
-    """Cached SessionDB per HERMES_HOME (profile switches pick the right DB); None on any failure.
+    """Cached store handle per HERMES_HOME (profile switches pick the right store); None on any failure.
 
-    Never constructs SessionDB on an event-loop thread: a cache miss there kicks a one-shot background
+    Never opens the store on an event-loop thread: a cache miss there kicks a one-shot background
     bootstrap and waits a bounded grace window (the kick call waits ``_DB_BOOTSTRAP_INIT_WAIT_S`` so a
     healthy cold init completes and the first write isn't dropped).
     """
@@ -1256,18 +1206,12 @@ def _get_session_db() -> Optional[Any]:
 
         home = str(get_hermes_home())
     except Exception as exc:  # pragma: no cover
-        logger.debug("GoalManager: SessionDB bootstrap failed (%s)", exc)
+        logger.debug("GoalManager: store bootstrap failed (%s)", exc)
         return None
 
+    # ``hermes profile delete`` force-closes every store under the profile home before rmtree; a
+    # cached handle opens the store again on its next touch, so a same-name recreate writes a live store.
     cached = _DB_CACHE.get(home)
-    if cached is not None and _registry_tore_down(cached):
-        # ``hermes profile delete`` force-closes every handle under the profile home
-        # (``hermes_state_registry.close_all_under``) before rmtree; a same-name recreate in this
-        # process must acquire a fresh handle, not keep writing into the torn-down one.
-        with _DB_BOOTSTRAP_LOCK:
-            if _DB_CACHE.get(home) is cached:
-                del _DB_CACHE[home]
-        cached = None
     if cached is not None:
         return cached
 
@@ -1296,7 +1240,7 @@ def _get_session_db() -> Optional[Any]:
     try:
         db = _acquire_session_db(home)
     except Exception as exc:  # pragma: no cover
-        logger.debug("GoalManager: SessionDB() raised (%s)", exc)
+        logger.debug("GoalManager: store open raised (%s)", exc)
         return None
     with _DB_BOOTSTRAP_LOCK:
         existing = _DB_CACHE.get(home)
@@ -1309,26 +1253,18 @@ def _get_session_db() -> Optional[Any]:
 
 
 def _acquire_session_db(home: str):
-    """The registry's shared handle for ``home/state.db``. A bare ``SessionDB()`` here was a SECOND
-    writer per profile beside the gateway's registry handle — its own token-writer thread and
-    close-time checkpoint (the #90837 corruption shape), doubled under multiplexing."""
-    from hermes_state_registry import acquire
-    return acquire(Path(home) / "state.db")
+    """A handle on ``home``'s process-shared store, the one writer per profile every handle shares (a
+    second writer beside the gateway's carries its own close-time checkpoint, the #90837 corruption
+    shape). The store opens here, on the calling thread, so an unopenable store raises here."""
+    from persistence_assembly import open_persistence, profile_scope
+    return open_persistence(profile_scope(home=Path(home)), eager=True)
 
 
 def _release_session_db(db) -> None:
-    from hermes_state_registry import release_or_close
     try:
-        release_or_close(db)
+        db.close()
     except Exception:
         pass
-
-
-def _registry_tore_down(db) -> bool:
-    """True once the registry force-closed *db* (``close_all`` / ``close_all_under`` clear the
-    shared-owned flag at teardown); every handle cached here was acquired through the registry, so a
-    cleared flag means the connection is gone and the cache entry is stale."""
-    return getattr(db, "_shared_registry_owned", True) is False
 
 
 def _warn_dropped_write(manager: str, kind: str, session_id: str) -> None:
@@ -1363,7 +1299,7 @@ def load_goal(session_id: str, *, cursor=None, db=None) -> Optional[GoalState]:
             row = cursor.execute("SELECT value FROM state_meta WHERE key = ?", (_meta_key(session_id),)).fetchone()
             raw = row[0] if row else None
         else:
-            raw = db.get_meta(_meta_key(session_id))
+            raw = db.state_meta.get(_meta_key(session_id))
     except Exception as exc:
         if cursor is not None:
             raise
@@ -1399,7 +1335,7 @@ def load_goal(session_id: str, *, cursor=None, db=None) -> Optional[GoalState]:
         return live
 
     try:
-        return db._execute_write(_txn)
+        return db.state_meta.transaction(_txn)
     except Exception as exc:
         # The row existed and the migration was computed successfully. Returning None here makes
         # GoalManager believe there is no goal, so a following /goal <text> can overwrite the
@@ -1411,7 +1347,7 @@ def load_goal(session_id: str, *, cursor=None, db=None) -> Optional[GoalState]:
 
 
 def save_goal(session_id: str, state: GoalState, *, cursor=None) -> None:
-    """Persist a goal to SessionDB. No-op if DB unavailable."""
+    """Persist a goal to the session store. No-op if the store is unavailable."""
     if not session_id:
         return
     db = _get_session_db()
@@ -1424,9 +1360,9 @@ def save_goal(session_id: str, state: GoalState, *, cursor=None) -> None:
     try:
         state.mutation_id = uuid.uuid4().hex
         if cursor is None:
-            db.set_meta(_meta_key(session_id), state.to_json())
+            db.state_meta.set(_meta_key(session_id), state.to_json())
         else:
-            db.set_meta(_meta_key(session_id), state.to_json(), cursor=cursor)
+            cursor.set(_meta_key(session_id), state.to_json())
     except Exception as exc:
         if cursor is not None:
             raise
@@ -1457,7 +1393,7 @@ def clear_goal_wait_if_since(session_id: str, waiting_since: float) -> tuple[boo
         return True, state
 
     try:
-        return db._execute_write(_txn)
+        return db.state_meta.transaction(_txn)
     except Exception as exc:
         logger.warning("GoalManager: conditional wait clear failed for %s: %s", session_id, exc)
         return False, None
@@ -1526,7 +1462,7 @@ def _pid_alive(pid: int) -> bool:
 def _async_delegation_completion_pending(session_id: str) -> bool:
     """True when a terminal async delegation still has an undelivered completion event."""
     try:
-        from tools.async_delegation import get_durable_delegation
+        from agent.subagents.background import get_durable_delegation
 
         row = get_durable_delegation(str(session_id))
         return bool(row and row.get("delivery_state") == "pending")
@@ -1540,7 +1476,7 @@ def _session_waiting(session_id: str) -> bool:
     if not session_id:
         return False
     try:
-        from tools.async_delegation import _LIVE_STATES, _records, _records_lock
+        from agent.subagents.background import _LIVE_STATES, _records, _records_lock
 
         with _records_lock:
             delegation = _records.get(str(session_id))
@@ -1551,7 +1487,7 @@ def _session_waiting(session_id: str) -> bool:
     except Exception:
         pass
     try:
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
 
         return bool(process_registry.is_session_waiting(session_id))
     except Exception:
@@ -1562,7 +1498,7 @@ def _process_outcome(session_id: str) -> Optional[dict[str, Any]]:
     """Terminal facts for a process_registry session: the live registry first, then the durable
     receipt under ``logs/process-results``. None when neither knows it (outcome unknown)."""
     try:
-        from tools.async_delegation import _LIVE_STATES, _records, _records_lock
+        from agent.subagents.background import _LIVE_STATES, _records, _records_lock
 
         with _records_lock:
             delegation = _records.get(str(session_id))
@@ -1574,7 +1510,7 @@ def _process_outcome(session_id: str) -> Optional[dict[str, Any]]:
     except Exception:
         pass
     try:
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
 
         session = process_registry.get(session_id)
         if session is not None and session.id == session_id:
@@ -1606,7 +1542,7 @@ def _completion_notice_pending(session_id: str) -> bool:
     completion turn has not had time to run. A process killed by a previous gateway is absent from
     the live registry, so it never defers."""
     try:
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
 
         with process_registry._lock:
             session = process_registry._finished.get(session_id)
@@ -1662,7 +1598,7 @@ def list_parked_goals() -> list[tuple[str, GoalState]]:
         return []
     out: list[tuple[str, GoalState]] = []
     try:
-        rows = db.list_meta_prefix("goal:")
+        rows = [(_e.key, _e.value) for _e in db.state_meta.list_prefix("goal:")]
     except Exception as exc:
         logger.debug("GoalManager: list_meta_prefix failed: %s", exc)
         return []
@@ -1682,7 +1618,7 @@ def list_parked_goals() -> list[tuple[str, GoalState]]:
 def store_has_parked_goal(db: Any) -> bool:
     """True when *db* holds an active goal with a wait barrier. Propagates read errors so an idle
     gate can tell "empty" from "unavailable" (callers fail open)."""
-    for _key, raw in db.list_meta_prefix("goal:"):
+    for _key, raw in [(_e.key, _e.value) for _e in db.state_meta.list_prefix("goal:")]:
         if raw and ('"active"' in raw or goal_autonomy_enabled()):
             try:
                 state = GoalState.from_json(raw)
@@ -1877,7 +1813,9 @@ def collect_goal_evidence(session_id: Optional[str], since: float = 0.0, *,
     if db is None:
         return []
     try:
-        rows = db.get_messages(session_id, limit=_EVIDENCE_SCAN_ROWS + 1, latest=True)
+        from persistence.conversation.messages import TranscriptRead
+        rows = [row.as_wire_row() for row in db.messages.read_transcript(
+            session_id, TranscriptRead(limit=_EVIDENCE_SCAN_ROWS + 1, latest=True))]
     except Exception as exc:
         logger.debug("goal evidence: message read failed: %s", exc)
         return []
@@ -2031,11 +1969,11 @@ def last_visible_report(session_id: Optional[str], since: float = 0.0) -> str:
     Hidden rows, compression summaries and tool-call commentary are not visible reports.
     """
     db = _get_session_db()
-    reader = getattr(db, "messages_by_role", None) if db is not None else None
-    if not session_id or since <= 0 or db is None or reader is None:
+    if not session_id or since <= 0 or db is None:
         return ""
     try:
-        for row in reader(session_id, "assistant", since=since, limit=500):
+        from persistence.core.identity import MessageId
+        for row in (r.as_dict() for r in db.messages.messages_by_role(session_id, "assistant", since=since, limit=500)):
             content = row.get("content")
             if not isinstance(content, str) or not content.strip() or row.get("compressed_summary") or row.get("display_kind") == "hidden":
                 continue
@@ -2043,8 +1981,8 @@ def last_visible_report(session_id: Optional[str], since: float = 0.0) -> str:
                 continue
             # The role audit includes assistant tool-call rows. Only final prose
             # is a visible report; consult the original row, not a display summary.
-            original = db.get_messages_around(session_id, row["id"], window=0).get("window") or []
-            if original and not original[0].get("tool_calls"):
+            original = db.messages.read_around(session_id, MessageId(row["id"]), window=0).window
+            if original and not original[0].tool_calls:
                 return content
     except Exception as exc:
         logger.debug("goal last visible report: message read failed: %s", exc)
@@ -2062,10 +2000,14 @@ def resolve_cited_evidence(session_id: Optional[str], response: str, since: floa
     if not session_id or not needles:
         return empty
     db = _get_session_db()
-    finder = getattr(db, "find_messages_containing", None) if db is not None else None
-    call_finder = getattr(db, "find_tool_results_for_call", None) if db is not None else None
-    if finder is None:
+    if db is None:
         return empty
+
+    def finder(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        return [match.as_dict() for match in db.messages.find_messages_containing(*args, **kwargs)]
+
+    def call_finder(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        return [match.as_dict() for match in db.messages.find_tool_results_for_call(*args, **kwargs)]
     try:
         from agent.redact import redact_sensitive_text
     except Exception:  # pragma: no cover - redaction module is part of the runtime
@@ -2282,7 +2224,7 @@ def count_active_delegations(session_id: Optional[str]) -> int:
     if not session_id:
         return 0
     try:
-        from tools.async_delegation import _LIVE_STATES, _session_records
+        from agent.subagents.background import _LIVE_STATES, _session_records
         return len(_session_records(_LIVE_STATES, "", "", str(session_id)))
     except Exception:
         return 0
@@ -2323,16 +2265,18 @@ def last_user_message_content(history: Any) -> Any:
 
 
 def last_user_message_from_db(session_id: Optional[str]) -> Any:
-    """Newest user message of ``session_id`` from the SessionDB (gateway/TUI surfaces have no live
+    """Newest user message of ``session_id`` from the session store (gateway/TUI surfaces have no live
     history object at slash-command time); ``""`` on any error."""
     if not session_id:
         return ""
     try:
+        from persistence.conversation.messages import TranscriptRead
+
         db = _get_session_db()
         if db is None:
             return ""
-        rows = db.get_messages(str(session_id), limit=20, latest=True)
-        return last_user_message_content(rows)
+        rows = db.messages.read_transcript(str(session_id), TranscriptRead(limit=20, latest=True))
+        return last_user_message_content([row.as_wire_row() for row in rows])
     except Exception:
         return ""
 
@@ -2347,7 +2291,7 @@ def gather_background_processes(task_id: Optional[str] = None, *, owner_task_id:
     grandchild's ``proc_*`` session (one run: 7 of 7 root verdicts were WAIT on child-owned processes;
     parked 3 h 22 min at the end while nothing of its own was running)."""
     try:
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
 
         sessions = process_registry.list_sessions(task_id=task_id) or []
     except Exception as exc:
@@ -2444,7 +2388,8 @@ def _authenticated_relay_sender(db: Any, relay: dict[str, Any], goal_session_id:
     if row_id is None or str(row_id) != str(relay.get("id")):
         return None
     try:
-        info = db.get_session(sender[1]) or {}
+        record = db.sessions.get(sender[1])
+        info = {} if record is None else {"source": record.source, "model_config": record.model_config}
     except Exception:
         return None
     if not info or str(info.get("source") or "") in _NON_HUMAN_SESSION_SOURCES:
@@ -2514,9 +2459,11 @@ def _user_message_rows(session_id: str, since: float, *, until: float = 0.0,
     """Newest-first typed user rows in ``[since, until)`` (``until`` 0 means now). Page raw rows
     until the typed bound is satisfied, so runtime rows cannot evict an approval from the window."""
     db = _get_session_db()
-    reader = getattr(db, "messages_by_role", None) if db is not None else None
-    if not session_id or reader is None:
+    if not session_id or db is None:
         return []
+
+    def reader(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        return [row.as_dict() for row in db.messages.messages_by_role(*args, **kwargs)]
     try:
         wanted = max(int(limit), 1)
         page_size = 500
@@ -2550,8 +2497,8 @@ def _relay_rows(db: Any, session_id: str, since: float, *, limit: Optional[int] 
     relays: list[dict[str, Any]] = []
     while wanted is None or len(relays) < wanted:
         try:
-            page = db.messages_by_role(session_id, "user", since=since, limit=page_size,
-                                       before_id=before_id, current_only=True)
+            page = [row.as_dict() for row in db.messages.messages_by_role(
+                session_id, "user", since=since, limit=page_size, before_id=before_id or None, current_only=True)]
         except Exception as exc:
             logger.debug("goal judge: relay row read failed: %s", exc)
             break
@@ -2596,7 +2543,7 @@ def _render_user_messages_block(session_id: Optional[str], since: float) -> str:
             continue
         title = None
         try:
-            title = db.get_session_title(sender_session)
+            title = db.sessions.get_title(sender_session)
         except Exception:
             pass
         label = title or sender_session
@@ -2646,6 +2593,7 @@ from hermes_cli.goals_authority import (
     _typed_user_message_records_since, _typed_user_message_text, _unit_is_non_directive,
     user_messages_since,
 )
+from hermes_cli.goals_gate import DEFAULT_GATE_MAX_RETRIES, DEFAULT_GATE_TIMEOUT_SECONDS, GoalGate, freeze_digest, run_gate
 
 
 
@@ -2792,7 +2740,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
                 self._save()
             return result
         db = _get_session_db() if self.session_id else None
-        if db is None or not hasattr(db, "_execute_write"):
+        if db is None or not hasattr(db, "state_meta"):
             result = mutate(self._state)
             if self._state is not None:
                 save_goal(self.session_id, self._state)   # warns on a dropped write
@@ -2846,7 +2794,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
             return result
 
         try:
-            live, result = db._execute_write(_txn)
+            live, result = db.state_meta.transaction(_txn)
         except _GoalMutationRefused as refused:
             if seen:
                 self._adopt(seen[0])
@@ -2879,6 +2827,8 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         return self._state
 
     def _pause_state(self, reason: str) -> None:
+        if self._state is None:
+            return
         self._state.clear_wait()
         self._state.status = "paused"
         self._state.paused_reason = reason
@@ -3738,12 +3688,12 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
 KANBAN_GOAL_CONTINUATION_PREFIX = "[Continuing toward this kanban task — judge says it is not done yet]\nReason:"
 KANBAN_GOAL_CONTINUATION_TEMPLATE = (
     f"{KANBAN_GOAL_CONTINUATION_PREFIX} {{reason}}\n\n"
-    "Take the next concrete step toward completing the task. When the work is genuinely "
-    "finished, call kanban_complete with a summary. If it is a code change that needs "
-    "same-card review before counting as done, call kanban_request_review with a summary "
-    "instead. If you are blocked and need human input, call kanban_block with a reason. To "
-    "wait on a timed event (a quota reset, CI), call kanban_schedule with a future `until`. "
-    "Do not stop without calling one of them."
+    "Take the next concrete step toward completing the task. When the work "
+    "is genuinely finished, call kanban_complete with a summary. If it is a "
+    "code change that needs same-card review before counting as done, call "
+    "kanban_request_review with a summary instead. If you are blocked and "
+    "need human input, call kanban_block with a reason. Do not stop without "
+    "calling one of them."
 )
 
 # Judge says done but the worker never made a terminal board call

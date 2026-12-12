@@ -27,7 +27,7 @@ class _PartialClaimsError(RuntimeError):
         self.claimed = claimed
         self.__cause__ = cause
 
-# kind -> (tools.async_delegation function, failure log).
+# kind -> (agent.subagents.background function, failure log).
 _DURABLE_CLAIM_OPS = {
     "drop": ("drop_completion_delivery", "Could not drop durable completion claim"),
     "release": ("release_completion_delivery", "Could not release durable completion claim"),
@@ -40,7 +40,7 @@ def settle_durable_claim(kind: str, delegation_id: str, claim_id: str) -> bool:
     """Report whether one durable transition succeeded. Blocking: never call on the loop."""
     fn_name, fail_msg = _DURABLE_CLAIM_OPS[kind]
     try:
-        import tools.async_delegation as _ad
+        import agent.subagents.background as _ad
         return getattr(_ad, fn_name)(delegation_id, claim_id)
     except Exception:
         logger.log(logging.WARNING if kind == "complete" else logging.DEBUG, fail_msg, exc_info=True)
@@ -159,7 +159,7 @@ async def claim_off_loop(claim: Callable[[], _T], release: Callable[[_T], None])
 async def claim_siblings_off_loop(entries, consumer: str) -> list:
     """Claim each ``(evt, text)`` sibling in one worker-thread hop -> ``[(evt, text, claim_id|None)]``.
     If the awaiting task is cancelled mid-claim, every claim taken is deferred (no attempt spent)."""
-    from tools.async_delegation import claim_event_delivery, defer_completion_delivery
+    from agent.subagents.background import claim_event_delivery, defer_completion_delivery
 
     def _claim() -> list:
         claimed = []

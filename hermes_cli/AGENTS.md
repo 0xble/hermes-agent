@@ -9,14 +9,14 @@ Applies on top of the root `AGENTS.md`. Long-form: `website/docs/developer-guide
 `cli_billing_mixin.py`, `cli_tui_mixin.py` (widgets, keybindings, panels), `cli_tui_runtime_mixin.py`
 (run-loop phases: input dispatch, startup, signals, shutdown), `cli_init_mixin.py` (the `__init__`
 phases), ... Module-level helpers live in topical siblings that `cli.py` re-exports:
-`cli_config_load.py` (defaults + YAML merge, env mirroring), `cli_render.py` (ANSI/skin colours,
+`cli_config_load.py` (`load_config()` + CLI-only defaults, env mirroring), `cli_render.py` (ANSI/skin colours,
 light mode, markdown, `_cprint`, panel wrap), `cli_terminal_input.py` (file drops, paste/Enter-key
 sequences, CPR guards), `cli_shutdown.py` (exit watchdog, cleanup steps, one-shot finalize),
 `cli_single_query.py` (`-q` runner, exit codes, kanban loops), `cli_auto_maintenance.py` (state-db/checkpoint maintenance).
 Mutable module state (`_cleanup_done`, `_OUTPUT_HISTORY`,
 `_LIGHT_MODE_CACHE`, ...) and every `global`-writing function stay in `cli.py`. **Rich** renders banner/panels; **prompt_toolkit**
 handles input + autocomplete; `KawaiiSpinner` (`agent/display.py`) animates API calls and prints
-the `┊` activity feed. `load_cli_config()` in `cli.py` merges CLI defaults + user YAML.
+the `┊` activity feed. `load_cli_config()` is `load_config()` plus the few CLI-only defaults in `_CLI_DEFAULTS`.
 
 `hermes_cli/gateway.py` is the `hermes gateway` facade (process discovery, PM-aware systemd unit
 generation/refresh, command dispatch); topical siblings re-exported by the facade include
@@ -95,7 +95,7 @@ set/get/unset <NAME>` route any bare name registered in `OPTIONAL_ENV_VARS` / `_
   path (#92554). The commented example blocks are appended only when the file is created.
 - **Reads** too go only through `config_backend.py`; see `developer-guide/config-backend.md`.
   In daemon, RPC and tick code catch `ConfigBackendUnavailable` explicitly: it is a `SystemExit`, so `except Exception` won't stop it.
-- **Three loaders — know which you're in:** `load_cli_config()` (CLI, `cli.py`); `load_config()`
+- **Three loaders — know which you're in:** `load_cli_config()` (CLI, `cli.py`: `load_config()` + `_CLI_DEFAULTS`); `load_config()`
   (`hermes tools/setup`, most subcommands, `hermes_cli/config.py`, merges `DEFAULT_CONFIG`);
   `hermes_cli/config_effective.py::load_user_config_effective()` (gateway runtime via
   `gateway/run.py::_load_gateway_config`, TUI gateway `_load_cfg`, cron, `hermes send`, doctor,
@@ -106,7 +106,7 @@ set/get/unset <NAME>` route any bare name registered in `OPTIONAL_ENV_VARS` / `_
 - **Every `DEFAULT_CONFIG` key has a runtime reader, and every reader a registry entry.** Both drift
   modes are silent: a registered key nothing reads (a knob that does nothing) and a reader of a key
   never registered (never shown, never migrated; new roots also go in `_KNOWN_ROOT_KEYS`). For a new
-  key: `rg -n '"<key>"' hermes_cli/config_defaults.py` AND `rg -n '<key>' --glob '!tests' .` both hit,
+  key: `search_files` for `"<key>"` in `hermes_cli/config_defaults.py` AND for `<key>` outside `tests/` both hit,
   and one invariant test sets it in a temp `config.yaml` and asserts the behaviour through the loader
   the consuming surface uses. Under multiplex the process env never overrides a profile's YAML.
 - **Working directory:** CLI uses `os.getcwd()`; messaging uses `terminal.cwd`, bridged to
@@ -129,67 +129,18 @@ Transactional, `plan → snapshot → apply → restart-per-kind → verify → 
 real field failure (fleet campaign #91277), and a PR that weakens a stage answers for that class.
 The stage-by-stage contract: `website/docs/developer-guide/cli-internals.md` § Update pipeline.
 
-- **Plan** (`update_inventory.py`, `hermes update --plan`): read-only inventory — install kind, all
-  profiles, every live gateway with supervisor + running code version. Deployment kinds are
-  first-class: `git` updates in place; `docker`/`nix`/`apt` are NOT in-place-updatable and the
-  updater reports the correct external command instead of fighting the deployment model.
-- **Snapshot** (`backup.py`): pre-update quick snapshot for EVERY profile (the code swap + fleet
-  restart touch all of them), each into its own `state-snapshots/`, identical file set, 1 GiB
-  per-file cap, keep=1. **Never add a partial/tiered snapshot set** — mixed coverage creates
-  torn-restore states across schema generations. Quick snapshots are FILE-LOSS RECOVERY (the
-  per-profile cron-jobs safety net restores from them), NOT code-rollback insurance; `--backup`
-  full mode owns rollback.
-- **Apply**: git pull, or the Windows ZIP fallback — which fires ONLY when git itself failed
-  (`_should_zip_fallback_on_update_error`, argv-classified; a dependency-install failure must never
-  trigger a tree-clobbering re-download), REFUSES a dirty working tree (`-uall` + a pre-swap TOCTOU
-  re-check — but classifies a `!!` line by whether the swap would destroy it: an ignored path under a
-  root entry the ZIP does not ship (`.bytecode-fingerprint`, `.hermes-bootstrap-complete`,
-  `hermes_agent.egg-info/`; tracked root entries stand in for the ZIP set before the download, the
-  re-check gets the real one), a nested `__pycache__`/`node_modules`, or a `_ZIP_PRESERVED_NESTED`
-  output is admitted; other ignored files under shipped dirs still block), and grafts the live nested
-  build outputs (`_ZIP_PRESERVED_NESTED`: `apps/desktop/{release,dist,node_modules,build}`,
-  `hermes_cli/web_dist`, `ui-tui/{dist,node_modules,packages/hermes-ink/dist}`, `web/node_modules`,
-  `scripts/whatsapp-bridge/node_modules`) into the staged swap by hardlink (the GitHub source ZIP has
-  none of them; without the graft the swap deletes them). Post-swap, the Desktop
-  rebuild decision also trusts the build stamp under HERMES_HOME, so an install that already lost
-  its artifacts in an earlier update is rebuilt instead of "forgotten" (#90495).
-- **Restart-per-kind**: systemd and launchd restarts are FLEET-WIDE within the updating install (every
-  `hermes-gateway*` unit / `ai.hermes.gateway*` LaunchAgent whose home is the updating root or one of its
-  `profiles/<name>`), drain-first (SIGUSR1), with per-unit/per-label failure isolation. Restarting only the
-  invoking profile's service leaves siblings on stale `sys.modules` until they crash — the largest dupe-PR
-  cluster in the repo's history came from that bug. The fleet is bounded by HOME, not by namespace:
-  `hermes_cli/update_fleet_scope.py` judges every unit/label/process by the home it actually runs on
-  (live environ, unit `Environment=`, plist `HERMES_HOME`), and a runtime of another `HERMES_HOME` on the
-  same account — a sibling install, the real `hermes-gateway.service` seen from a scratch home — is named and
-  left alone, never restarted (#93349).
-- **Verify**: gateways stamp `code_sha`/`code_version` into `gateway_state.json` on every
-  runtime-status write (`gateway/status.py`); the updater compares each live gateway against the
-  fresh checkout and prints a fleet version matrix. A provably-stale gateway fails the update
-  (exit 1) — automation must never treat a mixed-version fleet as healthy.
-- **Report**: every run writes a machine-readable receipt to `~/.hermes/logs/update_receipts/`
-  (`latest.json` pointer; steps, skips WITH reasons, restart outcome, plan, fleet snapshot).
-  Before a source swap, the parent captures plan/snapshots/receipt and its Windows pause token.
-  `update_completion.py` runs new-code PM preparation with site initialization disabled, then
-  selected-Python builds, maintenance, scans/restarts and verification. Git/current/ZIP share
-  this owner; never reload or purge modules to continue in the old interpreter. The parent keeps
-  the lock, waits, and accepts only a correlated terminal result. `cmd_update` still finalizes
-  early failures and missing/killed-child outcomes; PM refusal data survives the handoff.
-  See `website/docs/developer-guide/source-update-completion.md`. A begun-but-unwritten receipt is a bug.
-- **Nothing runs fetched code in the pre-fetch interpreter** (`update_handoff.py`). Legacy Git/ZIP updates replace the checkout and re-execute the post-swap tail under the updated venv, as before. In immutable mode (including first migration), fetch changes **only Git objects**, never source HEAD, working files or source venv; archive and build the exact selected SHA, including a carried candidate, beside the source, then re-execute `--post-swap` under the staged release's Python with cwd/import path pinned to that release. That child owns pointer promotion, fleet restart, verification and receipt. A release-origin `/update` may first re-enter the journal-bound source interpreter to fetch, but must not execute B code there. The old module-purge/reload workaround must not return. Mocked updater tests run the tail in-process via `_inline_post_swap_handoff` (`@pytest.mark.real_post_swap_handoff` opts out); `evals/update_pipeline/post_swap_handoff_ab.sh` covers legacy A/B.
-- **Nothing runs pulled code in the pre-pull interpreter.** This tree finishes updates through
-  `update_completion.run_completion` / `_update_takeover.py`.
-  `hermes_cli/update_handoff.py` and `hermes_cli/update_serve_obligations.py` are the
-  FROZEN COMPAT SURFACE for releases that lazily import those module
-  names from the NEW tree after the checkout swap.
-  Keep their public names importable and behavior-preserving. They call into
-  `_old_updater.stop_for_relaunch` → `_run_child`. Removing a name
-  bricks every release mid-update. see `tests/compat/old_updater_surface.json`.
-
-Process-scan coordination between updater, serve/dashboard, and gateway is being replaced by a
-gateway-owned control socket (#92091); scans are the fallback layer for old/crashed processes — read
-#92091 before adding any heuristic. Process identity rules (never argv substrings; canonical
-matchers; parser-derived flag sets; never blanket-exclude gateway ancestors, #87594): root
-`AGENTS.md` and `website/docs/developer-guide/cli-internals.md`.
+- Snapshots cover EVERY profile with one identical file set (never partial or tiered); they are
+  file-loss recovery, `--backup` owns rollback.
+- The Windows ZIP fallback fires only when git itself failed, refuses a dirty tree, and grafts the
+  `_ZIP_PRESERVED_NESTED` build outputs into the swap.
+- Restarts are fleet-wide and drain-first, bounded by the home each unit runs on
+  (`update_fleet_scope.py`); another install's runtime is never restarted.
+- Post-commit failures are owed follow-ups, exit 0 (stash left 1, Ctrl-C 130);
+  receipts in ROOT `logs/update_receipts/`.
+- Nothing runs pulled code in the pre-pull interpreter. `update_handoff.py` and
+  `update_serve_obligations.py` are a FROZEN compat surface (`tests/compat/old_updater_surface.json`):
+  removing a name bricks releases mid-update.
+- Read #92091 (gateway-owned control socket) before adding any process-scan heuristic.
 
 ## Profiles (multi-instance)
 
@@ -214,9 +165,9 @@ carries an identity marker (`hermes_constants.named_profile_has_identity`: `conf
 shell, stray infrastructure dir) is never listed, served, ticked, `.env`-backfilled or resolvable via `-p`
 (#95188, #99392); `profile create` replaces it only when it is also tombstoned (a live marker-less dir may hold user
 files — fail closed, never rmtree). A dangling symlinked marker still counts as identity (`is_symlink()`).
-`tools/bot_mode_probe._roster` (Bot Mode teammate roster, `bot_relay.deliver` target check) applies the same
+`bots/roster_probe._roster` (Bot Mode teammate roster, `bot_relay.deliver` target check) applies the same
 predicate. There is no allowlist (`gateway.multiplex_profile_allowlist` was retired in config v43).
-Enumeration is a pure read: never `mkdir` a profile home from a served path (`SessionDB`, logging,
+Enumeration is a pure read: never `mkdir` a profile home from a served path (the session store, logging,
 cron all go through `mkdir_under_hermes_home` / `_ensure_cron_dir`, which refuse a deleted or
 missing named profile, #94590). Process-global per-profile slots (MCP discovery in `mcp_startup.py`,
 tool registry overlays) key on `hermes_constants.hermes_home_key()`, never a single flag.

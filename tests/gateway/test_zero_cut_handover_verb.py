@@ -278,7 +278,7 @@ async def test_handover_waits_for_detached_delegation_before_stopping(monkeypatc
         observed.set()
         return live[0]
 
-    monkeypatch.setattr("tools.async_delegation.active_count", active_count)
+    monkeypatch.setattr("agent.subagents.background.active_count", active_count)
     stop = AsyncMock()
     runner.stop = stop
     assert runner._active_work_count() == 1
@@ -309,7 +309,7 @@ def test_handover_waits_for_non_restart_safe_process(monkeypatch):
     runner._zero_cut_handover_state = {"accepted": True, "updates_settled": True, "token_lock_released": True, "active_turns": 0, "idle": False, "failed": None}
     sessions = [{"status": "running", "survive_restart": False}]
     monkeypatch.setattr(
-        "tools.process_registry.process_registry.list_sessions",
+        "terminal_backends.process_registry.process_registry.list_sessions",
         lambda: sessions,
     )
     assert drain.status(runner)["idle"] is False
@@ -324,7 +324,7 @@ def test_handover_does_not_wait_for_restart_safe_process(monkeypatch):
     runner, _ = make_restart_runner()
     runner._zero_cut_handover_state = {"accepted": True, "updates_settled": True, "token_lock_released": True, "active_turns": 0, "idle": False, "failed": None}
     monkeypatch.setattr(
-        "tools.process_registry.process_registry.list_sessions",
+        "terminal_backends.process_registry.process_registry.list_sessions",
         lambda: [{"status": "running", "survive_restart": True}],
     )
     assert drain.status(runner)["idle"] is True
@@ -335,7 +335,7 @@ def test_handover_does_not_wait_for_restart_safe_watch_event_after_drain(monkeyp
 
     from gateway import zero_cut_handover_drain as drain
     from tests.gateway.restart_test_helpers import make_restart_runner
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     runner, _ = make_restart_runner()
     setattr(runner, "_zero_cut_handover_state", {
@@ -354,7 +354,7 @@ def test_handover_waits_for_non_restart_safe_completion(monkeypatch):
 
     from gateway import zero_cut_handover_drain as drain
     from tests.gateway.restart_test_helpers import make_restart_runner
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     runner, _ = make_restart_runner()
     setattr(runner, "_zero_cut_handover_state", {

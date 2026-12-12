@@ -3,12 +3,13 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from tests.fixtures.child_env import hermes_child_env
 
 
 def _probe(tmp_path, mode):
     root = Path(__file__).resolve().parents[2]
-    env = {k: os.environ[k] for k in ('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED', 'HOME', 'USERPROFILE',
-                                    'TMPDIR', 'HERMES_TEST_SCRATCH_ROOT') if k in os.environ}
+    env = hermes_child_env(('PATH', 'LANG', 'TZ', 'TIRITH_ENABLED', 'HOME', 'USERPROFILE',
+                            'TMPDIR', 'HERMES_TEST_SCRATCH_ROOT'))
     env.update(PYTHONPATH=str(root), HERMES_HOME=str(tmp_path / 'probe-home'),
                HERMES_TEST_ISOLATION=str(tmp_path / 'probe-isolation'))
     result = subprocess.run([sys.executable, str(root / 'tests/gateway/fixtures/automation_peer.py'),
@@ -32,3 +33,11 @@ def test_started_completion_is_interrupted_without_replay_after_owner_kill(tmp_p
 
 def test_owner_replacement_rejects_stale_relay_provenance(tmp_path):
     _probe(tmp_path, 'restart-denied')
+
+
+def test_stopping_a_loop_drops_its_tick_queued_behind_a_held_turn(tmp_path):
+    _probe(tmp_path, 'loop_stop')
+
+
+def test_replacing_a_loop_drops_the_old_loops_queued_tick(tmp_path):
+    _probe(tmp_path, 'loop_replace')

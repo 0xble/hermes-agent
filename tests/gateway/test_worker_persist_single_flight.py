@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from gateway import session_worker
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
 
 
 def _params(sequence=7, **changes):
@@ -33,7 +33,7 @@ def owner(monkeypatch):
     async def verify(connection, params, claim):
         return None
 
-    def mutate(db, **kwargs):
+    def mutate(**kwargs):
         state.calls.append(kwargs['sequence'])
         assert state.release.wait(10)
         if isinstance(state.outcome, Exception):
@@ -44,8 +44,8 @@ def owner(monkeypatch):
     monkeypatch.setattr(session_worker, '_claim', claim)
     monkeypatch.setattr(session_worker, '_verify', verify)
     monkeypatch.setattr(session_worker, 'require_serving', lambda authority: None)
-    monkeypatch.setattr(session_worker, 'mutate_worker_execution', mutate)
-    authority = SimpleNamespace(db=None, wake_after_worker=lambda session_id: None, worker_persist_flights={})
+    authority = SimpleNamespace(persistence=SimpleNamespace(worker_executions=SimpleNamespace(persist_operation=mutate)),
+                                wake_after_worker=lambda session_id: None, worker_persist_flights={})
     state.connection = SimpleNamespace(authority=authority,
                                        actor=SimpleNamespace(capabilities=frozenset({'worker:adopt'})))
     return state

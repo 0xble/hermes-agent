@@ -6,7 +6,8 @@ import json
 import pytest
 
 from hermes_cli import goals
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_holder import raw_holder
 
 
 OLD_CHECK = "Run the security audit and every integration test."
@@ -14,9 +15,10 @@ OLD_CHECK = "Run the security audit and every integration test."
 
 @pytest.fixture
 def db(tmp_path, monkeypatch):
-    store = SessionDB(tmp_path / "state.db")
+    store = open_persistence(profile_scope(home=tmp_path))
     monkeypatch.setattr(goals, "_get_session_db", lambda: store)
-    yield store
+    # The store's raw holder: get_meta/set_meta and the _execute_write every state_meta transaction runs through.
+    yield raw_holder(store)
     store.close()
 
 
@@ -329,7 +331,8 @@ def test_cursor_goal_load_migrates_inside_existing_writer_transaction(db):
         assert result["ok"], result
         return manager.state
 
-    saved = db._execute_write(apply)
+    # A session-control writer's cursor is the state_meta transaction's, inside the holder's writer transaction.
+    saved = goals._get_session_db().state_meta.transaction(apply)
     assert saved.goal == "new objective"
     assert goals.load_goal("legacy").goal == "new objective"
 

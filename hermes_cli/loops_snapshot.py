@@ -40,7 +40,7 @@ def _read_loop(session_id: str, db: Any, cursor: Any = None) -> LoopState | None
             ).fetchone()
             raw = row[0] if row else None
         else:
-            raw = db.get_meta(_meta_key(session_id))
+            raw = db.state_meta.get(_meta_key(session_id))
         return LoopState.from_json(raw) if raw else None
     except Exception as exc:
         if cursor is not None:

@@ -31,6 +31,9 @@ import pytest
 from gateway import delivery_ledger as dl
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
+from tests.fixtures.storage_holder import raw_holder
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from persistence_assembly import profile_scope
 
 SESSION_KEY = "agent:main:telegram:dm:5230977008"
 TOPIC_SESSION_KEY = "agent:main:telegram:group:-1001:topic:7"
@@ -43,7 +46,7 @@ TEXT = "**Yes.** I would make room for one island trip and one Balkan trip."
 def _fresh_db(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
     home.mkdir()
-    monkeypatch.setattr(dl, "_db_path", lambda: home / "state.db")
+    monkeypatch.setattr(dl, "_scope", lambda: profile_scope(home=home))
     monkeypatch.setattr(dl, "_owner_stamp", lambda: (os.getpid(), 202))
     monkeypatch.setattr(dl, "ledger_enabled", lambda config=None: True)
     yield
@@ -53,8 +56,15 @@ _COLUMNS = ("obligation_id", "session_key", "state", "attempts", "last_error", "
             "platform")
 
 
+def _holder():
+    """The holder of the ledger's store, for rows the tests read or force by hand."""
+    return raw_holder(storage_handle(dl._scope().profile_dir))
+
+
 def _rows():
-    with dl._connect() as conn:
+    with _holder()._read_ctx() as conn:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'delivery_obligations'").fetchone() is None:
+            return []  # the ledger creates its table on its first use of the store
         cur = conn.execute(f"SELECT {', '.join(_COLUMNS)} FROM delivery_obligations")
         return [dict(zip(_COLUMNS, r)) for r in cur.fetchall()]
 
@@ -127,12 +137,11 @@ async def test_a_delivered_queued_final_is_recorded_and_marked_delivered():
 async def test_queued_lane_final_stamps_the_assistant_row_persistence_chose(tmp_path, monkeypatch):
     import asyncio
 
-    import hermes_state
     from gateway.config import GatewayConfig, Platform
     from gateway.session import SessionSource, SessionStore
     from gateway.turn_context import TurnContext
 
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", tmp_path / "state.db")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     store = SessionStore(sessions_dir=tmp_path, config=GatewayConfig())
     source = SessionSource(platform=Platform.TELEGRAM, chat_id=CHAT, chat_type="dm")
     entry = store.get_or_create_session(source)
@@ -153,7 +162,8 @@ async def test_queued_lane_final_stamps_the_assistant_row_persistence_chose(tmp_
     tasks = list(getattr(store, "_outbound_stamp_tasks", ()))
     if tasks:
         await asyncio.wait(tasks, timeout=2)
-    rows = [row for row in store._db.get_messages(entry.session_id) if row["role"] == "assistant"]
+    rows = [row.as_wire_row() for row in store.persistence.messages.read_transcript(entry.session_id)
+            if row.role == "assistant"]
     assert delivered is True
     assert rows[0]["message_uid"] == "uid-queued"
     assert rows[0]["platform_message_id"] == "900"

@@ -19,9 +19,9 @@ def test_proactive_prune_keeps_original_and_persistence_healthy(tmp_path, monkey
                              proactive_prune_min_reclaim_tokens=0)
     compressor._session_db, compressor._session_id = store, 's'
     # Exercise the archive fallback that a worker without rewrite_pruned_rows uses.
-    monkeypatch.setattr('agent.context_compressor._archive_watermark_for', lambda *a: None)
-    monkeypatch.setattr('agent.conversation_compression_archive.coverage_for_commit', lambda *a: (None, None))
-    monkeypatch.setattr(compressor, '_rewrite_pruned_rows_in_place', lambda *a: None)
+    monkeypatch.setattr('agent.context_compressor._archive_watermark_for', lambda *a, **k: None)
+    monkeypatch.setattr('agent.conversation_compression_archive.coverage_for_commit', lambda *a, **k: (None, None))
+    monkeypatch.setattr(compressor, '_rewrite_pruned_rows_in_place', lambda *a, **k: None)
     messages = _build(8, big_indices={0, 1, 2, 3}, big_chars=chars)
     original = copy.deepcopy(messages)
     try:

@@ -31,6 +31,9 @@ from tests.e2e.core.compaction._helpers import (
     job_turn,
     warned,
 )
+from tests.fixtures.storage_read import conversation
+from tests.fixtures.storage_seed import ensure_session, seed_messages
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 
 @pytest.mark.parametrize("seed", SEEDS)
@@ -72,27 +75,22 @@ def test_preflight_rejection_archives_input_without_growing_model_history(
     """A failed admission retains the user's bytes through both persistence owners (#7100)."""
     from agent.runtime_session_store import RuntimeSessionStore
     from agent.turn_context import PreflightCompressionTimedOut
-    from tests.fakes.runtime_owner import begin_runtime_epoch
-    from hermes_state_runtime import mutate_worker_execution, register_worker_execution
     from tests.e2e.core.compaction._helpers import db_rows
 
     sc = make_scenario("good")
     sc.build_agent()
-    sc.db.create_session(sc.session_id, 'cli')
-    sc.db.append_messages_batch(sc.session_id, [
-        {'role': 'user', 'content': 'previous ask'},
-        {'role': 'assistant', 'content': 'previous answer'},
-    ])
-    history = sc.db.get_messages_as_conversation(sc.session_id)
+    ensure_session(sc.db, sc.session_id, 'cli')
+    seed_messages(sc.db, sc.session_id,
+                  {'role': 'user', 'content': 'previous ask'},
+                  {'role': 'assistant', 'content': 'previous answer'})
+    history = conversation(sc.db, sc.session_id)
     store = None
     if worker_backed:
-        epoch = begin_runtime_epoch(sc.db, instance_id='owner')
-        scope = dict(epoch=epoch, execution_id='worker', session_id=sc.session_id, generation=0)
-        register_worker_execution(sc.db, epoch=epoch, execution_id='worker',
-                                  session_id=sc.session_id, generation=0,
-                                  kind='compute', adoption_secret='fixture')
+        scope = dict(epoch=begin_runtime_epoch(sc.db, instance_id='owner'), execution_id='worker',
+                     session_id=sc.session_id, generation=0)
+        sc.db.worker_executions.register(**scope, kind='compute', adoption_secret='fixture')
         store = RuntimeSessionStore(
-            lambda method, **p: mutate_worker_execution(sc.db, **p), scope, tmp_path / 'outbox')
+            lambda method, **p: sc.db.worker_executions.persist_operation(**p), scope, tmp_path / 'outbox')
         monkeypatch.setattr(sc.agent, '_session_db', store)
 
     def reject(*args, **kwargs):
@@ -106,7 +104,7 @@ def test_preflight_rejection_archives_input_without_growing_model_history(
             assert result["failed"] is True
             assert result["turn_exit_reason"] == "context_compression_timeout"
             assert result["messages"] == history
-            assert sc.db.get_messages_as_conversation(sc.session_id) == history
+            assert conversation(sc.db, sc.session_id) == history
         rows = db_rows(sc.db_path, sc.session_id)
         assert [(r["role"], r["content"], r["active"], r["compacted"]) for r in rows] == [
             ('user', 'previous ask', 1, 0), ('assistant', 'previous answer', 1, 0),

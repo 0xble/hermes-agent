@@ -111,7 +111,7 @@ def settle_write_transaction(
     Acquisition covers this attempt's process writer guard, generation check and BEGIN.
     Either acquisition or transaction hold time can trigger the warning. No payload or SQL is logged.
     """
-    from hermes_state_write import note_writer_pressure
+    from persistence.sqlite._state.write import note_writer_pressure
     note_writer_pressure(acquire_s)
     started = clock.monotonic()
     cursors = [] if publication_is_active() else None

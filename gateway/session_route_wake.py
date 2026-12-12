@@ -5,16 +5,20 @@ import uuid
 
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent, MessageType
-from hermes_state_runtime import RuntimeStoreError
+from gateway.session_persistence import authority_persistence
+from persistence.core.errors import AuthorityRefusal
 
 
 async def admit_route_wake_receipt(runner, adapter, source, text, producer, metadata=None, *,
-                                   event=None, identity=None, _authorize_write=None,
-                                   _authorize_write_factory=None):
+                                   event=None, identity=None, request_id=None, replay=None,
+                                   goal_wait_factory=None, check=None):
     """Return a committed receipt, or None without borrowing a classic adapter path.
 
     Strict producers keep their original session pin. On a transient route miss, refresh
-    once; automation's owner check and the producer's transaction guard retain their fences.
+    once; automation's owner check and the producer's typed write check retain their fences.
+    ``request_id`` names the wake's identity (its replay dedupe; ``replay`` reads created-versus-
+    existing); ``goal_wait_factory()`` builds the ``GoalWaitAck`` committed with the admission. ``check()`` runs inside the admission gate and raises
+    ``AuthorityRefusal`` to refuse the write (a producer's own fence, such as a pending privacy switch).
     """
     from gateway.session_authorities import active_authority
     from gateway.session_local_recovery import restore_completion_route
@@ -23,7 +27,7 @@ async def admit_route_wake_receipt(runner, adapter, source, text, producer, meta
     await restore_completion_route(runner, key)  # a closed local session boot left unrestored has no store entry yet
     if authority is None:
         return None
-    identity = identity or json.dumps([producer, key, uuid.uuid4().hex], separators=(',', ':'))
+    identity = identity or json.dumps([producer, key, request_id or uuid.uuid4().hex], separators=(',', ':'))
     for attempt in range(2):
         # LiveSession publication belongs to this loop, not the capture worker.
         captured_source = source
@@ -37,13 +41,12 @@ async def admit_route_wake_receipt(runner, adapter, source, text, producer, meta
         if wake is None:
             return None
         try:
-            # Refresh the immutable guard snapshot for each route retry, outside
+            # Refresh the immutable check snapshot for each route retry, outside
             # the writer. The transaction will reject any later durable change.
-            guard = (await asyncio.to_thread(_authorize_write_factory)
-                     if _authorize_write_factory is not None else _authorize_write)
-            kwargs = {'authorize_write': guard} if guard is not None else {}
-            return await authority.admit_automation(adapter, wake, identity, **kwargs)
-        except RuntimeStoreError as exc:
+            goal_wait = None if goal_wait_factory is None else await asyncio.to_thread(goal_wait_factory)
+            return await authority.admit_automation(adapter, wake, identity, replay=replay, goal_wait=goal_wait,
+                                                    check=check)
+        except AuthorityRefusal as exc:
             if exc.reason != 'not_found' or attempt:
                 raise
     return None
@@ -74,10 +77,8 @@ def _capture(authority, adapter, source, text, key, identity, metadata, event):
     strict = wake.metadata.get('gateway_session_strict')
     pinned = wake.metadata.get('gateway_session_id')
     if strict and pinned:
-        from hermes_cli.session_controls import _wake_session_matches
-        with authority.db._read_ctx() as conn:
-            if not _wake_session_matches(pinned, entry.session_id, cursor=conn):
-                raise RuntimeStoreError('admission_conflict', field='goal_session')
+        if not compression_ancestor(authority_persistence(authority), pinned, entry.session_id):
+            raise AuthorityRefusal('admission_conflict', field='goal_session')
     if wake.metadata.get('goal_waiting_since'):
         # Canonical root pins keep a retry's payload stable even when compression
         # migrated the wait between the two producer observations.
@@ -88,3 +89,12 @@ def _capture(authority, adapter, source, text, key, identity, metadata, event):
     if not strict:
         wake.metadata['gateway_session_id'] = entry.session_id
     return wake
+
+
+def compression_ancestor(store, stamped, session_id):
+    """Only compression may carry a queued wake into a different running session: *stamped* is
+    *session_id* itself or one of its compression ancestors (never a branch, delegate or reset edge)."""
+    if not session_id or stamped == session_id:
+        return True
+    lineage = store.lineage.lineage(session_id)
+    return session_id in lineage and stamped in lineage[:lineage.index(session_id)]

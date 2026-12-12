@@ -383,15 +383,16 @@ def test_failed_bulk_snapshot_does_not_publish_or_leak_on_later_save(lane, monke
     store = lane.runner.session_store
     store.set_model_override(lane.key, {"model": "old", "provider": "provider-a"})
     before = copy.deepcopy(store._entries[lane.key].to_dict())
-    durable_before = store._db.load_gateway_routing_entries(scope=store._routing_scope())
+    routing = store._routing_persistence.routing
+    durable_before = routing.load_routing_entries(routing_scope=store._routing_scope())
     with monkeypatch.context() as faults:
-        faults.setattr(store._db, "replace_gateway_routing_entries", lambda *a, **k: (_ for _ in ()).throw(OSError("primary")))
+        faults.setattr(routing, "apply_routing_delta", lambda *a, **k: (_ for _ in ()).throw(OSError("primary")))
         faults.setattr(store, "_save_sessions_json", lambda *a: (_ for _ in ()).throw(OSError("fallback")))
         with pytest.raises(OSError, match="fallback"):
             store.set_model_roles([lane.key], "fast", clear_overrides=True)
     assert store._entries[lane.key].to_dict() == before
     store._save_entries()
-    assert store._db.load_gateway_routing_entries(scope=store._routing_scope()) == durable_before
+    assert routing.load_routing_entries(routing_scope=store._routing_scope()) == durable_before
 
 
 @pytest.mark.parametrize("role", ["attended", "deleted"])
@@ -651,7 +652,8 @@ async def test_concrete_role_clear_settles_before_newer_topic_role_edit(lane, mo
     assert runner._session_state(lane.key).conversation.model_role == "other"
     assert runner.session_store.get_model_override(lane.key) is None
     assert runner._session_model_override(lane.key) is None
-    durable = runner.session_store._db.load_gateway_routing_entries(scope=runner.session_store._routing_scope())
+    store = runner.session_store
+    durable = store._routing_persistence.routing.load_routing_entries(routing_scope=store._routing_scope())
     assert json.loads(durable[lane.key])["model_role"] == "other"
     mirror = json.loads((runner.session_store.sessions_dir / "sessions.json").read_text())
     assert mirror[lane.key]["model_role"] == "other"

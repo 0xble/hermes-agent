@@ -3,6 +3,7 @@
 import pytest
 
 from tui_gateway.prompt_turn import _is_successful_goal_turn
+from tests.fixtures.storage_seed import ensure_session
 
 pytestmark = pytest.mark.usefixtures("without_write_stall_sampler")
 
@@ -44,7 +45,7 @@ def test_tui_turn_evaluates_success_without_a_reply_and_releases_loop(server, tu
     loop.set("Check the deployment", interval_seconds=300)
     assert loop.fire_tick()
     db = goals._get_session_db()
-    db.ensure_session(transcript_id, source="cli")
+    ensure_session(db, transcript_id, source="cli")
     judged = []
 
     def run_conversation(*args, **kwargs):
@@ -97,7 +98,7 @@ def test_bot_chat_silence_reaches_real_goal_judge_and_loop_bookkeeping(server, t
     from hermes_cli import goals, loops
     from tests.hermes_cli.test_goal_external_wait_backoff_real_path import _stub_judge
     from tests.tui_gateway.test_goal_command import _turn_session
-    from tools.bot_mode_probe import BOT_CHAT_TITLE
+    from bots.roster_probe import BOT_CHAT_TITLE
 
     session_key = "bot-chat-silent-goal"
     goals.GoalManager(session_key).set("Wait for deployment health")

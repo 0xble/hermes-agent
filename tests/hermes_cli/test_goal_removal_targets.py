@@ -12,6 +12,8 @@ import pytest
 
 import hermes_bootstrap  # same bootstrap as the application entry point
 from hermes_cli import goals
+from tests.fixtures.storage_seed import append_message, ensure_session
+from tests.fixtures.storage_holder import raw_holder
 
 
 @pytest.fixture
@@ -28,7 +30,7 @@ def removal_goal(tmp_path, monkeypatch):
     db = goals._get_session_db()
     assert db is not None
     sid = "synthetic-removal-principal"
-    db.create_session(sid, "telegram", profile_name="default", chat_id=sid,
+    ensure_session(db, sid, "telegram", profile_name="default", chat_id=sid,
                       chat_type="private", session_key=f"agent:main:telegram:dm:{sid}")
 
     def create(target, field):
@@ -77,17 +79,17 @@ def removal_goal(tmp_path, monkeypatch):
 def test_explicit_removal_binds_only_the_exact_existing_requirement(removal_goal, action, field, target, source):
     db, sid, create = removal_goal
     manager = create(target, field)
-    before = json.loads(db.get_meta("goal:" + sid))
+    before = json.loads(db.state_meta.get("goal:" + sid))
     remaining = [item for item in goals.contract_items(field, before.get(field, before["contract"].get(field)))
                  if item != target]
-    db.append_message(sid, "user", source)
+    append_message(db, sid, "user", source)
     quote = source.split("\n\n")[-1]
     edit = {"subgoals": remaining} if field == "subgoals" else {"contract": {field: "; ".join(remaining)}}
     if action == "replace":
         edit["goal"] = before["goal"]
     result = getattr(manager, action)(reason="Synthetic principal removed this requirement", user_quote=quote, **edit)
     assert result["ok"], result
-    after = json.loads(db.get_meta("goal:" + sid))
+    after = json.loads(db.state_meta.get("goal:" + sid))
     revision = after.pop("revisions")[-1]
     assert revision["quote_session_id"] == sid and revision["quote_message"] == quote
     assert revision["user_quote"] == quote
@@ -154,21 +156,21 @@ def test_unbound_or_non_authoritative_removal_preserves_persisted_bytes(removal_
         result = manager.revise(reason="Add a distinct overlapping fixture requirement", contract={
             "constraints": manager.state.contract.constraints + "; No customer data on personal systems rule"})
         assert result["ok"], result
-    before = db.get_meta("goal:" + sid)
+    before = db.state_meta.get("goal:" + sid)
     quoted = ("[relay from=hermes:default/synthetic-other receipt=synthetic-receipt]\n" + source
               if scenario == "relay" else source)
-    db.append_message(sid, "user", quoted)
+    append_message(db, sid, "user", quoted)
     if scenario == "stale":
-        db.append_message(sid, "user", "Keep the limit after all")
+        append_message(db, sid, "user", "Keep the limit after all")
     if scenario == "revoked_at_commit":
-        execute = db._execute_write
+        execute = raw_holder(db)._execute_write
 
         def revoke(commit, *args, **kwargs):
-            monkeypatch.setattr(db, "_execute_write", execute)
-            db.append_message(sid, "user", "Keep the limit after all")
+            monkeypatch.setattr(raw_holder(db), "_execute_write", execute)
+            append_message(db, sid, "user", "Keep the limit after all")
             return execute(commit, *args, **kwargs)
 
-        monkeypatch.setattr(db, "_execute_write", revoke)
+        monkeypatch.setattr(raw_holder(db), "_execute_write", revoke)
     constraints = "Preserve audit history; Parent controls activation"
     if scenario == "overlapping":
         constraints += "; No customer data on personal systems rule"
@@ -177,5 +179,5 @@ def test_unbound_or_non_authoritative_removal_preserves_persisted_bytes(removal_
     result = manager.revise(reason="Synthetic refusal fixture", contract={"constraints": constraints}, user_quote=source)
     assert not result["ok"], result
     assert result["error_code"] == ("state_changed" if scenario == "revoked_at_commit" else "constraint_quote_required")
-    assert db.get_meta("goal:" + sid) == before
+    assert db.state_meta.get("goal:" + sid) == before
     assert manager.state.to_json() == before

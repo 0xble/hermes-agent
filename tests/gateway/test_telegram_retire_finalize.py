@@ -11,27 +11,30 @@ from gateway import telegram_retire as retire
 from gateway import telegram_retire_work as work
 from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionSource, SessionStore
-from hermes_state import AsyncSessionDB, SessionDB
+from persistence.conversation.messages import NewMessage
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_seed import seed_session
 
 
 @pytest.fixture
 def runtime(tmp_path, monkeypatch, request):
     thread_id = getattr(request, "param", "17")
-    db = SessionDB(tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     store = SessionStore(tmp_path / "sessions", GatewayConfig())
     store._db = db
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="101", thread_id=thread_id, chat_type="dm", user_id="101")
     entry = store.get_or_create_session(source)
-    db.bind_telegram_topic(chat_id="101", thread_id=thread_id, user_id="101",
+    db.routing.bind_topic(chat_id="101", thread_id=thread_id, user_id="101",
                            session_key=entry.session_key, session_id=entry.session_id)
-    db.append_message(entry.session_id, "user", "Keep this transcript.")
+    db.messages.append(entry.session_id, NewMessage(role="user", content="Keep this transcript."))
     bot = SimpleNamespace(get_me=AsyncMock(return_value=SimpleNamespace(username="bot")),
                           send_message=AsyncMock(), delete_forum_topic=AsyncMock())
     adapter = SimpleNamespace(_bot=bot, send=AsyncMock(), _dm_topics={"101:Retired": "17"})
     async def admit(event):
         event._gateway_accepted = True
     adapter.handle_message = AsyncMock(side_effect=admit)
-    runner = SimpleNamespace(_session_db=AsyncSessionDB(db), session_store=store,
+    runner = SimpleNamespace(persistence=db, session_store=store,
                              _session_key_for_source=store._generate_session_key,
                              _delivery_adapter_for=lambda _: adapter,
                              _is_session_running=lambda _: False,
@@ -41,8 +44,8 @@ def runtime(tmp_path, monkeypatch, request):
              "error": "closing failed", "reason": "", "target": "", "failed_at": time.time()}
     monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=()))
     from cron import jobs
-    from tools import async_delegation
-    from tools.process_registry import process_registry
+    import agent.subagents.background as async_delegation
+    from terminal_backends.process_registry import process_registry
     from hermes_cli import goals, loops
     monkeypatch.setattr(jobs, "list_jobs", lambda **_: [])
     monkeypatch.setattr(async_delegation, "retirement_inventory", lambda *_: [])
@@ -52,6 +55,7 @@ def runtime(tmp_path, monkeypatch, request):
     monkeypatch.setattr("hermes_platform.resolver.locate_command", lambda _: SimpleNamespace(command=("telegram",)))
     monkeypatch.setattr(work, "cli", AsyncMock(return_value=[]))
     yield SimpleNamespace(db=db, runner=runner, source=source, state=state, adapter=adapter, bot=bot, entry=entry)
+    store.close_all_db_handles()
     db.close()
 
 
@@ -60,25 +64,25 @@ def runtime(tmp_path, monkeypatch, request):
 async def test_restart_finalizes_absent_topic_with_partial_bindings(runtime, partial):
     r = runtime
     if partial != "bound":
-        r.db.delete_telegram_topic_binding(chat_id="101", thread_id="17")
+        r.db.routing.delete_topic_binding(chat_id="101", thread_id="17")
     if partial == "route_removed":
         assert r.runner.session_store.unbind_session(r.entry.session_key, r.entry.session_id)
     await retire.save(r.runner, r.source, r.state)
-    before = r.db.get_messages(r.entry.session_id)
+    before = r.db.messages.read_transcript(r.entry.session_id)
     await retire.resume_all(r.runner)
     state = await retire.load(r.runner, r.source)
     assert state is not None and state["phase"] == "done"
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is None
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is None
     assert r.runner.session_store.peek_session_id(r.entry.session_key) is None
-    assert not r.db._read_all("SELECT * FROM gateway_routing WHERE session_key = ?", (r.entry.session_key,))
-    assert r.db.get_session(r.entry.session_id)["session_key"] is None
-    assert r.db.get_messages(r.entry.session_id) == before
+    assert r.db.routing.load_routing_entry(r.entry.session_key) is None
+    assert r.db.sessions.get(r.entry.session_id).session_key is None
+    assert r.db.messages.read_transcript(r.entry.session_id) == before
     r.bot.send_message.assert_not_awaited()
     r.bot.delete_forum_topic.assert_not_awaited()
     r.adapter.send.assert_not_awaited()
     await retire.resume_all(r.runner)
     assert await retire.load(r.runner, r.source) == state
-    assert r.db.get_messages(r.entry.session_id) == before
+    assert r.db.messages.read_transcript(r.entry.session_id) == before
 
 
 @pytest.mark.asyncio
@@ -97,9 +101,9 @@ async def test_absent_recovery_preserves_ambiguous_or_unsettled_topics(runtime, 
         from hermes_cli import loops
         monkeypatch.setattr(loops, "_get_session_db", lambda: r.db)
         source_loop = {"status": "active", "prompt": "Continue source work"}
-        r.db.set_meta(f"loop:{r.entry.session_id}", json.dumps(source_loop))
-        r.db.create_session("next", source="telegram")
-        r.db.set_meta("loop:next", json.dumps({"status": "active", "prompt": "Independent successor work"}))
+        r.db.state_meta.set(f"loop:{r.entry.session_id}", json.dumps(source_loop))
+        seed_session(r.db, "next", "telegram")
+        r.db.state_meta.set("loop:next", json.dumps({"status": "active", "prompt": "Independent successor work"}))
         r.state["handoffs"] = {"loop": {"receipt_id": "accepted", "item": {"id": "loop", "kind": "loop", "record": source_loop},
                                         "destination": {"session_id": "next", "thread_id": "18"}}}
     elif block == "rebound":
@@ -110,18 +114,18 @@ async def test_absent_recovery_preserves_ambiguous_or_unsettled_topics(runtime, 
         # Old control handoffs are dropped and neither read nor replayed.
         work.receipt.assert_not_awaited()
         assert (await retire.load(r.runner, r.source))["phase"] == "done"
-        assert json.loads(r.db.get_meta("loop:next"))["prompt"] == "Independent successor work"
-        assert json.loads(r.db.get_meta(f"loop:{r.entry.session_id}"))["status"] == "cleared"
+        assert json.loads(r.db.state_meta.get("loop:next"))["prompt"] == "Independent successor work"
+        assert json.loads(r.db.state_meta.get(f"loop:{r.entry.session_id}"))["status"] == "cleared"
         return
     assert (await retire.load(r.runner, r.source))["phase"] == "failed"
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is not None
-    assert r.db.get_session(r.entry.session_id)["session_key"] == r.entry.session_key
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is not None
+    assert r.db.sessions.get(r.entry.session_id).session_key == r.entry.session_key
     r.bot.send_message.assert_not_awaited()
     r.bot.delete_forum_topic.assert_not_awaited()
     r.adapter.send.assert_not_awaited()
     if block == "active_successor":
-        assert json.loads(r.db.get_meta("loop:next"))["prompt"] == "Independent successor work"
-        assert json.loads(r.db.get_meta(f"loop:{r.entry.session_id}"))["status"] == "active"
+        assert json.loads(r.db.state_meta.get("loop:next"))["prompt"] == "Independent successor work"
+        assert json.loads(r.db.state_meta.get(f"loop:{r.entry.session_id}"))["status"] == "active"
 
 @pytest.mark.asyncio
 async def test_absent_merge_waits_for_existing_receipt_without_replaying_send(runtime, monkeypatch):
@@ -144,13 +148,13 @@ async def test_absent_merge_waits_for_existing_receipt_without_replaying_send(ru
     await retire.save(r.runner, r.source, r.state)
     await retire.resume_all(r.runner)
     assert (await retire.load(r.runner, r.source))["phase"] == "failed"
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is not None
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is not None
     delivered = True
     await retire.resume_all(r.runner)
     final = await retire.load(r.runner, r.source)
     assert final is not None and final["phase"] == "done"
     assert final["handoffs"][item["id"]]["moved"] is True
-    assert r.db.get_session(r.entry.session_id)["session_key"] is None
+    assert r.db.sessions.get(r.entry.session_id).session_key is None
     assert [call.args[4] for call in command.await_args_list if call.args[2] == "relay"] == ["status", "status"]
     r.adapter.send.assert_not_awaited()
     r.bot.delete_forum_topic.assert_not_awaited()
@@ -184,7 +188,7 @@ async def test_waiting_absent_topic_finalizes_without_closing(runtime, monkeypat
     prepare = AsyncMock(return_value=False)
     monkeypatch.setattr(work, "prepare", prepare)
     await retire.save(r.runner, r.source, r.state)
-    before = r.db.get_messages(r.entry.session_id)
+    before = r.db.messages.read_transcript(r.entry.session_id)
 
     await retire.advance(r.runner, r.source)
 
@@ -197,10 +201,10 @@ async def test_waiting_absent_topic_finalizes_without_closing(runtime, monkeypat
     assert final["disposition"]["thread_id"] == r.source.thread_id
     assert final["disposition"]["observed_at"] > 0
     assert not final.get("closing_attempt") and not final.get("closing_receipt")
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is None
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is None
     assert r.runner.session_store.peek_session_id(r.entry.session_key) is None
-    assert r.db.get_session(r.entry.session_id)["session_key"] is None
-    assert r.db.get_messages(r.entry.session_id) == before
+    assert r.db.sessions.get(r.entry.session_id).session_key is None
+    assert r.db.messages.read_transcript(r.entry.session_id) == before
     prepare.assert_not_awaited()
     r.adapter.send.assert_not_awaited()
     r.bot.send_message.assert_not_awaited()
@@ -211,7 +215,7 @@ async def test_waiting_absent_topic_finalizes_without_closing(runtime, monkeypat
 async def test_pool_exhaustion_defers_cancelled_goal_before_absent_finalization(runtime, monkeypatch, caplog):
     r = runtime
     r.state["phase"] = "pending"
-    r.db.set_meta(f"goal:{r.entry.session_id}", json.dumps({"status": "cancelled", "goal": "Cancelled goal"}))
+    r.db.state_meta.set(f"goal:{r.entry.session_id}", json.dumps({"status": "cancelled", "goal": "Cancelled goal"}))
     monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=("tasks",)))
     failed = False
 
@@ -234,16 +238,16 @@ async def test_pool_exhaustion_defers_cancelled_goal_before_absent_finalization(
     assert pending["phase"] == "pending" and pending["transient_retries"] == 1
     assert retries == [30]
     assert "transient error" in caplog.text
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is not None
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is not None
     assert r.runner.session_store.peek_session_id(r.entry.session_key) == r.entry.session_id
 
     await retire.advance(r.runner, r.source)
     final = await retire.load(r.runner, r.source)
     assert final["phase"] == "done"
     assert failed
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is None
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is None
     assert r.runner.session_store.peek_session_id(r.entry.session_key) is None
-    assert json.loads(r.db.get_meta(f"goal:{r.entry.session_id}"))["status"] == "cancelled"
+    assert json.loads(r.db.state_meta.get(f"goal:{r.entry.session_id}"))["status"] == "cancelled"
 
     await retire.advance(r.runner, r.source)
     assert await retire.load(r.runner, r.source) == final
@@ -253,10 +257,10 @@ async def test_pool_exhaustion_defers_cancelled_goal_before_absent_finalization(
 async def test_retirement_ignores_legacy_control_owner_without_touching_destination(runtime):
     r = runtime
     source_key = f"goal:{r.entry.session_id}"
-    r.db.set_meta(source_key, json.dumps({"status": "paused", "goal": "Old topic work"}))
-    r.db.create_session("next", source="telegram")
+    r.db.state_meta.set(source_key, json.dumps({"status": "paused", "goal": "Old topic work"}))
+    seed_session(r.db, "next", "telegram")
     next_goal = json.dumps({"status": "active", "goal": "Unrelated work"})
-    r.db.set_meta("goal:next", next_goal)
+    r.db.state_meta.set("goal:next", next_goal)
     r.state.update(phase="pending", reason="Retire old topic", owners={"goal": "Other topic"}, handoffs={
         "goal": {"item": {"id": "goal", "kind": "goal"}, "destination": {"session_id": "next"}},
     })
@@ -267,8 +271,8 @@ async def test_retirement_ignores_legacy_control_owner_without_touching_destinat
     final = await retire.load(r.runner, r.source)
     assert final is not None and final["phase"] == "done"
     assert not final["handoffs"] and not final.get("owners")
-    assert json.loads(r.db.get_meta(source_key))["status"] == "cleared"
-    assert r.db.get_meta("goal:next") == next_goal
+    assert json.loads(r.db.state_meta.get(source_key))["status"] == "cleared"
+    assert r.db.state_meta.get("goal:next") == next_goal
     r.adapter.send.assert_not_awaited()
     r.bot.delete_forum_topic.assert_not_awaited()
 
@@ -311,9 +315,9 @@ async def test_retirement_clears_source_controls_without_handoff(runtime, monkey
     else:
         from hermes_cli import loops
         loops.save_loop(r.entry.session_id, loops.LoopState(prompt="Retire this loop", status=status))
-    r.db.create_session("unrelated", source="telegram")
+    seed_session(r.db, "unrelated", "telegram")
     unrelated = {"goal": "Keep working elsewhere", "status": "active"}
-    r.db.set_meta("goal:unrelated", json.dumps(unrelated))
+    r.db.state_meta.set("goal:unrelated", json.dumps(unrelated))
     await retire.save(r.runner, r.source, r.state)
 
     await retire.advance(r.runner, r.source)
@@ -324,11 +328,11 @@ async def test_retirement_clears_source_controls_without_handoff(runtime, monkey
     if present:
         assert final["closing_receipt"]["message_id"] == "19"
         r.bot.delete_forum_topic.assert_awaited_once()
-    record = json.loads(r.db.get_meta(f"{kind}:{r.entry.session_id}"))
+    record = json.loads(r.db.state_meta.get(f"{kind}:{r.entry.session_id}"))
     assert record["status"] == "cleared"
     assert len(cleared) == 1
     assert not final.get("cancelled_controls") and not final["handoffs"]
-    assert json.loads(r.db.get_meta("goal:unrelated")) == unrelated
+    assert json.loads(r.db.state_meta.get("goal:unrelated")) == unrelated
     assert await work.inventory(r.runner, r.source, final) == []
 
 
@@ -338,7 +342,7 @@ async def test_retirement_clears_source_controls_without_handoff(runtime, monkey
 async def test_absent_finalization_fences_before_clearing_real_control(runtime, monkeypatch, kind, fence):
     r = runtime
     record = {"status": "active", "goal" if kind == "goal" else "prompt": "Must survive a declined pass"}
-    r.db.set_meta(f"{kind}:{r.entry.session_id}", json.dumps(record))
+    r.db.state_meta.set(f"{kind}:{r.entry.session_id}", json.dumps(record))
     r.state.update(phase="pending", reason="Topic deletion selected.")
     await retire.save(r.runner, r.source, r.state)
 
@@ -355,10 +359,10 @@ async def test_absent_finalization_fences_before_clearing_real_control(runtime, 
 
     monkeypatch.setattr(work, "cli", AsyncMock(side_effect=probe))
     assert await retire._finalize_absent(r.runner, r.source, r.state, r.bot)
-    assert json.loads(r.db.get_meta(f"{kind}:{r.entry.session_id}")) == record
+    assert json.loads(r.db.state_meta.get(f"{kind}:{r.entry.session_id}")) == record
     final = await retire.load(r.runner, r.source)
     assert final is not None and not final.get("cancelled_controls")
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is not None
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is not None
     r.bot.delete_forum_topic.assert_not_awaited()
     r.adapter.send.assert_not_awaited()
 
@@ -366,7 +370,7 @@ async def test_absent_finalization_fences_before_clearing_real_control(runtime, 
 @pytest.mark.asyncio
 async def test_real_inventory_treats_cancelled_goal_as_terminal(runtime):
     r = runtime
-    r.db.set_meta(f"goal:{r.entry.session_id}", json.dumps({"status": "cancelled", "goal": "Already stopped"}))
+    r.db.state_meta.set(f"goal:{r.entry.session_id}", json.dumps({"status": "cancelled", "goal": "Already stopped"}))
     assert await work.inventory(r.runner, r.source, r.state) == []
 
 
@@ -376,7 +380,7 @@ async def test_real_inventory_treats_cancelled_goal_as_terminal(runtime):
 async def test_real_inbox_blocks_control_clear_until_work_settles(runtime, monkeypatch, kind, path):
     r = runtime
     record = {"status": "active", "goal" if kind == "goal" else "prompt": "Keep working until safe to retire"}
-    r.db.set_meta(f"{kind}:{r.entry.session_id}", json.dumps(record))
+    r.db.state_meta.set(f"{kind}:{r.entry.session_id}", json.dumps(record))
     r.state.update(phase="pending", reason="Topic deletion selected.")
     await retire.save(r.runner, r.source, r.state)
     monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=("tasks",)))
@@ -400,8 +404,8 @@ async def test_real_inbox_blocks_control_clear_until_work_settles(runtime, monke
             await work.prepare(r.runner, r.source, r.state)
     pending = await retire.load(r.runner, r.source)
     assert pending is not None and pending["phase"] == "pending" and not pending.get("cancelled_controls")
-    assert json.loads(r.db.get_meta(f"{kind}:{r.entry.session_id}")) == record
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is not None
+    assert json.loads(r.db.state_meta.get(f"{kind}:{r.entry.session_id}")) == record
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is not None
     assert r.runner.session_store.peek_session_id(r.entry.session_key) == r.entry.session_id
     r.adapter.send.assert_not_awaited()
     r.bot.delete_forum_topic.assert_not_awaited()
@@ -412,15 +416,15 @@ async def test_real_inbox_blocks_control_clear_until_work_settles(runtime, monke
     await retire.advance(r.runner, r.source)
     final = await retire.load(r.runner, r.source)
     assert final is not None and final["phase"] == "done" and not final.get("cancelled_controls")
-    assert json.loads(r.db.get_meta(f"{kind}:{r.entry.session_id}"))["status"] == "cleared"
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is None
+    assert json.loads(r.db.state_meta.get(f"{kind}:{r.entry.session_id}"))["status"] == "cleared"
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is None
     assert r.runner.session_store.peek_session_id(r.entry.session_key) is None
 
 
 @pytest.mark.asyncio
 async def test_real_inventory_keeps_running_process_as_blocking_work(runtime, monkeypatch):
     r = runtime
-    from tools.process_registry import ProcessRegistry, ProcessSession, process_registry
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession, process_registry
     registry = ProcessRegistry()
     registry._running = {"proc-live": ProcessSession(id="proc-live", command="build", owner_task_id="old",
                                                        session_key=r.runner._session_key_for_source(r.source))}
@@ -430,7 +434,7 @@ async def test_real_inventory_keeps_running_process_as_blocking_work(runtime, mo
     await retire.save(r.runner, r.source, r.state)
     await retire.advance(r.runner, r.source)
     assert (await retire.load(r.runner, r.source))["phase"] != "done"
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is not None
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is not None
     r.bot.delete_forum_topic.assert_not_awaited()
 
 
@@ -451,8 +455,8 @@ async def test_real_inventory_claim_blocks_cancellation_and_finalization(runtime
         await work.inventory(r.runner, r.source, r.state)
     await retire.advance(r.runner, r.source)
     assert (await retire.load(r.runner, r.source))["phase"] == "pending"
-    assert json.loads(r.db.get_meta(f"goal:{r.entry.session_id}"))["status"] == "active"
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is not None
+    assert json.loads(r.db.state_meta.get(f"goal:{r.entry.session_id}"))["status"] == "active"
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is not None
 
 
 @pytest.mark.asyncio
@@ -473,7 +477,7 @@ async def test_waiting_absent_topic_keeps_unsettled_work(runtime, monkeypatch, b
     await retire.advance(r.runner, r.source)
 
     assert await retire.load(r.runner, r.source) == r.state
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is not None
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is not None
     assert r.runner.session_store.peek_session_id(r.entry.session_key) == r.entry.session_id
     prepare.assert_not_awaited()
     r.adapter.send.assert_not_awaited()
@@ -523,12 +527,12 @@ async def test_waiting_closing_evidence_skips_passive_finalization(runtime, monk
 
 def test_partial_unbind_refuses_rebound_persistent_route(runtime):
     r = runtime
-    r.db.create_session("new-owner", source="telegram")
-    r.db.save_gateway_routing_entry(r.entry.session_key, json.dumps({"session_id": "new-owner"}), scope="other-scope")
-    assert not r.db.unbind_gateway_session_peer(r.entry.session_key, r.entry.session_id)
-    assert r.db.get_session(r.entry.session_id)["session_key"] == r.entry.session_key
-    assert r.db.load_gateway_routing_entry(r.entry.session_key, scope="other-scope") is not None
-    assert r.db.get_messages(r.entry.session_id)
+    seed_session(r.db, "new-owner", "telegram")
+    r.db.routing.replace_routing_entries({r.entry.session_key: json.dumps({"session_id": "new-owner"})}, routing_scope="other-scope")
+    assert not r.db.routing.unbind_session_peer(r.entry.session_key, r.entry.session_id)
+    assert r.db.sessions.get(r.entry.session_id).session_key == r.entry.session_key
+    assert r.db.routing.load_routing_entry(r.entry.session_key, routing_scope="other-scope") is not None
+    assert r.db.messages.read_transcript(r.entry.session_id)
 
 
 @pytest.mark.asyncio

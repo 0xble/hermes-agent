@@ -43,7 +43,7 @@ ALLOWED = {
         'f"   ✅ Enabled toolsets: {\', \'.join(enabled_tool',
         'f"   ❌ Disabled toolsets: {\', \'.join(disabled_to',
         'f"🛠️  Loaded {len(agent.tools)} tools: {\', \'.joi',
-        "f'💾 Prompt caching: ENABLED ({source}, {agent._c",
+        "f'💾 Prompt caching: ENABLED ({source}, {ttl} TTL",
     })),
     ('agent/agent_init.py', '_print_key_banner'): ('startup, non-quiet only: masked credential label', frozenset({
         "'⚠️  Warning: API key appears invalid or missing",

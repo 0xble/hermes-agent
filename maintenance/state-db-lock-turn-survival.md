@@ -44,7 +44,9 @@ Fork patch identity: `state-db-lock-turn-survival`.
   cleanup. Only when the writer is still held after the whole retry window does the chat get
   `gateway.busy.storage_unsaved` (nothing was saved, send it again), once per message, never
   `gateway.notify.turn_error`. A refused admission whose media cleanup hits the same held writer
-  keeps its original refusal. Contract test: `tests/gateway/test_native_admission_writer_lock.py`.
+  keeps its original refusal. The storage interface reports a held writer as `StoreContention`,
+  while the routing `SessionStore` still raises the raw SQLite lock error, and both are retried.
+  Contract test: `tests/gateway/test_native_admission_writer_lock.py`.
 - A lease release refused by a busy state.db is retried on the shared scheduler until the
   holder-qualified DELETE lands or the row no longer names this holder. A still-matching row is
   retried regardless of its expiry: expiry only makes the row reclaimable, and a late flush renews
@@ -56,7 +58,8 @@ Fork patch identity: `state-db-lock-turn-survival`.
 - Every wait behind another turn lease logs a start line and an end line with the waited seconds
   and outcome (`acquired`, `aborted`, `timed_out`, `error`). SQLite takes the holder identity (pid,
   turn, platform) from the claim itself, not a second read that could wait on the writer mutex.
-  When the store does not return an identity, the log says `unknown`. The user-facing notice says the
+  The storage interface's claim (`coordination.try_acquire_turn_lease`) returns only a boolean, so
+  its wait log says `unknown`. The user-facing notice says the
   previous turn is finishing, since the holder is usually this process's own prior turn.
 
 ## 2026-12-03 dropped messages (#6594)

@@ -16,8 +16,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from tools import file_tools as ft, process_registry as pr, terminal_tool as tt
-from tools.environments import ssh
+from tools import file_tools as ft, terminal_tool as tt
+from terminal_backends import process_registry as pr
+from terminal_backends import ssh
+from tools import process_manage_tool
 
 
 @pytest.fixture
@@ -92,6 +94,7 @@ def peers(monkeypatch, tmp_path):
     monkeypatch.setattr(ssh, "_ensure_ssh_available", lambda: None)
     process_registry = pr.ProcessRegistry()
     monkeypatch.setattr(pr, "process_registry", process_registry)
+    monkeypatch.setattr(process_manage_tool, "process_registry", process_registry)  # bound at import
     monkeypatch.setattr(pr, "_checkpoint_path", lambda _p=tmp_path / "processes.json": _p)
     monkeypatch.setattr(process_registry, "_start_ssh_poller", lambda session: None)
     yield roots, logical, offline, calls, process_registry, home
@@ -111,7 +114,7 @@ def peers(monkeypatch, tmp_path):
 
 
 def call(name, args, *, task="raw-owner", session="chat"):
-    from tools.approval_context import set_current_session_key, reset_current_session_key
+    from approval.context import set_current_session_key, reset_current_session_key
     from model_tools import handle_function_call
     token = set_current_session_key(session)
     try:
@@ -225,7 +228,7 @@ def test_file_cwd_refresh_stale_hash_and_patch_provenance(peers):
 def test_concurrent_profiles_and_raw_task_cleanup(peers, tmp_path):
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
     from tools.node_execution import current_execution
-    from tools.terminal_tool_lifecycle import cleanup_vm
+    from terminal_backends.lifecycle import cleanup_vm
     roots, path, _, _, _, home = peers
     other_home = tmp_path / "profile-b"
     other_home.mkdir()
@@ -265,7 +268,7 @@ def test_concurrent_profiles_and_raw_task_cleanup(peers, tmp_path):
 
 
 def test_denied_and_conflicting_scope_refuses_before_transport(peers):
-    from tools.terminal_scope import TerminalPolicyRefusal, set_terminal_scope, reset_terminal_scope
+    from terminal_backends.terminal_scope import TerminalPolicyRefusal, set_terminal_scope, reset_terminal_scope
     _, path, _, calls, *_ = peers
     token = set_terminal_scope(TerminalPolicyRefusal("fixture denied profile"))
     try:
@@ -296,7 +299,7 @@ def test_no_node_configuration_retains_local_public_behavior(peers, monkeypatch,
 
 
 def test_uncertain_terminal_transport_does_not_replay(peers, monkeypatch):
-    from tools.environments.base import EnvironmentConnectionError
+    from terminal_backends.environment import EnvironmentConnectionError
     roots, path, *_ = peers
     assert call("terminal", {"node": "macstudio", "command": "true"})["exit_code"] == 0
     original = ssh.SSHEnvironment._run_bash
@@ -314,7 +317,7 @@ def test_uncertain_terminal_transport_does_not_replay(peers, monkeypatch):
 
 
 def test_uncertain_background_public_handle_is_recoverable_without_replay(peers, monkeypatch):
-    from tools.environments.base import EnvironmentConnectionError
+    from terminal_backends.environment import EnvironmentConnectionError
     roots, path, *_ = peers
     assert call("terminal", {"node": "macbook", "command": "true"})["exit_code"] == 0
     original = ssh.SSHEnvironment._run_ssh
@@ -417,6 +420,7 @@ def test_background_public_dispatch_kill_and_checkpoint_recovery(peers, monkeypa
     recovered = pr.ProcessRegistry()
     monkeypatch.setattr(recovered, "_start_ssh_poller", lambda session: None)
     monkeypatch.setattr(pr, "process_registry", recovered)
+    monkeypatch.setattr(process_manage_tool, "process_registry", recovered)
     monkeypatch.setattr(recovered, "_detached_host_fate", lambda *a: pytest.fail("remote PID reached local liveness"))
     assert recovered.recover_from_checkpoint() == 1
     restored = recovered.get(handle)
@@ -441,7 +445,7 @@ def test_profiles_and_sessions_concurrently_keep_independent_state(peers):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
-    from tools.terminal_scope import set_terminal_scope, reset_terminal_scope
+    from terminal_backends.terminal_scope import set_terminal_scope, reset_terminal_scope
     roots, _, _, transports, registry, home = peers
     homes = [home.parent / f"profile-{i}" for i in range(2)]
     for profile in homes:
@@ -489,7 +493,7 @@ def test_profiles_and_sessions_concurrently_keep_independent_state(peers):
             finally:
                 reset_hermes_home_override(token)
     finally:
-        from tools.terminal_tool_lifecycle import cleanup_vm
+        from terminal_backends.lifecycle import cleanup_vm
         for profile in homes:
             token = set_hermes_home_override(profile)
             try:
