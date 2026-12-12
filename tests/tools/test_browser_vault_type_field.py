@@ -263,3 +263,31 @@ def test_fill_context_exception_is_a_fixed_refusal():
     assert "context broke" not in raw
     _no_card_values(raw)
     assert calls == []
+
+
+UNLABELED_TREE = """- textbox "Name" [e1]
+- text: Card number
+- textbox [e7]
+- text: Security code
+- textbox [e8]
+- generic: Expiration month
+- combobox [e9]
+- paragraph: Notes
+- textbox [e10]
+"""
+
+
+@pytest.mark.parametrize("field,ref", [("card_number", "e7"), ("cvc", "e8"), ("exp_month", "e9")])
+def test_unnamed_card_input_is_matched_from_its_adjacent_caption(field, ref):
+    calls = []
+    raw, _, _ = _run(field, ref, tree=UNLABELED_TREE, calls=calls)
+    assert json.loads(raw)["success"] is True
+    assert calls[0][2]["ref"] == ref
+
+
+def test_unnamed_input_after_an_unrelated_caption_stays_refused():
+    calls = []
+    raw, _, _ = _run("card_number", "e10", tree=UNLABELED_TREE, calls=calls)
+    assert json.loads(raw)["error_type"] == "ref_not_card_field" and calls == []
+    raw, _, _ = _run("cvc", "e7", tree=UNLABELED_TREE, calls=calls)
+    assert json.loads(raw)["error_type"] == "ref_not_card_field" and calls == []

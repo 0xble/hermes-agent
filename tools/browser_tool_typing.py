@@ -42,6 +42,27 @@ def _enclosing_group_label(lines: list[str], index: int, indent: int) -> str:
     return ""
 
 
+_SNAPSHOT_TEXT = re.compile(r'^(\s*)-?\s*(?:text|generic|paragraph|label|StaticText)\b(?::\s*(.+?)|\s+"([^"\n]*)")\s*:?\s*$')
+
+
+def _adjacent_label_text(lines: list[str], index: int, indent: int) -> str:
+    """Caption text sitting right before an unnamed control, as the same-level sibling.
+
+    A page whose card input has no accessible name renders as ``- textbox [eN]`` beside a
+    ``- text: Card number`` row, so the caption is the only label the snapshot carries.
+    Only the immediately preceding row counts: anything else in between is a different
+    control's context.
+    """
+    for line in reversed(lines[:index]):
+        if not line.strip():
+            continue
+        text = _SNAPSHOT_TEXT.match(line)
+        if not text or len(text[1]) != indent:
+            return ""
+        return (text[2] or text[3] or "").strip().strip('"')
+    return ""
+
+
 def _typed_card_token(ref: str, tree: str) -> str:
     from agent.vault_login_classifier import LoginControl, classify_checkout_control
 
@@ -52,10 +73,11 @@ def _typed_card_token(ref: str, tree: str) -> str:
         if not target.search(line) or not control_match:
             continue
         label = re.search(r'"([^"\n]*)"', line)
-        if label:
+        caption = label[1] if label else _adjacent_label_text(lines, index, len(control_match[1]))
+        if caption:
             role = control_match[2]
             control = LoginControl.from_dict({
-                "label": label[1],
+                "label": caption,
                 "type": role if role in ("combobox", "select") else "text",
                 "groupLabel": _enclosing_group_label(lines, index, len(control_match[1])),
             })
