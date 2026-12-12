@@ -7,6 +7,10 @@
         "default": false,
         "description": "If true, returns complete page content. If false (default), returns compact view with interactive elements only.",
         "type": "boolean"
+      },
+      "scope": {
+        "description": "Optional. Return only one subtree: a ref such as @e5, or a role such as dialog or dialog \"Payment\" (name matched as a substring). Use it to read a payment or other dialog without the whole page. Refs inside the subtree stay valid. An unmatched scope returns an error, never the whole page.",
+        "type": "string"
       }
     },
     "required": [],

@@ -399,7 +399,9 @@ def _attach_retry_note(evt: dict[str, Any]) -> None:
         return
     provisional_note = evt.get("retry_note")
     try:
-        from tools.delegation_resume import is_user_cancel_reason, retry_note, retry_status, schedule_retry
+        from tools.delegation_resume import (
+            is_user_cancel_reason, retry_note, retry_status, retry_will_run, schedule_retry,
+        )
         delegation_id = evt["delegation_id"]
         plan = schedule_retry(delegation_id)
         if plan is None:
@@ -410,6 +412,8 @@ def _attach_retry_note(evt: dict[str, Any]) -> None:
                         "delegation_id": delegation_id, "cut_reason": record["event"].get("cut_reason")}
         if note := retry_note(plan):
             evt["retry_note"] = note
+        if plan is not None:
+            evt["retry_scheduled"] = retry_will_run(plan)
         elif plan is None:
             # A user stop invalidates any already-serialized promise.  For legacy
             # CLI/TUI/scalar cuts there is no gateway retry plan, so retain the
@@ -419,6 +423,7 @@ def _attach_retry_note(evt: dict[str, Any]) -> None:
             if stopped or (record and record["event"].get("cut_reason") and
                            is_user_cancel_reason(record["event"].get("cut_reason"))):
                 evt.pop("retry_note", None)
+                evt.pop("retry_scheduled", None)
             elif provisional_note:
                 evt["retry_note"] = provisional_note
     except Exception:  # the retry classification deferred; keep the provisional delivery guidance

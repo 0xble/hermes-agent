@@ -30,6 +30,68 @@ def _extract_screenshot_path_from_text(text: str) -> Optional[str]:
     return None
 
 
+class SnapshotScopeError(ValueError):
+    """The requested snapshot scope matched nothing, or is not a ref or role selector."""
+
+
+_SCOPE_REF = re.compile(r"@?(?:ref=)?([a-z]*\d+(?:e\d+)?)")
+_SCOPE_ROLE = re.compile(r'(\w[\w-]*)(?:\s+"([^"]*)")?')
+_ROW_ROLE = re.compile(r'^\s*-?\s*(\w[\w-]*)\b(?:\s+"([^"]*)")?')
+_REF_MARK = re.compile(r"\[(?:ref=)?@?[a-z]*\d+(?:e\d+)?\]")
+
+
+def scope_snapshot(snapshot_text: str, scope: Optional[str]) -> str:
+    """Narrow an accessibility tree to one subtree so a dialog's snapshot is not the whole page.
+
+    ``scope`` is a ref (``@e5``) or a role selector (``dialog`` or ``dialog "Payment"``, name
+    matched as a case-insensitive substring). Callers redact first, so the scoped text never
+    holds anything the full snapshot would have masked. A scope that matches nothing raises
+    instead of falling back to the whole page.
+    """
+    scope = (scope or "").strip()
+    if not scope:
+        return snapshot_text
+    ref_match = _SCOPE_REF.fullmatch(scope)
+    role_match = None if ref_match else _SCOPE_ROLE.fullmatch(scope)
+    if ref_match is None and role_match is None:
+        raise SnapshotScopeError(
+            f"Unsupported scope {scope!r}: use a ref such as @e5 or a role such as dialog or "
+            'dialog "Payment".')
+    ref_pattern = (re.compile(r"\[(?:ref=)?@?" + re.escape(ref_match[1]) + r"\]")
+                   if ref_match is not None else None)
+    role_name = role_match[1].lower() if role_match is not None else ""
+    name_part = (role_match[2] or "").lower() if role_match is not None else ""
+    lines = snapshot_text.split("\n")
+    blocks: list[str] = []
+    end = -1
+    for index, line in enumerate(lines):
+        if index < end or not line.strip():
+            continue
+        if ref_pattern is not None:
+            hit = ref_pattern.search(line) is not None
+        else:
+            row = _ROW_ROLE.match(line)
+            hit = bool(row and row[1].lower() == role_name
+                       and (not name_part or name_part in (row[2] or "").lower()))
+        if not hit:
+            continue
+        base = len(line) - len(line.lstrip())
+        end = index + 1
+        while end < len(lines) and (not lines[end].strip() or len(lines[end]) - len(lines[end].lstrip()) > base):
+            end += 1
+        blocks.append("\n".join(lines[index:end]).rstrip())
+        if ref_pattern is not None:
+            break
+    if not blocks:
+        raise SnapshotScopeError(
+            f"Scope {scope!r} matched nothing in the current snapshot. Take an unscoped snapshot to see the page.")
+    return "\n".join(blocks)
+
+
+def count_refs(snapshot_text: str) -> int:
+    return len(_REF_MARK.findall(snapshot_text))
+
+
 def _store_full_snapshot(snapshot_text: str) -> Optional[str]:
     """Write a full snapshot to cache/web and return its path (None on failure — best-effort).
 

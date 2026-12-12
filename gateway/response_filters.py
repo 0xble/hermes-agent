@@ -757,7 +757,9 @@ def completion_blocker_metadata(event: Any) -> dict:
     if getattr(event, "internal", False):
         blocker = (getattr(event, "metadata", None) or {}).get("background_completion_blocker")
         if isinstance(blocker, str) and blocker:
-            return {"background_completion_blocker": blocker}
+            key = (getattr(event, "metadata", None) or {}).get("background_completion_blocker_key")
+            return {"background_completion_blocker": blocker,
+                    **({"background_completion_blocker_key": key} if isinstance(key, str) and key else {})}
     return {}
 
 
@@ -768,6 +770,12 @@ def replace_completion_silence(result: dict, display_metadata: dict | None) -> d
         return result
     text = result.get("final_response")
     if not isinstance(text, str) or text.strip() in ("", "(empty)") or is_intentional_silence_response(text):
+        key = (display_metadata or {}).get("background_completion_blocker_key")
+        if isinstance(key, str) and key:
+            from gateway.completion_failure_notice import throttled_blocker
+            blocker = throttled_blocker(blocker, key)
+            if blocker is None:  # reported already in this window: stay silent, the count rides the next one
+                return result
         return {**result, "final_response": blocker, "response_previewed": False}
     return result
 
