@@ -17,11 +17,14 @@ from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli.model_switch import ModelSwitchResult
 
 
 class _Listing(http.server.BaseHTTPRequestHandler):
+    ids = ("m-good", "m-other")
+
     def do_GET(self):
-        body = json.dumps({"data": [{"id": "m-good"}, {"id": "m-other"}]}).encode()
+        body = json.dumps({"data": [{"id": i} for i in self.ids]}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -34,6 +37,17 @@ class _Listing(http.server.BaseHTTPRequestHandler):
 @pytest.fixture
 def listing_port():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Listing)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server.server_address[1]
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.fixture
+def profile_port():
+    """A second endpoint, serving only what the ``other`` profile's provider lists."""
+    handler = type("_ProfileListing", (_Listing,), {"ids": ("p-only",)})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield server.server_address[1]
     server.shutdown()
@@ -249,9 +263,10 @@ def test_sweep_does_not_flag_an_unreachable_listing(board, conn, notices):
 def test_dispatch_sweeps_at_most_once_per_interval(conn, monkeypatch):
     from hermes_cli import kanban_pin_check as kpc
 
-    calls = []
-    monkeypatch.setattr(kpc, "sweep", lambda c, **kw: calls.append(1) or kpc.SweepReport())
+    calls, ran = [], threading.Event()
+    monkeypatch.setattr(kpc, "sweep", lambda c, **kw: calls.append(1) or ran.set() or kpc.SweepReport())
     kbd.dispatch_once(conn)
+    assert ran.wait(5)
     kbd.dispatch_once(conn)
     assert calls == [1]
 
@@ -262,3 +277,152 @@ def test_cli_pin_check_prints_the_stale_cards_as_json(conn, capsys):
     assert _kanban(["pin-check", "--json"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["checked"] == 1 and [p["task_id"] for p in out["stale"]] == [tid]
+
+
+# ── review rework: what a worker launch would really hit ────────────────────────────────────────
+
+def _provider_says(monkeypatch, **fields):
+    from hermes_cli import model_switch
+    monkeypatch.setattr(model_switch, "switch_model", lambda *a, **k: ModelSwitchResult(**fields))
+
+
+def test_a_definitive_catalog_rejection_is_refused_and_swept(conn, monkeypatch):
+    from hermes_cli import kanban_pin_check as kpc
+
+    _provider_says(monkeypatch, success=False, rejected=True, new_model="gpt-5.5-ghost", target_provider="openai",
+                   error_message="Model `gpt-5.5-ghost` was not found in this provider's model listing.")
+    tid = kb.create_task(conn, title="pin", assignee="a")
+    with pytest.raises(ValueError, match="openai"):
+        kb.set_model_override(conn, tid, "gpt-5.5-ghost", provider="openai", reason="why")
+    _force_pin(conn, tid, "gpt-5.5-ghost", "openai")
+    assert [p.task_id for p in kpc.sweep(conn, post=False).stale] == [tid]
+
+
+def test_a_check_that_could_not_reach_the_provider_stays_a_warning(conn, monkeypatch):
+    _provider_says(monkeypatch, success=False, new_model="m", target_provider="openai",
+                   error_message="Could not validate `m`: connection refused")
+    tid = kb.create_task(conn, title="pin", assignee="a")
+    assert kb.set_model_override(conn, tid, "m", provider="openai", reason="why")
+    assert _events(conn, tid, "model_override_set")[-1]["warning"]
+
+
+def test_an_unknown_custom_provider_is_refused(conn):
+    tid = kb.create_task(conn, title="pin", assignee="a")
+    with pytest.raises(ValueError, match="custom:ghost"):
+        kb.set_model_override(conn, tid, "m-good", provider="custom:ghost", reason="why")
+
+
+def test_the_pin_is_checked_against_the_assignees_profile_not_the_callers(board, conn, profile_port):
+    other = board / "profiles" / "other"
+    other.mkdir(parents=True)
+    _write_config(other, profile_port)
+    tid = kb.create_task(conn, title="pin", assignee="other")
+    assert kb.set_model_override(conn, tid, "p-only", provider="fake", reason="why")
+    assert "warning" not in _events(conn, tid, "model_override_set")[-1]
+    with pytest.raises(ValueError, match="p-only"):  # what that profile serves, not the caller's m-good
+        kb.set_model_override(conn, tid, "m-good", provider="fake", reason="why")
+
+
+def test_the_sweep_checks_each_assignees_profile(board, conn, profile_port):
+    from hermes_cli import kanban_pin_check as kpc
+
+    other = board / "profiles" / "other"
+    other.mkdir(parents=True)
+    _write_config(other, profile_port)
+    mine = kb.create_task(conn, title="mine", assignee="a", model_override="m-good", provider_override="fake")
+    theirs = kb.create_task(conn, title="theirs", assignee="other")
+    _force_pin(conn, theirs, "m-good", "fake")
+    assert [p.task_id for p in kpc.sweep(conn, post=False).stale] == [theirs]
+    assert mine
+
+
+def test_a_removed_alias_pin_is_stale_and_a_defined_one_is_not(board, conn):
+    from hermes_cli import kanban_pin_check as kpc
+
+    gone = kb.create_task(conn, title="gone", assignee="a")
+    kept = kb.create_task(conn, title="kept", assignee="a")
+    _force_pin(conn, gone, "@gone")
+    _force_pin(conn, kept, "@opus")
+    (board / "config.yaml").write_text(
+        (board / "config.yaml").read_text()
+        + "model_aliases:\n  opus:\n    model: m-good\n    provider: fake\n")
+    report = kpc.sweep(conn, post=False)
+    assert [p.task_id for p in report.stale] == [gone]
+    assert "gone" in report.stale[0].detail
+
+
+def _sender(tmp_path, exit_code: int = 0):
+    tmp_path.mkdir(exist_ok=True)
+    log = tmp_path / "sent.jsonl"
+    script = tmp_path / "send.py"
+    script.write_text("import json, sys\n"
+                      f"open({str(log)!r}, 'a').write(json.dumps(sys.stdin.read()) + '\\n')\n"
+                      f"sys.exit({exit_code})\n")
+    return f"{sys.executable} {script}", lambda: log.read_text().splitlines() if log.exists() else []
+
+
+def _set_notify(board, command: str) -> None:
+    cfg = (board / "config.yaml").read_text().split("kanban:")[0]
+    (board / "config.yaml").write_text(cfg + f"kanban:\n  pin_check:\n    notify_command: '{command}'\n")
+
+
+def test_the_owner_notice_is_sent_once_a_sender_exists_and_retried_after_a_failure(board, conn, tmp_path):
+    from hermes_cli import kanban_pin_check as kpc
+
+    tid = kb.create_task(conn, title="stale", assignee="a")
+    _force_pin(conn, tid, "gpt-5.3-codex", "fake")
+    kpc.sweep(conn)  # no sender configured yet
+    assert len(kb.list_comments(conn, tid)) == 1
+
+    failing, failed_log = _sender(tmp_path, exit_code=1)
+    _set_notify(board, failing)
+    kpc.sweep(conn)
+    assert len(failed_log()) == 1  # attempted, failed
+    working, ok_log = _sender(tmp_path / "ok")
+    _set_notify(board, working)
+    kpc.sweep(conn)
+    kpc.sweep(conn)
+    assert len(ok_log()) == 1  # retried once, then settled
+    assert len(kb.list_comments(conn, tid)) == 1
+
+
+def test_dispatch_does_not_wait_for_the_sweep(conn, monkeypatch):
+    import time
+    from hermes_cli import kanban_pin_check as kpc
+
+    release = threading.Event()
+    started = threading.Event()
+    monkeypatch.setattr(kpc, "sweep", lambda c, **kw: (started.set(), release.wait(10)) and kpc.SweepReport())
+    began = time.monotonic()
+    kbd.dispatch_once(conn)
+    assert time.monotonic() - began < 2
+    assert started.wait(5)
+    release.set()
+
+
+def test_a_create_retry_returns_the_existing_card_even_if_the_pin_since_went_stale(conn):
+    tid = kb.create_task(conn, title="pinned", assignee="a", model_override="m-good",
+                         provider_override="fake", idempotency_key="k")
+    _force_pin(conn, tid, "gpt-5.3-codex", "fake")
+    again = kb.create_task(conn, title="pinned", assignee="a", model_override="gpt-5.3-codex",
+                           provider_override="fake", idempotency_key="k")
+    assert again == tid
+
+
+@pytest.mark.parametrize("verdict, rejected", [
+    ({"accepted": False, "persist": False, "recognized": False, "message": "not in the catalog"}, True),
+    (RuntimeError("connection refused"), False),
+])
+def test_switch_flags_only_a_provider_refusal_as_rejected(monkeypatch, verdict, rejected):
+    from hermes_cli import model_switch, models_validate
+
+    def validate(*args, **kwargs):
+        if isinstance(verdict, Exception):
+            raise verdict
+        return verdict
+
+    monkeypatch.setattr(models_validate, "validate_requested_model", validate)
+    result = model_switch.switch_model("ghost", "fake", "m-good", "http://127.0.0.1:9/v1",
+                                       explicit_provider="fake",
+                                       user_providers={"fake": {"base_url": "http://127.0.0.1:9/v1"}})
+    assert not result.success and result.rejected is rejected

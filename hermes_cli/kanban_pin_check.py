@@ -5,20 +5,25 @@ A pin the provider cannot resolve used to surface only at spawn, as a worker exi
 launch uses, so ``set-model`` / ``create`` can refuse such a pin up front and :func:`sweep` can
 find the ones that went stale afterwards (the provider dropped the model, a config moved).
 
+A pin resolves under the assigned profile's config, secrets and catalog, as the worker launch does.
 Resolution is bounded: a listing that cannot be read in time or at all is ``unverified``, which
-callers accept with a recorded warning instead of refusing or hanging.
+callers accept with a recorded warning instead of refusing or hanging. The sweep runs on its own
+thread, so a slow provider never delays dispatch.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
 import shlex
 import sqlite3
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal, Mapping, Optional
 
 from agent.memory_provider import spawn_context_thread
@@ -27,7 +32,6 @@ logger = logging.getLogger(__name__)
 
 PIN_CHECK_TIMEOUT_SECONDS = 10.0
 DEFAULT_INTERVAL_SECONDS = 3600
-SWEEP_BUDGET_SECONDS = 60.0
 AUTHOR = "pin-check"
 _LISTED_MODELS = 12
 
@@ -44,7 +48,7 @@ class Resolution:
     def refusal(self, model: str) -> str:
         served = ", ".join(self.serves[:_LISTED_MODELS]) or "no listed models"
         return (f"provider {self.provider or '(default)'} does not resolve model {model}"
-                f" (it serves: {served}). {self.detail}".strip())
+                f" (it serves: {served}). {self.detail}").strip()
 
 
 @dataclass(frozen=True)
@@ -106,7 +110,7 @@ def _switch(model: str, provider: str, config: Mapping[str, Any]) -> Resolution:
     from hermes_cli.providers import resolve_provider_full
 
     users, customs = config.get("providers"), config.get("custom_providers")
-    if provider and not provider.startswith("custom") and resolve_provider_full(provider, users, customs) is None:
+    if provider and provider.lower() != "custom" and resolve_provider_full(provider, users, customs) is None:
         return Resolution("unresolved", provider, "It is not a configured provider.")
     base = resolve_default_route(config)
     result = model_switch.switch_model(
@@ -115,6 +119,8 @@ def _switch(model: str, provider: str, config: Mapping[str, Any]) -> Resolution:
     target = provider or result.target_provider or base.provider
     if result.listing_miss:
         return Resolution("unresolved", target, "", _listing(result))
+    if result.rejected:  # the provider's own catalog or listing refused it, not a failed check
+        return Resolution("unresolved", target, (result.error_message or "").strip(), _listing(result))
     note = (result.error_message or result.warning_message or "").strip()
     if result.success and not note:
         return Resolution("ok", target)
@@ -128,19 +134,52 @@ def _switch(model: str, provider: str, config: Mapping[str, Any]) -> Resolution:
     return Resolution("unverified", target, note)
 
 
-def resolve_pin(model: str, provider: Optional[str] = None, *,
-                config: Mapping[str, Any] | None = None) -> Resolution:
-    """Resolve ``model`` on ``provider`` (default: the profile's) the way a worker launch does."""
-    if model.startswith("@"):  # an alias: card_model_alias already vetted it, spawn expands it
-        return Resolution("ok", provider or "")
-    if config is None:
-        from hermes_cli.config import load_config_readonly
-        config = load_config_readonly() or {}
+def _profile_home(assignee: Optional[str]) -> Optional[str]:
+    """The assignee's profile home, as the dispatch builds the worker's; None when it has none."""
+    if not assignee:
+        return None
+    from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+
+    try:
+        return resolve_profile_env(normalize_profile_name(assignee))
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+@contextlib.contextmanager
+def _profile_scope(home: Optional[str]):
+    if not home:
+        yield
+        return
+    from agent.runtime_scope import bind_profile_scope
+
+    with bind_profile_scope(home, hydrate_secrets=False):
+        yield
+
+
+def _alias_resolution(model: str, config: Mapping[str, Any]) -> Resolution:
+    """A card pinned to ``@alias`` runs the alias's live route, or blocks when the config dropped it."""
+    from hermes_cli.model_alias_runtime import alias_names, unknown_alias_message
+
+    names = alias_names(config)
+    if model[1:].lower() in names:
+        return Resolution("ok")
+    return Resolution("unresolved", "", unknown_alias_message(model, names))
+
+
+def resolve_pin(model: str, provider: Optional[str] = None, *, assignee: Optional[str] = None) -> Resolution:
+    """Resolve ``model`` on ``provider`` the way the worker launch for ``assignee`` does, under that
+    profile's home, config and secrets (default: the caller's own)."""
     out: list[Resolution] = []
 
     def run() -> None:
+        from hermes_cli.config import load_config_readonly
+
         try:
-            out.append(_switch(model, (provider or "").strip(), config))
+            with _profile_scope(_profile_home(assignee)):
+                config = load_config_readonly() or {}
+                out.append(_alias_resolution(model, config) if model.startswith("@")
+                           else _switch(model, (provider or "").strip(), config))
         except Exception as exc:  # a check that cannot run is unverified, never a refusal
             logger.warning("kanban pin check: %s on %s failed", model, provider or "(default)", exc_info=True)
             out.append(Resolution("unverified", provider or "", f"Could not check: {exc}"))
@@ -160,14 +199,14 @@ def _comment_body(pin: StalePin) -> str:
     served = ", ".join(pin.serves[:_LISTED_MODELS]) or "no listed models"
     return (f"Stale model pin: {pin.model} no longer resolves on provider {pin.provider}. "
             f"It serves: {served}. {pin.detail}".strip() + "\n\n"
-            f"The worker will exit terminal_provider at spawn. Clear or change it: "
+            f"A worker launched with this pin will likely fail with terminal_provider. Clear or change it: "
             f"hermes kanban set-model {pin.task_id} none")
 
 
 def _notify(command: str, pin: StalePin) -> bool:
     key = hashlib.sha1(f"{pin.model}|{pin.provider}".encode()).hexdigest()[:8]
-    body = (f"🧷 Stale model pin\n{pin.task_id} pins {pin.model} on {pin.provider}, which no longer "
-            f"resolves. The card has a comment with what the provider serves.\n---\n{pin.title[:200]}\n")
+    body = (f"🧷 Stale model pin\n{pin.task_id} pins {pin.model[:80]} on {pin.provider[:60]}, which no "
+            f"longer resolves. The card has a comment with what the provider serves.\n")
     try:
         argv = shlex.split(command) + ["--key", f"kanban-stale-pin-{pin.task_id}-{key}"]
         return subprocess.run(argv, input=body.encode(), capture_output=True, timeout=15,
@@ -177,10 +216,11 @@ def _notify(command: str, pin: StalePin) -> bool:
         return False
 
 
-def _already_reported(conn: sqlite3.Connection, pin: StalePin) -> bool:
+def _recorded(conn: sqlite3.Connection, pin: StalePin, kind: str) -> bool:
+    """Whether the latest ``kind`` event on the card names this very pin."""
     row = conn.execute(
-        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'pin_stale' ORDER BY id DESC LIMIT 1",
-        (pin.task_id,)).fetchone()
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+        (pin.task_id, kind)).fetchone()
     try:
         prior = json.loads(row["payload"] or "{}") if row else {}
     except ValueError:
@@ -188,29 +228,39 @@ def _already_reported(conn: sqlite3.Connection, pin: StalePin) -> bool:
     return prior.get("model") == pin.model and prior.get("provider") == pin.provider
 
 
-def sweep(conn: sqlite3.Connection, *, post: bool = True,
-          config: Mapping[str, Any] | None = None) -> SweepReport:
-    """Check every open pinned card; with ``post``, report each newly stale pin once (card comment +
-    1 notice). Without it the sweep only reads."""
+def _report(conn: sqlite3.Connection, pin: StalePin, command: str) -> None:
+    """The card comment once per pin (comment and its marker commit together), then the owner notice
+    until one is delivered: a notice that failed, or had no sender yet, is retried by the next sweep."""
     from hermes_cli import kanban_db as kb
 
+    marker = {"model": pin.model, "provider": pin.provider}
+    if not _recorded(conn, pin, "pin_stale"):
+        with kb.write_txn(conn):
+            kb.add_comment(conn, pin.task_id, AUTHOR, _comment_body(pin))
+            kb._append_event(conn, pin.task_id, "pin_stale",
+                             {**marker, "serves": list(pin.serves[:_LISTED_MODELS])})
+    if command and not _recorded(conn, pin, "pin_notified") and _notify(command, pin):
+        with kb.write_txn(conn):
+            kb._append_event(conn, pin.task_id, "pin_notified", marker)
+
+
+def sweep(conn: sqlite3.Connection, *, post: bool = True,
+          config: Mapping[str, Any] | None = None) -> SweepReport:
+    """Check every open pinned card under its assignee's profile; with ``post``, report each stale
+    pin once (card comment + 1 owner notice). Without it the sweep only reads."""
     if config is None:
         from hermes_cli.config import load_config_readonly
         config = load_config_readonly() or {}
     command = settings(config)["notify_command"]
     rows = conn.execute(
-        "SELECT id, title, model_override, provider_override FROM tasks "
+        "SELECT id, title, assignee, model_override, provider_override FROM tasks "
         "WHERE model_override IS NOT NULL AND status NOT IN ('done', 'archived') ORDER BY created_at").fetchall()
     report, seen = SweepReport(), {}
-    started = time.monotonic()
     for row in rows:
         report.checked += 1
-        key = (row["model_override"], row["provider_override"] or "")
+        key = (row["model_override"], row["provider_override"] or "", row["assignee"] or "")
         if key not in seen:
-            if time.monotonic() - started > SWEEP_BUDGET_SECONDS:
-                seen[key] = Resolution("unverified", key[1], "The sweep ran out of time.")
-            else:
-                seen[key] = resolve_pin(key[0], key[1] or None, config=config)
+            seen[key] = resolve_pin(key[0], key[1] or None, assignee=key[2] or None)
         res = seen[key]
         if res.status == "unverified":
             report.unverified += 1
@@ -218,35 +268,45 @@ def sweep(conn: sqlite3.Connection, *, post: bool = True,
             continue
         pin = StalePin(row["id"], row["title"] or "", key[0], res.provider or key[1], res.detail, res.serves)
         report.stale.append(pin)
-        if not post or _already_reported(conn, pin):
-            continue
-        kb.add_comment(conn, pin.task_id, AUTHOR, _comment_body(pin))
-        with kb.write_txn(conn):
-            kb._append_event(conn, pin.task_id, "pin_stale",
-                             {"model": pin.model, "provider": pin.provider, "serves": list(pin.serves[:_LISTED_MODELS])})
-        if command:
-            _notify(command, pin)
+        if post:
+            _report(conn, pin, command)
     return report
 
 
 _last_sweep: dict[str, float] = {}
+_running: set[str] = set()
+_lock = threading.Lock()
 
 
-def maybe_sweep(conn: sqlite3.Connection) -> Optional[SweepReport]:
-    """Dispatch hook: :func:`sweep` at most once per ``kanban.pin_check.interval_seconds`` per board."""
+def _sweep_on_own_connection(db: str) -> None:
+    from hermes_cli import kanban_db_connect as kbc
+
+    try:
+        with kbc.connect_closing(Path(db)) as conn:
+            sweep(conn)
+    except Exception:  # health: allow BLE001 -- a sweep is advisory and must never break dispatch
+        logger.warning("kanban pin check sweep failed", exc_info=True)
+    finally:
+        with _lock:
+            _running.discard(db)
+
+
+def maybe_sweep(conn: sqlite3.Connection) -> None:
+    """Dispatch hook: start :func:`sweep` on its own thread and connection, at most once per
+    ``kanban.pin_check.interval_seconds`` per board and never overlapping itself. The caller does not
+    wait: provider checks and the owner notice run off the dispatch path."""
     from hermes_cli.config import load_config_readonly
 
-    config = load_config_readonly() or {}
-    cfg = settings(config)
+    cfg = settings(load_config_readonly() or {})
     if not cfg["enabled"]:
-        return None
+        return
     db = next((r["file"] for r in conn.execute("PRAGMA database_list") if r["name"] == "main"), "")
+    if not db:
+        return
     now = time.monotonic()
-    if now - _last_sweep.get(db, -1e12) < cfg["interval_seconds"]:
-        return None
-    _last_sweep[db] = now
-    try:
-        return sweep(conn, config=config)
-    except (sqlite3.Error, OSError, ValueError):
-        logger.warning("kanban pin check sweep failed", exc_info=True)
-        return None
+    with _lock:
+        if db in _running or now - _last_sweep.get(db, -1e12) < cfg["interval_seconds"]:
+            return
+        _last_sweep[db] = now
+        _running.add(db)
+    spawn_context_thread(_sweep_on_own_connection, name="kanban-pin-sweep", args=(db,)).start()

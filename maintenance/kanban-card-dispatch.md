@@ -116,13 +116,16 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
   separate efforts. Keep the fork behavior until both are covered upstream.
   Regression: `tests/hermes_cli/test_kanban_completion_contract_fix.py`.
 - A model pin the provider cannot resolve is refused at set time (`set-model`, `kanban_create`,
-  dashboard create) with the provider and what it serves, by running the worker launch's own
-  `switch_model` pipeline. A listing that cannot be read, or a check past 10 s, accepts the pin with
-  a `warning` recorded on the event. A dispatch-time sweep, at most once per
-  `kanban.pin_check.interval_seconds` (default 3600), finds open cards whose pin went stale and posts
-  one comment on the card and one `kanban.pin_check.notify_command` notice per pin. A card gave up
-  after a `gpt-5.3-codex` pin on `codex` and sat blocked about 5.5 hours (Kanban card `t_072d830f`,
-  2026-12-07; Kanban card `t_c783c788`). Regression: `tests/hermes_cli/kanban_db/test_pin_check.py`.
+  dashboard create and patch) with the provider and what it serves, by running the worker launch's
+  own `switch_model` pipeline under the assignee's profile. Only a definitive refusal counts: a
+  catalog or listing miss, an unconfigured provider, or an `@alias` the config no longer defines. A
+  listing that cannot be read, or a check past 10 s, accepts the pin with a `warning` recorded on
+  the event. A dispatch-time sweep, at most once per `kanban.pin_check.interval_seconds` (default
+  3600) on its own thread, finds open cards whose pin went stale and posts one comment on the card
+  and one `kanban.pin_check.notify_command` notice per pin, retrying the notice until it is
+  delivered. A card gave up after a `gpt-5.3-codex` pin on `codex` and sat blocked about 5.5 hours
+  (Kanban card `t_072d830f`, 2026-12-07; Kanban card `t_c783c788`). Regression:
+  `tests/hermes_cli/kanban_db/test_pin_check.py`.
 
 ## Scope and retirement
 
