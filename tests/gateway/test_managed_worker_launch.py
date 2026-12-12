@@ -13,6 +13,7 @@ import time
 import pytest
 
 from tests.gateway.fixtures.local_recovery_probe import daemon, rpc, websocket
+from tests.fixtures.child_env import hermes_child_env
 from tests.process_scan import children_matching
 from tests.waiting import async_wait_until, process_alive
 
@@ -31,7 +32,6 @@ def test_background_pid_probe_tolerates_reap(monkeypatch, error_name):
     monkeypatch.setattr(psutil.Process, 'status', reaped)
     assert process_alive(os.getpid()) is False
     assert status == [os.getpid()]
-from tests.fixtures.child_env import hermes_child_env
 
 
 class Model(BaseHTTPRequestHandler):

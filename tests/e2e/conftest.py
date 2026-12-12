@@ -308,7 +308,7 @@ async def send_and_capture(adapter, text: str, platform: Platform, **event_kwarg
     await adapter.handle_message(event)
     task = adapter._session_tasks.get(adapter._event_session_key(event))
     if task is not None:
-        await task
+        await asyncio.wait_for(task, timeout=15.0)
     return adapter.send
 
 

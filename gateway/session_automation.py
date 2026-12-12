@@ -871,6 +871,7 @@ def restore_local_automation(authority, ref, row):
     event = MessageEvent(text=row['payload']['text'], source=live.source, internal=True,
         reply_expected=descriptor.get('reply_expected'),
         inherit_channel_pin=descriptor.get('inherit_channel_pin', False),
+        allow_gateway_control=False,  # a producer's text, as restore_native's automation branch
         message_id=descriptor['identity'], metadata={'gateway_session_key': live.route,
             'gateway_session_id': entry.session_id})
     if descriptor.get('reaction_session_id') is not None:
@@ -974,7 +975,8 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
         return authority._admitted(ref, event, row)
 
     return await tracked_write(authority, None, then=admitted, ordered=True, prepare=prepare,
-        after=lambda receipt: authority._schedule_admitted(prepared['ref'], receipt))
+        after=lambda receipt: authority._schedule_admitted(prepared['ref'], receipt),
+        refused=lambda exc: authority._wake_full_fifo(prepared['ref'], exc) if 'ref' in prepared else None)
 
 
 _ROUTE_WAKE_PRODUCERS = frozenset({'kanban-wake', 'loop-tick'})

@@ -48,7 +48,6 @@ TOOL_CALL_UIDS = "_tool_call_uids"
 TOOL_CALL_UID = "_tool_call_uid"
 # Original durable content retained on a timestamp-rendered gateway replay view. The model sees the
 # rendered copy, while a lease-less compaction must write the stored text back to state.db.
-REPLAY_PERSISTED_CONTENT = "_replay_persisted_content"
 PERSISTENCE_ONLY_MESSAGE_FIELDS = frozenset(
     # Membership is the real contract, NOT the leading underscore: the chat-completions transport happens
     # to sweep underscore keys, but turn_context.py pops this set from every outgoing copy and a strict
@@ -207,7 +206,8 @@ def without_persistence_fields(msg: Mapping[str, Any]) -> Mapping[str, Any]:
 def stamp_message_uid(msg: MutableMapping[str, Any]) -> str:
     """The dict's ``message_uid``, minting one (``mint_uid``) when it carries none.
 
-    Minted ONCE per logical message, at its first insert, and stamped on the caller's dict so every later
+    Minted ONCE per logical message, at its first insert or earlier when a caller hands the dict out before
+    its row exists (the turn's incoming user message), and stamped on the caller's dict so every later
     insert of that dict (compaction generation, rotation handoff, replace) writes the same uid. Never
     derived from content, timestamp or tool-call ids: two distinct messages may share all three.
     """

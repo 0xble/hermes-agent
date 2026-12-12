@@ -91,16 +91,9 @@ def append_redirect_correction(agent: Any, messages: list[dict], text: str, chec
         report_steer_delivered(agent, steer_text)
 
 
-def append_continuation_notice(agent: Any, messages: list[dict], steer_text: str | None = None) -> bool:
-    """Drain only after a complete tool batch, at the pre-request boundary.
-
-    A separate row preserves every result byte, including JSON and multimodal
-    parts. Combining an optional steer in this NEW row avoids a later
-    consecutive-user repair rewriting an already flushed notice or steer.
-    Generated compression scaffolding may follow the batch, but human intent
-    still owns its next request. False leaves controls queued for the caller.
-    """
-    if not messages:
+def can_append_continuation_notice(messages: list[dict]) -> bool:
+    """Check the continuation boundary before draining any ticket or host notice."""
+    if not messages or not isinstance(messages[-1], dict):
         return False
     tail_role = messages[-1].get("role")
     if tail_role != "tool":
@@ -114,6 +107,21 @@ def append_continuation_notice(agent: Any, messages: list[dict], steer_text: str
         restatement = isinstance(metadata, dict) and metadata.get(INFLIGHT_TASK_RESTATEMENT) is True
         if tail_role != "user" or (not restatement and user_originated_turn_view(messages[-1]) is not None):
             return False
+    return True
+
+
+def append_continuation_notice(agent: Any, messages: list[dict], steer_text: str | None = None) -> bool:
+    """Drain only after a complete tool batch, at the pre-request boundary.
+
+    A separate row preserves every result byte, including JSON and multimodal
+    parts. Combining an optional steer in this NEW row avoids a later
+    consecutive-user repair rewriting an already flushed notice or steer.
+    Generated compression scaffolding may follow the batch, but human intent
+    still owns its next request. False leaves controls queued for the caller.
+    """
+    if not can_append_continuation_notice(messages):
+        return False
+    tail_role = messages[-1].get("role")
     from agent.prompt_builder import steer_user_row
 
     row = steer_user_row(steer_text) if steer_text else {

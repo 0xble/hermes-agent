@@ -216,8 +216,8 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
         override = self._session_model_override(skey) if skey else None
         state = self._peek_session_state(skey) if skey else None
         star = self._peek_session_state("*")
-        last_model = ((state.conversation.last_resolved_model if state else "")
-                      or (star.conversation.last_resolved_model if star else ""))
+        last_model = ((getattr(state.conversation, "last_resolved_model", "") if state else "")
+                      or (getattr(star.conversation, "last_resolved_model", "") if star else ""))
         epoch = self._session_model_override_epoch(skey) if skey else 0
         return dict(override) if override is not None else None, last_model, epoch
 
@@ -1652,7 +1652,8 @@ class GatewayTurnMixin(GatewayTurnExecutionMixin, GatewayAttendedMixin, GatewayL
         progress_task = spawn(turn_runner.send_progress_messages()) if disp.needs_progress_queue else None
         log_task = spawn(self._run_agent_write_tool_log(disp.log_queue)) if disp.log_mode_enabled else None
         # The stream consumer is created inside run_sync; this task polls for it.
-        stream_task = spawn(self._run_agent_stream_consumer_task(turn_ctx.stream_consumer_holder))
+        from gateway.run_turn_runner import run_turn_stream_consumer
+        stream_task = spawn(run_turn_stream_consumer(turn_ctx.stream_consumer_holder, turn_ctx.session_id))
         tracking_task = spawn(self._run_agent_track_agent(turn_ctx))
         _interrupt_detected = asyncio.Event()  # shared with backup check
         interrupt_monitor = spawn(self._run_agent_monitor_for_interrupt(turn_ctx, _interrupt_detected))

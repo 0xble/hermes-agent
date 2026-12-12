@@ -114,23 +114,14 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
     # A run that removed its own record has nothing left to mark; the delivery above is its result.
     marked = scheduler.self_removal_delivery_allowed(job["id"]) or scheduler.mark_job_run(
         job["id"], d.success, d.error, **mark_kwargs)
-    if fire_owner is not None and not marked:
+    delivery_outcome = scheduler._run_delivery_outcome(d)
+    # A lost claim cannot recall a message already sent or durably queued.
+    if fire_owner is not None and not marked and not (
+            d.delivery_attempted and delivery_outcome in ("delivered", "queued")):
         scheduler.finish_execution(
             execution_id, success=False,
             error="Fire claim ownership lost before terminal completion.")
         return True
-    delivery_outcome = _classify_delivery_outcome(
-        delivery_error=d.delivery_error,
-        delivery_queued=job.get("last_delivery_queued"),
-        notification_suppressed=bool(job.get("_notification_all_targets_suppressed")),
-        should_deliver=d.should_deliver,
-        unresolved_origin=d.unresolved_origin,
-        # Read the lane the notice was actually routed through (failure_deliver on failure).
-        normalized_deliver=scheduler._normalize_deliver_value(
-            scheduler._delivery_lane_value(job, for_failure=not d.success)),
-        incident_acked=d.incident_acked,
-        success=d.success,
-    )
     from cron.delivery_outcome import record_delivery_result, settle_quietly, settled_outcome
     if d.delivery_error or delivery_outcome == "delivered":
         # Only the direct send path sets delivery_error here; queued sends report from the drain.
@@ -148,9 +139,15 @@ def finish_completed_run(d, fire_owner: Optional[str], execution_id: str, *, rec
         scheduler._mark_incident_alerted(d.failure_incident_id)
     from functools import partial
     from cron.executions import FIRER_FINISHED_STATES, get_execution, recover_receipted_execution
-    finish = partial(recover_receipted_execution, job_id=job['id']) if recovered else scheduler.finish_execution
-    finished = finish(
-        execution_id, success=d.success, error=d.error, delivery_outcome=delivery_outcome)
+    if not recovered and d.result_committed:
+        # The hard-wall worker already won the terminal write. Settle only its delivery.
+        scheduler._record_committed_delivery_outcome(execution_id, delivery_outcome)
+        finished = None
+    else:
+        finish = partial(recover_receipted_execution, job_id=job['id']) if recovered else scheduler.finish_execution
+        extra = {"output": d.completion_note} if not recovered and d.completion_note else {}
+        finished = finish(
+            execution_id, success=d.success, error=d.error, delivery_outcome=delivery_outcome, **extra)
     if recovered and finished is None:
         current = get_execution(execution_id)
         # A live foreign firer still owns this row. Keep its only recovery link until settlement.

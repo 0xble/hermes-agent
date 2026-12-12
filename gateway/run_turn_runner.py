@@ -38,6 +38,7 @@ from gateway.run_turn_runner_receipts import _persisted_turn
 from gateway.turn_context import TurnContext, silence_retry_prompt
 from hermes_cli.config import cfg_get
 from hermes_cli.plugins_dispatch import stream_held
+from terminal_backends.terminal_scope import bind_terminal_task
 from utils import is_truthy_value
 from gateway.run_turn_progress import GatewayTurnProgressMixin, _viewer_status_kind, local_viewer_turn
 from gateway.session_execution import GatewaySessionAgentMixin
@@ -48,6 +49,17 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
+
+
+async def run_turn_stream_consumer(stream_consumer_holder: list, task_id: str | None) -> None:
+    """Wait up to 10s for run_sync's consumer; bind the task ID in the stream's separate context."""
+    for _ in range(200):
+        if (consumer := stream_consumer_holder[0]) is not None:
+            with bind_terminal_task(task_id):
+                await consumer.run()
+            return
+        await asyncio.sleep(0.05)
+
 
 # Consecutive turns a session's persisted transcript may lag its live cached history before
 # _load_turn_history escalates the lag line from WARNING to ERROR (#114266: 11 days of WARNING).
@@ -1748,11 +1760,6 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         from gateway.run import _current_max_iterations, _reload_runtime_env_preserving_config_authority
         ctx = self._ctx
         runner = self._runner
-        from gateway.session_policy import policy_for_source
-        policy = policy_for_source(runner, ctx.source)
-        if policy and policy.yolo and ctx.session_key:
-            from approval.yolo import apply_launch_yolo
-            apply_launch_yolo(ctx.session_key)
         # Platform.LOCAL ("local") maps to the "cli" hint key the agent understands.
         # session_key is propagated via contextvars in _set_session_env() (_SESSION_KEY) and via
         # set_current_session_key() (_approval_session_key) below — both concurrency-safe and inherited by
@@ -1801,28 +1808,30 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                 pending_fallback_notice = getattr(runner, "_pre_agent_fallback_notice", None)
                 runner._pre_agent_fallback_notice = None
             from agent.primary_auth_fallback import (
-                RUNTIME_KEY,
-                failure_for_route,
-                route_snapshot,
+                RUNTIME_KEY, failure_for_route, fallback_for_route, route_snapshot, take_pending_fallback,
                 take_pending_primary_auth_failure,
             )
+            local_notice, primary_route = take_pending_fallback()
+            pending_fallback = local_notice or pending_fallback_notice, primary_route
             pending_primary_auth = take_pending_primary_auth_failure()
             # Resolution may occur in a worker thread, where the context-local notice is
             # unavailable. Preserve the runtime marker carried by that resolution as the
             # same one-turn primary failure before removing it from AIAgent kwargs.
             if pending_primary_auth is None:
                 pending_primary_auth = runtime_kwargs.get(RUNTIME_KEY)
-            resolved_route = route_snapshot(runtime_kwargs)
+            resolved_model, resolved_route = model, route_snapshot(runtime_kwargs)
             # The marker is gateway bookkeeping, not an AIAgent constructor option. Keep the
             # pending failure separately and strip it before shaping the route runtime.
             runtime_kwargs.pop(RUNTIME_KEY, None)
             from gateway.session_api_turn import prepare_api_runtime
             model, runtime_kwargs = prepare_api_runtime(model, runtime_kwargs)
             # The classic CLI's `/model --once` / `/moa`: this admission only, nothing persisted.
-            from gateway.session_cli_turn import one_turn_route
+            from gateway.session_cli_turn import one_turn_route, turn_selects_route
             model, runtime_kwargs = one_turn_route(self, policy, model, runtime_kwargs)
             # Another route runs (an API caller's or a one-turn override): its refusals are its own.
             pending_primary_auth = failure_for_route(pending_primary_auth, resolved_route, runtime_kwargs)
+            pending_fallback_notice, primary_route = (None, None) if turn_selects_route(self) else fallback_for_route(
+                pending_fallback, (resolved_model, resolved_route), model, runtime_kwargs)
             logger.debug(
                 "run_agent resolved: model=%s provider=%s session=%s",
                 model, runtime_kwargs.get("provider"), ctx.session_key or "",
@@ -1853,11 +1862,20 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         runner._reasoning_config = reasoning_config
         stream_consumer, stream_delta_cb, interim_cb, want_interim = self._setup_stream_consumer(platform_key)
         preflight_fallback = runtime_kwargs.pop("_preflight_fallback", None)
+        if not pending_fallback_notice:
+            preflight_fallback = None
         turn_route = runner._resolve_turn_agent_config(ctx.message, model, runtime_kwargs, tier=service_tier)
         agent, reused_cached_agent = self._resolve_turn_agent(
             turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr,
         )
-        attach_preflight_fallback(agent, preflight_fallback, pending_fallback_notice)
+        agent._pre_agent_fallback = bool(pending_fallback_notice)
+        agent._pre_agent_primary_route = primary_route
+        # The displaced agent already announced this very fallback in-run: say it once.
+        shown = getattr(self, "_displaced_agent", None)
+        shown = getattr(shown, "_provider_fallback_active", False) is True and (getattr(shown, "provider", None),
+            getattr(shown, "model", None)) == (turn_route["runtime"].get("provider"), turn_route["model"])
+        announce = pending_fallback_notice if not reused_cached_agent and not shown else None
+        attach_preflight_fallback(agent, preflight_fallback, announce)
         from agent.turn_timing import mark
         mark("agent_ready")
         state = runner._session_state(ctx.session_key) if ctx.session_key else None

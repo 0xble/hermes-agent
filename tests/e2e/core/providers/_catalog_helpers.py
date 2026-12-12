@@ -251,6 +251,9 @@ def write_home(root: Path, model: dict[str, Any], extra_cfg: dict[str, Any] | No
            # No background plugin provisioning in these network-isolated provider homes.
            # Keep normal CLI boot, provider routing, and the egress sentinel in place.
            "security": {"allow_lazy_installs": False},
+           # The gateway's periodic model-catalog refresh fetches catalog, OpenRouter and Nous hosts
+           # on its own clock; a slow turn overlapping it reads as foreign-provider egress.
+           "model_catalog": {"enabled": False},
            **(extra_cfg or {})}
     (home / ".hermes" / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
     select_test_dependencies(home / ".hermes", REPO_ROOT)

@@ -247,14 +247,6 @@ class GatewayTurnExecutionMixin:
         except Exception as _stts_err:
             logger.debug("Could not set up streaming TTS consumer: %s", _stts_err)
 
-    async def _run_agent_stream_consumer_task(self, stream_consumer_holder: list) -> None:
-        """Wait (up to 10s) for the stream consumer to be created inside run_sync, then run it."""
-        for _ in range(200):
-            if stream_consumer_holder[0] is not None:
-                await stream_consumer_holder[0].run()
-                return
-            await asyncio.sleep(0.05)
-
     @staticmethod
     async def _await_stream_task(stream_task) -> None:
         """Give the stream consumer task 5s to flush, then cancel it."""
@@ -554,7 +546,9 @@ class GatewayTurnExecutionMixin:
         session_key = turn_ctx.session_key
         _agent = turn_ctx.agent_holder[0]
         _result_for_fb = turn_ctx.result_holder[0]
-        if _agent is None or not hasattr(_agent, 'model') or (_result_for_fb and _result_for_fb.get("failed")):
+        from agent.fallback_cooldown import primary_still_benched
+        if (_agent is None or not hasattr(_agent, 'model') or (_result_for_fb and _result_for_fb.get("failed"))
+                or primary_still_benched(_agent)):
             return
         # A provider fallback is drift even when it serves the configured model name on another endpoint.
         if getattr(_agent, "_provider_fallback_active", False) is not True:
@@ -605,8 +599,7 @@ class GatewayTurnExecutionMixin:
         pending = None
         if result and adapter and session_key:
             pending_event = _dequeue_pending_event(adapter, session_key)
-            if result.get("compression_exhausted") and pending_event is not None:
-                self._defer_past_exhaustion_reset(result, adapter, source, session_key, pending_event)
+            if self._defer_past_failed_settlement(result, adapter, source, session_key, pending_event):
                 return None, None
             # /queue overflow: promote the next queued event into the consumed "next-up" slot so the
             # recursive drain sees it (keeps FIFO order; a mid-chain /queue can't jump the queue).
@@ -639,19 +632,7 @@ class GatewayTurnExecutionMixin:
             self, result, adapter, source, session_key, pending_event, pending, logger=logger,
         )
 
-        # Safety net: a pending slash command is never passed to the agent as user input.
-        if pending and pending.strip().startswith("/"):
-            _pending_cmd_word = pending.strip().split(None, 1)[0][1:].lower()
-            if _pending_cmd_word:
-                with suppress(Exception):
-                    from hermes_cli.commands import resolve_command as _rc_pending
-                    if _rc_pending(_pending_cmd_word):
-                        logger.info(
-                            "Discarding command '/%s' from pending queue — "
-                            "commands must not be passed as agent input", _pending_cmd_word,
-                        )
-                        pending_event = None
-                        pending = None
+        pending_event, pending = self._discard_pending_command(result, pending_event, pending)
 
         if self._draining and (pending_event or pending) and not handover_runs_followups(self) and getattr(pending_event, "_admitted_before_drain", False) is not True:
             # The adapter slot was already dequeued; spool it so startup recovery can replay it.

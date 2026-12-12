@@ -218,7 +218,7 @@ _MEDIA_KIND_KEYS = {
     "voice message": "platform.telegram.media.kind_voice", "audio file": "platform.telegram.media.kind_audio",
     "video file": "platform.telegram.media.kind_video", "video note": "platform.telegram.media.kind_video"}
 
-from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
+from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, TextBatchKey, shared_sender_suffix
 from plugins.platforms.telegram.rich_messages import project_rich_message
 from plugins.platforms.telegram.reply_anchor import (
     DELIVERED_ANCHOR_KEY, REPLY_ANCHOR_KEY, carry_reply_anchor, new_reply_anchor, with_reply_anchor)
@@ -232,7 +232,7 @@ from plugins.platforms.telegram.telegram_dm_topic_send import (
 from plugins.platforms.telegram.telegram_entities import (
     addressing_sources, addressing_text, expand_link_entities, expand_quote_link_entities, rich_message_text)
 from plugins.platforms.telegram.telegram_held_inbound import TelegramHeldInboundMixin
-from plugins.platforms.telegram.telegram_ingress import TelegramContactMixin
+from plugins.platforms.telegram.telegram_ingress import TelegramContactMixin, venue_lines
 from plugins.platforms.telegram.telegram_replacement import TelegramReplacementMixin
 from plugins.platforms.telegram.telegram_polling_probe import TelegramPendingProbeMixin
 from plugins.platforms.telegram.telegram_intake import effective_update_message
@@ -268,7 +268,7 @@ from plugins.platforms.telegram.telegram_send_errors import LOST, classify_send_
 from plugins.platforms.telegram.telegram_send_errors import rich_failure_result
 from plugins.platforms.telegram.telegram_voice_mention import admit_media, cache_inbound_voice
 from plugins.platforms.telegram.telegram_typing_gate import typing_may_fire
-from plugins.platforms.telegram.telegram_group_observe import apply_group_observe_attribution, observed_media_note, shared_sender_suffix
+from plugins.platforms.telegram.telegram_group_observe import apply_group_observe_attribution, observed_media_note
 from plugins.platforms.telegram.telegram_picker_labels import model_button_labels
 from plugins.platforms.telegram.telegram_topic_routing import TelegramTopicRoutingMixin
 from plugins.platforms.telegram.topic_creation import TopicCreationFailure
@@ -1008,7 +1008,7 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         self._media_group_events: dict[str, MessageEvent] = {}
         self._media_group_tasks: dict[str, asyncio.Task] = {}
         # Flushes past their pop, by (family, key): a newer chunk must not cancel them (teardown still does).
-        self._committed_flush_tasks: dict[tuple[str, str], asyncio.Task] = {}
+        self._committed_flush_tasks: dict[tuple[str, TextBatchKey], asyncio.Task] = {}
         # Aggregate client-side splits of long messages into one MessageEvent; bounds are conservative
         # for Telegram's ~1 edit/s flood envelope.
         self._text_batch_delay_seconds = self._env_float_clamped(
@@ -3796,13 +3796,13 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         before = {g: list(hs) for g, hs in handlers.items()}
         super()._wire_plugin_handlers(native)
         for group, current in handlers.items():
-            prior = before.get(group, [])
-            prior_ids = {id(h) for h in prior}
+            prior_ids = {id(h) for h in before.get(group, ())}
+            kept = [h for h in current if id(h) in prior_ids]
             added = [h for h in current if id(h) not in prior_ids]
-            first_core = next((i for i, h in enumerate(prior) if id(h) in core_ids), None)
+            first_core = next((i for i, h in enumerate(kept) if id(h) in core_ids), None)
             if not added or first_core is None:
                 continue
-            current[:] = prior[:first_core] + added + prior[first_core:]
+            current[:] = kept[:first_core] + added + kept[first_core:]
 
     async def _build_ptb_requests(self) -> tuple:
         """Build the (general, getUpdates) HTTPXRequest pair: fallback-IP transport, explicit proxy, or
@@ -7856,14 +7856,7 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
             return
         if not self._gate_or_observe(msg, update, MessageType.LOCATION):
             return
-        parts = ["[The user shared a location pin.]"]
-        if venue:
-            title = getattr(venue, "title", None)
-            address = getattr(venue, "address", None)
-            if title:
-                parts.append(f"Venue: {title}")
-            if address:
-                parts.append(f"Address: {address}")
+        parts = ["[The user shared a location pin.]", *venue_lines(venue)]
         parts += [
             f"latitude: {lat}", f"longitude: {lon}", f"Map: https://www.google.com/maps/search/?api=1&query={lat},{lon}",
             "Ask what they'd like to find nearby (restaurants, cafes, etc.) and any preferences."]
@@ -7967,10 +7960,6 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         # The enqueue guard rechecks teardown after the storage await.
         self._enqueue_text_event(event)
 
-    def _text_batch_key(self, event: MessageEvent) -> str:
-        """The mixin's batching key (topic recovery included) plus the sender, so two observed-group members never merge."""
-        return super()._text_batch_key(event) + shared_sender_suffix(event)
-
     def _enqueue_text_event(self, event: MessageEvent) -> None:
         """Buffer a text chunk, or hold it while delayed delivery must be dropped."""
         self._note_arrival(event)
@@ -7984,7 +7973,7 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
             record_typed_text(existing, merged)
         self._accept_update()
 
-    async def _flush_buffered(self, pending: dict, tasks: dict, key: str, delay: float, where: str, log_fn=None, pause=None) -> None:
+    async def _flush_buffered(self, pending: dict, tasks: dict, key: TextBatchKey, delay: float, where: str, log_fn=None, pause=None) -> None:
         """Shared delayed-flush body: sleep, pop, hold if teardown started, else dispatch. A cancel or
         failure after the pop but before durable dispatch re-holds the event (never lose it)."""
         current_task = asyncio.current_task()
@@ -8038,12 +8027,12 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
             return min(self._text_batch_delay_seconds, self._TEXT_BATCH_SHORT_DELAY_S)
         return self._text_batch_delay_seconds
 
-    async def _flush_text_batch(self, key: str) -> None:
+    async def _flush_text_batch(self, key: TextBatchKey) -> None:
         """Own flush body (a cancel after the pop HOLDs the event: PTB acked it); a claiming image holds it (#33270)."""
         await self._flush_buffered(
             self._pending_text_batches, self._pending_text_batch_tasks, key,
             self._text_batch_delay_for(self._pending_text_batches.get(key)), "text",
-            lambda ev: logger.info("[Telegram] Flushing text batch %s (%d chars)", key, len(ev.text or "")),
+            lambda ev: logger.info("[Telegram] Flushing text batch %s (%d chars)", hash_for_log(key), len(ev.text or "")),
             pause=lambda delay: wait_text_flush(self, key, delay))
 
     # -- Photo batching --

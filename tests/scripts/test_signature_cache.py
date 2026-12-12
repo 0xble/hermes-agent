@@ -17,6 +17,10 @@ from tests.ci.desktop_release_roles import DOWNLOADABLE_DISPATCHES, admitted
 pytest_plugins = ("tests.scripts.test_release_r2",)
 
 ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW = ROOT / ".github/workflows/desktop-bundled-release.yml"
+if not WORKFLOW.exists():
+    WORKFLOW = ROOT / "tests/fixtures/upstream_release_workflows/desktop-bundled-release.yml"
+
 _NO_DISPOSABLE = {"skip-signed": False, "disposable_run": "", "disposable_channel": ""}
 _TRUSTED_CANDIDATE = {**DOWNLOADABLE_DISPATCHES["candidate"], **_NO_DISPOSABLE}
 # Dispatches whose admitted commit is unreviewed code: the build runner must not hold the R2 writer.
@@ -32,7 +36,7 @@ _UNTRUSTED_DISPATCHES = {
 
 def _signature_cache_steps() -> list[tuple[str, dict]]:
     jobs = hermes_yaml.safe_load(
-        (ROOT / ".github/workflows/desktop-bundled-release.yml").read_text(encoding="utf-8")
+        WORKFLOW.read_text(encoding="utf-8")
     )["jobs"]
     return [(job_name, step) for job_name, job in jobs.items() for step in job.get("steps", [])
             if "scripts.releases.signature_cache" in str(step.get("run", ""))]
@@ -245,7 +249,7 @@ def test_r2_signature_cache_steps_skip_an_admitted_commit_without_the_helper(tmp
 
 def test_workflow_wires_r2_signature_cache_and_l1_keys():
     jobs = hermes_yaml.safe_load(
-        (ROOT / ".github/workflows/desktop-bundled-release.yml").read_text(encoding="utf-8")
+        WORKFLOW.read_text(encoding="utf-8")
     )["jobs"]
 
     found_restore: set[str] = set()

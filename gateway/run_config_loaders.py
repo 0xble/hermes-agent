@@ -136,7 +136,7 @@ def _effective_allow_silence(platform_config, source: SessionSource) -> Optional
 _DM_CHAT_TYPES = frozenset({"dm", "private", "direct", ""})
 
 
-def resolve_default_runtime_agent_kwargs() -> dict:
+def resolve_default_runtime_agent_kwargs(target_model: str | None = None) -> dict:
     """Resolve provider credentials for gateway-created AIAgent instances.
     ``resolve_runtime_provider()`` may fall back to env vars; behavioral config is config.yaml only.
     An ``AuthError`` from the primary walks the configured fallback chain through the shared
@@ -158,8 +158,10 @@ def resolve_default_runtime_agent_kwargs() -> dict:
         _primary_model = _primary_route.model.strip()
         _primary_provider = _primary_route.provider.strip()
 
+    _primary_model = target_model or _primary_model
     try:
-        runtime, fallback_entry = resolve_runtime_with_fallback(_load_gateway_config())
+        runtime, fallback_entry = resolve_runtime_with_fallback(
+            _load_gateway_config(), target_model=_primary_model or None)
     except Exception as exc:
         raise RuntimeError(format_runtime_provider_error(exc)) from exc
 

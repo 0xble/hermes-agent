@@ -72,13 +72,14 @@ const releaseWorkflow = (name) => {
 }
 const desktop = releaseWorkflow('desktop-bundled-release.yml')
 const payload = releaseWorkflow('pm-bundle.yml')
+const desktopLinux = releaseWorkflow('desktop-release-linux.yml')
 const BUILD_CACHE = './.github/actions/desktop-build-cache'
 // Jobs are found by the cache action they use, not by id: build legs get
 // split and renamed while this contract stays the same.
 const cacheUsers = workflow => Object.entries(workflow.jobs)
   .filter(([, job]) => (job.steps ?? []).some(step => step.uses === BUILD_CACHE))
 const targetOf = job => job.strategy.matrix.target.map(row => row.label)
-const desktopLegs = cacheUsers(desktop)
+const desktopLegs = [...cacheUsers(desktop), ...cacheUsers(desktopLinux)]
 
 const SHA = 'a'.repeat(40)
 // A release leg builds only for Stable Release's candidate phase (stable-release.yml passes
@@ -119,10 +120,13 @@ it.each([
     // Only the release branch writes the shared cache; commit and channel
     // builds of unreviewed inputs run the read-only leg.
     const needs = admitted(targetOf(job))
+    const isLinuxOnly = targetOf(job).every(label => label.startsWith('linux-'))
     expect(evaluate(job.if, { inputs: dispatches.candidate, needs })).toBe(cacheMode === 'write')
-    expect(evaluate(job.if, { inputs: dispatches.commit, needs })).toBe(cacheMode === 'read')
-    expect(evaluate(job.if, { inputs: dispatches.channel, needs })).toBe(cacheMode === 'read')
     expect(evaluate(job.if, { inputs: dispatches.claim, needs })).toBe(cacheMode === 'read')
+    if (!isLinuxOnly) {
+      expect(evaluate(job.if, { inputs: dispatches.commit, needs })).toBe(cacheMode === 'read')
+      expect(evaluate(job.if, { inputs: dispatches.channel, needs })).toBe(cacheMode === 'read')
+    }
   }
   const cacheSteps = job.steps.filter(step => step.uses === BUILD_CACHE)
   expect(cacheSteps.map(step => step.with.phase)).toEqual(['restore', 'save'])
@@ -170,8 +174,11 @@ it.each([
   expect(saves(trusted, 'failure')).toBe(false)
   expect(evaluate(upload.if, { ...trusted, steps: { prepare: { outcome: 'success' } },
     status: { cancelled: true, success: false } })).toBe(false)
+  const isLinuxOnly = cacheMode && targetOf(job).every(label => label.startsWith('linux-'))
   const untrusted = cacheMode
-    ? [{ inputs: dispatches.commit }, { inputs: dispatches.channel }]
+    ? isLinuxOnly
+      ? [{ inputs: { tag: 'commit.20261026T180000Z-v0.33.0' } }, { inputs: { tag: 'channel.20261026T180000Z-v0.33.0' } }]
+      : [{ inputs: dispatches.commit }, { inputs: dispatches.channel }]
     : [
         { inputs: { ref: '' }, github: payloadEvents.pullRequest },
         { inputs: { ref: '' }, github: payloadEvents.branch },

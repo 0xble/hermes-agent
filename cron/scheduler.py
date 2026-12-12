@@ -286,7 +286,7 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     shapes are also matched before the shared ``classify_api_error`` verdict."""
     from cron.scheduler_failure_copy import (
         classify_cron_failure_reason, generic_failure_notice, inactivity_notice,
-        provider_failure_notice, script_failure_notice, script_timeout_notice)
+        provider_failure_notice, script_failure_notice, script_timeout_notice, source_failure_notice)
 
     job_name = job.get("name") or job.get("id") or "cron job"
     job_id = job.get("id") or job_name
@@ -299,6 +299,10 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
     # Legacy callers without a run-side verdict still recognize the runner's timeout contract.
     if lower.startswith("script timed out"):
         return script_timeout_notice(job_name, job_id, no_agent=bool(job.get("no_agent")))
+    # Script/monitor runner shapes precede provider classification: the job never reached a model,
+    # and their captured output stays out of chat (#78503, #82460, #99988, #156227).
+    if (notice := source_failure_notice(job_name, job_id, text)) is not None:
+        return notice
 
     # Scheduler inactivity watchdog ("idle for {n}s (limit {m}s)"): the job's OWN tool call went
     # quiet, no model service involved. Its text may still contain "timed out", so it must be
@@ -655,11 +659,9 @@ _running_worker_pids: dict[tuple, int] = {}
 # restart-safe worker is still alive. The outer pool callback must not release this claim early.
 _external_worker_claims: dict[tuple, tuple[object, subprocess.Popen]] = {}
 _external_worker_reapers: set[tuple[tuple, int]] = set()
-# In-flight keys whose external worker runs in its OWN transient systemd scope
-# (``GatewayChildDispatch.mode == "scoped"``). Only that worker outlives a gateway restart: a
-# systemd stop kills the service cgroup, so a ``degraded`` direct subprocess (no reachable user
-# bus) dies with the gateway even though it is external. The gateway's restart after-turn wait
-# skips exactly this set — see ``get_restart_wait_cron_counts``.
+# In-flight keys whose external worker BOTH owns its own transient systemd scope
+# (``dispatch.mode == "scoped"``) AND runs the work itself (``no_agent=True``). Degraded workers
+# share the gateway cgroup, and agent jobs run their turn in the gateway over RPC.
 _scope_isolated_job_ids: set = set()
 _running_lock = threading.Lock()
 
@@ -717,8 +719,8 @@ def get_running_job_ids() -> frozenset[str]:
 
 def get_running_job_details() -> list[dict]:
     """Per in-flight job: ``{"job_id", "elapsed_s", "worker_pid", "restart_safe"}`` (``worker_pid``
-    None for in-process runs; ``restart_safe`` True when the worker owns its own systemd scope). The
-    drain wait publishes this so ``hermes update`` can say WHICH job it is waiting on."""
+    None for in-process runs; ``restart_safe`` True iff a scoped ``no_agent`` worker owns the work).
+    The drain wait publishes this so ``hermes update`` can say WHICH job it is waiting on."""
     now = time.time()
     with _running_lock:
         active = _running_job_ids | _running_fire_owners.keys()
@@ -789,21 +791,12 @@ def _wedged_inflight_keys() -> frozenset[tuple]:
 
 def get_restart_wait_cron_counts() -> dict:
     """In-flight cron runs split for the gateway restart wait: ``awaitable``, ``wedged`` and
-    ``restart_safe`` (scoped external worker, not wedged). The three are disjoint and sum to the
-    number of in-flight runs.
+    ``restart_safe`` (scoped ``no_agent`` worker, not wedged). The three are disjoint and sum to
+    the number of in-flight runs.
 
-    A ``scoped`` worker runs in a transient user scope outside the gateway cgroup, so a systemd
-    stop/restart cannot reach it: the shutdown drain deliberately leaves it unmarked
-    (``mark_running_jobs_interrupted``) and its final send rides the durable delivery queue, drained
-    by whichever gateway is live next. Holding the restart wait for it only keeps the gateway in
-    ``draining`` (refusing new turns) for up to ``agent.restart_after_turn_timeout``. A ``degraded``
-    worker (external subprocess, no reachable user bus) stays in the gateway cgroup and dies with a
-    systemd stop, so it stays awaitable.
-
-    Counted per in-flight KEY, not per bare job ID: one multiplexed gateway can run the same job ID
-    in two profiles, and projecting to bare IDs first lets one profile's wedged or scoped run hide
-    the other profile's live run, which the restart would then kill (e.g. a scoped ``daily-brief``
-    in profile A next to a degraded ``daily-brief`` in profile B).
+    Only a scoped ``no_agent`` worker outlives a gateway restart (agent jobs run their turn in the
+    gateway over RPC; degraded workers share the gateway cgroup). Counted per profile-scoped key
+    so one profile's excluded run never hides another profile's live run of the same job ID.
     """
     wedged = _wedged_inflight_keys()
     with _running_lock:
@@ -831,22 +824,28 @@ def is_job_running(job_id: str, home: Optional[Path | str] = None) -> bool:
         return key in _running_job_ids or key in _running_fire_owners
 
 
-def _record_external_cron_worker(job_id: str, pid: Any, *, scope_isolated: bool) -> None:
-    """Record the external worker holding *job_id* so a drain observer can name it, and whether
-    its scope isolates it from this process.
+def _note_restart_safe_waiter(job_id: str, *, restart_safe: bool) -> None:
+    """Mark *job_id*'s parent waiter restart-safe iff its work genuinely outlives the gateway."""
+    if restart_safe:
+        with _running_lock:
+            _restart_safe_waiter_job_ids.add(_inflight_key(job_id))
 
-    ``scope_isolated`` is the strong form of restart-safety: only a ``scoped`` dispatch
-    (``GatewayChildDispatch``) puts the worker in its own transient systemd scope, outside the
-    gateway cgroup. A ``degraded`` worker is still external but shares the cgroup and dies with a
-    systemd stop, so it must NOT be listed as restart-safe. Called once per accepted handoff;
-    both maps are cleared by ``release_running_job`` after the worker exits and by the worker waiter's
-    ``finally`` when no live external worker claim remains.
+
+
+def _record_external_cron_worker(
+    job_id: str, pid: Any, *, scope_isolated: bool, executes_in_worker: bool = True,
+) -> None:
+    """Record the external worker holding *job_id* and whether it genuinely outlives a restart.
+
+    Restart-safety requires BOTH ``scope_isolated`` (``scoped`` dispatch outside the gateway
+    cgroup) AND ``executes_in_worker`` (``no_agent=True``; agent jobs run their turn inside the
+    gateway over RPC and end on restart). Cleared by ``release_running_job`` and the waiter.
     """
     key = _inflight_key(job_id)
     with _running_lock:
         with contextlib.suppress(TypeError, ValueError):
             _running_worker_pids[key] = int(pid)
-        if scope_isolated:
+        if scope_isolated and executes_in_worker:
             _scope_isolated_job_ids.add(key)
 
 
@@ -2541,8 +2540,8 @@ def run_job(
             from cron.scheduler_session_cleanup import _end_suppressed_cron_session
             _end_suppressed_cron_session(owner_execution[0].persistence, job, job_id, job_name, owner_execution[1])
         return refused
-    if owner_execution is None:
-        from cron.scheduler_authority import run_canonical_job
+    from cron.scheduler_authority import job_executes_in_gateway, run_canonical_job
+    if job_executes_in_gateway(job) and owner_execution is None:
         return run_canonical_job(job, extra_prompt=extra_prompt, cancel_event=cancel_event,
                                  execution_id=execution_id)
     job.pop("_session_store_unavailable", None)
@@ -2978,9 +2977,9 @@ def _compose_run_delivery(
     err = str(error) if error else ""
     # Failed jobs always deliver, except blocked-config runs, which alert exactly ONCE.
     runtime_error = "" if agent_declared else err  # An agent may quote a previous preflight error.
-    blocked_config_silent = not job.get("_script_failed") and BLOCKED_CONFIG_SILENT_MARKER in runtime_error
-    blocked_config = not job.get("_script_failed") and (
-        blocked_config_silent or BLOCKED_CONFIG_MARKER in runtime_error)
+    # Head only (``_blocked_config_result``): a marker later in the text is captured output quoting it.
+    blocked_config_silent = not job.get("_script_failed") and runtime_error.startswith(BLOCKED_CONFIG_SILENT_MARKER)
+    blocked_config = not job.get("_script_failed") and (blocked_config_silent or runtime_error.startswith(BLOCKED_CONFIG_MARKER))
     incident_acked = False
     failure_incident_id = None
     if blocked_config and not success:
@@ -3262,73 +3261,10 @@ def _record_committed_delivery_outcome(execution_id: str, outcome: str) -> None:
         execution_id, outcome, resolve_provisional_status=terminal_status)
 
 
-def _finish_completed_run(
-    d: _RunDelivery, fire_owner: Optional[str], execution_id: str, *, result_committed: bool = False,
-) -> bool:
-    """mark_job_run (owner-fenced) + execution ledger row for a run that reached delivery."""
-    job = d.job
-    if not d.should_deliver and job.get("last_delivery_queued"):
-        from cron.jobs import update_job
-        update_job(job["id"], {"last_delivery_queued": None})
-        job["last_delivery_queued"] = None
-    mark_kwargs: dict = {"delivery_error": d.delivery_error}
-    if not job.get("no_agent"):
-        # The delivery queue's terminal write-back is fenced to the canonical
-        # completion id. Preserve that id on the job record before bookkeeping.
-        mark_kwargs["execution_id"] = execution_id
-    if not d.success and job.pop("_session_store_unavailable", False):
-        mark_kwargs["run_not_started"] = True
-    if not d.success and job.pop("_model_unreachable", False):
-        # Never-reached-the-model failure: schedule the Cowork-style bounded re-run
-        # (cron/unreachable_retry.py) inside the same fenced store write.
-        mark_kwargs["model_unreachable"] = True
-    from cron.unreachable_retry import is_retry_run
-    if is_retry_run(job):
-        # A re-run of an occurrence that already counted: must not spend another repeat slot.
-        mark_kwargs["ladder_rung"] = True
-    _hold_s = job.pop("_quota_hold_seconds", None)
-    if not d.success and _hold_s:
-        # Provider window closed for a known duration: park past it (cron/quota_hold.py, #89376).
-        mark_kwargs["quota_hold_seconds"] = _hold_s
-        mark_kwargs["recover_consumed_fire"] = bool(job.get("_scheduled_instant"))
-    if d.success and not d.delivery_error and d.should_deliver and job.get("last_delivery_queued"):
-        mark_kwargs["status"] = "delivery_queued"
-    if fire_owner is not None:
-        mark_kwargs["expected_fire_owner"] = fire_owner
-    if d.blocked_config:
-        mark_kwargs["status"] = "blocked_config"
-    # A run that removed its own record has nothing left to mark; the delivery above is its result.
-    marked = self_removal_delivery_allowed(job["id"]) or mark_job_run(
-        job["id"], d.success, d.error, **mark_kwargs)
-    # A send already handed to the durable queue cannot be recalled, like a direct delivery.
-    delivered_or_queued = d.delivery_attempted and _run_delivery_outcome(d) in ("delivered", "queued")
-    if fire_owner is not None and not marked and not delivered_or_queued:
-        finish_execution(
-            execution_id, success=False,
-            error="Fire claim ownership lost before terminal completion.")
-        return True
-    delivery_outcome = _run_delivery_outcome(d)
-    from cron.delivery_outcome import settle_quietly, settled_outcome
-    if delivery_outcome == "queued":
-        # A drain may have won the enqueue/bookkeeping race. Prefer its terminal
-        # receipt over projecting a stale provisional queue outcome.
-        delivery_outcome = settled_outcome(execution_id) or "queued"
-    if delivery_outcome in ("delivered", "not_configured") and not d.success:
-        # Failure ping left the process (or had a configured target): mark the incident alerted.
-        _mark_incident_alerted(d.failure_incident_id)
-    if result_committed:
-        _record_committed_delivery_outcome(execution_id, delivery_outcome)
-    else:
-        finish_kwargs: dict = {"output": d.completion_note} if d.completion_note else {}
-        finish_execution(
-            execution_id, success=d.success, error=d.error, delivery_outcome=delivery_outcome, **finish_kwargs)
-    if job.get("last_delivery_queued"):
-        # If the drain completed before this run's bookkeeping, now that the
-        # canonical completion id is stored, settle the job record as well.
-        settle_quietly(job["id"], execution_id)
-    from cron.scheduler_authority import retire_completed_journal
-    retire_completed_journal(job['id'], execution_id)
-    return True
+def _finish_completed_run(d: _RunDelivery, fire_owner: Optional[str], execution_id: str) -> bool:
+    """Use the same settlement path as the detached worker and recovery."""
+    from cron.scheduler_bookkeeping import finish_completed_run
+    return finish_completed_run(d, fire_owner, execution_id)
 
 
 def _deliver_crash_failure(
@@ -3896,7 +3832,7 @@ def _wait_for_external_cron_worker(
             # intermediate commit. Return the exit proof to run_one_job by waiting
             # for the process rather than projecting the row while it delivers.
             wait_for_process_exit = claim_owner is not None or worker_mode in {
-                "scoped", "detached", "degraded"
+                "scoped", "detached", "degraded", "gateway"
             }
         claim_home = _inflight_home_path(claim_key[0])
     deferred_outcome_error = None
@@ -4012,6 +3948,8 @@ def _launch_external_cron_worker(job: dict) -> bool:
     ]
 
     from agent.secret_scope import is_multiplex_active
+    from cron.scheduler_authority import (
+        external_worker_work_label, job_executes_in_gateway)
     from cron.scheduler_provider import routed_profile_fire
     from terminal_backends.local import build_subprocess_env, strip_launch_profile_env
     from gateway.systemd_scope import (
@@ -4134,7 +4072,9 @@ def _launch_external_cron_worker(job: dict) -> bool:
     # never be treated as restart-safe merely because they are external.
     worker_key = _inflight_key(job_id)
     with _running_lock:
-        _external_worker_modes[worker_key] = dispatch.mode
+        _external_worker_modes[worker_key] = "gateway" if job_executes_in_gateway(job) else dispatch.mode
+
+    # Same window the dead-owner recovery ledger grants a pending handoff: a cold
     # worker start (imports + secret hydration) measures ~10-12s in the field, and
     # a dispatch deadline shorter than the adoption grace made the two guards
     # around one handoff disagree.
@@ -4198,16 +4138,18 @@ def _launch_external_cron_worker(job: dict) -> bool:
         worker_hard_wall_deadline = acknowledged_deadline
         note_dispatch_stage(job, "acknowledged")
         logger.info(
-            "Cron job '%s' handed to restart-safe worker pid=%s execution=%s dispatch=%s",
+            "Cron job '%s' handed to external worker pid=%s execution=%s dispatch=%s work=%s",
             job_id,
             acknowledgement.get("pid"),
             execution_id,
             dispatch.mode,
+            external_worker_work_label(job),
         )
         _record_external_cron_worker(
             job_id,
             acknowledgement.get("pid") or process.pid,
             scope_isolated=dispatch.mode == "scoped",
+            executes_in_worker=not job_executes_in_gateway(job),
         )
         with _running_lock, contextlib.suppress(TypeError, ValueError):
             worker_pid = int(acknowledgement.get("pid") or process.pid)

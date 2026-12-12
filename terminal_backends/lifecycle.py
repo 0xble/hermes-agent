@@ -251,20 +251,23 @@ def _local_shell_owner(task_id: Optional[str]) -> Optional[str]:
 
 
 def get_active_env(task_id: str):
-    """Return the active BaseEnvironment for *task_id*, or None."""
+    """Return the active BaseEnvironment for *task_id* on its planned backend, or None
+    (an env another terminal policy cached under the same key is not this task's)."""
     from terminal_backends.hosted_scope import admit_env, hosted_scope
-    from tools.terminal_tool import _active_environments, _env_lock, _resolve_container_task_id
+    from tools.terminal_tool import (  # health: allow PLC0415 -- tools.terminal_tool imports this module; the cache is read at call time
+        _cached_env_on_backend, _env_lock, _planned_backends, _resolve_container_task_id)
     lookup = _resolve_container_task_id(task_id)
+    backends = _planned_backends(task_id)
     with _env_lock:
         from tools.node_execution import current_execution
-        env = _active_environments.get(lookup)
+        env = _cached_env_on_backend(lookup, backends)
         if hosted_scope() is not None:
             return admit_env(env)
         if current_execution():
             if env is not None:
                 env._hermes_owner_tasks.add(current_execution().task_id)
             return env
-        return env or _active_environments.get(task_id)
+        return env or _cached_env_on_backend(task_id, backends)
 
 
 def ensure_task_env(task_id: Optional[str] = None):

@@ -105,6 +105,20 @@ def _private_directory(path: Path) -> bool:
     info = path.lstat()
     return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077  # windows-footgun: ok — POSIX only
 
+
+def _nothing_listens_at(path: Path) -> bool:
+    """A dead socket refuses connect() (or is ENOENT when hidden); a live listener accepts it."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.settimeout(1.0)
+        try:
+            probe.connect(str(path))
+        except (ConnectionRefusedError, FileNotFoundError):
+            return True
+        except OSError:
+            return False
+    return False
+
+
 def _publish_pointer(pointer_file: Path, bind_path: Path) -> None:
     """Replace ``pointer_file`` with one naming ``bind_path``, atomically: the listener is already
     accepting, so a client polling for it may read the pointer at any instant, and an empty or
@@ -334,9 +348,20 @@ class GatewayControlServer:
             # Our inode-checked cleanup tolerates a mount refusing unlink on close.
             # Before 3.13 asyncio leaves socket cleanup to its caller already.
             cleanup_options = {"cleanup_socket": False} if sys.version_info >= (3, 13) else {}
-            self._server = await asyncio.start_unix_server(
-                self._handle_connection, path=str(bind_path), **cleanup_options
-            )
+            try:
+                self._server = await asyncio.start_unix_server(
+                    self._handle_connection, path=str(bind_path), **cleanup_options
+                )
+            except OSError as exc:
+                # A Docker Desktop bind mount can hide a stale socket from stat() yet still refuse
+                # bind() (#167097); unlink still works. Replace it only if nothing accepts a connect().
+                if exc.errno != errno.EADDRINUSE or not _nothing_listens_at(bind_path):
+                    raise
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(bind_path)
+                self._server = await asyncio.start_unix_server(
+                    self._handle_connection, path=str(bind_path), **cleanup_options
+                )
         finally:
             os.umask(old_umask)
         with contextlib.suppress(OSError):
@@ -453,14 +478,16 @@ class GatewayControlServer:
         return encoded + b"\n"
 
     def _session_ticket(self, request: dict, peer_subject: Optional[str]) -> dict:
+        from gateway.runtime_bootstrap import DASHBOARD_LOGIN
         if not peer_subject or self.ticket_store is None:
             raise PermissionError("authenticated runtime bootstrap unavailable")
         if set(request) - {"protocol", "verb", "id", "params"} or request.get("protocol") != 1:
             raise PermissionError("invalid bootstrap envelope")
         params = request.get("params")
         if (not isinstance(params, dict) or not {"profile_id", "instance_id", "purpose"} <= set(params)
-                or set(params) - {"profile_id", "instance_id", "purpose", "scope", "subject", "restart_wait"}
-                or params.get("restart_wait", "refuse") != "refuse"):
+                or set(params) - {"profile_id", "instance_id", "purpose", "scope", "subject", "restart_wait", "via"}
+                or params.get("restart_wait", "refuse") != "refuse"
+                or params.get("via", DASHBOARD_LOGIN) != DASHBOARD_LOGIN):
             raise PermissionError("invalid bootstrap parameters")
         if params["instance_id"] != self.ticket_store.instance_id:
             raise PermissionError("stale runtime instance")
@@ -471,7 +498,7 @@ class GatewayControlServer:
             raise PermissionError("invalid bootstrap subject")
         ticket = self.ticket_store.mint(profile_id=params["profile_id"], subject=subject,
                                        purpose=params["purpose"], scope=params.get("scope", "profile"),
-                                       refuse_restart_wait="restart_wait" in params)
+                                       refuse_restart_wait="restart_wait" in params, via=params.get("via"))
         return {"ticket": ticket, "expires_in_seconds": 30,
                 "instance_id": self.ticket_store.instance_id,
                 "profile_id": params["profile_id"], "runtime_protocol": 1}

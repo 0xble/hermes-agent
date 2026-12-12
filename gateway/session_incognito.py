@@ -14,11 +14,17 @@ class SessionIncognitoMixin:
     def _incognito_path(self) -> Path:
         return self.sessions_dir / "incognito.json"
 
-    def _load_incognito_locked(self) -> None:
+    def _read_incognito_records(self) -> dict:
         path = self._incognito_path()
         records = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else {}
         if not isinstance(records, dict):
             raise ValueError("Invalid incognito routing metadata, refusing ingress")
+        return records
+
+    def _load_incognito_locked(self, records=None) -> None:
+        if records is None:
+            records = self._read_incognito_records()
+        path = self._incognito_path()
         self._incognito_records = records
         stale = set()
         for key, record in records.items():

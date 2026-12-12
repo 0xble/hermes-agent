@@ -1,7 +1,7 @@
 """Outer-iteration bookkeeping for the conversation turn loop, in call order:
 ``begin_iteration`` (pending redirect, interrupt / review-budget / iteration-budget exits),
 ``prepare_iteration`` (``agent:step`` callback, skill-nudge counter, pre-API ``/steer`` drain as a
-standalone user row after the newest tool result, run-budget wrap-up notice, tool_call
+standalone user row appended after a live tool-result tail, run-budget wrap-up notice, tool_call
 argument sanitization, interrupt-placeholder ghost-row neutralisation, role-alternation repair),
 ``announce_api_call`` (verbose summary / quiet spinner) and, after the retry loop,
 ``apply_retry_restarts`` (consumes the ``TurnRetryState`` restart flags). Nothing here
@@ -173,11 +173,8 @@ def prepare_iteration(
     # 401 was a storm, and the pool benched the sole credential for all of them.
     agent._adopt_nous_key_before_expiry()
 
-    # Drain host notices and /steer together, once, before this continuation. One NEW
-    # user row follows the complete batch, never changing an already persisted tool
-    # or steer row. This also picks up notices queued by step_callback above.
-    _pre_api_steer = agent._drain_pending_steer()
-    _inject_steer_after_newest_tool_result(agent, messages, _pre_api_steer)
+    # Combine steers and host notices in one new row, without changing persisted history.
+    _deliver_pending_steer_at_tool_tail(agent, messages)
 
     # One-shot run-budget wrap-up notice at 80% of agent.run_budget_seconds, appended to the
     # newest tool result; off with no budget.
@@ -280,12 +277,23 @@ def _previous_tool_round(messages: Any) -> list:
     return []
 
 
-def _inject_steer_after_newest_tool_result(agent: Any, messages: Any, steer_text: str | None) -> None:
+def _deliver_pending_steer_at_tool_tail(agent: Any, messages: Any) -> bool:
+    """Leave steers and their tickets buffered until a tool or compressor continuation."""
+    from agent.plugin_live_notes import can_append_continuation_notice
+    if not can_append_continuation_notice(messages):
+        return False
+    return _inject_steer_after_newest_tool_result(agent, messages, agent._drain_pending_steer())
+
+
+def _inject_steer_after_newest_tool_result(agent: Any, messages: Any, steer_text: str | None) -> bool:
     """Drain notices/steer after the complete tool batch, never into frozen history."""
     from agent.plugin_live_notes import append_continuation_notice
-    if not append_continuation_notice(agent, messages, steer_text) and steer_text:
+    if append_continuation_notice(agent, messages, steer_text):
+        return True
+    if steer_text:
         from agent.steer_delivery import _requeue_pending_steer
         _requeue_pending_steer(agent, steer_text)
+    return False
 
 
 @dataclass
@@ -372,6 +380,9 @@ def begin_iteration(
 
     _redirect_text = agent._drain_pending_redirect()
     if _redirect_text:
+        # A steer accepted while a tool result is still the tail lands there first; once the
+        # correction rows follow, the tail is no longer a tool result and an insert would bury it.
+        _deliver_pending_steer_at_tool_tail(agent, messages)
         _apply_active_turn_redirect(agent, messages, _redirect_text)
         if isinstance(original_user_message, str):
             original_user_message = (

@@ -13,6 +13,7 @@ from hermes_cli.goals_relay_receipts import (
 
 
 import asyncio
+import contextlib
 import json
 import logging
 import math
@@ -2681,6 +2682,13 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         self._unreadable: Optional[GoalPersistenceError] = None
         self._state: Optional[GoalState] = None
         self.refresh()
+        self.superseded = False
+
+    @contextlib.contextmanager
+    def unless_replaced(self):
+        """Expose replacement to callers of the transactional goal evaluator."""
+        self.superseded = False
+        yield
 
     # --- introspection ------------------------------------------------
 
@@ -3412,11 +3420,15 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         during this turn survives its own input when ``turn_started_at`` is supplied.
         """
         from hermes_cli.goals_evaluation import evaluate_goal_snapshot
-        return evaluate_goal_snapshot(
+        decision = evaluate_goal_snapshot(
             self, last_response, user_initiated=user_initiated, external_event=external_event, notice_event=notice_event,
             background_processes=background_processes, active_delegations=active_delegations,
             evidence_session_id=evidence_session_id, turn_started_at=turn_started_at,
         )
+
+        # The snapshot commit already fences all concurrent edits, including replacements.
+        self.superseded = decision.get("verdict") == "interrupted"
+        return decision
 
     def _evaluate_after_turn(
         self, last_response: str, *, user_initiated: bool = True,

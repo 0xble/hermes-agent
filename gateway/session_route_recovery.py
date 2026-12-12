@@ -48,8 +48,9 @@ def _route_snapshot(authority, sid, route):
     storage lock there.
     """
     store = authority.runner.session_store
+    store._ensure_loaded()
     with store._lock:
-        entry = store._entry_locked(route)
+        entry = store._entries.get(route)
     owner = authority.logical_owner(entry.session_id) if entry is not None else None
     routed = (
         entry if entry is not None and entry.origin is not None and entry.session_key == route
@@ -84,8 +85,9 @@ def _row_source(row, platform, profile):
 def _names_another_conversation(authority, sid, route):
     """The lane's current routing entry names a conversation other than *sid* (``/new``, reset)."""
     store = authority.runner.session_store
+    store._ensure_loaded()
     with store._lock:
-        entry = store._entry_locked(route)
+        entry = store._entries.get(route)
     return entry is not None and authority.logical_owner(entry.session_id) != sid
 
 

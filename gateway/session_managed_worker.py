@@ -112,8 +112,9 @@ def _bootstrap(authority, ref, row, policy, scope, text=None):
     if 'kanban_card_v1' in row['payload']:
         request['kanban_card_v1'] = True
     config, model = _worker_config_and_model(authority, policy)
-    hydrated = replace(policy, model=model, config_json=json.dumps(config), request_json=json.dumps(request),
-                       terminal_json=json.dumps(terminal), credential_ref=None, config_secret_ref=None)
+    hydrated = replace(policy, model=model, toolsets=policy.current_toolsets(config), config_json=json.dumps(config),
+                       request_json=json.dumps(request), terminal_json=json.dumps(terminal),
+                       credential_ref=None, config_secret_ref=None)
     return {'version': 1, 'home': authority.profile_id, 'scope': scope,
             'policy': asdict(hydrated), 'api_key': route_launch_key(authority, policy, config),
             'text': row['payload']['text'] if text is None else text, 'route': live.route,

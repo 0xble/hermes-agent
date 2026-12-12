@@ -88,11 +88,10 @@ def run_worker_lineage_case(tmp_path, mode, invariant):
                 # Settlement follows enqueueing the warning, not the QueueListener's file flush.
                 # A worker that fails its own initialization reports managed_worker_exception: it is
                 # the card's failure, not the managed channel's loss (managed_worker_failed).
-                await async_wait_until(
-                    lambda: 'Managed worker lost: managed_worker_exception' in
-                    (home / 'logs/errors.log').read_text(),
-                    what='managed worker loss logged')
-                errors = (home / 'logs/errors.log').read_text()
+                log = home / 'logs/errors.log'
+                await async_wait_until(lambda: log.is_file() and 'Managed worker lost: managed_worker_exception'
+                                       in log.read_text(), timeout=30, interval=.02, what='worker loss logged')
+                errors = log.read_text()
                 assert 'Managed worker lost: managed_worker_exception' in errors
                 assert 'Managed worker lost: managed_worker_failed' not in errors
                 assert 'invalid_worker_frame' not in errors

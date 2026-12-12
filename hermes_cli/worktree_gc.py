@@ -111,16 +111,16 @@ def _git(args: list, cwd: str, timeout: int = 15, *, binary: bool = False) -> su
     system config) because ``status`` executes the repo's ``core.fsmonitor`` and clean
     filters (GHSA-7x36-8jrh-v4pw).
     """
-    from hermes_cli._subprocess_compat import FILTER_DISCOVERY_FAILED, noninteractive_repo_git_env
+    from hermes_cli._subprocess_compat import FILTER_DISCOVERY_FAILED, workspace_git
     argv = ["git", "-c", "core.excludesFile=", *args]
-    env = noninteractive_repo_git_env(cwd)
-    if env is None:
+    guarded = workspace_git(cwd)
+    if guarded is None:
         return subprocess.CompletedProcess(args=argv, returncode=1, stdout=b"" if binary else "",
                                            stderr=FILTER_DISCOVERY_FAILED)
     try:
         if binary:  # run_git decodes text; the NUL-delimited porcelain reads need raw bytes
             return _run(argv, timeout, cwd, env=env, binary=True)
-        return run_git(["-c", "core.excludesFile=", *args], cwd=cwd, env=env, timeout=timeout)
+        return run_git(["-c", "core.excludesFile=", *args], cwd=cwd, env=guarded[1], timeout=timeout, git=guarded[0])
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(args=argv, returncode=124,
                                            stdout=b"" if binary else "", stderr=f"timeout after {timeout}s")

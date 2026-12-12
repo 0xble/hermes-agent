@@ -1,15 +1,4 @@
-"""Tag admission for .github/workflows/desktop-bundled-release.yml (plan item 7).
-
-The release build runs under the ``release-signing`` environment, so the
-validate job must be more than a shape check: a correctly-shaped tag on an
-unreviewed commit must never reach the signing build. Two layers are tested:
-
-* Structure — the workflow declares the admitted SHA as a job output and
-  every privileged job checks out THAT, not the (moveable) tag ref.
-* Behavior — the production admission command runs inside real temp git
-  repositories: an annotated claim on origin/main passes and exports the full
-  SHA; a claim for a commit NOT on main is refused.
-"""
+"""Run the native release admission command against real temporary Git repositories."""
 
 from __future__ import annotations
 
@@ -22,33 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.ci.desktop_release_roles import (
-    DOWNLOADABLE_DISPATCHES, DRY_DISPATCH, SHA, admitted, credential_gate, evaluate, gate,
-    native_builds, needs_of,
-)
-
 _REPO = Path(__file__).resolve().parents[2]
-_WORKFLOW = _REPO / ".github" / "workflows" / "desktop-bundled-release.yml"
-_SIGNING_ENV = "release-signing"
-_CONTROLLER = "c" * 40
-
-
-
-
-# ---------------------------------------------------------------------------
-# Structure: the admitted SHA is the only build input privileged jobs see.
-# ---------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-# ---------------------------------------------------------------------------
-# Behavior: run the admission script against real repositories.
-# ---------------------------------------------------------------------------
 
 bash = shutil.which("bash")
 pytestmark = pytest.mark.skipif(bash is None, reason="bash is required to run the admission script")

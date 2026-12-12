@@ -368,8 +368,9 @@ def claim_next(*, execution_id: Optional[str] = None) -> Optional[dict]:
     with _transaction() as conn:
         # created_at carries a DST-varying offset: order by instant, not text.
         rows = conn.execute(
-            "SELECT execution_id, job_json, for_failure, status, owner_process_id, owner_pid, owner_started_at "
-            "FROM deliveries WHERE status IN ('reviewing','delivering')",
+            "SELECT execution_id, job_json, for_failure, terminal_gate, created_at FROM deliveries "
+            "WHERE status='pending' AND (? IS NULL OR execution_id=?) "
+            "ORDER BY julianday(created_at), created_at, execution_id",
             (execution_id, execution_id),
         ).fetchall()
         row = None

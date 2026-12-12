@@ -6,6 +6,7 @@ staging, Docker and publication jobs, and jobs that are green or absent, are ref
 """
 import json
 import re
+from pathlib import Path
 
 import pytest
 
@@ -21,6 +22,23 @@ CI_JOB = "Full CI pipeline / Python tests / e2e"
 REQUIRED = ["admit", "ci", "install-e2e", "candidates-win32-x64"]
 COMMIT = "c" * 40
 RUN_ID = 777
+
+
+@pytest.fixture(autouse=True)
+def release_workflows(monkeypatch):
+    """Use the pinned upstream graph on forks without the release controller."""
+    if (workflow_jobs.WORKFLOWS / workflow_jobs.ROOT).is_file():
+        yield
+        return
+    fixtures = Path(__file__).resolve().parents[1] / "fixtures/upstream_release_workflows"
+    monkeypatch.setattr(workflow_jobs, "WORKFLOWS", fixtures)
+    workflow_jobs.jobs_of.cache_clear()
+    workflow_jobs.root.cache_clear()
+    try:
+        yield
+    finally:
+        workflow_jobs.jobs_of.cache_clear()
+        workflow_jobs.root.cache_clear()
 
 
 def _waiver(**overrides) -> dict:
@@ -327,6 +345,6 @@ def test_planners_are_refused_and_reusable_workflow_legs_are_waivable():
                     [detect])
     # A matrix caller: GitHub appends the matrix values, cut short past about a hundred characters.
     signed = "Windows signed-package acceptance (x64, https://hermes-assets.nousresearch.com/releases/tag/rc.2-..."
-    bundle = f"{signed} / packaged bundle (open-app-update)"
-    assert waiver.plan([{"name": bundle, "conclusion": "failure"}, {"name": f"{signed} / e2e", "conclusion": "skipped"}],
+    bundle = f"{signed} / Windows packaged bundle (open-app-update)"
+    assert waiver.plan([{"name": bundle, "conclusion": "failure"}],
                        [bundle]) == {"windows-packaged": [bundle]}

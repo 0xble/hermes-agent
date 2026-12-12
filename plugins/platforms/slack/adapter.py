@@ -80,6 +80,9 @@ try:  # sibling modules; support both package and flat plugin-dir import
     from .message_delivery import apply_context_fallback
     from .mrkdwn_escape import HTML_ENTITIES as _SLACK_HTML_ENTITIES, HTML_ENTITY_RE as _SLACK_HTML_ENTITY_RE
     from .mrkdwn_escape import escape_broadcasts, escape_mrkdwn
+    from .file_urls import is_slack_file_url, is_slack_signin_redirect
+    from .adapter_authorship import (
+        USER_MENTION_RE, attachment_label, inert_special_labels, not_senders_file, splice_mentions, unfurl_part)
     from .adapter_forwarded import (
         append_forwards, files_with_forwarded, is_forward, own_bot_ids, shared_message_sections,
         slack_file_marker as _slack_file_marker)
@@ -101,9 +104,12 @@ except ImportError:  # pragma: no cover - plugin loaded outside package context
     from message_delivery import apply_context_fallback  # type: ignore
     from mrkdwn_escape import HTML_ENTITIES as _SLACK_HTML_ENTITIES, HTML_ENTITY_RE as _SLACK_HTML_ENTITY_RE  # type: ignore
     from mrkdwn_escape import escape_broadcasts, escape_mrkdwn  # type: ignore
+    from adapter_authorship import (  # type: ignore
+        USER_MENTION_RE, attachment_label, inert_special_labels, not_senders_file, splice_mentions, unfurl_part)
     from adapter_forwarded import (  # type: ignore
         append_forwards, files_with_forwarded, is_forward, own_bot_ids, shared_message_sections,
         slack_file_marker as _slack_file_marker)
+    from file_urls import is_slack_file_url, is_slack_signin_redirect  # type: ignore
 
 
 logger = logging.getLogger(__name__)
@@ -145,7 +151,7 @@ async def _read_slack_stream_body(response: Any, *, max_bytes: Optional[int]) ->
 
 def _slack_redirect_target(
     response: Any, *, redirect_count: int, is_safe_url: Callable[[str], bool],
-    is_slack_cdn_url: Callable[[str], bool],
+    html_label: str,
 ) -> str:
     """Validate a Slack file redirect before the bearer token follows it."""
     from utils.url_safety import redirect_target_from_response
@@ -157,7 +163,11 @@ def _slack_redirect_target(
         raise ValueError(
             "Blocked unsafe Slack file redirect (SSRF protection): "
             f"{safe_url_for_log(target)}")
-    if not is_slack_cdn_url(target):
+    if not is_slack_file_url(target):
+        if is_slack_signin_redirect(target):
+            raise ValueError(
+                f"Slack returned HTML instead of {html_label} (sign-in redirect); "
+                "check bot token scopes and file permissions")
         raise ValueError(
             "Blocked non-Slack-CDN file redirect (token-exfiltration protection): "
             f"{safe_url_for_log(target)}")
@@ -1038,11 +1048,6 @@ _SLACK_API_ERROR_TEMPLATES = (
      "({error}). Check workspace permissions/scopes and reinstall if needed."))
 
 
-def _attachment_label(file_obj: Optional[dict[str, Any]]) -> str:
-    """Human label for a Slack file object in user-facing diagnostics."""
-    return str((file_obj or {}).get("name") or (file_obj or {}).get("id") or "this attachment")
-
-
 def _is_transient_transport_error(e: BaseException) -> bool:
     """Timeout or aiohttp connection error that is NOT a permanent TLS failure.
     ``aiohttp`` is looked up via ``globals()`` so tests can stub/remove it."""
@@ -1485,7 +1490,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
         error = str(response.get("error", "") or "").strip()
         if not error:
             return None
-        file_label = _attachment_label(file_obj)
+        file_label = attachment_label(file_obj)
         if error == "missing_scope":
             needed = str(response.get("needed", "") or "").strip()
             provided = str(response.get("provided", "") or "").strip()
@@ -1503,7 +1508,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
         self, exc: Exception, *, file_obj: Optional[dict[str, Any]] = None) -> Optional[str]:
         """Translate Slack download exceptions into user-facing attachment diagnostics."""
         return self._describe_slack_api_error(getattr(exc, "response", None), file_obj=file_obj) or (
-            describe_download_exception(exc, _attachment_label(file_obj)))
+            describe_download_exception(exc, attachment_label(file_obj)))
 
     # Slash-command ephemeral helpers. response_url is valid 30 min; the much shorter TTL avoids
     # routing unrelated messages as ephemeral after a slow/dropped handler. Hard cap because TTL
@@ -1874,7 +1879,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
             # Reset so a reconnect with dropped/rotated tokens carries no stale identities.
             self._bot_user_id = self._bot_display_name = None
             self._team_clients, self._team_bot_user_ids, self._team_bot_names = {}, {}, {}
-            self._app = AsyncApp(
+            self._app = AsyncApp(name="hermes-slack",
                 token=bot_tokens[0], client=self._new_web_client(bot_tokens[0], proxy_url),
                 before_authorize=_slack_per_request_proxy_middleware(proxy_url))
             _apply_slack_proxy(self._app.client, proxy_url)
@@ -3353,18 +3358,16 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
         return name
 
     async def _humanize_user_mentions(self, text: str, chat_id: str = "", team_id: str = "") -> str:
-        """``<@UID>`` → ``@DisplayName`` (opaque IDs make the agent confuse a human's mention with
-        its own). The bot's own mention is stripped before this runs."""
-        if not text or "<@" not in text:
+        """``<@UID>`` → ``@DisplayName`` (opaque IDs make the agent confuse a human's mention with its
+        own), with ``@`` references inert (``splice_mentions``). The bot's own mention is stripped before this runs."""
+        if not text or ("<@" not in text and "<!" not in text):
             return text
-        # Keep only the ID; tokens may carry a label like <@U123|alice>.
-        for uid in set(re.findall(r"<@([A-Z0-9]+)(?:\|[^>]*)?>", text)):
+        matches = list(USER_MENTION_RE.finditer(text))
+        names: dict[str, str] = {}
+        for uid in {match.group(1) for match in matches}:
             name = await self._resolve_user_name(uid, chat_id=chat_id, team_id=team_id)
-            display = (name or uid).strip() or uid
-            # Function replacement inserts the user-set name verbatim; as a template ``re`` would
-            # parse backslashes/group refs (``dev\ops`` raises; ``\g<0>`` re-injects the mention).
-            text = re.sub(rf"<@{uid}(?:\|[^>]*)?>", lambda _m, _name=f"@{display}": _name, text)
-        return text
+            names[uid] = (name or uid).strip() or uid
+        return splice_mentions(text, matches, names)
 
     def _build_identity_prompt(self, team_id: str = "") -> str:
         """Ephemeral system-prompt line naming the bot's handle, injected via the per-turn
@@ -4246,7 +4249,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
                 continue
             if att_footer:
                 section = f"{section}\n   _{att_footer}_"
-            att_parts.append(section)
+            att_parts.append(unfurl_part(att, section, header, att_text, att_fallback, att_footer))
         if att_parts:
             text = (text.strip() + "\n\n" + "\n\n".join(att_parts)).strip()
             logger.debug("Slack: appended %d link unfurl(s) to message text", len(att_parts))
@@ -4720,7 +4723,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
         # above); render as ``@DisplayName`` so the agent knows who is addressed.
         text = await self._humanize_user_mentions(text, chat_id=channel_id, team_id=team_id)
         return MessageEvent(
-            text=(command_probe_text if is_command_text else text),
+            text=(inert_special_labels(command_probe_text) if is_command_text else text),
             message_type=msg_type,
             source=source,
             raw_message=event,
@@ -4759,7 +4762,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
             if notices is not None:
                 detail = self._describe_slack_api_error(getattr(e, "response", None), file_obj=f)
                 detail = detail or (
-                    f"Slack attachment {_attachment_label(f)} could not be resolved via files.info. "
+                    f"Slack attachment {attachment_label(f)} could not be resolved via files.info. "
                     "The file contents are unavailable.")
                 self._note_attachment_failure(
                     notices, detail, "[Slack] files.info error for %s: %s", file_id, e, exc_info=True
@@ -4770,7 +4773,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
         if notices is not None:
             detail = self._describe_slack_api_error(info_resp, file_obj=f)
             detail = detail or (
-                f"Slack attachment {_attachment_label(f)} could not be resolved via files.info. "
+                f"Slack attachment {attachment_label(f)} could not be resolved via files.info. "
                 "The file contents are unavailable.")
             self._note_attachment_failure(
                 notices, detail, "[Slack] files.info failed for %s: %s", file_id,
@@ -4841,7 +4844,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
             return None
         if file_size is not None and file_size > _SLACK_INBOUND_DOCUMENT_MAX_BYTES:
             raise _SlackInboundFileTooLarge(
-                f"Slack attachment {_attachment_label(f)} exceeds the "
+                f"Slack attachment {attachment_label(f)} exceeds the "
                 f"{_SLACK_INBOUND_DOCUMENT_MAX_BYTES // (1024 * 1024)} MB inbound document limit.")
         raw_bytes = await self._download_slack_file_bytes(
             url, team_id=team_id, max_bytes=_SLACK_INBOUND_DOCUMENT_MAX_BYTES)
@@ -4873,7 +4876,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
         media_types = list(thread_root_media_types)
         media_text_inlined: list[bool] = [False] * len(media_urls)
         notices: list[str] = []
-        for f in files_with_forwarded(event.get("files"), event.get("attachments")):
+        not_senders = not_senders_file(event)
+        for i, f in enumerate(files_with_forwarded(event.get("files"), event.get("attachments"))):
             if not isinstance(f, dict):
                 continue
             marker = _slack_file_marker(f)
@@ -4891,7 +4895,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
             if not url:
                 notices.append(marker)
                 notices.append(
-                    f"Slack attachment {_attachment_label(f)} could not be downloaded because "
+                    f"Slack attachment {attachment_label(f)} could not be downloaded because "
                     "Slack did not provide a download URL.")
                 continue
             kind = self._slack_file_kind(f, mimetype)
@@ -4906,13 +4910,15 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
                         oversized = False
                     if oversized:
                         notices.append(skipped_attachment_notice(
-                            "Slack", _attachment_label(f), raw_size, _SLACK_MAX_DOCUMENT_BYTES, mimetype))
+                            "Slack", attachment_label(f), raw_size, _SLACK_MAX_DOCUMENT_BYTES, mimetype))
                     else:
                         notices.append(
-                            f"Slack attachment {_attachment_label(f)} was not cached because its "
+                            f"Slack attachment {attachment_label(f)} was not cached because its "
                             "metadata is invalid.")
                     continue
                 cached_path, media_type, injection = cached
+                if not_senders(i, f):  # forwarded, or shared from another member: path note only
+                    injection = ""
                 media_urls.append(cached_path)
                 media_types.append(media_type)
                 text, (inlined,) = inline_document_text(text, injection, [bool(injection)])
@@ -4923,7 +4929,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
             except Exception as e:  # pragma: no cover - defensive logging
                 detail = self._describe_slack_download_failure(e, file_obj=f)
                 detail = detail or (
-                    f"Slack attachment {_attachment_label(f)} could not be downloaded. "
+                    f"Slack attachment {attachment_label(f)} could not be downloaded. "
                     "The file is still identified above, but its contents are unavailable.")
                 notices.append(marker)
                 self._note_attachment_failure(
@@ -6312,24 +6318,6 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
         except Exception:
             return False
 
-    # Slack CDN hosts (``files.slack.com``, Enterprise Grid ``*.slack.com``, legacy
-    # ``*.slack-files.com``). Downloads send the bot token as a Bearer header, so a forged URL
-    # could exfiltrate it to ANY host; the private-IP SSRF check cannot close that hole.
-    _SLACK_CDN_HOST_SUFFIXES = (".slack.com", ".slack-files.com")
-    _SLACK_CDN_EXACT_HOSTS = frozenset({"slack.com", "slack-files.com"})
-
-    @classmethod
-    def _is_slack_cdn_url(cls, url: str) -> bool:
-        """Return True when *url* is an https URL on a Slack CDN host."""
-        from urllib.parse import urlparse
-        try:
-            parsed = urlparse(url)
-        except ValueError:
-            return False
-        host = (parsed.hostname or "").lower().rstrip(".")
-        return bool(host) and parsed.scheme == "https" and (
-            host in cls._SLACK_CDN_EXACT_HOSTS or host.endswith(cls._SLACK_CDN_HOST_SUFFIXES))
-
     def _resolve_download_token(self, url: str, team_id: str = "") -> str:
         """Download token: explicit team_id, else the team parsed from ``files-pri/<TEAM>-<FILE>/``
         (events may lack team info; the wrong token yields an HTML login page), else primary."""
@@ -6357,7 +6345,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
         if not is_safe_url(url):
             raise ValueError(
                 f"Blocked unsafe Slack file URL (SSRF protection): {safe_url_for_log(url)}")
-        if not self._is_slack_cdn_url(url):
+        if not is_slack_file_url(url):
             raise ValueError(
                 "Blocked non-Slack-CDN file URL (token-exfiltration protection): "
                 f"{safe_url_for_log(url)}")
@@ -6379,7 +6367,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
                                 download_url = _slack_redirect_target(
                                     response, redirect_count=redirect_count,
                                     is_safe_url=is_safe_url,
-                                    is_slack_cdn_url=self._is_slack_cdn_url)
+                                    html_label=html_label)
                                 redirect_count += 1
                                 continue
                             response.raise_for_status()

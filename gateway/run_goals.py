@@ -774,10 +774,12 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         user_initiated: bool = False, external_event: bool = False, notice_event: bool = False,
         goal_instance: Optional[float] = None,
         invalidation_epoch: Optional[int] = None,
-        run_generation: int | None = None,
+        run_generation: int | None = None, turn_received_at: float | None = None,
     ) -> None:
-        """Judge after delivery and enqueue the continuation behind work already admitted to the route.
-        """
+        """Run the goal judge after a gateway turn (AFTER delivery) and, if still active, enqueue a
+        continuation through the adapter FIFO so a simultaneous real user message takes priority.
+        A goal set after the turn arrived (a local mid-run /goal) is not judged by it: its client
+        submits the kickoff once the turn settles."""
         from gateway.wake import automatic_route_available
 
         def is_current():
@@ -797,6 +799,8 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         if mgr is None:
             return
         if not mgr.is_active():
+            return
+        if isinstance(turn_received_at, (int, float)) and turn_received_at < mgr.state.created_at:
             return
         # A continuation turn answers the goal instance it was stamped for. If that goal was
         # replaced or cleared and re-set while the turn ran, its response is not evidence for the
@@ -823,15 +827,21 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         turn_state = getattr(self, "_peek_session_state", lambda _key: None)(
             getattr(session_entry, "session_key", ""))
         turn_started_at = (turn_state.conversation.last_turn_started_at or None) if turn_state else None
+
+        def judge():
+            if not is_current():
+                return {}
+            with mgr.unless_replaced():
+                return mgr.evaluate_after_turn(
+                    final_response or "", user_initiated=user_initiated,
+                    external_event=external_event, notice_event=notice_event,
+                    turn_started_at=turn_started_at, background_processes=_bg_procs,
+                    active_delegations=_active_deleg,
+                )
         decision = await self._run_in_executor_with_context(
-            lambda: mgr.evaluate_after_turn(
-                final_response or "", user_initiated=user_initiated, external_event=external_event, notice_event=notice_event,
-                turn_started_at=turn_started_at,
-                background_processes=_bg_procs,
-                active_delegations=_active_deleg,
-            ) if is_current() else {},
+            judge,
         )
-        if not is_current():
+        if not is_current() or mgr.superseded is True:
             return
         msg = decision.get("message") or ""
         # Routine parked/continuing/wait-age text remains durable bookkeeping and log output, but
@@ -1207,7 +1217,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                 or str(getattr(event, "_outbox_admission_id", "") or "").startswith("resume:")
             )
             origin_event = (
-                (
+
                     metadata.get("notification_origin") in {
                         "process_registry_synthetic", "delegation_result", "cron_delivery", "relay_delivery",
                     }
@@ -1222,7 +1232,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                             and identity.get("goal_instance") is None
                         )
                     )
-                )
+
             )
             # Kanban and other category-only notices are fresh results but not the evidence a
             # process, delegation, cron or relay wait is for, so a live explicit timed wait keeps them parked.
@@ -1248,7 +1258,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             # A queued chain is judged once, on its terminal turn's response (identity above).
             goal_kwargs = {
                 "user_initiated": bool(identity.get("user_turn")), "external_event": external_event,
-                "notice_event": notice_event,
+                "notice_event": notice_event, "turn_received_at": getattr(event, "_received_at", None),
             }
             # A stamped continuation turn is judged only against the goal instance it served.
             instance = identity.get("goal_instance")
