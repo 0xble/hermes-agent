@@ -467,6 +467,19 @@ class GatewayPluginInjectionMixin:
         lane = (route is not None and route.identity is not None
                 and await self._relay_topic_lane(authority, event.source, session_key, plugin_id))
         if not lane or authorize is not None:
+            if route is not None and authorize is None and session_relay_topic._topic(event.source) is not None:
+                # The source was read before the lane was chosen, and a named human may have committed
+                # in between: admit against the committed names read now, and once more if a human
+                # commits while this write is being prepared.
+                for attempt in range(2):
+                    event = replace(event, source=await session_relay_topic.committed_names(
+                        self, authority, session_key, event.source))
+                    try:
+                        return await authority.admit_automation(
+                            adapter, event, identity, authorize_write=twin, relay_topic=False)
+                    except RuntimeStoreError as exc:
+                        if attempt or exc.reason != "admission_conflict" or exc.field == "request_id":
+                            raise
             return await authority.admit_automation(
                 adapter, event, identity, authorize_write=authorize or twin, relay_topic=lane)
         owner = await run_store_call(authority.logical_owner, session_id)

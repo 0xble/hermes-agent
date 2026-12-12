@@ -915,6 +915,10 @@ def build_session_key(
     return ":".join(str(part) for part in parts)
 
 
+class RouteRemovalUnconfirmed(RuntimeError):
+    """A route's removal was written but state.db still holds the route: not durable yet, retry."""
+
+
 class _SessionFlight:
     def __init__(self) -> None:
         self.event = threading.Event()
@@ -1691,16 +1695,42 @@ class SessionStore(
         keeps the route or finds it gone and opens its own. *reclaim* runs under the same lock, after
         the route is validated and before it is dropped, so the row it removes can never be one a
         message has since claimed through the route; it returns False to keep the route (its row was
-        admitted against meanwhile). True = dropped."""
+        admitted against meanwhile). True = dropped, durably.
+
+        Only the memory step holds the store lock: the route is validated and unpublished there, so a
+        message arriving after it opens its own route. The row removal and the routing write run
+        after the lock is released, and a held state.db writer never stalls other routing lookups.
+        Any failure puts the route back, so a retry finds the state it started from."""
         with self._lock:
             entry = self._entry_locked(session_key)
             if entry is None or entry.session_id != session_id or entry.updated_at != entry.created_at:
                 return False
-            if reclaim is not None and not reclaim():
-                return False
             self._entries.pop(session_key, None)
-            self._save()
+            data, generation = self._snapshot_routing_locked()
+        try:
+            if reclaim is not None and not reclaim():
+                self._republish_untouched_route(entry)
+                return False
+            self._persist_routing_data(data, generation)
+            self._confirm_route_removed(session_key, session_id)
+        except BaseException:
+            self._republish_untouched_route(entry)
+            raise
         return True
+
+    def _republish_untouched_route(self, entry: SessionEntry) -> None:
+        """Put an unpublished route back unless its key was taken again meanwhile."""
+        with self._lock:
+            self._entries.setdefault(entry.session_key, entry)
+
+    def _confirm_route_removed(self, session_key: str, session_id: str) -> None:
+        """The routing index save logs a state.db failure and carries on once the sessions.json mirror
+        is written, so a removal is durable only when state.db no longer names the route: otherwise
+        the next start loads it back."""
+        loader = self._routing_db_method("load_gateway_routing_entry")
+        raw = loader(session_key, scope=self._routing_scope()) if loader is not None else None
+        if raw and json.loads(raw).get("session_id") == session_id:
+            raise RouteRemovalUnconfirmed(session_key)
 
     def restore_route(self, entry: SessionEntry, *, expected_session_id: str) -> bool:
         """Undo a ``switch_session`` that could not complete: put *entry* (the route as it was, pins

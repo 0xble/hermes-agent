@@ -10,6 +10,7 @@ from typing import Callable, NamedTuple, Optional
 
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
+from gateway.session import RouteRemovalUnconfirmed
 from gateway.session_authorities import active_authority
 from hermes_state_errors import is_sqlite_lock_error
 from hermes_state_runtime import RuntimeStoreError
@@ -124,9 +125,9 @@ def chained(*guards):
     return guard
 
 
-# The reclaim runs inside the route store's lock, so it waits for the state.db writer only briefly:
-# a held writer refuses it and the background retry below takes over, instead of stalling every
-# routing lookup behind the lock.
+# The reclaim runs on the delivery's path, so it waits for the state.db writer only briefly: a held
+# writer refuses it and the background retry below takes over. It never holds the route store's
+# lock while it waits, so routing lookups do not queue behind it.
 _RECLAIM_PATIENCE_S = 0.25
 
 
@@ -154,8 +155,8 @@ async def _release_until_done(authority, key, session_id):
         try:
             await run_store_call(_release_unadmitted, authority, key, session_id)
             return
-        except sqlite3.OperationalError as exc:
-            if not lock_refusal(exc):
+        except (sqlite3.OperationalError, RouteRemovalUnconfirmed) as exc:
+            if not reclaim_retryable(exc):
                 logger.warning('Relay topic wake refused; its empty route stays', exc_info=True)
                 return
         await asyncio.sleep(delay)
@@ -169,13 +170,19 @@ async def reclaim(runner, authority, key, session_id):
     try:
         await run_store_call(_release_unadmitted, authority, key, session_id)
         return
-    except sqlite3.OperationalError as exc:
-        if not lock_refusal(exc):
+    except (sqlite3.OperationalError, RouteRemovalUnconfirmed) as exc:
+        if not reclaim_retryable(exc):
             logger.warning('Relay topic wake refused; its empty route stays', exc_info=True)
             return
     task = asyncio.get_running_loop().create_task(_release_until_done(authority, key, session_id))
     runner._background_tasks.add(task)
     task.add_done_callback(runner._background_tasks.discard)
+
+
+def reclaim_retryable(exc):
+    """Whether a failed reclaim changed nothing durable: the writer was held, or the route's removal
+    did not reach state.db (the route is back in memory, so a rerun starts from the same state)."""
+    return isinstance(exc, RouteRemovalUnconfirmed) or lock_refusal(exc)
 
 
 def lock_refusal(exc):

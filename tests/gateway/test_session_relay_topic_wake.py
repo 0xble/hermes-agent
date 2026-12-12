@@ -891,3 +891,96 @@ async def test_a_keyed_wake_note_without_a_valid_correlation_is_refused(topic_ga
     result = await asyncio.to_thread(_keyed, relay, first.session_key, "ordinary", None)
     assert result.accepted, result
     await async_wait_until(lambda: len(turns) == 3, timeout=20, what="the ordinary note")
+
+
+@pytest.mark.asyncio
+async def test_a_named_human_committing_before_the_lane_is_chosen_does_not_refuse_the_note(topic_gateway, monkeypatch):
+    """The keyed note read the route's nameless source, then a named human committed, and only then
+    is the topic classified: the ordinary admission uses the names committed by that point."""
+    from gateway.platforms.event import MessageEvent
+    runner, adapter, _authority, relay, _desk, _source, sent, turns = topic_gateway
+    first = await _wake(relay, turns)
+    original = runner._relay_topic_lane
+    raced = []
+
+    async def human_commits_then_classify(*args, **kwargs):
+        if not raced:
+            raced.append(True)
+            await adapter.handle_message(MessageEvent(text="human", source=_named_source(adapter), message_id="h1"))
+            await async_wait_until(lambda: len(turns) == 2, timeout=20, what="the human turn")
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "_relay_topic_lane", human_commits_then_classify)
+    result = await asyncio.to_thread(_keyed, relay, first.session_key, "keyed", CORR2)
+    assert result.accepted and result.reason == "adopted", result
+    await async_wait_until(lambda: len(turns) == 3, timeout=20, what="the keyed note")
+    assert [event.text for event in turns] == ["first", "human", "keyed"]
+    assert not [item for item in sent if item[3] == 0]
+
+
+@pytest.mark.asyncio
+async def test_the_reclaim_never_waits_on_the_writer_inside_the_route_lock(topic_gateway, monkeypatch):
+    """A foreign writer holds state.db while the refused wake takes its route back: other routing
+    lookups (which take the store lock) keep moving meanwhile."""
+    import threading
+    from hermes_state_runtime import RuntimeStoreError
+    runner, _adapter, authority, relay, _desk, source, _sent, _turns = topic_gateway
+    store = runner.session_store
+    original = authority.db.discard_unused_session
+    probes = []
+
+    def discard_while_lookups_proceed(session_id, patience_s=None):
+        def lookup():
+            with store._lock:
+                pass
+        thread = threading.Thread(target=lookup, daemon=True)
+        thread.start()
+        thread.join(timeout=5)
+        probes.append(not thread.is_alive())
+        return original(session_id, patience_s=patience_s)
+
+    async def refuse(*args, **kwargs):
+        raise RuntimeStoreError("queue_full")
+
+    monkeypatch.setattr(authority, "admit_automation", refuse)
+    monkeypatch.setattr(authority.db, "discard_unused_session", discard_while_lookups_proceed)
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert not result.accepted and result.reason == "queue_full"
+    assert probes == [True] and store.lookup_by_session_key(_topic_key(runner, source)) is None
+
+
+@pytest.mark.asyncio
+async def test_a_reclaim_is_durable_only_once_state_db_drops_the_route(topic_gateway, monkeypatch):
+    """The routing save logs a state.db failure and goes on once sessions.json is written. The
+    reclaim treats that as not done: the route stays until a retry removes it from state.db, so a
+    restart cannot load it back."""
+    import sqlite3
+    from hermes_state_runtime import RuntimeStoreError
+    runner, _adapter, authority, relay, _desk, source, _sent, turns = topic_gateway
+    store = runner.session_store
+    key = _topic_key(runner, source)
+    original = authority.db.apply_gateway_routing_delta
+    failures = []
+
+    def fail_once(upserts, removed, **kwargs):
+        if list(removed) and not failures:  # the removal's save, not the route's creation
+            failures.append(True)
+            raise sqlite3.OperationalError("database is locked")
+        return original(upserts, removed, **kwargs)
+
+    async def refuse(*args, **kwargs):
+        raise RuntimeStoreError("queue_full")
+
+    monkeypatch.setattr(authority, "admit_automation", refuse)
+    monkeypatch.setattr(authority.db, "apply_gateway_routing_delta", fail_once)
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert not result.accepted and result.reason == "queue_full"
+    await async_wait_until(
+        lambda: authority.db.load_gateway_routing_entry(key, scope=store._routing_scope()) is None,
+        timeout=30, what="the route leaving state.db")
+    assert failures and store.lookup_by_session_key(key) is None
+    from gateway.session import SessionStore
+    reloaded = SessionStore(store.sessions_dir, store.config)
+    reloaded._db = authority.db
+    assert reloaded.lookup_by_session_key(key) is None
+    assert turns == []
