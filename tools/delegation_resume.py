@@ -777,16 +777,6 @@ def retry_notice_is_current(delegation_id: str, claim: str) -> bool:
                 and record["retry_claim"] == claim)
 
 
-def _resume_promise_live(entry: dict[str, Any]) -> bool:
-    """A child waiting on its promised automatic resume whose promise has not already lapsed. A promise past its own
-    ``gives_up_at`` will never start, so it owns nothing and the normal retry classification applies."""
-    from tools.delegate_tool_auto_resume import enabled, waiting_on_resume
-    if not waiting_on_resume(entry) or not enabled():  # turned off: the next tick gives up instead of resuming
-        return False
-    auto = entry.get("auto_resume")
-    return not (isinstance(auto, dict) and auto.get("gives_up_at") and float(auto["gives_up_at"]) <= time.time())
-
-
 def classify_outcome(record: dict[str, Any]) -> tuple[str, str]:
     """``(verdict, reason)`` with verdict ``none`` | ``retry`` | ``terminal``. Pure; no I/O."""
     state = record["state"]
@@ -796,9 +786,12 @@ def classify_outcome(record: dict[str, Any]) -> tuple[str, str]:
     if not (record["parent_session_id"] or record["origin_session_id"]):
         return RETRY_NONE, "stateless origin"  # cron/one-shot: no chat owns a recovery
     results = _child_results(record)
-    if all(_resume_promise_live(r) for r in results or [record["result"]]):
-        # Every child's stop promised an automatic resume (delegate_tool_auto_resume): it is the one recovery, and a
-        # retry notice here would make the parent re-dispatch the same work beside it.
+    from tools.delegate_tool_auto_resume import waiting_on_resume
+    if all(waiting_on_resume(r) for r in results or [record["result"]]):
+        # Every child's stop promised an automatic resume (delegate_tool_auto_resume). The scheduler owes the parent
+        # one report per promised child, the resumed run's result or one give-up failure (its own ledger row), whether
+        # the promise lapses, is turned off or never starts. That is the one recovery: a retry notice here would make
+        # the parent re-dispatch the same work beside it.
         return RETRY_NONE, "automatic resume pending"
     failed = [r for r in results if r.get("status") not in _OK_STATUSES]
     if state == "completed" and not failed:

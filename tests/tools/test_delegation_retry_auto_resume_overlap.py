@@ -58,16 +58,33 @@ def test_unpromised_failure_still_retries(is_batch):
 
 
 @pytest.mark.parametrize("is_batch", [True, False])
-def test_lapsed_promise_still_retries(is_batch):
+def test_a_lapsed_promise_is_still_owned_by_the_scheduler(is_batch):
+    # Past its deadline the scheduler delivers the one give-up failure itself; a retry notice would double it.
     lapsed = {"at": time.time() - 60, "attempt": 1, "gives_up_at": time.time() - 1}
     now = _failed_unit("deleg_lapsed", _timeout(auto_resume=lapsed), is_batch=is_batch)
-    plan = dr.schedule_retry("deleg_lapsed", now=now)
-    assert plan["retry_state"] == dr.RETRY_SCHEDULED
+    assert dr.schedule_retry("deleg_lapsed", now=now) is None
+    assert dr.retry_status("deleg_lapsed")["retry_state"] == dr.RETRY_NONE
 
 
-def test_auto_resume_turned_off_still_retries():
+def test_auto_resume_turned_off_after_the_stop_is_still_owned_by_the_scheduler():
     import tools.delegate_tool_auto_resume as ar
     now = _failed_unit("deleg_off", _timeout(auto_resume=PROMISE), is_batch=False)
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(ar, "enabled", lambda: False)
-        assert dr.schedule_retry("deleg_off", now=now)["retry_state"] == dr.RETRY_SCHEDULED
+        mp.setattr(ar, "enabled", lambda: False)  # the next tick gives up with its one report
+        assert dr.schedule_retry("deleg_off", now=now) is None
+
+
+@pytest.mark.parametrize("marker", [{"waiting_to_resume": ["sa-0-aaaa1111"]}, {"unstarted_auto": True}])
+def test_every_scheduler_owned_marker_suppresses_the_retry_notice(marker):
+    now = _failed_unit("deleg_marker", _timeout(**marker), is_batch=False)
+    assert dr.schedule_retry("deleg_marker", now=now) is None
+
+
+def test_a_mixed_unit_with_an_unpromised_failure_still_retries():
+    now = _failed_unit("deleg_mixed", _timeout(auto_resume=PROMISE), is_batch=True)
+    with ad._DB_LOCK, ad._transaction() as conn:
+        raw = conn.execute("SELECT result_json FROM async_delegations WHERE delegation_id='deleg_mixed'").fetchone()[0]
+        body = json.loads(raw)
+        body["results"].append({**_timeout(), "task_index": 1, "subagent_id": "sa-1-bbbb2222"})
+        conn.execute("UPDATE async_delegations SET result_json=? WHERE delegation_id='deleg_mixed'", (json.dumps(body),))
+    assert dr.schedule_retry("deleg_mixed", now=now)["retry_state"] == dr.RETRY_SCHEDULED
