@@ -968,3 +968,55 @@ def test_a_cancelled_boot_loses_the_records_it_has_not_resumed(tmp_path, monkeyp
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(detached.resume_live_workers(authority, records))
     assert lost == ['first', 'second']
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.asyncio
+async def test_a_stop_waiting_for_the_fence_never_starves_the_write_that_arms_it(tmp_path):
+    """The reservation write that arms the fence runs on the loop's default executor. A Stop parked
+    on that executor until the fence is armed would hold the thread the arming needs."""
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+    from gateway.session_managed_worker import ManagedWorker
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+    worker = ManagedWorker(SimpleNamespace(pid=os.getpid(), stdin=io.BytesIO(), stdout=None,
+                                           stderr=None, poll=lambda: None))
+    fenced = []
+    worker.expect_fence()
+    worker.fence_requested = True
+    waiting = asyncio.create_task(worker.fenced())
+    try:
+        await asyncio.sleep(0)  # the Stop is parked on the fence before the write below is queued
+        await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(
+            None, worker.arm_fence, lambda: fenced.append(True)), 10)
+        await asyncio.wait_for(waiting, 10)
+        assert fenced == [True]
+    finally:
+        worker.fence_armed.set()  # a red run must not leave its thread parked
+        worker.closed.set()
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_cancellation_while_a_failed_record_is_lost_still_loses_the_rest(tmp_path, monkeypatch):
+    """The per-record failure arm awaits ``_lose_unresumed``; a cancellation landing there is not
+    caught by the sibling cancellation arm and would strand every record after it."""
+    import asyncio
+    import gateway.session_detached_workers as detached
+    records = [{'admission_id': name, 'execution_id': 'e-' + name, 'session_id': 's-' + name, 'generation': 1,
+                'pid': 1, 'birth': 1.0, 'socket': str(tmp_path / (name + '.sock'))} for name in ('first', 'second')]
+    lost = []
+    authority = SimpleNamespace(db=None, profile_id='p', sessions={}, detached_resuming={})
+
+    async def resume_record(_authority, record):
+        raise RuntimeError('cannot resume')
+
+    async def lose(_authority, row, _record):
+        if row['admission_id'] == 'first' and 'first' not in lost:
+            lost.append('first')
+            raise asyncio.CancelledError
+        lost.append(row['admission_id'])
+    monkeypatch.setattr(detached, '_resume_record', resume_record)
+    monkeypatch.setattr(detached, 'lose_recorded', lose)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(detached.resume_live_workers(authority, records))
+    assert 'second' in lost

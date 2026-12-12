@@ -264,9 +264,23 @@ class ManagedWorker:
         """Resolves once a latched Stop's durable fence has committed (nothing to wait on for a
         worker that is not detachable): an acknowledged Stop is then never lost to an owner crash."""
         if self.fence_requested and not self.fence_armed.is_set():
-            await asyncio.to_thread(self.fence_armed.wait)
+            await self._armed()
         if self.fence_requested and (self.on_stop is not None or self._fence_lock.locked()):
             await asyncio.to_thread(self.commit_fence)
+
+    async def _armed(self):
+        """Wait for ``fence_armed`` on a thread of its own: the write that arms it runs on the loop's
+        shared default executor, which Stops parked on that same executor would starve."""
+        from agent.memory_provider import spawn_context_thread
+        loop = asyncio.get_running_loop()
+        done = loop.create_future()
+
+        def wait():
+            self.fence_armed.wait()
+            with suppress(RuntimeError):  # the owner loop has closed
+                loop.call_soon_threadsafe(lambda: done.done() or done.set_result(None))
+        spawn_context_thread(wait, name='managed-stop-fence-armed').start()
+        await done
 
     def _read_frames(self, loop):
         """Reader thread body. It owns ``stdout``: no other thread closes it under a blocked read."""

@@ -215,14 +215,21 @@ async def resume_live_workers(authority, records):
     authority.detached_resumes = {}
     for index, record in enumerate(records):
         try:
-            await _resume_record(authority, record)
-        except Exception:  # health: allow BLE001 -- one record's failure is its own loss, never the rest's
-            logger.exception('Detached managed worker %s could not be resumed', record['execution_id'])
-            await _lose_unresumed(authority, record)
+            try:
+                await _resume_record(authority, record)
+            except Exception:  # health: allow BLE001 -- one record's failure is its own loss, never the rest's
+                logger.exception('Detached managed worker %s could not be resumed', record['execution_id'])
+                await _lose_unresumed(authority, record)
         except asyncio.CancelledError:
-            for pending in records[index:]:
-                await _lose_unresumed(authority, pending)
+            # Shielded: a second cancellation must not strand the records still waiting. The one
+            # the cancel interrupted is lost again (idempotent), whichever await it was in.
+            await asyncio.shield(asyncio.ensure_future(_lose_all(authority, records[index:])))
             raise
+
+
+async def _lose_all(authority, records):
+    for record in records:
+        await _lose_unresumed(authority, record)
 
 
 async def _lose_unresumed(authority, record):
