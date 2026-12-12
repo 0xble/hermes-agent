@@ -1464,6 +1464,10 @@ class MessageRepository(Protocol):
         """Attach a successful transport send to the active ``assistant`` row carrying ``message_uid``: its ``platform_message_id`` is set unless one is already there (first receipt wins), merging any supplied display metadata in the same write. True when the row holds a receipt afterwards; False when no ``message_uid`` is given or no such row exists."""
         ...
 
+    def reply_anchor_binding(self, name: str) -> dict[str, Any] | None:
+        """The receipt for a valid reply anchor carried by exactly one active assistant row in a visible session of this scope. Missing chat ids, missing receipts and ambiguous anchors do not bind."""
+        ...
+
     def latest_user_display_metadata(self, session_ids: Sequence[str], *, display_kind: str, key: str,
                                      values: Sequence[str], session_key: str | None = None) -> Mapping[str, JsonValue] | None:
         """The ``display_metadata`` of the newest ``user`` row of ``display_kind`` whose ``display_metadata[key]`` is one of ``values``, on the sessions ``session_ids`` (and, when ``session_key`` is given, every session carrying that key); None when none matches."""

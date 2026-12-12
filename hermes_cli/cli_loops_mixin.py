@@ -963,17 +963,9 @@ class CLILoopsMixin:
         response = str(result.get("final_response") or "")
         return response, is_successful_goal_turn(result, response)
 
-    def _maybe_continue_goal_after_turn(self) -> None:
-        """Post-turn hook: judge the goal and maybe re-queue a continuation. A real user
-        message already queued preempts judging (re-judged after their turn). Ctrl+C
-        AUTO-PAUSES instead of judging — the judge on partial output nearly always says
-        "continue" and would re-queue exactly what was cancelled; pausing is recoverable
-        via ``/goal resume``. Successful empty turns still reach the evaluator."""
-        from cli import _DIM, _RST, _cprint, _looks_like_slash_command
-        mgr = self._get_goal_manager()
-        # A goal paused waiting on the user is judged too: this reply may clear its blocker.
-        if mgr is None or not mgr.judges_after_turn():
-            return
+    def _goal_input_waiting(self) -> bool:
+        """A queued user message gets priority over automatic continuation."""
+        from cli import _looks_like_slash_command
 
         # Slash commands don't count as "real user messages": they're dispatched via
         # process_command, not chat(), so a queued /subgoal would consume its slot without
@@ -988,11 +980,28 @@ class CLILoopsMixin:
                     has_real_message = any(
                         not (isinstance(e, str) and _looks_like_slash_command(e)) for e in entries)
                 except Exception:
+                    logging.debug("Could not inspect queued goal input", exc_info=True)
                     has_real_message = True  # can't introspect — defer to be safe
                 if has_real_message:
-                    return
+                    return True
         except Exception:
-            pass
+            logging.debug("Could not check the goal input queue", exc_info=True)
+        return False
+
+    def _maybe_continue_goal_after_turn(self) -> None:
+        """Post-turn hook: judge the goal and maybe re-queue a continuation. A real user
+        message already queued preempts judging (re-judged after their turn). Ctrl+C
+        AUTO-PAUSES instead of judging — the judge on partial output nearly always says
+        "continue" and would re-queue exactly what was cancelled; pausing is recoverable
+        via ``/goal resume``. Successful empty turns still reach the evaluator."""
+        from cli import _DIM, _RST, _cprint
+        mgr = self._get_goal_manager()
+        # A goal paused waiting on the user is judged too: this reply may clear its blocker.
+        if mgr is None or not mgr.judges_after_turn():
+            return
+
+        if self._goal_input_waiting():
+            return
         if getattr(self, "_last_turn_interrupted", False):
             if not mgr.is_active():
                 # Already paused on the user: an interrupted reply is no blocker check, and an

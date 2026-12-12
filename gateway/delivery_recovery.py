@@ -11,6 +11,7 @@ from typing import Optional, TypeVar
 
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent
+from gateway.relay.obligation_replay import record_delivered, relay_refused_before_sending, send_relay_obligation
 from gateway.run_shutdown import _log_suppressed
 
 logger = logging.getLogger("gateway.run")
@@ -44,6 +45,25 @@ async def send_obligation_payloads(adapter, chat_id: str, payloads: list, obliga
         if isinstance(raw, dict) and raw.get("thread_fallback"):
             fallback_result = result
     return fallback_result or result
+
+
+async def _settle_redelivery(adapter, row, result, note_event, relayed):
+    """Retry relay acknowledgement writes without resending. Native sends retain root-fallback metadata."""
+    if relayed:
+        await record_delivered(row["obligation_id"])
+    else:
+        from gateway.delivery_ledger import mark_delivered
+        await asyncio.to_thread(mark_delivered, row["obligation_id"], result)
+    if note_event is not None:
+        reconcile = getattr(adapter, "_reconcile_restart_note_after_delivery", None)
+        if callable(reconcile):
+            try:
+                await reconcile(note_event, row["session_key"])
+            except Exception:
+                logger.debug(
+                    "Recovered obligation %s: restart-note reconciliation failed",
+                    row["obligation_id"], exc_info=True,
+                )
 
 
 class RuntimeDeliverySettlement:
@@ -148,7 +168,7 @@ class RuntimeDeliveryRecoveryMixin:
         return map_outside_copy_blocks(sanitized, _strip_media_directives, keep_markers=True).strip() or None
 
     async def _redeliver_failed_obligations_for_platform(
-        self, platform: Platform, *, profile: Optional[str] = None,
+        self, platform: Platform, *, profile: Optional[str] = None, relay_adapter=None,
     ) -> int:
         """Settle each runtime claim before honoring adapter teardown cancellation.
 
@@ -163,6 +183,7 @@ class RuntimeDeliveryRecoveryMixin:
                 return 0
             claimed = await settlement.wait(asyncio.to_thread(
                 sweep_failed_for_runtime, platform.value, profile=profile,
+                relay_reconnected=relay_adapter is not None,
             ))
         except Exception:
             logger.debug(
@@ -189,7 +210,7 @@ class RuntimeDeliveryRecoveryMixin:
             # Each shielded row includes the Bot API call and its ledger settlement.
             # Once cancelled, do not start another row, and never refund this one.
             delivered = await settlement.wait(self._redeliver_claimed_obligations(
-                [row], runtime_settlement=settlement,
+                [row], runtime_settlement=settlement, relay_adapter=relay_adapter,
             ))
             redelivered += delivered
         if not settlement.cancelled:
@@ -199,14 +220,16 @@ class RuntimeDeliveryRecoveryMixin:
             raise asyncio.CancelledError
         return redelivered
 
-    async def _redeliver_claimed_obligations(self, claimed: list, *, runtime_settlement=None) -> int:
+    async def _redeliver_claimed_obligations(
+        self, claimed: list, *, runtime_settlement=None, relay_adapter=None,
+    ) -> int:
         """Redeliver final responses for claimed rows (network half of the split): runs inside the
         bounded boot-send task, so a flood-limited send can be abandoned by the restore gate without
         reopening the turn-replay window. Returns the redelivered count."""
         # No early return on an empty claim: the boot sweep may have ADOPTED flood-refused rows that are
         # not due yet, and those still need their timer armed below.
         try:
-            from gateway.delivery_ledger import RECOVERED_MARKER, mark_delivered, mark_failed
+            from gateway.delivery_ledger import RECOVERED_MARKER, mark_failed
         except Exception:
             logger.debug("delivery ledger import failed", exc_info=True)
             return 0
@@ -227,7 +250,8 @@ class RuntimeDeliveryRecoveryMixin:
                 # Adopted at boot inside its flood wait: its resume flag is cleared with the others, and
                 # the timer armed below sends it once the platform's deadline has passed.
                 continue
-            adapter = await self._obligation_adapter(row)
+            adapter = (await self._obligation_adapter(row) if relay_adapter is None else
+                       await self._obligation_adapter(row, relay_adapter=relay_adapter))
             if adapter is None:
                 continue
             if await _retire_legacy_supervisor_obligation(row):
@@ -249,22 +273,22 @@ class RuntimeDeliveryRecoveryMixin:
                     error=row.get("last_error") or "send_path_degraded",
                 )
                 continue
-            result = await send_obligation_payloads(
-                adapter, row["chat_id"], payloads, row["obligation_id"]
-            )
+            relayed = getattr(adapter, "platform", None) is Platform.RELAY and row["platform"] != "relay"
+            if relayed:
+                # A relay renders copy blocks inline. Send once through the recorded platform
+                # with its original tenant and sender, never using a live chat cache.
+                try:
+                    result = await send_relay_obligation(self, adapter, row, content, metadata)
+                    if result is None:
+                        continue  # routing unavailable: the unsent claim was already refunded
+                except Exception as exc:
+                    logger.warning("obligation %s: relay send raised: %s", row["obligation_id"], exc, exc_info=True)
+                    result = None
+            else:
+                result = await send_obligation_payloads(adapter, row["chat_id"], payloads, row["obligation_id"])
             with _log_suppressed(logging.DEBUG, "delivery ledger update failed", exc_info=True):
                 if result is not None and getattr(result, "success", False):
-                    await asyncio.to_thread(mark_delivered, row["obligation_id"], result)
-                    if note_event is not None:
-                        reconcile = getattr(adapter, "_reconcile_restart_note_after_delivery", None)
-                        if callable(reconcile):
-                            try:
-                                await reconcile(note_event, row["session_key"])
-                            except Exception:
-                                logger.debug(
-                                    "Recovered obligation %s: restart-note reconciliation failed",
-                                    row["obligation_id"], exc_info=True,
-                                )
+                    await _settle_redelivery(adapter, row, result, note_event, relayed)
                     redelivered += 1
                     logger.info(
                         "Redelivered recovered final response to %s:%s (obligation %s, attempt %d)",
@@ -272,9 +296,12 @@ class RuntimeDeliveryRecoveryMixin:
                     )
                 else:
                     blocked_chats[chat_key] = str(getattr(result, "error", "") or "send failed")
-                    await asyncio.to_thread(
-                        mark_failed, row["obligation_id"], blocked_chats[chat_key]
-                    )
+                    if relay_refused_before_sending(adapter, row, result):
+                        await self._release_runtime_claim_quiet(
+                            row["obligation_id"], "failed to refund unsent relay obligation %s",
+                            error=blocked_chats[chat_key])
+                    else:
+                        await asyncio.to_thread(mark_failed, row["obligation_id"], blocked_chats[chat_key])
         # Whatever is still waiting on a flood penalty or a retry backoff (adopted at boot, skipped as not
         # yet due, refused again just now) gets a timer, so no rejected reply waits for the next restart.
         if runtime_settlement is None:

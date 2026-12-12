@@ -9,6 +9,7 @@ from typing import Any, Iterator, Optional, Sequence
 
 from dataclasses import replace
 
+from gateway.reply_anchor import is_reply_anchor
 from persistence import ProfileScope, RowVisibility
 from session_rules.media import ARCHIVE_POINTER_MARKERS
 from persistence.conversation.messages import (
@@ -492,6 +493,29 @@ class MessageReadsMixin(MessageBase):
         scope = self._backend.scope
         transcript = self._transcript(scope, session_id)
         return transcript is not None and any(row.message.platform_message_id == platform_message_id for row in transcript.rows)
+
+    def reply_anchor_binding(self, name: str) -> dict[str, Any] | None:
+        if not is_reply_anchor(name):
+            return None
+        scope = self._backend.scope
+        # Reference deletion removes sessions and their transcripts in one step.
+        sessions = self._sessions(scope)
+        binding = None
+        for sid, transcript in self._ns(scope)["transcripts"].items():
+            if sid not in sessions:
+                continue
+            for row in transcript.active():
+                message = row.message
+                if message.role != "assistant" or message.platform_message_id is None:
+                    continue
+                metadata = message.display_metadata
+                if not isinstance(metadata, dict) or metadata.get("reply_anchor") != name:
+                    continue
+                if binding is not None or not metadata.get("reply_anchor_chat"):
+                    return None
+                binding = {"anchor": name, "session_id": sid, "message_row_id": row.id,
+                           "chat_id": metadata["reply_anchor_chat"], "platform_message_id": message.platform_message_id}
+        return binding
 
     def has_gateway_input_owner(self, session_id: SessionId, owner: str) -> bool:
         scope = self._backend.scope

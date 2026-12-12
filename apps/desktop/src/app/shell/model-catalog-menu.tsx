@@ -269,6 +269,23 @@ function useDownloadRows(owner: LocalModelsOwner, localModelsEnabled: boolean) {
   )
 }
 
+function localDownloadRows(
+  downloads: ReturnType<typeof useDownloadRows>,
+  providerId: string | null,
+  pickerProviders: readonly ModelOptionProvider[],
+  q: string
+) {
+  // In-flight downloads render inside the Local provider group when it
+  // exists, else as their own trailing 'Local' group (first download —
+  // nothing staged yet, so the catalog has no local provider row).
+  const localProviderVisible = providerId === null || providerId === LOCAL_PROVIDER_SLUG
+  const shownDownloads = localProviderVisible ? (q ? downloads.filter(job => foldIncludes(job.target || '', q)) : downloads) : []
+  const hasLocalGroup =
+    localProviderVisible && pickerProviders.some(provider => provider.slug === LOCAL_PROVIDER_SLUG)
+
+  return { hasLocalGroup, shownDownloads }
+}
+
 /**
  * THE model catalog menu: searchable, provider-grouped, `-fast` families
  * collapsed to one row, per-row hover submenu for thinking/effort/fast, full
@@ -416,13 +433,7 @@ export function ModelCatalogMenu({
 
   const q = normalize(search)
 
-  // In-flight downloads render inside the Local provider group when it
-  // exists, else as their own trailing 'Local' group (first download —
-  // nothing staged yet, so the catalog has no local provider row).
-  const localProviderVisible = filterState.providerId === null || filterState.providerId === LOCAL_PROVIDER_SLUG
-  const shownDownloads = localProviderVisible ? (q ? downloads.filter(job => foldIncludes(job.target || '', q)) : downloads) : []
-  const hasLocalGroup =
-    localProviderVisible && pickerProviders.some(provider => provider.slug === LOCAL_PROVIDER_SLUG)
+  const { hasLocalGroup, shownDownloads } = localDownloadRows(downloads, filterState.providerId, pickerProviders, q)
 
   // Resolve visibility HERE, against the catalog we actually fetched: an empty
   // provider list would otherwise resolve to an empty key set that reads as

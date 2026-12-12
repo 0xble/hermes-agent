@@ -110,6 +110,10 @@ def _stop_after_sleeps(monkeypatch, runner, count, *, minutes_apart=False):
         nonlocal sleep_calls
         sleep_calls += 1
         if clock is not None:
+            # A simulated minute between ticks lets the prior delivery finish before the retry.
+            delivery = getattr(runner, "_async_delivery_task", None)
+            if delivery is not None and delivery is not asyncio.current_task():
+                await asyncio.wait_for(asyncio.shield(delivery), timeout=5)
             clock.now += 60
         if sleep_calls >= count:
             runner._running = False

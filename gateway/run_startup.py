@@ -34,8 +34,7 @@ from gateway.run_startup_secrets import GatewayStartupSecretsMixin
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.relay.obligation_replay import (
-    record_delivered, relay_fronted_platforms, relay_obligation_adapter, relay_refused_before_sending,
-    resolve_obligation_adapter, send_relay_obligation,
+    relay_fronted_platforms, relay_obligation_adapter, resolve_obligation_adapter,
 )
 from gateway.session import SessionSource, build_session_key
 from gateway.restart import (
@@ -671,33 +670,7 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
             logger.debug("Restart-note snapshot failed for recovered %s", session_key, exc_info=True)
             return None
 
-    async def _obligation_adapter(self, row: dict):
-        """Resolve the adapter for a claimed ledger row, or None when it cannot be delivered now."""
-        try:
-            platform = Platform(row["platform"])
-        except Exception:
-            logger.debug("obligation %s: unknown platform %r", row["obligation_id"], row.get("platform"))
-            return None
-        if "profile" in row:
-            adapter = self._authorization_adapter(platform, row.get("profile"))
-        else:
-            # Startup rows preserve the historical default-adapter route.
-            adapter = self.adapters.get(platform)
-        # A claim (runtime or boot) whose adapter vanished before dispatch was never sent: release it
-        # without spending an attempt so the reconnect sweep, which only takes 'failed' rows, delivers it
-        # instead of it waiting 'attempting' for the next restart.
-        # Only a flood row keeps its error (the platform's wait must be honoured); any other row
-        # becomes reconnect-only, or the redelivery timer would claim and release it until the
-        # adapter is back.
-        if adapter is None:
-            from gateway.delivery_ledger import is_flood_error
-
-            last_error = row.get("last_error")
-            await self._release_runtime_claim_quiet(
-                row["obligation_id"], "failed to release undispatched runtime obligation %s",
-                error=last_error if is_flood_error(last_error) else "send_path_degraded",
-            )
-        return adapter
+    _obligation_adapter = resolve_obligation_adapter
 
     async def _redeliver_pending_obligations(self) -> int:
         """Claim + redeliver in one call. Stable shape for tests/external callers; the startup path

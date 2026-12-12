@@ -319,7 +319,8 @@ class TestSlashOwnerScope:
             pending = _dequeue_pending_event(adapter, turn_ctx.session_key)  # the runner's drain
 
             async def first_reply(*_args):
-                await adapter.send("C1", "reply to U1", metadata={"slack_team_id": "T1"})
+                sent = await adapter.send("C1", "reply to U1", metadata={"slack_team_id": "T1"})
+                return sent.success
             runner._run_agent_deliver_first_response = first_reply
             merged = await runner_type._run_agent_queued_followup(
                 runner, turn_ctx, adapter, pending.text, pending, "reply to U1", {"messages": []}, None)
@@ -364,6 +365,8 @@ class TestSlashOwnerScope:
                 if row != "refused-after-unsent-reply":
                     await adapter.send("C1", "reply to U1", metadata={"slack_team_id": "T1"})
                     first["already_sent"] = True
+                # The unsent row leaves delivery to the outer handler, without a transport failure.
+                return True
             runner._run_agent_deliver_first_response = first_reply
             merged = await runner_type._run_agent_queued_followup(
                 runner, turn_ctx, adapter, pending.text, pending, "reply to U1", first, None)
@@ -410,7 +413,8 @@ class TestSlashOwnerScope:
             pending = _dequeue_pending_event(adapter, turn_ctx.session_key)  # the runner's drain
 
             async def first_reply(*_args):
-                await adapter.send("C1", "reply to U1", metadata={"slack_team_id": "T1"})
+                sent = await adapter.send("C1", "reply to U1", metadata={"slack_team_id": "T1"})
+                return sent.success
             runner._run_agent_deliver_first_response = first_reply
             merged = await runner_type._run_agent_queued_followup(
                 runner, turn_ctx, adapter, pending.text, pending, "reply to U1", {"messages": []}, None)
@@ -810,7 +814,8 @@ class TestSlashOwnerScope:
             assert runner._intake_adapter_for(pending.source) is adapter
 
             async def first_reply(*_args):
-                await adapter.send("C1", "reply to U1", metadata={"slack_team_id": "T1"})
+                sent = await adapter.send("C1", "reply to U1", metadata={"slack_team_id": "T1"})
+                return sent.success
             runner._run_agent_deliver_first_response = first_reply
             merged = await runner_type._run_agent_queued_followup(
                 runner, turn_ctx, adapter, pending.text, pending, "reply to U1", {"messages": []}, None)

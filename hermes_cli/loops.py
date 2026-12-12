@@ -1494,10 +1494,10 @@ _CONTROL_COMMANDS = {
 _HEARTBEAT_CONTROLS = {
     "pause": lambda hb: (f"⏸ Loop paused: {state.prompt}\nUse /loop resume to continue."
                          if (state := hb.pause()) else "No loop set."),
-    "resume": lambda hb: (f"▶ Loop resumed (every {format_interval(state.interval_seconds)}): {state.prompt}"
+    "resume": lambda hb: (ContextNotice(f"▶ Loop resumed (every {format_interval(state.interval_seconds)}): {state.prompt}")
                           if (state := hb.resume()) else "No loop to resume."),
     **dict.fromkeys(("stop", "clear", "cancel", "off"),
-                    lambda hb: "✓ Loop stopped." if hb.clear() else "No active loop."),
+                    lambda hb: ContextNotice("✓ Loop stopped.") if hb.clear() else "No active loop."),
 }
 
 

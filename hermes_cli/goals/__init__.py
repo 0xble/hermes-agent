@@ -1,7 +1,9 @@
 """/goal: a standing objective the agent keeps working toward, judged after every turn.
 
-- ``manager``: goal state and its persistence, the judge, completion gates and contracts, and
-  ``GoalManager`` (the one object every surface drives, through ``hermes_cli.goal_command``).
+- ``manager``: GoalManager orchestration, persistence, waits and continuation prompts.
+- ``authoring`` and ``state``: validate goals and represent the contract and its durable state.
+- ``judge`` and ``messages``: judge reported work against recorded actions and user messages.
+- ``barriers``: check process and delegation liveness.
 - ``kanban_loop``: the kanban worker goal loop (a goal-mode worker driven turn by turn until it
   finishes its card), judged by ``manager``'s judge.
 """

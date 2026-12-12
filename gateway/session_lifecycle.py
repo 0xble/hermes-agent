@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone, UTC
@@ -101,6 +102,7 @@ class SessionLifecycleMixin:
         def _save_entry(self, session_key: str, *, entry_data: Optional[dict[str, Any]] = None, lock_held: bool = False, revision: Optional[int] = None) -> bool: ...
         def _persist_entry_candidate(self, session_key: str, prepare_locked: Any, publish_locked: Any) -> bool: ...
         def _routing_data_locked(self) -> dict[str, Any]: ...
+        def _routing_save_locked(self, *replaced: str) -> tuple[dict[str, Any], int]: ...
         def _next_full_snapshot_generation_locked(self) -> int: ...
         def _persist_routing_data(self, data: dict[str, Any], generation: int) -> bool: ...
         def _drop_routes_locked(self, keys: list[str]) -> None: ...
@@ -468,7 +470,7 @@ class SessionLifecycleMixin:
     def mark_resume_pending_many(
         self, markers: list[tuple[str, Optional[str], bool]], reason: str = "restart_timeout",
     ) -> list[str]:
-        """Durably mark ``(key, turn_id, human)`` requests with one locked full save.
+        """Durably mark ``(key, turn_id, human)`` requests with one off-lock full save.
 
         Return every eligible key, including unchanged same-turn markers: interruption
         notes are owed independently of whether this pass needed to write. Tokenless
@@ -478,46 +480,53 @@ class SessionLifecycleMixin:
         """
         if not markers:
             return []
-        marked = []
-        previous = []
+        self._ensure_loaded()
+        # A concurrent same-turn re-mark must not report a no-op before the first save settles.
         with self._lock:
-            self._ensure_loaded_locked()
-            for session_key, turn_id, human in markers:
-                entry = self._entries.get(session_key)
-                if entry is None or entry.suspended:
-                    continue  # never override an explicit suspension (hard forced-wipe)
-                marked.append(session_key)
-                human = bool(human)
-                same_turn = bool(turn_id and entry.resume_pending and entry.resume_turn_id == turn_id)
-                previous_resume_turn_id = entry.resume_turn_id if entry.resume_pending else None
-                if same_turn and entry.resume_reason == reason and entry.resume_human == human:
-                    continue
-                previous.append((entry, (
-                    entry.resume_pending, entry.resume_reason, entry.resume_human,
-                    entry.resume_marker_token, entry.resume_turn_id,
-                    entry.resume_predecessor_turn_id, entry.last_resume_marked_at,
-                )))
-                entry.resume_pending = True
-                entry.resume_reason = reason
-                entry.resume_human = human
-                if not same_turn:
-                    entry.resume_marker_token = uuid.uuid4().hex
-                    entry.resume_predecessor_turn_id = previous_resume_turn_id
-                    entry.resume_turn_id = turn_id
-                    # A successor owns a new note; predecessor records stay durable and visible.
-                    entry.last_resume_marked_at = _now()
-            if previous:
-                try:
-                    self._save()
-                except Exception:
-                    # A failed durable write must not make the next attempt look like a no-op.
-                    for entry, state in reversed(previous):
-                        (
-                            entry.resume_pending, entry.resume_reason, entry.resume_human,
-                            entry.resume_marker_token, entry.resume_turn_id,
-                            entry.resume_predecessor_turn_id, entry.last_resume_marked_at,
-                        ) = state
-                    raise
+            marker_lock = self._lazy("_resume_marker_lock", threading.Lock)
+        with marker_lock:
+            return self._persist_resume_markers(markers, reason)
+
+    def _persist_resume_markers(self, markers, reason) -> list[str]:
+        fields = ("resume_pending", "resume_reason", "resume_human", "resume_marker_token",
+                  "resume_turn_id", "resume_predecessor_turn_id", "last_resume_marked_at")
+        marked, previous = [], []
+        try:
+            with self._lock:
+                for session_key, turn_id, human in markers:
+                    entry = self._entries.get(session_key)
+                    if entry is None or entry.suspended:
+                        continue  # never override an explicit suspension (hard forced-wipe)
+                    marked.append(session_key)
+                    human = bool(human)
+                    same_turn = bool(turn_id and entry.resume_pending and entry.resume_turn_id == turn_id)
+                    previous_resume_turn_id = entry.resume_turn_id if entry.resume_pending else None
+                    if same_turn and entry.resume_reason == reason and entry.resume_human == human:
+                        continue
+                    before = tuple(getattr(entry, key) for key in fields)
+                    entry.resume_pending = True
+                    entry.resume_reason = reason
+                    entry.resume_human = human
+                    if not same_turn:
+                        entry.resume_marker_token = uuid.uuid4().hex
+                        entry.resume_predecessor_turn_id = previous_resume_turn_id
+                        entry.resume_turn_id = turn_id
+                        # A successor owns a new note; predecessor records stay durable and visible.
+                        entry.last_resume_marked_at = _now()
+                    previous.append((entry, before, tuple(getattr(entry, key) for key in fields)))
+                if not previous:
+                    return marked
+                snapshot = self._routing_save_locked()
+            self._persist_routing_data(*snapshot)
+        except Exception:
+            # Roll back only our marker. A clear or route change while the save ran wins.
+            with self._lock:
+                for entry, before, written in reversed(previous):
+                    if (self._entries.get(entry.session_key) is entry
+                            and tuple(getattr(entry, key) for key in fields) == written):
+                        for key, value in zip(fields, before):
+                            setattr(entry, key, value)
+            raise
         return marked
 
     def get_resume_pending_marker(self, session_key: str) -> Optional[tuple]:

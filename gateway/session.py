@@ -652,15 +652,15 @@ class SessionEntry:
         result.update((name, getattr(self, name)) for name in self._PLAIN_FIELDS)
         # Preserve legacy readers' boolean view while the tri-state value is authoritative.
         result["yolo"], result["yolo_toggle"] = self.yolo is True, self.yolo
-        if self.restart_notes:
-            result["restart_notes"] = [
-                {
-                    **note,
-                    "marked_at": _iso(note.get("marked_at"))
-                    if isinstance(note.get("marked_at"), datetime) else note.get("marked_at"),
-                }
-                for note in self.restart_notes
-            ]
+        # Even an empty list must be detached before a parallel claim appends its datetime.
+        result["restart_notes"] = [
+            {
+                **note,
+                "marked_at": _iso(note.get("marked_at"))
+                if isinstance(note.get("marked_at"), datetime) else note.get("marked_at"),
+            }
+            for note in self.restart_notes
+        ]
         result["restart_note_marked_at"] = _iso(self.restart_note_marked_at)
         result["last_resume_marked_at"] = _iso(self.last_resume_marked_at)
         result["active_turn_token"] = self.active_turn_token

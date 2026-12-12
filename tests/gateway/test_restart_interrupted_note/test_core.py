@@ -1308,9 +1308,9 @@ async def test_shutdown_note_batch_is_bounded_before_interrupting_agents(tmp_pat
     runner.session_store = store
     runner._async_session_store = AsyncSessionStore(store)
     runner._running_agents = {entry.session_key: object()}
-    runner._peek_session_state = lambda _key: SimpleNamespace(
-        turn=SimpleNamespace(event=MessageEvent(text="work", message_type=MessageType.TEXT, source=source))
-    )
+    event = MessageEvent(text="work", message_type=MessageType.TEXT, source=source)
+    turn = SimpleNamespace(event=event, running_event=lambda: event)
+    runner._peek_session_state = lambda _key: SimpleNamespace(turn=turn)
     runner._is_user_turn_event = lambda event: not event.internal
     adapter = NoteAdapter(send_delay=10.0)
     runner._shutdown_notification_target = AsyncMock(

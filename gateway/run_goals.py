@@ -676,6 +676,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             if isinstance(legacy_tick, (list, tuple)) and len(legacy_tick) == 2:
                 loop_tick = list(legacy_tick)
         return {"user_turn": self._is_user_turn_event(event),
+                "received_at": getattr(event, "_received_at", None),
                 "goal_instance": instance if type(instance) in (int, float) else None,
                 "loop_tick": loop_tick}
 
@@ -1220,7 +1221,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             # A queued chain is judged once, on its terminal turn's response (identity above).
             goal_kwargs = {
                 "user_initiated": bool(identity.get("user_turn")), "external_event": external_event,
-                "notice_event": notice_event, "turn_received_at": getattr(event, "_received_at", None),
+                "notice_event": notice_event, "turn_received_at": identity.get("received_at", getattr(event, "_received_at", None)),
             }
             # A stamped continuation turn is judged only against the goal instance it served.
             instance = identity.get("goal_instance")

@@ -158,8 +158,9 @@ def _subgoal_add(mgr, arg, render):
         return GoalCommandResult("Usage: /goal add <criterion> (use /goal -- <text> for a goal that starts with 'add')",
                                  error=True)
     text = mgr.add_subgoal(arg)
-    return GoalCommandResult(render("gateway.subgoal.added", "✓ Added subgoal {index}: {text}",
-                                    index=len(mgr.state.subgoals), text=text))
+    output = render("gateway.subgoal.added", "✓ Added subgoal {index}: {text}",
+                    index=len(mgr.state.subgoals), text=text)
+    return GoalCommandResult(ContextNotice(output))
 
 
 def _subgoal_remove(mgr, arg, render):
@@ -168,15 +169,16 @@ def _subgoal_remove(mgr, arg, render):
         if not count:
             return GoalCommandResult(render("gateway.subgoal.none_to_clear", "No subgoals to clear."))
         key = "gateway.subgoal.cleared_one" if count == 1 else "gateway.subgoal.cleared_other"
-        return GoalCommandResult(render(key, "✓ Cleared {count} subgoal" + ("." if count == 1 else "s."), count=count))
+        output = render(key, "✓ Cleared {count} subgoal" + ("." if count == 1 else "s."), count=count)
+        return GoalCommandResult(ContextNotice(output))
     try:
         index = int(arg)
     except ValueError:
         return GoalCommandResult("Usage: /goal remove <N|all> (N is the 1-based subgoal number from /goal subgoals; "
                                  "use /goal -- <text> for a goal that starts with 'remove')", error=True)
     removed = mgr.remove_subgoal(index)
-    return GoalCommandResult(render("gateway.subgoal.removed", "✓ Removed subgoal {index}: {text}",
-                                    index=index, text=removed))
+    output = render("gateway.subgoal.removed", "✓ Removed subgoal {index}: {text}", index=index, text=removed)
+    return GoalCommandResult(ContextNotice(output))
 
 
 # The /subgoal forms as /goal verbs: ``add <text>``, ``remove <N|all>``, bare ``subgoals`` lists them.
@@ -348,7 +350,8 @@ def dispatch_goal_command(
         if verb == "replace":
             prefix = "/goal replace"
             return _replace(mgr, rest, render)
-        if verb == "remove":
+        # Typed contract removals take a field and index. The folded /subgoal form takes N or all.
+        if verb == "remove" and len(rest.split()) != 1:
             prefix = "/goal remove"
             return _remove(mgr, rest, render)
         if verb == "peer":

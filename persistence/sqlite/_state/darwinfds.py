@@ -201,9 +201,12 @@ class _DarwinHolderScan:
                     self.queued.remove(request)  # a holder seen mid-walk refuses without the next walk
                     request.done.set()
             scan_pass.done.set()
-            if self.current is scan_pass and self.queued:
-                batch, self.queued = self.queued, []
-                self._start(batch)
+            if self.current is scan_pass:
+                # Completed requests can carry a re-raised exception and its caller's frames.
+                self.current = None
+                if self.queued:
+                    batch, self.queued = self.queued, []
+                    self._start(batch)
 
 
 _SCAN = _DarwinHolderScan()

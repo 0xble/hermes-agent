@@ -316,36 +316,50 @@ async def test_failed_settings_saves_are_full(home, command):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("command,context", [
-    ("/subgoal new criterion", True), ("/subgoal remove 1", True), ("/subgoal clear", True),
-    ("/subgoal", False), ("/subgoal remove 99", False), ("/subgoal remove nope", False),
-    ("/heartbeat every 10m check the build", True), ("/heartbeat resume", True),
-    ("/heartbeat clear", True), ("/heartbeat status", False), ("/heartbeat pause", False),
-    ("/heartbeat nonsense", False), ("/heartbeat every 1s check", False),
+    ("/goal add new criterion", True), ("/goal remove 1", True), ("/goal remove all", True),
+    ("/goal subgoals", False), ("/goal remove 99", False), ("/goal remove nope", False),
+    ("/loop 10m check the build --later --forever", True), ("/loop resume", True),
+    ("/loop clear", True), ("/loop status", False), ("/loop pause", False),
+    ("/loop 10m", False), ("/loop check --times 0", False),
 ])
 @pytest.mark.parametrize("platform", [Platform.SLACK, Platform.TELEGRAM])
 async def test_autonomy_commands_from_real_managers_to_transport(home, command, context, platform):
     from hermes_cli.goals import GoalManager
     from hermes_cli.heartbeat import HeartbeatManager
+    from hermes_cli.loops import LoopManager
     runner, adapter = _runner(home), _adapter(platform)
     event = _event(command, platform)
     try:
         entry = await runner.async_session_store.get_or_create_session(event.source)
-        goal = GoalManager(entry.session_id)
-        goal.set("watch the build")
-        goal.add_subgoal("first criterion")
-        heartbeat = HeartbeatManager(entry.session_id)
-        heartbeat.set("check the build", 600)
-        if command == "/heartbeat resume":
-            heartbeat.pause()
+        sid = entry.session_id
+        if command.startswith("/goal"):
+            goal = GoalManager(sid)
+            goal.set("watch the build")
+            goal.add_subgoal("first criterion")
+        elif command in {"/loop resume", "/loop clear", "/loop status", "/loop pause"}:
+            # /loop still controls a heartbeat saved before /heartbeat was retired.
+            heartbeat = HeartbeatManager(sid)
+            heartbeat.set("check the build", 600)
+            if command == "/loop resume":
+                heartbeat.pause()
         result = await _command(runner, adapter, event)
         _assert_sent(adapter, context and platform == Platform.SLACK, result)
-        fresh = GoalManager(entry.session_id)
-        if command == "/subgoal new criterion":
-            assert fresh.state.subgoals[-1] == "new criterion"
-        elif command in {"/subgoal remove 1", "/subgoal clear"}:
-            assert fresh.state.subgoals == []
-        elif command in {"/heartbeat resume", "/heartbeat every 10m check the build"}:
-            assert HeartbeatManager(entry.session_id).state.status == "active"
+        if command.startswith("/goal"):
+            expected = {
+                "/goal add new criterion": ["first criterion", "new criterion"],
+                "/goal remove 1": [], "/goal remove all": [],
+            }.get(command, ["first criterion"])
+            assert GoalManager(sid).state.subgoals == expected
+        elif command == "/loop 10m check the build --later --forever":
+            state = LoopManager(sid).state
+            assert state.status == "active" and state.interval_seconds == 600
+            assert not state.max_ticks and state.next_due_at > state.created_at
+        elif command in {"/loop resume", "/loop clear"}:
+            saved = HeartbeatManager(sid)
+            if command == "/loop clear":
+                assert not saved.has_heartbeat()
+            else:
+                assert saved.state.status == "active"
     finally:
         await _close(runner)
 
@@ -581,7 +595,7 @@ async def test_busy_saved_receipt_keeps_native_slash_reply_private(home, monkeyp
     factory = MagicMock()
     factory.return_value.__aenter__ = AsyncMock(return_value=session)
     factory.return_value.__aexit__ = AsyncMock(return_value=False)
-    monkeypatch.setattr(slack_module.aiohttp, "ClientSession", factory)
+    monkeypatch.setattr(slack_module, "aiohttp", SimpleNamespace(ClientSession=factory, ClientTimeout=MagicMock()))
     event = _event("/busy queue")
     event.raw_message = {"response_url": "https://slack.invalid/response"}
     slack_module.attach_reply_owner(event.raw_message, "U1", "C1", "")

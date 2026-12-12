@@ -1,12 +1,13 @@
 """The SQLite message repository: the transcript verbs over the conversation store functions."""
 
 from __future__ import annotations
-from persistence.sqlite._schema_ddl import _MERGE_DISPLAY_META
 
 import json
 from contextlib import contextmanager
 from typing import Any, ContextManager, Generator, Iterator, Literal, Mapping, Optional, Sequence
 
+from gateway.reply_anchor import is_reply_anchor
+from persistence.sqlite._schema_ddl import _MERGE_DISPLAY_META, _sql_json_extract
 from persistence.sqlite._state.errors import classify_persistence_error
 from persistence import (
     CooldownRestoreRefused, PersistenceError, RewindRefused, RowVisibility, SessionRowMissing,
@@ -32,6 +33,7 @@ from ._store.compression import (
     clear_compression_failure_cooldown, get_compression_failure_cooldown_row, record_compression_failure_cooldown,
     restore_compression_failure_cooldown_row,
 )
+from ._store.deletion import visible_session_sql
 from ._store.detached_results import append_completion_note, append_delegation_delivery
 from ._store.identity import _restore_row_identity
 from ._store.messages import (
@@ -803,7 +805,6 @@ class SQLiteMessageRepository:
             return has_platform_message_id(holder, session_id, platform_message_id)
 
     def has_user_message_content(self, session_id: SessionId, content: str, *, min_timestamp: float | None = None) -> bool:
-        from hermes_state_deletion import visible_session_sql
         timestamp_clause = " AND timestamp >= ?" if min_timestamp is not None else ""
         params = (session_id, content) if min_timestamp is None else (session_id, content, min_timestamp)
         holder = self._store.holder()
@@ -835,6 +836,23 @@ class SQLiteMessageRepository:
         holder = self._store.holder()
         with _refusals(holder, session_id):
             return holder._execute_write(_write, session_id=session_id)
+
+    def reply_anchor_binding(self, name: str) -> dict[str, Any] | None:
+        if not is_reply_anchor(name):
+            return None
+        holder = self._store.holder()
+        with _refusals(holder):
+            rows = holder._read_all(
+                "SELECT session_id, id, platform_message_id, "
+                f"{_sql_json_extract('display_metadata', '$.reply_anchor_chat')} AS chat_id FROM messages "
+                f"WHERE {visible_session_sql('messages.session_id')} AND active = 1 AND role = 'assistant' "
+                "AND platform_message_id IS NOT NULL "
+                f"AND {_sql_json_extract('display_metadata', '$.reply_anchor')} = ? LIMIT 2", (name,))
+        if len(rows) != 1 or not rows[0]["chat_id"]:
+            return None
+        row = rows[0]
+        return {"anchor": name, "session_id": row["session_id"], "message_row_id": row["id"],
+                "chat_id": row["chat_id"], "platform_message_id": row["platform_message_id"]}
 
     _LATEST_USER_METADATA_SQL = (
         "AND role='user' AND display_kind=? AND json_valid(display_metadata) "
@@ -875,7 +893,6 @@ class SQLiteMessageRepository:
                 or not isinstance(content, str) or not content.strip()):
             return 0
         from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
-        from hermes_state_deletion import visible_session_sql
         from ._store.messages import _encode_content
         holder = self._store.holder()
         with _refusals(holder, session_id):

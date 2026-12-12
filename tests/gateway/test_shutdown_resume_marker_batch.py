@@ -34,6 +34,7 @@ def _runner(store, keys):
     runner.async_session_store = AsyncSessionStore(store)
     runner._running_agents = {key: object() for key in keys}
     runner._restart_requested = True
+    runner._restart_resume_skipped = lambda _key: False  # all fixtures model public turns
     runner._peek_session_state = lambda _key: SimpleNamespace(
         turn=SimpleNamespace(event=SimpleNamespace(internal=False))
     )
@@ -59,12 +60,12 @@ async def test_pre_drain_marks_six_sessions_with_one_save_and_is_durable(tmp_pat
     save_started, release_save = threading.Event(), threading.Event()
     drain_started = asyncio.Event()
     generation = store._routing_generation
-    original_save = store._save
+    original_save = store._persist_routing_data
 
-    def gated_save():
+    def gated_save(data, generation):
         save_started.set()
         assert release_save.wait(10), "test did not release the durable save"
-        original_save()
+        return original_save(data, generation)
 
     async def drain(*_args):
         drain_started.set()
@@ -89,9 +90,9 @@ async def test_pre_drain_marks_six_sessions_with_one_save_and_is_durable(tmp_pat
         return dict(runner._running_agents), True
 
     runner._drain_active_agents = drain
-    with patch.object(store, "_save", side_effect=gated_save) as save, patch.object(
-        store._routing_persistence.routing, "replace_routing_entries",
-        wraps=store._routing_persistence.routing.replace_routing_entries,
+    with patch.object(store, "_persist_routing_data", side_effect=gated_save) as save, patch.object(
+        store._routing_persistence.routing, "apply_routing_delta",
+        wraps=store._routing_persistence.routing.apply_routing_delta,
     ) as db_save, patch.object(store, "_save_sessions_json", wraps=store._save_sessions_json) as mirror_save:
         task = asyncio.create_task(runner._stop_drain_active_work(2.0, ctx))
         try:
@@ -116,7 +117,7 @@ async def test_timeout_remark_same_turn_is_noop_but_still_returns_owed_key(tmp_p
     first = await runner._mark_running_sessions_resume_pending("pre-drain")
     marker = store.get_resume_pending_marker(entry.session_key)
     generation = store._routing_generation
-    with patch.object(store, "_save", wraps=store._save) as save:
+    with patch.object(store, "_persist_routing_data", wraps=store._persist_routing_data) as save:
         second = await runner._mark_running_sessions_resume_pending("timeout")
 
     assert first == [entry.session_key]
@@ -149,7 +150,7 @@ async def test_timeout_bulk_marks_late_and_successor_turns_without_replacing_exi
     successor_token = store.mark_turn_active(keys[1])
     runner._running_agents[keys[2]] = object()
     runner._running_agents["pending-only"] = _AGENT_PENDING_SENTINEL
-    with patch.object(store, "_save", wraps=store._save) as save:
+    with patch.object(store, "_persist_routing_data", wraps=store._persist_routing_data) as save:
         assert await runner._mark_running_sessions_resume_pending("timeout") == keys
     assert save.call_count == 1
     assert store.get_resume_pending_marker(keys[0]) == original_marker
@@ -168,7 +169,7 @@ def test_same_turn_changed_metadata_is_persisted_without_rotating_marker(tmp_pat
     marker = store.get_resume_pending_marker(entry.session_key)
     reason = "shutdown_timeout" if change == "reason" else "restart_timeout"
     human = change != "human"
-    with patch.object(store, "_save", wraps=store._save) as save:
+    with patch.object(store, "_persist_routing_data", wraps=store._persist_routing_data) as save:
         assert store.mark_resume_pending_many([(entry.session_key, turn_id, human)], reason) == [entry.session_key]
     assert save.call_count == 1
     assert store.get_resume_pending_marker(entry.session_key) == marker
@@ -185,7 +186,7 @@ async def test_cut_turn_note_candidates_survive_removed_or_suspended_routes(tmp_
     store.suspend_session(entry.session_key)
     keys = [entry.session_key, "removed-route"]
     runner = _runner(store, keys)
-    with patch.object(store, "_save", wraps=store._save) as save:
+    with patch.object(store, "_persist_routing_data", wraps=store._persist_routing_data) as save:
         assert await runner._mark_running_sessions_resume_pending("timeout") == keys
     assert save.call_count == 0
     assert not entry.resume_pending
@@ -196,7 +197,7 @@ def test_bulk_skips_missing_suspended_and_empty_batches(tmp_path):
     store = SessionStore(tmp_path / "sessions", GatewayConfig())
     entry = store.get_or_create_session(_source(1))
     store.suspend_session(entry.session_key)
-    with patch.object(store, "_save", wraps=store._save) as save:
+    with patch.object(store, "_persist_routing_data", wraps=store._persist_routing_data) as save:
         assert store.mark_resume_pending_many([]) == []
         assert store.mark_resume_pending_many([(entry.session_key, "turn", True), ("missing", "turn", True)]) == []
     assert save.call_count == 0
@@ -209,11 +210,11 @@ def test_bulk_failed_save_does_not_make_retry_a_false_noop(tmp_path):
     entry = store.get_or_create_session(_source(1))
     token = store.mark_turn_active(entry.session_key)
     markers = [(entry.session_key, token, True)]
-    with patch.object(store, "_save", side_effect=OSError("unavailable")):
+    with patch.object(store, "_persist_routing_data", side_effect=OSError("unavailable")):
         with pytest.raises(OSError, match="unavailable"):
             store.mark_resume_pending_many(markers)
     assert entry.resume_pending is False
-    with patch.object(store, "_save", wraps=store._save) as save:
+    with patch.object(store, "_persist_routing_data", wraps=store._persist_routing_data) as save:
         assert store.mark_resume_pending_many(markers) == [entry.session_key]
     assert save.call_count == 1
     fresh = SessionStore(store.sessions_dir, store.config)
@@ -248,3 +249,16 @@ def test_bulk_save_keeps_routing_home_and_rejects_stale_full_snapshot(tmp_path):
     assert not (secondary_home / "state.db").exists()
     fresh.close_all_db_handles()
     store.close_all_db_handles()
+
+
+def test_empty_restart_note_snapshot_stays_detached_during_a_parallel_claim(tmp_path):
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    try:
+        entry = store.get_or_create_session(_source(1))
+        store.mark_resume_pending(entry.session_key, turn_id="turn", human=True)
+        snapshot = entry.to_dict()
+        assert store.claim_restart_note(entry.session_key)
+        assert snapshot["restart_notes"] == []
+        assert json.loads(json.dumps(entry.to_dict()))["restart_notes"][0]["marked_at"]
+    finally:
+        store.close_all_db_handles()
