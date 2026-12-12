@@ -111,29 +111,39 @@ def _release_unadmitted(authority, key, session_id):
     return True
 
 
-def _held(authority, key, owner, identity):
-    """(admission id, text) this wake's identity already holds in *owner*, the topic's current
-    conversation, if any. The ledger's identity is (principal, target, request): a key since rebound
-    to another session holds nothing for this wake."""
+def _held(authority, key, owner, identities):
+    """(admission id, text) this wake already holds in *owner*, the topic's current conversation,
+    under either lane's identity. The ledger's identity is (principal, target, request): a key since
+    rebound to another session holds nothing for this wake."""
     with authority.db._read_ctx() as conn:
-        row = conn.execute('SELECT admission_id, payload_json FROM session_admissions '
-                           'WHERE principal_id=? AND target_session_id=? AND request_id=?',
-                           ('automation:' + key, owner, identity)).fetchone()
-    return None if row is None else (row[0], json.loads(row[1]).get('text'))
+        for identity in identities:
+            row = conn.execute('SELECT admission_id, payload_json FROM session_admissions '
+                               'WHERE principal_id=? AND target_session_id=? AND request_id=?',
+                               ('automation:' + key, owner, identity)).fetchone()
+            if row is not None:
+                return row[0], json.loads(row[1]).get('text')
+    return None
 
 
 def _identity(key, delivery):
     return json.dumps(['relay-topic', key, delivery.correlation_id], separators=(',', ':'))
 
 
-async def _settle_held(authority, delivery, key, entry, identity, content):
+def _keyed_identity(key, delivery):
+    """The same wake's identity on the keyed lane: a plugin admission, so it waits for the session's
+    background work like any plugin note, yet stable across retries."""
+    return json.dumps(['plugin', PRODUCER, key, delivery.correlation_id], separators=(',', ':'))
+
+
+async def _settle_held(authority, delivery, key, entry, content):
     """Settle a retry of a wake that already committed, whichever lane took it: True when the same
     note is adopted, False when the correlation ID was used for other text, None when nothing is
     held and the note still has to be admitted."""
     from gateway.session_store_async import run_store_call
 
     def read():
-        return _held(authority, key, authority.logical_owner(entry.session_id), identity)
+        return _held(authority, key, authority.logical_owner(entry.session_id),
+                     (_identity(key, delivery), _keyed_identity(key, delivery)))
     held = await run_store_call(read)
     if held is None:
         return None
@@ -178,20 +188,53 @@ async def dispatch(runner, source, content, plugin_home):
                 # meanwhile, joined in flight, or recovered from state.db is never this wake's to take back.
                 entry, created = await runner.async_session_store.open_route(source, touch_activity=False)
             if not created:
-                identity = _identity(key, delivery)
-                if (settled := await _settle_held(authority, delivery, key, entry, identity, content)) is not None:
+                if (settled := await _settle_held(authority, delivery, key, entry, content)) is not None:
                     return settled
                 if await run_store_call(classify, authority, entry) not in WAKEABLE:
                     # A human turn, or an older session, already owns this topic: keep its route.
-                    return await _keyed_lane(runner, key, content, plugin_home, entry, identity)
+                    return await _keyed_lane(runner, authority, delivery, key, content, plugin_home, entry)
             return await _admit(runner, authority, adapter, source, key, entry, content, plugin_home, created)
 
 
-async def _keyed_lane(runner, key, content, plugin_home, entry, identity):
-    # The wake's own identity rides the keyed lane, so a retry is the same admission, not a new note.
-    return await runner._dispatch_plugin_message_injection(
-        session_key=key, content=content, plugin_id=PRODUCER, plugin_home=plugin_home,
-        expected_session_id=entry.session_id, identity=identity)
+def _human_source(runner, authority, entry):
+    """The keyed lane's source for *entry*: the stored origin, but with the chat and sender fields
+    of the topic's committed human turn when there is one. A route a wake opened stores a nameless
+    origin, while the admission is compared with the committed human source, which carries the
+    names Telegram sends. The admission still revalidates it against the live connector."""
+    from gateway.session import SessionSource
+    from gateway.session_automation import route_rebound, wake_route_envelope
+    from gateway.session_identity import replace_source
+
+    source = runner._restored_source(entry)
+    envelope = wake_route_envelope(authority, entry)
+    if source is None or envelope is None or route_rebound(entry, envelope):
+        return source
+    stored = SessionSource.from_dict(envelope['source'])
+    fields = {name: getattr(stored, name) for name in envelope['source'] if name not in ('platform', 'message_id')}
+    return replace_source(source, **fields)
+
+
+async def _keyed_lane(runner, authority, delivery, key, content, plugin_home, entry):
+    """Admit on the topic's ordinary keyed lane under the wake's own identity, so a retry is the
+    same admission, not a new note, and settle a refusal the lane reported without a receipt."""
+    from gateway.session_authority import AdmissionStorageBusy
+    from gateway.session_store_async import run_store_call
+
+    source = await run_store_call(_human_source, runner, authority, entry)
+    try:
+        admitted = await runner._dispatch_plugin_message_injection(
+            session_key=key, content=content, plugin_id=PRODUCER, plugin_home=plugin_home,
+            expected_session_id=entry.session_id, identity=_keyed_identity(key, delivery), source=source)
+        reason = delivery.refusal
+    except AdmissionStorageBusy:
+        admitted, reason = False, 'storage_busy'
+    if admitted or delivery.receipt is not None or not delivery.started or reason is None:
+        return admitted
+    # The refusal came before any insert, unless the admission committed and the failure followed.
+    if (settled := await _settle_held(authority, delivery, key, entry, content)) is not None:
+        return settled
+    delivery.finish(False, reason)
+    return False
 
 
 async def _admit(runner, authority, adapter, source, key, entry, content, plugin_home, created):
@@ -211,10 +254,10 @@ async def _admit(runner, authority, adapter, source, key, entry, content, plugin
                                                    authorize_write=human_first(owner))
     except (RuntimeStoreError, AdmissionStorageBusy) as exc:
         if getattr(exc, 'field', None) == 'human_first':
-            return await _keyed_lane(runner, key, content, plugin_home, entry, identity)
+            return await _keyed_lane(runner, authority, delivery, key, content, plugin_home, entry)
         # A refusal settles the delivery, unless the failure followed the commit: then it is adopted.
         # The route this wake created goes back only while nothing was admitted or touched there.
-        if await _settle_held(authority, delivery, key, entry, identity, content):
+        if await _settle_held(authority, delivery, key, entry, content):
             return True
         delivery.finish(False, getattr(exc, 'reason', 'storage_busy'))
         if created:

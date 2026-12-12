@@ -546,6 +546,8 @@ class GatewayPluginInjectionMixin:
             elif (delivery is not None and pinned and exc.reason == "admission_conflict"
                   and exc.field != "request_id"):
                 delivery.finish(False, "session_mismatch")
+            elif delivery is not None:
+                delivery.refusal = exc.reason  # no receipt: a caller that owns the identity settles it
             logger.warning("Plugin message injection refused by the session authority: plugin=%s session=%s "
                            "correlation=%s (%s)", plugin_id, session_key,
                            delivery.correlation_id if delivery else None, exc.reason)
@@ -558,8 +560,10 @@ class GatewayPluginInjectionMixin:
     async def _dispatch_plugin_message_injection(
         self, *, session_key: str, content: str, plugin_id: str, plugin_home: Optional[Path] = None,
         expected_session_id: Optional[str] = None, identity: Optional[str] = None,
+        source: Optional[SessionSource] = None,
     ) -> bool:
-        """Route a plugin-triggered turn through the session's live adapter."""
+        """Route a plugin-triggered turn through the session's live adapter. *source* replaces the
+        stored origin for a caller that revalidated the route's committed source itself."""
         if not self._plugin_injection_accepting():
             from hermes_cli.plugin_injection import active_delivery
             if delivery := active_delivery():
@@ -584,7 +588,7 @@ class GatewayPluginInjectionMixin:
             entry = current_entry
 
         from gateway.session_identity import replace_source
-        source = replace_source(self._restored_source(entry))
+        source = replace_source(source or self._restored_source(entry))
         if source.platform == Platform.LOCAL:
             return await self._dispatch_plugin_local_injection(
                 source, entry, content=content, plugin_id=plugin_id, plugin_home=plugin_home,

@@ -51,6 +51,7 @@ class InjectionDelivery:
         self.owner_task = None
         self.observing = False
         self.receipt: GatewayInjectionResult | None = None
+        self.refusal: str | None = None  # a refusal reason no receipt recorded (see _admit_plugin_injection)
 
     def result(self, accepted, reason, *, indeterminate=False, admission_id=None):
         return GatewayInjectionResult(accepted, reason, session_id=self.session_id,

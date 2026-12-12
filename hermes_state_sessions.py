@@ -1787,7 +1787,9 @@ class SessionSessionsMixin:
         """Remove a row nothing was ever admitted against, in one write transaction: no admission,
         no worker receipt, no message, no title, no child. Unlike :meth:`discard_unadmitted_session`
         an admitted row is never fenced-deleted here, it is simply kept (False), so a producer taking
-        back a refused route cannot retire a row a concurrent admission has since claimed."""
+        back a refused route cannot retire a row a concurrent admission has since claimed. True means
+        no row remains, whether this call removed it or it was already absent (the store's row
+        creation is best effort); False means something still holds it."""
         def _do(conn):
             if conn.execute(
                     "SELECT 1 FROM session_admissions WHERE target_session_id=? UNION ALL "
@@ -1796,7 +1798,9 @@ class SessionSessionsMixin:
                     "SELECT 1 FROM sessions WHERE parent_session_id=? LIMIT 1",
                     (session_id, session_id, session_id, session_id)).fetchone():
                 return False
-            return conn.execute("DELETE FROM sessions WHERE id=? AND title IS NULL", (session_id,)).rowcount > 0
+            if conn.execute("DELETE FROM sessions WHERE id=? AND title IS NULL", (session_id,)).rowcount:
+                return True
+            return conn.execute("SELECT 1 FROM sessions WHERE id=?", (session_id,)).fetchone() is None
         return bool(self._execute_write(_do, session_ids=(session_id,), skip_result=False))
 
     def delete_session_if_empty(self, session_id: str, sessions_dir: Optional[Path] = None) -> bool:

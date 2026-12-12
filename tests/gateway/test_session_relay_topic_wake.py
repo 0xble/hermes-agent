@@ -340,7 +340,7 @@ def test_discard_unused_session_keeps_any_row_that_was_used(tmp_path):
         assert db.discard_unused_session("empty") is True and db.get_session("empty") is None
         assert db.discard_unused_session("talked") is False and db.get_session("talked") is not None
         assert db.discard_unused_session("parent") is False and db.get_session("parent") is not None
-        assert db.discard_unused_session("missing") is False
+        assert db.discard_unused_session("missing") is True  # already absent: no row remains
 
 
 @pytest.mark.asyncio
@@ -562,3 +562,92 @@ async def test_a_retry_after_the_topic_was_rebound_adopts_nothing(topic_gateway,
     again = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
     assert not again.accepted and again.reason == "queue_full" and again.admission_id != first.admission_id
     assert runner.session_store.lookup_by_session_key(key).session_id == fresh.session_id
+
+
+def _named_source(adapter):
+    return adapter.build_source(chat_id="42", chat_name="Brian", chat_type="dm", user_id="42",
+                                user_name="brian", thread_id="7")
+
+
+@pytest.mark.asyncio
+async def test_a_named_human_winning_the_race_still_takes_the_note(topic_gateway, monkeypatch):
+    """Telegram sends chat and sender names; the wake's own route stores none. The note that lost the
+    race to that human turn is admitted on the keyed lane against the human's committed source, as a
+    plugin admission so it waits for background work instead of superseding it."""
+    from gateway.platforms.event import MessageEvent
+    from gateway.run_plugin_injection import _plugin_admission
+    _runner, adapter, authority, relay, _desk, _source, sent, turns = topic_gateway
+    named = _named_source(adapter)
+    original = authority.admit_automation
+    raced = []
+
+    async def human_first(*args, **kwargs):
+        if not raced:
+            raced.append(True)
+            await adapter.handle_message(MessageEvent(text="human", source=named, message_id="h1"))
+            await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the human turn")
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(authority, "admit_automation", human_first)
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert result.accepted and result.reason == "adopted", result
+    await async_wait_until(lambda: len(turns) == 2, timeout=20, what="the note's turn")
+    assert [event.text for event in turns] == ["human", "note"]
+    rows = _rows(authority, authority.logical_owner(result.session_id))
+    note = next(row for row in rows if row["admission_id"] == result.admission_id)
+    assert _plugin_admission(note) and not _relay_rows(authority, result.session_id)
+    assert not [item for item in sent if item[3] == 0]
+
+
+@pytest.mark.asyncio
+async def test_a_note_to_a_live_named_topic_waits_as_a_plugin_admission(topic_gateway):
+    from gateway.platforms.event import MessageEvent
+    from gateway.run_plugin_injection import _plugin_admission
+    _runner, adapter, authority, relay, _desk, _source, _sent, turns = topic_gateway
+    await adapter.handle_message(MessageEvent(text="human", source=_named_source(adapter), message_id="h1"))
+    await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the human turn")
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert result.accepted
+    rows = _rows(authority, authority.logical_owner(result.session_id))
+    assert _plugin_admission(next(row for row in rows if row["admission_id"] == result.admission_id))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["runtime_draining", "queue_full", "stale_epoch"])
+async def test_a_refusal_on_the_keyed_lane_settles_the_delivery(topic_gateway, monkeypatch, reason):
+    """The topic is a human's; the authority then refuses before inserting. The handle reports the
+    refusal, not an indeterminate not_routed, and nothing was admitted."""
+    from gateway.platforms.event import MessageEvent
+    from hermes_state_runtime import RuntimeStoreError
+    _runner, adapter, authority, relay, _desk, _source, _sent, turns = topic_gateway
+    await adapter.handle_message(MessageEvent(text="human", source=_named_source(adapter), message_id="h1"))
+    await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the human turn")
+    owner = authority.logical_owner(next(iter(authority.sessions)))
+    before = len(_rows(authority, owner))
+
+    async def refuse(*args, **kwargs):
+        raise RuntimeStoreError(reason)
+
+    monkeypatch.setattr(authority, "admit_automation", refuse)
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert not result.accepted and result.settled and result.reason == reason, result
+    assert len(_rows(authority, owner)) == before and len(turns) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_decline_removes_a_route_whose_row_was_never_written(topic_gateway, monkeypatch):
+    """Row creation is best effort, so the route this wake opened may name a row that is not there.
+    The untouched entry still goes back rather than staying as an empty route."""
+    from hermes_state_runtime import RuntimeStoreError
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+
+    async def lose_row_then_refuse(*args, **kwargs):
+        entry = runner.session_store.lookup_by_session_key(_topic_key(runner, source))
+        authority.db.discard_unused_session(entry.session_id)
+        raise RuntimeStoreError("queue_full")
+
+    monkeypatch.setattr(authority, "admit_automation", lose_row_then_refuse)
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert not result.accepted and result.settled and result.reason == "queue_full"
+    assert runner.session_store.lookup_by_session_key(_topic_key(runner, source)) is None
+    assert turns == [] and sent == []
