@@ -115,6 +115,26 @@ def test_oversized_publish_to_a_private_owner_writes_nothing(worker, monkeypatch
         register_session(private, False)
 
 
+@pytest.mark.parametrize('shape', ['rows', 'bytes'])
+def test_an_over_limit_private_publish_is_denied_without_poisoning_the_public_worker(worker, shape):
+    from agent.incognito import register_session
+    db, store = worker
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'before'}])
+    assert store.try_acquire_compression_lock('owned', 'holder')
+    register_session('private-child')
+    # Over the row limit, or over the staged byte budget: either capacity rejection would latch.
+    rows = _rows(1001, 2_500) if shape == 'rows' else _rows(40, 900_000)
+    try:
+        with pytest.raises(Exception, match='privacy_denied'):
+            store.publish_compression_child(parent_session_id='owned', child_session_id='private-child', source='cli',
+                messages=rows, system_prompt='prefix', compression_lock_holder='holder')
+        assert store.failure is None and store.journal['pending'] == [] and _stage_keys(db) == []
+        store.append_messages_batch('owned', [{'role': 'user', 'content': 'after'}])
+        assert store.failure is None and store.journal['pending'] == []
+    finally:
+        register_session('private-child', False)
+
+
 def _publish_payload(token, count=1):
     return {'child_session_id': 'child', 'source': 'cli', 'messages': [], 'model': None, 'model_config': None,
             'system_prompt': 'p', 'cwd': None, 'profile_name': None, 'compression_lock_holder': 'holder',

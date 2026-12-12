@@ -346,7 +346,8 @@ def unstage(conn, sid, operation, payload):
     if not isinstance(staged, dict) or set(staged) != {'token', 'fields'} or not isinstance(staged['fields'], dict):
         raise RuntimeStoreError('invalid_params')
     token = _stage_token(staged['token'])
-    binding_key = _stage_base(conn, sid, token) + 'binding'
+    base = _stage_base(conn, sid, token)
+    binding_key = base + 'binding'
     bound = conn.execute('SELECT value FROM state_meta WHERE key=?', (binding_key,)).fetchone()
     if bound is None or bound[0] != json.dumps([operation, sorted(set(worker_owners(sid, operation, payload)))]):
         raise RuntimeStoreError('invalid_params')
@@ -355,7 +356,7 @@ def unstage(conn, sid, operation, payload):
         # The staged field must travel empty, so a chunk is never merged with inline rows.
         if field not in STAGEABLE_FIELDS or type(count) is not int or count < 1 or payload.get(field) != []:
             raise RuntimeStoreError('invalid_params')
-        keys[field] = [_stage_key(conn, sid, token, field, index) for index in range(min(count, MAX_STAGED_CHUNKS + 1))]
+        keys[field] = [f'{base}{field}/{index}' for index in range(min(count, MAX_STAGED_CHUNKS + 1))]
     if sum(len(chunk_keys) for chunk_keys in keys.values()) > MAX_STAGED_CHUNKS:
         raise RuntimeStoreError('invalid_params')
     # Size every chunk without decoding it, so an over-budget reference is refused before it is materialized.
@@ -372,11 +373,9 @@ def unstage(conn, sid, operation, payload):
         rows = []
         for key in chunk_keys:
             rows.extend(json.loads(conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()[0]))
-            conn.execute('DELETE FROM state_meta WHERE key=?', (key,))
         payload[field] = rows
     # The whole token namespace goes with the binding: a chunk the receipt did not name must not
     # outlive the owners it was bound to and be consumed later under a different binding.
-    base = _stage_base(conn, sid, token)
     conn.execute('DELETE FROM state_meta WHERE key >= ? AND key < ?', (base, base[:-1] + '0'))
     return payload
 

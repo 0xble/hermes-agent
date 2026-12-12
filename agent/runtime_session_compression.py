@@ -71,6 +71,17 @@ class RuntimeSessionCompressionMixin:
     def _apply(self, operation, payload, *, best_effort=False, patience_s=None):  # implemented by RuntimeSessionStore
         raise NotImplementedError
 
+    def _require_public_consumer(self, operation, payload):
+        """Run local privacy admission for the receipt that will consume a handoff.
+
+        A capacity refusal latches ``outbox_full`` and so refuses the next mandatory write to the
+        public worker. A private consumer must be refused as ``privacy_denied`` first, with nothing
+        latched, so an over-limit private publish can never poison a public worker.
+        """
+        from agent.runtime_session_privacy import journal_admission
+        with journal_admission(self.scope, operation=operation, payload=payload):
+            pass
+
     def _refuse_over_row_limit(self, payload, *, latch=True):
         """Refuse a handoff list over the owner's row limit before anything is journaled or sent.
 
@@ -101,6 +112,7 @@ class RuntimeSessionCompressionMixin:
         from agent.runtime_session_journal import OutboxCapacityError
         from hermes_state_worker_compression import (
             MAX_HANDOFF_ROWS, MAX_STAGED_BYTES, MAX_STAGED_CHUNKS, STAGEABLE_FIELDS)
+        self._require_public_consumer(operation, payload)
         self._refuse_over_row_limit(payload)
         if _encoded_size(payload) <= STAGE_OVER_BYTES:
             return payload
@@ -216,6 +228,7 @@ class RuntimeSessionCompressionMixin:
         # An optional prune stays refused when it is too big (its caller keeps the original transcript);
         # only a compaction that must land is staged.
         if best_effort:
+            self._require_public_consumer('compression.archive', payload)
             self._refuse_over_row_limit(payload, latch=False)
         result = self._apply('compression.archive', payload if best_effort else self._stage_oversized('compression.archive', payload),
                              best_effort=best_effort)
