@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import time
+import weakref
 from contextlib import nullcontext, suppress
 from typing import TYPE_CHECKING
 
@@ -11,6 +12,9 @@ from gateway.config import Platform
 from gateway.delivery import prime_revived_egress
 from gateway.platforms.event import MessageEvent, MessageType, turn_origin_for_event
 from gateway.replay_scheduler import REPLAY_PRIORITY_STARTUP, REPLAY_PRIORITY_RESUME, REPLAY_PRIORITY_SYNTHETIC
+
+_RETRYABLE_FOLLOWUP_REASONS = frozenset({"not-admitted", "accepted-without-turn", "dispatch-failed"})
+_FOLLOWUP_RETRY_DELAY_S = 3.0
 
 if TYPE_CHECKING:
     from gateway.platforms.base import BasePlatformAdapter
@@ -291,6 +295,17 @@ class RestartRecoveryMixin:
         """A future turn can outlive its predecessor's marker; its refusal still needs a note."""
 
         declined = getattr(event, "_hermes_recovered_declined", False) is True
+        if (not declined and reason in _RETRYABLE_FOLLOWUP_REASONS
+                and not getattr(event, "_hermes_recovery_retried", False)):
+            # The spool is still intact and admission is idempotent on its recovery id, so one
+            # automatic retry costs nothing. Only a second failure is worth telling the person.
+            event._hermes_recovery_retried = True
+            logger.info("Restart recovery retrying follow-up: session=%s after=%s", session_key, reason)
+            await asyncio.sleep(_FOLLOWUP_RETRY_DELAY_S)
+            # The retry's own observer (or its dispatch-failure path) now owns every outcome,
+            # including the single note a second failure earns.
+            await self._dispatch_startup_restore_event(event, session_key)
+            return
         # A declined input never ran, so the predecessor's interruption note does not cover it.
         noted = False if declined else self._interruption_note_delivered(session_key)
         if not noted:
@@ -559,6 +574,11 @@ class RestartRecoveryMixin:
                 if recovered:
                     await self._finish_recovered_followup(event, recovery_key, "adapter-offline")
                 return False
+            # A source rebuilt from durable state has no transport provenance, and durable admission
+            # refuses a source whose adapter it cannot prove. This dispatch chose the adapter, so
+            # it is the one place that may stamp it; a wire event never passes through here.
+            if source is not None and getattr(source, "_transport_adapter_ref", None) is None:
+                source._transport_adapter_ref = weakref.ref(adapter)
             # Mark the replay so _handle_message does not re-queue it while the restore gate is closed.
             with suppress(Exception):
                 event._hermes_startup_restore_replay = True

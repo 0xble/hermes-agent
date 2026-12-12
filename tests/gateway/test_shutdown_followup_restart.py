@@ -23,6 +23,7 @@ from tests.waiting import async_wait_until
 
 
 def _setup(tmp_path, monkeypatch):
+    monkeypatch.setattr("gateway.run_restart_recovery._FOLLOWUP_RETRY_DELAY_S", 0)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_MANAGED_DIR", str(tmp_path / "managed"))
     runner, adapter = make_restart_runner()
@@ -187,6 +188,35 @@ async def test_restored_followup_accepted_without_turn_gets_note_and_skipped_out
     assert outcomes == [f"Restart recovery outcome: session={entry.session_key} outcome=skipped:accepted-without-turn:noted"]
     assert entry.session_key not in runner._restart_followup_keys
     assert list((tmp_path / "pending_messages").glob("*.json"))
+
+
+@pytest.mark.asyncio
+async def test_restored_followup_accepted_without_turn_retries_once_silently(tmp_path, monkeypatch, caplog):
+    """Regression for #7468: a first refusal is retried from the intact spool before anyone is told."""
+    runner, adapter, entry, source = _setup(tmp_path, monkeypatch)
+    event = MessageEvent(text="saved question", source=source, user_id=source.user_id)
+    assert flush_pending_to_file({entry.session_key: event}, reason="shutdown_follow_up") == 1
+    db = Mock()
+    recover_pending_to_db(db, session_resolver=lambda *args, **kwargs: (entry.session_id, db),
+                          deferred_followup=partial(_defer_followup, runner, {}, None))
+    attempts = []
+
+    async def drop_first_then_run(event):
+        attempts.append(event)
+        event._gateway_accepted = True
+        if len(attempts) > 1:
+            event._agent_turn_succeeded = True
+            adapter._session_tasks[entry.session_key] = asyncio.get_running_loop().create_future()
+            adapter._session_tasks[entry.session_key].set_result(None)
+
+    adapter.handle_message = drop_first_then_run
+    with caplog.at_level("INFO", logger="gateway.run"):
+        await runner._drain_startup_restore_queue()
+        await asyncio.gather(*list(runner._background_tasks))
+    assert len(attempts) == 2
+    assert adapter.sent == []
+    outcomes = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Restart recovery outcome:")]
+    assert outcomes == [f"Restart recovery outcome: session={entry.session_key} outcome=resumed"]
 
 
 @pytest.mark.asyncio
@@ -804,6 +834,7 @@ async def test_restored_followup_notice_is_sent_inside_its_profile_scope(tmp_pat
 
     runner._deliver_platform_notice = deliver_text
     event = MessageEvent(text="saved question", source=source, user_id=source.user_id)
+    event._hermes_recovery_retried = True  # the notice is what a second failure earns
     await runner._finish_recovered_followup(event, entry.session_key, "accepted-without-turn")
     assert entered == [profile_home]
     assert seen == [[profile_home]]
