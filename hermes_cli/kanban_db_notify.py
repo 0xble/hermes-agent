@@ -8,6 +8,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import time
 from pathlib import Path
@@ -26,6 +27,41 @@ if TYPE_CHECKING:
 _NOTIFY_DELIVERY_MODES = ("notify", "notify+wake", "wake")
 
 _SCALAR_TYPES = (str, int, float, bool)
+
+_DEFAULT_AUTO_SUBSCRIBE_MODE = "notify+wake"
+
+
+def configured_auto_subscribe_mode() -> str:
+    """``kanban.auto_subscribe_delivery_mode``, the one mode every implicit subscription uses.
+
+    An unset, unknown or unreadable value keeps ``notify+wake``. Callers that create a
+    subscription without being handed a mode (agent ``kanban_create``, ``/kanban create``,
+    ``kanban notify-subscribe`` without ``--delivery-mode``) resolve it here so the setting
+    cannot be honored by one path and bypassed by another."""
+    try:
+        from hermes_cli.config import cfg_get, load_config
+        mode = cfg_get(load_config(), "kanban", "auto_subscribe_delivery_mode", default=_DEFAULT_AUTO_SUBSCRIBE_MODE)
+    except Exception:  # health: allow BLE001 -- an unreadable config must not cost the subscription
+        logging.getLogger(__name__).warning(
+            "kanban: cannot read auto_subscribe_delivery_mode; using %s", _DEFAULT_AUTO_SUBSCRIBE_MODE, exc_info=True)
+        return _DEFAULT_AUTO_SUBSCRIBE_MODE
+    return mode if mode in _NOTIFY_DELIVERY_MODES else _DEFAULT_AUTO_SUBSCRIBE_MODE
+
+
+def resolve_implicit_delivery_mode(platform: Optional[str], explicit: Optional[str] = None) -> str:
+    """Mode for a subscription: a valid ``explicit`` value wins, else the configured one.
+
+    api_server has no passive delivery (its ``send()`` always fails), so a passive-only
+    ``notify`` there keeps ``notify+wake``."""
+    if explicit in _NOTIFY_DELIVERY_MODES:
+        return explicit
+    mode = configured_auto_subscribe_mode()
+    plat = (platform or "").lower()
+    if mode == "notify" and plat == "api_server":
+        return _DEFAULT_AUTO_SUBSCRIBE_MODE
+    if mode == _DEFAULT_AUTO_SUBSCRIBE_MODE and plat == "tui":
+        return "notify"  # the TUI poller's own notify-plus-turn; only a configured wake/notify overrides
+    return mode
 
 # Subscription primary key predicate; every per-row statement below binds
 # ``(task_id, platform, chat_id, thread_id or "")`` against it.
@@ -86,16 +122,16 @@ def add_notify_sub(
     omitting it would key the wake into a different session. ``None`` keeps an
     existing row's value. ``delivery_mode``: ``None`` leaves an existing row
     untouched, an explicit valid value is last-write-wins, unknown falls back
-    to ``"notify"``. ``delivery_metadata`` merges supplied routing anchors
+    to the configured mode. ``delivery_metadata`` merges supplied routing anchors
     into an existing row so re-subscribing never discards them. New subs start
     caught up (``last_event_id`` =
     ``MAX(task_events.id)``) so the notifier never replays history at boot.
+    A NEW row without an explicit ``delivery_mode`` takes ``resolve_implicit_delivery_mode``
+    (``kanban.auto_subscribe_delivery_mode``), so no caller can bypass the setting; an
+    existing row is never touched by it.
     """
     valid_mode = delivery_mode if delivery_mode in _NOTIFY_DELIVERY_MODES else None
-    # api_server is stateless: the adapter has no send(), the wake self-post IS
-    # the delivery. A plain 'notify' default would leave those subs with no
-    # delivery mechanism at all. Explicit modes still win.
-    insert_mode = valid_mode or ("notify+wake" if platform == "api_server" else "notify")
+    insert_mode = valid_mode or resolve_implicit_delivery_mode(platform)
     key = _sub_key(task_id, platform, chat_id, thread_id)
     with _kb.write_txn(conn):
         existing = conn.execute(

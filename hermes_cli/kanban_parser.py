@@ -430,11 +430,11 @@ _SPECS = [
         # choices: single source of truth shared with the DB/watcher enum.
         _arg("--delivery-mode", choices=kbn._NOTIFY_DELIVERY_MODES,
              help="How the kanban-notifier reacts to terminal events for this "
-                  "subscription: 'notify' (passive message only; default), "
+                  "subscription: 'notify' (passive message only), "
                   "'notify+wake' (message AND wake the destination gateway agent so "
                   "it reads the full board context and replies in its own voice), or "
                   "'wake' (wake the agent only, no passive message). Omit to leave an "
-                  "existing subscription's mode unchanged (new subs default to 'notify')."),
+                  "existing subscription's mode unchanged (new subs use kanban.auto_subscribe_delivery_mode, default 'notify+wake')."),
     ], help="Subscribe a gateway source to a task's terminal events (used by /kanban subscribe in the gateway adapter)"),
     _cmd("notify-list", [_arg("task_id", nargs="?"), _json_flag()],
          help="List notification subscriptions (optionally for a single task)"),
