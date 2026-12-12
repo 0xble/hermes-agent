@@ -36,7 +36,9 @@ def _prune_pair(original, replacement):
 
 # One receipt is capped at 4 MiB. A compaction hands the whole compacted transcript over, so a long
 # session outgrows it (a ~1M-token session was ~4.8 MB). Above STAGE_OVER_BYTES the row lists travel as
-# separate staged chunks and the atomic archive/publish receipt carries only a reference.
+# separate staged chunks and the atomic archive/publish receipt carries only a reference. A chunk is
+# packed to STAGE_CHUNK_BYTES of encoded rows; rows are never split, so one row larger than that
+# travels alone and is bounded only by the 4 MiB entry cap.
 STAGE_OVER_BYTES = 2 * 1024 * 1024
 STAGE_CHUNK_BYTES = 1024 * 1024
 STAGE_CHUNK_ROWS = 500
@@ -49,12 +51,12 @@ def _encoded_size(value):
 
 def _stage_chunks(rows):
     """Greedy chunks under the budget. A row over it travels alone, and the journal admits or refuses it."""
-    chunks, current, size = [], [], 0
+    chunks, current, size = [], [], 2
     for row in rows:
-        row_size = _encoded_size(row)
+        row_size = _encoded_size(row) + 2  # the list's separator
         if current and (size + row_size > STAGE_CHUNK_BYTES or len(current) >= STAGE_CHUNK_ROWS):
             chunks.append(current)
-            current, size = [], 0
+            current, size = [], 2
         current.append(row)
         size += row_size
     if current:
@@ -87,14 +89,22 @@ class RuntimeSessionCompressionMixin:
         # provenance), so a private owner is refused before any transcript byte is journaled or staged.
         from hermes_state_runtime_privacy import worker_owners
         owners = sorted(set(worker_owners(self.scope['session_id'], operation, payload)))
+        plan = {field: _stage_chunks(payload[field]) for field in STAGEABLE_FIELDS
+                if isinstance(payload.get(field), list) and payload[field]}
+        # The owner refuses a reference over its aggregate budget only after every chunk is held, which
+        # would leave an unreplayable pending receipt. Refuse the whole plan here, before the first send.
+        from agent.runtime_session_journal import OutboxCapacityError
+        from hermes_state_worker_compression import MAX_STAGED_BYTES, MAX_STAGED_CHUNKS
+        if (sum(len(chunks) for chunks in plan.values()) > MAX_STAGED_CHUNKS
+                or sum(_encoded_size(chunk) for chunks in plan.values() for chunk in chunks) > MAX_STAGED_BYTES):
+            with self.lock:
+                self.failure = 'outbox_full'
+            raise OutboxCapacityError('outbox_full')
         token, staged, out = secrets.token_hex(16), {}, dict(payload)
-        for field in STAGEABLE_FIELDS:
-            rows = payload.get(field)
-            if not isinstance(rows, list) or not rows:
-                continue
-            chunks = _stage_chunks(rows)
+        for field, chunks in plan.items():
             for index, chunk in enumerate(chunks):
-                self._apply('compression.stage', dict(token=token, field=field, index=index, rows=chunk, owners=owners))
+                self._apply('compression.stage', dict(token=token, field=field, index=index, rows=chunk,
+                                                     owners=owners, operation=operation))
             staged[field] = len(chunks)
             out[field] = []
         out['staged'] = {'token': token, 'fields': staged}

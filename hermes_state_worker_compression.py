@@ -7,6 +7,7 @@ import json
 from functools import partial
 import math
 import time
+from urllib.parse import quote
 
 from hermes_state_runtime import RuntimeStoreError, _text
 from hermes_state_compression import _claim_lease_row
@@ -265,19 +266,30 @@ STAGE_PREFIX = 'worker.stage.v1.'
 MAX_STAGED_BYTES = 32 * 1024 * 1024
 MAX_STAGED_CHUNKS = 128
 _STAGE_TOKEN_CHARS = frozenset('0123456789abcdef')
+STAGE_OPERATIONS = ('compression.archive', 'compression.publish')
 
 
-def _stage_key(conn, sid, token, field, index):
+def _stage_base(conn, sid, token):
     row = conn.execute("SELECT execution_id FROM worker_executions WHERE session_id=? "
                        "AND status IN ('registered','running')", (sid,)).fetchone()
     if row is None:
         raise RuntimeStoreError('stale_generation')
-    return f"{STAGE_PREFIX}{row['execution_id']}/{token}/{field}/{index}"
+    return _stage_prefix(row['execution_id']) + token + '/'
+
+
+def _stage_prefix(execution_id):
+    # The id is percent-encoded so '/' only ever separates key parts: the range of 'run' can never
+    # reach the chunks of a distinct execution such as 'run/other'.
+    return STAGE_PREFIX + quote(execution_id, safe='') + '/'
+
+
+def _stage_key(conn, sid, token, field, index):
+    return f"{_stage_base(conn, sid, token)}{field}/{index}"
 
 
 def drop_staged(conn, execution_id):
     """Chunks a compaction staged but never consumed (it failed or the worker died) end with the execution."""
-    prefix = STAGE_PREFIX + execution_id + '/'
+    prefix = _stage_prefix(execution_id)
     # A key-range scan, so the primary-key index serves it ('0' is the character after '/').
     conn.execute('DELETE FROM state_meta WHERE key >= ? AND key < ?', (prefix, prefix[:-1] + '0'))
 
@@ -290,8 +302,10 @@ def _stage_token(value):
 
 def worker_stage(db, conn, sid, payload):
     """Hold one chunk of a compaction's row list until the receipt that names it commits."""
-    _fields(payload, ('token', 'field', 'index', 'rows', 'owners'))
+    _fields(payload, ('token', 'field', 'index', 'rows', 'owners', 'operation'))
     token = _stage_token(payload['token'])
+    if payload['operation'] not in STAGE_OPERATIONS:
+        raise RuntimeStoreError('invalid_params')
     if payload['field'] not in STAGEABLE_FIELDS or type(payload['index']) is not int or not 0 <= payload['index'] < 100000:
         raise RuntimeStoreError('invalid_params')
     if payload['field'] in HANDOFF_PROJECTED_FIELDS:
@@ -301,14 +315,26 @@ def worker_stage(db, conn, sid, payload):
         # The same check worker_archive applies to these fields: they carry persistence markers
         # (_db_persisted, _retired_row) outside the closed handoff projection.
         raise RuntimeStoreError('invalid_params')
+    # The token is bound to the one receipt that may consume it: its operation and owner set are
+    # fixed by the first chunk, and the consuming receipt must present the same binding.
+    binding = json.dumps([payload['operation'], sorted(set(payload['owners']))])
+    base = _stage_base(conn, sid, token)
+    held = conn.execute('SELECT value FROM state_meta WHERE key=?', (base + 'binding',)).fetchone()
+    if held is not None and held[0] != binding:
+        raise RuntimeStoreError('invalid_params')
+    conn.execute('INSERT OR REPLACE INTO state_meta(key,value) VALUES(?,?)', (base + 'binding', binding))
     conn.execute('INSERT OR REPLACE INTO state_meta(key,value) VALUES(?,?)',
-                 (_stage_key(conn, sid, token, payload['field'], payload['index']),
-                  json.dumps(payload['rows'], allow_nan=False)))
+                 (f"{base}{payload['field']}/{payload['index']}", json.dumps(payload['rows'], allow_nan=False)))
     return {'value': None}
 
 
-def unstage(conn, sid, payload):
-    """Rejoin staged chunks into *payload* and drop them, inside the consuming receipt's transaction."""
+def unstage(conn, sid, operation, payload):
+    """Rejoin staged chunks into *payload* and drop them, inside the consuming receipt's transaction.
+
+    The receipt must be the operation and owner set the chunks were staged for. Its owners are
+    privacy-resolved before this handler runs, so matching them re-checks every staged byte's owners.
+    """
+    from hermes_state_runtime_privacy import worker_owners
     payload = dict(payload)
     staged = payload.pop('staged', None)
     if staged is None:
@@ -316,6 +342,10 @@ def unstage(conn, sid, payload):
     if not isinstance(staged, dict) or set(staged) != {'token', 'fields'} or not isinstance(staged['fields'], dict):
         raise RuntimeStoreError('invalid_params')
     token = _stage_token(staged['token'])
+    binding_key = _stage_base(conn, sid, token) + 'binding'
+    bound = conn.execute('SELECT value FROM state_meta WHERE key=?', (binding_key,)).fetchone()
+    if bound is None or bound[0] != json.dumps([operation, sorted(set(worker_owners(sid, operation, payload)))]):
+        raise RuntimeStoreError('invalid_params')
     keys = {}
     for field, count in staged['fields'].items():
         # The staged field must travel empty, so a chunk is never merged with inline rows.
@@ -340,12 +370,13 @@ def unstage(conn, sid, payload):
             rows.extend(json.loads(conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()[0]))
             conn.execute('DELETE FROM state_meta WHERE key=?', (key,))
         payload[field] = rows
+    conn.execute('DELETE FROM state_meta WHERE key=?', (binding_key,))
     return payload
 
 
 def worker_archive(db, conn, sid, payload):
     from hermes_state_worker_context import SIDECAR_KEYS
-    payload = unstage(conn, sid, payload)
+    payload = unstage(conn, sid, 'compression.archive', payload)
     _fields(payload, ('messages', 'model_config_patch', 'watermark', 'lock_holder', 'tail_count'),
             optional=('carried_messages', 'covered_ids', 'unresolved_held', 'held_messages', 'held_for_cas'))
     _handoff_messages(conn, sid, payload['messages'])
@@ -412,7 +443,7 @@ def _migrate_worker_automation(db, conn, parent, child):
 
 def worker_publish(db, conn, sid, payload):
     from hermes_state_sessions import _parse_model_config
-    payload = unstage(conn, sid, payload)
+    payload = unstage(conn, sid, 'compression.publish', payload)
     _fields(payload, ('child_session_id', 'source', 'messages', 'model', 'model_config', 'system_prompt',
                       'cwd', 'profile_name', 'compression_lock_holder', 'require_compression_lease',
                       'require_lease_refresh', 'lease_ttl_seconds', 'watermark', 'watermark_ceiling'))

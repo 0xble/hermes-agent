@@ -168,14 +168,13 @@ and the new session was left unindexed. Gzip does not help, because the limit is
 canonical payload, not the journal bytes.
 
 Above 2 MiB the row lists (`messages`, `held_messages`, `held_for_cas`, `carried_messages`,
-`unresolved_held`) travel as `compression.stage` receipts of at most 1 MiB or 500 rows. The
+`unresolved_held`) travel as `compression.stage` receipts packed to about 1 MiB or 500 rows (rows are never split, so a row larger than that travels alone, bounded by the 4 MiB entry cap). The
 archive or publish receipt carries a `staged` reference and empty lists. The owner rejoins
 the chunks and deletes them inside that receipt's transaction, so the compaction stays one
 atomic write. Every chunk names the owners its consuming receipt will touch (a publish's child
 and `model_config` provenance), so a private owner is refused before any transcript byte is
-journaled or staged. A missing chunk, or a reference over 128 chunks or 32 MiB, is
-`invalid_params`, checked by length before any chunk is decoded, and consumes nothing. Chunks
-are `state_meta` rows keyed by execution id and are dropped when the execution ends. A single
+journaled or staged. The worker refuses a plan over 128 chunks or 32 MiB before sending the first chunk (`outbox_full`). The first chunk binds its token to the consuming operation and owner set, and a receipt that names a different operation or owners is `invalid_params`. A missing chunk or an over-budget reference is also `invalid_params`, checked by length before any chunk is decoded, and consumes nothing. Chunks
+are `state_meta` rows keyed by the percent-encoded execution id and are dropped when the execution ends. A single
 row over the limit is still refused with `outbox_full` before anything is published, and
 latches the store like any mandatory capacity rejection. Optional prunes (`best_effort`) are not staged, so they keep their
 keep-the-original refusal.
