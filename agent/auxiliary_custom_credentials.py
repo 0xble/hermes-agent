@@ -8,8 +8,9 @@ of the ``providers.<id>`` entry owning the exact URL, then the host-gated ambien
 
 from __future__ import annotations
 
+import contextlib
 import logging
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -81,3 +82,37 @@ def fast_catalog_provider(runtime: dict[str, Any], main_provider: str) -> str:
     # registry name would read that provider's catalog and send its fast model to this entry's URL.
     key = str(found[1].get("provider_key") or "") if owns else ""
     return key if key and not is_known_auth_provider(key) else main_provider
+
+
+def _main_route_credentials(
+    main_provider: str, runtime_base_url: str, runtime_api_key: Any,
+) -> tuple[str, Optional[str], Any]:
+    """(provider, base_url, api_key) to hand ``resolve_provider_client`` so it rebuilds the main
+    runtime's own endpoint instead of re-selecting one from the bare provider name."""
+    resolved_provider = main_provider
+    explicit_base_url = runtime_base_url or None
+    explicit_api_key = None
+    if runtime_base_url and main_provider == "custom":
+        # Anonymous custom endpoint — pass through explicit base_url + api_key.
+        explicit_api_key = runtime_api_key or None
+    elif main_provider.startswith("custom:"):
+        # Named custom provider (custom_providers / providers dict entry).
+        _has_named_entry = False
+        with contextlib.suppress(ImportError):
+            from hermes_cli.runtime_provider import _get_named_custom_provider
+            _has_named_entry = _get_named_custom_provider(main_provider) is not None
+        if _has_named_entry:
+            # KEEP the full ``custom:<name>`` so the named arm honours the entry's api_mode
+            # (collapsing to "custom" strips /anthropic → 404s). base_url/api_key come from the entry.
+            explicit_base_url = None
+        elif runtime_base_url:
+            # Config-less named custom provider (live runtime only): anonymous custom arm + runtime key.
+            # See #34777.
+            resolved_provider = "custom"
+            explicit_api_key = runtime_api_key or None
+        elif runtime_api_key:
+            explicit_api_key = runtime_api_key
+    elif runtime_api_key:
+        # Pin aux to the main session's working key, not a re-selected (maybe exhausted) pool key.
+        explicit_api_key = runtime_api_key
+    return resolved_provider, explicit_base_url, explicit_api_key
