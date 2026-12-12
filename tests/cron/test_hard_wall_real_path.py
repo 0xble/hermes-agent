@@ -115,9 +115,16 @@ sys.exit(0 if result else 2)
 # Bound the real script and completion path after worker bootstrap. The injected
 # race delays scale from the same cap so they still cross the relevant deadline.
 _TEST_WALL_SECONDS = 10.0
+# Modes whose script finishes in well under a second assert on the completion
+# path, not on the cap. A cap that tight lets a loaded hosted runner expire it
+# during startup and turn the completion into a watchdog exit (124).
+_COMPLETION_MODES = frozenset({"normal", "suppressed", "crash"})
+_COMPLETION_WALL_SECONDS = 30.0
 
 
-def _run(tmp_path, mode, *, wall=_TEST_WALL_SECONDS, deliver="telegram:123"):
+def _run(tmp_path, mode, *, wall=None, deliver="telegram:123"):
+    if wall is None:
+        wall = _COMPLETION_WALL_SECONDS if mode in _COMPLETION_MODES else _TEST_WALL_SECONDS
     home = tmp_path / "profile"
     home.mkdir()
     script = home / "scripts" / "job.py"
