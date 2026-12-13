@@ -255,3 +255,23 @@ def test_pass_that_fails_to_start_returns_the_next_compaction_to_inline():
     assert defer_compaction_behind_reply(agent, compressor, 240_436) is True
     assert maybe_prepare(agent, _MESSAGES, origin="turn-end") is None
     assert defer_compaction_behind_reply(agent, compressor, 240_436) is False
+
+
+def test_turn_start_compaction_does_not_wait_on_the_summary():
+    from agent.turn_context_compaction import CompactionOutcome, _run_preflight_passes
+
+    compressor = _compressor(PreparedCompaction())
+    agent = _agent()
+    agent.__dict__.update(
+        context_compressor=compressor, _emit_status=MagicMock(), _warn_context_overflow_blocked=MagicMock(),
+        _compress_context=MagicMock(return_value=([{"role": "user", "content": "summary"}], "sys")),
+        session_id="s", model="m",
+    )
+    messages = list(_MESSAGES)
+    out = CompactionOutcome(
+        messages=messages, active_system_prompt="sys", conversation_history=[], current_turn_user_idx=0,
+    )
+    _run_preflight_passes(agent, out, compressor, 240_436, "sys", "task")
+    agent._compress_context.assert_not_called()
+    agent._warn_context_overflow_blocked.assert_not_called()
+    assert out.compressed is False and out.messages is messages
