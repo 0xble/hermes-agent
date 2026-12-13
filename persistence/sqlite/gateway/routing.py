@@ -555,6 +555,40 @@ class SQLiteRoutingRepository:
                     raise
                 raise SessionRowMissing(SessionId(session_id)) from exc
 
+    def record_topic_icon(self, *, chat_id: str, thread_id: str, custom_emoji_id: str | None, emoji: str | None,
+                          owner: str = "auto", profile_name: str = "default") -> None:
+        if owner not in {"auto", "manual"}:
+            raise ValueError("owner must be auto or manual")
+        self.prepare_topic_storage()  # the icon tables are created on first write, as the topic owners are
+        with translated():
+            self._store.holder()._write_sql("""
+                INSERT INTO telegram_topic_icon_state(profile_name,chat_id,thread_id,custom_emoji_id,emoji,owner,updated_at)
+                VALUES(?,?,?,?,?,?,?) ON CONFLICT(profile_name,chat_id,thread_id) DO UPDATE SET
+                custom_emoji_id=excluded.custom_emoji_id, emoji=excluded.emoji, owner=excluded.owner,
+                updated_at=excluded.updated_at
+            """, (normalize_topic_profile_name(profile_name), str(chat_id), str(thread_id), custom_emoji_id, emoji,
+                  owner, time.time()))
+
+    def record_topic_icon_history(self, *, chat_id: str, emoji: str, custom_emoji_id: str | None = None,
+                                  profile_name: str = "default") -> None:
+        profile_name, chat_id = normalize_topic_profile_name(profile_name), str(chat_id)
+        self.prepare_topic_storage()  # the icon tables are created on first write, as the topic owners are
+
+        def _do(conn):
+            conn.execute("INSERT INTO telegram_topic_icon_history(profile_name,chat_id,emoji,custom_emoji_id,selected_at) "
+                         "VALUES(?,?,?,?,?)", (profile_name, chat_id, str(emoji), custom_emoji_id, time.time()))
+            conn.execute(
+                """DELETE FROM telegram_topic_icon_history
+                   WHERE profile_name=? AND chat_id=? AND rowid NOT IN (
+                       SELECT rowid FROM telegram_topic_icon_history
+                       WHERE profile_name=? AND chat_id=?
+                       ORDER BY selected_at DESC, rowid DESC LIMIT ?
+                   )""",
+                (profile_name, chat_id, profile_name, chat_id, TOPIC_ICON_HISTORY_LIMIT),
+            )
+        with translated():
+            self._store.holder()._execute_write(_do)
+
     # ── reads ───────────────────────────────────────────────────────────────
 
     def route_retired(self, session_key: str, entry_json: str) -> bool:
