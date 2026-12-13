@@ -277,7 +277,7 @@ def end_and_release_cron_session(sessions, store, agent, job_id, session_id, wor
         logger.debug("Job '%s': session lifecycle classification failed: %s", job_id, e, exc_info=True)
     # Stamp the job's workdir on the row BEFORE end_session (title-write ordering, #50536): the
     # sidebar groups by cwd prefix and nothing else writes a cron row's cwd (#108205).
-    if workdir:
+    if workdir and hasattr(sessions, "update_cwd"):
         try:
             sessions.update_cwd(session_id, workdir)
         except (Exception, KeyboardInterrupt) as e:

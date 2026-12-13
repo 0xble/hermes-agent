@@ -179,6 +179,44 @@ def test_monitor_suppressed_tick_ends_owner_session_row(tmp_path):
     fake_db.sessions.end.assert_called_once_with("cleanup-session", "cron_suppressed")
 
 
+def test_detached_monitor_silence_ends_reserved_row_without_opening_another_store(tmp_path):
+    from agent.runtime_session_store import RuntimeSessionStore
+    from gateway import session_cron
+
+    db = MagicMock(spec=RuntimeSessionStore)
+    job = {"id": "monitor", "name": "Monitor", "prompt": "check", "monitor_script": "echo same"}
+    outcome = SimpleNamespace(ok=True, changed=False, first_run=False, context_block=None, error=None)
+    token = session_cron.bind_execution(SimpleNamespace(db=db), "reserved", job["id"], "fire")
+    try:
+        with patch("cron.scheduler._hermes_home", tmp_path), patch("hermes_cli.env_loader.load_hermes_dotenv"), \
+             patch("persistence_assembly.open_persistence") as acquire, \
+             patch("cron.monitor.check_monitor", return_value=outcome):
+            success, _, answer, error = run_job(job, execution_id="fire")
+        assert success and answer == "[SILENT]" and error is None
+        acquire.assert_not_called()
+        db.end_session.assert_called_once_with("reserved", "cron_suppressed")
+        db.set_session_title.assert_called_once()
+        db.close.assert_called_once()
+    finally:
+        session_cron._execution.reset(token)
+
+
+def test_detached_agent_finalizes_compression_tip_through_worker():
+    from agent.runtime_session_store import RuntimeSessionStore
+    from cron.scheduler import _finalize_cron_session
+
+    db = MagicMock(spec=RuntimeSessionStore)
+    db.get_compression_tip.return_value = "tip"
+    db.session_lifecycle_statuses.return_value = {"tip": "empty"}
+    agent = SimpleNamespace(session_id="original", _end_session_on_close=True)
+    _finalize_cron_session(db, agent, "job", "Job", "original")
+    db.get_compression_tip.assert_called_once_with("original")
+    assert db.set_session_title.call_args.args[0] == "tip"
+    db.end_session.assert_called_once_with("tip", "cron_incomplete_no_output")
+    assert not agent._end_session_on_close
+    db.close.assert_called_once()
+
+
 def test_agent_teardown_is_bounded():
     release = threading.Event()
     agent = HangingAgent(release)

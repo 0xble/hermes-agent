@@ -4,6 +4,30 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+def owner_store(owner):
+    """A detached execution borrows the assignment-bound client, never the owner's SQLite handle."""
+    return getattr(owner, "persistence", None) or getattr(owner, "db", None)
+
+
+def cleanup_repositories(store):
+    """Use the same bounded cleanup for owner repositories and a detached worker's RPCs."""
+    from types import SimpleNamespace
+
+    from agent.runtime_session_store import RuntimeSessionStore
+    from persistence.conversation.sessions import SessionLifecycleStatus
+
+    if not isinstance(store, RuntimeSessionStore):
+        return getattr(store, "sessions", None), getattr(store, "lineage", None)
+
+    def statuses(ids):
+        return {sid: SessionLifecycleStatus(value) for sid, value in store.session_lifecycle_statuses(ids).items()}
+
+    # Only the owner can reserve a working directory. A worker cannot change it.
+    sessions = SimpleNamespace(set_title=store.set_session_title, next_title_in_lineage=store.get_next_title_in_lineage,
+                               lifecycle_statuses=statuses, end=store.end_session)
+    return sessions, SimpleNamespace(tip=store.get_compression_tip)
+
+
 def _end_suppressed_cron_session(db, job: dict, job_id: str, job_name: str, cron_session_id: str) -> None:
     """End the admission's row without acquiring, releasing or closing its lent store.
 
@@ -17,7 +41,8 @@ def _end_suppressed_cron_session(db, job: dict, job_id: str, job_name: str, cron
 
     if db is None:
         return
-    bounded = _BoundedCronSessionDB(db.sessions, job_id)
+    sessions, _ = cleanup_repositories(db)
+    bounded = _BoundedCronSessionDB(sessions, job_id)
     try:
         bounded.end(cron_session_id, "cron_suppressed")
         title = " ".join(job_name.split())[:60].strip() or f"cron {job_id}"
@@ -26,7 +51,7 @@ def _end_suppressed_cron_session(db, job: dict, job_id: str, job_name: str, cron
         # No filesystem validation during teardown: this is the admission's configured cwd,
         # not a directory we are about to execute in. A disconnected mount must not block end.
         workdir = (job.get("workdir") or "").strip()
-        if workdir:
+        if workdir and hasattr(sessions, "update_cwd"):
             bounded.update_cwd(cron_session_id, workdir)
     except (Exception, KeyboardInterrupt):
         logger.debug("Job '%s': suppressed session cleanup failed", job_id, exc_info=True)
@@ -65,9 +90,7 @@ def finish_cron_run(job, job_name, session_id, owner_execution, scope, session_d
                     logger.warning("Job '%s': cron session finalization failed: %s", job_id, e)
             elif owner_execution is not None:
                 # The owner's store (a detached child's owner carries its worker store as ``db``).
-                owner = owner_execution[0]
-                owner_store = getattr(owner, "persistence", None) or getattr(owner, "db", None)
-                _end_suppressed_cron_session(owner_store, job, job_id, job_name, session_id)
+                _end_suppressed_cron_session(owner_store(owner_execution[0]), job, job_id, job_name, session_id)
             if scope is not None:
                 if defer_agent_teardown is None:
                     _teardown_cron_agent(agent, job_id)

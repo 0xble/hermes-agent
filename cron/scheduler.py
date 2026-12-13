@@ -2131,8 +2131,10 @@ def _finalize_cron_session(session_db, agent, job_id: str, job_name: str, cron_s
     the run's storage interface handle; the row writes go through its repositories."""
     # Bound every DB op so storage failure cannot hold the dispatch guard.
     _session_db = _BoundedCronSessionDB(session_db, job_id)
-    _sessions = _session_db.beside(getattr(session_db, "sessions", None))
-    _lineage = _session_db.beside(getattr(session_db, "lineage", None))
+    from cron.scheduler_session_cleanup import cleanup_repositories
+    sessions, lineage = cleanup_repositories(session_db)
+    _sessions = _session_db.beside(sessions)
+    _lineage = _session_db.beside(lineage)
     # Compression may have rotated the run onto a continuation: finalize that, not the stale cron
     # id. The stored lineage is authoritative; agent.session_id is only a fail-safe.
     _final_cron_session_id = cron_session_id
@@ -2182,7 +2184,7 @@ def _finalize_cron_session(session_db, agent, job_id: str, job_name: str, cron_s
     # finish, never the agent's own close(): its agent_close end raced the outstanding write.
     def _finish(sessions, store):
         end_and_release_cron_session(sessions, store, agent, job_id, _final_cron_session_id, workdir)
-    if _session_db.defer_until_settled(lambda: _finish(getattr(session_db, "sessions", None), session_db)):
+    if _session_db.defer_until_settled(lambda: _finish(sessions, session_db)):
         if agent is not None:
             agent._end_session_on_close = False
         return
@@ -2537,8 +2539,8 @@ def run_job(
         refused = _block_and_pause_job(job_id, job_name, EMPTY_PAYLOAD_ERROR)
         if owner_execution is not None:
             # An admitted fire's lent row ends even when no agent was ever going to run.
-            from cron.scheduler_session_cleanup import _end_suppressed_cron_session
-            _end_suppressed_cron_session(owner_execution[0].persistence, job, job_id, job_name, owner_execution[1])
+            from cron.scheduler_session_cleanup import _end_suppressed_cron_session, owner_store
+            _end_suppressed_cron_session(owner_store(owner_execution[0]), job, job_id, job_name, owner_execution[1])
         return refused
     from cron.scheduler_authority import job_executes_in_gateway, run_canonical_job
     if job_executes_in_gateway(job) and owner_execution is None:
