@@ -60,6 +60,30 @@ def _receipt(session_id, route, lineage=None):
     return json.dumps(value)
 
 
+@pytest.mark.parametrize("fail", [False, True])
+def test_startup_index_progress_ends_with_the_build(monkeypatch, fail):
+    from contextlib import closing, nullcontext
+    from persistence.sqlite import _schema
+
+    leases = []
+    monkeypatch.setattr(_schema, "report_startup_progress",
+                        lambda seconds, *, phase: leases.append((seconds, phase)))
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE state_meta(key TEXT PRIMARY KEY, value TEXT)")
+        conn.executemany("INSERT INTO state_meta VALUES (?, '{}')",
+                         ((f"{POLICY_PREFIX}{i}",) for i in range(3000)))
+        expected = pytest.raises(sqlite3.OperationalError, match="no such column") if fail else nullcontext()
+        with expected, _schema._startup_index_progress(conn):
+            _schema.create_state_meta_value_indexes(conn.cursor())
+            assert len(leases) > 1
+            assert set(leases) == {(600.0, "state_db_startup_indexes")}
+            if fail:
+                conn.execute("CREATE INDEX bad ON state_meta(missing_column)")
+        leases.clear()
+        assert conn.execute("SELECT sum(length(value)) FROM state_meta").fetchone() == (6000,)
+        assert not leases
+
+
 def test_moved_receipts_is_indexed_and_matches_not_indexed_for_all_target_modes(tmp_path):
     db = StoreHolder(tmp_path / "state.db")
     try:

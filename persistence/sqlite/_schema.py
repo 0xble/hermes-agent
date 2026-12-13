@@ -1076,20 +1076,29 @@ def _index_healed_rows_for_trigram(holder: StoreHolder, cursor: sqlite3.Cursor, 
 
 # ── _init_schema ───────────────────────────────────────────────────────
 
+@contextlib.contextmanager
+def _startup_index_progress(conn: sqlite3.Connection):
+    """Keep the startup lease current only while SQLite advances through index builds."""
+    def progress() -> int:
+        report_startup_progress(600.0, phase="state_db_startup_indexes")
+        return 0
+
+    # This is the fresh writer. Browse and maintenance connections have their
+    # own cancellation handlers and never enter this scope.
+    conn.set_progress_handler(progress, 10_000)
+    try:
+        yield
+    finally:
+        conn.set_progress_handler(None, 0)
+
+
 def _init_schema(holder: StoreHolder):
     """Create tables and FTS if missing, reconcile columns, run data migrations. Column
     additions are declarative via _reconcile_columns(), so reordered migrations can
     never skip a column; schema_version remains for data migrations only."""
-    # Startup-watchdog lease: on multi-GB files this is I/O-bound (near-zero CPU), which
-    # the watchdog's CPU fallback would misread as a parked deadlock.
-    # Declare a startup-watchdog progress lease before potentially long synchronous work: on multi-GB
-    # state.db files the reconciliation + version-gated data migrations below are legitimately slow and
-    # can be I/O-bound (near-zero CPU), which the watchdog's CPU fallback would misread as a parked
-    # deadlock (OOF-298 / PR #89750). Single lease is deliberate: this is the one pre-loop phase that
-    # can legitimately exceed the 300s default deadline (multi-GB DBs), and the lease is clamped to
-    # _MAX_LEASE_S=900. Honest worst case: a genuinely wedged DB init delays supervisor respawn by up to
-    # the lease duration. Per-chunk renewal would shrink that, but adds complexity to the migration
-    # loops for a rare failure mode.
+    # Large stores can be I/O-bound before the event loop starts. A single
+    # lease covers reconciliation, but consecutive index scans can outlast
+    # even the watchdog's CPU extensions on the first writable open.
     report_startup_progress(600.0, phase="state_db_init_schema")
     from persistence.sqlite.conversation._store.legacy_refusal import (
         LEGACY_REFUSAL_REPAIR_DONE, advance_legacy_refusal_repair,
@@ -1119,25 +1128,19 @@ def _init_schema(holder: StoreHolder):
 
     # Indexes referencing reconciler-added columns must be created AFTER _reconcile_columns
     # (in SCHEMA_SQL the executescript would fail on legacy DBs).
-    create_state_meta_value_indexes(cursor)
-    # Heal NULL ``active`` rows unconditionally on every startup. On real-world DBs the reconciler-added
-    # ``active`` column can lack its NOT NULL DEFAULT 1 (older reconciler builds reconstructed the type
-    # without the default — see #51646: PRAGMA shows (17,'active','INTEGER',0,None,0) in the wild), so
-    # INSERTs that omitted the column wrote NULL and the ``WHERE active = 1`` transcript loaders hid the
-    # whole history. The INSERTs now set active=1 explicitly; this idempotent repair un-hides rows
-    # written before the fix. It was previously gated at ``current_version < 12`` which never re-ran for
-    # already-v12+ databases.
-    try:
-        cursor.execute(
-            "CREATE INDEX IF NOT EXISTS idx_messages_platform_msg_id "
-            "ON messages(session_id, platform_message_id) WHERE platform_message_id IS NOT NULL"
-        )
-    except sqlite3.OperationalError as exc:
-        logger.debug("idx_messages_platform_msg_id create skipped: %s", exc)
-    _execute_ddl_skipping_settled_triggers(cursor, DEFERRED_INDEX_SQL)  # same ordering constraint (``active``)
-    # A missing list-revision trigger is (re)created here; that DDL moves the schema cookie
-    # session_projection_revision() returns with the revision, so no stamp read before the gap matches.
-    _execute_ddl_skipping_settled_triggers(cursor, SESSIONS_LIST_REVISION_SQL)
+    with _startup_index_progress(conn):
+        create_state_meta_value_indexes(cursor)
+        try:
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_platform_msg_id "
+                "ON messages(session_id, platform_message_id) WHERE platform_message_id IS NOT NULL"
+            )
+        except sqlite3.OperationalError as exc:
+            logger.debug("idx_messages_platform_msg_id create skipped: %s", exc)
+        _execute_ddl_skipping_settled_triggers(cursor, DEFERRED_INDEX_SQL)  # same ordering constraint (``active``)
+        # A missing list-revision trigger is (re)created here; that DDL moves the schema cookie
+        # session_projection_revision() returns with the revision, so no stamp read before the gap matches.
+        _execute_ddl_skipping_settled_triggers(cursor, SESSIONS_LIST_REVISION_SQL)
 
     # Heal NULL ``active`` rows on every startup: older reconciler builds added ``active``
     # without NOT NULL DEFAULT 1, so ``WHERE active = 1`` loaders hid whole histories. A

@@ -62,10 +62,12 @@ caps, queues, pauses, or chunking:
   CLI-only homes without housekeeping retain orphaned files until explicit cleanup.
 
 The declarative indexes are created on the first writable open of an existing store
-(`CREATE INDEX IF NOT EXISTS`). The receipt index build parses every
-`gateway.local_policy.v1:*` value with `json_valid`/`json_extract`, which on a cron-heavy
-store means reading every receipt's JSON once (about 2 GB at 40k receipts), comparable to a
-single pre-index boot heal. The held-media index build scans `session_admissions` once. The
+(`CREATE INDEX IF NOT EXISTS`). Each missing receipt index can scan the full set of
+`gateway.local_policy.v1:*` receipts, including their frozen configuration. On the first
+writable open the startup watchdog receives progress from SQLite while the indexes build.
+The handler runs only on the fresh writer and is cleared on success or failure. If SQLite
+stops advancing, the lease expires. Maintenance and browse connections keep their own
+cancellation handlers. The held-media index build scans `session_admissions` once. The
 routing index is the exception: it is not in the schema DDL. A window-bound prune pass (automatic, or an operator prune without `--now`) builds it
 (`_ensure_routing_session_index`, inside the deletion window) because the build parses every
 routing entry: 1.2 s on a warm copy of a 205 MB table, about 100 s on a cold store under load,
