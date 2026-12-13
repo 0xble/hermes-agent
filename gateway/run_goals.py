@@ -1779,13 +1779,22 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             return  # the barrier clear is withheld while private, so waking would repeat every scan
         assert store is not None
         source = self._restored_source(entry)
-        adapter = self._delivery_adapter_for(source) if source is not None else None
-        if adapter is None or not getattr(adapter, "_message_handler", None):
+        if source is None:
             return
+        adapter = cast("GatewayRunner", self)._delivery_adapter_for(source)
+        from gateway.session_authorities import active_authority
+        from gateway.session_local import LocalSessionAdapter
+        from gateway.session_viewer_automation import viewer_driven
+        # A local chat has no message handler: its authority admits the wake into the durable FIFO.
+        local_adapter = (adapter if isinstance(adapter, LocalSessionAdapter)
+                         and active_authority(self) is not None else None)
+        local = local_adapter is not None
+        if adapter is None or not (getattr(adapter, "_message_handler", None) or local):
+            return
+        if local_adapter is not None and viewer_driven(local_adapter.authority, source.chat_id):
+            return  # the classic CLI viewer judges and continues this goal itself
         key = entry.session_key
-        if (self._is_session_running(key) or key in getattr(adapter, "_active_sessions", {})
-                or post_turn_bookkeeping_pending(self, key)
-                or self._queue_depth(key, adapter=adapter) > 0):
+        if self._goal_wake_busy(key, adapter, source if local else None):
             return  # a turn (or restart auto-resume) is in flight; its post-turn judge owns the barrier
         if not self._background_turn_room():
             return  # background turn limit reached: keep the barrier for a later scan
@@ -1823,12 +1832,22 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             return
         # The barrier check ran off-loop; a turn, adapter guard, or queued event may have appeared
         # while it was running. Re-check every admission fence before clearing or injecting.
-        if (self._is_session_running(key) or key in getattr(adapter, "_active_sessions", {})
-                or post_turn_bookkeeping_pending(self, key)
-                or self._queue_depth(key, adapter=adapter) > 0):
+        if self._goal_wake_busy(key, adapter, source if local else None):
             return
         from gateway.run_goal_wait import dispatch_goal_wait
         await dispatch_goal_wait(self, adapter, source, key, sid, mgr, prompt, resume_marker)
+
+    def _goal_wake_busy(self, key, adapter, local_source=None) -> bool:
+        """Whether a turn, adapter guard, queued event or (for a local chat) the owner's drain is live."""
+        if (self._is_session_running(key) or key in getattr(adapter, "_active_sessions", {})
+                or post_turn_bookkeeping_pending(self, key)
+                or self._queue_depth(key, adapter=adapter) > 0):
+            return True
+        if local_source is None:
+            return False
+        authority = getattr(adapter, "authority", None)
+        live = authority.sessions.get(local_source.chat_id) if authority is not None else None
+        return live is not None and live.task is not None and not live.task.done()
 
     async def _loop_wakeup_watcher(self, interval: float = 15.0) -> None:
         """Fire due /loop wakeups and resume lifted /goal waits for idle gateway sessions: a coarse

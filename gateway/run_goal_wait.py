@@ -4,6 +4,7 @@ import json
 import logging
 from time import monotonic, time
 
+from gateway.config import Platform
 from hermes_state_runtime import RuntimeStoreError
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,10 @@ def _route_snapshot(authority, key):
         # or fall back to the public route that preceded the private interval.
         raise _TerminalGoalWait('incognito')
     routing_db, scope = store._routing_db, store._routing_scope()
+    if entry is not None and entry.platform == Platform.LOCAL:
+        # A local chat's route is committed with its session in the authority's own store, under
+        # the empty scope (hermes_state_local.commit_local_session), not the store's sessions_dir.
+        routing_db, scope = authority.db, ''
     if routing_db is None:
         raise _TerminalGoalWait('missing_durable_route')
     with routing_db._read_ctx() as conn:
@@ -167,6 +172,9 @@ async def dispatch_goal_wait(runner, adapter, source, key, sid, manager, prompt,
     event.metadata.update(gateway_session_key=key, gateway_session_id=sid, gateway_session_strict=True,
                           goal_continuation_created_at=state.waiting_since,
                           goal_waiting_since=state.waiting_since)
+    if state.waiting_retry_count:
+        # A handed-off failed-turn retry: a second failure pauses instead of retrying again.
+        event.metadata['gateway_internal_retry_count'] = state.waiting_retry_count
     reservation = runner._reserve_background_turn(key, event)
     if reservation is None:
         return

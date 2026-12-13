@@ -111,6 +111,7 @@ def _ensure_durable_owner(data, *, hand_off_slot_wake=False):
     if not isinstance(sid, str) or not sid or not _pure_goal_wake(data):
         return False
     key = "goal:" + sid
+    spool_id = _spool_identity(data)
 
     def transaction(conn):
         from hermes_cli.session_controls import compression_successor
@@ -129,10 +130,14 @@ def _ensure_durable_owner(data, *, hand_off_slot_wake=False):
             elif conn.execute("SELECT 1 FROM sessions WHERE parent_session_id = ? LIMIT 1",
                               (key[len("goal:"):],)).fetchone():
                 return False  # Ambiguous/forked lineage is not deletion authority.
+        if state is not None and spool_id is not None and spool_id in state.handed_off_wakes:
+            return True  # an earlier recovery already transferred this spool; its unlink failed
         superseded = _all_wakes_superseded(state, data)
         if not superseded and not (hand_off_slot_wake and _slot_wake_matches(state, data, sid)):
             return False
-        if state is not None and state.status == "active" and not (
+        if state is None or state.status != "active":
+            return True
+        if not (
                 state.waiting_on_pid is not None or state.waiting_on_session is not None
                 or state.waiting_on_user_message or state.waiting_until):
             # Persist the poller's ownership of the wake before removing the spool.
@@ -140,12 +145,19 @@ def _ensure_durable_owner(data, *, hand_off_slot_wake=False):
             state.waiting_until = state.waiting_since = now
             state.waiting_reason = ("Resume goal after superseded shutdown wake" if superseded
                                     else "Resume goal after shutdown slot flush")
+            if not superseded:
+                # A flushed failed-turn retry already spent the one retry; keep that budget.
+                state.waiting_retry_count = _retry_count(data)
             # That evaluator stamped the automatic-chain floor for the successor it was
             # dispatching. The successor never ran, so the floor would hold this owner for a
             # whole min_continuation_gap_seconds after the restart instead of resuming now.
             state.last_automatic_continuation_at = 0.0
-            state.mutation_id = uuid.uuid4().hex
-            conn.execute("UPDATE state_meta SET value = ? WHERE key = ?", (state.to_json(), target_key))
+        elif spool_id is None:
+            return True  # an existing wait already owns the wake and there is nothing to fence
+        if spool_id is not None:
+            state.handed_off_wakes = [*state.handed_off_wakes, spool_id][-_HANDED_OFF_WAKES_KEPT:]
+        state.mutation_id = uuid.uuid4().hex
+        conn.execute("UPDATE state_meta SET value = ? WHERE key = ?", (state.to_json(), target_key))
         return True
 
     try:
@@ -162,6 +174,24 @@ def _slot_wake_matches(state, data, sid):
             and isinstance(identities, list) and all(
                 isinstance(row, dict) and row.get("goal_continuation_session_id") == sid
                 and row.get("goal_continuation_instance") == state.created_at for row in identities))
+
+
+_HANDED_OFF_WAKES_KEPT = 16
+
+
+def _spool_identity(data):
+    """The flush-time transport id (or recovery id) that names one spooled wake across reads."""
+    for field in ("message_id", "recovery_id"):
+        value = data.get(field)
+        if isinstance(value, str) and value:
+            return f"{field}:{value}"
+    return None
+
+
+def _retry_count(data):
+    metadata = data.get("metadata") or {}
+    count = metadata.get("gateway_internal_retry_count", 0)
+    return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0
 
 
 def _legacy_prompt_matches(data: dict, state) -> bool:

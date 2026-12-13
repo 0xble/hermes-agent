@@ -192,3 +192,96 @@ async def test_handed_off_continuation_executes_as_a_goal_turn(parked, monkeypat
     assert len(ran) == 1 and ran[0].get("goal_continuation") is True
     assert len(rows()) == 1
     adapter_calls.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_flushed_retry_keeps_its_spent_retry_budget(parked, monkeypatch):
+    from gateway.run_pending_recovery import recover_pending_shutdown_flush
+    from gateway.shutdown_flush import flush_pending_to_file
+    from tests.waiting import async_wait_until
+
+    runner, _adapter, authority, source, sid, key, manager, _rows, _calls = parked
+    manager.stop_waiting()
+    wake = runner._synthetic_prompt_event(
+        source, manager.next_continuation_prompt(), reply_expected=False,
+        goal_continuation=True, goal_session_id=sid, goal_state=manager.state,
+    )
+    wake.metadata["gateway_internal_retry_count"] = 1  # the one failed-turn retry, already spent
+    assert flush_pending_to_file({key: wake}, reason="shutdown") == 1
+    recover_pending_shutdown_flush(runner, candidates=[])
+
+    ran = []
+
+    async def turn(event, *args, **kwargs):
+        ran.append(event)
+        return "continued"
+
+    monkeypatch.setattr(runner, "_handle_message_with_agent", turn)
+    monkeypatch.setattr(runner, "_defer_post_turn_hooks", lambda **_kw: asyncio.sleep(0))
+    monkeypatch.setattr(authority, "_schedule", type(authority)._schedule.__get__(authority))
+    await runner._goal_wakeup_fire_one(sid)
+    await async_wait_until(lambda: bool(ran), timeout=20, what="recovered retry turn")
+    assert ran[0].metadata.get("gateway_internal_retry_count") == 1
+    # Its failure is exhausted: no further retry is scheduled.
+    assert await runner._retry_failed_synthetic_event(ran[0], source, {"failed": True}) is False
+
+
+@pytest.mark.asyncio
+async def test_retained_spool_is_not_handed_off_twice(parked, monkeypatch):
+    from pathlib import Path
+    from gateway.run_pending_recovery import recover_pending_shutdown_flush
+    from gateway.shutdown_flush import flush_pending_to_file
+    from hermes_constants import get_hermes_home
+
+    runner, _adapter, _authority, source, sid, key, manager, rows, _calls = parked
+    manager.stop_waiting()
+    wake = runner._synthetic_prompt_event(
+        source, manager.next_continuation_prompt(), reply_expected=False,
+        goal_continuation=True, goal_session_id=sid, goal_state=manager.state,
+    )
+    assert flush_pending_to_file({key: wake}, reason="shutdown") == 1
+    spool_dir = Path(get_hermes_home()) / "pending_messages"
+    real_unlink = Path.unlink
+
+    def stuck_unlink(self, *args, **kwargs):
+        if self.parent == spool_dir:
+            raise PermissionError("spool is read-only")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", stuck_unlink)
+    recover_pending_shutdown_flush(runner, candidates=[])
+    await runner._goal_wakeup_fire_one(sid)
+    assert len(rows()) == 1 and goals.load_goal(sid).waiting_since == 0
+
+    # A reconnect or later boot reads the retained spool again while the first turn is queued.
+    assert list(spool_dir.glob("*.json"))
+    recover_pending_shutdown_flush(runner, candidates=[])
+    await runner._goal_wakeup_fire_one(sid)
+    assert len(rows()) == 1, "one certified slot produced two runnable turns"
+    assert goals.load_goal(sid).waiting_since == 0
+
+
+@pytest.mark.asyncio
+async def test_local_chat_goal_wait_is_admitted_by_the_watcher(tmp_path, monkeypatch):
+    from hermes_state_runtime import list_session_admissions
+    from tests.gateway.test_session_end_delegations import _local
+
+    runner, authority, ref, _ = await _local(tmp_path, monkeypatch)
+    monkeypatch.setattr(goals, "_get_session_db", lambda: authority.db)
+    manager = goals.GoalManager(ref.session_id)
+    manager.set("finish the local goal")
+    manager.stop_waiting()
+    # What a refused managed admission leaves behind: the watcher owns an immediately due wait.
+    assert _hand_off(manager, authority)
+
+    await runner._goal_wakeup_fire_one(ref.session_id)
+    await runner._goal_wakeup_fire_one(ref.session_id)
+    rows = [r for r in list_session_admissions(authority.db, session_id=ref.session_id, pending_only=False)
+            if r["principal_id"].startswith("automation:")]
+    assert len(rows) == 1, "the local chat's handed-off continuation never ran"
+    assert goals.load_goal(ref.session_id).waiting_since == 0
+
+
+def _hand_off(manager, authority):
+    from hermes_cli.goals_evaluation import hand_off_continuation_to_watcher
+    return hand_off_continuation_to_watcher(manager, lambda: True, db=authority.db)

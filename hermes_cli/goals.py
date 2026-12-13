@@ -1078,6 +1078,12 @@ class GoalState:
     # True for a timed wait an agent or user chose (``goal_set wait``). A typed message does not
     # lift it; the automatic backoff and gap waits leave it False and still yield to input.
     waiting_explicit: bool = False
+    # A shutdown-flushed continuation retry handed to the idle watcher has already spent its one
+    # failed-turn retry; the watcher's wake carries this count so a second failure pauses.
+    waiting_retry_count: int = 0
+    # Spool identities (recovery_id/message_id) of shutdown-flushed wakes already transferred to
+    # the watcher, newest last and capped: a spool whose unlink failed is fenced on its next read.
+    handed_off_wakes: list[str] = field(default_factory=list)
     contract: GoalContract = field(default_factory=GoalContract)
     # /goal gate add <cmd>: ALL must pass before the judge may declare done.
     gates: list[GoalGate] = field(default_factory=list)
@@ -1146,6 +1152,9 @@ class GoalState:
             ],
             revisions=[r for r in (data.get("revisions") or []) if isinstance(r, dict)]
             if isinstance(data.get("revisions"), list) else [],
+            handed_off_wakes=[str(w) for w in (data.get("handed_off_wakes") or []) if isinstance(w, str)]
+            if isinstance(data.get("handed_off_wakes"), list) else [],
+            waiting_retry_count=int(data.get("waiting_retry_count") or 0),
             last_wait_notice_key=(str(data["last_wait_notice_key"]) if data.get("last_wait_notice_key") else None),
             last_continuation_notice_key=(str(data["last_continuation_notice_key"])
                                          if data.get("last_continuation_notice_key") else None),
@@ -1199,6 +1208,7 @@ class GoalState:
         self.waiting_reason = None
         self.waiting_since = 0.0
         self.waiting_explicit = False
+        self.waiting_retry_count = 0
         if not preserve_notice_key:
             self.last_wait_notice_key = None
             self.last_continuation_notice_key = None
