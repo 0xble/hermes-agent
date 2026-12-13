@@ -56,11 +56,31 @@ _LEGACY_BLOCKER_METADATA = frozenset({"background_completion_blocker", "backgrou
 
 @functools.cache
 def _legacy_forced_reply_suffix() -> re.Pattern:
-    """The old note only as its producer wrote it: right after a provenance footer, ending a wake or
-    one folded segment of it. The same words inside a payload are output, not an instruction."""
+    """The old note only as its producer wrote it: right after a provenance footer, ending the wake or
+    one segment of a busy-session fold (the next segment opens with a notice, or the fold's own footer
+    closes the wake). The same words anywhere inside a payload are output, not an instruction."""
     from gateway.run_notifications import _INTERNAL_NOTIFICATION_FOOTERS
+    from tools.process_registry_notifications import PROCESS_NOTICE_OPENERS
     footers = "|".join(re.escape(footer) for footer in _INTERNAL_NOTIFICATION_FOOTERS)
-    return re.compile(f"({footers}){re.escape(_LEGACY_FORCED_REPLY_NOTE)}(?=\\n|$)")
+    openers = "|".join(re.escape(opener) for opener in PROCESS_NOTICE_OPENERS)
+    return re.compile(f"({footers}){re.escape(_LEGACY_FORCED_REPLY_NOTE)}"
+                      f"(?=\\s*\\Z|\\n\\n(?:{openers})|\\n\\n(?:{footers})\\s*\\Z)")
+
+
+def _collapse_trailing_footers(text: str) -> str:
+    """A pre-#7801 fold whose last completion failed could not strip that completion's footer (the
+    old note followed it), so dropping the note leaves two footers in a row: keep only the outer one."""
+    from gateway.run_notifications import _INTERNAL_NOTIFICATION_FOOTERS
+
+    def trailing(value):
+        return next((footer for footer in _INTERNAL_NOTIFICATION_FOOTERS if value.endswith(footer)), None)
+    text = text.rstrip()
+    if (outer := trailing(text)) is None:
+        return text
+    head = text[:-len(outer)].rstrip()
+    while inner := trailing(head):
+        head = head[:-len(inner)].rstrip()
+    return f"{head}\n\n{outer}"
 
 
 def rescreen_legacy_completion(text: str) -> str:
@@ -69,7 +89,7 @@ def rescreen_legacy_completion(text: str) -> str:
     if not isinstance(text, str) or _LEGACY_FORCED_REPLY_NOTE not in text:
         return text
     rescreened, count = _legacy_forced_reply_suffix().subn(lambda match: match.group(1), text)
-    return place_owner_screen_note(rescreened) if count else text
+    return place_owner_screen_note(_collapse_trailing_footers(rescreened)) if count else text
 
 
 def rescreen_legacy_event(event):

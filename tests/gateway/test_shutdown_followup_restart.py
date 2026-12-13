@@ -110,22 +110,59 @@ def test_spooled_legacy_failed_completion_replays_without_its_forced_reply_metad
     assert restored.text == recovered.text
 
 
-def test_quoted_legacy_instruction_in_completion_output_is_not_rescreened():
-    """Only the producer's suffix after a provenance footer is the old instruction: a successful job
-    whose output quotes it keeps its output and gets no failure-screening note."""
+def _legacy_wake(process, code, output, *, failed):
+    """A completion wake exactly as a pre-#7801 release built it: payload, footer, then the old note."""
     from gateway.run_notifications import _mark_internal_notification
-    from gateway.run_notifications_completion import OWNER_SCREEN_NOTE, rescreen_legacy_completion
-    from tools.process_registry_notifications import PROCESS_NOTIFICATION_END
+    from tools.process_registry_notifications import format_process_notification
+    wake = _mark_internal_notification(format_process_notification(
+        {"type": "completion", "session_id": process, "command": "synthetic-job", "exit_code": code,
+         "output": output}))
+    return wake + _LEGACY_NOTE if failed else wake
 
-    quoted = _mark_internal_notification(
-        f"[SYSTEM: proc_synthetic exited 0]\nold bug report:{_LEGACY_NOTE}\n{PROCESS_NOTIFICATION_END}")
+
+def _legacy_fold(*wakes):
+    """A pre-#7801 busy-session fold: it could strip a segment's footer only when no note followed it."""
+    from gateway.run_notifications import INTERNAL_NOTIFICATION_FOOTER, _mark_internal_notification
+    from gateway.session_automation import _FOLD_HEADER
+    bodies = [w.rstrip().removesuffix(INTERNAL_NOTIFICATION_FOOTER).rstrip() for w in wakes]
+    return _mark_internal_notification("\n\n".join((_FOLD_HEADER.format(count=len(wakes)), *bodies)))
+
+
+def test_quoted_legacy_instruction_in_completion_output_is_not_rescreened():
+    """Only the producer's suffix after a provenance footer, at a wake or fold-segment boundary, is
+    the old instruction: a successful job whose output quotes it, even a whole historical wake with
+    its footer and more log lines after it, keeps its output and gets no failure-screening note."""
+    from gateway.run_notifications import INTERNAL_NOTIFICATION_FOOTER
+    from gateway.run_notifications_completion import OWNER_SCREEN_NOTE, rescreen_legacy_completion
+
+    quoted = _legacy_wake("proc_synthetic", 0, f"old bug report:{_LEGACY_NOTE}", failed=False)
     assert rescreen_legacy_completion(quoted) == quoted
-    legacy = _mark_internal_notification("[SYSTEM: proc_other exited 1]") + _LEGACY_NOTE
-    folded = f"{legacy}\n\n{quoted}"
+    historical = f"replaying log:\n{INTERNAL_NOTIFICATION_FOOTER}{_LEGACY_NOTE}\nnext log line\ndone"
+    quoted_pair = _legacy_wake("proc_synthetic", 0, historical, failed=False)
+    assert rescreen_legacy_completion(quoted_pair) == quoted_pair
+    folded = _legacy_fold(_legacy_wake("proc_other", 1, "boom", failed=True), quoted, quoted_pair)
     rescreened = rescreen_legacy_completion(folded)
     assert rescreened.count(OWNER_SCREEN_NOTE) == 1
-    assert f"old bug report:{_LEGACY_NOTE}" in rescreened
-    assert rescreened.count(_LEGACY_NOTE) == 1
+    assert f"old bug report:{_LEGACY_NOTE}" in rescreened and historical in rescreened
+    assert rescreened.count(_LEGACY_NOTE) == 2
+
+
+def test_legacy_fold_ending_in_a_failure_keeps_one_trailing_footer():
+    """A pre-#7801 fold whose last completion failed kept that completion's footer before the old
+    note and then got its own: re-screened, it ends in one footer, so no machine text reads as human."""
+    from agent.synthetic_prompt import human_prompt_text
+    from gateway.run_notifications import INTERNAL_NOTIFICATION_FOOTER
+    from gateway.run_notifications_completion import OWNER_SCREEN_NOTE, rescreen_legacy_completion
+
+    folded = _legacy_fold(_legacy_wake("proc_retry", 0, "recovered", failed=False),
+                          _legacy_wake("proc_stale", 1, "stale exit", failed=True))
+    assert human_prompt_text(folded) is not None  # the leak: the old note reads as human text
+    rescreened = rescreen_legacy_completion(folded)
+    assert _LEGACY_NOTE not in rescreened and rescreened.count(OWNER_SCREEN_NOTE) == 1
+    assert rescreened.endswith(INTERNAL_NOTIFICATION_FOOTER)
+    assert rescreened.count(INTERNAL_NOTIFICATION_FOOTER) == 1
+    assert human_prompt_text(rescreened) is None
+    assert "stale exit" in rescreened and "recovered" in rescreened
 
 
 @pytest.mark.parametrize("trusted", [True, False])
