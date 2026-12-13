@@ -233,16 +233,20 @@ async def test_local_reaction_row_is_pinned_and_a_reset_does_not_retarget_it(loc
 
 
 @pytest.mark.asyncio
-async def test_failed_completion_blocker_survives_admission_and_restore(local_owner, monkeypatch):
-    from gateway.response_filters import persisted_user_metadata_for_event, replace_completion_silence
+async def test_completion_spooled_with_a_legacy_forced_blocker_replays_without_it(local_owner, monkeypatch):
+    """A completion spooled by a release that forced a reply over the owner's silence still admits
+    (it is not refused as unknown metadata), and the stale blocker does not ride the restored wake."""
+    from gateway.response_filters import persisted_user_metadata_for_event
     owner, ref = local_owner
     event = _event(owner, ref)
-    blocker = "I couldn't finish the follow-up because the background process exited with code 1."
-    event.metadata['background_completion_blocker'] = blocker
+    event.metadata['background_completion_blocker'] = "I couldn't finish the follow-up (legacy)."
+    event.metadata['background_completion_blocker_key'] = 'topic\x1fcause\x1fdeleg'
     _strict(monkeypatch)
     await owner.admit_automation(owner.runner.adapters[event.source.platform], event, 'completion-1')
     rows = await asyncio.to_thread(list_session_admissions, owner.db, session_id=ref.session_id)
-    assert rows[0]['payload']['local_automation_v1']['background_completion_blocker'] == blocker
+    assert len(rows) == 1
+    assert not any(key.startswith('background_completion_blocker')
+                   for key in rows[0]['payload']['local_automation_v1'])
     restored = await asyncio.to_thread(automation.restore_local_automation, owner, ref, rows[0])
-    metadata = persisted_user_metadata_for_event(restored)
-    assert replace_completion_silence({'final_response': 'NO_REPLY'}, metadata)['final_response'] == blocker
+    assert not any(key.startswith('background_completion_blocker')
+                   for key in {**restored.metadata, **persisted_user_metadata_for_event(restored)})

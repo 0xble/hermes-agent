@@ -457,16 +457,6 @@ def automation_notification_metadata(metadata):
     origin = metadata.get('notification_origin')
     if origin in _GOAL_WAIT_ORIGINS:
         stamp['notification_origin'] = origin
-    blocker = metadata.get('background_completion_blocker')
-    if blocker is not None:
-        if not isinstance(blocker, str) or not blocker:
-            raise RuntimeStoreError('invalid_params')
-        stamp['background_completion_blocker'] = blocker
-        key = metadata.get('background_completion_blocker_key')
-        if key is not None:
-            if not isinstance(key, str) or not key:
-                raise RuntimeStoreError('invalid_params')
-            stamp['background_completion_blocker_key'] = key
     return stamp
 
 
@@ -506,6 +496,8 @@ def automation_retry_metadata(descriptor):
 # classic resolver (802fd5782f3, fd4e277c849). They are accepted and not persisted (a sibling set in the
 # fingerprint would make the same completion's retry a new identity); execute_admission re-stamps the
 # proof at execution from the target the pre-claim check validated, and the turn's resolver reads it.
+# background_completion_blocker(_key) are accepted and dropped: completions spooled by a release that
+# still forced a reply over the owner's silence must replay, not be refused (#7801).
 _AUTOMATION_METADATA = frozenset({'gateway_session_key', 'gateway_session_id', 'automation_identities',
     'turn_author', 'notification_origin', 'original_trigger_message_id', 'notification_category',
     'display_kind', 'display_text', 'gateway_proven_session_id', 'gateway_completion_ids', 'heartbeat_tick',

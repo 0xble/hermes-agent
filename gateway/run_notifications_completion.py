@@ -12,41 +12,35 @@ from gateway.run_notifications_ownership import owns_notice_work
 
 logger = logging.getLogger('gateway.run')
 
+# Appended to a failed completion's wake. A stale exit from an attempt the owner already retried
+# used to be forced onto the user over the owner's NO_REPLY (#7801).
+OWNER_SCREEN_NOTE = (
+    "[This is a failed completion of your own background work. Recover it within your authority if "
+    "you can. If it is stale, already handled, superseded by a later success, or Hermes will retry it, "
+    "reply exactly NO_REPLY. Tell the user only when it changes an outcome they are waiting on, leaves "
+    "a material risk you cannot contain, or needs their decision or action: once, with the impact and "
+    "the next step.]")
+
 
 class GatewayNotificationsMixin:
     def _prepare_completion_message(self, text: str, evt: dict, source, metadata: dict) -> str:
-        """Use producer-owned completion data, never text, to decide if this wake owes a reply."""
+        """Hand a failed completion to its owning agent to screen; the gateway never answers for it.
+
+        The owner decides whether the user hears of it: its reply is delivered as written, and its
+        silence marker stands. Producer-owned data, never text, decides what counts as a failure."""
         from agent.notification_presentation import diagnostic_process_event
         from gateway.session_context import NON_MESSAGING_SESSION_SURFACES
 
         if diagnostic_process_event(evt):
             metadata["notification_category"] = "diagnostic"
         platform = getattr(getattr(source, "platform", None), "value", getattr(source, "platform", None))
-        kind = evt.get("type")
         if (
             not platform or platform in NON_MESSAGING_SESSION_SURFACES
-            or kind not in ("completion", "async_delegation") or evt.get("task_failure_notice")
+            or evt.get("type") not in ("completion", "async_delegation") or evt.get("task_failure_notice")
             or not self._completion_is_failure(evt)
         ):
             return text
-        if kind == "async_delegation":
-            from gateway.completion_failure_notice import delegation_failure, fallback_key
-            failure = delegation_failure(evt)
-            if failure is not None and failure.recoverable:
-                # Hermes retries this itself: the owning session already has the completion text,
-                # and nothing here needs the user.
-                return text
-            blocker = (failure.blocker() if failure is not None
-                       else "I couldn't finish the follow-up because the delegated work failed.")
-            if failure is not None:
-                metadata["background_completion_blocker_key"] = fallback_key(evt, failure)
-        elif type(code := evt.get("exit_code")) is int and code:
-            blocker = f"I couldn't finish the follow-up because the background process exited with code {code}."
-        else:
-            blocker = "I couldn't finish the follow-up because the background process stopped without a result."
-        metadata.update(background_completion_blocker=blocker, notification_category="result")
-        return (text + "\n\n[This is a failed completion of your own background work. "
-                "Continue if you can. Otherwise report the blocker in this conversation, not NO_REPLY.]")
+        return text + "\n\n" + OWNER_SCREEN_NOTE
 
     @dataclasses.dataclass
     class _CompletionClaim:
