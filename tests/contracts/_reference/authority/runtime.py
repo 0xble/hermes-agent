@@ -54,7 +54,8 @@ class InMemorySessionRuntimeRepository(MutationMixin, RuntimeMetaMixin):
                     or any(r["target_session_id"] in targets and r["status"] in _LIVE_ADMISSIONS
                            for r in authority["admissions"].values())):
                 raise AuthorityRefusal("session_busy")
-            tip = self._backend.lineage.tip(SessionId(session_id))
+            physical = rows.physical_target(self._backend, authority, tables, session_id)
+            tip = self._backend.lineage.tip(SessionId(physical))
             prefix = self._backend.messages.read_conversation(tip, ConversationRequest(repair_alternation=True))
             return publish(prefix)
 

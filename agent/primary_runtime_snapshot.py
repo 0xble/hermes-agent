@@ -40,6 +40,9 @@ def _snapshot_primary_runtime(agent):
         "compressor_threshold_tokens": _cc.threshold_tokens,
     }
     if agent.api_mode == "anthropic_messages":
+        # An init fallback becomes the runtime restored on subsequent turns.
+        if agent._anthropic_api_key and getattr(agent, "_explicit_route_api_key", None) == agent._anthropic_api_key:
+            agent._primary_runtime["explicit_route_entry"] = agent._explicit_route_entry
         agent._primary_runtime.update({
             "anthropic_api_key": agent._anthropic_api_key,
             "anthropic_base_url": agent._anthropic_base_url,

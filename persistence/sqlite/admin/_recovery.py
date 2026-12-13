@@ -19,6 +19,7 @@ from persistence.core.admin import SessionRecoveryError, SessionRecoverySafetyEr
 
 from .._holder import StoreHolder
 from .._schema_ddl import FTS_STORAGE_VERSION, SCHEMA_VERSION
+from ..conversation._store.retirement import RETIRED_PREFIX
 from ..conversation._store.rules import EPOCH_MAX, EPOCH_MIN
 from ..gateway._delivery_ledger import _ensure_obligations_table
 from ..gateway._routes import apply_telegram_topic_migration
@@ -994,6 +995,12 @@ def _finalize_derived_metadata(destination: sqlite3.Connection) -> dict[str, Any
     fts_keys = tuple(key for key in _GENERATED_META_KEYS if key.startswith("fts_"))
     placeholders = ", ".join("?" for _ in fts_keys)
     with _immediate_transaction(destination):
+        # Resume database cleanup, but the original transcript directory belongs to
+        # the source home. A recovered copy must never unlink those files.
+        destination.execute(
+            "UPDATE state_meta SET value=json_remove(value, '$.cleanup.sessions_dir') "
+            "WHERE key GLOB ? AND CASE WHEN json_valid(value) THEN "
+            "json_type(value, '$.cleanup.sessions_dir') = 'text' END", (RETIRED_PREFIX + "*",))
         destination.execute(f"DELETE FROM state_meta WHERE key IN ({placeholders})", fts_keys)
         destination.execute(
             "INSERT INTO state_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",

@@ -398,3 +398,19 @@ async def test_a_relay_fronted_plugin_platform_is_replayed_at_boot_and_on_replac
     replay_on_relay_replacement(runner, adapter)
     await asyncio.gather(*runner._background_tasks)
     assert passes == [plugin]
+
+
+@pytest.mark.asyncio
+async def test_unrouted_reply_holds_the_next_reply_for_the_same_thread():
+    _record("ob-1", routing_metadata=None)
+    _record("ob-2", routing_metadata=ROUTING)
+    for oid in ("ob-1", "ob-2"):
+        _orphan(oid)
+    adapter, connector = relay()
+    runner = _ReplayHarness._runner()
+    runner._async_session_store.lookup_by_session_key = AsyncMock(return_value=None)
+    runner.adapters = {Platform.RELAY: adapter}
+    assert await runner._redeliver_pending_obligations() == 0
+    assert connector.sent == []
+    assert _row("ob-2")["attempts"] == 0
+    assert _row("ob-2")["state"] == "failed"

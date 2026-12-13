@@ -53,11 +53,12 @@ class TestAnthropicPoolExhaustedFallsBackToEnv:
             "agent.auxiliary_client._select_pool_entry", return_value=(True, None)
         ), patch(
             "agent.anthropic_credentials.resolve_anthropic_token", return_value=None
-        ):
+        ) as resolve, patch("agent.auxiliary_client._get_aux_model_for_provider", return_value="claude-haiku-4-5"):
             from agent.auxiliary_client import _try_anthropic
 
             client, model = _try_anthropic()
 
+        resolve.assert_called_once_with(model="claude-haiku-4-5")
         assert client is None
         assert model is None
 

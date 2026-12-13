@@ -202,17 +202,18 @@ def iter_sync_files(container_base: str = "/root/.hermes") -> list[SyncEntry]:
     if private_root is None:
         return files
 
-    filtered: list[tuple[str, str]] = []
-    for host_path, remote_path in files:
+    filtered: list[SyncEntry] = []
+    for entry in files:
         try:
-            resolved = Path(host_path).expanduser().resolve()
+            resolved = Path(entry.host_path).expanduser().resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue  # An unresolved file could point inside a private interval.
+        if resolved.is_relative_to(private_root):
             relative = resolved.relative_to(private_root)
             if relative.parts and private_prefix and (
                 relative.parts[0].startswith(private_prefix) or relative.parts[0] == "unattributed"):
                 continue
-        except (OSError, ValueError):
-            pass
-        filtered.append((host_path, remote_path))
+        filtered.append(entry)
     return filtered
 
 

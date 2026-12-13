@@ -401,8 +401,21 @@ def test_init_fallback_rung_keeps_its_explicit_key_and_own_timeout(tmp_path, mon
             else agent._client_kwargs["timeout"]
         assert timeout == 300
         assert agent._credential_pool is None
+        if rung == "anthropic":
+            with patch("agent.anthropic_credentials.resolve_anthropic_token", return_value="ambient") as ambient:
+                assert not agent._try_refresh_anthropic_client_credentials()
+                ambient.assert_not_called()
         assert restore_primary_runtime(agent) is True
+        if rung == "anthropic":
+            with patch("agent.anthropic_credentials.resolve_anthropic_token", return_value="ambient") as ambient:
+                assert not agent._try_refresh_anthropic_client_credentials()
+                ambient.assert_not_called()
     assert (agent.provider, agent.api_key) == (rung, explicit)
+    from agent.served_model import result_model_fields
+    fields = result_model_fields(agent, api_call_count=1)
+    assert fields["requested_model"] == "gpt-5.4"
+    assert fields["served_model"] == model
+    assert fields["fallback_reason"] == "credentials_unavailable"
 
 
 @pytest.mark.parametrize("key, kept, remedy", [

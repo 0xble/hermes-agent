@@ -6,6 +6,8 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Dict, List
 
+from agent.route_binding import _close_failed_route_client
+
 logger = logging.getLogger("run_agent")
 
 
@@ -40,7 +42,7 @@ def _pin_init_fallbacks(agent, fallback_model, model_pinned, fallback_chain_owne
     return fallback_model
 
 
-def _bind_init_fallback(agent, provider, model, client):
+def _bind_init_fallback(agent, provider, model, client, *, entry=None, explicit_key=None):
     """Bind a resolved init route; return (accepted, needs_client_kwargs)."""
     from agent.fallback_attribution import note_fallback
     from hermes_cli.fallback_config import same_fallback_model
@@ -61,7 +63,9 @@ def _bind_init_fallback(agent, provider, model, client):
     else:
         agent.provider = agent.requested_provider = provider
         agent.model = model
-        recompute_init_fallback_api_mode(agent, client, {"provider": provider, "model": model})
+        agent._explicit_route_api_key = explicit_key
+        agent._explicit_route_entry = entry if explicit_key else None
+        recompute_init_fallback_api_mode(agent, client, entry or {"provider": provider, "model": model})
     note_fallback(agent, previous_model, agent.model, provider, "credentials_unavailable")
     # Preserve construction-time attribution across the first turn reset so the
     # result names the original requested model and credential failure.
@@ -110,9 +114,10 @@ def walk_init_fallback_chain(agent, fallback_model) -> InitFallbackPick:
         fb_provider = str(fb["provider"])
         try:
             from hermes_cli.fallback_config import resolve_entry_api_key
+            explicit_key = resolve_entry_api_key(fb)
             fb_client, fb_model = resolve_provider_client(
                 fb["provider"], model=fb["model"], raw_codex=True,
-                explicit_base_url=fb.get("base_url"), explicit_api_key=resolve_entry_api_key(fb),
+                explicit_base_url=fb.get("base_url"), explicit_api_key=explicit_key,
             )
         except Exception as fb_exc:
             logger.debug("Init-time fallback entry %s failed: %s", fb_provider, fb_exc, exc_info=True)
@@ -125,18 +130,17 @@ def walk_init_fallback_chain(agent, fallback_model) -> InitFallbackPick:
             logger.debug("Init-time fallback entry %s resolved no usable credentials", fb_provider)
             refused.append((fb_provider, "no usable credentials"))
             continue
-        agent._fallback_activated = True
-        if fb_provider.strip().lower() == "moa":
-            # The chokepoint handed back the preset's aggregator client, which only proves the
-            # preset resolves and its aggregator has credentials. A MoA entry means the preset
-            # itself (same as ``provider: moa`` in config), so bind the facade, not the aggregator.
-            from agent.moa_loop import bind_moa_runtime
-            bind_moa_runtime(agent, fb["model"])
-            return InitFallbackPick(bound=True)
-        agent.provider = agent.requested_provider = fb["provider"]
-        agent.model = fb_model or fb["model"]
-        recompute_init_fallback_api_mode(agent, fb_client, fb)
-        return InitFallbackPick(client=fb_client)
+        # A MoA resolution proves its aggregator works. The preset remains the route.
+        model = fb["model"] if fb_provider.strip().lower() == "moa" else fb_model or fb["model"]
+        accepted, needs_client = _bind_init_fallback(
+            agent, fb_provider, model, fb_client, entry=fb, explicit_key=explicit_key,
+        )
+        if not accepted:
+            if fb_client is not getattr(agent, "client", None):
+                _close_failed_route_client(agent, fb_client)
+            refused.append((fb_provider, "outside the allowed fallback routes"))
+            continue
+        return InitFallbackPick(client=fb_client) if needs_client else InitFallbackPick(bound=True)
     return InitFallbackPick(refused=tuple(refused))
 
 

@@ -100,6 +100,18 @@ def _aggregator_stream():
                    for chunk in facade._call_prepared_aggregator(prepared, {"stream": True}) if chunk.choices)
 
 
+def test_moa_cached_slot_cannot_take_a_key_from_another_endpoint(pool_home):
+    write, auth_path = pool_home
+    with _provider(401) as (endpoint, seen, _), _provider(401) as (other, _, _):
+        write(endpoint)
+        assert _reference() == "OK"
+        store = json.loads(auth_path.read_text(encoding="utf-8-sig"))
+        store["credential_pool"][PROVIDER][0].update(base_url=other, access_token="other-only")
+        auth_path.write_text(json.dumps(store), encoding="utf-8")
+        assert _reference() == "OK"
+        assert seen == ["key-a", "key-b"]
+
+
 def _rotate_row_a(auth_path):
     """Another process refreshed row A: its token changed and the provider revoked the old one."""
     store = json.loads(auth_path.read_text(encoding="utf-8-sig"))

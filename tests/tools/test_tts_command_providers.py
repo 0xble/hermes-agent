@@ -729,3 +729,19 @@ class TestIdleKillConsoleHidden:
 
         assert runs, "taskkill was not invoked"
         assert runs[0].get("creationflags", 0) & 0x08000000, "CREATE_NO_WINDOW missing on taskkill"
+
+
+@pytest.mark.parametrize("failure", ["timeout", "missing", "empty"])
+def test_provider_failure_preserves_existing_audio(tmp_path, monkeypatch, failure):
+    target = tmp_path / "existing.mp3"
+    target.write_bytes(b"keep")
+    def generate(command, timeout, **kw):
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired("provider", timeout)
+        if failure == "empty":
+            Path(shlex.split(command)[-1]).touch()
+
+    monkeypatch.setattr("speech.command_provider.run_command_provider", generate)
+    with pytest.raises(RuntimeError):
+        _generate_command_tts("test", str(target), "fake", {"command": "speak {output_path}"}, {})
+    assert target.read_bytes() == b"keep"

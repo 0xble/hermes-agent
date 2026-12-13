@@ -439,11 +439,9 @@ def _new_output_collector(proc, bounded_capture: bool, control_marker: str = "",
     except Exception:
         capture_limit = 50_000
     from agent.incognito import is_incognito
-    if is_incognito():
-        return _BoundedOutputCollector(capture_limit)
     spill_path = None
     from tools.context import host_feature_enabled
-    if not host_feature_enabled("tool_host_artifacts"):  # a hosted agent's output is never teed here
+    if is_incognito() or not host_feature_enabled("tool_host_artifacts"):
         return _BoundedOutputCollector(capture_limit, control_marker=control_marker, scrubber=scrubber,
                                        trailing_markers=trailing_markers, watch=watch)
     try:

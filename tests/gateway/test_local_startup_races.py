@@ -257,3 +257,22 @@ async def test_refused_publication_reprepares_with_paced_backoff_and_one_warning
     assert slept == [0.5, 2, 5, 5, 5]
     warnings = [r for r in caplog.records if 're-prepared' in r.getMessage()]
     assert len(warnings) == 1, warnings
+
+
+def test_admission_read_refusal_never_publishes_a_partial_local_session(monkeypatch):
+    from types import SimpleNamespace
+    from gateway import session_local_startup as startup, session_local_recovery as recovery
+
+    def admissions(*, session_id):
+        if session_id == "paused":
+            raise startup.AuthorityRefusal("storage_unavailable")
+        return []
+
+    authority = SimpleNamespace(runner=SimpleNamespace(session_store=object()))
+    monkeypatch.setattr(recovery, "local_receipt_ids", lambda *_: ["paused", "ok"])
+    monkeypatch.setattr(recovery, "prepare_local_session", lambda *a, **kw: (None,) * 5)
+    monkeypatch.setattr(recovery, "prove_route", lambda *a: None)
+    monkeypatch.setattr(startup, "authority_persistence",
+                        lambda *_: SimpleNamespace(admissions=SimpleNamespace(list=admissions)))
+    prepared, pending, *_ = startup._prepare(authority, False)
+    assert set(prepared) == set(pending) == {"ok"}

@@ -1751,7 +1751,7 @@ class SendResult:
     retry_after: Optional[float] = None  # server-requested delay (Telegram FloodWait) beats our backoff
     # Extra ids (send order) of a split payload; ``message_id`` is then the LAST id (edits target the newest chunk).
     continuation_message_ids: tuple = ()
-    link_fallback: bool = False  # a media URL went out as text in place of a refused upload: not delivered media
+    link_fallback: bool = field(default=False, kw_only=True)  # a media URL went out as text in place of a refused upload: not delivered media
     # SEND_ERROR_KINDS member (failures only) via :func:`classify_send_error`: branch on it, not on ``error`` text.
     error_kind: Optional[str] = None
     deferred: bool = False  # accepted by a durable outbox, not yet acknowledged by transport

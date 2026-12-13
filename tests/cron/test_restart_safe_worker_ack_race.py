@@ -8,7 +8,7 @@ from pathlib import Path as StdPath
 
 import pytest
 
-from terminal_backends.process_registry import GatewayChildDispatch
+from gateway.systemd_scope import GatewayChildDispatch
 
 from cron import scheduler
 
@@ -22,7 +22,7 @@ def test_launch_external_worker_accepts_ack_published_just_before_exit_race(tmp_
     job = {"id": "job-race", "execution_id": "exec-race", "prompt": "work"}
     monkeypatch.setattr(scheduler, "_get_hermes_home", lambda: tmp_path)
     monkeypatch.setattr(
-        "terminal_backends.process_registry.restart_safe_gateway_child_argv",
+        "gateway.systemd_scope.restart_safe_gateway_child_argv",
         lambda command, **_kw: GatewayChildDispatch("detached", ["detached", *command]),
     )
     monkeypatch.setattr(

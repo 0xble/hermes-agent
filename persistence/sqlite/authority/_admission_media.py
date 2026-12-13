@@ -59,10 +59,11 @@ def _mention_scope(conn, references, media_root):
     owners = set()
     for target, request_id, encoded, text in conn.execute("""SELECT target_session_id, request_id,
             json_extract(payload_json, '$.attachments_v1.media', '$.native_text_v1.media', '$.api_turn_v1.media'),
-            CASE WHEN request_id LIKE 'hosted:%' THEN json_extract(payload_json, '$.text') END
+            CASE WHEN request_id LIKE 'hosted:%' THEN CAST(json_extract(payload_json, '$.text') AS BLOB) END
             FROM session_admissions"""):
         named = [reference for group in json.loads(encoded) for reference in group or ()]
-        named += hosted_document_references(request_id, {'text': text}, media_root)
+        prompt = None if text is None else bytes(text).decode('utf-8', 'surrogatepass')
+        named += hosted_document_references(request_id, {'text': prompt}, media_root)
         if any(isinstance(reference, dict) and reference.get('sha256') in digests for reference in named):
             owners.add(target)
     if not owners:

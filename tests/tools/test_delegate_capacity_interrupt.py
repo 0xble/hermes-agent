@@ -500,3 +500,25 @@ def test_configured_queue_bound_precedes_environment(monkeypatch, configured, fa
     monkeypatch.setattr(config, "_load_config", lambda: {"max_queued_delegations": configured})
     monkeypatch.setenv("DELEGATION_MAX_QUEUED_DELEGATIONS", fallback)
     assert config._get_max_queued_delegations() == expected
+
+
+def test_refusal_returns_resume_claim_and_closes_once(registry_state, monkeypatch):
+    parent, child = _Parent(), _ControlledChild()
+    batch = _batch(parent, child)
+    returned = []
+    child._delegate_claim = ("store", "child", "stopped")
+    monkeypatch.setattr("agent.subagents.resumable._hand_back_pending", lambda args: returned.append(args) or True)
+    monkeypatch.setattr(dispatch_module, "_dispatch_unit", lambda *a: {
+        "status": "rejected", "accepted": False, "at_capacity": True, "error": "full",
+    })
+    assert json.loads(_dispatch_background(batch))["status"] == "rejected"
+    assert returned == [("store", "child", "stopped", None)]
+    assert child.close_count == 1 and not child.started.is_set()
+
+
+def test_failed_delivery_probe_keeps_result_inline(monkeypatch):
+    def unavailable():
+        raise RuntimeError("delivery state unavailable")
+
+    monkeypatch.setattr("gateway.session_context.async_delivery_supported", unavailable)
+    assert dispatch_module._resolve_async_wake_sid("") is None

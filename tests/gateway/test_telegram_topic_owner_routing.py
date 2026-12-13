@@ -456,3 +456,14 @@ def test_numeric_topic_without_binding_fails_closed(db):
     adapter = _adapter(db)
     with pytest.raises(RuntimeError, match="no live Hermes binding"):
         adapter.ensure_existing_telegram_topic_owner("123", "345203", "cron:watcher")
+
+
+def test_conditional_move_to_occupied_topic_preserves_both_bindings(db):
+    _live_session(db, "first", "First", 101)
+    _live_session(db, "second", "Second", 102)
+    routing = db.persistence.routing
+    assert routing.bind_topic(chat_id="123", thread_id="102", user_id="123",
+                              session_key="agent:main:telegram:dm:123:102", session_id="first",
+                              move_session=True, only_if_unbound=True)
+    assert routing.get_topic_binding(chat_id="123", thread_id="101").session_id == "first"
+    assert routing.get_topic_binding(chat_id="123", thread_id="102").session_id == "second"

@@ -319,6 +319,15 @@ class TestPortalBodyFields:
 
 
 
+    def test_missing_profile_cannot_drop_required_data_use(self):
+        from agent.chat_completion_helpers import _merge_nous_portal_messages_extra_body
+
+        agent = SimpleNamespace(provider="nous")
+        with patch("providers.get_provider_profile", return_value=None):
+            assert _merge_nous_portal_messages_extra_body(agent, {}, []) == {}
+            with pytest.raises(RuntimeError, match="data.use"):
+                _merge_nous_portal_messages_extra_body(agent, {}, [{"data_use": ["zdr"]}])
+
     def test_helper_merge_is_a_no_op_for_non_nous(self):
         from agent.chat_completion_helpers import (
             _merge_nous_portal_messages_extra_body,

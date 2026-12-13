@@ -119,13 +119,15 @@ def after_sessions_removed(store, store_home, removed_ids: Sequence[str], *, rea
     """The work a delete or prune runs after its write commits, in order: the plugin hook over *removed_ids*, retired-media collection (also when nothing was removed), then the transcript files of every removed id under *sessions_dir*.
 
     After a prune the media collection gets at most ``PRUNE_MEDIA_SECONDS`` under a retention budget: its reads and writes are interrupted at that bound and never queue behind a foreground writer, and the candidates it did not finish stay for the next pass."""
-    emit_session_deleted(store_home, removed_ids, reason=reason, primary=primary, sessions_dir=sessions_dir)
-    if reason == "prune":
-        collect_retired_media_bounded(store, store_home)
-    else:
-        collect_retired_media(store, store_home)
-    if removed_ids:
-        remove_session_files(sessions_dir, removed_ids)
+    try:
+        emit_session_deleted(store_home, removed_ids, reason=reason, primary=primary, sessions_dir=sessions_dir)
+        if reason == "prune":
+            collect_retired_media_bounded(store, store_home)
+        else:
+            collect_retired_media(store, store_home)
+    finally:
+        if removed_ids:
+            remove_session_files(sessions_dir, removed_ids)
 
 
 def archive_sessions(store, store_home, older_than_days: Optional[float] = None, source: Optional[str] = None, *,

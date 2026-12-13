@@ -155,7 +155,7 @@ def resolve_client_socket_path(home: Path, slot: str = SLOT_ACTIVE) -> Optional[
                 # lifecycle guards skip the live-work check of an older gateway still serving there.
                 from hermes_cli.gateway_runtime_discovery import resolve_private_socket_path
                 with contextlib.suppress(OSError, ValueError):
-                    return resolve_private_socket_path(Path(home).resolve())
+                    return resolve_private_socket_path(Path(home).resolve(), slot)
             return direct
     with contextlib.suppress(OSError):
         pointer = Path(home) / slot_filename(_POINTER_FILENAME, slot)

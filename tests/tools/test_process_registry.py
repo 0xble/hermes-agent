@@ -734,7 +734,7 @@ def test_kill_all_recovered_detached_scope_stops_before_close(
         return True
 
     monkeypatch.setattr(
-        "terminal_backends.process_registry._stop_systemd_unit",
+        "gateway.systemd_scope._stop_systemd_unit",
         stop_scope,
     )
 
@@ -2198,7 +2198,7 @@ class TestKillProcess:
         registry._finished[s.id] = s
         deadline = time.monotonic() + 1.0
 
-        with patch("terminal_backends.process_registry._stop_systemd_unit", return_value=True) as stop_unit:
+        with patch("gateway.systemd_scope._stop_systemd_unit", return_value=True) as stop_unit:
             result = registry.kill_process(s.id, deadline=deadline)
 
         assert result["status"] == "already_exited"
@@ -2215,7 +2215,7 @@ class TestKillProcess:
         monkeypatch.setattr(registry, "_detached_host_fate", lambda *_args: "dead")
         deadline = time.monotonic() + 1.0
 
-        with patch("terminal_backends.process_registry._stop_systemd_unit", return_value=True) as stop_unit:
+        with patch("gateway.systemd_scope._stop_systemd_unit", return_value=True) as stop_unit:
             result = registry.kill_process(s.id, deadline=deadline)
 
         assert result["status"] == "already_exited"
@@ -2232,7 +2232,7 @@ class TestKillProcess:
         monkeypatch.setattr(registry, "_detached_host_fate", lambda *_args: "dead")
 
         with patch("terminal_backends.process_registry.time.monotonic", side_effect=[0.0, 2.0]), \
-             patch("terminal_backends.process_registry._stop_systemd_unit", return_value=True) as stop_unit:
+             patch("gateway.systemd_scope._stop_systemd_unit", return_value=True) as stop_unit:
             result = registry.kill_process(s.id, deadline=1.0)
 
         assert result["status"] == "already_exited"
@@ -3514,7 +3514,7 @@ class TestSystemdCgroupIsolation:
         terminated = []
         monkeypatch.setattr(registry, "_host_pid_is_ours", lambda pid, start: False)
         monkeypatch.setattr(registry, "_terminate_host_pid", lambda pid, start: terminated.append((pid, start)))
-        monkeypatch.setattr("terminal_backends.process_registry._stop_systemd_unit", lambda unit: stopped.append(unit) or True)
+        monkeypatch.setattr("gateway.systemd_scope._stop_systemd_unit", lambda unit: stopped.append(unit) or True)
 
         with patch.object(registry, "_write_checkpoint"):
             result = registry.kill_process(session.id)

@@ -717,12 +717,12 @@ class InMemoryRoutingRepository:
             raise TopicAlreadyLinked(sid)
         if sid not in self._sessions():
             raise SessionRowMissing(SessionId(sid))
+        if only_if_unbound and key in bindings:
+            return True
         if old_key != key:
             del bindings[old_key]
         fields = {"user_id": str(user_id), "session_key": str(session_key), "session_id": SessionId(sid), "managed_mode": managed_mode, "updated_at": now}
         existing = bindings.get(key)
-        if only_if_unbound and existing is not None:
-            return True
         bindings[key] = (
             dataclasses.replace(existing, **fields)
             if existing is not None

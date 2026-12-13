@@ -10,7 +10,7 @@ import queue
 import threading
 
 
-def _speak(text: str) -> list[str]:
+def _speak(text: str, provider=None) -> list[str]:
     from speech.synthesis.speaker import stream_tts_to_speaker
 
     errors: list[str] = []
@@ -18,7 +18,7 @@ def _speak(text: str) -> list[str]:
     text_queue.put(text)
     text_queue.put(None)
     done = threading.Event()
-    stream_tts_to_speaker(text_queue, threading.Event(), done, error_callback=errors.append)
+    stream_tts_to_speaker(text_queue, threading.Event(), done, error_callback=errors.append, provider=provider)
     assert done.is_set()
     return errors
 
@@ -80,3 +80,13 @@ def test_concurrent_failures_report_once():
     for th in threads:
         th.join()
     assert len(errors) == 1
+
+
+def test_no_streamer_does_not_send_to_an_unrequested_provider(monkeypatch):
+    calls = []
+    monkeypatch.setattr("tools.tts_tool._load_tts_config", lambda: {"provider": "edge"})
+    monkeypatch.setattr("speech.synthesis.streaming.resolve_streaming_provider", lambda cfg, preferred=None: None)
+    monkeypatch.setattr("tools.tts_tool.text_to_speech_tool", lambda **kw: calls.append(kw))
+    errors = _speak("Play on the selected backend only.", provider="other")
+    assert not calls
+    assert errors and "provider" in errors[0]

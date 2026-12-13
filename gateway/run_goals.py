@@ -1351,10 +1351,9 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             claim = getattr(state, "queued_turn", "")
             if not (claim and turn_id == claim):
                 # Another turn (the reply a tick waited behind): only the tick's own turn completes it.
-                if state.last_fired_at < getattr(self, "_gateway_started_at", 0.0):
-                    # A tick left by an older gateway has no reliable response identity. Skip it rather
-                    # than replaying an effect whose outcome is unknown; a tick claimed by this process
-                    # remains owned by its stamped wake.
+                if not claim and state.last_fired_at < getattr(self, "_gateway_started_at", 0.0):
+                    # Only legacy ticks lack an identity. A named admission can still be waiting
+                    # behind this unrelated turn after recovery.
                     await self._run_in_executor_with_context(mgr.abandon_tick)
                 return
         # The --until judge is a sync aux-LLM call — keep it off the event loop, but carry the

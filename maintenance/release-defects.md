@@ -1551,3 +1551,24 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
   older release replay instead of being refused.
 - Contract tests: `tests/gateway/test_owner_screened_background_failures.py`,
   `tests/gateway/test_headless_completion_io.py::test_completion_spooled_with_a_legacy_forced_blocker_replays_without_it`.
+
+## Fork behavior across the v1 storage and routing changes
+
+- Fork patch identities are `release-defects`, `gateway-telegram-topic-tool` and `delegation-restart-survival`.
+- A Telegram topic needs a durable owner, a binding and settings before its first turn.
+  Preserve an occupied destination during a conditional move. Verify each saved route against
+  its requested content. An icon write failure must leave the opening brief deliverable.
+  See `tests/gateway/test_telegram_topic_owner_routing.py`, `test_routing_save_delta.py`
+  and `test_telegram_topic_tool.py` in the same directory.
+- Preserve the admitted provider, endpoint, explicit alias and reasoning effort across retries
+  and delegation recovery. Commit the alias migration before stamping the config version.
+  See `tests/tools/test_delegate_task_model_alias.py`, `tests/gateway/test_session_model_override_credential_pool.py`
+  and `tests/hermes_cli/test_config_migration_transaction.py`.
+- Preserve pending deliveries and the latest interrupted output when shutdown races a worker.
+  A cancelled restart must release its polling task. See `tests/gateway/test_cancel_pending_restart.py`
+  and `tests/agent/subagents/test_delegate_interrupted_partial_output.py`.
+- Filter private paths on the original sync records so the skill path survives. Keep terminal
+  masking active during private turns without persisting output to the host or remote sandbox.
+  Hosted processes must also skip local shutdown receipts. See `tests/tools/test_incognito_private_temp_sinks.py`
+  and `tests/tools/test_process_registry_exit_marker_semantics.py`.
+- Retire each correction when the corresponding upstream path passes its guard with the fork enabled.

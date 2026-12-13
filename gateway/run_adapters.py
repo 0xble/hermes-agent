@@ -216,13 +216,17 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
     ) -> bool:
         from gateway.run_adapters_connect import connect_adapter_with_timeout
         # A connecting Telegram adapter polls before it is published; restart_when_idle waits for it.
-        connecting = self.__dict__.setdefault("_adapters_connecting", set())
-        connecting.add(adapter)
+        # Plugin adapters may be unhashable or compare equal to a different in-flight instance.
+        connecting = self.__dict__.setdefault("_adapters_connecting", [])
+        connecting.append(adapter)
         try:
             return await connect_adapter_with_timeout(
                 self, adapter, platform, is_reconnect=is_reconnect, initial=initial, predecessor=predecessor)
         finally:
-            connecting.discard(adapter)
+            for index, current in enumerate(connecting):
+                if current is adapter:
+                    del connecting[index]
+                    break
 
     async def _connect_adapter_bounded(self, adapter, platform, *, is_reconnect: bool, initial: bool,
                                        predecessor=None) -> bool:

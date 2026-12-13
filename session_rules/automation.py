@@ -212,6 +212,11 @@ class LoopState:
     # Set in the /heartbeat form (``--later --forever``): ticks deliver as quietly as heartbeats did.
     quiet: bool = False
 
+    def release_tick(self) -> None:
+        """End the response wait and retire its admission identity together."""
+        self.awaiting_response = False
+        self.queued_turn = ""
+
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
 

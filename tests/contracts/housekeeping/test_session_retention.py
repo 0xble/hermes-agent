@@ -437,3 +437,16 @@ def test_collect_retired_spillover_unlinks_unreferenced_archives(backend, scope_
     # CONTRACT: the referenced archive stays on disk, the other goes, and both candidates are dropped.
     assert state() == {"files": ["kept.txt"], "candidates": []}
     assert scanned == [spill, spill]
+
+
+def test_media_error_cannot_skip_transcript_removal(tmp_path, monkeypatch):
+    removed = []
+    def fail(*args):
+        raise RuntimeError("media scan failed")
+
+    monkeypatch.setattr(session_retention, "emit_session_deleted", lambda *args, **kwargs: None)
+    monkeypatch.setattr(session_retention, "collect_retired_media", fail)
+    monkeypatch.setattr(session_retention, "remove_session_files", lambda directory, ids: removed.extend(ids))
+    with pytest.raises(RuntimeError, match="media scan failed"):
+        session_retention.after_sessions_removed(None, tmp_path, ["removed"], reason="delete", sessions_dir=tmp_path)
+    assert removed == ["removed"]

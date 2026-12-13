@@ -708,6 +708,8 @@ def _apply_primary_runtime_fields(agent, rt: dict[str, Any]) -> None:
     if hasattr(agent, "_transport_cache"):
         agent._transport_cache.clear()
     agent.api_key = rt["api_key"]
+    agent._explicit_route_entry = rt.get("explicit_route_entry")
+    agent._explicit_route_api_key = rt.get("anthropic_api_key") if agent._explicit_route_entry else None
     agent._reasoning_echo_flag = rt.get("reasoning_echo_flag", False)
     agent.request_overrides = dict(rt.get("request_overrides") or {})
     agent._client_kwargs = dict(rt["client_kwargs"])

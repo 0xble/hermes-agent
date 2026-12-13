@@ -58,7 +58,8 @@ def test_child_result_events_memory_hooks_and_spill_use_redacted_output(
     child.tool_progress_callback = lambda event, **kw: events.append((event, kw))
     parent = _Parent()
 
-    entry = results._run_child_lifecycle(0, "summarize the task", child, parent)
+    entry = results._run_child_lifecycle(0, "summarize " + text, child, parent)
+    assert text not in parent._memory_manager.on_delegation.call_args.kwargs["task"]
 
     assert entry["status"] == "completed"
     assert text not in entry["summary"]

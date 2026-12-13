@@ -541,7 +541,6 @@ def test_queued_delegation_controls_follow_compression_lineage(tmp_path):
         db.close()
 
 
-
 def test_session_fence_rejects_new_dispatches_until_session_reopens():
     token = ("default", "closing-session")
     ad.refuse_for_session(token, session_key="closing-route", parent_session_ids=("closing-parent",))
@@ -552,6 +551,7 @@ def test_session_fence_rejects_new_dispatches_until_session_reopens():
     )
     assert rejected["status"] == "rejected"
     assert "This session was closed" in rejected["error"]
+    assert rejected["no_inline_fallback"] is True
 
     ad.allow_for_session(token)
     accepted = ad.dispatch_async_delegation(

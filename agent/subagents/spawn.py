@@ -591,7 +591,7 @@ def _build_children(
                 # A spawn always inherits the parent's toolsets; a continued child keeps its own.
                 **{"toolsets": None, "model": route.creds["model"], **_quota_kwargs, **(rebuild[i] if rebuild else {})},
             )
-        except ValueError as exc:
+        except Exception as exc:
             # A reservation the failed build never took over is this call's to retire.
             reserved = _quota_kwargs.get("child_session_db")
             if reserved is not None and not reserved._outbox_owner.closed:
@@ -601,6 +601,8 @@ def _build_children(
             for _, _, built in children:
                 _detach_child(parent_agent, built)
                 _close_child(built, "Failed to close child after a refused sibling")
+            if not isinstance(exc, ValueError):
+                raise
             return [], str(exc)
         pin_child_service_tier(child, route.creds)
         if isinstance(getattr(child, "_delegate_resume", None), dict):

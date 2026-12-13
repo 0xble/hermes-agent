@@ -45,7 +45,7 @@ def _source_state(source: Path) -> tuple:
     return tuple((p.name, _sha256(p), p.stat().st_mtime_ns) for p in sorted(source.parent.glob(source.name + "*")))
 
 
-def _assert_same_database(admin_out: Path, legacy_out: Path) -> None:
+def _assert_same_database(admin_out: Path, legacy_out: Path, *, salvage: bool = False) -> None:
     admin = _database(admin_out)
     legacy = _database(legacy_out)
     # Session insert triggers regenerate projection journal nonces per output. Compare the
@@ -59,6 +59,17 @@ def _assert_same_database(admin_out: Path, legacy_out: Path) -> None:
         nonce_sets.append(nonces)
         database["rows"]["session_projection_changes"] = [(seq, rowid) for seq, rowid, _ in changes]
     assert nonce_sets[0].isdisjoint(nonce_sets[1])
+    if salvage:
+        # Page salvage cannot copy source metadata. Each output must have fresh,
+        # valid identity fields. All remaining metadata must still match exactly.
+        from datetime import datetime, timedelta
+        from uuid import UUID
+        metadata = [dict(db["rows"]["state_meta"]) for db in (admin, legacy)]
+        for key in ("db_file_generation", "store_instance_id"):
+            assert len({UUID(row.pop(key)) for row in metadata}) == 2
+        for database, row in zip((admin, legacy), metadata):
+            assert datetime.fromisoformat(row.pop("store_created_at_utc")).utcoffset() == timedelta(0)
+            database["rows"]["state_meta"] = sorted(row.items())
     assert admin == legacy
 
 
@@ -70,7 +81,7 @@ def _assert_same_recovery(tmp_path: Path, source: Path, **kwargs) -> dict:
     legacy = recover_session_database(source, legacy_out, **kwargs)
     admin = SQLiteStoreAdmin.recover_transcripts(source, admin_out, **kwargs)
     assert _normalized(admin, admin_out) == _normalized(legacy, legacy_out)
-    _assert_same_database(admin_out, legacy_out)
+    _assert_same_database(admin_out, legacy_out, salvage=admin.get("mode") == "lost_and_found_salvage")
     assert _source_state(source) == before
     return admin
 
@@ -212,3 +223,22 @@ def test_inspect_with_a_given_work_dir_matches(tmp_path):
     admin = SQLiteStoreAdmin.recover_transcripts(source, tmp_path / "unused.db", inspect_only=True, work_dir=work)
     assert _normalized(admin, work) == _normalized(legacy, work)
     assert not (tmp_path / "unused.db").exists()
+
+
+def test_recovered_cleanup_cannot_reach_source_transcripts(tmp_path):
+    import json
+    from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX
+
+    source, output = tmp_path / "state.db", tmp_path / "recovered.db"
+    _make_source(source)
+    marker = RETIRED_PREFIX + "pending"
+    value = json.dumps({"cleanup": {"sessions_dir": str(tmp_path / "sessions"), "attempts": 1}})
+    with closing(sqlite3.connect(source)) as conn:
+        conn.execute("INSERT INTO state_meta(key,value) VALUES (?,?)", (marker, value))
+        conn.commit()
+    before = _source_state(source)
+    recover_session_database(source, output)
+    assert _source_state(source) == before
+    with closing(sqlite3.connect(output)) as conn:
+        cleanup = json.loads(conn.execute("SELECT value FROM state_meta WHERE key=?", (marker,)).fetchone()[0])["cleanup"]
+    assert cleanup.get("sessions_dir") is None and cleanup["attempts"] == 1

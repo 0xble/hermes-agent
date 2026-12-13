@@ -23,8 +23,9 @@ def _prepare(authority, schedule):
         try:
             item = prepare_local_session(authority, sid, catch_up=False)
             receipt, _, route, _, _ = item
-            prepared[sid] = item, prove_route(authority, store, route, receipt)
+            proof = prove_route(authority, store, route, receipt)
             pending[sid] = authority_persistence(authority).admissions.list(session_id=sid)
+            prepared[sid] = item, proof
         except _CatchUpPending:
             retry.append(sid)
         except _ReceiptRefused:

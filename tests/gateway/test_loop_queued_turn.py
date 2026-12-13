@@ -48,11 +48,14 @@ def _queued_tick(runner, sid):
     return token, route_wake_identity(runner, SimpleNamespace(), "loop-tick", token)  # what admit_route_wake admits
 
 
-def test_the_reply_a_tick_queued_behind_does_not_complete_it(home):
+@pytest.mark.parametrize("after_restart", [False, True])
+def test_the_reply_a_tick_queued_behind_does_not_complete_it(home, after_restart):
     from hermes_cli.loops import LoopManager
 
     runner = _runner()
     turn_id, _identity = _queued_tick(runner, "sid-q")
+    if after_restart:
+        runner._gateway_started_at = LoopManager("sid-q").state.last_fired_at + 1
     completed = []
 
     async def manager(*_a, **_k):
@@ -117,7 +120,8 @@ def test_a_stale_manager_never_restores_a_replaced_loop(home):
     old = LoopManager("sid-r")
     assert old.fire_tick()
     dispatch_loop_command(LoopManager("sid-r"), "5m new loop")  # the user replaces the loop mid-tick
-    assert old.complete_tick("old tick's answer")["reason"] == "tick claim lost"
+    outcome = old.complete_tick("old tick's answer")
+    assert outcome["error_code"] == "state_changed" and not outcome["stopped"] and not outcome["message"]
     old.abandon_tick()
     state = LoopManager("sid-r").state
     assert state.prompt == "new loop" and not state.awaiting_response and state.ticks_fired == 0

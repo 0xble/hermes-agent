@@ -128,6 +128,12 @@ def main_pool_row(provider: str, main_runtime: Optional[Mapping[str, Any]], pool
     return main_login_entry(provider, main_runtime, pool) or runtime_row(pool, (main_runtime or {}).get("api_key"))
 
 
+def pool_runtime_api_key(entry: Any) -> str:
+    # runtime_api_key handles provider-specific fallback (e.g. agent_key for nous); None entry → "".
+    key = getattr(entry, "runtime_api_key", None) or getattr(entry, "access_token", "")
+    return str(key or "").strip()
+
+
 def runtime_row(pool: CredentialPool, api_key: Any) -> Optional[PooledCredential]:
     """The row of *pool* still in rotation that sends *api_key* (the main runtime's key), else None."""
     if not isinstance(api_key, str) or not api_key.strip():

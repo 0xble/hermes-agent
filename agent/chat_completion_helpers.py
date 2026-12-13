@@ -495,6 +495,8 @@ def _merge_nous_portal_messages_extra_body(agent, anthropic_kwargs: dict, api_me
     try:
         from providers import get_provider_profile
         nous_profile = get_provider_profile("nous")
+        if nous_profile is None and data_use:
+            raise RuntimeError("Nous profile unavailable for required data use restrictions")
         if nous_profile is not None:
             anthropic_kwargs.setdefault("extra_body", {}).update(nous_profile.build_extra_body(
                 session_id=getattr(agent, "session_id", None), data_use=data_use))

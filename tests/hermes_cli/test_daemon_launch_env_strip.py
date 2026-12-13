@@ -99,3 +99,14 @@ def test_daemon_started_below_a_launchd_gateway_is_unsupervised(tmp_path, monkey
             subprocess.run(['launchctl', 'remove', child.target.rsplit('/', 1)[-1]], check=False,
                            capture_output=True, stdin=subprocess.DEVNULL)
     assert json.loads(Path(witness).read_text()) == ['manual', False]
+
+
+@pytest.mark.platforms("macos")
+def test_daemon_launch_uses_the_target_homes_interpreter(tmp_path, monkeypatch):
+    from hermes_cli import gateway_runtime_start as start
+
+    seen = []
+    monkeypatch.setattr(start, "_daemon_python", lambda root, home: str(home / "runtime"))
+    monkeypatch.setattr(start, "start_gateway_job", lambda command, **kw: seen.append(command) or object())
+    start.spawn_unmanaged_gateway(tmp_path, deadline=time.monotonic() + 10)
+    assert seen[0][0] == str(tmp_path.resolve() / "runtime")

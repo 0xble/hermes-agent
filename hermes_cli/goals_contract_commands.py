@@ -391,7 +391,7 @@ class GoalContractCommandsMixin:
                 f"⏸ Goal paused — quality gates not run: {refusal}. Fix the workspace or "
                 f"/goal gate remove the gates, then /goal resume.",
             )
-        for gate in state.gates:
+        for index, gate in enumerate(state.gates):
             changed = gate.changed_frozen_paths(gate_cwd)
             if changed:
                 # Not run: whatever it printed would be judging a test the agent rewrote.
@@ -403,7 +403,9 @@ class GoalContractCommandsMixin:
                 passed, exit_code, tail = run_gate(gate, cwd=gate_cwd)
                 # Re-check after the run: catches a frozen file left changed by the time the
                 # command exits. A swap restored before exit is not caught (that needs a snapshot).
-                changed = gate.changed_frozen_paths(gate_cwd) if passed else []
+                # The last command also has to leave every earlier check intact.
+                checks = state.gates if index == len(state.gates) - 1 else [gate]
+                changed = [path for check in checks for path in check.changed_frozen_paths(gate_cwd)] if passed else []
                 if changed:
                     passed, exit_code, tail = False, -1, (
                         f"[gate result discarded: frozen path(s) changed while it ran: {', '.join(changed)}. "

@@ -340,6 +340,28 @@ def _update_pause_verbs(runner, main_loop):
     """The updater's control verbs, ``(pause-for-update, cancel-update-pause)``. Both run on the socket
     executor thread, so each marshals onto *main_loop* and waits briefly for the answer."""
 
+    def run_on_loop(callback, done):
+        # An expired request must not take effect once the loop becomes responsive again.
+        decision = threading.Lock()
+        expired = False
+
+        def invoke():
+            with decision:
+                if not expired:
+                    callback()
+
+        main_loop.call_soon_threadsafe(invoke)
+        if done.wait(timeout=1.5):
+            return True
+        # Resolve a race at the timeout boundary: either we withdraw the queued
+        # callback, or it has already run and we must return its real outcome.
+        with decision:
+            if done.is_set():
+                return True
+            expired = True
+        logger.warning("Update control request timed out waiting for the gateway loop")
+        return False
+
     def pause_for_update(params: dict) -> dict:
         # A detached updater cannot inherit the creating client's lifetime pipe.
         if getattr(runner, "_client_owned", False):
@@ -365,7 +387,8 @@ def _update_pause_verbs(runner, main_loop):
                 from gateway.restart_when_idle import force_restart, request_service_restart
                 accepted = force_restart(runner) if force else request_service_restart(runner)
                 outcome["accepted"] = accepted
-                outcome["adopted"] = bool(accepted and not force and was_waiting)
+                outcome["adopted"] = bool(accepted and not force and was_waiting
+                                          and getattr(runner, "_adopted_restart_plan", None) is not None)
                 describe = getattr(runner, "_describe_active_work", None)
                 if callable(describe):
                     with suppress(Exception):
@@ -373,8 +396,9 @@ def _update_pause_verbs(runner, main_loop):
             finally:
                 done.set()
 
-        main_loop.call_soon_threadsafe(request)
-        done.wait(timeout=5.0)
+        if not run_on_loop(request, done):
+            return {"pausing": False, "already_stopping": False, "pid": os.getpid(),
+                    "drain_timeout": drain, "error": "gateway_loop_timeout"}
         if outcome.get("not_draining"):
             return {
                 "pausing": False, "already_stopping": False,
@@ -406,8 +430,8 @@ def _update_pause_verbs(runner, main_loop):
             finally:
                 done.set()
 
-        main_loop.call_soon_threadsafe(cancel)
-        done.wait(timeout=5.0)
+        if not run_on_loop(cancel, done):
+            return {"cancelled": False, "plan_restored": False, "pid": os.getpid(), "error": "gateway_loop_timeout"}
         outcome = outcome_box[0] if outcome_box else {"cancelled": False, "plan_restored": False}
         return {
             "cancelled": bool(outcome.get("cancelled")),

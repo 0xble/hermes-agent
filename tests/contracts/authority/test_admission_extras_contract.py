@@ -75,6 +75,16 @@ def test_replaces_cancels_the_queued_row_and_binds_the_replay(backend, scope_a):
     assert [r.request_id for r in store.admissions.list(session_id=SESSION)] == ["tick-2"]
 
 
+def test_queued_edit_cannot_cancel_an_input_moved_to_another_topic(backend, scope_a):
+    store = backend.open(scope_a)
+    epoch = _seed(store, SESSION, "other")
+    old, _ = _admit(store, epoch, "old", session_id="other")
+    with pytest.raises(AuthorityRefusal, match="^admission_conflict$"):
+        _admit(store, epoch, "edited", replaces=QueuedReplacement(old.admission_id))
+    assert store.admissions.list(session_id="other") == [old]
+    assert not store.admissions.list(session_id=SESSION)
+
+
 def test_supersedes_requires_the_queued_row_on_this_target(backend, scope_a):
     store = backend.open(scope_a)
     epoch = _seed(store, SESSION, "sess-other")

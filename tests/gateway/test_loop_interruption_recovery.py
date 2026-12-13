@@ -24,6 +24,7 @@ from hermes_cli import goals, loops
 @pytest.fixture
 def control_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "owner")
     goals._DB_CACHE.clear()
     goals._get_session_db()  # initialise in sync context, not on the event loop
     yield tmp_path
@@ -569,7 +570,7 @@ async def test_model_loop_fence_rechecks_reset_after_admission_check(control_hom
 # coverage fails here instead of reaching review.
 _LOOP_NON_CONTROL_API = frozenset({
     "state", "refresh", "is_active", "has_loop", "status_line", "is_due",
-    "fire_tick", "complete_tick", "abandon_tick", "recover_tick",
+    "fire_tick", "complete_tick", "abandon_tick", "recover_tick", "owns_tick",
 })
 _REPLACE_REQUEST = "please replace the loop with replacement work now"
 

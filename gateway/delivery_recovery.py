@@ -253,6 +253,7 @@ class RuntimeDeliveryRecoveryMixin:
             adapter = (await self._obligation_adapter(row) if relay_adapter is None else
                        await self._obligation_adapter(row, relay_adapter=relay_adapter))
             if adapter is None:
+                blocked_chats[chat_key] = row.get("last_error") or "send_path_degraded"
                 continue
             if await _retire_legacy_supervisor_obligation(row):
                 continue
@@ -280,6 +281,7 @@ class RuntimeDeliveryRecoveryMixin:
                 try:
                     result = await send_relay_obligation(self, adapter, row, content, metadata)
                     if result is None:
+                        blocked_chats[chat_key] = "relay routing metadata unavailable"
                         continue  # routing unavailable: the unsent claim was already refunded
                 except Exception as exc:
                     logger.warning("obligation %s: relay send raised: %s", row["obligation_id"], exc, exc_info=True)

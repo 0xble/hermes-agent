@@ -833,7 +833,8 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
     def awaiting_user(self) -> bool:
         """Paused by a needs-user verdict whose blocker checks are not used up (those resume by themselves)."""
         s = self._state
-        return s is not None and s.status == "paused" and (s.paused_reason or "").startswith(NEEDS_USER_PAUSE_PREFIX)
+        return (s is not None and s.status == "paused" and s.paused_by == "system"
+                and (s.paused_reason or "").startswith(NEEDS_USER_PAUSE_PREFIX))
 
     def judges_after_turn(self) -> bool:
         """Every surface's post-turn hook runs ``evaluate_after_turn`` when this holds."""

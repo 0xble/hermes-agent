@@ -222,6 +222,8 @@ def save_cut_pending_result(
     sweep passes its remaining budget so an unrelated writer holding the lock can
     never delay the stop signals; a skipped write returns False and stays retryable.
     """
+    if session.sandbox_key:
+        return False
     from agent.redact import redact_sensitive_text, redact_terminal_output
     from terminal_backends.process_registry import MAX_OUTPUT_CHARS
 

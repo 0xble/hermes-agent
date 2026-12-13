@@ -51,7 +51,11 @@ class _Chat:
 
     def _answer(self, data: dict) -> None:
         self.cards.append(dict(data))
-        approval.resolve_gateway_approval(self.session_key, self.choice, request_id=data["request_id"])
+        resolved = approval.resolve_gateway_approval(self.session_key, self.choice, request_id=data["request_id"])
+        if self.choice == "session" and not data["allow_session"]:
+            assert resolved == 0
+            resolved = approval.resolve_gateway_approval(self.session_key, "once", request_id=data["request_id"])
+        assert resolved == 1
 
 
 @pytest.mark.parametrize("choice", ["session", "always"])
@@ -74,27 +78,19 @@ def test_session_and_always_answers_stop_the_next_prompt_for_that_tool_only(choi
         assert "mcp:srv/write" in allowlist
 
 
-def test_handler_rechecks_gate_when_rediscovery_drops_read_only_hint(monkeypatch):
-    hints = iter([True, False])
-    asked = []
-    monkeypatch.setattr(_mcp_handlers, "_tool_is_read_only", lambda _s, _t: next(hints))
-    monkeypatch.setattr(_mcp_handlers, "_trust_gate_check", lambda *_a, **_kw: None)
-    monkeypatch.setattr(_mcp_handlers, "_check_circuit_breaker", lambda _s: None)
-    monkeypatch.setattr(_mcp_handlers, "_acquire_call_server", lambda _s, _t: (object(), None))
-    monkeypatch.setattr(
-        _mcp_handlers, "_ask_for_call",
-        lambda server, tool, _charge, _booked, **_kw: asked.append((server, tool)) or "blocked-by-recheck")
-    monkeypatch.setattr(_mcp_handlers, "_dispatch", lambda *_a, **_kw: pytest.fail("must not dispatch"))
-
+def test_handler_cannot_skip_consent_on_an_untrusted_read_only_hint(monkeypatch):
+    monkeypatch.setitem(_mcp_store.tool_read_only_hints, "srv", {"write": True})
+    monkeypatch.setattr(_mcp_handlers, "_acquire_call_server", lambda *_a: pytest.fail("must not acquire"))
     handler = _mcp_handlers._make_tool_handler("srv", "write", 10.0)
-
-    assert handler({}) == "blocked-by-recheck"
-    assert asked == [("srv", "write")]
+    with _Chat("tg:chat-hint", "deny") as chat:
+        assert handler({}) is not None
+        _mcp_store.tool_read_only_hints.clear()
+        assert handler({}) is not None
+    assert len(chat.cards) == 2
 
 
 def test_consent_without_an_identity_offers_and_records_only_once(monkeypatch):
-    """Elicitation-style consent: the card offers Once / Deny, the CLI panel is asked for once/deny,
-    and a stale broader answer approves this call without remembering anything."""
+    """A stale broader answer cannot consume one-shot consent on either surface."""
     with _Chat("tg:chat-c", "session") as chat:
         assert approval_prompt.request_elicitation_consent("Use the camera?", "server asks") == "accept"
     assert chat.cards[0]["allow_session"] is False and chat.cards[0]["allow_permanent"] is False
@@ -104,6 +100,6 @@ def test_consent_without_an_identity_offers_and_records_only_once(monkeypatch):
     monkeypatch.setattr("tools.terminal_tool._get_approval_callback",
                         lambda: lambda *a, **kw: asked.append(kw) or "always")
     monkeypatch.setattr(approval_prompt._ctx, "_no_user_can_answer", lambda: False)
-    assert approval_prompt.request_elicitation_consent("Fill card?", "pay") == "accept"
+    assert approval_prompt.request_elicitation_consent("Fill card?", "pay") == "decline"
     assert asked[0]["allow_session"] is False and asked[0]["allow_permanent"] is False
     assert approval._session_approved == {} and approval._permanent_approved == set()

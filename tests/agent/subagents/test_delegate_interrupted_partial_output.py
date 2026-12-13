@@ -51,3 +51,10 @@ def test_interrupted_child_with_only_internal_marker_has_no_output():
     entry = _build_result_entry(child, result, 0, 1.0, _SchemaOutcome(None, None, [], 0))
     assert entry["status"] == "interrupted"
     assert entry["summary"] == ""
+
+
+def test_interruption_retains_the_latest_real_reply():
+    from agent.subagents.child_run import _result_outcome
+    messages = [{"role": "assistant", "content": "early"}, {"role": "assistant", "content": "latest"}]
+    summary, _, status, _, note = _result_outcome({"interrupted": True, "final_response": "latest", "messages": messages})
+    assert (summary, status, note) == ("latest", "interrupted", "")

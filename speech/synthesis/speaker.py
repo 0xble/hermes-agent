@@ -401,6 +401,8 @@ def stream_tts_to_speaker(
         streamer = resolve_streaming_provider(tts_config, preferred=provider)
         stream_max_len = 0
         if streamer is None:
+            if provider and provider.strip().lower() != origin._get_provider(tts_config).strip().lower():
+                raise RuntimeError(f"TTS provider '{provider}' cannot stream and is not the configured provider")
             sync_pipeline = _SyncSentencePipeline(stop_event, failed)
         else:
             with contextlib.suppress(Exception):

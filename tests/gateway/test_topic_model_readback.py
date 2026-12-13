@@ -22,7 +22,7 @@ def _runtime(monkeypatch, runner, config):
     monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", lambda provider, **_: {
         "provider": provider, "api_key": "fixture",
     })
-    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda _: None)
+    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda provider, target_model=None, base_url=None: None)
     del runner._load_reasoning_config
 
 

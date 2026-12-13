@@ -250,3 +250,28 @@ def test_a_save_from_another_thread_waits_out_the_migration_pass(tmp_path, monke
     raw = yaml.load(path.read_text(encoding="utf-8"))
     assert raw["_config_version"] == config.DEFAULT_CONFIG["_config_version"]
     assert raw["custom_setting"] == "saved by another thread"
+
+
+def test_alias_store_failure_does_not_stamp_or_discard_preset(tmp_path, monkeypatch):
+    from hermes_cli import config_migrations_model_aliases as aliases
+
+    path, _writes = _prepare(tmp_path, monkeypatch)
+    path.write_text("_config_version: 57\nmodel_presets:\n  chosen:\n    model: old-model\n", encoding="utf-8")
+    attempts = []
+
+    def migrate(home, routes, *, dry_run):
+        if not dry_run:
+            attempts.append(routes["chosen"]["model"])
+            if len(attempts) == 1:
+                raise OSError("route store busy")
+        return ["cron route"]
+
+    monkeypatch.setattr(aliases, "migrate_stores", migrate)
+    result = config.migrate_config(interactive=False, quiet=True)
+    raw = yaml.load(path.read_text())
+    assert result["failed_step"] == 58 and "route store busy" in result["failed_warning"]
+    assert raw["_config_version"] == 57 and "chosen" in raw["model_presets"]
+    config.migrate_config(interactive=False, quiet=True)
+    raw = yaml.load(path.read_text())
+    assert attempts == ["old-model", "old-model"]
+    assert raw["_config_version"] >= 58 and raw["model_aliases"]["chosen"]["model"] == "old-model"

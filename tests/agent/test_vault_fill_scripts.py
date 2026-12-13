@@ -531,3 +531,39 @@ class TestForgedVerdicts:
         setup = ((f'stamp(add(document, "input", {{ type: "{control}" }}), 1).focus();' if control
                   else 'add(document, "input", { type: "password" }).focus();') + _LYING_PAGES[page])
         assert _run(setup, build_focus_js(fills, nonce=NONCE, expected_origin=ORIGIN)) == {"refused": refused}
+
+
+@pytest.mark.parametrize("change", ['pw.type = "text"', 'pw.removeAttribute("data-hermes-vault-slot-n1")',
+                                    'pw.setAttribute("autocomplete", "new-password")', 'pw.readOnly = true'])
+def test_guarded_fill_refuses_changed_target_after_focus(change):
+    setup = """
+      const pw = stamp(add(document, "input", { type: "password" }), 1);
+      pw.focus = () => { """ + change + """; };
+    """
+    expr = "(() => { const result = " + _secret_scripts()["fill"] + "; return [result.filled, !!pw._v]; })()"
+    assert _run(setup, expr) == [0, False]
+
+
+def test_input_notifies_the_framework_without_copying_the_password_into_event_data():
+    setup = """
+      const pw = stamp(add(shadowHost(document).shadowRoot, "input", { type: "password" }), 1);
+      Object.defineProperty(pw, "value", {get() { return this._v || ""; }});
+      const seen = [];
+      pw.listeners.push(e => { if (e.type === "input") seen.push([e.bubbles, e.composed, !!pw.value, !!e.data]); });
+    """
+    expr = "(() => { const result = " + _secret_scripts()["fill"] + "; return [result.filled, seen]; })()"
+    assert _run(setup, expr) == [1, [[True, True, True, False]]]
+
+
+def test_guarded_address_uses_textarea_setter_and_removes_its_stamps():
+    setup = """
+      const el = stamp(add(document, "textarea"), 1);
+      el.setAttribute("data-hermes-vault-slot", "n1:1");
+      Object.defineProperty(HTMLInputElement.prototype, "value", {set() { throw Error("wrong type"); }});
+      Object.defineProperty(HTMLTextAreaElement.prototype, "value", {set(v) { this.value = v; }});
+    """
+    fills = [{"index": 1, "token": "address-line1", "value": "first\\nsecond"}]
+    fill = build_fill_js(fills, ORIGIN, NONCE)
+    verify = build_fill_verify_js(fills, NONCE, expected_origin=ORIGIN)
+    expr = "(() => { " + fill + "; const result = " + verify + "; return [result.landed, el.attrs]; })()"
+    assert _run(setup, expr) == [1, {}]

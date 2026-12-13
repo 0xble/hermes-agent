@@ -18,7 +18,8 @@ pytestmark = pytest.mark.platforms("posix")  # POSIX symlinks and permission bit
 
 
 @pytest.mark.parametrize("planted_name", ["state.db-wal", "state.db-shm"])
-def test_planted_symlink_fails_closed(tmp_path, planted_name):
+@pytest.mark.parametrize("compat", [False, True])
+def test_planted_symlink_fails_closed(tmp_path, planted_name, compat):
     """Hardening raises ELOOP instead of skipping, so the caller's sqlite3.connect() never follows the planted link."""
     target = tmp_path / "target.db"
     sqlite3.connect(target).close()
@@ -26,7 +27,9 @@ def test_planted_symlink_fails_closed(tmp_path, planted_name):
     (tmp_path / planted_name).symlink_to(target)
 
     with pytest.raises(OSError) as exc_info:
-        _secure_state_db_files(tmp_path / "state.db", create_main=True)
+        import hermes_state
+        secure = hermes_state._secure_state_db_files if compat else _secure_state_db_files
+        secure(tmp_path / "state.db", create_main=True)
 
     assert exc_info.value.errno == errno.ELOOP
     assert stat.S_IMODE(target.stat().st_mode) == 0o666

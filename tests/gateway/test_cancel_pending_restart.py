@@ -7,7 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from gateway.restart_when_idle import cancel_update_pause, request_service_restart
+from gateway.restart_when_idle import _try_idle_cutover, cancel_update_pause, request_service_restart
+from gateway.run_bootstrap import _update_pause_verbs
+from gateway.run_adapters import GatewayAdapterLifecycleMixin
 from gateway.session_runtime_workers import annotate_waiting_prompts
 
 
@@ -147,6 +149,9 @@ async def test_control_socket_dispatches_cancel_update_pause_and_only_if_drainin
         assert paused.get("pausing") is True
         assert runner._restart_requested is True
 
+        repeated = await asyncio.to_thread(pause_gateway_for_update, tmp_path, timeout=3.0)
+        assert repeated and repeated.get("pausing") and not repeated.get("adopted_existing")
+
         # A1: cancel-update-pause must dispatch cleanly through GatewayControlServer (0-arg handler).
         cancelled = await asyncio.to_thread(cancel_gateway_update_pause, tmp_path, timeout=3.0)
         assert isinstance(cancelled, dict)
@@ -177,3 +182,59 @@ async def test_control_socket_dispatches_cancel_update_pause_and_only_if_drainin
         await asyncio.sleep(0)
     finally:
         server.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancel_right_as_polling_stops_reopens_input(monkeypatch):
+    monkeypatch.setattr("gateway.restart_when_idle._ingress_recovering", lambda runner: False)
+    monkeypatch.setattr("gateway.restart_when_idle._admitted_turn_keys", lambda runner: set())
+    runner = _DummyRunner(active=0)
+    runner._restart_force_event = asyncio.Event()
+    reopened = asyncio.Event()
+
+    class Adapter:
+        _active_sessions = ()
+        _pending_messages = ()
+
+        async def settle_inbound_for_restart(self):
+            cutover.cancel()
+            return True
+
+        async def resume_inbound_after_restart(self):
+            reopened.set()
+
+    runner.adapters = {"test": Adapter()}
+    cutover = asyncio.create_task(_try_idle_cutover(runner))
+    with pytest.raises(asyncio.CancelledError):
+        await cutover
+    assert reopened.is_set()
+    assert not runner._draining
+
+
+@pytest.mark.asyncio
+async def test_expired_pause_cannot_start_a_late_restart(monkeypatch):
+    runner = _DummyRunner()
+    callbacks = []
+    loop = SimpleNamespace(call_soon_threadsafe=callbacks.append)
+    pause, _ = _update_pause_verbs(runner, loop)
+    with monkeypatch.context() as m:
+        m.setattr("threading.Event.wait", lambda *args, **kw: False)
+        outcome = pause({})
+    callbacks.pop()()
+    try:
+        assert not outcome["pausing"] and not outcome["already_stopping"]
+        assert not runner._restart_requested
+    finally:
+        cancel_update_pause(runner)
+
+
+@pytest.mark.asyncio
+async def test_connect_barrier_accepts_unhashable_adapter(monkeypatch):
+    runner = _DummyRunner()
+
+    async def connect(_runner, adapter, platform, **kwargs):
+        return True
+
+    monkeypatch.setattr("gateway.run_adapters_connect.connect_adapter_with_timeout", connect)
+    assert await GatewayAdapterLifecycleMixin._connect_adapter_with_timeout(runner, SimpleNamespace(), "test")
+    assert not runner._adapters_connecting

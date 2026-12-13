@@ -16,6 +16,7 @@ from agent.session_activity import format_iteration_progress
 from contextlib import nullcontext, suppress
 from contextvars import copy_context
 from gateway.config import Platform
+from hermes_cli.runtime_provider_missing_key import NO_KEY_PLACEHOLDER
 from gateway.media_repair import repair_explicit_computer_use_media_paths
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent
@@ -208,7 +209,6 @@ def resolve_override_runtime_kwargs(provider: str, model: Optional[str], base_ur
         runtime = {}  # the profile route has no credential; the saved endpoint may still have its own
     if not pinnable:
         from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
-        from hermes_cli.runtime_provider_missing_key import NO_KEY_PLACEHOLDER
         from utils import same_base_url_origin
         resolved = str(runtime.get("base_url") or "")
         if base_url and resolved and str(provider).strip().lower() not in LLAMACPP_ALIASES \
@@ -273,8 +273,10 @@ def resolve_stored_override(override: Optional[dict], model: str):
                          type(exc).__name__)
         else:
             runtime.update(api_key=override["api_key"], credential_pool=override.get("credential_pool"))
-    elif runtime.get("api_key") and runtime.get("credential_pool") is None and not override.get("owns_credentials"):
-        runtime["credential_pool"] = _credential_pool_for_provider(override.get("provider"), override.get("model", model))
+    elif (runtime.get("api_key") and runtime["api_key"] != NO_KEY_PLACEHOLDER
+          and runtime.get("credential_pool") is None and not override.get("owns_credentials")):
+        runtime["credential_pool"] = _credential_pool_for_provider(
+            override.get("provider"), override.get("model", model), override.get("base_url"))
     return (override.get("model", model), runtime) if runtime.get("api_key") else None
 
 

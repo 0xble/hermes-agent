@@ -9,7 +9,6 @@ import pytest
 from agent.redact import (
     RedactingFormatter,
     mask_secret,
-    redact_cdp_url,
     redact_for_egress,
     redact_sensitive_text,
     redact_terminal_output,

@@ -61,6 +61,9 @@ def test_a_dash_prefixed_credential_word_in_source_or_prose_is_not_a_flag(text):
         ("./bin/-token hunter2Secret9", "hunter2Secret9"),
         ("subprocess.run(['cmd','-token','hunter2Secret9'])", "hunter2Secret9"),
         ('["--password", "hunter2Secret9"]', "hunter2Secret9"),
+        ('["--password", "two words here"]', "two words here"),
+        ('["--password", "482965"]', "482965"),
+        ('["docker", "login", "-p", "482965"]', "482965"),
         ('["docker", "login", "-u", "me", "-p", "hunter2Secret9"]', "hunter2Secret9"),
     ],
 )

@@ -16,7 +16,6 @@ import os
 import queue
 import re
 import shlex
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -386,8 +385,6 @@ def _generate_command_tts(
         raise ValueError(f"tts.providers.{provider_name}.command is not configured")
     output = Path(output_path).expanduser()
     output.parent.mkdir(parents=True, exist_ok=True)
-    if output.exists():
-        output.unlink()
     timeout = _get_command_tts_timeout(config)
     output_format = _get_command_tts_output_format(config, str(output))
     from agent.incognito_private_dir import private_temp_parent
@@ -415,8 +412,8 @@ def _generate_command_tts(
             raise RuntimeError(
                 f"TTS provider '{provider_name}' exited with code {exc.returncode}: {command_failure_detail(exc)}"
             ) from exc
-        if staged.is_file():
-            shutil.move(str(staged), str(output))
-    if not output.exists() or output.stat().st_size <= 0:
-        raise RuntimeError(f"TTS provider '{provider_name}' produced no output at {output}")
+        if staged.is_symlink() or not staged.is_file() or not staged.stat().st_size:
+            raise RuntimeError(f"TTS provider '{provider_name}' produced no output at {output}")
+        from utils.files import atomic_write_bytes
+        atomic_write_bytes(output, staged.read_bytes())
     return str(output)

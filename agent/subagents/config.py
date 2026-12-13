@@ -381,7 +381,14 @@ def _inherit_parent_endpoint(parent_agent, surface_base_url: Optional[str], surf
     for raw_url, live_key in live_candidates:
         url = _normalized_runtime_url(raw_url)
         if url and url.startswith(("http://", "https://")):
-            return url, (live_key or surface_api_key)
+            if live_key:
+                return url, live_key
+            for candidate, key in live_candidates:
+                if key and _normalized_runtime_url(candidate) == url:
+                    return url, key
+            if surface_api_key and _normalized_runtime_url(surface_base_url) != url:
+                raise ValueError("Cannot inherit a credential for a different live endpoint")
+            return url, surface_api_key
     return (surface_base_url or None), surface_api_key
 
 def _loaded_pool(key: Any):

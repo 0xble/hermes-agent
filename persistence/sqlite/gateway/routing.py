@@ -243,7 +243,8 @@ class SQLiteRoutingRepository:
                 "WHERE gateway_routing.entry_json IS NOT excluded.entry_json", write_params)
             return {row[0] for row in conn.execute(
                 wanted + "SELECT key FROM wanted WHERE NOT EXISTS ("
-                "SELECT 1 FROM gateway_routing WHERE scope = :scope AND session_key = wanted.key)", write_params)}
+                "SELECT 1 FROM gateway_routing WHERE scope = :scope AND session_key = wanted.key "
+                "AND entry_json = wanted.entry)", write_params)}
         with translated():
             result = self._store.holder()._execute_write(_do, skip_result=private)
         if held is not None:
@@ -515,13 +516,14 @@ class SQLiteRoutingRepository:
                         updated_at = excluded.updated_at"""
 
             def _do(conn):
-                if expected_session_id is not None:
+                current = None
+                if expected_session_id is not None or only_if_unbound:
                     current = conn.execute(
                         "SELECT session_id FROM telegram_dm_topic_bindings "
                         "WHERE profile_name = ? AND chat_id = ? AND thread_id = ?",
                         (profile_name, chat_id, thread_id),
                     ).fetchone()
-                    if current is None or str(current[0]) != str(expected_session_id):
+                    if expected_session_id is not None and (current is None or str(current[0]) != str(expected_session_id)):
                         return False
                 existing_session = conn.execute("""
                     SELECT profile_name, chat_id, thread_id
@@ -534,6 +536,8 @@ class SQLiteRoutingRepository:
                     if linked != (profile_name, chat_id, thread_id):
                         if not move_session or linked[0] != profile_name:  # never across profiles
                             raise TopicAlreadyLinked(session_id)
+                        if only_if_unbound and current is not None:
+                            return True  # occupied destination: the source binding stays intact
                         conn.execute("DELETE FROM telegram_dm_topic_bindings WHERE session_id = ?", (session_id,))
                 conn.execute(f"""
                     INSERT INTO telegram_dm_topic_bindings (
@@ -815,6 +819,97 @@ class SQLiteRoutingRepository:
                 (normalize_topic_profile_name(profile_name), str(chat_id), str(topic_name)),
             )
         return tuple(TopicBinding(**dict(row)) for row in rows)
+
+    @staticmethod
+    def _owner(row, reserved: bool = False) -> TopicOwner:
+        return TopicOwner(**{key: row[key] for key in TopicOwner.__dataclass_fields__ if key != "reserved"},
+                          reserved=reserved)
+
+    def reserve_topic_owner(self, *, chat_id: str, owner_key: str, topic_name: str,
+                            profile_name: str = "default") -> TopicOwner:
+        now = time.time()
+        profile_name = normalize_topic_profile_name(profile_name)
+        chat_id, owner_key, topic_name = str(chat_id), str(owner_key), str(topic_name)
+
+        def _do(conn):
+            cur = conn.execute(
+                """INSERT INTO telegram_dm_topic_owners
+                   (profile_name, chat_id, owner_key, thread_id, topic_name, status, created_at, updated_at)
+                   VALUES (?, ?, ?, NULL, ?, 'creating', ?, ?)
+                   ON CONFLICT(profile_name, chat_id, owner_key) DO NOTHING""",
+                (profile_name, chat_id, owner_key, topic_name, now, now),
+            )
+            row = conn.execute(
+                "SELECT * FROM telegram_dm_topic_owners WHERE profile_name = ? AND chat_id = ? AND owner_key = ?",
+                (profile_name, chat_id, owner_key),
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("Telegram topic owner reservation disappeared")
+            return self._owner(row, reserved=bool(cur.rowcount))
+        with translated():
+            return self._store.holder()._execute_write(_do)
+
+    def set_topic_binding_managed_mode(self, *, chat_id: str, thread_id: str, managed_mode: str,
+                                       profile_name: str = "default") -> int:
+        if managed_mode not in {"auto", "automation", "manual", "restored"}:
+            raise ValueError("invalid Telegram topic managed mode")
+        self.prepare_topic_storage()
+        params = (managed_mode, time.time(), normalize_topic_profile_name(profile_name), str(chat_id), str(thread_id))
+        with translated():
+            return int(self._store.holder()._execute_write(lambda conn: conn.execute(
+                """UPDATE telegram_dm_topic_bindings SET managed_mode = ?, updated_at = ?
+                    WHERE profile_name = ? AND chat_id = ? AND thread_id = ?""", params).rowcount, skip_result=0) or 0)
+
+    def activate_topic_owner(self, *, chat_id: str, owner_key: str, thread_id: str, topic_name: str,
+                             profile_name: str = "default") -> TopicOwner | None:
+        profile_name = normalize_topic_profile_name(profile_name)
+        duplicate = False
+        with translated():
+            try:
+                self._store.holder()._write_sql(
+                    """UPDATE telegram_dm_topic_owners
+                          SET thread_id = ?, topic_name = ?, status = 'active', updated_at = ?
+                        WHERE profile_name = ? AND chat_id = ? AND owner_key = ? AND status = 'creating'""",
+                    (str(thread_id), str(topic_name), time.time(), profile_name, str(chat_id), str(owner_key)),
+                )
+            except sqlite3.IntegrityError:
+                duplicate = True  # the owners' unique active-thread index: another owner holds the thread
+        if duplicate:
+            holder = self.get_topic_owner_for_thread(chat_id=str(chat_id), thread_id=str(thread_id),
+                                                     profile_name=profile_name)
+            canonical = holder.owner_key if holder is not None else None
+            self.set_topic_owner_state(chat_id=str(chat_id), owner_key=str(owner_key), status="conflict",
+                                       canonical_owner_key=canonical, profile_name=profile_name)
+            raise TopicOwnerConflict(str(owner_key), str(thread_id), canonical) from None
+        return self.get_topic_owner(chat_id=str(chat_id), owner_key=str(owner_key), profile_name=profile_name)
+
+    def share_topic_owner(self, *, chat_id: str, owner_key: str, canonical_owner_key: str, topic_name: str,
+                          profile_name: str = "default") -> TopicOwner | None:
+        profile_name = normalize_topic_profile_name(profile_name)
+        with translated():
+            self._store.holder()._write_sql(
+                """UPDATE telegram_dm_topic_owners
+                      SET thread_id = NULL, topic_name = ?, status = 'active',
+                          canonical_owner_key = ?, updated_at = ?
+                    WHERE profile_name = ? AND chat_id = ? AND owner_key = ?
+                      AND status IN ('creating', 'conflict', 'retired')""",
+                (str(topic_name), str(canonical_owner_key), time.time(), profile_name, str(chat_id), str(owner_key)),
+            )
+        return self.get_topic_owner(chat_id=str(chat_id), owner_key=str(owner_key), profile_name=profile_name)
+
+    def set_topic_owner_state(self, *, chat_id: str, owner_key: str, status: str,
+                              canonical_owner_key: str | None = None,
+                              profile_name: str = "default") -> TopicOwner | None:
+        if status not in {"unresolved", "retired", "conflict", "active"}:
+            raise ValueError("invalid Telegram topic owner state")
+        profile_name = normalize_topic_profile_name(profile_name)
+        with translated():
+            self._store.holder()._write_sql(
+                """UPDATE telegram_dm_topic_owners SET status = ?, canonical_owner_key = ?, updated_at = ?
+                    WHERE profile_name = ? AND chat_id = ? AND owner_key = ?""",
+                (status, canonical_owner_key, time.time(), profile_name, str(chat_id), str(owner_key)),
+            )
+        return self.get_topic_owner(chat_id=str(chat_id), owner_key=str(owner_key), profile_name=profile_name)
 
     def get_topic_owner(self, *, chat_id: str, owner_key: str, profile_name: str = "default") -> TopicOwner | None:
         with translated():

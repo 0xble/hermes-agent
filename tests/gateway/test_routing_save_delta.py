@@ -254,3 +254,19 @@ def test_delayed_full_save_does_not_regress_a_newer_fast_save(tmp_path, monkeypa
         assert json.loads(_rows(store)[key])["last_prompt_tokens"] == 3
     finally:
         store.close_all_db_handles()
+
+
+def test_retired_replacement_is_reported_even_if_key_exists(tmp_path, monkeypatch):
+    store, entries = _make_store(tmp_path, monkeypatch, count=1)
+    try:
+        store._save_entries()
+        key = entries[0].session_key
+        before = _rows(store)[key]
+        _sqlite_holder(store)._write_sql("INSERT INTO state_meta (key, value) VALUES (?, ?)",
+                                         (RETIRED_PREFIX + "retired-session", "{}"))
+        proposed = json.dumps({**json.loads(before), "session_id": "retired-session"})
+        rejected = _routing(store).apply_routing_delta({key: proposed}, [], routing_scope=store._routing_scope())
+        assert rejected == {key}
+        assert _rows(store)[key] == before
+    finally:
+        store.close_all_db_handles()

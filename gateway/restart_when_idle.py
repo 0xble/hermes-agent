@@ -161,10 +161,17 @@ def _adapter_dispatch_busy(adapters, admitted: set) -> bool:
                for key in (*adapter._active_sessions, *adapter._pending_messages))
 
 
-async def _settle_unless_forced(runner, profile, adapter) -> bool:
+async def _settle_unless_forced(runner, profile, adapter, settled) -> bool:
     """One adapter's settle, raced against a force: a force cancels the settle (the adapter undoes its
     own poll stop) and returns False, so the restart loop proceeds to the forced stop at once."""
-    settle = asyncio.ensure_future(_run_in_adapter_scope(runner, profile, adapter.settle_inbound_for_restart))
+    async def stop_polling():
+        if not await _run_in_adapter_scope(runner, profile, adapter.settle_inbound_for_restart):
+            return False
+        # Register the undo before notifying the waiter. It may already be cancelled.
+        settled.append((profile, adapter))
+        return True
+
+    settle = asyncio.ensure_future(stop_polling())
     forced = asyncio.ensure_future(runner._restart_force_event.wait())
     try:
         await asyncio.wait({settle, forced}, return_when=asyncio.FIRST_COMPLETED)
@@ -185,9 +192,8 @@ async def _try_idle_cutover(runner) -> bool:
     committed = False
     try:
         for profile, adapter in adapters:
-            if not await _settle_unless_forced(runner, profile, adapter):
+            if not await _settle_unless_forced(runner, profile, adapter, settled):
                 return False
-            settled.append((profile, adapter))
         # A reconnect may have replaced an adapter while the barrier awaited. And an update
         # flushed by the barrier can have started a reply, even before the runner counts it.
         # The fresh verdict reads every adapter's buffers, not only the settled ones.
@@ -254,6 +260,8 @@ def request_restart(runner, *, detached: bool, via_service: bool) -> bool:
     """Schedule the restart-when-idle task (idempotent). Admission stays open until ``stop()``."""
     if getattr(runner, "_client_owned", False) or runner._restart_task_started:
         return False
+    runner.__dict__.pop("_adopted_restart_plan", None)
+    runner.__dict__.pop("_update_pause_owned", None)
     runner._restart_requested = True
     runner._restart_detached = detached
     runner._restart_via_service = via_service
@@ -338,12 +346,14 @@ def request_service_restart(runner) -> bool:
     hears ``pausing`` instead of stopping a gateway that is still doing work. False only once the
     stop has begun (``_run_restart`` closes admission in the tick it reads the plan)."""
     if _request_from_host(runner, detached=False, via_service=True):
-        runner.__dict__.pop("_adopted_restart_plan", None)
+        runner._update_pause_owned = True
         return True
     if getattr(runner, "_stop_task", None) is not None or getattr(runner, "_draining", False):
         return False
     if not getattr(runner, "_restart_requested", False):
         return False
+    if getattr(runner, "_update_pause_owned", False):
+        return True
     # Preserve the prior restart's relaunch plan so cancelling an update pause restores it intact.
     runner.__dict__.setdefault(
         "_adopted_restart_plan",
@@ -391,6 +401,7 @@ def cancel_update_pause(runner) -> dict[str, bool]:
     task = getattr(runner, "_restart_task", None)
     if task is not None and not task.done():
         task.cancel()
+    runner.__dict__.pop("_update_pause_owned", None)
     runner._restart_task = None
     runner._restart_task_started = False
     runner._restart_requested = False

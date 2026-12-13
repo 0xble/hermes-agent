@@ -101,8 +101,16 @@ def _acquire_lock_on_fh(fh: Any) -> bool:
 def _try_acquire_mcp_discovery_lock() -> Any:
     try:
         lock_path = str(get_hermes_home() / ".mcp-discovery.lock")
-        fh = open(lock_path, "w", encoding="utf-8")
-    except Exception:  # health: allow BLE001 -- an unopenable lock file degrades to the unlocked path
+    except Exception:  # health: allow BLE001 -- a missing profile degrades to the unlocked path
+        return _models._LOCK_UNAVAILABLE
+    return _try_acquire_path_lock(lock_path)
+
+
+def _try_acquire_path_lock(lock_path) -> Any:
+    """Nonblocking lock shared by profile discovery and per-server worker warmup."""
+    try:
+        fh = open(lock_path, "a", encoding="utf-8")
+    except OSError:
         return _models._LOCK_UNAVAILABLE
     try:
         acquired = _acquire_lock_on_fh(fh)

@@ -341,9 +341,13 @@ def reinstall_primary_runtime(
     if live_pick != getattr(agent, "reasoning_config", None):
         live_pick = None
     reinstall_runtime_snapshot(agent, rt)
-    _rebind_primary_credential_pool(
-        agent, primary_provider, primary_model, matches_primary, load_primary_pool, prefetched_pool, prefetched
-    )
+    if rt.get("explicit_route_entry"):
+        # A fallback pool cannot select a replacement for a caller-owned primary key.
+        agent._credential_pool = agent._credential_pool_entry_id = None
+    else:
+        _rebind_primary_credential_pool(
+            agent, primary_provider, primary_model, matches_primary, load_primary_pool, prefetched_pool, prefetched
+        )
     # Older snapshots have no reasoning_config; an explicit None is a saved default.
     if "reasoning_config" in rt:
         saved_reasoning = rt["reasoning_config"]
@@ -363,7 +367,6 @@ def reinstall_primary_runtime(
     agent._pre_fallback_reasoning_override = None
     from agent.route_verdicts import restore_primary_route_verdicts
     restore_primary_route_verdicts(agent, rt)
-    agent._explicit_route_api_key = agent._explicit_route_entry = None
     agent._fallback_activated = False
     agent._active_fallback_entry = None
     agent._fallback_stay_started_at = None

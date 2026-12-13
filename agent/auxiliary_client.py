@@ -125,10 +125,10 @@ def aux_probe_mode():
         _aux_probe_state.active = prev
 
 
-from agent.credential_pool import load_pool
+from agent.credential_pool import credential_pool_entry_serves_endpoint, load_pool
 from agent.credential_pool_model_cooldowns import pool_failure_reason
 from agent.auxiliary_wire import record_route_info
-from agent.credential_pool_plugin import external_process_client_credentials, main_pool_row
+from agent.credential_pool_plugin import external_process_client_credentials, main_pool_row, pool_runtime_api_key as _pool_runtime_api_key
 from agent.custom_entry_pool import builtin_pool_address, custom_header_name, entry_scoped_pool, pool_for_aux_provider, runtime_header_name
 from agent.message_metadata import data_use_requirement, without_data_use
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, get_model_context_length
@@ -941,12 +941,6 @@ def _peek_pool_entry(provider: str, pool: Any = None, model: Optional[str] = Non
     except Exception as exc:
         logger.debug("Auxiliary client: could not peek pool entry for %s: %s", provider, exc)
     return None
-
-
-def _pool_runtime_api_key(entry: Any) -> str:
-    # runtime_api_key handles provider-specific fallback (e.g. agent_key for nous); None entry → "".
-    key = getattr(entry, "runtime_api_key", None) or getattr(entry, "access_token", "")
-    return str(key or "").strip()
 
 
 def _pool_runtime_base_url(entry: Any, fallback: str = "") -> str:
@@ -2944,8 +2938,10 @@ def _try_anthropic(explicit_api_key: Optional[str | Callable[[], str]] = None,
     from hermes_cli.runtime_provider import anthropic_foundry_key  # Foundry: never the OAuth token (#154242)
     if explicit_api_key or base_url_host_matches(base_url, "azure.com"):
         token = explicit_api_key or anthropic_foundry_key(model_cfg, base_url, requested_model or model)
-    else:  # the selected row, else the legacy resolver; a caller-named model gates a benched token
-        token = _pool_runtime_api_key(entry) if entry is not None else resolve_anthropic_token(model=_normalize_resolved_model(requested_model, "anthropic"))
+    else:
+        # Automatic discovery also makes a real request. Apply the selected model's cooldown.
+        target = _normalize_resolved_model(requested_model or model, "anthropic")
+        token = _pool_runtime_api_key(entry) if entry is not None else resolve_anthropic_token(model=target)
     if not token:
         return None, None
     from agent.anthropic_credentials import _is_oauth_token
@@ -6050,9 +6046,11 @@ def _get_cached_client(
         from hermes_cli.runtime_provider import choose_pool_key
         _pool = pool_for_aux_provider(provider, _normalize_aux_provider(provider), lambda k: _load_pool_with_credentials(k, " (peek)"), base_url)
         with contextlib.suppress(Exception):  # an unreadable pool leaves the resolver's own key, as before
-            if (_row := main_pool_row(provider, runtime, _pool)) is not None:  # the main turn's row, as the cache key
+            _row = main_pool_row(provider, runtime, _pool)
+            if _row is not None and credential_pool_entry_serves_endpoint(_row, base_url):
                 effective_api_key = _pool_runtime_api_key(_row) or api_key
-            elif (_pk := choose_pool_key(_pool, provider, model=_normalize_resolved_model(model, provider) if model else None, mode="peek")):
+            elif (_pk := choose_pool_key(_pool, provider, model=_normalize_resolved_model(model, provider),
+                                         endpoint_url=base_url or None, mode="peek")):
                 effective_api_key = _pk.api_key.strip() or api_key
     client, default_model = resolve_provider_client(
         provider, model, async_mode, explicit_base_url=base_url, explicit_api_key=effective_api_key,

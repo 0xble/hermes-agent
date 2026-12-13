@@ -402,7 +402,7 @@ def room_profiles(two_profiles, monkeypatch):
     return two_profiles
 
 
-def test_routed_child_in_a_room_turn_is_gated_by_its_own_stricter_approval_mode(two_profiles, monkeypatch):
+def test_routed_child_in_a_room_turn_is_gated_by_its_own_stricter_approval_mode(room_profiles, monkeypatch):
     """A Group Chat member turn (room policy ``smart``) delegating to ``coder`` (``approvals.mode: manual``):
     the child's dangerous command is gated at ``manual`` inside its profile scope, while the member's own
     turn keeps the room's ``smart``."""

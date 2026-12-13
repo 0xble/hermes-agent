@@ -1024,6 +1024,13 @@ class TestSessionLink:
         assert _session_link("s_oldest", "work") == "@session:work/s_oldest"
 
 
+    def test_positional_platform_uses_non_desktop_links(self, db):
+        _seed_modpack_sessions(db)
+        result = json.loads(session_search("modpack", None, 5, raw_holder(db), None, None, None, 5, None,
+                                           None, "adaptive", None, None, None, "telegram"))
+        assert result["success"] and result["results"]
+        assert all("link" not in row for row in result["results"])
+
     def test_non_desktop_results_keep_titles_without_internal_links(self, db, persistence):
         _seed_modpack_sessions(db)
         for args in ({"query": "modpack"}, {}, {"session_id": "s_oldest"}):

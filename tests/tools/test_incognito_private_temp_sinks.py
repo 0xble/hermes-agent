@@ -15,8 +15,8 @@ import pytest
 import gateway.platforms.base as platform_base
 import plugins.platforms.telegram.telegram_media_flood as media_flood
 import terminal_backends.file_sync as file_sync
-import tools.transcription_audio as transcription_audio
-import tools.transcription_chunking as transcription_chunking
+import speech.transcription.audio as transcription_audio
+import speech.transcription.chunking as transcription_chunking
 from agent import incognito_private_dir as private_dirs
 from agent.incognito import incognito_scope, register_session
 from hermes_constants import get_hermes_dir
@@ -221,13 +221,33 @@ def test_oversized_stt_public_control(interval, fake_split, tmp_path):
 
 # --- Remote sandbox file sync --------------------------------------------------------
 
+def test_private_collector_masks_split_values_without_spilling(interval, monkeypatch):
+    from terminal_backends import environment_output
+    monkeypatch.setattr("agent.redaction.exact_stream._values", lambda *_: (("synthetic-mask-value",), ()))
+    with incognito_scope(True, PRIVATE):
+        collector = environment_output._new_output_collector(None, True)
+        collector.append("hello synthetic-mask-")
+        collector.append("value world")
+        output = collector.render()
+    assert "hello" in output and "world" in output and "synthetic-mask-value" not in output
+    assert collector.close_spill() is None
+
+
+def test_private_large_result_never_persists_remotely(interval, monkeypatch):
+    from tools import results
+    monkeypatch.setattr(results, "_persist_hosted", lambda *_: pytest.fail("private result reached remote storage"))
+    with incognito_scope(True, PRIVATE):
+        output = results.maybe_persist_tool_result("x" * 10000, "example", "call", env=object(), threshold=10)
+    assert len(output) < 10000
+
+
 def test_private_turn_sync_omits_interval_cache_files(interval):
     with incognito_scope(True, PRIVATE):
         private_cache = get_hermes_dir("cache/documents", "document_cache")
         assert _under(private_cache, interval)
         private_cache.mkdir(parents=True, exist_ok=True)
         (private_cache / "secret.pdf").write_bytes(b"private")
-        hosts = [host for host, _remote in file_sync.iter_sync_files()]
+        hosts = [entry.host_path for entry in file_sync.iter_sync_files()]
     assert not any(_under(host, interval) for host in hosts)
 
 
@@ -243,14 +263,16 @@ def test_sync_omits_interval_paths_from_any_producer(interval, monkeypatch, tmp_
         path.write_text(path.name, encoding="utf-8")
     monkeypatch.setattr(credential_files, "get_credential_file_mounts", lambda: [])
     monkeypatch.setattr(credential_files, "iter_skills_files", lambda **_kwargs: [
-        {"host_path": str(public_file), "container_path": "/root/.hermes/ordinary.txt"},
+        {"host_path": str(public_file), "container_path": "/root/.hermes/ordinary.txt", "skill_path": "skill/ordinary.txt"},
     ])
     monkeypatch.setattr(credential_files, "iter_cache_files", lambda **_kwargs: [
         {"host_path": str(private_file), "container_path": "/root/.hermes/cache/secret.bin"},
         {"host_path": str(lookalike), "container_path": "/root/.hermes/cache/lookalike.txt"},
     ])
 
-    hosts = {Path(host) for host, _remote in file_sync.iter_sync_files()}
+    entries = file_sync.iter_sync_files()
+    assert [entry.skill_path for entry in entries] == ["skill/ordinary.txt", None]
+    hosts = {Path(entry.host_path) for entry in entries}
     assert hosts == {public_file, lookalike}
 
 
@@ -278,4 +300,4 @@ def test_public_sync_keeps_ordinary_cache_files(interval):
         public_file = public_cache / "public.pdf"
         public_file.write_bytes(b"public")
         files = file_sync.iter_sync_files()
-    assert (str(public_file), "/root/.hermes/cache/documents/public.pdf") in files
+    assert file_sync.SyncEntry(str(public_file), "/root/.hermes/cache/documents/public.pdf") in files

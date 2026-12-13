@@ -175,11 +175,15 @@ def _continuable(conn, unit_id: str, recovered: dict[str, Any]) -> list[str]:
             "json_extract(record_json, '$.unit_id'), json_extract(record_json, '$.delegation_id'))=?", (unit_id,)):
         if sid not in recovered:
             rows[sid] = (created, expires)
-    for sid, (_record, (document, columns)) in recovered.items():
+    for sid, (record, (document, columns)) in recovered.items():
         unit = document.get("unit_id") if document.get("unit_id") is not None else document.get("delegation_id")
         if columns["state"] == "resumable" and unit == unit_id:
-            got = conn.execute("SELECT created_at FROM resumable_subagents WHERE subagent_id=?", (sid,)).fetchone()
-            rows[sid] = (got[0] if got is not None else now, columns["expires_at"])
+            # Match recover_subagents under this same write lock. The plan predates it.
+            got = conn.execute("SELECT created_at FROM resumable_subagents WHERE subagent_id=? "
+                               "AND state IN ('running','claimed') AND owner_pid IS ? AND owner_started_at IS ?",
+                               (sid, record.get("owner_pid"), record.get("owner_started_at"))).fetchone()
+            if got is not None:
+                rows[sid] = (got[0], columns["expires_at"])
     live = [(created, sid) for sid, (created, expires) in rows.items() if expires is None or expires > now]
     return [sid for _created, sid in sorted(live)]
 

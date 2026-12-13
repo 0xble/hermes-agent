@@ -209,12 +209,14 @@ def replacement_binding(principal_id: str, session_id: str, request_id: str) -> 
                                                       payload={'principal': principal_id, 'request': request_id})
 
 
-def retire_replaced_input(conn, admission_id: str, binding: str) -> None:
+def retire_replaced_input(conn, admission_id: str, session_id: str, binding: str) -> None:
     """Inside the replacement's own admission write: the replaced row, still queued, is cancelled
     in the same transaction that admits its successor at the FIFO tail, which is bound to it."""
     row = _admission(conn, admission_id)
     if row['status'] != 'queued':
         raise AuthorityRefusal('admission_started')
+    if row['target_session_id'] != session_id:
+        raise AuthorityRefusal('admission_conflict')
     conn.execute(_CANCEL_QUEUED, (admission_id,))
     conn.execute('INSERT OR REPLACE INTO state_meta(key,value) VALUES(?,?)', (binding, json.dumps(admission_id)))
 

@@ -51,7 +51,7 @@ def _parent():
 
 
 def _task_props():
-    from agent.subagents.spawn import _build_dynamic_schema_overrides
+    from tools.delegate_task_tool import _build_dynamic_schema_overrides
     return _build_dynamic_schema_overrides()["parameters"]["properties"]["tasks"]["items"]["properties"]
 
 
@@ -240,3 +240,15 @@ def test_real_spawn_hands_the_child_the_alias_model_and_effort(cfg):
     assert out == {"ok": True}
     assert built[0]["model"] == "claude-fable-5-2" and built[0]["provider"] == "custom:claude-proxy"
     assert built[0]["reasoning_config"] == {"enabled": True, "effort": "low"}
+
+
+def test_recovery_rebuilds_explicit_alias_and_reasoning(cfg, monkeypatch):
+    from agent.subagents.continuation import _durable_spec
+    monkeypatch.setattr("agent.subagents.config._load_config", lambda: {})
+    task = {"goal": "probe", "model": "astra", "reasoning_effort": "low"}
+    (initial,), err = routes.resolve_task_routes([task], {}, _parent())
+    assert err is None and initial.error is None
+    spec, err = _durable_spec("child", {"session_id": "s", "route_request": initial.request}, _parent())
+    assert err is None
+    assert spec["route"].creds == initial.creds
+    assert spec["route"].reasoning_effort == initial.reasoning_effort

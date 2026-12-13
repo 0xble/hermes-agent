@@ -10,7 +10,16 @@ from unittest.mock import Mock
 
 import pytest
 
-from terminal_backends.process_registry import ProcessRegistry
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+
+
+def test_hosted_cut_does_not_write_local_receipt(tmp_path, monkeypatch):
+    from terminal_backends import process_registry_results as receipts
+
+    monkeypatch.setattr(receipts, "get_hermes_home", lambda: tmp_path)
+    session = ProcessSession(id="proc_hosted_cut", command="echo example", sandbox_key="hosted")
+    assert not receipts.save_cut_pending_result(session, "gateway_shutdown")
+    assert not (tmp_path / "logs" / "process-results").exists()
 
 
 @pytest.mark.platforms("posix")
@@ -43,7 +52,7 @@ def test_unrecorded_checkpoint_preserves_pid_and_scope_safety(tmp_path, monkeypa
     successor = ProcessRegistry()
     monkeypatch.setattr(successor, "_detached_host_fate", lambda *args: fate)
     stop_scope = Mock(return_value=scope_ok)
-    monkeypatch.setattr("terminal_backends.process_registry._stop_systemd_unit", stop_scope)
+    monkeypatch.setattr("terminal_backends.process_registry_checkpoint._stop_systemd_unit", stop_scope)
     recovered = successor.recover_from_checkpoint()
     expected_stops = int(kind != "survivor" and fate == "gone")
     assert stop_scope.call_count == expected_stops

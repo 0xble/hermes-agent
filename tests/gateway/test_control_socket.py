@@ -12,6 +12,7 @@ import pytest
 
 from gateway.control_socket import (
     CONTROL_PROTOCOL_VERSION,
+    _home_hash,
     GatewayControlServer,
     identify_gateway,
     query_gateway_control,
@@ -806,3 +807,23 @@ def test_query_windows_pipe_with_status_classifies_absent_vs_timeout(home: Path,
     raw = b'{"ok":true,"result":{"pid":1}}\n'
     monkeypatch.setattr("gateway.runtime_bootstrap_windows.query_runtime_control", lambda *_a: raw)
     assert control_socket._query_windows_pipe_with_status(home, b"{}\n", 0.5) == (raw, True)
+
+
+def test_standby_unprivate_socket_never_resolves_the_active_slot(short_sock_dir):
+    home = short_sock_dir / "slots"
+    home.mkdir(mode=0o700)
+    direct = home / "gateway.b.sock"
+    fallback = short_sock_dir / f"hermes-gw-{_home_hash(home)}.b.sock"
+    with socket.socket(socket.AF_UNIX) as active, socket.socket(socket.AF_UNIX) as stale, socket.socket(socket.AF_UNIX) as live:
+        active.bind(str(home / "gateway.sock"))
+        (home / "gateway.sock").chmod(0o600)
+        stale.bind(str(direct))
+        direct.chmod(0o666)
+        live.bind(str(fallback))
+        fallback.chmod(0o600)
+        pointer = home / "gateway.b.sock.path"
+        pointer.write_text(str(fallback), encoding="utf-8")
+        pointer.chmod(0o600)
+        assert resolve_client_socket_path(home, "b") == fallback
+        pointer.write_text(str(home / "gateway.sock"), encoding="utf-8")
+        assert resolve_client_socket_path(home, "b") == direct

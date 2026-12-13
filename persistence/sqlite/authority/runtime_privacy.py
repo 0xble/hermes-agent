@@ -323,4 +323,6 @@ def enter_privacy(holder, session_id, publish):
                         "AND status IN ('queued','started','unknown') LIMIT 1",
                         (json.dumps(sorted(targets)),)).fetchone():
             _refuse('session_busy')
-        return publish(live_conversation_on(holder, conn, _compression_tip_on(holder, conn, session_id)))
+        from ._local import local_physical_target
+        target = local_physical_target(conn, session_id)
+        return publish(live_conversation_on(holder, conn, _compression_tip_on(holder, conn, target)))

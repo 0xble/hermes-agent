@@ -480,7 +480,10 @@ def resolve_task_routes(task_list: list[dict[str, Any]], config: Mapping[str, An
                 route = _route_one(provider, declared, i, task, config)
             _check_backend_effort(i, route, config)
             resolved = _route_to_task_route(route, parent_agent, cache, config, backend)
-            request = {name: task[name] for name in declared if task.get(name) is not None}
+            # Rebuild the caller's explicit model and effort after restart, even
+            # when the alias bypassed the backend and it declared no parameters.
+            fields = ("model",) if backend == ALIAS_BACKEND else tuple(declared)
+            request = {name: task[name] for name in (*fields, "reasoning_effort") if task.get(name) is not None}
             routing_cfg = dict(resolved.routing_cfg)
             if route.get("label") != "inherit" and (route.get("model") or route.get("profile")):
                 routing_cfg["_model_pinned"] = True

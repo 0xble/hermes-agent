@@ -1454,12 +1454,12 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         # Single-use refresh tokens: sync -> POST -> write-back must be atomic across Hermes processes, or two
         # processes adopt the same on-disk token, both POST it, and the loser gets ``refresh_token_reused`` /
         # ``invalid_grant`` (for Anthropic sources other than claude_code there was no recovery path at all).
-        # Serialize through the shared cross-process auth-store flock, then re-sync: a changed stored row is adopted
-        # on the rules below; an unchanged one lets a late 401 take the bearer a sibling already rotated in memory.
+        # Re-sync under the shared auth-store lock to adopt a sibling's rotation after a late 401.
         with self._refresh_locked(self._single_use_refresh_lock_timeout()):
             if self.provider == "openai-codex":
                 synced = self._sync_entry_from_pool_store(self._sync_entry_from_auth_store(entry))
-                if synced is not entry and not force and not self._entry_needs_refresh(synced):
+                if (failed_key and self._replaces_failed_key(synced, failed_key)) or (
+                        synced is not entry and not force and not self._entry_needs_refresh(synced)):
                     return synced
                 return self._refresh_entry_impl(synced, force=force) if allow_post else None
             synced = self._sync_entry_from_pool_store(entry)

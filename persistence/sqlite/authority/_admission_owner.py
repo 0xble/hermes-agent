@@ -56,7 +56,8 @@ def authorize_admission(holder, conn, *, epoch, principal_id, session_id, reques
                                        (principal_id, request_id)).fetchone() is not None:
         raise AuthorityRefusal('duplicate')
     if replaces is not None:
-        retire_replaced_input(conn, replaces.admission_id, replacement_binding(principal_id, session_id, request_id))
+        retire_replaced_input(conn, replaces.admission_id, session_id,
+                              replacement_binding(principal_id, session_id, request_id))
     if supersedes is not None:
         _replace_queued(conn, supersedes, session_id)
     if api_target is not None:

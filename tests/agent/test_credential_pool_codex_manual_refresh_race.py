@@ -28,7 +28,8 @@ def _jwt(expires_in: float) -> str:
     return f"{part({'alg': 'none'})}.{part(claims)}.sig"
 
 
-def test_second_pool_instance_adopts_the_peer_rotation_instead_of_replaying(tmp_path, monkeypatch):
+@pytest.mark.parametrize("late_failure", [False, True])
+def test_second_pool_instance_adopts_the_peer_rotation_instead_of_replaying(tmp_path, monkeypatch, late_failure):
     home = tmp_path / "hermes"
     home.mkdir()
     (home / "auth.json").write_text(json.dumps({"version": 1, "credential_pool": {"openai-codex": [
@@ -49,7 +50,11 @@ def test_second_pool_instance_adopts_the_peer_rotation_instead_of_replaying(tmp_
     first, second = load_pool("openai-codex"), load_pool("openai-codex")  # both hold RT-0 in memory
 
     assert first.select().refresh_token == "RT-0-next"
-    adopted = second.select()
+    if late_failure:
+        failed_key = second.entries()[0].access_token
+        adopted = second.try_refresh_matching(api_key_hint=failed_key, credential_id="m", allow_post=False)
+    else:
+        adopted = second.select()
 
     assert posted == ["RT-0"]
     assert adopted is not None and adopted.refresh_token == "RT-0-next"

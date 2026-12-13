@@ -606,7 +606,7 @@ class SQLiteSessionMaintenance(SessionPortability):
                     f"SELECT id FROM sessions WHERE {_GHOST_PREDICATE}", (cutoff,)
                 ).fetchall()]
                 parents = _continuation_parents(rconn, candidate_ids)
-                conversations = _local_conversations(rconn)[0] if candidate_ids else {}
+                conversations = _local_conversations(rconn, candidate_ids)[0] if candidate_ids else {}
             try:
                 for batch in _group_lineage_batches(candidate_ids, conversations, parents=parents):
                     def _do_batch(conn, _batch=batch):
@@ -660,7 +660,7 @@ class SQLiteSessionMaintenance(SessionPortability):
                     f"SELECT id FROM sessions WHERE {stale_predicate}", stale_params
                 ).fetchall()]
                 parents = _continuation_parents(rconn, candidate_ids)
-                conversations = _local_conversations(rconn)[0] if candidate_ids else {}
+                conversations = _local_conversations(rconn, candidate_ids)[0] if candidate_ids else {}
             try:
                 for batch in _group_lineage_batches(candidate_ids, conversations, parents=parents):
                     def _do_batch(conn, _batch=batch):

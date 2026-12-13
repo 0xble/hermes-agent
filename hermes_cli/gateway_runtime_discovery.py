@@ -14,6 +14,8 @@ import sys
 from typing import Literal
 import time
 
+from gateway.gateway_slot import SLOT_ACTIVE, slot_filename
+
 
 class DiscoveryError(ValueError):
     def __init__(self, reason: str, detail: str | None = None, fix: str | None = None):
@@ -167,11 +169,11 @@ def connect_private(home: Path, timeout: float) -> socket.socket:
         raise
 
 
-def resolve_private_socket_path(home: Path) -> Path:
+def resolve_private_socket_path(home: Path, slot: str = SLOT_ACTIVE) -> Path:
     """Validated control socket for ``home``; direct socket or validated pointer fallback."""
     home = Path(home).expanduser().resolve()
     _private_node(home, kind="directory", home=True)
-    direct = home / "gateway.sock"
+    direct = home / slot_filename("gateway.sock", slot)
     if os.path.lexists(direct):
         try:
             _private_node(direct, kind="socket")
@@ -181,15 +183,15 @@ def resolve_private_socket_path(home: Path) -> Path:
             # A mount can leave an owned, unprivate inode that cannot be removed.
             # Only the fully validated private pointer may replace that path.
             try:
-                return _pointer_socket_path(home)
+                return _pointer_socket_path(home, slot)
             except (OSError, ValueError):
                 raise exc from None
         return direct
-    return _pointer_socket_path(home)
+    return _pointer_socket_path(home, slot)
 
 
-def _pointer_socket_path(home: Path) -> Path:
-    pointer = home / "gateway.sock.path"
+def _pointer_socket_path(home: Path, slot: str) -> Path:
+    pointer = home / slot_filename("gateway.sock.path", slot)
     # Reject non-regular metadata before a FIFO can wait for a writer.
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK  # windows-footgun: ok — POSIX socket discovery only
     with os.fdopen(os.open(pointer, flags), "rb") as stream:  # windows-footgun: ok — binary POSIX descriptor
@@ -209,10 +211,9 @@ def _pointer_socket_path(home: Path) -> Path:
     # process-local temporary-root preference. The flat filename is the normal
     # slot-aware fallback; the nested shape is the squat-proof escape path.
     home_hash = _home_hash(home)
-    nested_names = {f"hermes-gw-{home_hash}"}
-    flat_names = {f"hermes-gw-{home_hash}.sock"}
-    nested_fallback = target.name == "control.sock" and target.parent.name in nested_names
-    flat_fallback = target.name in flat_names
+    nested_fallback = (slot == SLOT_ACTIVE and target.name == "control.sock"
+                       and target.parent.name == f"hermes-gw-{home_hash}")
+    flat_fallback = target.name == slot_filename(f"hermes-gw-{home_hash}.sock", slot)
     if not (nested_fallback or flat_fallback):
         raise DiscoveryError("invalid_control_pointer")
     _private_node(target.parent, kind="directory")

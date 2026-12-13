@@ -169,7 +169,7 @@ _STALL_GRACE_SECONDS = 120.0
 # capacity slot or relying on another completion to wake admission.
 _ADMITTED_RECOVERY_SECONDS = 2.0
 
-_monitor_lock = threading.Lock()
+# The records RLock also protects monitor creation and retirement. Dispatch already holds it.
 _monitor_thread: Optional[threading.Thread] = None
 _monitor_stop = threading.Event()
 
@@ -408,7 +408,8 @@ def _dispatch(**kwargs) -> dict[str, Any]:
 
     with retirement.work() as admitted:
         if not admitted:
-            return {"status": "rejected", "accepted": False, "error": "backend is retiring; reconnect to continue"}
+            return {"status": "rejected", "accepted": False, "no_inline_fallback": True,
+                    "exit_reason": "retiring", "error": "backend is retiring; reconnect to continue"}
         return _dispatch_admitted(**kwargs)
 
 
@@ -853,6 +854,7 @@ def _dispatch_admitted(
     with _records_lock:
         if any(selector in _refused_by for selector in session_selectors):
             return {"status": "rejected", "accepted": False,
+                    "no_inline_fallback": True, "exit_reason": "session_closed",
                     "error": "This session was closed (exit or /new): no new background work."}
         existing = _records.get(delegation_id)
         if existing is not None:
@@ -1382,7 +1384,7 @@ def _ensure_stale_monitor() -> None:
     every dispatch; it exits when no monitorable records remain and is restarted
     by the next dispatch with a ``progress_fn``."""
     global _monitor_thread
-    with _monitor_lock:
+    with _records_lock:
         if _monitor_thread is not None and _monitor_thread.is_alive():
             return
         _monitor_stop.clear()
@@ -1572,15 +1574,14 @@ def _stale_monitor_loop() -> None:
             # waits for this lock until _monitor_thread is cleared and starts a
             # replacement.  This closes the lost-wakeup window where a queued
             # record could otherwise remain unadmitted forever.
-            with _monitor_lock:
-                with _records_lock:
-                    still_monitorable = any(
-                        r.get("status") == "queued"
-                        or (r.get("status") == "running" and not r.get("_started"))
-                        or (r.get("status") == "running" and r.get("progress_fn") is not None)
-                        or r.get("status") == "stalling"
-                        for r in _records.values()
-                    )
+            with _records_lock:
+                still_monitorable = any(
+                    r.get("status") == "queued"
+                    or (r.get("status") == "running" and not r.get("_started"))
+                    or (r.get("status") == "running" and r.get("progress_fn") is not None)
+                    or r.get("status") == "stalling"
+                    for r in _records.values()
+                )
                 if not still_monitorable:
                     global _monitor_thread
                     _monitor_thread = None
@@ -1856,7 +1857,7 @@ def _reset_for_tests() -> None:
         _executor = None
         _executor_max_workers = 0
     _monitor_stop.set()
-    with _monitor_lock:
+    with _records_lock:
         thread, _monitor_thread = _monitor_thread, None
     if thread is not None and thread.is_alive():
         thread.join(timeout=2)

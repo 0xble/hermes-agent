@@ -596,7 +596,7 @@ class TestTerminalToolGatewayLifecycleGuard:
         def explode_if_tokenized(*args, **kwargs):
             raise AssertionError("over-budget root reached shlex")
 
-        monkeypatch.setattr(lifecycle_guard.shlex, "shlex", explode_if_tokenized)
+        monkeypatch.setattr("cron.lifecycle.shell.shlex.shlex", explode_if_tokenized)
 
         result = json.loads(tt.terminal_tool(command="x" * 9))
 

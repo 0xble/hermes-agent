@@ -122,6 +122,8 @@ class AdmitMixin:
             replaced = rows.admission(authority, replaces.admission_id)
             if replaced["status"] != "queued":
                 raise AuthorityRefusal("admission_started")
+            if replaced["target_session_id"] != session_id:
+                raise AuthorityRefusal("admission_conflict")
             replaced.update(status="terminal", outcome="cancelled")
             authority["meta"][_replacement_binding(principal_id, session_id, request_id)] = json.dumps(replaces.admission_id)
         if supersedes is not None:

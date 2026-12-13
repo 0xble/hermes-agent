@@ -357,7 +357,7 @@ def _notify_memory_manager(results, task_list, child_by_index, parent_agent) -> 
             task_index = entry.get("task_index", -1)
             in_range = isinstance(task_index, int) and 0 <= task_index < len(task_list)
             memory.on_delegation(
-                task=task_list[task_index]["goal"] if in_range else "",
+                task=redact_child_text(task_list[task_index]["goal"], force=True) if in_range else "",
                 result=redact_child_text(entry.get("summary", "") or "", force=True),  # memory providers persist
                 child_session_id=getattr(child_by_index.get(task_index), "session_id", ""),
             )

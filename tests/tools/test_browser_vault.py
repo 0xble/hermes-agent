@@ -283,15 +283,14 @@ class TestClassifier:
         # unmasking moved to build_fill_verify_js: the fill cannot know what the page kept
         assert "removeAttribute(" not in js
 
-    def test_build_fill_js_carries_the_value_in_the_input_event(self):
-        # A framework-controlled input (React/Vue/MUI) reverts a value written without an `input`
-        # event that carries `data`: React reads `event.data` and treats an event without it as
-        # irrelevant. Without this the field reads filled in the DOM and empty to the page.
+    @pytest.mark.parametrize("token", ["username", "current-password", "cc-number", "one-time-code"])
+    def test_build_fill_js_keeps_input_events_for_controlled_fields(self, token):
         js = build_fill_js(
-            [{"index": 0, "token": "current-password", "value": "x"}],
+            [{"index": 0, "token": token, "value": "x"}],
             expected_origin="https://example.com",
         )
-        assert 'new InputEvent("input", { bubbles: true, composed: true, data: f.value, inputType: "insertText" })' in js
+        assert 'new InputEvent("input", { bubbles: true, composed: true, data, inputType: "insertText" })' in js
+        assert '["username", "email", "tel"].includes(f.token) ? f.value : null' in js
 
     # The read-back and focus scripts are executed against a synthetic DOM in
     # tests/agent/test_vault_fill_scripts.py.

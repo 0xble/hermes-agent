@@ -374,6 +374,7 @@ class GatewayAgentCacheMixin:
     def _apply_model_override(override: Optional[dict], model: str, runtime_kwargs: dict) -> tuple:
         """Layer a detached override snapshot, without consulting live session state."""
         from gateway.run import _credential_pool_for_provider
+        from hermes_cli.runtime_provider_missing_key import NO_KEY_PLACEHOLDER
         if not override:
             return model, runtime_kwargs
         model = override.get("model", model)
@@ -387,7 +388,10 @@ class GatewayAgentCacheMixin:
         if "request_overrides" in override:
             ro = override.get("request_overrides")
             runtime_kwargs["request_overrides"] = dict(ro) if isinstance(ro, dict) and ro else ro
-        if (
+        if override.get("owns_credentials") or runtime_kwargs.get("api_key") == NO_KEY_PLACEHOLDER:
+            # These routes must never inherit a pool from the previous provider.
+            runtime_kwargs["credential_pool"] = override.get("credential_pool")
+        elif (
             runtime_kwargs.get("api_key")
             and runtime_kwargs.get("credential_pool") is None
             and override.get("provider")

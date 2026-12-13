@@ -500,3 +500,16 @@ def test_lease_wait_is_logged_with_holder_and_outcome(tmp_path, monkeypatch, cap
         assert "outcome=aborted" in caplog.text
     finally:
         close_stores_under(handle.scope.profile_dir)
+
+
+def test_release_retry_stops_on_closed_connection(monkeypatch):
+    from agent import turn_facade_lease
+    attempts = []
+    monkeypatch.setattr("agent.periodic_scheduler.schedule", lambda fn, interval: attempts.append(fn))
+
+    def closed(*args):
+        raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+
+    db = SimpleNamespace(release_session_turn_lease=closed, session_turn_lease_expires_at=closed)
+    turn_facade_lease.retry_release_until_expiry(db, "s1", "h")
+    assert attempts[0]() is False

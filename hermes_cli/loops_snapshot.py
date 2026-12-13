@@ -112,7 +112,7 @@ def _release_superseded_tick(manager: Any, original: LoopState, db: Any) -> Opti
         return
     expected = winner.to_json()
     updated = LoopState.from_json(expected)
-    updated.awaiting_response = False
+    updated.release_tick()
     updated.current_delay = updated.interval_seconds if updated.mode == "interval" else updated.current_delay
     cap = manager._cap_stop(updated)
     if cap is None:

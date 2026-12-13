@@ -16,7 +16,7 @@ def test_kanban_worker_registers_warm_tools_and_finishes_cold_discovery_later(mo
     import tools.mcp.manager as discovery
     import tools.mcp.runtime as loop
     from tools.mcp.runtime import shutdown_mcp_servers
-    from tools.mcp_tool_registration import _existing_tool_names
+    from tools.mcp.handlers import _existing_tool_names
 
     warm, slow, excluded = 'worker-warm-test', 'worker-slow-test', 'worker-excluded-test'
     config = {name: {'command': 'fixture'} for name in (warm, slow, excluded)}
@@ -34,7 +34,7 @@ def test_kanban_worker_registers_warm_tools_and_finishes_cold_discovery_later(mo
 
     def lock_unavailable():
         lock_attempted.set()
-        return core._LOCK_UNAVAILABLE
+        return discovery._models._LOCK_UNAVAILABLE
 
     monkeypatch.setattr(loop, '_try_acquire_mcp_discovery_lock', lock_unavailable)
     entered, release = threading.Event(), threading.Event()
@@ -44,13 +44,13 @@ def test_kanban_worker_registers_warm_tools_and_finishes_cold_discovery_later(mo
         started.append(name)
         # Before the first server connection is attempted, the worker must
         # already have registered the warm tool, even if cold discovery stalls.
-        assert core._lazy_server_tool_names[warm][0] in _existing_tool_names()
+        assert discovery._store.lazy_tool_names[warm][0] in _existing_tool_names()
         if name == slow:
             entered.set()
             assert await asyncio.to_thread(release.wait, 15)
-        with core._lock:
-            core._server_connecting.discard(name)
-        from tools.mcp_tool_registration import _register_from_cache_sync
+        with discovery._store.lock:
+            discovery._store.connecting.discard(name)
+        from tools.mcp.handlers import _register_from_cache_sync
         return _register_from_cache_sync(name, config, {'tools': [schema]})
 
     monkeypatch.setattr(discovery, '_discover_and_register_server', connect)
@@ -62,15 +62,15 @@ def test_kanban_worker_registers_warm_tools_and_finishes_cold_discovery_later(mo
         assert not release.is_set()
         assert not lock_attempted.is_set()
         assert started == [slow]
-        assert core._lazy_server_tool_names[warm][0] in _existing_tool_names()
+        assert discovery._store.lazy_tool_names[warm][0] in _existing_tool_names()
         assert any(slow in rec.getMessage() and 'continuing' in rec.getMessage() for rec in caplog.records)
         release.set()
-        assert wait_until(lambda: slow in core._lazy_server_tool_names)
-        assert core._lazy_server_tool_names[slow][0] in _existing_tool_names()
+        assert wait_until(lambda: slow in discovery._store.lazy_tool_names)
+        assert discovery._store.lazy_tool_names[slow][0] in _existing_tool_names()
     finally:
         release.set()
         if entered.is_set():
-            assert wait_until(lambda: slow not in core._server_connecting, timeout=5)
+            assert wait_until(lambda: slow not in discovery._store.connecting, timeout=5)
         discovery._forget_lazy_server(warm)
         discovery._forget_lazy_server(slow)
         shutdown_mcp_servers()

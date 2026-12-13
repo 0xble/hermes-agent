@@ -304,6 +304,7 @@ def test_a_stored_surrogate_payload_is_read_and_rewritten_by_every_later_step(st
                         payload={'text': f"{_SURROGATE_TEXT}\n[Shared attachment] file: {document['path']}\n"})
     assert store.admissions.unheld_media([document], after_id=0, retain_history=False,
                                          media_root=root).held == frozenset({document['path']})
+    assert store.admissions.history_mentions([document], admitted_root=root)[1] == frozenset()
     # A deferred pick slot is rewritten at the next turn boundary and when the user is asked.
     for operation, request_id, payload in (('model', 'pick \udcc3', {'model': 'm'}), ('reasoning', 'level', {'effort': 'high'})):
         store.runtime.defer_model_pick(epoch, key=f'receipt.{operation}', digest=operation, session_id='s',

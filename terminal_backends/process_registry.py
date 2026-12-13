@@ -30,8 +30,8 @@ from hermes_cli.config import get_hermes_home
 from agent.redaction.exact_stream import ExactValueStreamScrubber
 
 from gateway.systemd_scope import (
-    _IS_LINUX, _build_systemd_scope_argv, _is_supervised_gateway_process, _stop_systemd_unit,
-    _stop_systemd_unit_bounded, _systemd_run_user_scope_available, systemd_user_bus_env)
+    _IS_LINUX, _build_systemd_scope_argv, _is_supervised_gateway_process, _stop_systemd_unit, _stop_systemd_unit_bounded,
+    _systemd_run_user_scope_available, restart_safe_gateway_child_argv as restart_safe_gateway_child_argv, systemd_user_bus_env)
 
 from agent.completion_notices.rendering import (
     format_process_notification, heartbeat_output_tail, is_child_process_notification, promote_to_completion_notice,

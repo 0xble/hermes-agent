@@ -194,3 +194,12 @@ class TestOwnerRefusalMidBatch(unittest.TestCase):
         self.assertIn("refused another subagent", result["error"])
         mock_run.assert_not_called()
         built.close.assert_called_once_with()
+
+    def test_unexpected_build_failure_releases_siblings(self):
+        built = MagicMock()
+        parent = _make_mock_parent()
+        with patch("agent.subagents.spawn._build_child_preserving_parent_tools",
+                   side_effect=[built, RuntimeError("constructor failed")]):
+            with self.assertRaisesRegex(RuntimeError, "constructor failed"):
+                delegate_task(tasks=[{"goal": GOOD_A}, {"goal": GOOD_B}], parent_agent=parent)
+        built.close.assert_called_once_with()

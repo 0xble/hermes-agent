@@ -641,7 +641,7 @@ def migrate_loop_to_session(old_session_id: str, new_session_id: str, *, reason:
             save_loop(new_session_id, current, cursor=conn)
             retired = LoopState.from_json(expected)
             retired.status = "cleared"
-            retired.awaiting_response = False
+            retired.release_tick()
             save_loop(old_session_id, retired, cursor=conn)
             return True
 
@@ -967,7 +967,7 @@ class LoopManager(LoopRevisionsMixin):
             if state is None or state.status == "cleared":
                 return False
             state.status = "cleared"
-            state.awaiting_response = False
+            state.release_tick()
             return True
 
         cleared = self._mutate_current(apply, failure=False)
@@ -1160,7 +1160,7 @@ class LoopManager(LoopRevisionsMixin):
             return False
 
         def settle(state: LoopState) -> None:
-            state.awaiting_response = False
+            state.release_tick()
             if phase == "claimed" or rollback_started:
                 state.ticks_fired = max(0, fired - 1)  # legacy pre-start claim: nothing ran
             # Deterministic caps also govern a released tick (a revise may have lowered them).
@@ -1241,7 +1241,7 @@ class LoopManager(LoopRevisionsMixin):
                     return
                 self._settle_continue(state, digest, time.time())
                 return
-            state.awaiting_response = False
+            state.release_tick()
             state.status = status
             if status == "done":
                 state.last_stop_reason = reason
@@ -1260,7 +1260,7 @@ class LoopManager(LoopRevisionsMixin):
 
     @staticmethod
     def _apply_stop(state: LoopState, status: str, reason: str) -> None:
-        state.awaiting_response = False
+        state.release_tick()
         state.status = status
         if status == "done":
             state.last_stop_reason = reason
@@ -1270,7 +1270,7 @@ class LoopManager(LoopRevisionsMixin):
     @staticmethod
     def _settle_continue(state: LoopState, digest: str, now: float) -> None:
         """Clear the in-flight tick and schedule the next one on the stored cadence."""
-        state.awaiting_response = False
+        state.release_tick()
         if state.mode == "self_paced":
             floor = self_paced_floor_seconds()
             if digest and digest == state.last_response_digest:
@@ -1292,7 +1292,7 @@ class LoopManager(LoopRevisionsMixin):
     @staticmethod
     def _settle_blocked_until(state: LoopState, now: float) -> None:
         """Keep an unachievable --until loop active, with one step of quiet backoff."""
-        state.awaiting_response = False
+        state.release_tick()
         level = min(max(0, state.backoff_level), len(_NO_PROGRESS_BACKOFF_S) - 1)
         delay = _NO_PROGRESS_BACKOFF_S[level]
         if state.mode == "self_paced":

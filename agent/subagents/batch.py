@@ -327,7 +327,8 @@ def _resolve_async_wake_sid(
         if async_delivery_supported():
             return ""
     except Exception:
-        return ""
+        logger.warning("Cannot confirm detached delivery, keeping the result inline", exc_info=True)
+        return None
     if origin_wake_sid and origin_session_history_delivery:
         logger.info(
             "delegate_task: session %s resumes server history — detached result will be persisted "
@@ -468,8 +469,7 @@ def _cleanup_unit(unit: _Batch, reason: str, outcome: dict) -> None:
 
     for i, _, child in unit.children:
         _signal_child_stop(child, reason)
-        _detach_child(unit.parent_agent, child)
-        _close_child(child, "Failed to close rejected child agent")
+        _release_unstarted_child(unit, child)
         if i < len(unit.live_writers) and unit.live_writers[i] is not None:
             with _quiet("Live transcript finalize failed", exc_info=True):
                 unit.live_writers[i].finalize(outcome)
@@ -645,15 +645,16 @@ def _dispatch_background(batch: _Batch) -> str:
                 )
                 rejected_unit.unit_id = rejected_unit_id = rejected_unit_id or _new_delegation_id()
                 rejected_units.append(rejected_unit_id)
+            reason = dispatch.get("exit_reason") or ("retry_budget" if dispatch.get("no_inline_fallback") else "capacity")
             for rejected_unit in units[k:]:
                 _cleanup_unit(
                     rejected_unit, dispatch.get("error", "Async delegation was rejected"),
-                    {"status": "rejected", "exit_reason": "retry_budget" if dispatch.get("no_inline_fallback") else "capacity"},
+                    {"status": "rejected", "exit_reason": reason},
                 )
             if not dispatched and not queued:
                 if batch.detached_only:  # the auto-resume scheduler's continue: nothing ran, its claim goes back
                     return _refuse_detached_only(
-                        batch, f"the background pool is at capacity ({dispatch.get('error', 'rejected')})")
+                        batch, dispatch.get("error", "background admission rejected"), cleaned=True)
                 return json.dumps({
                     "status": "rejected", "mode": "background", "goals": [t["goal"] for t in batch.task_list],
                     "rejected_units": rejected_units,
@@ -704,11 +705,12 @@ def _dispatch_background(batch: _Batch) -> str:
         payload["inline_results"] = inline_results
     return json.dumps(payload, ensure_ascii=False)
 
-def _refuse_detached_only(batch: _Batch, why: str) -> str:
+def _refuse_detached_only(batch: _Batch, why: str, *, cleaned: bool = False) -> str:
     """A detached-only batch that cannot detach: nothing ran, its children are released."""
     from tools.registry import tool_error
-    for _, _, child in batch.children:
-        _release_unstarted_child(batch, child)
+    if not cleaned:
+        for _, _, child in batch.children:
+            _release_unstarted_child(batch, child)
     return tool_error(f"Not continued: {why}.")
 
 

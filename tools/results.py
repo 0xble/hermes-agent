@@ -40,6 +40,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, NamedTuple
 
+from agent.incognito import is_incognito
 from agent.model_metadata import CHARS_PER_TOKEN
 from agent.redaction.exact_stream import redact_exact_values
 from hermes_constants import hermes_home_key
@@ -402,7 +403,6 @@ def _write_to_spillover(content: str, filename: str, subdir: str = SPILLOVER_SUB
     output saved": a partially-flushed or corrupted file (quota, ENOSPC race) fails closed to the
     bounded inline truncation instead of referencing an archive that silently lost bytes.
     """
-    from agent.incognito import is_incognito
     if is_incognito():
         return None
     data = content.encode("utf-8", errors="replace")
@@ -991,6 +991,8 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
             message = message.replace("Use the read_file tool", f"Use the read_file tool with node={node.name!r}")
         return message
 
+    if is_incognito():
+        return _inline_truncated(preview, tool_name, content)
     if (hosted_path := _persist_hosted(persisted_content, tool_use_id, env)) is not None:
         return _persisted(hosted_path) if hosted_path else _inline_truncated(preview, tool_name, content)
     # Always persist host-side first: cache/spillover is the single canonical home.

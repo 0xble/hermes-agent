@@ -51,6 +51,9 @@ def _is_busy_store_error(exc: BaseException) -> bool:
 
 def _is_refused_release(exc: BaseException) -> bool:
     """A release the store refused (busy writer, full disk, store failure): worth retrying."""
+    # A closed connection cannot release a lease or read its expiry on a later tick.
+    if isinstance(exc, sqlite3.ProgrammingError):
+        return False
     return _is_busy_store_error(exc) or isinstance(exc, (OSError, sqlite3.Error, *STORE_FAILURES))
 
 

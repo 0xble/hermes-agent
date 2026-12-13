@@ -732,11 +732,12 @@ def _result_outcome(result: dict[str, Any]) -> tuple[str, bool, str, str, str]:
     if result.get("interrupted", False):
         status, exit_reason = "interrupted", "interrupted"
         from session_rules.turns import flatten_message_text
-        placeholders = {"", summary.strip(), "Operation interrupted.", INTERRUPTED_TAIL_MARKER}
+        placeholders = {"", "(empty)", "Operation interrupted.", INTERRUPTED_TAIL_MARKER}
         partial = next((t for m in reversed(result.get("messages") or []) if m.get("role") == "assistant"
                         and (t := flatten_message_text(m.get("content")).strip()) not in placeholders), "")
         if partial:
-            interrupt_note, summary = ("" if summary.strip() == INTERRUPTED_TAIL_MARKER else summary.strip()), partial
+            interrupt_note = summary.strip() if summary.strip() not in {partial, INTERRUPTED_TAIL_MARKER} else ""
+            summary = partial
         elif summary.strip() == INTERRUPTED_TAIL_MARKER:
             summary = ""
         if (stale_after := result.get("_stale_stop_seconds")) is not None:

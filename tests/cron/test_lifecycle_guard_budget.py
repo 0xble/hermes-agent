@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from cron import lifecycle_guard
+from cron.lifecycle import shell
 
 guard = lifecycle_guard.contains_gateway_lifecycle_command_or_referenced_script
 
@@ -33,7 +34,7 @@ def test_root_byte_limit_allows_exact_and_rejects_plus_one(monkeypatch):
 
     assert guard("x" * 8) is False
 
-    monkeypatch.setattr(lifecycle_guard.shlex, "shlex", _explode)
+    monkeypatch.setattr(shell.shlex, "shlex", _explode)
     assert guard("x" * 9) is True
 
 
@@ -47,7 +48,7 @@ def test_root_line_limit_allows_exact_and_rejects_plus_one(monkeypatch):
 def test_single_giant_line_rejected_before_shlex(monkeypatch):
     """One enormous token is the quadratic shlex case."""
     monkeypatch.setattr(lifecycle_guard, "_MAX_LIFECYCLE_SCAN_LINE_BYTES", 8)
-    monkeypatch.setattr(lifecycle_guard.shlex, "shlex", _explode)
+    monkeypatch.setattr(shell.shlex, "shlex", _explode)
 
     assert guard("xxxxxxxxx\necho ok") is True
 
@@ -147,7 +148,7 @@ def test_line_budget_fails_closed_before_tokenizing_every_line(
     script.write_text("echo ok\n" * 10, encoding="utf-8")
 
     lexers = 0
-    real_shlex = lifecycle_guard.shlex.shlex
+    real_shlex = shell.shlex.shlex
 
     def counting(*args, **kwargs):
         nonlocal lexers
@@ -155,7 +156,7 @@ def test_line_budget_fails_closed_before_tokenizing_every_line(
         return real_shlex(*args, **kwargs)
 
     # Patch only the guard's own `shlex`, so the count covers the guard's tokenizing and nothing else.
-    monkeypatch.setattr(lifecycle_guard, "shlex", SimpleNamespace(shlex=counting))
+    monkeypatch.setattr(shell, "shlex", SimpleNamespace(shlex=counting))
     root = f"bash {shlex.quote(str(script))}"
     assert guard(root) is True
     # Only the one-line root was tokenized (a handful of lexers across the
@@ -188,7 +189,7 @@ def test_check_gateway_lifecycle_python_path_charges_masker(monkeypatch, tmp_pat
     small.write_text("x = 1\n", encoding="utf-8")
     lifecycle_guard.check_gateway_lifecycle("run report", str(small))
 
-    monkeypatch.setattr(lifecycle_guard, "shlex", SimpleNamespace(shlex=_explode))
+    monkeypatch.setattr(shell, "shlex", SimpleNamespace(shlex=_explode))
     long_line = tmp_path / "long.py"
     long_line.write_text("x = 1\n" + "y" * 40 + "\n", encoding="utf-8")
     with pytest.raises(lifecycle_guard.GatewayLifecycleBlocked):

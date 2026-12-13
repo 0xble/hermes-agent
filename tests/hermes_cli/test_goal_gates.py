@@ -426,3 +426,28 @@ def test_frozen_digests_survive_reload_and_the_compression_codec():
     via_codec = CodecGoalState.from_json(state.to_json())
     assert via_codec.gates[0].frozen == {"tests": "ab" * 32}
     assert GoalState.from_json(via_codec.to_json()).gates[0].frozen == {"tests": "ab" * 32}
+
+
+@pytest.mark.parametrize("by", ["user", "agent"])
+def test_explicit_pause_cannot_be_undone_by_reason_text(by):
+    mgr = _mgr_with_goal()
+    mgr.pause("waiting on you: leave this paused", by=by)
+    assert not mgr.awaiting_user() and not mgr.judges_after_turn()
+
+
+def test_later_gate_cannot_change_an_earlier_frozen_path(tmp_path, monkeypatch):
+    monkeypatch.setattr("hermes_cli.goals.manager._gate_workspace", lambda: (str(tmp_path), None))
+    check = tmp_path / "check.py"
+    check.write_text("pass")
+    mgr = _mgr_with_goal()
+    mgr.add_gate("first", freeze=["check.py"])
+    mgr.add_gate("second")
+
+    def run(gate, cwd):
+        if gate.command == "second":
+            check.write_text("changed")
+        return True, 0, ""
+
+    monkeypatch.setattr("hermes_cli.goals.manager.run_gate", run)
+    result = mgr._check_gates()
+    assert result and "check.py" in result["continuation_prompt"]

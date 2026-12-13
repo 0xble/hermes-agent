@@ -47,17 +47,10 @@ def _connect_tracked_db(path, tracking_path=None, **kwargs):
 
 
 def _secure_state_db_files(db_path, *, create_main=False):
-    import os
-    from pathlib import Path
-    db_path = Path(db_path)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    if create_main and not db_path.exists():
-        db_path.touch(mode=0o600)
-    for path in (db_path, Path(str(db_path) + "-wal"), Path(str(db_path) + "-shm")):
-        try:
-            path.chmod(0o600)
-        except FileNotFoundError:
-            pass
+    from persistence.sqlite._holder_files import _secure_state_db_files as secure
+    path = _Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    secure(path, create_main=create_main)
 
 
 def _has_invalid_sqlite_header_preopen(path, *, probe_bytes=100, force=False):

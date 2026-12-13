@@ -153,6 +153,6 @@ def redact_terminal_output(output: str, command: str | None = None, *, force: bo
     # diagnostic lines (pytest ``E   `` introspection, final exception lines):
     # keyed mapping fields and unkeyed ``b'Bearer …\\n'`` values, not source dumps.
     if (code_file and (force or _redact_enabled())
-            and ((":" in redacted and "'" in redacted) or "bearer" in redacted.lower())):
+            and ((":" in redacted and ("'" in redacted or '"' in redacted)) or "bearer" in redacted.lower())):
         redacted = _redact_python_diagnostic_repr_fields(redacted)
     return redacted

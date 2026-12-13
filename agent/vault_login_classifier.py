@@ -810,7 +810,8 @@ _FILL_JS_TEMPLATE = """(__ASYNC__() => {
             el.readOnly || !["text", "tel", "number", "password"].includes(el.type) ||
             style.display === "none" || style.visibility === "hidden" || el.getClientRects().length === 0) continue;
       }
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+      const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value");
       // one-time-code split into single-character boxes: f.value is the slice for THIS box (see build_otp_fills)
       if (!usable(el, f)) continue;
       if (setter && setter.set) { setter.set.call(el, f.value); } else { el.value = f.value; }
@@ -823,8 +824,9 @@ _FILL_JS_TEMPLATE = """(__ASYNC__() => {
       }
       // A checkbox's click handler can invalidate the credential target too.
       if (!usable(el, f)) continue;
-      // data: is what a framework-controlled input reads (React/Vue ignore an InputEvent without it).
-      el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: f.value, inputType: "insertText" }));
+      // Notify controlled inputs without copying secrets into events visible outside the shadow root.
+      const data = ["username", "email", "tel"].includes(f.token) ? f.value : null;
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data, inputType: "insertText" }));
       if (!usable(el, f)) continue;
       el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
       if (usable(el, f) && String(el.value).replace(/[^a-z0-9]/gi, "") === String(f.value).replace(/[^a-z0-9]/gi, "")) {
@@ -897,9 +899,9 @@ _FILL_JS_TEMPLATE = """(__ASYNC__() => {
     if (confirmed) filled++;
   });
   if (!retainStamps) stamped.forEach(n => {
-    n.removeAttribute('data-hermes-vault-slot');
     n.removeAttribute('data-hermes-vault-slot-' + nonce);
-    n.removeAttribute('data-hermes-vault-aria-only');
+    for (const a of ['data-hermes-vault-slot', 'data-hermes-vault-aria-only'])
+      if (String(n.getAttribute(a) || '').startsWith(nonce + ":")) n.removeAttribute(a);
   });
   return JSON.stringify({ selectedOptions, fieldResults, remembered, filled });
 })()"""
@@ -926,8 +928,8 @@ _ORIGIN_GUARD_JS = """  "use strict";
 
 
 def _guarded(template: str, expected_origin: str) -> str:
-    return template.replace("__ORIGIN_GUARD__", _ORIGIN_GUARD_JS.replace(
-        "__EXPECTED_ORIGIN__", json.dumps(expected_origin)))
+    return template.replace("__ORIGIN_GUARD__", _ORIGIN_GUARD_JS).replace(
+        "__EXPECTED_ORIGIN__", json.dumps(expected_origin))
 
 
 # How a requested value names a <select> option: by value or visible text, trimmed and
@@ -966,13 +968,19 @@ __OPTION_MATCH__
         continue;
       }
       el.focus();
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+      // Page focus handlers may replace, disable or repurpose the inspected field.
+      if (window.location.origin !== __EXPECTED_ORIGIN__ || el.isConnected === false ||
+          el.getAttribute(slot) !== String(f.index) || el.matches(":disabled") || el.readOnly) continue;
+      if (f.token === "current-password" && (el.type !== "password" ||
+          /(?:^|\\s)(?:new-password|username|one-time-code|email|tel)(?:\\s|$)/i.test(el.getAttribute("autocomplete") || ""))) continue;
+      const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value");
       // one-time-code split into single-character boxes: f.value is the slice for THIS box (see build_otp_fills)
       if (setter && setter.set) { setter.set.call(el, f.value); } else { el.value = f.value; }
       // composed: a component listening on its shadow host must see the value change too.
-      // data: is what a framework-controlled input reads. React/Vue ignore an InputEvent without it
-      // and leave their own state empty, which reads as a filled DOM field the page still rejects.
-      el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data: f.value, inputType: "insertText" }));
+      // Notify controlled inputs without copying secrets into events visible outside the shadow root.
+      const data = ["username", "email", "tel"].includes(f.token) ? f.value : null;
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, data, inputType: "insertText" }));
       el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
       if (el.value.length > 0) filled += 1;
     } catch (e) { /* skip */ }
@@ -1198,6 +1206,10 @@ __OPTION_MATCH__
     }
     if (holds(f, String(el.value))) landed += 1; else reverted += 1;
   }
-  if (__UNSTAMP__) find("[" + slot + "]").forEach((n) => n.removeAttribute(slot));
+  if (__UNSTAMP__) find("[" + slot + "]").forEach((n) => {
+    n.removeAttribute(slot);
+    for (const a of ['data-hermes-vault-slot', 'data-hermes-vault-aria-only'])
+      if (String(n.getAttribute(a) || '').startsWith(nonce + ":")) n.removeAttribute(a);
+  });
   return { __proto__: null, landed, reverted, missing };
 })()"""

@@ -329,7 +329,7 @@ class TestSyncFallbacks:
             with _bound_session_key("agent:main:telegram:dm:real-capacity"):
                 with patch("tools.cronjob_tools.claim_job_for_fire",
                            side_effect=lambda jid, **kw: {**_job(jid), "fire_claim": {"by": "bg-owner"}}), \
-                     patch("agent.subagents.spawn._get_max_async_children", return_value=1), \
+                     patch("tools.cronjob_tools._get_max_async_children", return_value=1), \
                      patch("cron.scheduler.run_one_job", side_effect=run_one_job), \
                      patch("tools.cronjob_tools.get_job",
                            return_value={"last_status": "ok", "last_error": None}):
