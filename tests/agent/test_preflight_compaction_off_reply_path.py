@@ -134,3 +134,71 @@ def test_preflight_compacts_inline_when_the_request_would_not_fit(monkeypatch, f
 def test_preflight_compacts_inline_without_prepare_ahead(monkeypatch):
     _verdict_out, compress = _preflight(monkeypatch, prepared=None)
     compress.assert_called_once()
+
+
+def test_running_pass_does_not_defer_a_session_that_compacts_inline():
+    # A tool batch can start a pass in a cron/subagent/one-shot session; no turn-end pass follows, so it compacts inline.
+    prepared = PreparedCompaction()
+    _running(prepared)
+    for platform in ("cron", "subagent"):
+        assert defer_compaction_behind_reply(_agent(platform), _compressor(prepared), 240_436) is False
+
+
+def test_refused_turn_end_pass_returns_the_next_compaction_to_inline():
+    from agent.prepared_compaction import maybe_prepare
+
+    prepared = PreparedCompaction()
+    agent = _agent()
+    compressor = _compressor(
+        prepared, _plan_compaction_window=lambda m: (m, None, 3, 3),  # empty window: no pass can start
+    )
+    agent.context_compressor = compressor
+    assert defer_compaction_behind_reply(agent, compressor, 240_436) is True
+    assert maybe_prepare(agent, _MESSAGES, origin="turn-end") is None
+    assert defer_compaction_behind_reply(agent, compressor, 240_436) is False
+
+
+def test_post_tool_deferral_leaves_the_request_alone(monkeypatch):
+    import agent.turn_preflight as preflight
+
+    monkeypatch.setattr(preflight, "ensure_compression_feasibility_checked", lambda *_a, **_k: None)
+    compressor = _compressor(PreparedCompaction())
+    compressor.prune_tool_results_only = MagicMock()
+    compressor.should_compress_info = lambda _t: (True, None)
+    agent = _agent()
+    agent.__dict__.update(
+        context_compressor=compressor, tools=None, _usage_anchor=None, _safe_print=MagicMock(),
+        _warn_context_overflow_blocked=MagicMock(), _compress_context=MagicMock(),
+    )
+    messages = list(_MESSAGES)
+    verdict = preflight.compress_after_tool_results(
+        agent, messages=messages, system_message="sys", user_message="ask", active_system_prompt="sys",
+        conversation_history=[], compression_attempts=0, max_compression_attempts=3, effective_task_id="t",
+        final_response=None, turn_exit_reason=None, current_turn_user_idx=0,
+    )
+    assert verdict.messages is messages and verdict.end_turn is False and verdict.compression_attempts == 0
+    agent._compress_context.assert_not_called()
+    agent._warn_context_overflow_blocked.assert_not_called()
+    compressor.prune_tool_results_only.assert_not_called()
+
+
+def test_idle_compaction_does_not_wait_on_the_summary(monkeypatch):
+    import agent.turn_context as tc
+    from agent.turn_context_compaction import CompactionOutcome, _idle_compaction
+
+    compressor = _compressor(
+        PreparedCompaction(), summary_target_ratio=0.2, last_compression_rough_tokens=0,
+        awaiting_real_usage_after_compression=False,
+    )
+    agent = _agent()
+    agent.__dict__.update(
+        context_compressor=compressor, compression_idle_compact_after_seconds=60, _last_activity_ts=0.0,
+        _compress_context=MagicMock(), _emit_status=MagicMock(), session_id="s", model="m",
+    )
+    monkeypatch.setattr(tc, "_preflight_request_tokens", lambda *_a, **_k: 240_436)
+    monkeypatch.setattr(tc, "_should_idle_compact", lambda **_k: True)
+    out = CompactionOutcome(
+        messages=list(_MESSAGES), active_system_prompt="sys", conversation_history=[], current_turn_user_idx=0,
+    )
+    _idle_compaction(agent, out, "sys", "ask", "task")
+    agent._compress_context.assert_not_called()

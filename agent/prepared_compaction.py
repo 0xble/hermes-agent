@@ -379,11 +379,15 @@ class PreparedCompaction:
         with self._lock:
             if self._entry is not None:
                 return False
-            if self._pending is not None:
-                return True
-        return not self._blocked(agent, compressor, "turn-end", tokens)
+            pending = self._pending is not None
+        # A pass started by a tool batch must not make a cron, subagent or one-shot session defer: it
+        # compacts inline, and no turn-end pass will follow.
+        if self._excluded(agent, compressor, "turn-end"):
+            return False
+        return pending or not self._blocked(agent, compressor, "turn-end", tokens)
 
-    def _blocked(self, agent: Any, compressor: Any, origin: str, tokens: Optional[int] = None) -> bool:
+    def _excluded(self, agent: Any, compressor: Any, origin: str) -> bool:
+        """Sessions where a prepared summary is never used, whatever the pressure."""
         if not getattr(agent, "compression_enabled", False) or getattr(agent, "_persist_disabled", False):
             return True  # compression off, or a background-review fork of the live session
         if (
@@ -392,7 +396,17 @@ class PreparedCompaction:
             or getattr(compressor, "_micro_compact_enabled", False)
         ):
             return True  # another path owns compaction, or history is rewritten every turn
-        if self._needs_provider_context or _blocked_for_platform(agent, origin):
+        return self._needs_provider_context or _blocked_for_platform(agent, origin)
+
+    def _refused(self, origin: str) -> None:
+        """A turn-end pass that did not start leaves the next compaction inline for a while: a request that was
+        deferred to it must not keep deferring to a pass that never runs."""
+        if origin == "turn-end":
+            with self._lock:
+                self._retry_after = max(self._retry_after, time.monotonic() + _FAILED_PASS_BACKOFF_SECONDS)
+
+    def _blocked(self, agent: Any, compressor: Any, origin: str, tokens: Optional[int] = None) -> bool:
+        if self._excluded(agent, compressor, origin):
             return True
         if compressor.awaiting_real_usage_after_compression or compressor._fallback_compression_streak >= 2:
             return True  # no real usage yet, or the summary model is benched after repeated fallbacks
@@ -418,14 +432,17 @@ class PreparedCompaction:
                     return None  # one summary per compaction: later messages join the tail at the splice
             working, _, start, end = compressor._plan_compaction_window(messages)
             if start >= end:
+                self._refused(origin)
                 return None
             worker = _worker_copy(compressor)
             # Same handoff rehydration and window rows compress() uses (mutates only the worker).
             scan = worker._scan_window_handoffs(working, start, end, working[start:end])
             if scan.tail_start != end:
+                self._refused(origin)
                 return None  # a handoff inside the protected tail: leave it to compress()
             turns = scan.turns_to_summarize
             if not turns:
+                self._refused(origin)
                 return None
             focus = worker._derive_auto_focus_topic(working)
             window = _Window(compressor._session_id, start, end, prefix_identities(working, end))
@@ -434,6 +451,7 @@ class PreparedCompaction:
                 if self._busy_window != (window.session_id, start, end):  # count refused passes, not tool batches
                     self._busy_window = (window.session_id, start, end)
                     _record("skipped_busy", origin=origin)
+                self._refused(origin)
                 return None
             with self._lock:
                 if self._pending is not None or self._entry is not None:

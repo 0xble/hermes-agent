@@ -357,15 +357,20 @@ def compress_after_tool_results(
 
     if agent.compression_enabled and compression_attempts < max_compression_attempts:
         ensure_compression_feasibility_checked(agent, _real_tokens)
-    if (
+    _compress_now = (
         agent.compression_enabled
         and compression_attempts < max_compression_attempts
         and not bool(
             getattr(_compressor, "awaiting_real_usage_after_compression", False)
         )
         and _compressor.should_compress(_real_tokens)
-        and not defer_compaction_behind_reply(agent, _compressor, _real_tokens)
-    ):
+    )
+    if _compress_now and defer_compaction_behind_reply(agent, _compressor, _real_tokens):
+        # Not blocked: the next compaction is prepared behind the reply. Leave the request as it is, without the
+        # blocked-overflow warning or the tool-result prune.
+        logger.debug("Post-tool compression deferred behind the reply (~%s tokens)", f"{_real_tokens:,}")
+        return _verdict(False)
+    if _compress_now:
         compression_attempts += 1
         # Compression is running: reset blocked-overflow warning dedup so a
         # future blocked turn can warn again.

@@ -188,6 +188,9 @@ def _idle_compaction(
         cooldown_active=bool(_idle_cooldown), last_compaction_tokens=_idle_last_compaction,
     ):
         return
+    if defer_compaction_behind_reply(agent, _compressor, _idle_tokens):
+        logger.debug("Idle compaction deferred behind the reply (~%s tokens)", f"{_idle_tokens:,}")
+        return
     logger.info(
         "Idle compaction: %ss idle >= %ss, ~%s tokens > %s floor (last compaction produced ~%s) (session %s)",
         int(_idle_gap), _idle_after, f"{_idle_tokens:,}", f"{_idle_floor:,}",
