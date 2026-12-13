@@ -75,7 +75,9 @@ def pr_diff(*pathspec: str) -> str:
 def pr_renames(*pathspec: str) -> dict[str, str]:
     """Map ``old_path -> new_path`` for files git rename detection identifies in the PR."""
     commits = f"{os.environ['_HERMES_PR_BASE_SHA']}...{os.environ['_HERMES_PR_HEAD_SHA']}"
-    result = subprocess.run(("git", "diff", "-M", "--name-status", "-z", commits, "--", *pathspec),
+    # A release sync can exceed Git's default rename limit. Keep the comparison
+    # bounded, but let edited moves with new basenames reach the same -M check.
+    result = subprocess.run(("git", "diff", "-M", "-l10000", "--name-status", "-z", commits, "--", *pathspec),
                             stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=300, check=False)
     tokens = result.stdout.decode("utf-8", "surrogateescape").split("\0")
     renames: dict[str, str] = {}

@@ -293,6 +293,23 @@ def test_supply_chain_scan_passes_git_rename_with_new_basename(repo, step):
     assert step.outputs()["found"] == "true"
 
 
+def test_supply_chain_scan_recognizes_edited_moves_above_runner_rename_limit(repo, step):
+    module, new_payload = _module_with_payload()
+    base = commit(repo, {"file_ops.py": module, "other.py": "old\n"})
+    git(repo, "config", "diff.renameLimit", "1")
+    # Two deletes and two adds exceed this runner's limit. Neither pair is an exact move.
+    for addition, expected in [("", "false"), (new_payload, "true")]:
+        git(repo, "checkout", "-q", "--detach", base)
+        git(repo, "rm", "-q", "file_ops.py", "other.py")
+        moved = {"tools/ops.py": module + "# edited\n" + addition, "fresh.py": "new\n"}
+        head = commit(repo, moved)
+        step.output.unlink(missing_ok=True)
+        result = step.run(repo, "scan_supply_chain.py", "patterns",
+                          _HERMES_PR_BASE_SHA=base, _HERMES_PR_HEAD_SHA=head)
+        assert result.returncode == 0, result.stderr
+        assert step.outputs()["found"] == expected
+
+
 def test_dependency_bounds_report_lists_only_floor_only_specs(repo, step):
     base = commit(repo, {"pyproject.toml": 'deps = [\n  "old>=1",\n]\n'})
     head = commit(repo, {"pyproject.toml": 'deps = [\n  "old>=1",\n  "bounded>=2,<3", "loose>=2.1",\n]\n'})

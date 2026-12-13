@@ -476,6 +476,18 @@ Historical: before the gate/nightly split, a standalone runner published a requi
 `local-ci/full` check that ran the complete profile on every PR, including all nine Node
 checks. That check is no longer required; `qualification` replaced it.
 
+## Supply chain scan on release syncs
+
+The `fork-ci-reliability` patch gives Git a bounded rename search of 10,000
+candidates when the scanner pairs removed and added paths. Git can otherwise
+skip similarity detection on a large sync and report unchanged lines from a
+renamed module as new. Keep the similarity threshold and the one-for-one
+line accounting. New lines and additional copies must still trigger the scan.
+Retire this adjustment when the released scanner handles edited moves above
+the runner's default limit. Reverting it restores Git's configured search limit.
+
+Contract tests: `tests/ci/test_repo_guard_checks.py`.
+
 ## Provenance and disposition
 
 Fork patch identities: `fork-ci-reliability`, `ci-gate-cancelled-blocks`, `fork-ci`.
