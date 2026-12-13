@@ -334,6 +334,11 @@ def _cmd_assignees(args: argparse.Namespace) -> int:
     return 0
 
 
+def _auto_subscribe_creator(conn, task_id: str) -> bool:
+    from tools.kanban_tools import _maybe_auto_subscribe
+    return _maybe_auto_subscribe(conn, task_id)
+
+
 def _cmd_create(args: argparse.Namespace) -> int:
     from agent.delegation_context import is_dispatcher_owned_worker_context
     from gateway.session_context import get_session_env
@@ -404,10 +409,15 @@ def _cmd_create(args: argparse.Namespace) -> int:
             creator_task_id=creator_task_id,
         )
         task = kb.get_task(conn, task_id)
+        # Same rule as the kanban_create tool: a card made from a topic's terminal reports back to
+        # that topic. Without it the completion never reaches the person waiting on the result.
+        # A worker-created card inherits its creator's subscriptions instead.
+        subscribed = False if creator_task_id else _auto_subscribe_creator(conn, task_id)
     if getattr(args, "json", False):
-        _print_json(_task_to_dict(task))
+        _print_json({**_task_to_dict(task), "subscribed": subscribed})
     else:
-        print(f"Created {task_id}  ({task.status}, assignee={task.assignee or '-'})")
+        print(f"Created {task_id}  ({task.status}, assignee={task.assignee or '-'})"
+              + ("  subscribed to this topic" if subscribed else ""))
         # Warn only for ready+assigned tasks that would sit without a dispatcher (triage/todo idle
         # by design, unassigned can't dispatch); skipped under --json so stdout stays parseable.
         if task.status == "ready" and task.assignee:

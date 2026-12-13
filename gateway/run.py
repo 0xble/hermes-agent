@@ -4573,13 +4573,27 @@ def _run_planned_stop_watcher(
         stop_event.wait(poll_interval)
 
 
+_SLOW_CHORE_WARN_SECONDS = 30.0
+_HOUSEKEEPING_THREAD_NAME = "gateway-housekeeping"
+
+
 def _housekeeping_chore(label: str, fn, *args, **kwargs) -> None:
     """Run one housekeeping chore; failures log at debug (a persistent failure such as a broken
     import after a partial update would otherwise warn every tick forever) and never stop the loop."""
+    started = time.monotonic()
     try:
         fn(*args, **kwargs)
     except Exception as exc:
         logger.debug("%s error: %s", label, exc)
+    finally:
+        # The tick also drains queued cron results, so a chore that holds it delays every delivery.
+        # A chore on its own worker thread (state.db maintenance, spillover scan) delays nothing.
+        if (elapsed := time.monotonic() - started) > _SLOW_CHORE_WARN_SECONDS:
+            if threading.current_thread().name == _HOUSEKEEPING_THREAD_NAME:
+                logger.warning("Housekeeping chore %r held the tick for %.0fs; queued deliveries waited behind it",
+                               label, elapsed)
+            else:
+                logger.info("Background housekeeping chore %r ran for %.0fs", label, elapsed)
 
 
 def _housekeeping_channel_directory(adapters, loop) -> None:
@@ -5617,7 +5631,7 @@ def _start_gateway_start_cron_and_housekeeping(runner):
         target=_start_gateway_housekeeping, args=(cron_stop,),
         kwargs={"adapters": runner.adapters, "loop": asyncio.get_running_loop(),
                 "cron_provider": cron_provider, "runner": runner, "cron_thread": cron_thread},
-        daemon=True, name="gateway-housekeeping")
+        daemon=True, name=_HOUSEKEEPING_THREAD_NAME)
     housekeeping_thread.start()
     return cron_stop, cron_provider, cron_thread, housekeeping_thread
 
