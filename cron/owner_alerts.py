@@ -26,8 +26,9 @@ def queue_owner_failure(job: dict, receipt: str, content: str, *, output_file=No
                         failure_type="script" if job.get("_script_failed") else None)
         return
     notice = dict(job)
-    for key in ("output_local_only", "failure_deliver", "execution_id"):
+    for key in ("output_local_only", "failure_deliver"):
         notice.pop(key, None)
+    notice["execution_id"] = receipt
     notice["deliver"] = explicit_failure_lane if explicit else "origin"
     _withheld, incident_id = _upsert_incident_for_failure(
         job, content, output_file=output_file)

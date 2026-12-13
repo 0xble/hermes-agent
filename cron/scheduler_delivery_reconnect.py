@@ -29,6 +29,9 @@ def queue_for_live_reconnect(
             return
         session_key = f"cron:{t.platform_name}:{t.chat_id}" + (f":{t.thread_id}" if t.thread_id else "")
         job_ref = f"job:{t.job.get('id', '?')}"
+        # Recurring jobs can produce identical messages before a single reconnect.
+        if execution_id := t.job.get("execution_id"):
+            job_ref += f":execution:{execution_id}"
         # One row per logical message, so a replay that lands some and fails one retries only
         # that one. Copy rows keep their markers so replay re-extracts and sends them plain.
         rows = [(job_ref, content)] if content else []

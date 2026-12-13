@@ -8,8 +8,6 @@ late-bound (``_sched`` / module refs at the bottom) so monkeypatching the defini
 
 from __future__ import annotations
 
-import asyncio
-import concurrent.futures
 import contextlib
 import contextvars
 import logging
@@ -1355,86 +1353,6 @@ def _deliver_via_live_adapter(
     return delivered
 
 
-class _StandaloneTimeout(str):
-    """Ambiguous standalone outcome: the Bot API request may still be in flight."""
-
-
-def _standalone_send(
-    t: _TargetDelivery, content: str, media_files: list, *, copy_block: bool = False) -> tuple[Any, Optional[str]]:
-    """Run the standalone sender for one target: ``(result, None)`` or ``(None, error)`` (already
-    logged — WARNING for a shutdown race, ERROR with traceback otherwise)."""
-    from gateway.outbound.send import _send_to_platform
-    job = t.job
-    shutdown_msg = f"delivery to {t.where} skipped — interpreter is shutting down"
-
-    send_timeout = _get_standalone_send_timeout()
-
-    async def _send():
-        # The bound lives inside the coroutine: the running-loop fallback below closes ``coro``
-        # unstarted, and a wait_for wrapper created out here would be left never awaited.
-        # notify: the live lane's metadata["notify"] (cron.delivery.notify), so a brief rings either way.
-        return await asyncio.wait_for(_send_to_platform(
-            t.platform, t.pconfig, t.chat_id, content, thread_id=t.thread_id,
-            media_files=media_files, notify=t.notify_delivery,
-            args={"copy_block": True} if copy_block else None), timeout=send_timeout)
-
-    def _warned(msg: str) -> tuple[None, str]:
-        logger.warning("Job '%s': %s", job["id"], msg)
-        return None, msg
-
-    def _failed(e) -> tuple[None, str]:
-        msg = f"delivery to {t.where} failed: {e}"
-        logger.error("Job '%s': %s", job["id"], msg, exc_info=True)
-        return None, msg
-
-    def _timed_out(seconds: int) -> tuple[None, str]:
-        msg = _StandaloneTimeout(
-            f"standalone send to {t.where} timed out after {seconds}s "
-            "(the send may still be in flight)"
-        )
-        logger.error("Job '%s': %s", job["id"], msg)
-        return None, msg
-
-    # Interpreter finalizing (SIGTERM/restart/OOM): asyncio.run and a fresh ThreadPoolExecutor both
-    # raise "cannot schedule new futures after interpreter shutdown" — warn, not ERROR traceback.
-    if _sched._interpreter_shutting_down():
-        return _warned(shutdown_msg)
-    # The live lane failed closed on an empty payload; standalone senders don't (Telegram returns
-    # success=True for empty content WITHOUT an API call) — a phantom delivery would result.
-    if not content.strip() and not media_files:
-        return _warned(f"standalone send skipped (empty text and no media) for {t.where}")
-    coro = _send()
-    try:
-        return asyncio.run(coro), None
-    except TimeoutError:
-        # The send may still complete on the gateway loop (the dispatch shield keeps an in-flight
-        # send un-cancelled); the run is released instead of waiting on it unbounded (#115469).
-        return _timed_out(send_timeout)
-    except RuntimeError as run_err:
-        # asyncio.run() refuses inside a running loop; close the unstarted coro, retry in a thread.
-        coro.close()
-        if _sched._interpreter_shutting_down(run_err):
-            return _warned(shutdown_msg)
-        # The fallback can itself raise (SMTP, result timeout); catch it or remaining targets skip.
-        try:
-            pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            try:
-                # A fresh thread does NOT inherit the profile ContextVars (home override + secret
-                # scope); run in the active context or the sender reads the default bot token.
-                return pool.submit(contextvars.copy_context().run, asyncio.run, _send()).result(
-                    timeout=30), None
-            finally:
-                pool.shutdown(wait=False)
-        except TimeoutError:
-            return _timed_out(30)
-        except Exception as e:
-            if _sched._interpreter_shutting_down(e):
-                return _warned(shutdown_msg)
-            return _failed(e)
-    except Exception as e:
-        return _failed(e)
-
-
 def _mark_formatting_degraded(t: _TargetDelivery) -> None:
     """Record when Telegram had to use standalone after a transient live-path rejection."""
     if t.platform_name.lower() != "telegram":
@@ -1482,11 +1400,7 @@ def _deliver_standalone(
     combined_warnings = []
     result = None
     err = None
-    delivered_text = False
-    delivered_copy_count = 0
-    last_is_copy_block = False
-    for payload_content, payload_media, is_copy_block in payloads:
-        last_is_copy_block = is_copy_block
+    for index, (payload_content, payload_media, is_copy_block) in enumerate(payloads):
         if is_copy_block:
             result, err = _standalone_send(t, payload_content, payload_media, copy_block=True)
         else:
@@ -1499,38 +1413,25 @@ def _deliver_standalone(
             logger.error("Job '%s': %s", job["id"], err)
         if err is not None:
             break
-        if is_copy_block:
-            delivered_copy_count += 1
-        elif payload_content:
-            delivered_text = True
         combined_warnings.extend((result.get("warnings") if isinstance(result, dict) else None) or [])
     if err is None and result is None:
         err = f"standalone send skipped (empty text and no media) for {t.where}"
     if err is not None:
         target_errors.append(err)
         delivery_errors.extend(target_errors)
-        # A timeout or an exception after request dispatch is ambiguous. The send implementation
-        # marks the target in flight, so treat it as reached and never replay it. Preserve any
-        # chunk receipts before returning so replies to landed chunks retain cron framing.
+        # A timeout or partial send may have landed. Preserve its receipts, skip that
+        # payload, and recover the untouched tail. A definite rejection includes the
+        # rejected payload itself. Media cannot be replayed by the text ledger.
         record_cron_delivery(t.platform_name, t.chat_id, content.strip(), result)
-        if t.standalone_in_flight:
-            logger.warning("Job '%s': not queueing ambiguous standalone failure for %s", job["id"], t.where)
-            return True
-        # A definite pre-send failure may be safely handed back to the live reconnect ledger.
-        # Payloads go text, copy blocks, then media, and nothing after the failed one was sent. A
-        # definite failure sent nothing, so the failed payload is queued too. A timed-out one may
-        # still land, so it is never replayed. The ledger carries text only, so unsent media
-        # after a copy block is reported in the queue note, never queued.
-        in_flight = isinstance(err, _StandaloneTimeout)
-        text_failed = bool(content) and not delivered_text and not last_is_copy_block
-        unsent_text = content if content and not delivered_text and not (in_flight and text_failed) else ""
-        remaining_copy_blocks = (copy_blocks or [])[
-            delivered_copy_count + (1 if in_flight and last_is_copy_block else 0):]
-        if unsent_text or remaining_copy_blocks or (media_files and last_is_copy_block):
+        in_flight = bool(t.standalone_in_flight)
+        unsent = payloads[index + int(in_flight):]
+        if unsent:
+            first_text, _, first_is_copy = unsent[0]
             _queue_for_live_reconnect(
-                t, unsent_text, media_files, delivery_errors, copy_blocks=remaining_copy_blocks,
+                t, "" if first_is_copy else first_text, media_files, delivery_errors,
+                copy_blocks=[text for text, _, is_copy in unsent if is_copy],
                 in_flight=in_flight)
-        return False
+        return in_flight
     _mark_formatting_degraded(t)
     # Standalone senders report per-file attachment failures in ``warnings`` while returning
     # success; surface them so a vanished attachment doesn't mark the run ok.
@@ -1665,29 +1566,6 @@ def _uses_external_delivery_queue(job: dict, adapters, targets: list, external_e
         and external_execution == str(job.get("execution_id") or "")
         and any(target["platform"] not in (BOT_CHAT_PLATFORM, ROOM_PLATFORM) for target in targets)
     )
-
-
-def _unresolved_delivery_outcome(job: dict, for_failure: bool) -> Optional[str]:
-    """``_deliver_result`` outcome when no target resolved: None (not a failure) for ``local`` and
-    origin-less ``origin`` (CLI jobs never capture an origin — a spurious error every run), else
-    an error string."""
-    deliver_value = _normalize_deliver_value(_delivery_lane_value(job, for_failure=for_failure))
-    if deliver_value == "local":
-        return None
-    if deliver_value == "origin":
-        logger.info(
-            # deliver=origin with no resolvable origin and no configured home channels: treat as local
-            # rather than reporting an error. CLI-created jobs never capture a {platform, chat_id} origin,
-            # so failing here would make every CLI `deliver=origin` (or auto-detect) job emit a spurious "no
-            # delivery target resolved" error on every run (#43014). The output is still persisted in
-            # last_output for `cron list`/resume.
-            "Job '%s': deliver=origin but no origin or home channels — "
-            "skipping delivery (output saved in last_output)",
-            job.get("name", job.get("id", "?")))
-        return None
-    msg = f"no delivery target resolved for deliver={deliver_value}"
-    logger.warning("Job '%s': %s", job["id"], msg)
-    return msg
 
 
 def _should_wrap_cron_response(job: dict, user_cfg: Any) -> bool:
@@ -1882,6 +1760,9 @@ def _deliver_result(
             target_errors=target_errors, delivery_errors=delivery_errors,
             unverified_targets=unverified_targets, copy_blocks=target_blocks,
         )
+        # A reconnect handoff covers only the fallback payload. A partial live
+        # send or a thread routing error on this same target still needs an alert.
+        live_failed = len(delivery_errors) != errors_before
         if not delivered:
             remaining_content = "" if t.live_delivered_text else target_content
             remaining_blocks = target_blocks[t.live_delivered_copy_count:]
@@ -1889,8 +1770,9 @@ def _deliver_result(
                 t, remaining_content, media_files, target_errors, delivery_errors,
                 copy_blocks=remaining_blocks))
         reached += bool(delivered)
-        lost_targets += (len(delivery_errors) != errors_before
-                         and t.where not in job.get("_delivery_deferred_targets", ()))
+        if live_failed or (len(delivery_errors) != errors_before
+                           and t.where not in job.get("_delivery_deferred_targets", ())):
+            lost_targets += 1
 
     # Filter-time drops apply to every target; report them once. A run whose every target was
     # suppressed sent nothing, so there is no drop to report.

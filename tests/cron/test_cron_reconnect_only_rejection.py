@@ -278,6 +278,42 @@ def test_multipart_standalone_failure_queues_every_unsent_part(monkeypatch, gate
     assert t.job["_delivery_deferred_targets"] == ["telegram:-100:42"]
 
 
+def test_identical_executions_keep_separate_reconnect_rows(monkeypatch, gateway_loop):
+    from cron.scheduler_delivery_reconnect import queue_for_live_reconnect
+
+    for execution in ("run-1", "run-2"):
+        t = _degraded_target(monkeypatch, gateway_loop, "same-job")
+        t.job["execution_id"] = execution
+        queue_for_live_reconnect(t, "answer", [], [], copy_blocks=["copy"])
+
+    claimed = dl.sweep_failed_for_runtime("telegram", profile="satellite")
+    assert sorted(row["content"] for row in claimed) == ["[[copy]]\ncopy\n[[/copy]]"] * 2 + ["answer"] * 2
+
+
+def test_deferred_copy_does_not_hide_a_partial_text_send(monkeypatch, gateway_loop):
+    from gateway.delivery import PartialDeliveryError
+
+    t = _degraded_target(monkeypatch, gateway_loop, "partial")
+    t.job.update(deliver="telegram:-100:42", wrap_response=False)
+    t.live_adapter_ready = True
+
+    async def send(platform, chat_id, content, metadata=None):
+        if metadata.get("copy_block"):
+            return SendResult(success=False, error="send_path_degraded", retryable=True)
+        result = SendResult(success=False, raw_response={"delivered_chunks": 1, "total_chunks": 2})
+        raise PartialDeliveryError("second chunk failed", result)
+
+    t.transport.send = send
+    monkeypatch.setattr(sd, "_prepare_target_delivery", lambda *a, **kw: t)
+    monkeypatch.setattr(sd, "_short_reconnect_wait", lambda *a: None)
+    monkeypatch.setattr(sd, "_standalone_send", lambda *a, **kw: (None, "no token"))
+    error = sd._deliver_result(t.job, "answer\n[[copy]]\ncopy\n[[/copy]]")
+    assert "delivered 1 of 2 chunks" in error
+    assert [row["content"] for row in dl.sweep_failed_for_runtime("telegram", profile="satellite")] == [
+        "[[copy]]\ncopy\n[[/copy]]"]
+    assert not t.job["_delivery_deferred_only"]
+
+
 def test_unqueued_media_keeps_the_target_lost(monkeypatch, gateway_loop):
     t = _degraded_target(monkeypatch, gateway_loop, "job-media")
     monkeypatch.setattr(sd, "_standalone_send", lambda *a, **k: (None, "You must pass the token from BotFather"))

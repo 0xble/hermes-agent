@@ -719,6 +719,23 @@ def test_a_failed_result_delivery_is_queued_to_the_owner_once(tmp_path, monkeypa
     assert "check-in" in alerts[0][2] and "chat not found" in alerts[0][2]
 
 
+def test_unroutable_owner_notice_leaves_incident_detected(tmp_path, monkeypatch):
+    from cron import delivery_queue as queue, incidents, scheduler, scheduler_delivery
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    monkeypatch.setattr(incidents, "_db_path", lambda: tmp_path / "incidents.db")
+    monkeypatch.setattr(scheduler_delivery, "_iter_home_target_platforms", lambda: ())
+    queue.enqueue("exec-a", {"id": "job-a", "deliver": "telegram:42"}, "result")
+    assert queue.drain(Mock(return_value="chat not found"), limit=1) == 1
+    assert scheduler.drain_delivery_queue(adapters={}, loop=None) == 1
+
+    notice = queue.get_status("delivery-failed:exec-a")
+    assert notice["status"] == "failed"
+    assert "no delivery target" in notice["error"]
+    assert [row["job_id"] for row in incidents.list_incidents(state="detected")] == ["job-a"]
+    assert scheduler.drain_delivery_queue(adapters={}, loop=None) == 0
+
+
 def test_delivered_and_failure_notice_sends_never_alert_the_owner(tmp_path, monkeypatch):
     import cron.delivery_queue as queue
 
