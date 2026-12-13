@@ -5,10 +5,7 @@ normalize model name -> metadata lookup -> build result. Provider switching uses
 exclusively; colons are reserved for OpenRouter variant suffixes (``:free``, ``:extended``)."""
 
 from __future__ import annotations
-from hermes_cli.model_switch_secrets import (
-    _scoped_key_env
-)
-
+from hermes_cli.model_switch_secrets import _scoped_key_env
 
 import logging
 import os
@@ -637,16 +634,8 @@ class ModelSwitchRequest:
 
 
 def parse_model_switch_args(raw: str) -> ModelSwitchRequest:
-    """The ONE parser for every /model surface: tokenization plus flag-conflict validation.
-
-    ``--once`` + ``--global`` -> ``MODEL_SWITCH_ERR_ONCE_WITH_GLOBAL``; ``--once`` with neither
-    a model nor ``--provider`` -> ``MODEL_SWITCH_ERR_ONCE_REQUIRES_TARGET``; an unknown
-    ``--reasoning`` level -> ``MODEL_SWITCH_ERR_BAD_REASONING``; ``reset`` with any flag ->
-    ``MODEL_SWITCH_ERR_RESET_WITH_FLAGS`` (see :attr:`ModelSwitchRequest.is_reset`). Targets pass through
-    untouched (bare names, ``vendor/model``, ``vendor:model``) for :func:`switch_model`."""
+    """Validate /model flags across surfaces. Only a standalone reset alias is a command."""
     raw = str(raw or "")
-    # Telegram turns an iOS em dash into --. Only the entire argument aliases reset:
-    # never promote a flag-like target into an administrative reset or a provider model.
     text = raw.strip().lower()
     alias = text in ("--reset", "—reset")
     parsed = parse_model_flags_detailed(MODEL_SWITCH_RESET_TOKEN if alias else raw)

@@ -2,6 +2,17 @@
 from __future__ import annotations
 
 
+def skip_attended_switch(turn, agent, commit):
+    """A pending reset takes precedence over a pin, but never over another route owner."""
+    if attended_switch_exempt(turn._runner, turn._ctx, agent):
+        return True
+    signal = getattr(agent, "_attended_model_reset", None)
+    if not commit and signal is not None and signal.is_set() is True and not agent._attended_model_reset_applied:
+        apply_wait_reset(turn, agent)
+        return True
+    return isinstance(getattr(agent, "_pinned_fallback_model", None), str)
+
+
 def apply_wait_reset(turn, agent):
     """Resolve the reset on the owning thread before request assembly, never on the gateway loop."""
     from agent.agent_runtime_helpers import switch_model

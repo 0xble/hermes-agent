@@ -6,10 +6,7 @@ for GatewayRunner (mixin bound via the MRO).
 """
 
 from __future__ import annotations
-from gateway.run_busy_keys import (
-    _strip_slot, _tail_has_slot, _same_chat_key_slots
-)
-
+from gateway.run_busy_keys import _strip_slot, _tail_has_slot, _same_chat_key_slots
 
 import logging
 from typing import TYPE_CHECKING
