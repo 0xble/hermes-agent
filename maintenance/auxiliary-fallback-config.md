@@ -7,7 +7,16 @@ Fork patch identity: `auxiliary-fallback-config`
 The runtime already consumes `auxiliary.<task>.fallback_chain`. Declare an
 inert empty-list default for shared side-LLM tasks, maintenance, and title
 generation so the config CLI recognizes their valid paths. `auxiliary.review`
-is a delegation subagent, not an auxiliary side-LLM consumer.
+is a delegation subagent, not an auxiliary side-LLM consumer. It passes an
+explicit `fallback_chain` (including `[]`) to delegation as `fallback_providers`.
+Background review binds its own chain to its agent, not to other cache-parity
+forks. Same-model background review keeps the parent's reasoning for cache
+parity. Native Responses and Messages adapters translate the custom profile's
+`reasoning_effort` when no native reasoning configuration takes precedence.
+
+Run `scripts/run_tests.sh tests/agent/test_review_failover.py tests/agent/test_auxiliary_proxy_effort.py`
+to verify provider switching, empty chains, credential isolation and native effort.
+Retire these bindings when upstream passes both tests without the patch.
 
 Absent and empty chains keep existing request behavior. Config check and
 migration must not backfill these fields into a sparse current-version file.
