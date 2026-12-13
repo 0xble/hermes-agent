@@ -12,14 +12,15 @@ from gateway.run_notifications_ownership import owns_notice_work
 
 logger = logging.getLogger('gateway.run')
 
-# Appended to a failed completion's wake. A stale exit from an attempt the owner already retried
+# Added to a failed completion's wake. A stale exit from an attempt the owner already retried
 # used to be forced onto the user over the owner's NO_REPLY (#7801).
 OWNER_SCREEN_NOTE = (
     "[This is a failed completion of your own background work. Recover it within your authority if "
-    "you can. If it is stale, already handled, superseded by a later success, or Hermes will retry it, "
-    "reply exactly NO_REPLY. Tell the user only when it changes an outcome they are waiting on, leaves "
-    "a material risk you cannot contain, or needs their decision or action: once, with the impact and "
-    "the next step.]")
+    "you can. A failure that is stale, already handled, superseded by a later success, or that Hermes "
+    "will retry needs no user-facing reply: if nothing else in this notification needs one either, "
+    "reply exactly NO_REPLY. Tell the user about the failure only when it changes an outcome they are "
+    "waiting on, leaves a material risk you cannot contain, or needs their decision or action: once, "
+    "with the impact and the next step.]")
 
 
 class GatewayNotificationsMixin:
@@ -40,6 +41,16 @@ class GatewayNotificationsMixin:
             or not self._completion_is_failure(evt)
         ):
             return text
+        # Inside the generated payload (else ahead of the provenance footer), so boundary helpers
+        # never read the note as human text and a busy-session fold can still strip the footer.
+        from gateway.run_notifications import INTERNAL_NOTIFICATION_FOOTER
+        from tools.process_registry_notifications import PROCESS_NOTIFICATION_END
+        payload, boundary, after = text.rpartition(f"\n{PROCESS_NOTIFICATION_END}")
+        if boundary:
+            return f"{payload}\n{OWNER_SCREEN_NOTE}{boundary}{after}"
+        body, footer, tail = text.rstrip().rpartition(INTERNAL_NOTIFICATION_FOOTER)
+        if footer and not tail:
+            return f"{body.rstrip()}\n\n{OWNER_SCREEN_NOTE}\n\n{footer}"
         return text + "\n\n" + OWNER_SCREEN_NOTE
 
     @dataclasses.dataclass

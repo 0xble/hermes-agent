@@ -163,3 +163,40 @@ def test_failed_completion_is_admitted_with_no_forced_reply_metadata(harness):
     for event in _screened_wakes(harness).values():
         assert not {"background_completion_blocker", "background_completion_blocker_key"} & set(event.metadata)
         assert not {"background_completion_blocker"} & set(persisted_user_metadata_for_event(event))
+
+
+def _formatted_failed_wakes(h):
+    """Failed wakes built by the real formatters, framed by PROCESS_NOTIFICATION_END."""
+    from tools.process_registry_notifications import format_process_notification
+    failed = _process("proc_synthetic_failed", 1)
+    coalesced = h.runner._format_coalesced_process_completions(
+        [("t1", _process("proc_synthetic_ok", 0), None), ("t2", failed, None)])
+    return [_wake(h, format_process_notification(failed), failed), _wake(h, coalesced, failed)]
+
+
+def test_screening_note_stays_inside_the_generated_boundary(harness):
+    """Without structured provenance the wake is still all generated, and a human steer folded after
+    it is the only human text."""
+    from agent.prompt_builder import STEER_MARKER_CLOSE, STEER_MARKER_OPEN
+    from agent.synthetic_prompt import human_prompt_text
+    from gateway.run_notifications_completion import OWNER_SCREEN_NOTE
+
+    steer = "also, how long did it take?"
+    for event in _formatted_failed_wakes(harness):
+        assert OWNER_SCREEN_NOTE in event.text
+        assert human_prompt_text(event.text) is None
+        merged = f"{event.text}\n\n{STEER_MARKER_OPEN}\n{steer}\n{STEER_MARKER_CLOSE}"
+        assert human_prompt_text(merged) == steer
+
+
+def test_busy_fold_keeps_one_footer_and_both_failures(harness):
+    """Two failed wakes folded while busy keep each screening note and a single provenance footer."""
+    from gateway.run_notifications import INTERNAL_NOTIFICATION_FOOTER
+    from gateway.run_notifications_completion import OWNER_SCREEN_NOTE
+    from gateway.session_automation import _fold_completion
+
+    first, second = _formatted_failed_wakes(harness)
+    waiting = {"request_id": "first", "payload": {"text": first.text}}
+    _fold_completion(second, waiting, "second")
+    assert second.text.count(INTERNAL_NOTIFICATION_FOOTER) == 1
+    assert second.text.count(OWNER_SCREEN_NOTE) == 2
