@@ -14,6 +14,8 @@ from agent.secret_sources._cache import CachedFetch
                                                (0, 3600, False), (float('inf'), 31536000, False)])
 def test_source_bounds_transient_fallback_without_refreshing_cache(monkeypatch, tmp_path, limit, age, expected):
     monkeypatch.setattr(op, 'get_source_environment', dict)
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setattr(op, 'canonical_account', lambda onepass, account, default='': 'personal')
     monkeypatch.setattr(op, 'find_onepass', lambda _: Path('/synthetic/onepass'))
     monkeypatch.setattr(op, '_rate_limit_cooldown_active', lambda *a: True)
     store = Mock()

@@ -34,6 +34,25 @@ def _reset_caches():
     op._reset_cache_for_tests()
 
 
+# Tests that run an executable fake onepass, registry included. Every other test mocks the
+# subprocess layer, so it gets a registry that maps any selected account to itself.
+_REAL_REGISTRY_TESTS = ("test_onepass_", "test_batch_success", "test_batch_failure_falls",
+                        "test_batch_rate_limit_does_not")
+
+
+@pytest.fixture(autouse=True)
+def _launch_profile_home(monkeypatch, tmp_path):
+    """``home_path=tmp_path`` is this process's own profile unless a test routes another."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+
+@pytest.fixture(autouse=True)
+def _mocked_registry(monkeypatch, request):
+    if not request.node.name.startswith(_REAL_REGISTRY_TESTS):
+        monkeypatch.setattr(op, "canonical_account",
+                            lambda onepass, account, default="": account or default or "personal")
+
+
 @pytest.fixture(autouse=True)
 def _legacy_read_fixtures(monkeypatch, request):
     # These subprocess mocks model one exact read per reference (the value on
@@ -94,7 +113,7 @@ def test_validate_references_filters_bad_names_and_refs():
 
 
 def test_fetch_happy_path(monkeypatch, tmp_path):
-    fake_op = tmp_path / "op"
+    fake_op = tmp_path / "onepass"
     fake_op.write_text("")
     values = {
         "op://Private/OpenAI/api key": "sk-abc\n",
@@ -126,7 +145,7 @@ def test_fetch_happy_path(monkeypatch, tmp_path):
 
 
 def test_fetch_read_failure_becomes_warning(monkeypatch, tmp_path):
-    fake_op = tmp_path / "op"
+    fake_op = tmp_path / "onepass"
     fake_op.write_text("")
     monkeypatch.setattr(
         op.subprocess, "run", lambda *a, **k: _err(1, "\x1b[31m[ERROR] not signed in\x1b[0m")
@@ -140,7 +159,8 @@ def test_fetch_read_failure_becomes_warning(monkeypatch, tmp_path):
     # ANSI control sequences are fully scrubbed from the surfaced message.
     assert "\x1b" not in warnings[0]
     assert "[31m" not in warnings[0]
-    assert "not signed in" in warnings[0]
+    # Only the failure kind is reported, never the child's own text.
+    assert warnings[0] == "onepass read failed for 'op://V/I/F': unauthorized"
 
 
 
@@ -157,7 +177,7 @@ def test_fetch_read_failure_becomes_warning(monkeypatch, tmp_path):
 
 
 def test_inprocess_cache_hit(monkeypatch, tmp_path):
-    fake_op = tmp_path / "op"
+    fake_op = tmp_path / "onepass"
     fake_op.write_text("")
     calls = {"n": 0}
 
@@ -183,7 +203,7 @@ def test_inprocess_cache_hit(monkeypatch, tmp_path):
 
 def test_connect_credential_change_invalidates_cache(monkeypatch, tmp_path):
     """A different 1Password Connect identity must not reuse a cached value."""
-    fake_op = tmp_path / "op"
+    fake_op = tmp_path / "onepass"
     fake_op.write_text("")
     calls = {"n": 0}
 
@@ -220,7 +240,7 @@ def test_connect_credential_change_invalidates_cache(monkeypatch, tmp_path):
 
 
 def test_find_onepass_pinned_path_not_on_path(tmp_path, monkeypatch):
-    pinned = tmp_path / "op"
+    pinned = tmp_path / "onepass"
     pinned.write_text("")
     pinned.chmod(0o755)
     # PATH lookup must NOT be consulted when a binary_path is pinned.
@@ -262,7 +282,7 @@ def test_apply_missing_binary_sets_error(monkeypatch):
 
 
 def test_apply_sets_env(monkeypatch, tmp_path):
-    fake_op = tmp_path / "op"
+    fake_op = tmp_path / "onepass"
     fake_op.write_text("")
     monkeypatch.setattr(op, "find_onepass", lambda binary_path="": fake_op)
     monkeypatch.setattr(op.subprocess, "run", lambda *a, **k: _ok("resolved-val"))
@@ -277,7 +297,7 @@ def test_apply_sets_env(monkeypatch, tmp_path):
 
 
 def test_apply_skips_before_fetch_when_not_overriding(monkeypatch, tmp_path):
-    fake_op = tmp_path / "op"
+    fake_op = tmp_path / "onepass"
     fake_op.write_text("")
     monkeypatch.setattr(op, "find_onepass", lambda binary_path="": fake_op)
     monkeypatch.setenv("MY_OP_KEY", "from-env")
@@ -299,7 +319,7 @@ def test_apply_skips_before_fetch_when_not_overriding(monkeypatch, tmp_path):
 
 
 def test_apply_never_overrides_token_var(monkeypatch, tmp_path):
-    fake_op = tmp_path / "op"
+    fake_op = tmp_path / "onepass"
     fake_op.write_text("")
     monkeypatch.setattr(op, "find_onepass", lambda binary_path="": fake_op)
     monkeypatch.setenv("OP_SERVICE_ACCOUNT_TOKEN", "original")
@@ -326,9 +346,18 @@ def test_apply_never_overrides_token_var(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 
 
+def _auth_fp(tmp_path, account="personal"):
+    """The auth fingerprint fetch uses for the fake ``tmp_path/onepass`` in the launch profile."""
+    identity = op.onepass_identity(tmp_path / "onepass", account, os.environ.get("ONEPASSWORD_HOME", ""))
+    return op._auth_fingerprint(op._DEFAULT_TOKEN_ENV, onepass_identity=identity)
+
+
+def _key(tmp_path, refs, account="personal"):
+    return (_auth_fp(tmp_path, account), account, str(tmp_path), op._refs_fingerprint(refs))
+
+
 def _entry(tmp_path, refs, ttl=300):
-    key = (op._auth_fingerprint(op._DEFAULT_TOKEN_ENV), "", str(tmp_path), op._refs_fingerprint(refs))
-    return op._STORE.disk.read(key, ttl, tmp_path)
+    return op._STORE.disk.read(_key(tmp_path, refs), ttl, tmp_path)
 
 
 def test_partial_pull_caches_resolved_refs_and_retries_only_the_failure(monkeypatch, tmp_path):
@@ -339,7 +368,7 @@ def test_partial_pull_caches_resolved_refs_and_retries_only_the_failure(monkeypa
     only the failed reference re-read — and reuse must not extend their TTL, or a
     perpetually flaky reference would keep carried-over values alive forever.
     """
-    fake_op = tmp_path / "op"
+    fake_op = tmp_path / "onepass"
     fake_op.write_text("")
     refs = {"GOOD": "op://V/good/F", "FLAKY": "op://V/flaky/F"}
     reads: list[str] = []
@@ -389,7 +418,7 @@ def test_per_reference_timeout_is_visible_to_the_orchestrator(monkeypatch, tmp_p
     resolved values still apply. Without a separate signal the orchestrator cannot tell
     that a value is missing for a reason a retry would fix.
     """
-    fake_op = tmp_path / "op"
+    fake_op = tmp_path / "onepass"
     fake_op.write_text("")
     fake_op.chmod(0o755)  # a pinned binary_path must be executable to resolve
 
@@ -418,7 +447,7 @@ def test_degraded_kinds_keeps_every_failure_not_just_one(monkeypatch, tmp_path):
     Collapsing a run to one kind loses the only question the orchestrator asks. A bot
     token that timed out is retryable even if some other reference failed differently.
     """
-    fake_op = tmp_path / "op"
+    fake_op = tmp_path / "onepass"
     fake_op.write_text("")
     fake_op.chmod(0o755)
 
@@ -448,7 +477,7 @@ def test_identity_rejection_requires_that_nothing_resolved(monkeypatch, tmp_path
     attempted read", so one unreadable item would be judged a revoked identity and
     would take every good credential with it.
     """
-    fake_op = tmp_path / "op"
+    fake_op = tmp_path / "onepass"
     fake_op.write_text("")
     refs = {"A": "op://V/a/F", "B": "op://V/b/F"}
 
@@ -459,7 +488,7 @@ def test_identity_rejection_requires_that_nothing_resolved(monkeypatch, tmp_path
     op._reset_cache_for_tests(tmp_path)
     # Seed a stale entry so there is something to evict.
     op._STORE.store(
-        (op._auth_fingerprint(op._DEFAULT_TOKEN_ENV), "", str(tmp_path), op._refs_fingerprint(refs)),
+        _key(tmp_path, refs),
         op.CachedFetch(secrets={}, fetched_at=time.time()), 300, tmp_path)
 
     secrets, _ = op.fetch_onepassword_secrets(
@@ -476,7 +505,7 @@ def test_one_auth_failure_never_discards_values_that_resolved(monkeypatch, tmp_p
     one forbidden item was read as a revoked identity, which returned nothing at all and
     deleted the cache file. It oscillated, losing every credential on alternate starts.
     """
-    fake_op = tmp_path / "op"
+    fake_op = tmp_path / "onepass"
     fake_op.write_text("")
     refs = {"KEEP": "op://V/keep/F", "DENIED": "op://V/denied/F"}
 
@@ -505,7 +534,7 @@ def test_one_forbidden_item_does_not_block_caching_the_rest(monkeypatch, tmp_pat
     identity would block caching for the whole reference set on every call, which is the
     exact cost this change exists to remove.
     """
-    fake_op = tmp_path / "op"
+    fake_op = tmp_path / "onepass"
     fake_op.write_text("")
     refs = {"OK": "op://V/ok/F", "FORBIDDEN": "op://V/forbidden/F"}
     reads: list[str] = []
@@ -557,7 +586,7 @@ def test_expired_values_carry_a_start_through_a_1password_outage(monkeypatch, tm
     The expired entry is served for this call only: it is not re-stored with a fresh
     timestamp, so the next start asks 1Password again instead of trusting it forever.
     """
-    fake_op = tmp_path / "op"
+    fake_op = tmp_path / "onepass"
     fake_op.write_text("")
     refs = {"A": "op://V/a/F", "B": "op://V/b/F"}
     failing = {"on": False}
@@ -582,7 +611,7 @@ def test_expired_values_carry_a_start_through_a_1password_outage(monkeypatch, tm
 
 def _counting_op(monkeypatch, tmp_path, *, rate_limited):
     """Fake `op` that records every read and answers 429 while ``rate_limited['on']``."""
-    fake_op = tmp_path / "op"
+    fake_op = tmp_path / "onepass"
     fake_op.write_text("")
     calls = []
 
@@ -680,7 +709,7 @@ def test_a_fresh_cache_hit_ignores_the_cooldown(monkeypatch, tmp_path):
     fake_op, calls = _counting_op(monkeypatch, tmp_path, rate_limited=limited)
     op._reset_cache_for_tests(tmp_path)
     op.fetch_onepassword_secrets(references=refs, cache_ttl_seconds=300, binary=fake_op, home_path=tmp_path)
-    op._record_rate_limit_cooldown(op._cooldown_key(op._auth_fingerprint("OP_SERVICE_ACCOUNT_TOKEN"), ""), tmp_path)
+    op._record_rate_limit_cooldown(op._cooldown_key(_auth_fp(tmp_path), "personal"), tmp_path)
     op._CACHE.clear()
     calls.clear()
     secrets, warnings = op.fetch_onepassword_secrets(
@@ -704,7 +733,7 @@ def test_the_cooldown_marker_holds_no_secret_material(monkeypatch, tmp_path):
 
 def test_rejected_identity_never_falls_back_to_expired_values(monkeypatch, tmp_path):
     """A revoked or wrong token is a real credential problem, not an outage to paper over."""
-    fake_op = tmp_path / "op"
+    fake_op = tmp_path / "onepass"
     fake_op.write_text("")
     refs = {"A": "op://V/a/F"}
     failing = {"on": False}
@@ -722,7 +751,7 @@ def test_rejected_identity_never_falls_back_to_expired_values(monkeypatch, tmp_p
 
 
 def test_expired_values_of_another_identity_are_never_served(monkeypatch, tmp_path):
-    fake_op = tmp_path / "op"
+    fake_op = tmp_path / "onepass"
     fake_op.write_text("")
     refs = {"A": "op://V/a/F"}
     failing = {"on": False}
@@ -775,7 +804,9 @@ args = sys.argv[1:]
 account = ""
 if args[:1] == ["--account"]:
     account, args = args[1], args[2:]
-entry = {"cmd": args[:2], "account": account}
+entry = {"cmd": args[:2], "account": account, "home": os.environ.get("ONEPASSWORD_HOME", ""),
+         "token": bool(os.environ.get("OP_SERVICE_ACCOUNT_TOKEN")),
+         "env_account": os.environ.get("ONEPASSWORD_ACCOUNT", "")}
 def log(**extra):
     with (here / "calls.jsonl").open("a") as stream:
         stream.write(json.dumps({**entry, **extra}) + "\\n")
@@ -789,7 +820,7 @@ if args[:2] == ["secrets", "run"]:
         entry["account"] = account
     path = args[args.index("--env-file") + 1]
     assert (Path(path).stat().st_mode & 0o777) == 0o600
-    assert (Path(args[args.index("--") + 4]).stat().st_mode & 0o777) == 0o600
+    assert (Path(args[args.index("-c") + 2]).stat().st_mode & 0o777) == 0o600
     mapping = dict(line.split("=", 1) for line in Path(path).read_text().splitlines())
     assert len(set(mapping.values())) == len(mapping)  # duplicate refs are sent only once
     values = {n: state["cached"][r] for n, r in mapping.items() if r in state["cached"]}
@@ -809,6 +840,18 @@ if args[:2] == ["secrets", "run"]:
         values.update({n: state["live"][r] for n, r in misses.items()})
     child = args[args.index("--") + 1:]
     sys.exit(subprocess.call(child, env={**os.environ, **values}))
+if args[:1] == ["run"]:
+    # Live: every reference goes to the provider, no manifest cache.
+    path = args[args.index("--env-file") + 1]
+    mapping = dict(line.split("=", 1) for line in Path(path).read_text().splitlines())
+    log(cached=0, live=len(mapping))
+    provider = {**state["cached"], **state["live"]}
+    unknown = [r for r in mapping.values() if r not in provider]
+    if unknown:
+        print("[ERROR] could not read secret " + unknown[0] + ": isn't a field", file=sys.stderr)
+        sys.exit(1)
+    child = args[args.index("--") + 1:]
+    sys.exit(subprocess.call(child, env={**os.environ, **{n: provider[r] for n, r in mapping.items()}}))
 if args[:1] == ["read"]:
     ref = args[-1]
     log(live=1)
@@ -974,6 +1017,12 @@ def test_onepass_never_invokes_op(monkeypatch, tmp_path):
     assert argvs and all(Path(a[0]).name == "onepass" for a in argvs)
 
 
+def _verb(command):
+    """The onepass subcommand, after any leading ``--account <key>``."""
+    rest = command[1:]
+    return rest[2] if rest[:1] == ["--account"] else rest[0]
+
+
 @pytest.mark.parametrize("reference", ["op://V/$NO_COLOR/a", "op://V/I #other/a", 'op://V/"I"/a', r"op://V/I\x/a", "op://V/I\nother/a", "op://V/I\rother/a"])
 def test_batch_dotenv_sensitive_references_use_exact_read(monkeypatch, tmp_path, reference):
     calls = []
@@ -981,22 +1030,22 @@ def test_batch_dotenv_sensitive_references_use_exact_read(monkeypatch, tmp_path,
 
     def run_cli(command, **kwargs):
         calls.append(command)
-        if command[1] == "read":
+        if "read" in command:
             return _ok("exact:" + command[-1] + "\n")
         mapping = dict(line.split("=", 1) for line in Path(command[command.index("--env-file") + 1]).read_text().splitlines())
         # A live miss reaches op run, which applies dotenv parsing before secret resolution. The documented
         # $VAR expansion alone can select another existing item without an error.
         expanded = {name: ref.replace("$NO_COLOR", kwargs["env"]["NO_COLOR"]) for name, ref in mapping.items()}
-        Path(command[command.index("--") + 4]).write_text(json.dumps({name: "exact:" + ref for name, ref in expanded.items()}))
+        Path(command[command.index("-c") + 2]).write_text(json.dumps({name: "exact:" + ref for name, ref in expanded.items()}))
         return _ok("")
 
     monkeypatch.setattr(op, "run_cli", run_cli)
     secrets, warnings = op.fetch_onepassword_secrets(
-        references={"SAFE": safe, "SENSITIVE": reference, "COPY": reference}, binary=tmp_path / "op", use_cache=False)
+        references={"SAFE": safe, "SENSITIVE": reference, "COPY": reference}, binary=tmp_path / "onepass", use_cache=False)
     assert secrets == {"SAFE": "exact:" + safe, "SENSITIVE": "exact:" + reference, "COPY": "exact:" + reference}
     assert warnings == []
-    assert [call[1] for call in calls] == ["secrets", "read"]
-    assert all(call[-1] == reference for call in calls if call[1] == "read")
+    assert [_verb(call) for call in calls] == ["secrets", "read"]
+    assert all(call[-1] == reference for call in calls if _verb(call) == "read")
 
 
 def test_batch_rate_limit_also_stops_exact_sensitive_reads(monkeypatch, tmp_path):
@@ -1007,15 +1056,15 @@ def test_batch_rate_limit_also_stops_exact_sensitive_reads(monkeypatch, tmp_path
     monkeypatch.setattr(op, "run_cli", rate_limited)
     refs = {"SAFE": "op://V/I/a", "SENSITIVE": "op://V/$NO_COLOR/a"}
     for _ in range(2):
-        secrets, warnings = op.fetch_onepassword_secrets(references=refs, binary=tmp_path / "op", home_path=tmp_path)
+        secrets, warnings = op.fetch_onepassword_secrets(references=refs, binary=tmp_path / "onepass", home_path=tmp_path)
         assert secrets == {}
         assert warnings
-    assert len(calls) == 1 and calls[0][1:3] == ["secrets", "run"]
+    assert len(calls) == 1 and calls[0][1:3] == ["secrets", "run"] and "--account" in calls[0]
 
 
 def test_reason_survives_a_long_item_path(monkeypatch, tmp_path):
     """op names the vault and item before the reason; a long item name must not hide it."""
-    fake_op = tmp_path / "op"
+    fake_op = tmp_path / "onepass"
     fake_op.write_text("")
     ref = "op://Default/MERCURY_API_KEY_HOST_HOME_CLEANERS_MYRTLE_BEACH/credential"
     stderr = ("[ERROR] 2026/09/24 21:50:11 could not read secret '" + ref + "': could not get item "
@@ -1030,7 +1079,7 @@ def test_reason_survives_a_long_item_path(monkeypatch, tmp_path):
 
 def test_apply_never_sets_launch_only_key(monkeypatch, tmp_path):
     """#135200: an ``op://`` item named ``HERMES_MANAGED_DIR`` must not repoint managed scope."""
-    fake_op = tmp_path / "op"
+    fake_op = tmp_path / "onepass"
     fake_op.write_text("")
     monkeypatch.setattr(op, "find_onepass", lambda binary_path="": fake_op)
     monkeypatch.setenv("HERMES_MANAGED_DIR", "/launch/admin")
@@ -1045,7 +1094,7 @@ def test_apply_never_sets_launch_only_key(monkeypatch, tmp_path):
 
 def test_apply_never_sets_lowercase_launch_only_key(monkeypatch, tmp_path):
     """Case-variant of the above: on Windows ``hermes_managed_dir`` sets the real key."""
-    fake_op = tmp_path / "op"
+    fake_op = tmp_path / "onepass"
     fake_op.write_text("")
     monkeypatch.setattr(op, "find_onepass", lambda binary_path="": fake_op)
     monkeypatch.delenv("hermes_managed_dir", raising=False)
@@ -1056,3 +1105,214 @@ def test_apply_never_sets_lowercase_launch_only_key(monkeypatch, tmp_path):
     )
     assert "hermes_managed_dir" in result.skipped
     assert "hermes_managed_dir" not in os.environ
+
+
+# ---------------------------------------------------------------------------
+# Review regressions: profile isolation, child isolation, account selection,
+# cache identity and diagnostics.
+# ---------------------------------------------------------------------------
+
+
+def _routed_profile(tmp_path):
+    profile = tmp_path / "profiles" / "worker"
+    profile.mkdir(parents=True)
+    return profile
+
+
+def test_onepass_routed_profile_uses_private_state_and_its_own_token(monkeypatch, tmp_path):
+    """A profile this process serves for someone else never reaches the launch profile's
+    stored onepass bindings or shared manifest cache: private state home, own token, live run."""
+    binary = _fake_batch_binary(tmp_path)
+    launch_state = tmp_path / "launch-onepass"
+    launch_state.mkdir()
+    (launch_state / "auth.json").write_text("{}")
+    monkeypatch.setenv("ONEPASSWORD_HOME", str(launch_state))
+    monkeypatch.setenv("OP_SERVICE_ACCOUNT_TOKEN", "synthetic-profile-token")
+    profile = _routed_profile(tmp_path)
+    secrets, warnings = op.fetch_onepassword_secrets(
+        references={"A": "op://V/I/a", "B": "op://V/I/b"}, binary=binary, account="personal",
+        home_path=profile, use_cache=False)
+    assert secrets == {"A": "first\nsecond", "B": "other"} and warnings == []
+    calls = _provider_calls(tmp_path)
+    assert [c["cmd"][:1] for c in calls] == [["run"]]
+    assert calls[0]["home"] == str(profile / "onepass_state") and calls[0]["token"]
+    assert not (profile / "onepass_state" / "auth.json").exists()
+
+
+def test_onepass_routed_profile_without_its_own_token_fails_closed(monkeypatch, tmp_path):
+    binary = _fake_batch_binary(tmp_path)
+    with pytest.raises(RuntimeError, match="needs its own service-account token"):
+        op.fetch_onepassword_secrets(references={"A": "op://V/I/a"}, binary=binary, account="personal",
+                                     home_path=_routed_profile(tmp_path), use_cache=False)
+    assert _fake_calls(tmp_path) == []
+
+
+def test_onepass_child_ignores_project_local_modules(monkeypatch, tmp_path):
+    """The child that holds resolved values must not import a module from the working directory."""
+    binary = _fake_batch_binary(tmp_path)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    marker = tmp_path / "imported.txt"
+    for name in ("json", "os", "sys", "sitecustomize", "usercustomize"):
+        (workspace / f"{name}.py").write_text(f"open({str(marker)!r}, 'a').write({name!r})\n")
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("PYTHONPATH", str(workspace))
+    secrets, _ = op.fetch_onepassword_secrets(references={"A": "op://V/I/a", "B": "op://V/I/b"},
+                                              binary=binary, account="personal", use_cache=False)
+    assert secrets == {"A": "first\nsecond", "B": "other"}
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("name", ["op", "op.exe", "OP"])
+def test_find_onepass_refuses_a_legacy_op_pin(tmp_path, name):
+    pinned = tmp_path / name
+    pinned.write_text("")
+    pinned.chmod(0o755)
+    assert op.find_onepass(str(pinned)) is None
+
+
+def test_find_onepass_refuses_a_link_that_resolves_to_op(tmp_path, monkeypatch):
+    real = tmp_path / "op"
+    real.write_text("")
+    real.chmod(0o755)
+    link = tmp_path / "bin" / "onepass"
+    link.parent.mkdir()
+    link.symlink_to(real)
+    assert op.find_onepass(str(link)) is None
+    monkeypatch.setattr(op.shutil, "which", lambda name, path=None: str(link))
+    assert op.find_onepass() is None
+
+
+def test_apply_reports_a_legacy_op_pin_without_running_it(monkeypatch, tmp_path):
+    pinned = tmp_path / "op"
+    pinned.write_text("#!/bin/sh\ntouch " + str(tmp_path / "ran") + "\n")
+    pinned.chmod(0o755)
+    result = op.OnePasswordSource().fetch(
+        {"enabled": True, "binary_path": str(pinned), "env": {"A": "op://V/I/a"}}, tmp_path)
+    assert result.error_kind == op.ErrorKind.BINARY_MISSING and "onepass" in result.error
+    assert not (tmp_path / "ran").exists()
+
+
+def test_onepass_empty_account_uses_the_profile_default_on_a_cold_mixed_batch(monkeypatch, tmp_path):
+    """The documented default (empty account) resolves ONEPASSWORD_ACCOUNT to a canonical key,
+    so uncached refs go out with an explicit --account instead of failing."""
+    binary = _fake_batch_binary(tmp_path)
+    monkeypatch.setenv("ONEPASSWORD_ACCOUNT", "my")
+    secrets, warnings = op.fetch_onepassword_secrets(
+        references={"A": "op://V/I/a", "B": "op://V/I/b", "GONE": "op://V/X/gone"}, binary=binary,
+        home_path=tmp_path)
+    assert secrets == {"A": "first\nsecond", "B": "other"} and len(warnings) == 1
+    assert {c["account"] for c in _provider_calls(tmp_path)} == {"personal"}
+
+
+def test_onepass_no_account_anywhere_fails_closed(monkeypatch, tmp_path):
+    binary = _fake_batch_binary(tmp_path)
+    with pytest.raises(RuntimeError, match="account_required"):
+        op.fetch_onepassword_secrets(references={"A": "op://V/I/a"}, binary=binary, use_cache=False)
+    assert _provider_calls(tmp_path) == []
+
+
+@pytest.mark.parametrize("configured", ["https://", "  /  ", "https://.1password.com/"])
+def test_onepass_selector_that_names_nothing_fails_closed(monkeypatch, tmp_path, configured):
+    binary = _fake_batch_binary(tmp_path)
+    monkeypatch.setenv("ONEPASSWORD_ACCOUNT", "my")
+    with pytest.raises(RuntimeError, match="not a registered onepass account"):
+        op.fetch_onepassword_secrets(references={"A": "op://V/I/a"}, binary=binary, account=configured,
+                                     use_cache=False)
+    assert _provider_calls(tmp_path) == []
+
+
+def _ambiguous_registry(tmp_path):
+    binary = _fake_batch_binary(tmp_path)
+    state = json.loads((tmp_path / "state.json").read_text())
+    state["registry"] = json.dumps([
+        {"key": "personal", "domain": "my.1password.com", "email": "shared@example.com", "selectors": ["my"]},
+        {"key": "family", "domain": "family.1password.com", "email": "shared@example.com",
+         "selectors": ["personal"]},
+        {"key": "", "domain": "blank.1password.com", "selectors": ["blank"]},
+    ])
+    (tmp_path / "state.json").write_text(json.dumps(state))
+    return binary
+
+
+def test_onepass_ambiguous_selector_fails_closed(monkeypatch, tmp_path):
+    binary = _ambiguous_registry(tmp_path)
+    with pytest.raises(RuntimeError, match="ambiguous onepass account"):
+        op.fetch_onepassword_secrets(references={"A": "op://V/I/a"}, binary=binary,
+                                     account="shared@example.com", use_cache=False)
+    with pytest.raises(RuntimeError, match="not a registered onepass account"):
+        op.fetch_onepassword_secrets(references={"A": "op://V/I/a"}, binary=binary, account="blank",
+                                     use_cache=False)
+    assert _provider_calls(tmp_path) == []
+
+
+def test_onepass_exact_canonical_key_wins_over_another_rows_selector(monkeypatch, tmp_path):
+    binary = _ambiguous_registry(tmp_path)
+    op.fetch_onepassword_secrets(references={"A": "op://V/I/a"}, binary=binary, account="personal",
+                                 use_cache=False)
+    assert {c["account"] for c in _provider_calls(tmp_path)} == {"personal"}
+
+
+@pytest.mark.parametrize("switch", ["ONEPASSWORD_ACCOUNT", "ONEPASSWORD_HOME", "stored_binding"])
+def test_onepass_cache_never_crosses_an_identity_switch(monkeypatch, tmp_path, switch):
+    """Same references, different effective onepass identity: the second fetch must ask onepass,
+    never serve the first identity's cached values."""
+    binary = _fake_batch_binary(tmp_path)
+    state_home = tmp_path / "state-a"
+    state_home.mkdir()
+    monkeypatch.setenv("ONEPASSWORD_HOME", str(state_home))
+    monkeypatch.setenv("ONEPASSWORD_ACCOUNT", "my")
+    refs = {"A": "op://V/I/a"}
+    op.fetch_onepassword_secrets(references=refs, binary=binary, home_path=tmp_path)
+    op.fetch_onepassword_secrets(references=refs, binary=binary, home_path=tmp_path)
+    assert len(_provider_calls(tmp_path)) == 1, "same identity: served from Hermes's cache"
+    op._CACHE.clear()
+    if switch == "ONEPASSWORD_ACCOUNT":
+        monkeypatch.setenv("ONEPASSWORD_ACCOUNT", "hostandhome")
+    elif switch == "ONEPASSWORD_HOME":
+        other = tmp_path / "state-b"
+        other.mkdir()
+        monkeypatch.setenv("ONEPASSWORD_HOME", str(other))
+    else:
+        (state_home / "auth.json").write_text('{"version": 1}')
+    op.fetch_onepassword_secrets(references=refs, binary=binary, home_path=tmp_path)
+    assert len(_provider_calls(tmp_path)) == 2
+
+
+def test_onepass_registry_is_reread_after_a_reinstall(monkeypatch, tmp_path):
+    binary = _fake_batch_binary(tmp_path)
+    op.fetch_onepassword_secrets(references={"A": "op://V/I/a"}, binary=binary, account="my", use_cache=False)
+    binary.write_text(binary.read_text() + "\n# reinstalled\n")
+    op.fetch_onepassword_secrets(references={"A": "op://V/I/a"}, binary=binary, account="my", use_cache=False)
+    assert [c["cmd"] for c in _fake_calls(tmp_path)].count(["registry", "list"]) == 2
+
+
+def test_onepass_diagnostics_never_echo_child_output(monkeypatch, tmp_path):
+    """A failing child may print anything, including a token or value; only allowlisted codes
+    and the failure kind reach warnings, exceptions and logs."""
+    sentinel = "SENTINEL-SECRET-1f2e3d"
+    binary = _fake_batch_binary(tmp_path, cached={})
+    (tmp_path / "failure.txt").write_text(f"invalid_token: token {sentinel} rejected (401 unauthorized)")
+    secrets, warnings = op.fetch_onepassword_secrets(
+        references={"A": "op://V/I/a", "B": "op://V/I/b"}, binary=binary, account="personal", use_cache=False)
+    assert secrets == {} and warnings
+    assert all(sentinel not in w for w in warnings)
+    assert any("invalid_token" in w and "unauthorized" in w for w in warnings)
+
+
+def test_onepass_registry_failure_never_echoes_child_output(monkeypatch, tmp_path):
+    sentinel = "SENTINEL-SECRET-9a8b7c"
+    binary = tmp_path / "onepass"
+    binary.write_text(f"#!/bin/sh\necho 'registry_failed {sentinel}' >&2\nexit 3\n")
+    binary.chmod(0o755)
+    with pytest.raises(RuntimeError) as exc:
+        op.fetch_onepassword_secrets(references={"A": "op://V/I/a"}, binary=binary, account="my",
+                                     use_cache=False)
+    assert sentinel not in str(exc.value)
+
+
+def test_safe_diagnostic_keeps_codes_and_kinds_only():
+    text = "\x1b[31m[ERROR] 2026/09/24 could not read secret 'op://V/hunter2/x': item_not_found; Too many requests"
+    assert op.safe_diagnostic(text) == "item_not_found; rate limited"
+    assert op.safe_diagnostic("[ERROR] 'hunter2' isn't an item in vault") == "not found"
+    assert op.safe_diagnostic("arbitrary words hunter2") == "unrecognised onepass error"

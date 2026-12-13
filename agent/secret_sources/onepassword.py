@@ -19,6 +19,7 @@ import json
 import logging
 import math
 import os
+import re
 import shutil
 import subprocess  # tests monkeypatch ``op.subprocess.run``; production goes through run_cli
 import sys
@@ -35,7 +36,7 @@ from agent.secret_sources.base import (
     ErrorKind, FetchResult, SecretSource, classify_cli_error, coerce_float,
     build_minimal_provider_env, get_source_environment, is_valid_env_name, run_cli,
 )
-from hermes_constants import is_launch_only_env_key
+from hermes_constants import hermes_home_key, is_launch_only_env_key
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +56,8 @@ _OP_ENV_ALLOWLIST = (
     "PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SystemRoot",
     "TMPDIR", "TMP", "TEMP", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "OP_CONFIG_DIR",
     "OP_ACCOUNT", "OP_CONNECT_HOST", "OP_CONNECT_TOKEN",
-    "ONEPASSWORD_HOME", "ONEPASSWORD_CACHE", "ONEPASSWORD_OP_BIN", "ONEPASSWORD_ACCOUNT",
+    # ONEPASSWORD_ACCOUNT is deliberately absent: Hermes always passes an explicit --account.
+    "ONEPASSWORD_HOME", "ONEPASSWORD_CACHE", "ONEPASSWORD_OP_BIN",
     # Lets a user skip op's desktop-app integration probe (which can hang with
     # no timeout on a wedged desktop container) and go straight to token auth.
     "OP_LOAD_DESKTOP_APP_SETTINGS",
@@ -86,7 +88,8 @@ _OP_ERROR_RULES = (
     (ErrorKind.TIMEOUT, ("timed out",)),
     (ErrorKind.BINARY_MISSING, ("not found on path", "not an executable", "failed to invoke")),
     (ErrorKind.NOT_CONFIGURED, ("not a registered onepass account", "not a declared account key",
-                                "account_required", "uncached variables require --account")),
+                                "account_required", "uncached variables require --account",
+                                "ambiguous onepass account", "needs its own service-account token")),
     (ErrorKind.AUTH_FAILED, ("unauthorized", "not signed in", "session expired",
                              "authentication", "401", "403")),
     # After AUTH_FAILED: a message naming both is a rejection, which must evict rather than
@@ -128,11 +131,13 @@ def _validate_references(references: Optional[dict[str, str]]) -> tuple[dict[str
     return valid, warnings
 
 
-def _auth_fingerprint(token_env: str) -> str:
-    """SHA-256 prefix over everything `op` would authenticate with (token, account,
-    Connect host/token, ``OP_SESSION_*``), so a new identity never sees old cached values."""
+def _auth_fingerprint(token_env: str, *, onepass_identity: str = "") -> str:
+    """SHA-256 prefix over everything that decides which identity answers: the token,
+    ``OP_*`` auth variables and the onepass identity (binary, canonical account, state
+    home and its stored bindings), so a new identity never sees old cached values."""
     source_env = get_source_environment()
-    parts: list[str] = [f"{label}={source_env.get(var, '')}" for label, var in (
+    parts: list[str] = ["scheme=onepass-v1", f"onepass={onepass_identity}"]
+    parts += [f"{label}={source_env.get(var, '')}" for label, var in (
         ("token", token_env), ("account", "OP_ACCOUNT"),
         ("connect_host", "OP_CONNECT_HOST"), ("connect_token", "OP_CONNECT_TOKEN"))]
     parts += [f"{key}={source_env[key]}" for key in sorted(source_env) if key.startswith("OP_SESSION_")]
@@ -186,12 +191,24 @@ def _record_rate_limit_cooldown(key: str, home_path: Optional[Path]) -> None:
         pass  # best-effort: without the marker the next start just probes once and stops
 
 
+LEGACY_OP_PIN_ERROR = ("points at the 1Password CLI `op`; Hermes now runs only onepass — "
+                       "set binary_path to the onepass executable or clear it")
+
+
+def is_legacy_op_binary(path: str | Path) -> bool:
+    """True when ``path`` is (or resolves to) the 1Password CLI ``op`` rather than onepass:
+    a binary_path pinned before the migration must never be executed."""
+    names = {Path(path).name, Path(os.path.realpath(path)).name}
+    return any(name.lower().removesuffix(".exe") == "op" for name in names)
+
+
 def find_onepass(binary_path: str = "", *, search_path: Optional[str] = None) -> Optional[Path]:
     """Resolve a usable ``onepass`` binary, or None. A pinned ``binary_path`` is used
     verbatim — pinned-but-missing returns None rather than falling back to PATH.
-    ``search_path`` resolves against another process's PATH (a service definition)."""
+    ``search_path`` resolves against another process's PATH (a service definition).
+    A path that is or resolves to ``op`` is refused (see :func:`is_legacy_op_binary`)."""
     found = binary_path or shutil.which("onepass", path=search_path)
-    if not found or (binary_path and not os.access(binary_path, os.X_OK)):
+    if not found or (binary_path and not os.access(binary_path, os.X_OK)) or is_legacy_op_binary(found):
         return None
     return Path(found)
 
@@ -203,13 +220,80 @@ def _scrub(text: str) -> str:
     return strip_ansi(text).replace("\x1b", "").strip()
 
 
-def _onepass_child_env(token_value: str) -> dict[str, str]:
+# onepass error codes that may appear in a diagnostic. Anything else a child prints (provider
+# text, a token, a resolved value) never leaves this module: see safe_diagnostic().
+_ONEPASS_ERROR_CODES = frozenset({
+    "account_mismatch", "account_required", "ambiguous_otp_field", "cache_corrupt", "cache_insecure",
+    "cache_locked", "cache_needs_repair", "credential_unavailable", "env_file_failed", "env_file_invalid",
+    "identity_mismatch", "invalid_account", "invalid_categories", "invalid_input", "invalid_limit",
+    "invalid_token", "item_ambiguous", "item_metadata_failed", "item_metadata_mismatch", "item_not_found",
+    "login_required", "manifest_invalid", "manifest_missing", "manifest_unreadable", "not_signed_in",
+    "onepass_unavailable", "op_missing", "provider_rate_limited", "provider_unavailable", "read_failed",
+    "reference_resolution_provider_error", "run_failed", "token_invalid", "unknown_account",
+    "unknown_alias", "unknown_op_flag", "unsupported_output", "vault_ambiguous", "vault_not_found",
+})
+# Canonical phrase per kind; each re-classifies to the same kind through _OP_ERROR_RULES.
+_KIND_PHRASES = {
+    ErrorKind.TIMEOUT: "timed out", ErrorKind.BINARY_MISSING: "failed to invoke",
+    ErrorKind.NOT_CONFIGURED: "account_required", ErrorKind.AUTH_FAILED: "unauthorized",
+    ErrorKind.RATE_LIMITED: "rate limited", ErrorKind.EMPTY_VALUE: "empty value",
+    ErrorKind.NETWORK: "network error",
+}
+_NOT_FOUND_MARKERS = ("not found", "isn't an item", "isn't a field", "isn't in vault", "no item",
+                      "could not find", "does not exist")
+
+
+def safe_diagnostic(stderr: str) -> str:
+    """Describe a onepass failure without echoing its output: recognised onepass error codes,
+    the failure kind's canonical phrase and a not-found marker. Child stderr can carry provider
+    text, and a misbehaving child could print a token or value, so none of it is copied."""
+    text = _scrub(stderr or "").lower()
+    if "rate_limited" in text:
+        text += " rate limited"
+    parts = sorted(set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", text)) & _ONEPASS_ERROR_CODES)
+    kind = _classify_op_error(text)
+    if kind in _KIND_PHRASES:
+        parts.append(_KIND_PHRASES[kind])
+    if any(marker in text for marker in _NOT_FOUND_MARKERS):
+        parts.append("not found")
+    return "; ".join(dict.fromkeys(parts)) or "unrecognised onepass error"
+
+
+def private_onepass_home(hermes_home: Path) -> Path:
+    """This profile's own onepass state directory, holding no stored binding unless the
+    profile adds one. Pointing ``ONEPASSWORD_HOME`` here means the token Hermes passes is
+    the credential that answers; the machine user's ``onepass auth`` bindings never do."""
+    path = Path(hermes_home) / "onepass_state"
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+def _onepass_child_env(token_value: str, *, state_home: Optional[Path] = None) -> dict[str, str]:
+    """Allowlisted env for a onepass child. ``state_home`` isolates onepass's state (stored
+    bindings, metadata cache) to one profile: inherited ONEPASSWORD_* locations are replaced."""
     # Shared base keeps proxy / CA-bundle vars so onepass works behind a corporate proxy.
     source_env = get_source_environment()
     extra = {k: v for k, v in source_env.items() if k.startswith("OP_SESSION_")}
     if token_value:
         extra["OP_SERVICE_ACCOUNT_TOKEN"] = token_value
-    return build_minimal_provider_env(source_env, allow_env=_OP_ENV_ALLOWLIST, extra_env=extra)
+    env = build_minimal_provider_env(source_env, allow_env=_OP_ENV_ALLOWLIST, extra_env=extra)
+    if state_home is not None:
+        env.pop("ONEPASSWORD_CACHE", None)
+        env["ONEPASSWORD_HOME"] = str(state_home)
+    return env
+
+
+def onepass_identity(onepass: Path, account_key: str, onepass_home: Optional[str]) -> str:
+    """What decides which identity onepass answers as, without reading any secret: the
+    binary, the canonical account and the state home's stored-binding file (by stat)."""
+    home = Path(onepass_home) if onepass_home else Path.home() / ".config" / "onepass"
+    try:
+        st = (home / "auth.json").stat()
+        bindings = f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        bindings = "absent"
+    return f"{onepass}|{account_key}|{home}|{bindings}"
 
 
 def _batch_safe_reference(reference: str) -> bool:
@@ -227,51 +311,73 @@ def _normalise_account(name: str) -> str:
     return raw.rstrip("/")
 
 
-_REGISTRY: dict[str, list[dict]] = {}
+_REGISTRY: dict[tuple[str, str], list[dict]] = {}
 _REGISTRY_LOCK = threading.Lock()
 
 
+def _binary_stamp(onepass: Path) -> str:
+    # The registry is compiled into the binary, so a reinstall must re-read it.
+    try:
+        st = os.stat(onepass)
+        return f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        return "missing"
+
+
 def _registry_rows(onepass: Path) -> list[dict]:
-    """``onepass registry list --json`` (local data, no provider call), once per binary."""
-    key = str(onepass)
+    """``onepass registry list --json`` (local data, no provider call), once per installed binary."""
+    key = (str(onepass), _binary_stamp(onepass))
     with _REGISTRY_LOCK:
         if key in _REGISTRY:
             return _REGISTRY[key]
-    proc = run_cli([key, "registry", "list", "--json"], env=_onepass_child_env(""), timeout=_REGISTRY_TIMEOUT,
+    proc = run_cli([key[0], "registry", "list", "--json"], env=_onepass_child_env(""), timeout=_REGISTRY_TIMEOUT,
                    label="onepass", timeout_message=f"onepass registry list timed out after {_REGISTRY_TIMEOUT}s",
                    stdin=None)
     if proc.returncode != 0:
-        raise RuntimeError(f"onepass registry list failed: {_scrub(proc.stderr or '')[-300:] or proc.returncode}")
+        raise RuntimeError(f"onepass registry list failed: {safe_diagnostic(proc.stderr or '')}")
     try:
         rows = json.loads(proc.stdout or "")
     except ValueError as exc:
         raise RuntimeError("onepass registry list returned invalid JSON") from exc
     if not isinstance(rows, list):
         raise RuntimeError("onepass registry list returned an unexpected shape")
-    rows = [row for row in rows if isinstance(row, dict) and isinstance(row.get("key"), str)]
+    rows = [row for row in rows if isinstance(row, dict) and isinstance(row.get("key"), str) and row["key"].strip()]
     with _REGISTRY_LOCK:
         _REGISTRY[key] = rows
     return rows
 
 
-def canonical_account(onepass: Path, account: str) -> str:
+def canonical_account(onepass: Path, account: str, *, default: str = "") -> str:
     """Map any registered account name (key, domain, legacy domain, email, UUID, selector)
-    to its canonical onepass key. Empty stays empty; an unknown name fails closed."""
-    want = _normalise_account(account or "")
+    to its canonical onepass key. An omitted ``account`` uses ``default`` (the profile's
+    ``ONEPASSWORD_ACCOUNT``). Everything fails closed before any provider call: no account
+    at all, a name that normalises to nothing, an unknown name, or a name that matches
+    more than one registry row (an exact canonical key always wins)."""
+    selected = (account or "").strip() or (default or "").strip()
+    if not selected:
+        raise RuntimeError("no 1Password account selected (account_required): set "
+                           "secrets.onepassword.account / vault.onepassword.account or ONEPASSWORD_ACCOUNT")
+    want = _normalise_account(selected)
     if not want:
-        return ""
+        raise RuntimeError(f"{selected!r} is not a registered onepass account (it names no account)")
     rows = _registry_rows(onepass)
-    for row in rows:
-        names = [row.get("key"), row.get("domain"), row.get("uuid"), row.get("email"),
-                 *(row.get("selectors") or []), *(row.get("legacy_domains") or [])]
-        if want in {_normalise_account(n) for n in names if isinstance(n, str)}:
-            return row["key"]
+    exact = [row for row in rows if _normalise_account(row["key"]) == want]
+    if len(exact) == 1:
+        return exact[0]["key"]
+    matches = {row["key"] for row in rows if want in {
+        _normalise_account(n) for n in (row.get("key"), row.get("domain"), row.get("uuid"), row.get("email"),
+                                        *(row.get("selectors") or []), *(row.get("legacy_domains") or []))
+        if isinstance(n, str)}}
+    if len(matches) == 1:
+        return matches.pop()
     keys = ", ".join(row["key"] for row in rows)
-    raise RuntimeError(f"{account!r} is not a registered onepass account (registered keys: {keys})")
+    if matches:
+        raise RuntimeError(f"{selected!r} is an ambiguous onepass account name (matches {', '.join(sorted(matches))})")
+    raise RuntimeError(f"{selected!r} is not a registered onepass account (registered keys: {keys})")
 
 
 def _run_onepass_batch(onepass: Path, references: dict[str, str], *, account: str = "",
-                       token_value: str = "", live: bool = False,
+                       token_value: str = "", live: bool = False, state_home: Optional[Path] = None,
                        child_env: Optional[dict[str, str]] = None, allow_blank: bool = False) -> dict[str, str]:
     """Resolve unique refs in one onepass call, never putting values on stdout.
 
@@ -311,13 +417,14 @@ def _run_onepass_batch(onepass: Path, references: dict[str, str], *, account: st
             cmd = [str(onepass), *(["--account", account] if account else []), "run"]
         else:
             cmd = [str(onepass), "secrets", "run", "--no-input", *(["--account", account] if account else [])]
-        cmd += ["--env-file", str(env_file), "--", sys.executable, "-c", child, str(output), *names]
-        env = child_env if child_env is not None else _onepass_child_env(token_value)
+        # -I -S: the child holds resolved secrets in its environment, so it must not import from
+        # the working directory, user site-packages or PYTHON* variables before writing them.
+        cmd += ["--env-file", str(env_file), "--", sys.executable, "-I", "-S", "-c", child, str(output), *names]
+        env = child_env if child_env is not None else _onepass_child_env(token_value, state_home=state_home)
         proc = run_cli(cmd, env=env, timeout=_OP_RUN_TIMEOUT, label="onepass",
                        timeout_message=f"{label} timed out after {_OP_RUN_TIMEOUT}s", stdin=None)
         if proc.returncode != 0:
-            err = _scrub(proc.stderr or "")[-300:]
-            raise RuntimeError(f"{label} failed: {err or f'exited {proc.returncode}'}")
+            raise RuntimeError(f"{label} failed: {safe_diagnostic(proc.stderr or '')} (exit {proc.returncode})")
         try:
             payload = json.loads(output.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError) as exc:
@@ -332,7 +439,7 @@ def _run_onepass_batch(onepass: Path, references: dict[str, str], *, account: st
 
 
 def _run_onepass_read(onepass: Path, reference: str, *, account: str = "", token_value: str = "",
-                      child_env: Optional[dict[str, str]] = None) -> str:
+                      state_home: Optional[Path] = None, child_env: Optional[dict[str, str]] = None) -> str:
     """Resolve one parser-sensitive ``op://`` reference live with ``onepass read``; raises
     ``RuntimeError`` on any failure, including an exit-0 empty value (applying it would
     clobber a good credential with ``""``)."""
@@ -341,7 +448,7 @@ def _run_onepass_read(onepass: Path, reference: str, *, account: str = "", token
         cmd += ["--account", account]
     cmd += ["read", "--", reference]  # `--` so a reference can never parse as a flag
 
-    env = child_env if child_env is not None else _onepass_child_env(token_value)
+    env = child_env if child_env is not None else _onepass_child_env(token_value, state_home=state_home)
     proc = run_cli(cmd, env=env, timeout=_OP_RUN_TIMEOUT, label="onepass",
                    timeout_message=f"onepass read timed out after {_OP_RUN_TIMEOUT}s for {reference!r}", stdin=None)
 
@@ -356,14 +463,10 @@ def _run_onepass_read(onepass: Path, reference: str, *, account: str = "", token
 
 
 def _reference_failure(label: str, reference: str, proc: subprocess.CompletedProcess) -> str:
-    err = _scrub(proc.stderr or "").strip()
-    # The provider puts the reason last ("could not read secret '<ref>': could not get item
-    # <vault>/<item>: Too many requests…"); a long item path pushes it past a head cut,
-    # and an unclassifiable reason disables the last-good fallback for the whole pull.
-    if len(err) > 300:
-        err = "…" + err[-300:]
-    if err:
-        return f"{label} failed for {reference!r}: {err}"
+    # The reason is classified from the whole stderr (a long item path cannot push it out of
+    # view), but only allowlisted codes and phrases are reported.
+    if (proc.stderr or "").strip():
+        return f"{label} failed for {reference!r}: {safe_diagnostic(proc.stderr)}"
     return f"{label} exited {proc.returncode} for {reference!r}"
 
 
@@ -382,15 +485,29 @@ def read_live(onepass: Path, references: dict[str, str], *, account: str,
     return out
 
 
-def _resolve_one(onepass: Path, reference: str, *, account: str, token_value: str) -> str:
-    """One reference: cache-first ``secrets run`` when dotenv-safe, else exact live read."""
+def _resolve_one(onepass: Path, reference: str, *, account: str, token_value: str,
+                 state_home: Optional[Path] = None) -> str:
+    """One reference: cache-first ``secrets run`` when dotenv-safe (live ``onepass run`` for a
+    profile with private onepass state), else exact live read."""
     if not _batch_safe_reference(reference):
-        return _run_onepass_read(onepass, reference, account=account, token_value=token_value)
+        return _run_onepass_read(onepass, reference, account=account, token_value=token_value,
+                                 state_home=state_home)
+    live = state_home is not None
+    label = "onepass run" if live else "onepass secrets run"
     try:
-        return _run_onepass_batch(onepass, {"V": reference}, account=account, token_value=token_value)["V"]
+        return _run_onepass_batch(onepass, {"V": reference}, account=account, token_value=token_value,
+                                  live=live, state_home=state_home)["V"]
     except RuntimeError as exc:
-        reason = str(exc).removeprefix("onepass secrets run failed: ")
-        raise RuntimeError(f"onepass secrets run failed for {reference!r}: {reason}") from exc
+        reason = str(exc).removeprefix(f"{label} failed: ")
+        raise RuntimeError(f"{label} failed for {reference!r}: {reason}") from exc
+
+
+def _is_routed_home(home_path: Optional[Path]) -> bool:
+    """True when resolving for a profile other than the one this process serves as its own."""
+    if home_path is None:
+        return False
+    from hermes_constants import get_routing_process_hermes_home
+    return hermes_home_key(home_path) != hermes_home_key(get_routing_process_hermes_home())
 
 
 def fetch_onepassword_secrets(
@@ -401,8 +518,9 @@ def fetch_onepassword_secrets(
 ) -> tuple[dict[str, str], list[str]]:
     """Resolve ``references`` (name → ``op://…``) to ``(secrets, warnings)``.
 
-    Raises ``RuntimeError`` only when no ``onepass`` binary is available or the
-    account is not registered; per-ref failures become warnings. Only *resolved* values are cached: a reference that
+    Raises ``RuntimeError`` only when no ``onepass`` binary is available, the account is
+    not registered (or not selected), or a routed profile has no token of its own;
+    per-ref failures become warnings. Only *resolved* values are cached: a reference that
     failed is simply absent from the entry, so it is retried on the next call
     rather than frozen in for the whole TTL window. A partial entry is still
     reused for the references it does cover, so one flaky reference cannot force
@@ -412,8 +530,24 @@ def fetch_onepassword_secrets(
     if not valid:
         return {}, warnings
 
-    token_value = get_source_environment().get(token_env, "").strip()
-    cache_key: _CacheKey = (_auth_fingerprint(token_env), account or "",
+    source_env = get_source_environment()
+    token_value = source_env.get(token_env, "").strip()
+    onepass = binary or find_onepass(binary_path)
+    if onepass is None:
+        raise RuntimeError("onepass not found on PATH.  " + _MISSING_BINARY_HINT)
+    # A routed profile (another profile served by this process) gets onepass state of its own and
+    # must authenticate with its own token: the machine user's stored bindings and onepass's shared
+    # manifest cache belong to the launch profile, so a routed profile resolves live.
+    state_home = private_onepass_home(home_path) if _is_routed_home(home_path) else None
+    if state_home is not None and not token_value:
+        raise RuntimeError(f"this profile needs its own service-account token in {token_env}: "
+                           "stored onepass bindings are not shared across profiles")
+    # Fails closed: a name the registry does not know must not silently fall back to
+    # onepass's default account, which could resolve the same reference elsewhere.
+    account_key = canonical_account(onepass, account, default=source_env.get("ONEPASSWORD_ACCOUNT", ""))
+    identity = onepass_identity(onepass, account_key,
+                                str(state_home) if state_home else source_env.get("ONEPASSWORD_HOME", ""))
+    cache_key: _CacheKey = (_auth_fingerprint(token_env, onepass_identity=identity), account_key,
                             str(home_path) if home_path is not None else "", _refs_fingerprint(valid))
 
     # Values carried over from a fresh-but-incomplete cache entry, and the fetch time
@@ -427,13 +561,6 @@ def fetch_onepassword_secrets(
                 return dict(cached.secrets), warnings
             prefetched = {n: v for n, v in cached.secrets.items() if n in valid}
             prefetched_at = cached.fetched_at
-
-    onepass = binary or find_onepass(binary_path)
-    if onepass is None:
-        raise RuntimeError("onepass not found on PATH.  " + _MISSING_BINARY_HINT)
-    # Fails closed: a name the registry does not know must not silently fall back to
-    # onepass's default account, which could resolve the same reference elsewhere.
-    account_key = canonical_account(onepass, account)
 
     secrets: dict[str, str] = dict(prefetched)
     failure_kinds: list[ErrorKind] = []
@@ -450,7 +577,8 @@ def fetch_onepassword_secrets(
             try:
                 if batch:
                     secrets.update(_run_onepass_batch(onepass, batch, account=account_key,
-                                                      token_value=token_value))
+                                                      token_value=token_value, live=state_home is not None,
+                                                      state_home=state_home))
             except (RuntimeError, OSError) as exc:
                 kind = _classify_op_error(str(exc))
                 if kind is ErrorKind.RATE_LIMITED:
@@ -469,7 +597,7 @@ def fetch_onepassword_secrets(
                     try:
                         if ref not in resolved_refs:
                             resolved_refs[ref] = _resolve_one(onepass, ref, account=account_key,
-                                                              token_value=token_value)
+                                                              token_value=token_value, state_home=state_home)
                         secrets[name] = resolved_refs[ref]
                     except RuntimeError as read_exc:
                         warnings.append(str(read_exc))
@@ -537,6 +665,8 @@ def fetch_onepassword_secrets(
 
 
 def _missing_binary_error(binary_path: str) -> str:
+    if binary_path and is_legacy_op_binary(binary_path):
+        return f"secrets.onepassword.binary_path ({binary_path!r}) {LEGACY_OP_PIN_ERROR}."
     if binary_path:
         return f"secrets.onepassword.binary_path ({binary_path!r}) is not an executable onepass binary."
     return "secrets.onepassword.enabled is true but onepass was not found on PATH.  " + _MISSING_BINARY_HINT
@@ -617,7 +747,7 @@ class OnePasswordSource(SecretSource):
             "enabled": {"description": "Master switch", "default": False},
             "env": {"description": "Map of ENV_VAR -> op://vault/item/field reference", "default": {}},
             "account": {"description": "onepass account: canonical key or any registered name "
-                                   "(sign-in domain, email, UUID, selector); empty = default account",
+                                   "(sign-in domain, email, UUID, selector); empty = ONEPASSWORD_ACCOUNT",
                         "default": ""},
             "service_account_token_env": {"description": "Env var holding the service-account token "
                                                          "(unset = desktop/interactive session)",
