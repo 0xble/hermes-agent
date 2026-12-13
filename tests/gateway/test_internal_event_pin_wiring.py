@@ -782,7 +782,7 @@ async def test_held_role_cache_lifetime_through_real_turns(monkeypatch, outcome)
         gr, "_resolve_runtime_agent_kwargs_for_provider",
         lambda provider, **kw: dict(runtime, provider=provider),
     )
-    monkeypatch.setattr(gr, "_credential_pool_for_provider", lambda provider: None)
+    monkeypatch.setattr(gr, "_credential_pool_for_provider", lambda provider, target_model=None, base_url=None: None)
     created = []
     seen = []
 

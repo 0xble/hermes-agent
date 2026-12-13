@@ -78,7 +78,7 @@ def lane(tmp_path, monkeypatch):
     monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", lambda provider, **_: {
         "provider": provider, "api_key": "fixture", "api_mode": "chat_completions",
     })
-    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda _: None)
+    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda provider, target_model=None, base_url=None: None)
     monkeypatch.setattr("gateway.run._resolve_gateway_model",
                         lambda config=None: (config or cfg)["model"]["default"])
     yield SimpleNamespace(runner=runner, source=source, key=entry.session_key, cfg=cfg)

@@ -78,7 +78,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", lambda provider, **_: {
         "provider": provider, "api_key": "sk-x",
     })
-    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda provider, target_model=None: None)
+    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda provider, target_model=None, base_url=None: None)
     # The profile home is the active scope: the runner and its session store resolve this state.db.
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     db = open_persistence(profile_scope(home=tmp_path))

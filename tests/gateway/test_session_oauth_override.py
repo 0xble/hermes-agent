@@ -112,7 +112,7 @@ async def test_recorded_explicit_routes_keep_their_own_key(tmp_path, monkeypatch
     await runner._record_model_switch(result, ctx, source=None, one_turn=False, picker=False)
     _write_auth(tmp_path, provider, "managed-key")
     # Pool discovery is not credential authority for a route with its own explicit key.
-    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda *_: None)
+    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda provider, target_model=None, base_url=None: None)
     for _ in range(2):
         model, runtime = runner._resolve_session_agent_runtime(session_key="session")
         assert (model, runtime["provider"], runtime["base_url"], runtime["api_key"]) == (
@@ -148,7 +148,7 @@ async def test_catalog_alias_producer_keeps_managed_credential_ownership(tmp_pat
     await runner._record_model_switch(result, ctx, source=None, one_turn=False, picker=False)
     monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", lambda *a, **k: {
         "provider": provider, "api_key": "fresh-key", "base_url": endpoint, "credential_pool": None})
-    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda *_: None)
+    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda provider, target_model=None, base_url=None: None)
     model, runtime = runner._resolve_session_agent_runtime(session_key="session")
     assert (model, runtime["api_key"]) == (selected, "fresh-key")
 
