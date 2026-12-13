@@ -1,6 +1,6 @@
 """The SQLite backend serves local-policy target lookups (live_listing_facts,
 session_current_segments, retire_local_receipts) from the partial covering expression
-index idx_state_meta_local_policy_target instead of reading and JSON-parsing full
+indexes on receipt keys and targets instead of reading and JSON-parsing full
 gateway.local_policy.v1:* receipt blobs, while remaining compatible with read-only
 legacy databases that lack the index."""
 
@@ -48,13 +48,16 @@ def _seed_receipts(db: StoreHolder, count: int = 50) -> None:
     db._conn.commit()
 
 
-def test_covering_index_created_and_used_by_all_three_queries(holder):
+@pytest.mark.parametrize("route", [True, False])
+def test_covering_index_created_and_used_by_all_three_queries(holder, route):
     _seed_receipts(holder, count=50)
     assert holder._conn is not None
 
     indexes = {row[1] for row in holder._conn.execute("PRAGMA index_list('state_meta')")}
     assert "idx_state_meta_local_policy_target" in indexes
 
+    if not route:
+        holder._conn.execute("DROP INDEX idx_state_meta_local_policy_route")
     target_expr = local_policy_target_expr("m.value")
     ids = json.dumps(["local-001", "local-002"])
 
@@ -85,16 +88,18 @@ def test_covering_index_created_and_used_by_all_three_queries(holder):
     assert any("COVERING INDEX idx_state_meta_local_policy_target" in detail for detail in seg_plan), seg_plan
 
     retire_expr = local_policy_target_expr("value")
-    retire_plan = [
-        row[3]
-        for row in holder._conn.execute(
-            "EXPLAIN QUERY PLAN "
-            f"SELECT key FROM state_meta WHERE key GLOB {LOCAL_POLICY_GLOB_LITERAL} "
-            f"AND {retire_expr} IN (SELECT value FROM json_each(?))",
-            (ids,),
-        )
-    ]
-    assert any("COVERING INDEX idx_state_meta_local_policy_target" in detail for detail in retire_plan), retire_plan
+    # The fork can seek directly to the target through its route index. Both
+    # plans must cover the query without evaluating JSON against receipt blobs.
+    retire_sql = (
+        f"SELECT key FROM state_meta WHERE key GLOB {LOCAL_POLICY_GLOB_LITERAL} "
+        f"AND {retire_expr} IN (SELECT value FROM json_each(?))"
+    )
+    plan = [r[3] for r in holder._conn.execute("EXPLAIN QUERY PLAN " + retire_sql, (ids,))]
+    expected = "idx_state_meta_local_policy_route" if route else "idx_state_meta_local_policy_target"
+    assert any(f"COVERING INDEX {expected}" in detail for detail in plan), plan
+    calls = [r[5] for r in holder._conn.execute("EXPLAIN " + retire_sql, (ids,))
+             if r[1] in ("Function", "PureFunc")]
+    assert not any(name.startswith("json") for name in calls), calls
 
 
 def test_behavioral_parity_including_retargeted_and_malformed_receipts(holder):

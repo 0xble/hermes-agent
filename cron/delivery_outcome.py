@@ -79,6 +79,19 @@ def settled_outcome(execution_id: str) -> Optional[str]:
     return terminal[0] if terminal else None
 
 
+def delivery_incident(job: dict) -> str:
+    """Use the same lane identity for direct sends and the durable owner outbox."""
+    from cron.incidents import DELIVERY_FAILURE_TYPE, upsert_incident
+
+    lane = job.get("deliver") or "local"
+    if isinstance(lane, (list, tuple)):
+        lane = ",".join(str(target) for target in lane)
+    incident_id, _ = upsert_incident(
+        job["id"], f"output delivery to {lane} failed", job_name=job.get("name"),
+        failure_type=DELIVERY_FAILURE_TYPE)
+    return incident_id
+
+
 def _due_delivery_incident(job: dict, *, has_lane: bool) -> Optional[str]:
     """Open or refresh the job's lane-keyed delivery incident; its id when a notice is due.
 
@@ -89,15 +102,10 @@ def _due_delivery_incident(job: dict, *, has_lane: bool) -> Optional[str]:
     while the incident is ``detected`` (none queued yet, including refusals seen before any lane
     existed) or ``alerted`` past ``cron.failure_repeat_alert_hours``; an operator-``closed`` one
     stays quiet. A target that refuses every run costs one notice per cooldown, not one per tick."""
-    from cron.incidents import DELIVERY_FAILURE_TYPE, get_incident, set_incident_state, upsert_incident
+    from cron.incidents import get_incident, set_incident_state
     from cron.scheduler import _repeat_alert_withheld
 
-    lane = job.get("deliver") or "local"
-    if isinstance(lane, (list, tuple)):
-        lane = ",".join(str(target) for target in lane)
-    incident_id, _ = upsert_incident(
-        job["id"], f"output delivery to {lane} failed", job_name=job.get("name"),
-        failure_type=DELIVERY_FAILURE_TYPE)
+    incident_id = delivery_incident(job)
     if not has_lane:
         return None
     incident = get_incident(incident_id) or {}
@@ -164,6 +172,26 @@ def _notice_lane(job: dict) -> tuple[Optional[str], bool]:
         parts = list(dict.fromkeys(str(target["platform"]).lower() for target in refused))
         built = True
     return ",".join(part for part in parts if elsewhere(part)) or None, built
+
+
+def owner_notice_lane(job: dict) -> tuple[Optional[str], bool]:
+    """Prefer a distinct owner origin for queued results, then a distinct home.
+
+    Keep an unresolved origin in the outbox so it records a failed notice.
+    Never substitute another target for an explicit failure lane.
+    """
+    from cron.scheduler_delivery import _resolve_delivery_targets
+
+    if str(job.get("failure_deliver") or "").strip():
+        return _notice_lane(job)
+    if job.get("origin"):
+        target, built = _notice_lane(dict(job, failure_deliver="origin"))
+        if target:
+            return target, built
+    target, built = _notice_lane(job)
+    if not target and not _resolve_delivery_targets(dict(job, deliver="origin")):
+        return "origin", True
+    return target, built
 
 
 def record_delivery_result(

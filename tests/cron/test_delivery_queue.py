@@ -826,6 +826,56 @@ def test_a_result_held_for_reconnect_redelivery_does_not_alert(tmp_path, monkeyp
     assert alerts == []
 
 
+@pytest.mark.parametrize("origin, expected", [("42", None), ("43", "origin")])
+def test_queued_failure_never_sends_to_refused_origin(tmp_path, monkeypatch, origin, expected):
+    from cron import delivery_queue as queue, incidents, scheduler_delivery
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    monkeypatch.setattr(incidents, "_db_path", lambda: tmp_path / "incidents.db")
+    monkeypatch.setattr(scheduler_delivery, "_get_home_target_chat_id", lambda *_: None)
+    job = {"id": "job", "deliver": "telegram:42", "origin": {"platform": "telegram", "chat_id": origin}}
+    queue.enqueue("exec-a", job, "result")
+    assert queue.drain(Mock(return_value="refused"), limit=1) == 1
+    send = Mock(return_value=None)
+    assert queue.drain(send) == int(expected is not None)
+    if expected:
+        assert send.call_args.args[2] and send.call_args.args[0]["failure_deliver"] == expected
+    assert len(incidents.list_incidents(state="detected")) == 1
+
+
+def test_queued_failure_owes_one_notice_per_run_and_a_clean_send_resolves_it(tmp_path, monkeypatch):
+    from cron import delivery_queue as queue, incidents
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    monkeypatch.setattr(incidents, "_db_path", lambda: tmp_path / "incidents.db")
+    job = {"id": "job", "deliver": "telegram:42", "failure_deliver": "telegram:43"}
+    for execution in ("first", "second"):
+        queue.enqueue(execution, job, "result")
+        assert queue.drain(Mock(return_value="refused")) == 2
+        assert queue.get_status("delivery-failed:" + execution)["status"] == "failed"
+    assert len(incidents.list_incidents(state="detected")) == 1
+    queue.enqueue("third", job, "recovered")
+    assert queue.drain(Mock(return_value=None)) == 1
+    assert len(incidents.list_incidents(state="resolved")) == 1
+
+
+def test_deferred_result_with_failure_lane_creates_neither_notice_nor_incident(tmp_path, monkeypatch):
+    from cron import delivery_queue as queue, incidents
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    monkeypatch.setattr(incidents, "_db_path", lambda: tmp_path / "incidents.db")
+    queue.enqueue("exec-d", {"id": "job-d", "deliver": "telegram:42",
+                             "failure_deliver": "telegram:43"}, "result")
+
+    def deferred(job, content, for_failure):
+        job["_delivery_deferred_only"] = True
+        return "waiting for reconnect"
+
+    assert queue.drain(deferred) == 1
+    assert incidents.list_incidents() == []
+    assert queue.drain(deferred) == 0
+
+
 def test_an_owner_alert_that_fails_to_queue_is_retried_without_resending(tmp_path, monkeypatch):
     import cron.delivery_queue as queue
 

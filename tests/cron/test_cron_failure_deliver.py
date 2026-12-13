@@ -539,7 +539,10 @@ def test_output_delivery_failure_notifies_once_without_recursing(run_env, monkey
     # A send whose owner died mid-send may have arrived: never claim it failed.
     assert ("may not have been delivered" if mode == "abandoned"
             else "delivering its result failed") in notice
-    assert delivery_queue.get_status("exec-t:delivery-failure")["status"] == (
+    # Queued sends keep the fork receipt so a retry across an upgrade cannot notify twice.
+    direct, queued = "exec-t:delivery-failure", "delivery-failed:exec-t"
+    assert delivery_queue.get_status(queued if mode == "direct" else direct) is None
+    assert delivery_queue.get_status(direct if mode == "direct" else queued)["status"] == (
         "delivered" if notice_success else "failed")
     assert s.drain_delivery_queue(adapters={}, loop=None) == 0
 
@@ -560,6 +563,7 @@ def test_failed_run_notice_delivery_does_not_create_another_notice(run_env, monk
         _drain_failed_delivery(mode, monkeypatch)
     assert [call["chat_id"] for call in run_env["send"]] == ([] if mode == "abandoned" else ["alerts"])
     assert delivery_queue.get_status("exec-t:delivery-failure") is None
+    assert delivery_queue.get_status("delivery-failed:exec-t") is None
     assert s.drain_delivery_queue(adapters={}, loop=None) == 0
 
 
@@ -677,20 +681,24 @@ def test_external_worker_script_job_leaves_its_notice_to_the_gateway(run_env, mo
 
 
 @pytest.mark.parametrize("failure_deliver", ["slack:report", "slack:report,slack:alerts"])
+@pytest.mark.parametrize("queued", [False, True])
 def test_failure_lane_naming_the_refused_target_never_resends_to_it(
-        run_env, monkeypatch, failure_deliver):
+        run_env, monkeypatch, failure_deliver, queued):
     monkeypatch.setattr(s, "run_job", _succeeding_run_job())
     run_env["transport"].update(success=False, alerts_success=True)
 
     s.run_one_job({"id": "same-lane", "name": "report", "deliver": "slack:report",
-                   "failure_deliver": failure_deliver, "no_agent": True})
+                   "failure_deliver": failure_deliver, "no_agent": not queued})
 
+    if queued:
+        s.drain_delivery_queue(adapters={}, loop=None)
     sends = [call["chat_id"] for call in run_env["send"]]
     assert sends.count("report") == 1
     assert sends.count("alerts") == ("alerts" in failure_deliver)
 
 
-def test_failure_lane_all_skips_only_the_home_that_refused(run_env, monkeypatch):
+@pytest.mark.parametrize("queued", [False, True])
+def test_failure_lane_all_skips_only_the_home_that_refused(run_env, monkeypatch, queued):
     """``failure_deliver: all`` expands per home: the home that refused is dropped, the others
     still get the notice."""
     from cron import scheduler_delivery
@@ -709,15 +717,18 @@ def test_failure_lane_all_skips_only_the_home_that_refused(run_env, monkeypatch)
 
     monkeypatch.setattr(s, "_deliver_result", spy)
     s.run_one_job({"id": "all-lane", "name": "report", "deliver": "slack:report",
-                   "failure_deliver": "all", "no_agent": True})
+                   "failure_deliver": "all", "no_agent": not queued})
 
+    if queued:
+        s.drain_delivery_queue(adapters={}, loop=None)
     sends = [call["chat_id"] for call in run_env["send"]]
     assert sends.count("report") == 1 and sends.count("alerts") == 1
     # The expansion gains no mirror eligibility the broadcast token did not have.
     assert [job.get("attach_to_session") for job in notice_jobs] == [False]
 
 
-def test_filtered_explicit_failure_lane_keeps_its_mirror_setting(run_env, monkeypatch):
+@pytest.mark.parametrize("queued", [False, True])
+def test_filtered_explicit_failure_lane_keeps_its_mirror_setting(run_env, monkeypatch, queued):
     """Dropping a refused explicit target is not a broadcast: the remaining explicit target keeps
     the job's own attach_to_session."""
     monkeypatch.setattr(s, "run_job", _succeeding_run_job())
@@ -733,7 +744,9 @@ def test_filtered_explicit_failure_lane_keeps_its_mirror_setting(run_env, monkey
     monkeypatch.setattr(s, "_deliver_result", spy)
     s.run_one_job({"id": "kept-mirror", "name": "report", "deliver": "slack:report",
                    "failure_deliver": "slack:report,slack:alerts", "attach_to_session": True,
-                   "no_agent": True})
+                   "no_agent": not queued})
 
+    if queued:
+        s.drain_delivery_queue(adapters={}, loop=None)
     assert [(job["failure_deliver"], job.get("attach_to_session")) for job in notice_jobs] == [
         ("slack:alerts", True)]

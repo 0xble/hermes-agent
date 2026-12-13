@@ -504,7 +504,7 @@ def recover_abandoned() -> int:
     ``delivery_queued`` forever."""
     changed = 0
     terminal_ids: list[str] = []
-    fenced: list[tuple[dict, str, str, bool]] = []
+    fenced: list[tuple[Optional[str], str]] = []
     with _transaction() as conn:
         rows = conn.execute(
             "SELECT execution_id, job_json, for_failure, status, owner_process_id, owner_pid, owner_started_at "
@@ -546,16 +546,13 @@ def recover_abandoned() -> int:
             changed += cur.rowcount
             if cur.rowcount == 1:
                 terminal_ids.append(row["execution_id"])
-                # Retain routing until the failure notice is queued; pruning redacts job_json.
-                fenced.append((json.loads(row["job_json"] or "{}"), row["execution_id"],
-                               error, bool(row["for_failure"])))
+                fenced.append((json.loads(row["job_json"] or "{}").get("id"), row["execution_id"]))
         _prune_terminal_unlocked(conn)
     _reflect_terminal_deliveries(terminal_ids, "unknown")
     _mark_terminal_projected(terminal_ids)
-    from cron.delivery_outcome import record_delivery_result, settle_quietly
-    for job, receipt_id, error, for_failure in fenced:
-        record_delivery_result(job, receipt_id, error, for_failure=for_failure, uncertain=True)
-        settle_quietly(job.get("id"), receipt_id)
+    from cron.delivery_outcome import settle_quietly
+    for job_id, receipt_id in fenced:
+        settle_quietly(job_id, receipt_id)
     return changed
 
 
@@ -606,7 +603,9 @@ def _send_claimed(row, send):
                            alert_owner=not row["job"].get("_delivery_deferred_only"))
         if finished:
             from cron.delivery_outcome import record_delivery_result, settle_quietly
-            if error or not row["job"].get("_notification_all_targets_suppressed"):
+            # Only the durable pending flag owns queued failures, including abandoned sends.
+            # The direct-send path would duplicate its notice and alert on reconnect deferrals.
+            if not error and not row["job"].get("_notification_all_targets_suppressed"):
                 record_delivery_result(row["job"], row["execution_id"], error,
                                        for_failure=bool(row["for_failure"]))
             settle_quietly(row["job"].get("id"), row["execution_id"])
