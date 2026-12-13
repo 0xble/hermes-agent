@@ -257,6 +257,9 @@ def test_concurrent_hermes_sessions_do_not_share_backend_state():
         def stop(self):
             pass
 
+        def list_windows(self):
+            return [{"app_name": "Editor", "pid": 1, "window_id": 2}]
+
         def list_apps(self):
             return [{"marker": self.marker}]
 

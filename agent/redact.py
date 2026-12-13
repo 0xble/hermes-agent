@@ -1565,6 +1565,8 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
     text = text if isinstance(text, str) else str(text)
     if not text:
         return text
+    from agent.redact_enrollment import redact_enrollment
+    text = redact_enrollment(text)
     # Vault secrets are a hard model-egress boundary: scrubbed regardless of the redact_secrets preference.
     text = redact_secret_source_values(
         redact_registered_vault_values(text, tab=vault_tab, origin=vault_origin))

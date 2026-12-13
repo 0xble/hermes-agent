@@ -13,6 +13,8 @@ import json
 import logging
 import os
 import re
+
+from tools.computer_use.vault_guard import REFUSAL, VaultWindowError, guard_desktop, vault_app
 import sys
 import threading
 import uuid
@@ -312,6 +314,8 @@ def _handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
     blocks (_reject_unsafe) -> approval scopes (destructive action, then 'bring_to_front' — persistent focus is a
     separate visible side effect with its own scope) -> backend -> dispatch under the session call lock."""
     action = (args.get("action") or "").strip().lower()
+    if vault_app(args.get("app")):
+        return json.dumps({"ok": False, "code": "vault_window", "error": REFUSAL})
     if not action:
         return json.dumps({"error": "missing `action`"})
     session_id = str(kwargs.get("session_id") or "")  # approval-state / daemon-mode isolation key
@@ -373,9 +377,12 @@ def _handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
                         "A human took over this desktop while the action ran; its result was discarded. "
                         "Tell the user what you need and re-capture once they hand back.")
             _fence()  # input actions never receive fence=; refuse before the device op starts
+            guard_desktop(backend, args, sticky=action in _INPUT_ACTIONS)
             result = _dispatch(backend, action, args, fence=_fence, session_id=session_id or None)
             _fence()
             return result
+    except VaultWindowError:
+        return json.dumps({"ok": False, "code": "vault_window", "error": REFUSAL})
     except _bd_lease.HumanHasControl as e:
         return _refused(e)
     except Exception as e:
@@ -474,7 +481,7 @@ _ACTIONS: dict[str, _ActionSpec] = {
                                                              f"{args.get('to_element') or args.get('to_coordinate')}{fg}")),
     "scroll": _input(_do_scroll, summarize=lambda a, args, fg: f"scroll {args.get('direction', '?')} x{args.get('amount', 3)}{fg}"),
     "type": _input(lambda backend, action, args, **delivery: backend.type_text(args.get("text", ""), **delivery),
-                   summarize=lambda a, args, fg: f"type {args.get('text', '')[:60]!r}" + ("..." if len(args.get("text", "")) > 60 else "") + fg),
+                   summarize=lambda a, args, fg: f"type {len(args.get('text') or '')} characters{fg}"),
     "key": _input(lambda backend, action, args, **delivery: backend.key(args.get("keys", ""), **delivery),
                   summarize=lambda a, args, fg: f"key {args.get('keys', '')!r}{fg}"),
     "set_value": _input(lambda backend, action, args, **_: (
@@ -752,6 +759,7 @@ def _maybe_follow_capture(backend: ComputerUseBackend, res: ActionResult, do_cap
         # Recapture the exact window when known: on Linux several unrelated windows may share an app name, so
         # app-only recapture can switch targets.
         exact = {k: (getattr(backend, "_last_target", None) or {}).get(k) for k in ("pid", "window_id")}
+        guard_desktop(backend, exact, sticky=True)
         cap = backend.capture(mode=_capture_after_mode(), **(exact if None not in exact.values()
                                                             else {"app": getattr(backend, "_last_app", None)}))
     except Exception as e:

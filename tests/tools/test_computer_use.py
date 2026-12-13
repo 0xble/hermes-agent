@@ -114,6 +114,7 @@ class TestDispatch:
     def test_capture_forwards_exact_pid_window_target(self, noop_backend):
         from tools.computer_use.tool import handle_computer_use
 
+        noop_backend.list_windows = lambda: [{"app_name": "Editor", "pid": 23502, "window_id": 58720504}]
         handle_computer_use({
             "action": "capture", "mode": "ax", "pid": 23502, "window_id": 58720504,
         })
@@ -229,6 +230,8 @@ class TestCaptureResponse:
             def scroll(self, **kw): ...
             def type_text(self, text): ...
             def key(self, keys): ...
+            def list_windows(self): return [{"app_name": "Editor", "pid": 1, "window_id": 2}]
+
             def list_apps(self): return []
             def focus_app(self, app, raise_window=False): ...
 
@@ -269,6 +272,8 @@ class TestCaptureResponse:
             def scroll(self, **kw): ...
             def type_text(self, text): ...
             def key(self, keys): ...
+            def list_windows(self): return [{"app_name": "Editor", "pid": 1, "window_id": 2}]
+
             def list_apps(self): return []
             def focus_app(self, app, raise_window=False): ...
 
@@ -308,6 +313,8 @@ class TestCaptureResponse:
             def scroll(self, **kw): ...
             def type_text(self, text): ...
             def key(self, keys): ...
+            def list_windows(self): return [{"app_name": "Editor", "pid": 1, "window_id": 2}]
+
             def list_apps(self): return []
             def focus_app(self, app, raise_window=False): ...
 
@@ -884,6 +891,8 @@ class TestCaptureAfterAppContext:
             def key(self, keys):
                 return ActionResult(ok=True, action="key")
 
+            def list_windows(self): return [{"app_name": "Editor", "pid": 1, "window_id": 2}]
+
             def list_apps(self):
                 return []
 
@@ -1416,6 +1425,9 @@ class TestCaptureAfterExactTarget:
         from tools.computer_use.tool import _maybe_follow_capture
 
         class GenericWindowBackend:
+            def list_windows(self):
+                return [{"app_name": self._last_app, **self._last_target}]
+
             _last_app = "Qt6Application"
             _last_target = {"pid": 7675, "window_id": 42}
 

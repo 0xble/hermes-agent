@@ -367,6 +367,10 @@ class CuaDriverBackend(_CaptureMixin, _InputMixin, ComputerUseBackend):
         self._snapshot_tokens: dict[int, str] = {}
 
     def _set_active_target(self, target: dict[str, Any]) -> None:
+        from tools.computer_use.vault_guard import REFUSAL, VaultWindowError, vault_app
+        if vault_app(target.get("app_name")):
+            self._clear_active_target()
+            raise VaultWindowError(REFUSAL)
         self._active_pid = target["pid"]
         self._active_window_id = target["window_id"]
         self._snapshot_tokens = {}  # prior snapshot's tokens: disarm before any capture so an exception can't pair them
