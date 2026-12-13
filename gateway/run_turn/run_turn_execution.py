@@ -18,7 +18,7 @@ from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome
 from gateway.platforms.event import turn_origin_for_event
 from gateway.platform_registry import registered_trait
 from gateway.platforms.helpers import typing_metadata_for_turn
-from gateway.response_filters import completion_blocker_metadata, display_kind_for_event, reply_expected_metadata
+from gateway.response_filters import display_kind_for_event, reply_expected_metadata
 from gateway.run_turn import (
     TurnContext, SessionSource, _NO_ATTENDED_ACTIVITY_STAMP, _tool_call_logger,
     _unexpected_silence_reply,
@@ -843,12 +843,12 @@ class GatewayTurnExecutionMixin:
             from gateway.platforms.event import is_goal_continuation_event
             if is_goal_continuation_event(pending_event):
                 from hermes_cli.session_controls import refresh_goal_continuation
-                if await getattr(self, "_run_in_executor_with_context")(refresh_goal_continuation, pending_event, session_id) is None:
+                if await self._run_in_executor_with_context(refresh_goal_continuation, pending_event, session_id) is None:
                     logger.info("Discarding stale goal continuation for session %s", session_key or "?")
                     return None
             from hermes_cli.session_controls import LOOP_WAKE_METADATA_KEY, loop_wake_is_current
             if (getattr(pending_event, "metadata", None) or {}).get(LOOP_WAKE_METADATA_KEY) and not await (
-                    getattr(self, "_run_in_executor_with_context")(loop_wake_is_current, pending_event.metadata, session_id)):
+                    self._run_in_executor_with_context(loop_wake_is_current, pending_event.metadata, session_id)):
                 logger.info("Discarding superseded loop wake for session %s", session_key or "?")
                 return None
             try:
@@ -1030,7 +1030,6 @@ class GatewayTurnExecutionMixin:
                         quiet_progress=_followup_quiet,
                         persist_user_display_metadata={
                             **reply_expected_metadata(next_reply_expected), **diagnostic_metadata(pending_event),
-                            **completion_blocker_metadata(pending_event),
                         } or None,
                     )
                 from gateway.run import _should_clear_resume_pending_after_turn
