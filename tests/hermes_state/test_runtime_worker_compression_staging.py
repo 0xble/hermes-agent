@@ -44,6 +44,24 @@ def test_rotation_over_the_entry_limit_publishes_the_whole_child(worker):
     assert _stage_keys(db) == []
 
 
+@pytest.mark.parametrize('shape', ['monitor-242k', 'session-1m'])
+def test_a_prepared_split_of_a_real_session_shape_publishes_the_whole_child(worker, shape):
+    # Serialized sizes of the two live failures, rebuilt read-only from state.db: the ~242k-token monitor
+    # session (229 rows, 4,504,567 bytes, largest row 133,139) and the ~1M-token session (217 rows, 5,242,236).
+    db, store = worker
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'before'}])
+    assert store.try_acquire_compression_lock('owned', 'holder')
+    rows = (_rows(228, 19_100) + _rows(1, 133_000)) if shape == 'monitor-242k' else _rows(217, 24_100)
+    assert len(json.dumps(rows).encode()) > OVER_ENTRY_LIMIT
+    store.publish_compression_child(parent_session_id='owned', child_session_id='child', source='cli',
+        messages=rows, system_prompt='prefix', compression_lock_holder='holder')
+    assert store.scope['session_id'] == 'child' and store.failure is None and store.journal['pending'] == []
+    assert [m['content'] for m in db.get_messages_as_conversation('child')] == [m['content'] for m in rows]
+    assert _stage_keys(db) == []
+    store.append_messages_batch('child', [{'role': 'user', 'content': 'after'}])
+    assert store.failure is None
+
+
 def test_a_single_row_the_owner_cannot_take_is_refused_and_latches_the_failure(worker):
     db, store = worker
     store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
@@ -135,6 +153,61 @@ def test_an_over_limit_private_publish_is_denied_without_poisoning_the_public_wo
         register_session('private-child', False)
 
 
+@pytest.mark.parametrize('shape', ['rows', 'bytes'])
+def test_a_consumer_that_turns_private_after_the_early_check_is_denied_without_latching(worker, monkeypatch, shape):
+    from agent.incognito import register_session
+    db, store = worker
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'before'}])
+    assert store.try_acquire_compression_lock('owned', 'holder')
+    early = store._require_public_consumer
+
+    def check_then_turn_private(operation, payload):
+        early(operation, payload)
+        register_session('child')  # the child turns private between the preflight and the capacity refusal
+
+    monkeypatch.setattr(store, '_require_public_consumer', check_then_turn_private)
+    rows = _rows(1001, 2_500) if shape == 'rows' else _rows(40, 900_000)
+    try:
+        with pytest.raises(Exception, match='privacy_denied'):
+            store.publish_compression_child(parent_session_id='owned', child_session_id='child', source='cli',
+                messages=rows, system_prompt='prefix', compression_lock_holder='holder')
+        assert store.failure is None and store.journal['pending'] == [] and _stage_keys(db) == []
+        store.append_messages_batch('owned', [{'role': 'user', 'content': 'after'}])
+        assert store.failure is None
+    finally:
+        register_session('child', False)
+
+
+@pytest.mark.parametrize('prior', ['failure', 'pending'])
+def test_a_capacity_refusal_never_overwrites_an_earlier_failure_or_pending_receipt(worker, prior):
+    from agent.runtime_session_store import WorkerPersistenceError
+    db, store = worker
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
+    if prior == 'failure':
+        store.failure = 'worker_answer_timeout'
+    else:
+        store.journal = dict(store.journal, pending=[{'sequence': store.journal['next_sequence'],
+                                                      'operation': 'session.touch', 'payload': {}}])
+    expected = 'worker_answer_timeout' if prior == 'failure' else 'pending_receipt'
+    with pytest.raises(WorkerPersistenceError, match=expected):
+        store.archive_and_compact('owned', [{'role': 'assistant', 'content': 'x'} for _ in range(1001)],
+                                  tail_count=0, model_config_patch=None)
+    assert store.failure == ('worker_answer_timeout' if prior == 'failure' else None)
+
+
+def test_a_chunk_whose_owners_omit_the_assigned_session_is_refused(worker):
+    from hermes_state_runtime import RuntimeStoreError, mutate_worker_execution
+    db, store = worker
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
+    # Staged on the parent naming only the future child: after rotation the token namespace follows the
+    # execution, so a child archive would match this binding although the stage's assigned owner differed.
+    with pytest.raises(RuntimeStoreError, match='invalid_params'):
+        mutate_worker_execution(db, **store.scope, sequence=store.journal['next_sequence'], operation='compression.stage',
+                                payload=dict(token='a' * 32, field='messages', index=0, rows=_rows(1, 1_000),
+                                             owners=['child'], operation='compression.archive'))
+    assert _stage_keys(db) == []
+
+
 def _publish_payload(token, count=1):
     return {'child_session_id': 'child', 'source': 'cli', 'messages': [], 'model': None, 'model_config': None,
             'system_prompt': 'p', 'cwd': None, 'profile_name': None, 'compression_lock_holder': 'holder',
@@ -208,7 +281,7 @@ def test_finishing_an_execution_never_drops_another_executions_chunks(worker):
     register_worker_execution(db, **other, kind='compute', adoption_secret='secret')
     other_store = type(store)(lambda method, **p: mutate_worker_execution(db, **p), other, store.path.parent / 'other')
     other_store._apply('compression.stage', dict(token='9' * 32, field='messages', index=0, rows=_rows(1, 1_000),
-                                                 owners=['owned'], operation='compression.archive'))
+                                                 owners=['other-session'], operation='compression.archive'))
     store.finish()
     assert len(_stage_keys(db, chunks_only=True)) == 1  # the chunk of 'worker/other' survive 'worker' finishing
 
@@ -250,7 +323,7 @@ def test_staged_chunks_survive_a_child_that_finishes_itself_and_die_with_the_own
     child = dict(epoch=store.scope['epoch'], execution_id='worker/child:one', session_id='child-session', generation=0)
     register_worker_execution(db, **child, kind='child', adoption_secret='secret')
     child_store = type(store)(lambda method, **p: mutate_worker_execution(db, **p), child, store.path.parent / 'child')
-    child_store._apply('compression.stage', dict(token='c' * 32, field='messages', index=0, rows=_rows(1, 1_000), owners=['owned'], operation='compression.archive'))
+    child_store._apply('compression.stage', dict(token='c' * 32, field='messages', index=0, rows=_rows(1, 1_000), owners=['child-session'], operation='compression.archive'))
     child_keys = set(_stage_keys(db))
     assert child_keys
     store._apply('compression.stage', dict(token='d' * 32, field='messages', index=0, rows=_rows(1, 1_000), owners=['owned'], operation='compression.archive'))

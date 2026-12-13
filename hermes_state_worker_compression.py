@@ -320,7 +320,11 @@ def worker_stage(db, conn, sid, payload):
         # (_db_persisted, _retired_row) outside the closed handoff projection.
         raise RuntimeStoreError('invalid_params')
     # The token is bound to the one receipt that may consume it: its operation and owner set are
-    # fixed by the first chunk, and the consuming receipt must present the same binding.
+    # fixed by the first chunk, and the consuming receipt must present the same binding. The set must
+    # name the assigned session, as worker_owners of the consumer always does, so a chunk staged on a
+    # parent can never be consumed by a receipt of the child the token namespace follows to.
+    if not isinstance(payload['owners'], list) or sid not in payload['owners']:
+        raise RuntimeStoreError('invalid_params')
     binding = json.dumps([payload['operation'], sorted(set(payload['owners']))])
     base = _stage_base(conn, sid, token)
     held = conn.execute('SELECT value FROM state_meta WHERE key=?', (base + 'binding',)).fetchone()
