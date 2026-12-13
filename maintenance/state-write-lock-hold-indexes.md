@@ -7,15 +7,15 @@ Fork patch identity: `state-write-lock-hold-indexes`.
 Reduce state.db writer-lock holds without changing transaction boundaries or adding
 caps, queues, pauses, or chunking:
 
-- Local receipt handoff scans use the declarative `idx_state_meta_local_policy_route`
-  index and an SQL `json_each` target filter when a repoint supplies target ids. The full scan
+- Boot handoff scans use the covering `idx_state_meta_local_policy_route` index.
+  A repoint probes `idx_state_meta_local_target` for each ID from `json_each`. The full scan
   (`moved_receipts` with no owners, run at every boot by `release_handed_off_receipts`) carries the
   index's literal `GLOB` predicate. A bound `GLOB ?` cannot imply it, so the forced index raised
   "no query solution" and the fallback parsed every receipt's JSON. That was about 8 minutes of the
   2026-11-29 boot, measured with py-spy. On that store's clone the literal scan takes 24 s cold.
   `_epoch` and `hand_off_conversations` remain in the same write transaction.
-- Boot's local-receipt scan (`gateway/session_local_recovery.py` `local_receipt_ids`, 3 calls
-  per boot) reads the same covering index. Its literal `GLOB` is the index predicate, because a bound
+- The boot restore query (`persistence/sqlite/authority/_local.py` `local_receipt_ids`)
+  reads `idx_state_meta_local_policy_target`. Its literal `GLOB` is the index predicate, because a bound
   `LIKE` cannot imply it and the planner would scan every row and parse every receipt's JSON. On a
   70k-receipt clone (2026-11-28) the scan dropped from 462 s to 17.9 s cold (0.3 s warm), and the
   404-row result was identical. A missing index falls back to the unforced query.
@@ -90,6 +90,7 @@ work removed. Live latency also depends on storage and process scheduling.
 ## Verification
 
 **Contract tests:** `tests/persistence_sqlite/core/test_lock_hold_indexes.py`,
+  `tests/persistence_sqlite/gateway/test_local_receipt_target_lookup.py`,
   `tests/persistence_sqlite/conversation/test_local_lineage_cache.py`,
   `tests/tools/test_tool_result_storage.py`, `tests/test_session_spillover_cleanup.py`, and
   `tests/gateway/test_spillover_sweep_housekeeping.py`.

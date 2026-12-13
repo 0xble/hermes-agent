@@ -26,16 +26,22 @@ def moved_receipts(conn, target_ids=None, *, owners=None):
     # when an older receipt contains a numeric JSON id. Only the fixed prefix is SQL text.
     target = "CAST(CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.entry.session_id') END AS TEXT)"
     params: list[object] = [len(POLICY_PREFIX) + 1]
-    rows = "state_meta m JOIN sessions s"
+    # The boot scan reads both JSON expressions from the covering index. Its
+    # writer recheck has a short list of owner keys and can use the primary key.
+    index = "idx_state_meta_local_policy_route" if owners is None else None
+    rows = "state_meta m{hint} JOIN sessions s"
     if target_ids is not None:
         if not target_ids:
             return {}
         # Drive each index probe from a requested ID, even after ANALYZE on a skewed store.
+        index = "idx_state_meta_local_target"
         rows = (
-            "json_each(?) AS wanted CROSS JOIN state_meta m INDEXED BY idx_state_meta_local_target "
+            "json_each(?) AS wanted CROSS JOIN state_meta m{hint} "
             f"ON {target} = wanted.value AND wanted.type = 'text' CROSS JOIN sessions s"
         )
         params.append(json.dumps(list(target_ids)))
+    hint = f" INDEXED BY {index}" if index else ""
+    rows = rows.format(hint=hint)
     query = (
         f"SELECT substr(m.key, ?), s.id, s.source FROM {rows} "
         f"ON s.id = {target} WHERE m.key GLOB '{POLICY_PREFIX}*' AND s.session_key IS NOT NULL "
@@ -44,7 +50,14 @@ def moved_receipts(conn, target_ids=None, *, owners=None):
     if owners is not None:
         query += " AND m.key IN (SELECT ? || value FROM json_each(?))"
         params.extend((POLICY_PREFIX, json.dumps(list(owners))))
-    return {owner: (row_id, source) for owner, row_id, source in conn.execute(query, params)}
+    try:
+        cursor = conn.execute(query, params)
+    except sqlite3.OperationalError as exc:
+        # A reader can open an older store before the writable schema repair.
+        if not index or (f"no such index: {index}" not in str(exc) and "no query solution" not in str(exc)):
+            raise
+        cursor = conn.execute(query.replace(hint, ""), params)
+    return {owner: (row_id, source) for owner, row_id, source in cursor}
 
 
 def release_receipts(conn, owners):

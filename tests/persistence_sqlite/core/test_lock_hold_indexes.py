@@ -89,14 +89,15 @@ def test_moved_receipts_is_indexed_and_matches_not_indexed_for_all_target_modes(
             # from a bound GLOB, so the production query carries the index's literal predicate.
             assert len(scans) == 1
             sql, params = scans[0]
-            assert "INDEXED BY idx_state_meta_local_policy_route" in sql
+            index = "idx_state_meta_local_policy_route" if target_ids is None else "idx_state_meta_local_target"
+            assert f"INDEXED BY {index}" in sql
             assert f"m.key GLOB '{POLICY_PREFIX}*'" in sql
             assert ("json_each(?)" in sql) is (target_ids is not None)
             plan_sql, plan_params = sql, params
-            assert "idx_state_meta_local_policy_route" in " ".join(_plan(db._conn, plan_sql, plan_params))
+            assert index in " ".join(_plan(db._conn, plan_sql, plan_params))
 
             reference_sql = plan_sql.replace(
-                "state_meta m INDEXED BY idx_state_meta_local_policy_route", "state_meta m NOT INDEXED"
+                f"state_meta m INDEXED BY {index}", "state_meta m NOT INDEXED"
             )
             expected = {
                 owner: (target, source)
@@ -105,7 +106,9 @@ def test_moved_receipts_is_indexed_and_matches_not_indexed_for_all_target_modes(
             assert actual == expected
 
         indexed = moved_receipts(db._conn)
+        assert moved_receipts(db._conn, owners={"owner-2"}) == {"owner-2": ("s2", "slack")}
         db._conn.execute("DROP INDEX idx_state_meta_local_policy_route")
+        db._conn.execute("DROP INDEX idx_state_meta_local_target")
         # Without the index the scan is slower but must still answer, never fail the boot heal or repoint.
         assert moved_receipts(db._conn) == indexed
         assert moved_receipts(db._conn, {"s2"}) == {k: v for k, v in indexed.items() if v[0] == "s2"}
