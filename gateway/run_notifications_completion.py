@@ -6,47 +6,132 @@ import logging
 import asyncio
 import contextlib
 import dataclasses
+import functools
+import re
 from typing import Optional
 
 from gateway.run_notifications_ownership import owns_notice_work
 
 logger = logging.getLogger('gateway.run')
 
+# Added to a failed completion's wake. A stale exit from an attempt the owner already retried
+# used to be forced onto the user over the owner's NO_REPLY (#7801).
+OWNER_SCREEN_NOTE = (
+    "[This is a failed completion of your own background work. Recover it within your authority if "
+    "you can. A failure that is stale, already handled, superseded by a later success, or that Hermes "
+    "will retry needs no user-facing reply: if nothing else in this notification needs one either, "
+    "reply exactly NO_REPLY. Tell the user about the failure only when it changes an outcome they are "
+    "waiting on, leaves a material risk you cannot contain, or needs their decision or action: once, "
+    "with the impact and the next step.]")
+
+# A child Hermes will resume on its own reads waiting_to_resume; it is not a failure to screen.
+_DELEGATION_SCREEN_OK = frozenset({"completed", "success", "waiting_to_resume"})
+
+# Set on a coalesced batch's carrier when any member failed, since the carrier may be a success.
+BATCH_FAILURE_KEY = "_batch_failure"
+
+# What releases before #7801 appended to a failed completion, after the provenance footer. A wake
+# they committed to the admission ledger or the restart spool still carries it.
+_LEGACY_FORCED_REPLY_NOTE = (
+    "\n\n[This is a failed completion of your own background work. "
+    "Continue if you can. Otherwise report the blocker in this conversation, not NO_REPLY.]")
+
+
+def place_owner_screen_note(text: str) -> str:
+    """Add OWNER_SCREEN_NOTE inside the generated payload (else ahead of the provenance footer), so
+    boundary helpers never read the note as human text and a busy-session fold can still strip the footer."""
+    from gateway.run_notifications import INTERNAL_NOTIFICATION_FOOTER
+    from tools.process_registry_notifications import PROCESS_NOTIFICATION_END
+    payload, boundary, after = text.rpartition(f"\n{PROCESS_NOTIFICATION_END}")
+    if boundary:
+        return f"{payload}\n{OWNER_SCREEN_NOTE}{boundary}{after}"
+    body, footer, tail = text.rstrip().rpartition(INTERNAL_NOTIFICATION_FOOTER)
+    if footer and not tail:
+        return f"{body.rstrip()}\n\n{OWNER_SCREEN_NOTE}\n\n{footer}"
+    return text + "\n\n" + OWNER_SCREEN_NOTE
+
+
+_LEGACY_BLOCKER_METADATA = frozenset({"background_completion_blocker", "background_completion_blocker_key"})
+
+
+@functools.cache
+def _legacy_forced_reply_suffix() -> re.Pattern:
+    """The old note only as its producer wrote it: right after a provenance footer, ending the wake or
+    one segment of a busy-session fold (the next segment opens with a notice, or the fold's own footer
+    closes the wake). The same words anywhere inside a payload are output, not an instruction."""
+    from gateway.run_notifications import _INTERNAL_NOTIFICATION_FOOTERS
+    from tools.process_registry_notifications import PROCESS_NOTICE_OPENERS
+    footers = "|".join(re.escape(footer) for footer in _INTERNAL_NOTIFICATION_FOOTERS)
+    openers = "|".join(re.escape(opener) for opener in PROCESS_NOTICE_OPENERS)
+    return re.compile(f"({footers}){re.escape(_LEGACY_FORCED_REPLY_NOTE)}"
+                      f"(?=\\s*\\Z|\\n\\n(?:{openers})|\\n\\n(?:{footers})\\s*\\Z)")
+
+
+def _collapse_trailing_footers(text: str) -> str:
+    """A pre-#7801 fold whose last completion failed could not strip that completion's footer (the
+    old note followed it), so dropping the note leaves two footers in a row: keep only the outer one."""
+    from gateway.run_notifications import _INTERNAL_NOTIFICATION_FOOTERS
+
+    def trailing(value):
+        return next((footer for footer in _INTERNAL_NOTIFICATION_FOOTERS if value.endswith(footer)), None)
+    text = text.rstrip()
+    if (outer := trailing(text)) is None:
+        return text
+    head = text[:-len(outer)].rstrip()
+    while inner := trailing(head):
+        head = head[:-len(inner)].rstrip()
+    return f"{head}\n\n{outer}"
+
+
+def rescreen_legacy_completion(text: str) -> str:
+    """A wake committed before #7801 asks the owner to report every failure; replay it with the
+    screening note instead, so an upgrade cannot push a stale failure onto the user."""
+    if not isinstance(text, str) or _LEGACY_FORCED_REPLY_NOTE not in text:
+        return text
+    rescreened, count = _legacy_forced_reply_suffix().subn(lambda match: match.group(1), text)
+    return place_owner_screen_note(_collapse_trailing_footers(rescreened)) if count else text
+
+
+def rescreen_legacy_event(event):
+    """Restore-time migration of an internal wake a pre-#7801 release committed (admission ledger,
+    synthetic descriptor or restart spool): its text is re-screened and the forced-reply metadata
+    dropped, whichever restore path rebuilt it. A human event is never touched."""
+    if not getattr(event, "internal", False):
+        return event
+    event.text = rescreen_legacy_completion(event.text)
+    if isinstance(event.metadata, dict) and not _LEGACY_BLOCKER_METADATA.isdisjoint(event.metadata):
+        event.metadata = {k: v for k, v in event.metadata.items() if k not in _LEGACY_BLOCKER_METADATA}
+    return event
+
 
 class GatewayNotificationsMixin:
     def _prepare_completion_message(self, text: str, evt: dict, source, metadata: dict) -> str:
-        """Use producer-owned completion data, never text, to decide if this wake owes a reply."""
+        """Hand a failed completion to its owning agent to screen; the gateway never answers for it.
+
+        The owner decides whether the user hears of it: its reply is delivered as written, and its
+        silence marker stands. Producer-owned data, never text, decides what counts as a failure."""
         from agent.notification_presentation import diagnostic_process_event
         from gateway.session_context import NON_MESSAGING_SESSION_SURFACES
 
         if diagnostic_process_event(evt):
             metadata["notification_category"] = "diagnostic"
         platform = getattr(getattr(source, "platform", None), "value", getattr(source, "platform", None))
-        kind = evt.get("type")
         if (
             not platform or platform in NON_MESSAGING_SESSION_SURFACES
-            or kind not in ("completion", "async_delegation") or evt.get("task_failure_notice")
-            or not self._completion_is_failure(evt)
+            or evt.get("type") not in ("completion", "async_delegation") or evt.get("task_failure_notice")
+            or not (evt.get(BATCH_FAILURE_KEY) or self._completion_screened_as_failure(evt))
         ):
             return text
-        if kind == "async_delegation":
-            from gateway.completion_failure_notice import delegation_failure, fallback_key
-            failure = delegation_failure(evt)
-            if failure is not None and failure.recoverable:
-                # Hermes retries this itself: the owning session already has the completion text,
-                # and nothing here needs the user.
-                return text
-            blocker = (failure.blocker() if failure is not None
-                       else "I couldn't finish the follow-up because the delegated work failed.")
-            if failure is not None:
-                metadata["background_completion_blocker_key"] = fallback_key(evt, failure)
-        elif type(code := evt.get("exit_code")) is int and code:
-            blocker = f"I couldn't finish the follow-up because the background process exited with code {code}."
-        else:
-            blocker = "I couldn't finish the follow-up because the background process stopped without a result."
-        metadata.update(background_completion_blocker=blocker, notification_category="result")
-        return (text + "\n\n[This is a failed completion of your own background work. "
-                "Continue if you can. Otherwise report the blocker in this conversation, not NO_REPLY.]")
+        return place_owner_screen_note(text)
+
+    def _completion_screened_as_failure(self, evt: dict) -> bool:
+        """Whether the owner gets the screening note: a delegated child waiting on its promised
+        automatic resume is pending, not failed (tools/async_delegation.completion_event)."""
+        if evt.get("type") == "async_delegation" and not evt.get("task_failure_notice"):
+            statuses = [evt.get("status")] + [
+                r.get("status") for r in (evt.get("results") or []) if isinstance(r, dict)]
+            return any(str(s or "completed").lower() not in _DELEGATION_SCREEN_OK for s in statuses)
+        return self._completion_is_failure(evt)
 
     @dataclasses.dataclass
     class _CompletionClaim:
@@ -506,6 +591,7 @@ class GatewayNotificationsMixin:
             synth_text = entries[0][0] if len(entries) == 1 else self._format_coalesced_process_completions(entries)
             # None is now a terminal/routeless carrier, not a delivered duplicate: try the next entry.
             delivered = None
+            batch_failed = len(entries) > 1 and any(self._completion_screened_as_failure(e[1]) for e in entries)
             for _text, candidate_evt, _future in entries:
                 candidate_identity = self._completion_delivery_identity(candidate_evt)
                 if candidate_identity in claimed_identities:
@@ -513,6 +599,8 @@ class GatewayNotificationsMixin:
                     claimed_identities.remove(candidate_identity)
                     with self._completion_delivery_lock:
                         self._completion_deliveries_inflight.discard(candidate_identity)
+                if batch_failed:
+                    candidate_evt = {**candidate_evt, BATCH_FAILURE_KEY: True}
                 delivered = await self._deliver_completion_notification(synth_text, candidate_evt)
                 if delivered is not None:
                     break

@@ -1139,7 +1139,7 @@ def completion_event(record: dict[str, Any], result: dict[str, Any], status: str
         payload = {
             "summary": result.get("summary"), "error": result.get("error"),
             **({"api_calls": result["api_calls"]} if result.get("api_calls") is not None else {}),
-            # The typed cause the gateway's failed-delegation fallback names (gateway/completion_failure_notice.py).
+            # Retained typed failure evidence for the parent's screening and recovery.
             **({"failure_reason": result["failure_reason"]} if result.get("failure_reason") else {}),
             "duration_seconds": result.get("duration_seconds", round(completed_at - dispatched_at, 2))}
     evt = {
