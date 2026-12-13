@@ -217,3 +217,30 @@ def test_generic_custom_fallback_is_checked_under_its_own_identity_not_the_live_
         _, _, kept = gate_browser_on_vision(list(BROWSER), [], None, [{"provider": "custom", "model": "chat"}],
                                             provider="p", model="ok")
     assert kept is None
+
+
+@pytest.mark.parametrize("main_provider", ["custom", "deepseek"])
+def test_named_backend_does_not_borrow_transport_or_builtin_vision(main_provider):
+    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    cfg = {"model": {"default": "chat", "provider": main_provider, "supports_vision": True},
+           "providers": {"custom": {"models": {"chat": {"supports_vision": True}}}},
+           "model_overrides": {"custom:deepseek": {"chat": {"supports_vision": False}}}}
+    with patch("hermes_cli.config.load_config_readonly", return_value=cfg):
+        with pytest.raises(ValueError, match="vision-capable"):
+            gate_browser_on_vision(list(BROWSER), [], ["browser"], None,
+                                   provider="custom", model="chat", requested_provider="custom:deepseek")
+
+
+@pytest.mark.parametrize("configured", ["auto", ""])
+@pytest.mark.parametrize("resolved, requested", [("p", "auto"), ("custom", "custom:b")])
+def test_auto_main_uses_live_backend_for_vision(configured, resolved, requested):
+    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    cfg = {"model": {"default": "chat", "supports_vision": False}}
+    if configured:
+        cfg["model"]["provider"] = configured
+    runtime = {"provider": resolved, "requested_provider": requested, "model": "chat"}
+    with patch("hermes_cli.config.load_config_readonly", return_value=cfg), \
+         patch("agent.image_routing._runtime_main", side_effect=lambda key: runtime.get(key, "")):
+        with pytest.raises(ValueError, match="vision-capable"):
+            gate_browser_on_vision(list(BROWSER), [], ["browser"], None,
+                                   provider=resolved, model="chat", requested_provider=requested)

@@ -113,9 +113,9 @@ def _main_route(cfg: dict, model_cfg: dict) -> tuple[str, str]:
         route = None
     model = str((route and route.model) or model_cfg.get("model") or model_cfg.get("default") or "").strip()
     provider = _provider_key((route and route.provider) or model_cfg.get("provider"))
-    if not provider:
+    if provider in ("", "auto"):
         from agent.image_routing import _runtime_main
-        provider = _provider_key(_runtime_main("provider"))
+        provider = _provider_key(_route_identity(_runtime_main("provider"), _runtime_main("requested_provider")))
     return model, provider
 
 
@@ -127,9 +127,8 @@ def _route_identity(provider: str, requested_provider: str = "") -> str:
 
 
 def _provider_key(name: object) -> str:
-    """Provider identity for comparison: lowercase, ``custom:`` prefix dropped."""
-    key = str(name or "").strip().lower()
-    return key[len("custom:"):] if key.startswith("custom:") else key
+    """A custom backend and a built-in with the same slug are distinct routes."""
+    return str(name or "").strip().lower()
 
 
 def gate_browser_on_vision(
@@ -153,15 +152,14 @@ def gate_browser_on_vision(
     def sees(route_provider: str, route_model: str, route_requested: str = "") -> Optional[bool]:
         identity = _route_identity(route_provider, route_requested)
         scoped = _child_vision_cfg(cfg, route_provider, route_model, identity)
-        verdict = _supports_vision_override(scoped, route_provider, route_model, requested_provider=identity)
-        if verdict is None and _provider_key(identity) != _provider_key(route_provider):
-            # A named backend (``custom:b``) runs as the generic ``custom`` transport, but its catalog and
-            # ``model_overrides`` entries live under its own name.
+        # Use the backend throughout. The generic transport may declare opposite capabilities.
+        verdict = _supports_vision_override(scoped, identity, route_model, requested_provider=identity)
+        if verdict is None:
             with contextlib.suppress(Exception):
                 caps = get_model_capabilities(identity, route_model, allow_network=False, config=scoped)
                 verdict = None if caps is None else caps.supports_vision
         if verdict is None:
-            verdict = _lookup_supports_vision(route_provider, route_model, scoped,
+            verdict = _lookup_supports_vision(identity, route_model, scoped,
                                               requested_provider=identity, allow_network=False)
         return verdict
 
