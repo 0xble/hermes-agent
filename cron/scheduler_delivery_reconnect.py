@@ -14,7 +14,7 @@ _PRE_SEND_LIVE_REJECTIONS = frozenset({"Not connected"})
 
 def queue_for_live_reconnect(
     t: _TargetDelivery, content: str, media_files: list, delivery_errors: list,
-    *, copy_blocks: list[str] | None = None,
+    *, copy_blocks: list[str] | None = None, in_flight: bool = False,
 ) -> None:
     """Hand a payload the live lane rejected as reconnect-only (``send_path_degraded``) and the
     standalone lane then failed to send to the delivery ledger, as a failed reconnect-only row
@@ -29,6 +29,9 @@ def queue_for_live_reconnect(
             return
         session_key = f"cron:{t.platform_name}:{t.chat_id}" + (f":{t.thread_id}" if t.thread_id else "")
         job_ref = f"job:{t.job.get('id', '?')}"
+        # Recurring jobs can produce identical messages before a single reconnect.
+        if execution_id := t.job.get("execution_id"):
+            job_ref += f":execution:{execution_id}"
         # One row per logical message, so a replay that lands some and fails one retries only
         # that one. Copy rows keep their markers so replay re-extracts and sends them plain.
         rows = [(job_ref, content)] if content else []
@@ -42,8 +45,13 @@ def queue_for_live_reconnect(
                 chat_id=str(t.chat_id), thread_id=t.thread_id, content=queued_content,
                 adapter_profile=getattr(getattr(t.transport, "adapter", None), "_owner_profile", None))
             mark_failed(obligation_id, str(t.live_error))
-        # Cron runs off the gateway loop, so wake the in-process drain when available. The
-        # durable ledger remains the backstop when no runner is attached.
+    except Exception:
+        logger.warning("Job '%s': could not queue %s for post-reconnect redelivery",
+                       t.job.get("id"), t.where, exc_info=True)
+        return
+    # Cron runs off the gateway loop, so wake the in-process drain when available. The rows are
+    # already durable, so a failed wake-up only delays redelivery to the post-reconnect sweep.
+    try:
         adapter = getattr(t.transport, "adapter", None)
         schedule = getattr(getattr(adapter, "gateway_runner", None), "_schedule_flood_redelivery", None)
         loop = getattr(t, "loop", None)
@@ -52,9 +60,8 @@ def queue_for_live_reconnect(
                 functools.partial(schedule, t.platform_name,
                                   profile=getattr(adapter, "_owner_profile", None)))
     except Exception:
-        logger.warning("Job '%s': could not queue %s for post-reconnect redelivery",
+        logger.warning("Job '%s': queued %s but could not wake the redelivery drain",
                        t.job.get("id"), t.where, exc_info=True)
-        return
     row_count = len(rows)
     from gateway.delivery_ledger import is_reconnect_only
     if is_reconnect_only(t.live_error):
@@ -67,5 +74,9 @@ def queue_for_live_reconnect(
         note = f"queued {row_count} delivery {row_label} for {t.where} for redelivery once the live adapter reconnects"
     if media_files:
         note += f" ({len(media_files)} attachment(s) not queued)"
+    elif rows and not in_flight:
+        # Every unsent byte is in the ledger, which redelivers it: a deferral, not a lost result.
+        # A part that timed out mid-send is neither queued nor known delivered, so it still alerts.
+        t.job.setdefault("_delivery_deferred_targets", []).append(t.where)
     logger.warning("Job '%s': %s", t.job.get("id"), note)
     delivery_errors.append(note)

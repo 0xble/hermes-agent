@@ -40,16 +40,18 @@ MISSING_EXECUTION_GRACE = timedelta(hours=24)
 
 def _prune_terminal_unlocked(conn: sqlite3.Connection) -> None:
     """Redact terminal payloads and retain only bounded outcome metadata."""
+    # A pending owner notice needs only the job metadata, never the result itself.
     conn.execute(
-        """UPDATE deliveries SET job_json='{}', content=''
+        """UPDATE deliveries
+              SET job_json=CASE WHEN owner_alert_pending=0 THEN '{}' ELSE job_json END, content=''
            WHERE status IN ('delivered','failed','unknown','suppressed')
-             AND (job_json != '{}' OR content != '')"""
+             AND ((job_json != '{}' AND owner_alert_pending=0) OR content != '')"""
     )
     keep = max(0, int(MAX_TERMINAL_DELIVERIES))
     terminal_count = int(
         conn.execute(
             "SELECT COUNT(*) FROM deliveries "
-            "WHERE status IN ('delivered','failed','unknown','suppressed')"
+            "WHERE status IN ('delivered','failed','unknown','suppressed') AND owner_alert_pending=0"
         ).fetchone()[0]
     )
     excess = terminal_count - keep
@@ -59,6 +61,7 @@ def _prune_terminal_unlocked(conn: sqlite3.Connection) -> None:
                (execution_id, terminal_status, finished_at, projected)
                SELECT execution_id, status, finished_at, projected FROM deliveries
                WHERE status IN ('delivered','failed','unknown','suppressed')
+                 AND owner_alert_pending=0
                ORDER BY julianday(finished_at), finished_at,
                         julianday(created_at), created_at, execution_id
                LIMIT ?""",
@@ -68,6 +71,7 @@ def _prune_terminal_unlocked(conn: sqlite3.Connection) -> None:
             """DELETE FROM deliveries WHERE execution_id IN (
                  SELECT execution_id FROM deliveries
                  WHERE status IN ('delivered','failed','unknown','suppressed')
+                   AND owner_alert_pending=0
                  ORDER BY julianday(finished_at), finished_at,
                           julianday(created_at), created_at, execution_id
                  LIMIT ?
@@ -152,6 +156,13 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     add_column_if_missing(
         conn, "deliveries", "projected",
         "projected INTEGER NOT NULL DEFAULT 0",
+    )
+    # A result send that terminalized failed/unknown owes its owner a notice. The flag commits with
+    # the terminal transition and keeps job_json until the notice is queued, so a crash in between
+    # cannot lose it (_flush_owner_alerts).
+    add_column_if_missing(
+        conn, "deliveries", "owner_alert_pending",
+        "owner_alert_pending INTEGER NOT NULL DEFAULT 0",
     )
     add_column_if_missing(
         conn, "delivery_tombstones", "projected",
@@ -450,7 +461,8 @@ def claim_next() -> Optional[dict]:
     return result
 
 
-def _finish(execution_id: str, *, error: Optional[str], suppressed: bool = False, job_id: Optional[str] = None) -> bool:
+def _finish(execution_id: str, *, error: Optional[str], suppressed: bool = False, job_id: Optional[str] = None,
+            alert_owner: bool = False) -> bool:
     status = "failed" if error else "suppressed" if suppressed else "delivered"
     safe_error = (
         redact_sensitive_text(str(error), force=True, redact_url_credentials=True)
@@ -459,13 +471,15 @@ def _finish(execution_id: str, *, error: Optional[str], suppressed: bool = False
     )
     with _transaction() as conn:
         cur = conn.execute(
-            """UPDATE deliveries SET status=?, finished_at=?, error=?
+            """UPDATE deliveries SET status=?, finished_at=?, error=?,
+                   owner_alert_pending=CASE WHEN for_failure=0 THEN ? ELSE 0 END
                WHERE execution_id=? AND status='delivering'
                  AND owner_process_id=? AND owner_pid=?""",
             (
                 status,
                 _hermes_now().isoformat(),
                 safe_error,
+                int(bool(error) and alert_owner),
                 execution_id,
                 _PROCESS_ID,
                 os.getpid(),
@@ -512,7 +526,8 @@ def recover_abandoned() -> int:
                 else "Gateway exited during delivery; send outcome is unknown and was not retried."
             )
             cur = conn.execute(
-                """UPDATE deliveries SET status='unknown', finished_at=?, error=?
+                """UPDATE deliveries SET status='unknown', finished_at=?, error=?,
+                       owner_alert_pending=CASE WHEN for_failure=0 THEN 1 ELSE 0 END
                    WHERE execution_id=? AND status='delivering'""",
                 (
                     _hermes_now().isoformat(),
@@ -534,6 +549,38 @@ def recover_abandoned() -> int:
     return changed
 
 
+def _flush_owner_alerts() -> int:
+    """Queue the owner notice every failed/unknown result send owes, then clear its flag.
+
+    Idempotent: the notice's receipt is ``delivery-failed:<execution_id>``, so a retry after a
+    crash or a failed enqueue never sends it twice. The notice carries the stored, redacted error.
+    A notice that cannot be queued keeps its flag and is retried on the next drain.
+    """
+    with _transaction() as conn:
+        rows = conn.execute(
+            "SELECT execution_id, job_json, status, error FROM deliveries "
+            "WHERE owner_alert_pending=1 ORDER BY julianday(finished_at), execution_id"
+        ).fetchall()
+    queued = 0
+    for row in rows:
+        job = json.loads(row["job_json"] or "{}")
+        try:
+            if job.get("id"):
+                from cron.owner_alerts import queue_delivery_failure
+                queue_delivery_failure(job, row["execution_id"], row["error"] or f"delivery {row['status']}",
+                                       status=row["status"])
+                queued += 1
+        except Exception:
+            logger.warning("Cron delivery %s: owner alert not queued; retrying next drain",
+                           row["execution_id"], exc_info=True)
+            continue
+        with _transaction() as conn:
+            conn.execute("UPDATE deliveries SET owner_alert_pending=0 WHERE execution_id=?",
+                         (row["execution_id"],))
+            _prune_terminal_unlocked(conn)
+    return queued
+
+
 def _send_claimed(row, send):
     try:
         try:
@@ -541,9 +588,12 @@ def _send_claimed(row, send):
         except BaseException as exc:
             logger.exception("Cron delivery failed for %s", row["execution_id"])
             error = f"{type(exc).__name__}: {exc}"
+        # A send whose only errors are results durably handed to the reconnect ledger is a
+        # deferral, not a failure the owner must hear about.
         finished = _finish(row["execution_id"], error=error,
                            suppressed=bool(row["job"].get("_notification_all_targets_suppressed")),
-                           job_id=row["job"].get("id"))
+                           job_id=row["job"].get("id"),
+                           alert_owner=not row["job"].get("_delivery_deferred_only"))
         if finished:
             from cron.delivery_outcome import settle_quietly
             settle_quietly(row["job"].get("id"), row["execution_id"])
@@ -558,6 +608,7 @@ def drain(
     """Deliver pending rows through *send*, terminalizing every claimed row."""
     reconcile_terminal_deliveries()
     recover_abandoned()
+    _flush_owner_alerts()
     processed = 0
     for _ in range(max(0, limit)):
         row = claim_next()
@@ -566,6 +617,7 @@ def drain(
         with _lock:
             _ACTIVE_DELIVERIES.add(row["execution_id"])
         _send_claimed(row, send)
+        _flush_owner_alerts()
         processed += 1
     return processed
 
@@ -598,7 +650,8 @@ def _terminalize_wait_timeout(execution_id: str) -> str:
             )
             return ""
         cur = conn.execute(
-            """UPDATE deliveries SET status='unknown', finished_at=?, error=?
+            """UPDATE deliveries SET status='unknown', finished_at=?, error=?,
+                   owner_alert_pending=CASE WHEN for_failure=0 THEN 1 ELSE 0 END
                WHERE execution_id=? AND status='delivering'""",
             (now, uncertain_error, str(execution_id)),
         )

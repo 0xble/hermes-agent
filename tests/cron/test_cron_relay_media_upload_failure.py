@@ -73,7 +73,7 @@ def _gateway_config():
     return config
 
 
-def _drain(job, content, adapter, loop, execution_id):
+def _drain(job, content, adapter, loop, execution_id, *, processed=1):
     from cron import scheduler
     from cron.delivery_queue import enqueue, get_status
 
@@ -81,7 +81,7 @@ def _drain(job, content, adapter, loop, execution_id):
     with patch("gateway.config.load_gateway_config", return_value=_gateway_config()), \
          patch("cron.scheduler.load_config", return_value={"cron": {"wrap_response": False}}), \
          patch("cron.scheduler_delivery._maybe_mirror_cron_delivery", lambda *a, **k: None):
-        assert scheduler.drain_delivery_queue({Platform.RELAY: adapter}, loop) == 1
+        assert scheduler.drain_delivery_queue({Platform.RELAY: adapter}, loop) == processed
     return get_status(execution_id)
 
 
@@ -96,11 +96,14 @@ def test_dropped_attachment_fails_the_queued_cron_delivery(live_relay, tmp_path)
     pdf.write_bytes(b"%PDF-1.4 q3")
     connector.media_script = [proxy_403()] * 3
 
-    row = _drain(_job(), f"Q3 numbers are in.\n\nMEDIA:{pdf}", adapter, loop, "exec-q3-1")
+    # The failed result and the owner notice it queues (cron.owner_alerts) drain together.
+    row = _drain(_job(), f"Q3 numbers are in.\n\nMEDIA:{pdf}", adapter, loop, "exec-q3-1", processed=2)
 
     assert connector.media_calls == 3                      # the upload was retried, then gave up
     sends = connector.ops("send")
     assert sends and sends[0]["content"].startswith("Q3 numbers are in.")  # the text still went out
+    assert sum("ran but was not delivered" in op["content"] for op in sends) == 1
+    assert "Q3 report (job-q3) ran but was not delivered" in sends[-1]["content"]
     assert connector.ops("send_media") == []
     assert row["status"] == "failed", row
     assert "q3-report.pdf" in row["error"] and "403" in row["error"]
