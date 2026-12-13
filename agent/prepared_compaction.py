@@ -585,6 +585,6 @@ def defer_compaction_behind_reply(agent: Any, compressor: Any, request_pressure_
     """
     state = getattr(compressor, "prepared_compaction", None)
     context_length = int(getattr(compressor, "context_length", 0) or 0)
-    if state is None or context_length <= 0 or request_pressure_tokens >= context_length * DEFER_FIT_RATIO:
+    if not isinstance(state, PreparedCompaction) or context_length <= 0 or request_pressure_tokens >= context_length * DEFER_FIT_RATIO:
         return False
     return state.will_prepare(agent, compressor, request_pressure_tokens)

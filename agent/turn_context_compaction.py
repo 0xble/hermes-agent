@@ -362,9 +362,6 @@ def _preflight_compression(
         if _grown:
             _apply_grown_window(agent, _compressor, _grown)
             _should_compress_now = _compressor.should_compress(_preflight_tokens)
-    if _should_compress_now and defer_compaction_behind_reply(agent, _compressor, _preflight_tokens):
-        logger.debug("Turn-start compaction deferred behind the reply (~%s tokens)", f"{_preflight_tokens:,}")
-        _should_compress_now = False
     if _should_compress_now:
         _run_preflight_passes(
             agent, out, _compressor, _preflight_tokens, system_message, effective_task_id
@@ -399,6 +396,9 @@ def _run_preflight_passes(
     the loop's sites, default 3)."""
     from agent import turn_context as _tc
 
+    if defer_compaction_behind_reply(agent, _compressor, _preflight_tokens):
+        logger.debug("Turn-start compaction deferred behind the reply (~%s tokens)", f"{_preflight_tokens:,}")
+        return
     out.compressed = True
     # Compression is actually running — reset the dedup so a future blocked turn can
     # warn again.

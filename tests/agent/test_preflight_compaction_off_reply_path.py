@@ -48,48 +48,34 @@ def _running(prepared):
     prepared._pending = MagicMock()
 
 
-@pytest.mark.parametrize(
-    ("case", "expected"),
-    [
-        ("flag_off", False),
-        ("request_near_window", False),
-        ("summary_ready", False),  # splices at once, so compacting now is cheap
-        ("summary_running", True),
-        ("fallback_streak", False),  # no background pass would start: inline stays deterministic
-        ("awaiting_real_usage", False),
-        ("failure_cooldown", False),
-        ("provider_context", False),
-        ("cron", False),
-        ("below_band", False),
-    ],
-)
-def test_defers_only_when_a_background_summary_will_cover_the_compaction(case, expected):
-    prepared = None if case == "flag_off" else PreparedCompaction()
-    agent, overrides, pressure = _agent(), {}, 240_436
-    if case == "request_near_window":
-        pressure = 600_000
-    elif case == "summary_ready":
-        assert prepared is not None
+# case -> (expected, prepared state setup, agent override, compressor overrides, request tokens)
+_CASES = {
+    "flag_off": (False, "none", {}, {}, 240_436),
+    "request_near_window": (False, "idle", {}, {}, 600_000),
+    "summary_ready": (False, "ready", {}, {}, 240_436),  # splices at once, so compacting now is cheap
+    "summary_running": (True, "running", {}, {}, 240_436),
+    "fallback_streak": (False, "idle", {}, {"_fallback_compression_streak": 2}, 240_436),
+    "awaiting_real_usage": (False, "idle", {}, {"awaiting_real_usage_after_compression": True}, 240_436),
+    "failure_cooldown": (False, "idle", {}, {"_summary_failure_cooldown_until": float("inf")}, 240_436),
+    "provider_context": (False, "provider_context", {}, {}, 240_436),
+    "cron": (False, "idle", {"platform": "cron"}, {}, 240_436),
+    "below_band": (False, "idle", {}, {"last_prompt_tokens": 1_000}, 1_000),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_CASES))
+def test_defers_only_when_a_background_summary_will_cover_the_compaction(case):
+    expected, state, agent_overrides, overrides, pressure = _CASES[case]
+    prepared = None if state == "none" else PreparedCompaction()
+    if state == "ready":
         _ready(prepared)
-    elif case == "summary_running":
-        assert prepared is not None
+    elif state == "running":
         _running(prepared)
-    elif case == "fallback_streak":
-        overrides["_fallback_compression_streak"] = 2
-    elif case == "awaiting_real_usage":
-        overrides["awaiting_real_usage_after_compression"] = True
-    elif case == "failure_cooldown":
-        overrides["_summary_failure_cooldown_until"] = float("inf")
-    elif case == "provider_context":
-        assert prepared is not None
+    elif state == "provider_context":
         prepared._needs_provider_context = True
-    elif case == "cron":
-        agent = _agent(platform="cron")
-    elif case == "below_band":
-        overrides["last_prompt_tokens"] = 1_000
-        pressure = 1_000
-    compressor = _compressor(prepared, **overrides)
-    assert defer_compaction_behind_reply(agent, compressor, pressure) is expected
+    agent = _agent()
+    agent.__dict__.update(agent_overrides)
+    assert defer_compaction_behind_reply(agent, _compressor(prepared, **overrides), pressure) is expected
 
 
 def _verdict():
