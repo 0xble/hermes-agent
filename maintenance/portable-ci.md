@@ -436,11 +436,8 @@ The startup-gate config read uses the repository-required `utf-8-sig` decoding p
 
 Exact-SHA `bin/ci gate` runs the same bounded static/Node partition locally and
 hosted. Full Python and E2E coverage comes from the hosted shard matrix, which
-`qualification` requires, and landing requires both that check and the local
-receipt, so a receipt never stands in for the matrix. Running every source lane
-locally cannot finish inside the heavy slot's 5400-second hold on this host, so it
-would block every exact-head receipt. Complete local coverage stays available
-through `bin/ci full` and `bin/ci nightly`.
+`qualification` requires, and landing requires only that hosted check. Complete
+local coverage stays available through `bin/ci full` and `bin/ci nightly`.
 
 The v0.23.1 reusable `repo-guards.yml` had no caller after the fork replaced upstream `ci.yaml`. The fork gate calls it on the exact PR head with every guard lane enabled, and qualification requires its success. It uses the same standard Ubuntu runner and pinned checkout action as the fork gate, without an external runner service. The reusable-workflow caller regression remains. Static also invokes upstream's lazy-dependency-import and blob-size guards. Two tests of lane orchestration isolate bootstrap-tool lookup while preserving real lane aggregation/retry assertions; dedicated resolver tests still exercise exact, missing and mismatched pins. PM docs generations sit under `.ci/environments/docs`, keeping PM's stable parent lock inside ignored checkout state instead of creating `.locks/.ci.lock` in source.
 

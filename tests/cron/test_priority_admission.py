@@ -162,7 +162,6 @@ def test_script_subprocess_gets_work_priority_and_never_inherits_it(
         "print_priority.py", workdir=str(tmp_path), priority=job_priority({"priority": priority}))
     assert ok, output
     assert output.strip() == expected
-    assert "SEMAPHORE_URGENCY" not in output
 
 
 def test_create_with_empty_priority_is_unset(tmp_path):

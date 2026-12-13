@@ -10,7 +10,6 @@ anchored on concrete command identifiers — so they cannot fire on prose. Defen
 from __future__ import annotations
 
 import logging
-import math
 import os
 import re
 import signal
@@ -615,13 +614,6 @@ def _budget_exhausted(budget: _LifecycleScanBudget, what: str, depth: int) -> bo
     return True
 
 
-def _refuse_named(budget: _LifecycleScanBudget, reason: str) -> bool:
-    """Fail closed on an unscannable wrapper shape without inventing a filesystem path."""
-    logger.warning("lifecycle guard cannot determine wrapped command: %s; failing closed", reason)
-    budget.refusal = reason
-    return True
-
-
 def _refuse_unreadable(budget: _LifecycleScanBudget, path: Path, reason: str) -> bool:
     logger.warning("lifecycle guard cannot scan referenced script %s: %s; failing closed", path, reason)
     budget.refusal = reason
@@ -635,109 +627,8 @@ def _executable_name(token: str) -> str:
     return Path(token).name or token
 
 
-def _installed_semaphore_path(token: str) -> bool:
-    """Whether *token* is an explicit path resolving to this profile's installed helper."""
-    try:
-        path = Path(token)
-        if not path.is_absolute() or _on_cloud_path(path):
-            return False
-        installed = Path.home() / ".local" / "bin" / "semaphore"
-        return path.resolve(strict=True) == installed.resolve(strict=True)
-    except (OSError, RuntimeError, ValueError):
-        return False
-
-
-def _valid_semaphore_wait(value: str) -> bool:
-    try:
-        seconds = float(value)
-    except ValueError:
-        return False
-    return math.isfinite(seconds) and seconds >= 0
-
-
-# semaphore's argparse interface. Both the trusted peel and strict fallback must consume the
-# same value options, including attached --option=value forms. Help never executes a payload.
-_SEMAPHORE_VALUE_OPTIONS: dict[str, Callable[[str], bool]] = {
-    "--label": lambda value: True,
-    "--max-wait": _valid_semaphore_wait,
-    "--urgency": lambda value: value in {"incident", "urgent", "normal"},
-    "--gate-fd": lambda value: re.fullmatch(r"[0-9]+", value) is not None,
-}
-_SEMAPHORE_FLAG_OPTIONS = frozenset({"-h", "--help"})
-
-
-def _semaphore_command_index(segment: list[str], index: int) -> Optional[int]:
-    """Peel only an explicit absolute path to the installed helper and its exact grammar.
-
-    Bare names never earn this exception: modelling shell PATH mutations is unnecessary for the
-    LPG caller, which uses the installed absolute path. Other scripts keep the strict walk.
-    """
-    if not _installed_semaphore_path(segment[index]):
-        return None
-    position = index + 1
-    while position < len(segment):
-        option = segment[position]
-        if option == "--":
-            return position + 1 if position + 1 < len(segment) else None
-        name, equals, value = option.partition("=")
-        if name not in _SEMAPHORE_VALUE_OPTIONS:
-            return None
-        if not equals:
-            position += 1
-            if position >= len(segment) or segment[position].startswith("-"):
-                return None
-            value = segment[position]
-        if not _SEMAPHORE_VALUE_OPTIONS[name](value):
-            return None
-        position += 1
-    return None
-
-
-def _semaphore_fallback_command_index(
-    segment: list[str], index: int,
-) -> tuple[Optional[int], Optional[str]]:
-    """Find the command tail when semaphore's transparent grammar cannot be peeled.
-
-    The helper remains a strict source reference on this path. Consume only exact known options
-    up to the command boundary: argparse accepts abbreviations, so skipping to a later delimiter
-    could hide a command already started by an abbreviated option. Refuse ambiguity by name.
-    """
-    if _executable_name(segment[index]) != "semaphore" and not _installed_semaphore_path(segment[index]):
-        return None, None
-    arguments = segment[index + 1:]
-    if not arguments or (len(arguments) == 1 and arguments[0] in _SEMAPHORE_FLAG_OPTIONS):
-        return None, None
-    position = index + 1
-    while position < len(segment):
-        option = segment[position]
-        if option == "--":
-            if position + 1 >= len(segment):
-                return None, "semaphore wrapper has `--` but no wrapped command"
-            return position + 1, None
-        name, equals, value = option.partition("=")
-        if name in _SEMAPHORE_VALUE_OPTIONS:
-            if not equals:
-                position += 1
-                if position >= len(segment) or segment[position].startswith("-"):
-                    return None, f"semaphore wrapper has an incomplete option `{name}`"
-                value = segment[position]
-            if not _SEMAPHORE_VALUE_OPTIONS[name](value):
-                return None, f"semaphore wrapper has an invalid option `{option}`"
-            position += 1
-            continue
-        if option in _SEMAPHORE_FLAG_OPTIONS:
-            return None, None
-        if option.startswith("-"):
-            return None, f"semaphore wrapper has an unknown option `{option}`"
-        # The delimiter may belong to the wrapped command itself. Once a command operand
-        # starts, scan from here rather than skipping ahead to a later `--` in its argv.
-        return position, None
-
-    return None, "semaphore wrapper has options but no wrapped command"
-
-
 def _prefix_positions(
-    segment: list[str], index: int, *, allow_semaphore: bool = True,
+    segment: list[str], index: int,
 ) -> tuple[list[int], bool, list[bool]]:
     """Return peeled positions, budget completion, and proven wrapper boundaries.
 
@@ -750,18 +641,6 @@ def _prefix_positions(
     for _ in range(_MAX_PREFIX_PEELS):
         if index >= len(segment):
             return positions, False, boundaries
-        semaphore_target = _semaphore_command_index(segment, index) if allow_semaphore else None
-        if semaphore_target is not None:
-            index = semaphore_target
-            positions.append(index)
-            boundaries.append(True)
-            continue
-        fallback_target, _ = _semaphore_fallback_command_index(segment, index)
-        if fallback_target is not None:
-            index = fallback_target
-            positions.append(index)
-            boundaries.append(True)
-            continue
         name = _executable_name(segment[index])
         if name not in _TRANSPARENT_COMMAND_PREFIXES:
             return positions, True, boundaries
@@ -1396,71 +1275,19 @@ def _references_at(segment: list[str], index: int, cwd: Optional[str]) -> Iterat
 
     # A bare "/" is pathlib's division operator in Python sources, not an executable; resolving it
     # hits the filesystem root and fails the regular-file check, hard-blocking innocent .py scripts.
-    if executable == "semaphore":
-        # A bare name does NOT earn the exception. Resolve it only to keep the fallback strict,
-        # including a different script on PATH; use the existing passive resolver, never execute it.
-        from hermes_platform.resolver import locate_command
-
-        resolution = locate_command(executable)
-        if resolution.command:
-            yield from _resolved_or_nothing(resolution.command[0], cwd)
-        return
     if executable.strip("/") and ("/" in executable or executable.endswith((".sh", ".bash", ".zsh"))):
         yield from _resolved_or_nothing(executable, cwd)
 
 
-def _iter_semaphore_fallback_refusals(command: str) -> Iterator[str]:
-    """Yield named refusals for semaphore invocations with an ambiguous command boundary."""
-    for segment in _iter_command_segments(command):
-        index = _command_token_index(segment)
-        if index is None:
-            continue
-        positions, complete, _ = _prefix_positions(segment, index, allow_semaphore=False)
-        if not complete and positions[-1] < len(segment):
-            # Identify helpers even beyond the scan limit, without changing ordinary wrapper
-            # behavior. Each chunk advances strictly through the segment's finite token list.
-            chain = positions
-            while True:
-                if any(
-                    position < len(segment)
-                    and (_executable_name(segment[position]) == "semaphore"
-                         or _installed_semaphore_path(segment[position]))
-                    for position in chain
-                ):
-                    yield "the semaphore command wrapper chain exceeds the prefix scan budget"
-                    break
-                if complete or chain[-1] >= len(segment):
-                    break
-                chain, complete, _ = _prefix_positions(segment, chain[-1], allow_semaphore=False)
-        for position in positions:
-            if position >= len(segment):
-                continue
-            if (_executable_name(segment[position]) != "semaphore"
-                    and not _installed_semaphore_path(segment[position])):
-                continue
-            _, reason = _semaphore_fallback_command_index(segment, position)
-            if reason:
-                yield reason
-
-
 def _iter_referenced_shell_scripts(
-    command: str, *, cwd: Optional[str] = None, allow_semaphore: bool = True,
+    command: str, *, cwd: Optional[str] = None,
 ) -> Iterator[Path]:
-    """Scan every wrapper reference, except the identity-trusted, exact-grammar semaphore helper.
-
-    Remote callbacks cannot attest the installed local helper's identity, so keep them strict.
-    """
+    """Scan every wrapper reference."""
     for segment in _iter_command_segments(command):
         index = _command_token_index(segment)
         if index is None:
             continue
-        positions, complete, boundaries = _prefix_positions(
-            segment, index, allow_semaphore=allow_semaphore,
-        )
-        if allow_semaphore and not complete:
-            # An exhausted chain gets exactly the pre-semaphore walk: the helper is a normal
-            # executable, so its source stays in the strict scan set and earns no peel benefit.
-            positions, _, boundaries = _prefix_positions(segment, index, allow_semaphore=False)
+        positions, _, boundaries = _prefix_positions(segment, index)
         # Positions after an unrecognized wrapper option are all possible command starts.
         positions = positions + [
             position for position in _ambiguous_positions(segment, positions, boundaries)
@@ -1468,8 +1295,6 @@ def _iter_referenced_shell_scripts(
         ]
         for position in positions:
             if position >= len(segment):
-                continue
-            if allow_semaphore and complete and _semaphore_command_index(segment, position) is not None:
                 continue
             yield from _references_at(segment, position, cwd)
 
@@ -1576,17 +1401,17 @@ def _collect_heredoc_written_scripts(
 
 
 def _walk_candidates(
-    command: str, walk_command: str, cwd: Optional[str], executed: bool, *, allow_semaphore: bool,
+    command: str, walk_command: str, cwd: Optional[str], executed: bool,
 ) -> list[tuple[Path, bool]]:
     """Referenced-script candidates: executed-view paths first, then paths only mentioned in masked
     bodies. A heredoc body written to a candidate path is that script's text (see the walk); a body
     that is only written stays documentation (#88336)."""
     candidates = [(path, executed) for path in _iter_referenced_shell_scripts(
-        walk_command, cwd=cwd, allow_semaphore=allow_semaphore,
+        walk_command, cwd=cwd,
     )]
     if walk_command != command:
         candidates += [(path, False) for path in _iter_referenced_shell_scripts(
-            command, cwd=cwd, allow_semaphore=allow_semaphore,
+            command, cwd=cwd,
         )]
     return candidates
 
@@ -1793,8 +1618,6 @@ def _contains_unsafe_gateway_action(
 
     walk_command = strip_inert_heredoc_bodies(command)
 
-    wrapper_refusal = next(_iter_semaphore_fallback_refusals(walk_command), None) if executed else None
-
     for payload in _iter_shell_command_payloads(walk_command):
         if recurse(payload, cwd, executed):
             return True
@@ -1804,7 +1627,7 @@ def _contains_unsafe_gateway_action(
     # oversized/binary, budget) stay restricted to the executed view — a mere data mention must not
     # trip them. Executed candidates come first so a mention never starves a real script's budget.
     candidates = _walk_candidates(
-        command, walk_command, cwd, executed, allow_semaphore=read_remote_script is None,
+        command, walk_command, cwd, executed,
     )
 
     for script_path, candidate_executed in candidates:
@@ -1856,8 +1679,6 @@ def _contains_unsafe_gateway_action(
         # Relative references inside a script resolve against that script's directory, not the cwd.
         if recurse(script_text, _resolve_script_directory(str(resolved)) or cwd, candidate_executed):
             return True
-    if wrapper_refusal is not None:
-        return _refuse_named(budget, wrapper_refusal)
     return False
 
 
