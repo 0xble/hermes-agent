@@ -6,6 +6,10 @@ classification.
 
 ## Required behavior
 
+- A diagnostic wake with muted presentation cannot answer a person. Keep its
+  mute setting and queue the person's input as a separate turn, including
+  priority redirects and explicit `/steer`. The authority can yield the wake
+  once the new input commits. An ordinary visible turn still accepts steering.
 - With `busy_input_mode: queue`, a typed message still waits behind a turn the
   user opened. That is why the mode exists: follow-ups must not cut into the
   user's own work.
@@ -51,7 +55,9 @@ in `_handle_active_session_busy_message` and `_resolve_busy_steer_or_redirect`.
 
 The late-steer regression covers declined redirects, buffered successor delivery
 exactly once, incorporated steering through busy/priority/slash/tool-redirect
-routes, and a prior human obligation surviving a later leftover.
+routes, and a prior human obligation surviving a later leftover. The muted
+diagnostic cases in `tests/gateway/test_messaging_slash_command_fifo.py` also
+exercise delivery through the adapter after the durable queue drains.
 
 ## Provenance
 
@@ -68,4 +74,4 @@ routes, and a prior human obligation surviving a later leftover.
   admission.
 - Rollback: revert the commit; behavior returns to plain queue semantics.
 
-Contract tests: `tests/gateway/test_busy_human_preempts_autonomous.py`, `tests/gateway/test_late_steer_reply_obligation.py`, `tests/gateway/test_authority_busy_preempt_parity.py`, `tests/gateway/test_telegram_goal_human_priority.py`.
+Contract tests: `tests/gateway/test_messaging_slash_command_fifo.py`, `tests/gateway/test_busy_human_preempts_autonomous.py`, `tests/gateway/test_late_steer_reply_obligation.py`, `tests/gateway/test_authority_busy_preempt_parity.py`, `tests/gateway/test_telegram_goal_human_priority.py`.

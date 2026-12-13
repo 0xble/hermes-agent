@@ -1004,10 +1004,20 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
         logger.info("Demoting busy_input_mode 'interrupt' to 'queue' for session %s because %s", session_key, why)
         return "queue"
 
+    def _needs_separate_reply(self, session_key: str, running_agent: Any, event: MessageEvent) -> bool:
+        """Queue human input separately when the published turn cannot present its answer."""
+        state = self._peek_session_state(session_key)
+        return bool(state and state.turn.agent is running_agent
+                    and getattr(state.turn.ctx, "mute_notification_reply", False) is True
+                    and event.reply_expected is not False and turn_origin_for_event(event) == "user"
+                    and not is_agent_origin_text(event.text))
+
     def _try_agent_verb(
         self, running_agent, verb: str, text: str, session_key: str, *, event: Optional[MessageEvent] = None
     ) -> bool:
         """Call ``running_agent.<verb>(text)`` (steer/redirect); False + warning on failure."""
+        if event is not None and self._needs_separate_reply(session_key, running_agent, event):
+            return False
         try:
             call_text = self._steer_text_with_origin(text, event) if event else text
             on_delivered = (
@@ -1326,21 +1336,11 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
             event, session_key, effective_mode, running_agent, preempt=preempt
         )
         effective_mode, redirected = _steer.effective_mode, _steer.redirected
-        # Queue as the next turn — skipped after a successful steer/redirect (the text is already in
-        # the run and must NOT replay). FIFO gives each text its own turn (raw merge would join them).
+        # FIFO preserves text boundaries (#43066) and album merges. Never replay a successful steer/redirect.
         if not _steer.steered and not redirected:
             self._queue_or_replace_pending_event(session_key, event)
         else:
             event._gateway_accepted = True  # folded into the running turn: admitted, not queued
-        # Store the message so it's processed as the next turn after the current run finishes (or is
-        # interrupted). Skip this for a successful steer — the text already landed inside the run and must
-        # NOT also be replayed as a next-turn user message. Route through _queue_or_replace_pending_event
-        # (the same FIFO infrastructure used by busy queue-mode and /queue) rather than a raw
-        # merge_pending_message_event(merge_text=True). The raw merge newline-joins consecutive TEXT
-        # follow-ups into a SINGLE pending turn, destroying message boundaries — so two separate user
-        # messages sent while the agent was busy (interrupt mode, or a steer that fell back to queue)
-        # arrived as one mashed-together turn (#43066 sub-bug 2). The FIFO path gives each text its own turn
-        # in arrival order while still preserving photo-burst / album merge semantics for media.
         await self._busy_interrupt_and_ack(event, session_key, adapter, _busy_state, running_agent, _steer)
         return True
 
@@ -1733,6 +1733,8 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
         silent_relay = is_agent_origin_text(steer_text) and event.reply_expected is not True
         if silent_relay:
             event.reply_expected = False
+        if self._needs_separate_reply(quick_key, running_agent, event):
+            return await _queue_fallback(t("gateway.queue.queued"))
         try:
             accepted = self._steer_running_agent(
                 running_agent, self._steer_text_with_origin(steer_text, event),

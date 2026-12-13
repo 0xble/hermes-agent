@@ -133,6 +133,29 @@ async def test_busy_queue_runs_after_the_turn_already_admitted(monkeypatch, mode
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('text', ['check now', '/steer check now'])
+async def test_muted_wake_yields_to_one_visible_human_turn(monkeypatch, text):
+    from gateway.platforms.event import MessageEvent, MessageType
+
+    rig = await _start_a(monkeypatch, 'steer')
+    turn = rig.runner._session_state(rig.key).turn
+    turn.agent.steer = lambda *args, **kwargs: True
+    turn.ctx = SimpleNamespace(mute_notification_reply=True)
+    turn.event.internal = True
+    turn.event.metadata = {'notification_category': 'diagnostic'}
+    kind = MessageType.COMMAND if text.startswith('/') else MessageType.TEXT
+    try:
+        await rig.adapter.handle_message(MessageEvent(
+            text=text, message_type=kind, source=rig.source, message_id='B', reply_expected=True))
+        await async_wait_until(lambda: 'B' in _rows(rig), what='the human message admitted separately')
+    finally:
+        rig.finish.set()
+    await async_wait_until(lambda: 'reply B' in rig.sent, timeout=15, what='the follow-up reply')
+    assert rig.order == [('A', True), ('B', True)]
+    assert rig.sent.count('reply B') == 1
+
+
+@pytest.mark.asyncio
 async def test_busy_skill_slash_runs_after_the_turn_already_admitted(monkeypatch):
     _skill(monkeypatch)
     order = await _run_a_then(monkeypatch, 'queue', '/demo C')

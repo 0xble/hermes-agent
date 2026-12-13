@@ -43,6 +43,7 @@ from typing import Any, Dict, NamedTuple
 from agent.model_metadata import CHARS_PER_TOKEN
 from agent.redaction.exact_stream import redact_exact_values
 from hermes_constants import hermes_home_key
+from hermes_state_prune_budget import check_prune_budget
 from session_rules.media import PRUNED_SUBDIR, SPILLOVER_SUBDIR, archive_refs_in_text
 from tools.registry import _MAX_TOOL_ERROR_CHARS as _TOOL_ERROR_MAX_LEN, registry
 
@@ -358,20 +359,22 @@ def _sweep_archive_dir(archive_dir, cutoff: float) -> int:
     """Unlink files in *archive_dir* older than *cutoff* that no state.db message references."""
     expired = []
     try:
-        entries = list(archive_dir.iterdir())
+        with os.scandir(archive_dir) as entries:
+            for entry in entries:
+                check_prune_budget()
+                try:
+                    if entry.is_file() and entry.stat().st_mtime < cutoff:
+                        expired.append(archive_dir / entry.name)
+                except OSError:
+                    continue
     except OSError:
         return 0
-    for f in entries:
-        try:
-            if f.is_file() and f.stat().st_mtime < cutoff:
-                expired.append(f)
-        except OSError:
-            pass
     if not expired:
         return 0
     referenced = referenced_spillover_names(archive_dir)
     removed = 0
     for f in expired:
+        check_prune_budget()
         if referenced is None or f.name in referenced:  # unknown set: fail closed, keep
             continue
         try:

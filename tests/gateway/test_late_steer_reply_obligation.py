@@ -53,6 +53,37 @@ def _incorporate(agent):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["redirect", "priority", "interrupt", "slash"])
+async def test_human_input_cannot_join_a_muted_diagnostic(route):
+    runner, agent, opener, ctx, source = _running()
+    opener.internal = True
+    opener.metadata = {"notification_category": "diagnostic"}
+    ctx.mute_notification_reply = True
+    event = MessageEvent(text="Please answer", source=source, message_id="m1", reply_expected=True)
+    queued = []
+    runner._queue_or_replace_pending_event = lambda key, msg: queued.append(msg)
+    if route == "slash":
+        runner._delivery_adapter_for = lambda source: object()
+        runner._queue_command_turn = AsyncMock(return_value=True)
+        event.text = "/steer Please answer"
+        await runner._busy_steer_command(event, "key", source)
+        runner._queue_command_turn.assert_awaited_once()
+        queued.append(runner._queue_command_turn.await_args.args[2])
+    elif route == "interrupt":
+        await runner._hm_busy_interrupt(event, source, agent, "key")
+    elif route == "priority":
+        runner._hm_busy_steer(event, agent, "key")
+    else:
+        agent._executing_tools = True
+        outcome = await runner._resolve_busy_steer_or_redirect(event, "key", "steer", agent, preempt=True)
+        assert not outcome.redirected and not outcome.steered and outcome.effective_mode == "queue"
+    if route != "redirect":
+        assert [(msg.text, msg.message_id, msg.reply_expected) for msg in queued] == [("Please answer", "m1", True)]
+    assert ctx.mute_notification_reply and opener.reply_expected is False
+    assert agent._pending_steer is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("earlier_human", [False, True], ids=["late-only", "mixed"])
 async def test_leftover_steer_does_not_change_predecessor_silence_contract(earlier_human):
     runner, agent, opener, ctx, source = _running()
