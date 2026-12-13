@@ -50,6 +50,7 @@ from agent.session_activity import ActivityProvenance, AwakeIdleMeter
 from hermes_cli.config import config_exists
 from hermes_cli.terminal_env import apply_terminal_env
 from gateway.run_common import _csv_or_list_to_set
+from gateway.housekeeping import run_chore as _housekeeping_chore
 from gateway.run_resume_evidence import unanswered_tool_calls_record
 from gateway.state_db_maintenance import (
     StateDbMaintenancePass as _StateDbMaintenancePass, housekeeping_state_db_maintenance as _housekeeping_state_db_maintenance)
@@ -4376,15 +4377,6 @@ def _run_planned_stop_watcher(
         except Exception as _e:
             logger.debug("Planned-stop watcher tick error: %s", _e)
         stop_event.wait(poll_interval)
-
-
-def _housekeeping_chore(label: str, fn, *args, **kwargs) -> None:
-    """Run one housekeeping chore; failures log at debug (a persistent failure such as a broken
-    import after a partial update would otherwise warn every tick forever) and never stop the loop."""
-    try:
-        fn(*args, **kwargs)
-    except Exception as exc:
-        logger.debug("%s error: %s", label, exc)
 
 
 def _housekeeping_channel_directory(adapters, loop) -> None:

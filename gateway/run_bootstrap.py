@@ -546,6 +546,7 @@ def _start_gateway_start_cron_and_housekeeping(runner):
     """Start the cron scheduler thread + gateway housekeeping thread; returns
     ``(cron_stop, cron_provider, cron_thread, housekeeping_thread)``. A zero-cut standby starts neither
     (four ``None``): promotion calls this again and keeps the handles on the runner."""
+    from gateway.housekeeping import HOUSEKEEPING_THREAD_NAME
     from gateway.run import (_cron_tick_profile_homes, _start_gateway_housekeeping, asyncio, logger, threading)
     from gateway.zero_cut_standby import is_standby
     if is_standby():
@@ -589,7 +590,7 @@ def _start_gateway_start_cron_and_housekeeping(runner):
         kwargs={"adapters": runner.adapters, "loop": asyncio.get_running_loop(),
                 "cron_provider": cron_provider if cron_thread is not None else None,
                 "runner": runner, "cron_thread": cron_thread},
-        daemon=True, name="gateway-housekeeping")
+        daemon=True, name=HOUSEKEEPING_THREAD_NAME)
     from gateway.runtime_ownership import process_ownership
     process_ownership.start_writer(housekeeping_thread)
     return cron_stop, cron_provider, cron_thread, housekeeping_thread
