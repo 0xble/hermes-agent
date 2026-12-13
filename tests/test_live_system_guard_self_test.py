@@ -127,9 +127,18 @@ def _record_signal_delivery(request, *, deliver=False):
     from tests._fixtures.live_system_guard import _live_system_guard
 
     with pytest.MonkeyPatch.context() as patch:
-        kill = Mock(wraps=os.kill if deliver else None)
+        original_kill = os.kill
+        kill = Mock(wraps=original_kill if deliver else None)
         killpg = Mock(wraps=os.killpg if deliver else None) if hasattr(os, "killpg") else None
-        patch.setattr(os, "kill", kill)
+
+        def record_kill(pid, sig):
+            # psutil.pid_exists probes a reaped child with signal 0 on POSIX.
+            # Keep the real lookup independent of the delivery recorder.
+            if deliver and os.name == "posix" and sig == 0:
+                return original_kill(pid, sig)
+            return kill(pid, sig)
+
+        patch.setattr(os, "kill", record_kill)
         if killpg is not None:
             patch.setattr(os, "killpg", killpg)
         guard = _live_system_guard.__wrapped__(request, patch)
@@ -155,6 +164,7 @@ def test_signal_guard_preserves_zero_as_own_group(request, primitive):
 def _missing_signal_target(state, primitive, pid, target, lookup, monkeypatch):
     import psutil
 
+    monkeypatch.setattr(psutil, "pid_exists", lambda value: value != pid)
     if state == "missing_during_parents":
         target.parents.side_effect = psutil.NoSuchProcess(pid)
     else:
@@ -200,7 +210,7 @@ def _missing_signal_target(state, primitive, pid, target, lookup, monkeypatch):
         "owned", "foreign", "foreign_ancestor_gone", "missing_before", "missing_during_parents",
         "access_denied_before", "access_denied_parents", "access_denied_identity",
         "unexpected_lookup_error", "initial_owned", "initial_recycled",
-        "initial_unverifiable", "recycled_during_parents",
+        "initial_unverifiable", "recycled_during_parents", "reused_after_lookup",
         "missing_leader_owned_member", "missing_leader_foreign_member",
         "missing_leader_unverifiable_member", "missing_leader_unverifiable_scan",
         "missing_leader_reaped_member",
@@ -235,6 +245,9 @@ def test_signal_guard_only_delivers_to_verified_owned_targets(request, monkeypat
         elif state == "foreign_ancestor_gone":
             # A vanished ancestor does not prove that this specific target vanished.
             target.parents.side_effect = psutil.NoSuchProcess(pid + 1)
+        elif state == "reused_after_lookup":
+            target.parents.side_effect = psutil.NoSuchProcess(pid)
+            monkeypatch.setattr(psutil, "pid_exists", lambda value: value == pid)
         elif state.startswith("missing_"):
             expected = _missing_signal_target(state, primitive, pid, target, lookup, monkeypatch)
         elif state == "access_denied_before":
@@ -421,6 +434,7 @@ def test_signal_guard_rechecks_group_members(request, monkeypatch, state, leader
         return processes[pid]
 
     monkeypatch.setattr(psutil, "Process", lookup)
+    monkeypatch.setattr(psutil, "pid_exists", lambda pid: pid in processes)
     monkeypatch.setattr(psutil, "pids", lambda: [pid for pid in processes if pid != os.getpid()])
     monkeypatch.setattr(os, "getpgid", lambda pid: leader_pid)
     with _record_signal_delivery(request) as (kill, killpg):
@@ -1129,17 +1143,18 @@ def test_subprocess_run_gateway_status_passes_through():
 
 @pytest.mark.platforms("posix")
 def test_a_kill_whose_target_is_reaped_mid_check_answers_like_the_real_kill(monkeypatch):
-    """A killed descendant reparented to init can be reaped between the guard's subtree walk and
+    """An exited descendant reparented to init can be reaped between the guard's subtree walk and
     its zombie check (CI flake, test_cancelled_start_hard_kills_sigterm_ignoring_descendant). That
     PID is gone, not foreign: the guard raises the real kill's ProcessLookupError, sends nothing."""
     import psutil
 
     from tests.waiting import wait_until
 
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-    os.kill(child.pid, signal.SIGKILL)
+    # Exit naturally. A signal here would cache the child's ownership before
+    # the simulated reparenting, so the guard would never inspect its status.
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
     wait_until(lambda: psutil.Process(child.pid).status() == psutil.STATUS_ZOMBIE,
-               what="the killed child to become a zombie")
+               what="the exited child to become a zombie")
     real_parents, real_status = psutil.Process.parents, psutil.Process.status
 
     def reparented_to_init(self):
