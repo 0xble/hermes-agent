@@ -264,7 +264,8 @@ def _recovered_followup_event(data, source, author_id):
         # This bit is written by the owner spool, independently of inbound metadata.
         from gateway.session_synthetic import mark_synthetic
         mark_synthetic(event)
-    return event
+    from gateway.run_notifications_completion import rescreen_legacy_event
+    return rescreen_legacy_event(event)
 
 
 def recover_pending_shutdown_flush(runner, *, candidates=_NOT_SUPPLIED, platform=None, recovered_events=None) -> int:
