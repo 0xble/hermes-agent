@@ -32,10 +32,10 @@ No upstream equivalent: upstream plugin injection does not persist producer prov
 
 ## Verification
 
-Run `scripts/run_tests.sh tests/gateway/test_reaction_effect_policy.py tests/tools/test_hosted_deny_by_default.py tests/gateway/test_plugin_message_injection.py tests/gateway/test_plugin_session_pin.py`.
+Run `scripts/run_tests.sh tests/gateway/test_reaction_effect_policy.py tests/tools/test_hosted_deny_by_default.py tests/gateway/test_plugin_message_injection.py tests/gateway/test_plugin_session_pin.py tests/agent/test_plugin_dependency_startup_warning.py`. The fork adds a context to `LoadedPlugin`. After a sync, exercise the first turn with a user plugin enabled so the dependency check reads the merged plugin state before deployment.
 
 ## Rollback and Retirement
 
 Revert as one unit. No storage migration: the identity is an admission request id. Retire when upstream persists producer provenance and gates effect tools by it.
 
-Contract tests: `tests/gateway/test_reaction_effect_policy.py`, `tests/gateway/test_plugin_session_pin.py`.
+Contract tests: `tests/gateway/test_reaction_effect_policy.py`, `tests/gateway/test_plugin_session_pin.py`, `tests/agent/test_plugin_dependency_startup_warning.py`.
