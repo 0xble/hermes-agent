@@ -21,7 +21,15 @@ classification.
   foreground terminal command yields to the background registry, and nothing is
   killed. When redirect declines (between a model response and its tool batch)
   the message is steered instead, so it reaches the model at the next tool
-  boundary. Voice is transcribed and steered. Photos and documents still queue.
+  boundary. A complete voice transcript can redirect the same machine turn after
+  a generation check. Partial transcription keeps the media and caption together
+  for admission. Photos and documents still queue.
+- At the first complete Telegram tool batch, a human turn gets a model-only
+  reminder to answer from verified results and preserve unfinished work. A
+  redirect or incorporated steer renews it. A separate committed follow-up in
+  steer mode can prompt the current turn to finish without injecting the queued
+  content, replaying tools or cutting off an answer. No new platform sends or
+  progress settings. This is guidance, not a bound on model or tool runtime.
 - The running turn answers incorporated typed input. Its reply expectation moves
   only when a steer is inserted into model history. Input buffered after the last
   boundary becomes a human successor without changing the predecessor's silence
@@ -48,6 +56,8 @@ classification.
 in `_handle_active_session_busy_message` and `_resolve_busy_steer_or_redirect`.
 `gateway/run_inbound.py` and `gateway/run_turn_pending_preemption.py`: the authority-owned busy path.
 `gateway/run_goals.py`: post-turn continuation admission.
+`agent/plugin_live_notes.py`: combine reply guidance with existing host notices
+and corrections before persistence. Keep the prompt prefix and tool results intact.
 
 ## Verification
 
@@ -69,6 +79,9 @@ exercise delivery through the adapter after the durable queue drains.
 - Evidence (2026-11-15): under the session authority, "check now" was admitted
   behind a 68-call goal turn and waited 12 minutes with no reply. Steering it in
   instead was reverted: a restart would have lost it.
+- Upstream `16f2d5e1526f` supports busy voice transcription but not the
+  fork's autonomous-turn redirect and durable admission checkpoint.
+  Exercise the model request with `scripts/run_tests.sh tests/agent/test_plugin_live_notes_delivery.py`.
 - Upstream has no equivalent; upstream defaults to `interrupt`, which applies to
   every turn. Retire this when upstream distinguishes autonomous turns in busy
   admission.

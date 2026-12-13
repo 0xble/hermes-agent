@@ -87,6 +87,38 @@ def _run(agent, text, history=None, tool_result=lambda: TOOL_OUTPUT):
         return agent.run_conversation(text, conversation_history=history)
 
 
+def test_telegram_first_batch_requests_an_answer_once_without_replaying_tools():
+    agent = _agent()
+    agent.platform = 'telegram'
+    requests = _script(agent, _response(tool_call_id='one'), _response(tool_call_id='two'), _response('answer'))
+    with patch('gateway.session_context.bound_turn_origin', return_value='user'):
+        result = _run(agent, 'check this')
+    assert result['final_response'] == 'answer'
+    assert requests[1][-1]['role'] == 'user' and 'final reply' in requests[1][-1]['content']
+    assert requests[2][-1]['role'] == 'tool'
+    assert [m['tool_call_id'] for m in requests[2] if m['role'] == 'tool'] == ['one', 'two']
+
+
+def test_telegram_automation_stays_quiet_until_the_person_joins():
+    agent = _agent()
+    agent.platform = 'telegram'
+    requests = _script(agent, _response(tool_call_id='one'), _response(tool_call_id='two'), _response('answer'))
+    rounds = iter([False, True])
+
+    def tool():
+        if next(rounds):
+            agent.steer('what changed?')
+        return TOOL_OUTPUT
+
+    with patch('gateway.session_context.bound_turn_origin', return_value='process'):
+        _run(agent, 'background result', tool_result=tool)
+    assert requests[1][-1]['role'] == 'tool'
+    correction = requests[2][-1]
+    assert correction['role'] == 'user' and 'final reply' in correction['content']
+    assert correction['content'].count('what changed?') == 1
+    assert requests[2][-2]['role'] == 'tool'
+
+
 def _sent_text(message) -> str:
     content = message.get("content")
     return content if isinstance(content, str) else json.dumps(content)

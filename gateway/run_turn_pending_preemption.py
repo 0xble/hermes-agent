@@ -170,6 +170,22 @@ async def _authority_preemption(
     await runner._busy_interrupt_and_ack(event, quick_key, adapter, state, agent, preempted)
 
 
+def signal_queued_person(event: Any, agent: Any) -> None:
+    """A queued message is not a steer. Signal only pressure, never its contents."""
+    turn_id = getattr(agent, "_current_turn_id", None)
+    if not turn_id or getattr(agent, "platform", None) != "telegram":
+        return
+    earlier = getattr(event, "_on_commit", None)
+
+    def on_commit() -> None:
+        if earlier is not None:
+            earlier()
+        if getattr(agent, "_current_turn_id", None) == turn_id:
+            agent._queued_person_turn = turn_id
+
+    event._on_commit = on_commit
+
+
 def schedule_authority_machine_preemption(
     runner: Any, event: Any, source: Any, quick_key: str, state: Any, turn: Any, generation: int,
     running_agent: Any,

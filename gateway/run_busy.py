@@ -572,7 +572,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
 
         Steer bypasses the inbound STT queue, so a media-only voice follow-up would otherwise
         silently degrade to queue mode. Uses the single out-of-band STT choke point, so STT runs at
-        most once per message; on failure the caption (if any) is kept.
+        most once per message. A partial transcript must not consume the whole attachment.
         """
         text = (event.text or "").strip()
         if not self._pending_event_audio_paths(event):
@@ -580,7 +580,9 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         enriched_text, successful_transcripts = await self._transcribe_and_echo_pending_voice(
             event, self._delivery_adapter_for(event.source), event.source, text, log_context="Busy-steer"
         )
-        return (enriched_text or text).strip() if successful_transcripts else text
+        if len(successful_transcripts) != len(event.media_urls):
+            return ""  # Keep every clip and the caption together in the FIFO.
+        return (enriched_text or "").strip()
 
     def _steer_text_with_origin(self, text: str, event: MessageEvent) -> str:
         """Keep event origin in this injection, never in the cached system prompt. In a shared
@@ -784,9 +786,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
     ) -> GatewayRunner._BusySteerOutcome:
         """Apply interrupt->queue demotions, then attempt steer (steer mode) or redirect (interrupt mode)."""
         from gateway.run import _AGENT_PENDING_SENTINEL
-        # Steer injects mid-run via running_agent.steer(), falling back to queue (nothing lost) when
-        # the agent isn't running yet, lacks steer(), or the payload is empty. Interrupt is demoted
-        # to queue while subagents run (interrupt() would abort them); /stop and /new still cancel all.
+        # Interrupt would abort active subagents. Only explicit /stop and /new cancel them.
         demoted_for_subagents = (
             effective_mode == "interrupt" and self._agent_has_active_subagents(running_agent)
         )
@@ -810,31 +810,25 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
             event.message_type == MessageType.TEXT and not event.media_urls and not event.media_types
         )
         if effective_mode == "steer":
+            # STT can outlive this turn, including reuse of its agent by a successor.
+            generation = self._current_session_run_generation(session_key)
             steer_text = await self._prepare_busy_steer_text(event)
-            # Steerable: plain text, OR every attachment is voice media folded into steer_text.
-            # A follow-up qualifies for steering when it is plain text, OR when every attachment is
-            # STT-eligible voice media whose transcript was just folded into steer_text — otherwise a voice
-            # note in steer mode silently degrades to queue mode (#58780).
-            _steer_media_urls = getattr(event, "media_urls", None) or []
-            _steer_all_voice = bool(_steer_media_urls) and (
-                len(self._pending_event_audio_paths(event)) == len(_steer_media_urls)
-            )
+            voice = bool(event.media_urls) and len(self._pending_event_audio_paths(event)) == len(event.media_urls)
+            if voice:
+                state = self._peek_session_state(session_key)
+                if (not state or state.turn.agent is not running_agent
+                        or generation != self._current_session_run_generation(session_key)):
+                    steer_text = ""
+                preempt = preempt and self._human_preempts_autonomous_turn(event, state)
             if (
-                preempt and plain_text and agent_live and hasattr(running_agent, "redirect")
+                preempt and steer_text and (plain_text or voice) and agent_live and hasattr(running_agent, "redirect")
                 and getattr(running_agent, "_supports_active_turn_redirect", False) is True
             ):
                 # Redirect reaches the model now: it re-issues an in-flight request with the
                 # message, or yields a foreground command to the background; it never kills.
-                redirected = self._redirect_active_turn(
-                    running_agent, (event.text or "").strip(), session_key, event
-                )
-            if (
-                not redirected and steer_text and (plain_text or _steer_all_voice) and agent_live
-                and hasattr(running_agent, "steer")
-            ):
-                steered = self._try_agent_verb(
-                    running_agent, "steer", steer_text, session_key, event=event
-                )
+                redirected = self._redirect_active_turn(running_agent, steer_text, session_key, event)
+            if not redirected and steer_text and (plain_text or voice) and agent_live and hasattr(running_agent, "steer"):
+                steered = self._try_agent_verb(running_agent, "steer", steer_text, session_key, event=event)
             if not steered and not redirected:
                 effective_mode = "queue"
         elif (
