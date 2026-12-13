@@ -1,5 +1,17 @@
 # Maintained fork patch register
 
+## human-preempts-autonomous
+
+See [Typed messages preempt autonomous turns](../../../maintenance/human-preempts-autonomous.md)
+for separate human replies during muted diagnostic wakes, regression coverage,
+rollback and retirement.
+
+## state-write-lock-hold-indexes
+
+See [State write-lock hold indexes](../../../maintenance/state-write-lock-hold-indexes.md)
+for hourly spillover cleanup isolation, retention, regression coverage,
+rollback and retirement.
+
 ## delegated-billing-fallback
 
 - **Identity:** `delegated-billing-fallback`.

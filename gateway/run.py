@@ -4752,6 +4752,9 @@ def _start_gateway_housekeeping(
     from gateway.run_housekeeping_disk import housekeeping_media_caches
     from gateway.reply_latency import record_coverage
     from hermes_cli.plugins_idle_tasks import IdleTaskFence
+    # The hourly spillover reference check can scan the entire message store.
+    # Keep the delivery watcher running and cancel the scan on gateway shutdown.
+    media_cleanup = _StateDbMaintenancePass("Media cache cleanup", housekeeping_media_caches, stop_event)
     chores: list[tuple[int, str, Any, bool]] = [
         # Stamp first so a wedged chore stops the next runtime heartbeat (#113372),
         # rather than delaying this tick's and hiding the stall.
@@ -4769,7 +4772,7 @@ def _start_gateway_housekeeping(
         chores.append((1, "Runtime epoch watch", lambda: check_runtime_epochs(runner), False))
     chores += [
         (5, "Channel directory refresh", lambda: adapters and _housekeeping_channel_directory(adapters, loop), False),
-        (60, "Media cache cleanup", housekeeping_media_caches, False),
+        (60, "Media cache cleanup", media_cleanup, False),
         (60, "Paste sweep", _housekeeping_paste_sweep, False)]
     if cron_provider is not None:
         chores.append((5, "Misfire catch-up sweep", lambda: _housekeeping_misfire_catch_up(cron_provider, adapters, loop), False))
@@ -4840,6 +4843,7 @@ def _start_gateway_housekeeping(
             _housekeeping_chore(label, fn)
     # Shutdown set stop_event, the pass's cancel signal: it stops at its next transaction boundary.
     state_db_maintenance.join()
+    media_cleanup.join()
     logger.info("Gateway housekeeping stopped (idle-task runs settled: %s)", idle_fence.close())
 
 

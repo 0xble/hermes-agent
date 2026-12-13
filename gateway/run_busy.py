@@ -855,10 +855,24 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         logger.info("Demoting busy_input_mode 'interrupt' to 'queue' for session %s because %s", session_key, why)
         return "queue"
 
+    def _needs_separate_reply(self, session_key: str, running_agent: Any, event: MessageEvent) -> bool:
+        """A muted diagnostic cannot present a human answer, even after a redirect.
+
+        Keep the wake silent and let the caller queue the original message with its own
+        delivery identity. Only the published agent's admission snapshot decides this.
+        """
+        state = self._peek_session_state(session_key)
+        return bool(state and state.turn.agent is running_agent
+                    and getattr(state.turn.ctx, "mute_notification_reply", False) is True
+                    and event.reply_expected is not False and turn_origin_for_event(event) == "user"
+                    and not is_agent_origin_text(event.text))
+
     def _try_agent_verb(
         self, running_agent, verb: str, text: str, session_key: str, *, event: Optional[MessageEvent] = None
     ) -> bool:
         """Call ``running_agent.<verb>(text)`` (steer/redirect); False + warning on failure."""
+        if event is not None and self._needs_separate_reply(session_key, running_agent, event):
+            return False
         try:
             call_text = self._steer_text_with_origin(text, event) if event else text
             on_delivered = (
@@ -1600,6 +1614,8 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         silent_relay = is_agent_origin_text(steer_text) and event.reply_expected is not True
         if silent_relay:
             event.reply_expected = False
+        if self._needs_separate_reply(quick_key, running_agent, event):
+            return await _queue_fallback(t("gateway.queue.queued"))
         try:
             accepted = self._steer_running_agent(
                 running_agent, self._steer_text_with_origin(steer_text, event),

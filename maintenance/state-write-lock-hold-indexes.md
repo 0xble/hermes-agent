@@ -53,6 +53,11 @@ caps, queues, pauses, or chunking:
 - Saving an oversized tool result never runs the expiry sweep. Each fresh worker
   would otherwise scan message history before returning its first archive path.
   Gateway housekeeping checks references before reclaiming expired files.
+  The hourly media pass uses the same single-worker and shutdown cancellation
+  rules as nightly maintenance. A slow reference query cannot hold the
+  housekeeping thread that drains scheduled deliveries. The regression in
+  `tests/gateway/test_spillover_sweep_housekeeping.py` holds the scan open
+  until the next delivery drain runs.
   CLI-only homes without housekeeping retain orphaned files until explicit cleanup.
 
 The declarative indexes are created on the first writable open of an existing store
