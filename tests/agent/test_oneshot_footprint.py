@@ -28,8 +28,12 @@ def test_oneshot_skills_prompt_drops_authoring_coaching(oneshot, interactive_pro
     prompt = build_skills_system_prompt(available_tools={"skill_view", "skills_list"}, skills_dir_override=_skills_dir(tmp_path))
     assert "demo-skill" in prompt and "skill_view" in prompt
     assert "skill_manage" not in prompt and "offer to save as a skill" not in prompt
-    assert "you MUST load it with skill_view" in prompt and "Err on the side of loading" in prompt
-    assert "load them even for tasks you already know how to do" in prompt
+    for text in (interactive_prompt, prompt):
+        assert "you MUST load it with skill_view" in text
+        assert "even for familiar work" in text
+        assert "A passing mention" in text
+        assert "unavailable, stale or incomplete" in text
+    assert prompt.partition("<available_skills>")[2] == interactive_prompt.partition("<available_skills>")[2]
     assert "skill_manage" in interactive_prompt and "offer to save as a skill" in interactive_prompt
 
 
