@@ -544,6 +544,38 @@ async def test_a_session_recovered_from_state_keeps_its_existing_route(topic_gat
 
 
 @pytest.mark.asyncio
+async def test_ended_topic_wakes_once_without_inheriting_permissions(topic_gateway):
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    key = _topic_key(runner, source)
+    old = await runner.async_session_store.get_or_create_session(source)
+    db = authority.db
+    db.append_message(old.session_id, "user", "previous QA turn")
+    db.set_session_yolo(old.session_id, True)
+    db.end_session(old.session_id, "session_reset")
+    with runner.session_store._lock:
+        runner.session_store._entries.pop(key)
+    ended = db.get_session(old.session_id)
+    assert ended["ended_at"] is not None and db.session_yolo_enabled(ended)
+    assert _session_count(authority) == 1 and runner.session_store.lookup_by_session_key(key) is None
+
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert first.accepted and first.session_key == key and first.session_id != old.session_id
+    await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the new session's note")
+    retry = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert retry.accepted and retry.admission_id == first.admission_id and first.admission_id
+    assert retry.session_id == first.session_id == runner.session_store.lookup_by_session_key(key).session_id
+    assert _session_count(authority) == 2 and db.get_session(old.session_id)["ended_at"] == ended["ended_at"]
+    fresh = db.get_session(first.session_id)
+    assert fresh["ended_at"] is None and not db.session_yolo_enabled(fresh)
+    event, = turns
+    assert event.internal and not event.allow_gateway_control and _topic_key(runner, event.source) == key
+    row, = _rows(authority, authority.logical_owner(first.session_id))
+    envelope = row["payload"]["native_text_v1"]
+    assert envelope["automation"]["relay_topic"] and "provenance" not in envelope
+    assert not [item for item in sent if item[3] == 0]  # Only the bot's reply may reach the topic.
+
+
+@pytest.mark.asyncio
 async def test_a_retry_after_the_topic_was_rebound_adopts_nothing(topic_gateway, monkeypatch):
     """The ledger's identity includes the target: an admission the old conversation holds is not
     the new conversation's, so a refused retry reports its own refusal, not the old admission."""
