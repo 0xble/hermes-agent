@@ -36,7 +36,6 @@ import os
 import re
 import shlex
 import tempfile
-import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, NamedTuple
@@ -263,9 +262,6 @@ _TOOL_METADATA_CLOSING_TAG = "</tool-result-metadata>"
 _UNSAFE_RESULT_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9_.-]+")
 _MAX_RESULT_FILENAME_STEM = 120
 
-_spillover_prune_lock = threading.Lock()
-_spillover_pruned_homes: set = set()  # profile home keys already swept this process
-
 
 def get_spillover_dir():
     """Return $HERMES_HOME/cache/spillover as a Path (not created)."""
@@ -386,23 +382,6 @@ def _sweep_archive_dir(archive_dir, cutoff: float) -> int:
     return removed
 
 
-def _prune_spillover_once() -> None:
-    """Best-effort prune, at most once per process PER PROFILE HOME (CLI-only installs never run
-    housekeeping; a multiplexed gateway must sweep every profile's ``cache/spillover``, not just the
-    first one that spilled)."""
-    from hermes_constants import hermes_home_key
-    home_key = hermes_home_key()
-    with _spillover_prune_lock:
-        if home_key in _spillover_pruned_homes:
-            return
-        _spillover_pruned_homes.add(home_key)
-    try:
-        if removed := cleanup_spillover_cache():
-            logger.debug("Pruned %d expired spillover file(s)", removed)
-    except Exception as exc:
-        logger.debug("Spillover prune failed: %s", exc)
-
-
 def _is_host_side_env(env) -> bool:
     """True when this process should write the spill file directly: ``env=None`` (no sandbox
     yet) or a backend whose files are the host's. Others resolve ``read_file`` inside the sandbox."""
@@ -455,7 +434,7 @@ def _write_to_spillover(content: str, filename: str, subdir: str = SPILLOVER_SUB
         except OSError:
             pass
         return None
-    _prune_spillover_once()
+    # Gateway housekeeping checks expiry. Scanning references here blocks the tool turn on state.db.
     return str(path)
 
 

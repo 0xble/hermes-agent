@@ -393,9 +393,6 @@ class TestSpillover:
     @pytest.fixture(autouse=True)
     def _isolated_home(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
-        # Reset the once-per-process prune flag so each test is independent.
-        import tools.results as trs
-        monkeypatch.setattr(trs, "_spillover_pruned_homes", set())
         yield
 
     def test_env_none_persists_to_spillover(self):
@@ -569,7 +566,7 @@ class TestSpillover:
         assert trs._spillover_retention_hours() == trs.SPILLOVER_MAX_AGE_HOURS
 
         # YAML ``.inf`` / ``.nan`` parse as floats; int() on them raises and used to
-        # silently kill every sweep after the once-per-home flag was set.
+        # silently skip cleanup.
         monkeypatch.setattr(
             hermes_cli.config, "load_config_readonly",
             lambda: {"sessions": {"retention_days": float("inf")}})
@@ -582,8 +579,8 @@ class TestSpillover:
     def test_cleanup_missing_dir_returns_zero(self):
         assert cleanup_spillover_cache() == 0
 
-    def test_first_spill_prunes_expired_files(self, monkeypatch):
-        """The once-per-process prune fires on the first host-side spill."""
+    def test_first_spill_leaves_reference_scan_to_housekeeping(self, monkeypatch):
+        """An expired archive must never make a tool result wait for a transcript scan."""
         import os
         import time as _time
 
@@ -595,8 +592,8 @@ class TestSpillover:
         stale = _time.time() - (48 * 3600)
         os.utime(old, (stale, stale))
 
-        # The prune default is the session retention window (>= 24h), so pin a
-        # one-day retention to prove the sweep actually fires on a 48h-old file.
+        scans = []
+        monkeypatch.setattr(trs, "referenced_spillover_names", lambda path: scans.append(path) or set())
         monkeypatch.setattr(trs, "_spillover_retention_hours", lambda: 24)
         maybe_persist_tool_result(
             content="v" * 60_000,
@@ -606,8 +603,13 @@ class TestSpillover:
             threshold=30_000,
         )
 
+        assert scans == []
+        assert old.exists()
+        assert (spill_dir / "tc_prune_1.txt").read_text() == "v" * 60_000
+
+        assert cleanup_spillover_cache() == 1
+        assert scans == [spill_dir]
         assert not old.exists()
-        assert (spill_dir / "tc_prune_1.txt").exists()
 
     def test_read_file_on_pruned_archive_says_expired(self, tmp_path, monkeypatch):
         """A pruned archive's pointer read via read_file says "expired", not a generic miss;
@@ -667,8 +669,6 @@ class TestMcpEnvelopeSpillover:
     @pytest.fixture(autouse=True)
     def _isolated_home(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
-        import tools.results as trs
-        monkeypatch.setattr(trs, "_spillover_pruned_homes", set())
         yield
 
     def test_envelope_spills_real_newlines(self):
