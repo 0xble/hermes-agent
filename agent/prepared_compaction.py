@@ -372,7 +372,18 @@ class PreparedCompaction:
             return None, _Miss("pass_failed_while_waiting", "running pass failed")
         return entry, None
 
-    def _blocked(self, agent: Any, compressor: Any, origin: str) -> bool:
+    def will_prepare(self, agent: Any, compressor: Any, tokens: int) -> bool:
+        """True when a summary for the next compaction is being written, or the turn's end would start one for a
+        request of ``tokens`` (the gates ``maybe_prepare`` applies, read at ``tokens`` instead of the last
+        reported prompt). False when one is already ready: it splices at once, so compacting now is cheap."""
+        with self._lock:
+            if self._entry is not None:
+                return False
+            if self._pending is not None:
+                return True
+        return not self._blocked(agent, compressor, "turn-end", tokens)
+
+    def _blocked(self, agent: Any, compressor: Any, origin: str, tokens: Optional[int] = None) -> bool:
         if not getattr(agent, "compression_enabled", False) or getattr(agent, "_persist_disabled", False):
             return True  # compression off, or a background-review fork of the live session
         if (
@@ -385,9 +396,9 @@ class PreparedCompaction:
             return True
         if compressor.awaiting_real_usage_after_compression or compressor._fallback_compression_streak >= 2:
             return True  # no real usage yet, or the summary model is benched after repeated fallbacks
-        tokens = compressor.last_prompt_tokens
+        pressure: int = compressor.last_prompt_tokens if tokens is None else tokens
         band_floor = int(compressor.threshold_tokens * (1 - PREPARE_BAND_RATIO))
-        if tokens <= 0 or compressor.threshold_tokens <= 0 or tokens < band_floor:
+        if pressure <= 0 or compressor.threshold_tokens <= 0 or pressure < band_floor:
             return True
         now = time.monotonic()
         return now < compressor._summary_failure_cooldown_until or now < self._retry_after
@@ -556,3 +567,24 @@ def maybe_prepare(agent: Any, messages: list[dict[str, Any]], *, origin: str) ->
     compressor = getattr(agent, "context_compressor", None)
     state = getattr(compressor, "prepared_compaction", None)
     return state.maybe_prepare(agent, compressor, messages, origin) if state is not None else None
+
+
+# A request under this share of the model window is sent as-is while the next compaction is prepared
+# behind the reply: the reply must not wait on a summariser that can take minutes (#7732).
+DEFER_FIT_RATIO = 0.6
+
+
+def defer_compaction_behind_reply(agent: Any, compressor: Any, request_pressure_tokens: int) -> bool:
+    """True when an automatic compaction may wait until after this turn's reply.
+
+    Needs ``compression.prepare_ahead`` with a summary that is being written or that this turn's end will start
+    (a ready summary splices at once, so compacting now is cheap), in a session that outlives the turn, and a
+    request that still fits the window with room to spare. A summary that stays unavailable lets the request
+    grow past ``DEFER_FIT_RATIO``, where the compaction runs inline as before. Provider-proven overflow and
+    hard-window callers never ask.
+    """
+    state = getattr(compressor, "prepared_compaction", None)
+    context_length = int(getattr(compressor, "context_length", 0) or 0)
+    if state is None or context_length <= 0 or request_pressure_tokens >= context_length * DEFER_FIT_RATIO:
+        return False
+    return state.will_prepare(agent, compressor, request_pressure_tokens)

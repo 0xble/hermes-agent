@@ -23,6 +23,7 @@ from agent.conversation_compression import (
 )
 from agent.conversation_compression_boundary import mark_context_loss_boundary
 from agent.conversation_compression_feasibility import ensure_compression_feasibility_checked
+from agent.prepared_compaction import defer_compaction_behind_reply
 from agent.turn_context import _review_fork_first_request_pending
 from agent.turn_context_compaction import (
     _apply_grown_window, _blocked_compress_reason, _clear_overflow_warn, _refund_api_call,
@@ -31,34 +32,30 @@ from agent.turn_context_compaction import (
 
 logger = logging.getLogger("agent.conversation_loop")
 
-# A request under this share of the model window is sent as-is when a prepared summary is
-# the compaction route: the reply must not wait on a summariser that can take minutes.
-PREFLIGHT_DEFER_FIT_RATIO = 0.6
+def _grow_window_or_defer(
+    agent: Any, compressor: Any, v: PreflightGateVerdict, request_pressure_tokens: int, *,
+    provider_overflow_preflight: bool, hard_window_preflight: bool,
+) -> Optional[str]:
+    """``"continue"`` after a managed local window grew, ``"fallthrough"`` when compaction moves behind the
+    reply, else None (compact inline now)."""
+    from agent.conversation_loop import _maybe_grow_local_window
 
-
-def _defer_compaction_off_reply_path(
-    agent: Any, compressor: Any, request_pressure_tokens: int, *, provider_overflow_preflight: bool,
-    hard_window_preflight: bool,
-) -> bool:
-    """True when this turn's reply can go out uncompacted and the next compaction is prepared in the background.
-
-    Needs ``compression.prepare_ahead`` (the turn-end pass writes the summary after the reply) in a
-    session that outlives the turn, a request that still fits the window with room to spare, and no
-    finished summary waiting (that one splices at once). A summary that stays unavailable keeps the
-    request growing until it passes the fit ratio, and the compaction then runs inline as before.
-    """
-    prepared = getattr(compressor, "prepared_compaction", None)
-    if prepared is None or provider_overflow_preflight or hard_window_preflight:
-        return False
-    context_length = int(getattr(compressor, "context_length", 0) or 0)
-    if context_length <= 0 or request_pressure_tokens >= context_length * PREFLIGHT_DEFER_FIT_RATIO:
-        return False
-    from agent.prepared_compaction import _blocked_for_platform
-
-    if prepared._needs_provider_context or _blocked_for_platform(agent, "turn-end"):
-        return False
-    with prepared._lock:
-        return prepared._entry is None
+    _grown_window = _maybe_grow_local_window(agent, compressor, request_pressure_tokens)
+    if _grown_window:
+        # Bigger window granted: recalibrate and skip compression this pass. Never
+        # reached the provider, so refund like the compression path does.
+        _apply_grown_window(agent, compressor, _grown_window)
+        v.api_call_count = _refund_api_call(agent, v.api_call_count)
+        return "continue"
+    if not (provider_overflow_preflight or hard_window_preflight) and defer_compaction_behind_reply(
+        agent, compressor, request_pressure_tokens,
+    ):
+        logger.debug(
+            "Pre-API compression deferred behind the reply: ~%s request tokens fit the window (context=%s)",
+            f"{request_pressure_tokens:,}", f"{int(getattr(compressor, 'context_length', 0) or 0):,}",
+        )
+        return "fallthrough"
+    return None
 
 
 @dataclass
@@ -103,7 +100,7 @@ def run_preflight_compression(
     closed (llama.cpp may silently truncate)."""
     from agent.conversation_loop import (
         _COMPRESSION_TIMEOUT_FINAL_RESPONSE, _HANDOFF_SKIP_FINAL_RESPONSE,
-        _compression_deferred_result, _maybe_grow_local_window, _preflight_hard_window_result,
+        _compression_deferred_result, _preflight_hard_window_result,
         _provider_overflow_exhausted_result, _should_skip_model_call_for_reference_handoff,
     )
 
@@ -146,24 +143,11 @@ def run_preflight_compression(
     ):
         # Managed local runtime: grow the context window before compressing (last
         # resort). Only for a llamacpp provider at the supervised base_url.
-        _grown_window = _maybe_grow_local_window(agent, compressor, request_pressure_tokens)
-        if _grown_window:
-            # Bigger window granted: recalibrate and skip compression this pass. Never
-            # reached the provider — refund like the compression path does.
-            _apply_grown_window(agent, compressor, _grown_window)
-            v.api_call_count = _refund_api_call(agent, v.api_call_count)
-            return _done("continue")
-        if _defer_compaction_off_reply_path(
-            agent, compressor, request_pressure_tokens,
-            provider_overflow_preflight=provider_overflow_preflight,
-            hard_window_preflight=hard_window_preflight,
+        if _early := _grow_window_or_defer(
+            agent, compressor, v, request_pressure_tokens,
+            provider_overflow_preflight=provider_overflow_preflight, hard_window_preflight=hard_window_preflight,
         ):
-            logger.debug(
-                "Pre-API compression deferred off the reply path: ~%s request tokens fit the window "
-                "(context=%s); the prepared summary is written after the reply",
-                f"{request_pressure_tokens:,}", f"{int(getattr(compressor, 'context_length', 0) or 0):,}",
-            )
-            return _done("fallthrough")
+            return _done(_early)
         if moa_prepared_request is not None:
             v.pending_moa_prepared_request = moa_prepared_request
         v.compression_attempts += 1
@@ -380,6 +364,7 @@ def compress_after_tool_results(
             getattr(_compressor, "awaiting_real_usage_after_compression", False)
         )
         and _compressor.should_compress(_real_tokens)
+        and not defer_compaction_behind_reply(agent, _compressor, _real_tokens)
     ):
         compression_attempts += 1
         # Compression is running: reset blocked-overflow warning dedup so a

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from agent.context_engine import automatic_compaction_status_message
+from agent.prepared_compaction import defer_compaction_behind_reply
 from agent.conversation_compression import (
     IDLE_COMPACTION_STATUS_TEMPLATE, PREFLIGHT_COMPRESSION_STATUS_TEMPLATE,
     compression_pool_saturated, compression_skipped_due_to_lock,
@@ -361,6 +362,9 @@ def _preflight_compression(
         if _grown:
             _apply_grown_window(agent, _compressor, _grown)
             _should_compress_now = _compressor.should_compress(_preflight_tokens)
+    if _should_compress_now and defer_compaction_behind_reply(agent, _compressor, _preflight_tokens):
+        logger.debug("Turn-start compaction deferred behind the reply (~%s tokens)", f"{_preflight_tokens:,}")
+        _should_compress_now = False
     if _should_compress_now:
         _run_preflight_passes(
             agent, out, _compressor, _preflight_tokens, system_message, effective_task_id
