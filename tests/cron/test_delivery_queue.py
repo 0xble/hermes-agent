@@ -700,3 +700,35 @@ def test_same_gateway_recovers_terminalization_failure_without_resending(
     status = queue.get_status("exec-4")
     assert status["status"] == "unknown"
     assert "not retried" in status["error"]
+
+
+def test_a_failed_result_delivery_is_queued_to_the_owner_once(tmp_path, monkeypatch):
+    """2026-12-12: a finished check-in never reached its topic and only `hermes cron list` knew."""
+    import cron.delivery_queue as queue
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    alerts = []
+    monkeypatch.setattr("cron.owner_alerts.queue_owner_failure",
+                        lambda job, receipt, content, **kw: alerts.append((job["id"], receipt, content)))
+    queue.enqueue("exec-a", {"id": "job-a", "name": "check-in"}, "result")
+
+    queue.drain(Mock(return_value="telegram: chat not found"))
+    queue.drain(Mock(return_value="telegram: chat not found"))
+
+    assert [(j, r) for j, r, _ in alerts] == [("job-a", "delivery-failed:exec-a")]
+    assert "check-in" in alerts[0][2] and "chat not found" in alerts[0][2]
+
+
+def test_delivered_and_failure_notice_sends_never_alert_the_owner(tmp_path, monkeypatch):
+    import cron.delivery_queue as queue
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    alerts = []
+    monkeypatch.setattr("cron.owner_alerts.queue_owner_failure",
+                        lambda *a, **kw: alerts.append(a))
+    queue.enqueue("exec-ok", {"id": "job-ok"}, "result")
+    queue.enqueue("exec-notice", {"id": "job-n"}, "failed", for_failure=True)
+    queue.drain(lambda job, content, for_failure: "boom" if for_failure else None)
+
+    assert queue.get_status("exec-notice")["status"] == "failed"
+    assert alerts == []

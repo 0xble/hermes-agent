@@ -35,3 +35,17 @@ def queue_owner_failure(job: dict, receipt: str, content: str, *, output_file=No
         notice["_failure_incident_id"] = incident_id
     # Do not use incident cooldown to suppress a different missed occurrence.
     delivery_queue.enqueue(receipt, notice, content, for_failure=True, terminal_gate=False)
+
+
+def queue_delivery_failure(job: dict, execution_id: str, error: str) -> None:
+    """Tell the owner a result's send failed for good, once per execution.
+
+    The run succeeded and its output exists, but the queue marked the send ``failed`` or
+    ``unknown``, which only ``hermes cron list`` showed. Failure notices are never alerted
+    about again (a failing failure lane would otherwise loop).
+    """
+    name = job.get("name") or job.get("id")
+    queue_owner_failure(
+        job, f"delivery-failed:{execution_id}",
+        f"The result of {name} ({job.get('id')}) ran but was not delivered: {error}. "
+        "The full output is saved with the job (`hermes cron list` shows it).")

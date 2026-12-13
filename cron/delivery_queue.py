@@ -534,6 +534,15 @@ def recover_abandoned() -> int:
     return changed
 
 
+def _alert_owner_quietly(row, error: str) -> None:
+    """A dropped result reaches the owner; a bookkeeping failure never undoes the terminal send."""
+    try:
+        from cron.owner_alerts import queue_delivery_failure
+        queue_delivery_failure(row["job"], row["execution_id"], str(error))
+    except Exception:
+        logger.warning("Cron delivery %s: owner alert failed", row["execution_id"], exc_info=True)
+
+
 def _send_claimed(row, send):
     try:
         try:
@@ -547,6 +556,8 @@ def _send_claimed(row, send):
         if finished:
             from cron.delivery_outcome import settle_quietly
             settle_quietly(row["job"].get("id"), row["execution_id"])
+            if error and not row["for_failure"] and row["job"].get("id"):
+                _alert_owner_quietly(row, error)
     finally:
         with _lock:
             _ACTIVE_DELIVERIES.discard(row["execution_id"])

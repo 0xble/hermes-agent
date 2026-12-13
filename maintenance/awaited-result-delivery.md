@@ -12,6 +12,8 @@ A card created by `hermes kanban create` from a topic's terminal subscribes that
 
 A queued cron delivery waits on the gateway's housekeeping tick, so a chore that holds that tick past 30 seconds logs a warning naming it. On 2026-12-12 the spillover reference scan held the tick from about 3:44 PM to 4:04 PM PT, and a finished one-shot's send sat queued from 3:52 PM to 4:04 PM. The scan now runs on its own worker (see `state-write-lock-hold-indexes.md`).
 
+A cron result send the queue terminalizes `failed` or `unknown` queues one owner notice per execution through `cron/owner_alerts.py` (`queue_delivery_failure`), so a dropped result is never visible only in `hermes cron list`. A failure-notice send never alerts about itself. Contract test: `tests/cron/test_delivery_queue.py`.
+
 ## Source and adoption
 
 Fork patch identity: `awaited-result-delivery`.
