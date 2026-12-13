@@ -90,7 +90,7 @@ def op_env(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(op_cli, "get_env_path", lambda: tmp_path / ".env")
     monkeypatch.setattr(
-        op_cli.op_src, "find_op", lambda binary_path="": Path("/fake/op")
+        op_cli.op_src, "find_onepass", lambda binary_path="": Path("/fake/onepass")
     )
     return saved
 

@@ -246,17 +246,17 @@ def secret_preflight(home: Path, body: bytes) -> str | None:
     """Why a rendered gateway definition cannot load its configured secrets, else None.
 
     Checked before the running gateway is touched: a rollback plist whose PATH lacks
-    the 1Password CLI starts a gateway with no platform tokens, which exits cleanly.
+    onepass starts a gateway with no platform tokens, which exits cleanly.
     """
-    from agent.secret_sources.onepassword import find_op
+    from agent.secret_sources.onepassword import find_onepass
     from hermes_cli.config_effective import load_user_config_effective
     config = load_user_config_effective(home / "config.yaml", fail_closed=True)
     onepassword = (config.get("secrets") or {}).get("onepassword") or {}
     if not isinstance(onepassword, dict) or onepassword.get("enabled") is not True:
         return None
     path = plistlib.loads(body).get("EnvironmentVariables", {}).get("PATH", "")
-    if find_op(str(onepassword.get("binary_path") or ""), search_path=path) is None:
-        return "rollback definition cannot resolve the 1Password op CLI on its PATH"
+    if find_onepass(str(onepassword.get("binary_path") or ""), search_path=path) is None:
+        return "rollback definition cannot resolve the 1Password onepass CLI on its PATH"
     return None
 
 

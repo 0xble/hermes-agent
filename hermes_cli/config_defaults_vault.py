@@ -14,16 +14,16 @@ DEFAULT_VAULT_CONFIG = {
     "remember_logins": {"default": True},
     "onepassword": {
         # Detected managers are login sources unless the user opts out (vault.<name>.enabled: false).
-        "enabled": True,        # `op` CLI: Login items with a website URL become fillable handles.
-        "account": "",          # account shorthand for `op --account`; empty = default account.
-        "binary_path": "",      # absolute path to op; empty = PATH.
-        # Env var holding a service-account token (headless auth, no unlock prompt). Unset = prompt.
+        "enabled": True,        # via onepass: Login items with a website URL become fillable handles.
+        "account": "",          # any name onepass's registry knows (key, domain, selector); empty = default.
+        "binary_path": "",      # absolute path to onepass; empty = PATH.
+        # Env var holding the service-account token, used when onepass has no stored token for the account.
         "service_account_token_env": "OP_SERVICE_ACCOUNT_TOKEN",
         # Optional model-blind fields. Each entry binds one op:// reference to a supported semantic and
         # exact HTTPS origins; the model sees only an opaque handle and can fill only that field there.
         "protected_fields": [],
-        # Additional accounts: [{alias, account, service_account_token_env, browser_account?}].
-        # Each uses only its own service-account token; handles are op@<alias>:<item-id>.
+        # Additional accounts: [{alias, account, service_account_token_env, browser_account?}], e.g.
+        # alias "meridian". Each uses only its own service-account token; handles are op@<alias>:<item-id>.
         "accounts": [],
     },
     "bitwarden": {

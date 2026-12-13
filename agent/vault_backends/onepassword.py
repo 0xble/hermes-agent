@@ -114,7 +114,7 @@ def _card_secret(fields) -> dict[str, str]:
     return out
 
 
-def _card_expiry(value: str) -> Optional[Tuple[str, str]]:
+def _card_expiry(value: str) -> Optional[tuple[str, str]]:
     """``(YYYY, MM)`` from op's stored ``YYYYMM`` or a rendered ``MM/YYYY``. A two-digit
     year is ambiguous and ignored."""
     value = value.strip()
@@ -176,24 +176,13 @@ def _shaped_fields(item: dict) -> list:
     return fields
 
 
-def _login_password_field(fields) -> dict:
-    """Which field holds the login password, chosen exactly as ``_login_password`` chooses a value."""
-    native, custom = [], []
-    for field in fields:
-        if not field.get("populated"):
-            continue
-        purpose = field.get("purpose")
-        if purpose == "PASSWORD":
-            native.append(field)
-        elif purpose in (None, "") and field.get("type") != "OTP" and any(
-            isinstance(field.get(key), str) and field[key].strip().lower() == "password"
-            for key in ("id", "label")
-        ):
-            custom.append(field)
-    candidates = native or custom
-    if len(candidates) != 1:
-        raise RuntimeError("1Password login requires one populated password field")
-    return candidates[0]
+def _password_candidates(fields) -> list:
+    """Populated fields ``_login_password`` could choose: native by purpose, else custom by
+    id/label. Whitespace-only values still count as populated in field shape, so the values
+    are read and the final choice is ``_login_password``'s."""
+    return [f for f in fields if f.get("populated") and (f.get("purpose") == "PASSWORD" or (
+        f.get("purpose") in (None, "") and f.get("type") != "OTP" and any(
+            isinstance(f.get(key), str) and f[key].strip().lower() == "password" for key in ("id", "label"))))]
 
 
 def _otp_field(fields) -> Optional[dict]:
@@ -419,10 +408,11 @@ class OnePasswordLoginBackend(LoginBackend):
             raise RuntimeError(f"onepass failed: {_scrub(proc.stderr or '')[:200]}")
         return proc.stdout or ""
 
-    def _read_live(self, references: dict[str, str]) -> dict[str, str]:
+    def _read_live(self, references: dict[str, str], *, allow_blank: bool = False) -> dict[str, str]:
         """Current field values by exact reference, never from any cache."""
         self._check_credential()
-        return read_live(self._onepass(), references, account=self._account_key(), child_env=self._env())
+        return read_live(self._onepass(), references, account=self._account_key(), child_env=self._env(),
+                         allow_blank=allow_blank)
 
     def _listing_key(self) -> tuple[str, str, str]:
         # The credential's fingerprint, so another account, token or session never sees a listing.
@@ -592,9 +582,10 @@ class OnePasswordLoginBackend(LoginBackend):
         item = _op_shaped_row(raw)
         # Keep only shape; drop anything value-like a future CLI might add.
         if isinstance(item.get("fields"), list):
+            # Malformed entries stay in so _shaped_fields refuses the item rather than skipping them.
             item["fields"] = [{k: f[k] for k in ("id", "type", "label", "purpose", "populated") if k in f}
                               | ({"section": {"id": f["section_id"]}} if f.get("section_id") else {})
-                              for f in item["fields"] if isinstance(f, dict)]
+                              if isinstance(f, dict) else f for f in item["fields"]]
         returned_vault = item.get("vault")
         returned_vault_id = returned_vault.get("id") if isinstance(returned_vault, dict) else None
         if item.get("id") != item_id or returned_vault_id != vault_id:
@@ -828,11 +819,14 @@ class OnePasswordLoginBackend(LoginBackend):
         return self._read_password(selector, fields)
 
     def _read_password(self, selector: list[str], fields: list) -> str:
-        # Field shape picks the password by purpose; only that one field of the exact
-        # authorized item is read, and nothing else of the item is revealed.
-        field = _login_password_field(fields)
-        ref = _field_reference(selector[2], selector[0], field)
-        return self._read_live({"PASSWORD": ref})["PASSWORD"]
+        # Field shape narrows the read to password candidates of the exact authorized item;
+        # nothing else of the item is revealed. The choice among them is unchanged.
+        candidates = _password_candidates(fields)
+        if not candidates:
+            raise RuntimeError("1Password login requires one populated password field")
+        values = self._read_live({f"P{i}": _field_reference(selector[2], selector[0], f)
+                                  for i, f in enumerate(candidates)}, allow_blank=True)
+        return _login_password([{**f, "value": values[f"P{i}"]} for i, f in enumerate(candidates)])
 
     def resolve_otp(self, handle: str) -> Optional[str]:
         if self._connect_credentials()[1]:

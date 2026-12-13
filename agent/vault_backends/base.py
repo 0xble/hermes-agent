@@ -141,8 +141,8 @@ def is_installed(name: str) -> bool:
     if explicit:
         return Path(explicit).is_file()
     if name == "onepassword":
-        from agent.secret_sources.onepassword import find_onepass as find_op
-        return find_op() is not None
+        from agent.secret_sources.onepassword import find_onepass
+        return find_onepass() is not None
     return shutil.which("bw") is not None
 
 

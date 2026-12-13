@@ -20,6 +20,7 @@ import pytest
 
 from agent.vault_backends import unlock as unlock_mod
 from agent.vault_backends.bitwarden import BitwardenLoginBackend
+from tests.agent.onepass_shim import write_onepass_shim
 
 # A stand-in `bw` that mimics the three commands the backend uses and the real CLI's password contract
 # (bw 2026.x rejects a piped password: "Master password is required"; it reads --passwordenv <VAR>).
@@ -201,17 +202,16 @@ def test_onepassword_multi_url_item_binds_every_saved_web_origin():
 
     backend = OnePasswordLoginBackend({"enabled": True})
     items_json = json.dumps([{
-        "id": "multi", "title": "Amazon", "created_at": "2026-01-01T00:00:00Z",
+        "item_id": "multi", "title": "Amazon", "updated_at": "2026-01-01T00:00:00Z",
         "additional_information": "jane@example.com",
         "urls": [{"href": "https://amazon.co.uk"}, {"href": "https://www.amazon.co.uk"},
                  {"href": "https://eu.account.amazon.com"}, {"href": "androidapp://com.amazon.shopping"},
                  {"href": "::not parseable::"}],
     }, {
-        "id": "single", "title": "Shop", "created_at": "2026-01-01T00:00:00Z",
+        "item_id": "single", "title": "Shop", "updated_at": "2026-01-01T00:00:00Z",
         "urls": [{"href": "https://shop.example.com"}],
     }])
-    with patch.object(OnePasswordLoginBackend, "is_unlocked", return_value=True), \
-         patch.object(backend, "_run", return_value=items_json):
+    with patch.object(backend, "_run", return_value=items_json):
         metas = {m.id: m for m in backend.list_items()}
     assert metas["op:multi"].origin == "https://amazon.co.uk"
     assert list(metas["op:multi"].allowed_origins) == ["https://amazon.co.uk", "https://www.amazon.co.uk",
@@ -230,7 +230,7 @@ def test_onepassword_backend_env_forwards_config_directory(monkeypatch):
     monkeypatch.setenv("OP_CONFIG_DIR", "/tmp/op-config")
     backend = OnePasswordLoginBackend({"enabled": True})
 
-    assert backend._env(None)["OP_CONFIG_DIR"] == "/tmp/op-config"
+    assert backend._env()["OP_CONFIG_DIR"] == "/tmp/op-config"
 
 
 # A stand-in `op` holding the real CLI's service-account rule: `item get` without a vault query exits 1
@@ -253,7 +253,8 @@ if argv[:2] == ["item", "get"]:
         print(json.dumps({"id": i, "title": i, "category": "LOGIN", "state": "ACTIVE",
                           "vault": {"id": argv[argv.index("--vault") + 1]},
                           "urls": [{"href": "https://example.com/login"}],
-                          "fields": [{"purpose": "PASSWORD", "value": "dummy-password"}]
+                          "fields": [{"id": "password", "purpose": "PASSWORD", "value": "dummy-password"},
+                                     {"id": "tfa", "type": "OTP", "value": "otpauth://totp/x?secret=GEZDGNBV"}]
                                     if "--reveal" in argv else []})); sys.exit(0)
     print("123456" if "--otp" in argv else "dummy-password"); sys.exit(0)
 sys.exit(2)
@@ -270,12 +271,14 @@ def fake_op_service_account(tmp_path):
     token = lambda name, default="": "dummy-sa-token" if name == "OP_SERVICE_ACCOUNT_TOKEN" else default
     with patch("agent.secret_scope.get_secret", side_effect=token):
         # a fresh backend per tool call, exactly as backend_for_handle builds one: nothing listed yet
-        yield (lambda: OnePasswordLoginBackend({"binary_path": str(exe)})), tmp_path / "op.log"
+        shim = write_onepass_shim(tmp_path, exe)
+        yield (lambda: OnePasswordLoginBackend({"binary_path": str(shim)})), tmp_path / "op.log"
 
 
 def test_onepassword_service_account_reads_name_the_items_own_vault(fake_op_service_account):
     """#108335: a service account can list logins but every fill/OTP read failed because
-    `op item get` never named a vault. Each read now carries the vault its fresh metadata verified."""
+    `op item get` never named a vault. Each read now carries the vault its fresh metadata verified
+    (seen here as the ``op`` calls onepass makes for Hermes)."""
     from agent.vault_backends.onepassword import invalidate_listing_cache
 
     invalidate_listing_cache()
@@ -285,9 +288,14 @@ def test_onepassword_service_account_reads_name_the_items_own_vault(fake_op_serv
     assert fill.resolve_password("op:item-b") == "dummy-password"
     assert new_backend().resolve_otp("op:item-a") == "123456"  # the display listing is reused, not re-run
     calls = [a[:2] if a[:2] == ["item", "list"] else a for a in map(json.loads, log.read_text(encoding="utf-8-sig").splitlines())]
-    assert calls == [["item", "list"], ["item", "get", "item-b", "--vault", "vault-b", "--format", "json"],
+    assert calls == [["item", "list"],
+                     # fill authorization: live identity, then field shape (onepass drops the values)
+                     ["item", "get", "item-b", "--vault", "vault-b", "--format", "json"],
+                     ["item", "get", "item-b", "--vault", "vault-b", "--format", "json", "--reveal"],
+                     # the one password field, read live
                      ["item", "get", "item-b", "--vault", "vault-b", "--format", "json", "--reveal"],
                      ["item", "get", "item-a", "--vault", "vault-a", "--format", "json"],
+                     ["item", "get", "item-a", "--vault", "vault-a", "--format", "json", "--reveal"],
                      ["item", "get", "item-a", "--vault", "vault-a", "--otp"]]
 
 

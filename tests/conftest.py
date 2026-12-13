@@ -338,6 +338,13 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch):
     # custom host resolution override/delete this explicitly.
     monkeypatch.setenv("HERMES_HONCHO_HOST", "hermes")
 
+    # A test that reaches a real ``onepass`` on PATH finds no registry, no stored token and
+    # no ``op`` to run, so it can never make a 1Password provider call.
+    onepass_home = tmp_path_factory.mktemp("onepass-home")
+    monkeypatch.setenv("ONEPASSWORD_HOME", str(onepass_home))
+    monkeypatch.setenv("ONEPASSWORD_OP_BIN", str(onepass_home / "no-op"))
+    monkeypatch.delenv("ONEPASSWORD_ACCOUNT", raising=False)
+
     # 3. Isolate both inputs to profile/root resolution. HERMES_HOME alone
     #    is insufficient: get_default_hermes_root() resolves the native root
     #    too, to distinguish standard profiles from custom deployments.

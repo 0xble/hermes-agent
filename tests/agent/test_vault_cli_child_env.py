@@ -122,6 +122,11 @@ def test_op_whoami_probe_gets_only_allowlisted_env(monkeypatch):
         assert env["SSL_CERT_FILE"] == "/etc/corp-ca.pem"
     assert ambient["OP_SERVICE_ACCOUNT_TOKEN"] == "ops.ambient"
     assert candidate["OP_SERVICE_ACCOUNT_TOKEN"] == "ops.candidate"
+    # A candidate token is probed with no stored onepass binding that could answer for it.
+    import os
+    assert ambient.get("ONEPASSWORD_HOME") == os.environ.get("ONEPASSWORD_HOME")
+    assert candidate["ONEPASSWORD_HOME"] != os.environ.get("ONEPASSWORD_HOME")
+    assert not Path(candidate["ONEPASSWORD_HOME"]).exists()
 
 
 @pytest.mark.usefixtures("provider_env")

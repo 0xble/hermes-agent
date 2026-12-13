@@ -1,8 +1,8 @@
 """CLI handlers for ``hermes secrets onepassword ...``.
 
-Unlike Bitwarden, the ``op`` binary is NOT auto-installed: 1Password publishes the CLI through OS
-package managers and signed installers, so Hermes expects an already-installed, already-
-authenticated ``op`` and never downloads one.
+Hermes resolves 1Password through ``onepass``, which drives the official ``op`` CLI and holds
+each account's token binding. Neither is auto-installed: Hermes expects an installed,
+authenticated ``onepass`` and never downloads one.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -35,7 +36,7 @@ from hermes_cli._secrets_common import (
 from hermes_cli.config import get_env_path, load_config, save_config, save_env_value
 
 _DEFAULT_TOKEN_ENV = "OP_SERVICE_ACCOUNT_TOKEN"
-_DOCS_URL = "https://developer.1password.com/docs/cli/get-started/"
+_DOCS_URL = "https://github.com/0xble/onepass"
 
 # Old name kept bound: tests call ``onepassword_secrets_cli._op_version`` directly.
 _op_version = cli_version
@@ -89,7 +90,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
         Panel.fit(
             "[bold]1Password secret source setup[/bold]\n\n"
             "Hermes resolves [cyan]op://vault/item/field[/cyan] references through your\n"
-            "already-installed, already-authenticated 1Password CLI (`op`).\n\n"
+            "already-installed, already-authenticated `onepass` CLI.\n\n"
             f"Don't have it yet? Install + sign in: [cyan]{_DOCS_URL}[/cyan]",
             border_style="cyan",
         )
@@ -99,16 +100,16 @@ def cmd_setup(args: argparse.Namespace) -> int:
     op_cfg = _op_cfg_for_write(cfg)
 
     console.print()
-    console.print("[bold]Step 1[/bold]  Locate the op CLI")
+    console.print("[bold]Step 1[/bold]  Locate onepass")
     binary_path = (args.binary_path or op_cfg.get("binary_path", "") or "").strip()
-    binary = op_src.find_op(binary_path)
+    binary = op_src.find_onepass(binary_path)
     if binary is None:
         console.print(
-            f"  [red]✗ {binary_path} is not an executable op binary.[/red]"
+            f"  [red]✗ {binary_path} is not an executable onepass binary.[/red]"
             if binary_path
-            else "  [red]✗ op not found on PATH.[/red]"
+            else "  [red]✗ onepass not found on PATH.[/red]"
         )
-        console.print(f"  Install the 1Password CLI: {_DOCS_URL}")
+        console.print(f"  Install onepass: {_DOCS_URL}")
         return 1
     console.print(f"  [green]✓[/green] {binary}  ({_op_version(binary)})")
     if binary_path:
@@ -133,12 +134,11 @@ def cmd_setup(args: argparse.Namespace) -> int:
     else:
         who = _op_whoami(binary, op_cfg.get("account", ""))
         if who:
-            console.print(f"  [green]✓[/green] using existing op session ({console_safe(who)})")
+            console.print(f"  [green]✓[/green] using onepass's stored binding ({console_safe(who)})")
         else:
             console.print(
-                "  [yellow]No service-account token and no active op session "
-                "detected.[/yellow]\n"
-                "  Either run [cyan]op signin[/cyan] (desktop/interactive) or set a "
+                "  [yellow]onepass could not authenticate this account.[/yellow]\n"
+                "  Store its token with [cyan]onepass auth set <account>[/cyan] or set a "
                 f"service-account token in {token_env}, then re-run status."
             )
 
@@ -170,7 +170,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     references = _references(op_cfg)
     token_set = bool(os.environ.get(token_env))
 
-    binary = op_src.find_op(binary_path)
+    binary = op_src.find_onepass(binary_path)
 
     print_status_panel(console, "1Password secret source", (
         ("Enabled", yn(enabled)),
@@ -179,7 +179,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         ("Token in env", yn(token_set)),
         ("Override existing", yn(bool(op_cfg.get("override_existing", True)))),
         ("Cache TTL (s)", str(op_cfg.get("cache_ttl_seconds", 300))),
-        ("op binary", f"{binary} ({_op_version(binary)})" if binary else "[yellow]not found[/yellow]"),
+        ("onepass binary", f"{binary} ({_op_version(binary)})" if binary else "[yellow]not found[/yellow]"),
         ("References", str(len(references))),
     ))
 
@@ -193,10 +193,10 @@ def cmd_status(args: argparse.Namespace) -> int:
     if binary and not token_set:
         who = _op_whoami(binary, account)
         if who:
-            console.print(f"\n  [green]Active op session:[/green] {console_safe(who)}")
+            console.print(f"\n  [green]onepass identity:[/green] {console_safe(who)}")
         else:
             console.print(
-                f"\n  [yellow]No active op session and {token_env} is unset — "
+                f"\n  [yellow]onepass could not authenticate and {token_env} is unset — "
                 "Hermes will warn and skip 1Password on next startup.[/yellow]"
             )
     if not references:
@@ -246,7 +246,7 @@ def cmd_remove(args: argparse.Namespace) -> int:
 
 
 def cmd_token(args: argparse.Namespace) -> int:
-    """Rotate the service-account token: verify with ``op whoami`` (unless ``--no-verify``) and
+    """Rotate the service-account token: verify through onepass (unless ``--no-verify``) and
     only then persist to .env, so a bad paste never bricks the working token."""
     console = Console()
     op_cfg = _op_cfg()
@@ -255,17 +255,17 @@ def cmd_token(args: argparse.Namespace) -> int:
     binary_path = cfg_str(op_cfg, "binary_path")
 
     def verify(token: str) -> bool:
-        binary = op_src.find_op(binary_path)
+        binary = op_src.find_onepass(binary_path)
         if binary is None:
             console.print(
-                f"[red]op CLI not found — install it ({_DOCS_URL}) or "
+                f"[red]onepass not found — install it ({_DOCS_URL}) or "
                 "re-run with --no-verify to store anyway.[/red]"
             )
             return False
-        console.print("Verifying with `op whoami`…")
+        console.print("Verifying with `onepass account show`…")
         who = _op_whoami(binary, account, token_value=token)
         if who is None:
-            console.print("[red]✗ New token was rejected by op — nothing was changed.[/red]")
+            console.print("[red]✗ New token was rejected by onepass — nothing was changed.[/red]")
             return False
         console.print(f"[green]✓ Token accepted[/green] ({console_safe(who)}).")
         return True
@@ -375,21 +375,32 @@ def cmd_disable(args: argparse.Namespace) -> int:
 
 
 def _op_whoami(binary: Path, account: str, *, token_value: str = "") -> Optional[str]:
-    """Short identity string if op is authenticated, else None. ``token_value`` probes a candidate
-    token via the child's ``OP_SERVICE_ACCOUNT_TOKEN`` without touching the caller's environment."""
-    cmd = [str(binary), "whoami"]
-    if account:
-        cmd += ["--account", account]
-    # Same allowlist as the fetch path; op itself reads OP_SERVICE_ACCOUNT_TOKEN.
-    env = op_src._op_child_env(token_value or os.environ.get(op_src._DEFAULT_TOKEN_ENV, ""))
-    try:
-        res = subprocess.run(
-            cmd, env=env, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+    """Short identity string if onepass can authenticate ``account``, else None.
+
+    ``onepass account show`` proves the live identity against the account's registry entry.
+    Normally onepass uses its stored binding for the account. ``token_value`` probes a candidate
+    token instead: onepass then runs with an empty private home, so no stored binding can stand
+    in for the candidate, and the caller's environment is untouched."""
+    cmd = [str(binary), *(["--account", account] if account else []), "account", "show", "--json"]
+    env = op_src._onepass_child_env(token_value or os.environ.get(op_src._DEFAULT_TOKEN_ENV, ""))
+    with tempfile.TemporaryDirectory(prefix="hermes-onepass-probe-") as private_home:
+        if token_value:
+            env["ONEPASSWORD_HOME"] = private_home
+        try:
+            res = subprocess.run(
+                cmd, env=env, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=30,
+                check=False, stdin=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
     if res.returncode != 0:
         return None
-    return (res.stdout or "").strip().replace("\n", " ")[:120] or "authenticated"
+    out = (res.stdout or "").strip()
+    try:
+        import json
+        row = json.loads(out)
+        out = str(row.get("email") or row.get("url") or row.get("account_uuid") or "") if isinstance(row, dict) else out
+    except ValueError:
+        pass
+    return out.replace("\n", " ")[:120] or "authenticated"

@@ -63,7 +63,7 @@ def _secret_source_bootstrap_env() -> frozenset[str]:
     """Env names holding a secret source's bootstrap credential (``BWS_ACCESS_TOKEN``,
     ``OP_SERVICE_ACCOUNT_TOKEN``, ...): the one token that unlocks every other secret.
     No spawned child needs it; each source hands it to its own CLI explicitly
-    (``_run_bws_list``, ``_op_child_env``), so it is Tier 1 on every spawn path."""
+    (``_run_bws_list``, ``_onepass_child_env``), so it is Tier 1 on every spawn path."""
     from agent.secret_sources.registry import list_sources
     return frozenset(name for source in list_sources() if (name := source.token_env({})))
 

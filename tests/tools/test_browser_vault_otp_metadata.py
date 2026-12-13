@@ -26,14 +26,26 @@ def manager(tmp_path, monkeypatch):
     detail = {**listing[0], "fields": [{"id": "totp", "type": "OTP", "value": "not-for-output"}]}
     reads = []
 
+    def row(item):
+        """The onepass row for an op-shaped item; field values become ``populated``."""
+        out = {"item_id": item.get("id"), "title": item.get("title"), "category": item.get("category"),
+               "vault_id": (item.get("vault") or {}).get("id"), "urls": item.get("urls")}
+        if "fields" in item:
+            out["fields"] = item["fields"] if not isinstance(item["fields"], list) else [
+                f if not isinstance(f, dict) else {k: v for k, v in f.items() if k != "value"}
+                | {"populated": bool(f.get("value"))} for f in item["fields"]]
+        return out
+
     def run(*args):
         reads.append(args)
         if args[:2] == ("item", "list"):
-            return json.dumps(listing)
-        assert args == ("item", "get", "item-a", "--vault", "vault-a", "--format", "json")
+            return json.dumps([row(item) for item in listing])
+        assert args == ("item", "get", "item-a", "--vault", "vault-a", "--field-metadata", "--json")
         if isinstance(detail.get("error"), Exception):
             raise detail["error"]
-        return json.dumps(detail)
+        if detail.get("state", "ACTIVE") != "ACTIVE":
+            raise RuntimeError("onepass failed: item_not_found")  # onepass serves active items only
+        return json.dumps(row(detail))
 
     monkeypatch.setattr(backend, "_run", run)
     monkeypatch.setattr("agent.vault_backends.enabled_backends", lambda: [backend])
@@ -116,7 +128,7 @@ def test_cache_expiry_and_invalidation_refresh_availability(manager, monkeypatch
     now[0] += onepassword._LISTING_TTL_SECONDS + 1
     assert listed(origin=ORIGIN)[0]["otp_available"] is False
     assert len(reads) == 4
-    detail["fields"] = [{"type": "OTP"}]
+    detail["fields"] = [{"id": "totp", "type": "OTP", "value": "not-for-output"}]
     onepassword.invalidate_listing_cache()
     assert listed(origin=ORIGIN)[0]["otp_available"] is True
     assert len(reads) == 6
@@ -154,8 +166,10 @@ def test_nonlogin_filter_does_not_read_details(manager):
 
 def test_locked_backend_never_prompts_or_reads(manager, monkeypatch):
     backend, _, _, reads = manager
+    # onepass needs no unlock; this pins the tool's contract for any backend that does.
+    monkeypatch.setattr(backend, "needs_unlock", True, raising=False)
     monkeypatch.setattr(backend, "is_unlocked", lambda: False)
-    monkeypatch.setattr(backend, "unlock", Mock(side_effect=AssertionError("must not prompt")))
+    monkeypatch.setattr(backend, "unlock", Mock(side_effect=AssertionError("must not prompt")), raising=False)
     result = json.loads(browser_vault_list(origin=ORIGIN))
     assert result["items"] == [] and result["locked"]
     assert reads == []

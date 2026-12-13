@@ -19,10 +19,10 @@ from pathlib import Path
 def test_op_whoami_survives_non_utf8_cli_output(tmp_path, monkeypatch):
     from hermes_cli import onepassword_secrets_cli as op_cli
 
-    # _op_whoami runs ``[binary, "whoami"]``. Using the interpreter as the
-    # binary makes that ``python whoami``, i.e. run ./whoami from the cwd:
-    # a portable stand-in for an ``op`` that prints a non-UTF-8 account name.
-    (tmp_path / "whoami").write_text(
+    # _op_whoami runs ``[binary, "account", "show", "--json"]``. Using the interpreter as
+    # the binary makes that ``python account ...``, i.e. run ./account from the cwd:
+    # a portable stand-in for a onepass that prints a non-UTF-8 account name.
+    (tmp_path / "account").write_text(
         "import sys\n"
         "sys.stdout.buffer.write(b'\\xff\\xfe caf\\xc3\\xa9@example.com\\n')\n",
         encoding="utf-8",

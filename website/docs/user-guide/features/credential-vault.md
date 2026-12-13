@@ -86,15 +86,16 @@ Sites that ask for a code after the password are handled the same way:
 
 ## Already using 1Password or Bitwarden?
 
-Nothing to enable. If the `op` or `bw` command-line tool is installed and signed
-in, Hermes picks it up automatically and its website logins become fillable
-alongside the local ones. The first time the agent needs one of those logins it
-asks you to unlock the manager with your master password (masked prompt; once
-per session, 30 minutes idle). Hermes hands the master password to the manager's
-CLI through its non-interactive channel (`op signin` on stdin, `bw unlock
---passwordenv` in the child's environment) and keeps only the session token in
-memory. This vault path does not expose the master password, token, or login
-secret to the agent; the explicitly authorized direct-entry path below differs.
+Nothing to enable. If [`onepass`](https://github.com/0xble/onepass) or the `bw`
+command-line tool is installed and authenticated, Hermes picks it up
+automatically and its website logins become fillable alongside the local ones.
+1Password needs no unlock prompt: every read goes through onepass, which
+authenticates each account with its own service-account token. Bitwarden asks
+you to unlock with your master password the first time the agent needs one of
+its logins (masked prompt; once per session, 30 minutes idle); Hermes hands it to
+`bw unlock --passwordenv` in the child's environment and keeps only the session
+token in memory. This vault path does not expose the master password, token, or
+login secret to the agent; the explicitly authorized direct-entry path below differs.
 A manager item that lists several websites (say `amazon.co.uk`,
 `www.amazon.co.uk` and `eu.account.amazon.com`) fills on each of those exact
 origins; nothing is inferred beyond the URLs saved on the item.
@@ -292,14 +293,15 @@ passkeys.
 Cron jobs, webhooks, the API server and `hermes chat -q` have nobody to answer a
 prompt. Saved local logins keep working there; a locked password manager reports
 `unavailable_in_this_session` and a missing login reports `prompt_unavailable`.
-Unlock or save from an interactive session first, or give 1Password a service
-account token (`OP_SERVICE_ACCOUNT_TOKEN`).
+1Password logins work there too, through onepass's stored token for the account
+or `OP_SERVICE_ACCOUNT_TOKEN`; for Bitwarden, unlock or save from an interactive
+session first.
 
 ```yaml
 vault:
   onepassword:
     enabled: false          # opt OUT of a detected manager (default: on when installed)
-    account: ""             # `op --account` shorthand; empty = default
+    account: ""             # any name onepass's registry knows; empty = default
     service_account_token_env: OP_SERVICE_ACCOUNT_TOKEN
   bitwarden:
     enabled: false
@@ -322,8 +324,9 @@ vault:
 ```
 
 Each additional account authenticates only with its own token, never with
-1Password Connect or an unlocked desktop session, so a handle can never resolve
-under another account's credential. An entry without a unique alias, an account,
+1Password Connect or another account's onepass binding, so a handle can never
+resolve under another account's credential. `account` may be any name onepass's
+registry knows for it; a name it does not know fails closed. An entry without a unique alias, an account,
 and a token variable of its own is ignored. `browser_account` limits fills and
 one-time codes to tasks whose browser uses that named account.
 

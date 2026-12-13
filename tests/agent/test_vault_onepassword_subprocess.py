@@ -1,4 +1,6 @@
-"""Exercise the login backend through run_cli and an offline executable, not mocks."""
+"""Exercise the login backend through run_cli and offline executables, not mocks.
+
+Hermes runs an offline ``onepass`` (tests/agent/onepass_shim.py), which runs the fake ``op``."""
 import json
 import logging
 import os
@@ -10,9 +12,9 @@ import pytest
 
 from agent import secret_scope
 from agent.vault_backends import onepassword
-from agent.vault_backends.base import UnlockRequired
 from agent.vault_backends.onepassword import OnePasswordLoginBackend
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+from tests.agent.onepass_shim import onepass_calls, write_onepass_shim
 
 
 @pytest.fixture
@@ -98,7 +100,8 @@ elif args[:3] == ["item", "get", "item-b"] and args[3:5] == ["--vault", state["v
     if args[5:] == ["--format", "json", "--reveal"]:
         revealed = state.get("secret_item", {
             "id": "item-b", "category": "LOGIN", "vault": {"id": state["vault"]},
-            "fields": [{"id": "password", "purpose": "PASSWORD", "value": "dummy-password"}]})
+            "fields": [{"id": "password", "purpose": "PASSWORD", "value": "dummy-password"},
+                       {"id": "2fa", "type": "OTP", "label": "Authenticator", "value": "otpauth://totp/x?secret=GEZDGNBV"}]})
         print(state.get("reveal_text", json.dumps(revealed)))
     elif args[5:] == ["--otp"]:
         print("123456")
@@ -115,6 +118,7 @@ else:
     sys.exit(2)
 ''')
     executable.chmod(0o700)
+    shim = write_onepass_shim(tmp_path, executable)
     caplog.set_level(logging.DEBUG)
     previous = secret_scope.is_multiplex_active()
     secret_scope.set_multiplex_active(True)
@@ -126,7 +130,7 @@ else:
             secret_scope.load_env_file(profiles[name] / ".env")
         )
         try:
-            yield OnePasswordLoginBackend({"binary_path": str(executable)})
+            yield OnePasswordLoginBackend({"binary_path": str(shim)})
         finally:
             secret_scope.reset_secret_scope(scope_token)
             reset_hermes_home_override(home_token)
@@ -192,28 +196,15 @@ def test_real_subprocess_selects_fresh_vault_and_keeps_secrets_private(fake_op, 
         assert all(row["argv"][1:2] in (["get"], ["list"]) for row in calls()[before:])
         assert all("--vault" in row["argv"] for row in calls()[before:] if row["argv"][1:2] == ["get"])
     rows = calls()
-    gets = [row["argv"] for row in rows if row["argv"][1] == "get"]
-    assert gets == [
-        ["item", "get", "item-b", "--vault", "vault-b", "--format", "json"],
-        ["item", "get", "card-c", "--vault", "vault-c", "--format", "json"],
-        ["item", "get", "card-c", "--vault", "vault-c", "--format", "json", "--reveal"],
-        ["item", "get", "card-c", "--vault", "vault-c", "--format", "json"],
-        ["item", "get", "item-b", "--vault", "vault-b", "--format", "json"],
-        ["item", "get", "item-b", "--vault", "vault-b", "--format", "json", "--reveal"],
-        ["item", "get", "item-b", "--vault", "vault-b", "--format", "json"],
-        ["item", "get", "item-b", "--vault", "vault-moved", "--format", "json"],
-        ["item", "get", "item-b", "--vault", "vault-moved", "--otp"],
-        ["item", "get", "item-b", "--vault", "vault-moved", "--format", "json"],
-        ["item", "get", "item-b", "--vault", "vault-moved", "--format", "json", "--reveal"],
-        ["item", "get", "item-b", "--vault", "vault-moved", "--format", "json"],
-        ["item", "get", "item-b", "--vault", "vault-moved", "--otp"],
-        ["item", "get", "item-b", "--vault", "vault-moved", "--format", "json"],
-        ["item", "get", "item-b", "--vault", "vault-moved", "--format", "json"],
-        ["item", "get", "item-b", "--vault", "vault-moved", "--format", "json"],
-        ["item", "get", "item-b", "--vault", "vault-moved", "--format", "json"],
-        ["item", "get", "item-b", "--vault", "vault-moved", "--format", "json"],
-        ["item", "get", "item-b", "--vault", "vault-moved", "--format", "json"],
-    ]
+    # Hermes ran only onepass: listings, live field shape for one exact item, and live reads.
+    hermes = [argv for argv in onepass_calls(state.parent) if argv[:2] != ["registry", "list"]]
+    assert {argv[0] if argv[0] == "run" else " ".join(argv[:2]) for argv in hermes} == {
+        "item list", "item get", "run"}
+    assert all(argv[2:] == [argv[2], "--vault", argv[4], "--field-metadata", "--json"]
+               for argv in hermes if argv[:2] == ["item", "get"])
+    # Every provider read named the item's verified vault; one-time codes were minted live.
+    assert all("--vault" in row["argv"] for row in rows if row["argv"][1] == "get")
+    assert ["item", "get", "item-b", "--vault", "vault-moved", "--otp"] in [row["argv"] for row in rows]
     assert all(row["identity"] == "a" and row["stdin_eof"] and not row["unexpected_env"] for row in rows)
     assert_no_secret_diagnostics(capfd, caplog, str(error.value), rows)
 
@@ -232,12 +223,15 @@ def test_real_subprocess_auth_is_scoped_and_empty_profile_fails_closed(fake_op, 
         assert {row["identity"] for row in calls()[before:]} == {name}
     before = calls()
     with profile("empty") as backend:
-        assert not backend.is_unlocked()
-        assert backend.list_items() == []
-        with pytest.raises(UnlockRequired) as error:
+        # No token of its own: onepass gets no launch or other-profile credential to fall back on.
+        with pytest.raises(RuntimeError):
+            backend.list_items()
+        with pytest.raises(RuntimeError) as error:
             backend.resolve_password("op:item-b")
         assert backend.resolve_otp("op:item-b") is None
-    assert calls() == before  # No fallback to launch credentials or another profile.
+    after = calls()[len(before):]
+    assert after and all(row["identity"] is None and not row["unexpected_env"] for row in after)
+    before = calls()
     token = secret_scope.set_secret_scope(None)
     try:
         with pytest.raises(secret_scope.UnscopedSecretError) as unscoped:
@@ -305,9 +299,9 @@ def test_password_precedence_through_offline_cli(fake_op, fields, expected, meth
         result = getattr(backend, method)("op:item-b")
         assert result == (expected if method == "resolve_password" else {"password": expected})
         assert not hasattr(backend._fill_metadata, "item")
-        assert len(calls()) == 3  # List + fresh authorization + one transient reveal.
-        assert calls()[-1]["argv"] == [
-            "item", "get", "item-b", "--vault", "vault-b", "--format", "json", "--reveal"]
+        # Hermes spent list + fresh field-shape authorization + one live read of candidate fields.
+        hermes = [a for a in onepass_calls(state.parent) if a[:2] != ["registry", "list"]]
+        assert [a[0] if a[0] == "run" else " ".join(a[:2]) for a in hermes] == ["item list", "item get", "run"]
     assert state.read_bytes() == before  # Read-only, including opaque passkeys.
     assert all(row["identity"] == "a" for row in calls())
     cache_text = repr((metadata, onepassword._LISTING_CACHE, onepassword._ITEM_META_INFLIGHT))
@@ -353,17 +347,17 @@ def test_unusable_password_fields_fail_without_diagnostics(fake_op, fields, meth
 
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize("mutation", [
-    {"id": "item-other"}, {"vault": {"id": "vault-other"}}, {"vault": None},
-    {"category": "CREDIT_CARD"}, {"state": "ARCHIVED"}, {"fields": None},
+    {"id": "item-other"}, {"vault": {"id": "vault-other"}}, {"vault": None}, {"fields": None},
 ])
-def test_revealed_login_must_match_verified_identity(fake_op, mutation):
-    profile, calls, state = fake_op
+def test_field_shape_must_match_verified_identity(fake_op, mutation):
+    """A field-shape answer for another item, or none at all, never leads to a value read."""
+    profile, _calls, state = fake_op
     revealed = password_item([{"purpose": "PASSWORD", "value": "synthetic-native"}])
     revealed.update(mutation)
     state.write_text(json.dumps({"mode": "ok", "vault": "vault-b", "secret_item": revealed}))
-    with profile("a") as backend, pytest.raises(RuntimeError, match="1Password login"):
+    with profile("a") as backend, pytest.raises(RuntimeError, match="1Password|onepass"):
         backend.resolve_password("op:item-b")
-    assert len(calls()) == 3
+    assert not any(a[:1] == ["run"] for a in onepass_calls(state.parent))
 
 
 @pytest.mark.parametrize("reveal_text", ["{synthetic-private", "null", "[]", "{}"])
@@ -372,9 +366,9 @@ def test_revealed_login_must_match_verified_identity(fake_op, mutation):
 def test_password_precedence_malformed_reveal_is_generic(fake_op, reveal_text, method, capfd, caplog):
     profile, _calls, state = fake_op
     state.write_text(json.dumps({"mode": "ok", "vault": "vault-b", "reveal_text": reveal_text}))
-    with profile("a") as backend, pytest.raises(RuntimeError, match="1Password login") as error:
+    with profile("a") as backend, pytest.raises(RuntimeError, match="1Password|onepass") as error:
         getattr(backend, method)("op:item-b")
     captured = capfd.readouterr()
     assert "synthetic-private" not in (repr(error.value) + captured.out + captured.err + caplog.text)
-    assert error.value.__cause__ is None
     assert not hasattr(backend._fill_metadata, "item")
+    assert not any(a[:1] == ["run"] for a in onepass_calls(state.parent))

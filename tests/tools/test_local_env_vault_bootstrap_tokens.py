@@ -2,7 +2,7 @@
 to fetch every other secret) must never reach a spawned child. Provider keys are Tier 2
 and already stripped; the vault token outranks them and was not on any list, so a
 ``terminal("env")`` or any LSP / browser / TTS child inherited it. Each source hands the
-token to its own CLI explicitly (``_run_bws_list``, ``_op_child_env``), so no child of
+token to its own CLI explicitly (``_run_bws_list``, ``_onepass_child_env``), so no child of
 the generic spawn paths needs it."""
 
 import pytest
@@ -44,7 +44,7 @@ def test_sources_still_hand_the_token_to_their_own_cli(monkeypatch):
     from agent.secret_sources.base import source_child_env
 
     _seed(monkeypatch)
-    assert onepassword._op_child_env("op-token")["OP_SERVICE_ACCOUNT_TOKEN"] == "op-token"
+    assert onepassword._onepass_child_env("op-token")["OP_SERVICE_ACCOUNT_TOKEN"] == "op-token"
     bws_env = source_child_env()
     bws_env["BWS_ACCESS_TOKEN"] = "bws-token"  # what _run_bws_list does
     assert observe_child(bws_env, ["BWS_ACCESS_TOKEN"]) == {"BWS_ACCESS_TOKEN": "bws-token"}

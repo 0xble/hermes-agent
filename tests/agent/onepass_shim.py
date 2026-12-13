@@ -42,7 +42,8 @@ if args[:1] == ["--account"]:
 
 
 def op(*argv):
-    return subprocess.run([sys.executable, OP, *argv], capture_output=True, text=True, env=os.environ)
+    return subprocess.run([sys.executable, OP, *argv], capture_output=True, text=True, env=os.environ,
+                          stdin=subprocess.DEVNULL)
 
 
 def fail(proc):
@@ -69,11 +70,16 @@ if args[:2] == ["item", "get"] and "--field-metadata" in args:
     if proc.returncode:
         fail(proc)
     raw = json.loads(proc.stdout or "{}")
+    # Like onepass: the live item must be the requested one, else item_not_found.
+    if raw.get("id") != item_id or (raw.get("vault") or {}).get("id") != vault:
+        print("item_not_found: item %%r was not found in live metadata" %% item_id, file=sys.stderr)
+        sys.exit(4)
     shape = op("item", "get", item_id, "--vault", vault, "--format", "json", "--reveal")
     if shape.returncode:
         fail(shape)
     revealed = json.loads(shape.stdout or "{}")
-    if revealed.get("id") != raw.get("id") or (revealed.get("vault") or {}).get("id") != (raw.get("vault") or {}).get("id"):
+    revealed_vault = (revealed.get("vault") or {}).get("id") if "vault" in revealed else (raw.get("vault") or {}).get("id")
+    if revealed.get("id") != raw.get("id") or revealed_vault != (raw.get("vault") or {}).get("id"):
         print("shim: identity mismatch", file=sys.stderr)
         sys.exit(1)
     if raw.get("state", "ACTIVE") != "ACTIVE":

@@ -611,7 +611,7 @@ def test_apply_external_secret_sources_records_onepassword_origin(tmp_path, monk
 
     import agent.secret_sources.onepassword as op_module
 
-    monkeypatch.setattr(op_module, "find_op", lambda *_a, **_kw: Path("/fake/op"))
+    monkeypatch.setattr(op_module, "find_onepass", lambda *_a, **_kw: Path("/fake/onepass"))
     monkeypatch.setattr(
         op_module,
         "fetch_onepassword_secrets",
@@ -673,7 +673,7 @@ def test_apply_external_secret_sources_bad_ttl_does_not_crash(tmp_path, monkeypa
         return {}, []
 
     import agent.secret_sources.onepassword as op_module
-    monkeypatch.setattr(op_module, "find_op", lambda *_a, **_kw: Path("/fake/op"))
+    monkeypatch.setattr(op_module, "find_onepass", lambda *_a, **_kw: Path("/fake/onepass"))
     monkeypatch.setattr(op_module, "fetch_onepassword_secrets", _fake_fetch)
 
     from agent.secret_sources import registry as reg_module

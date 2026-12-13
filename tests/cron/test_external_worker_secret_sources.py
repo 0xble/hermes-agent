@@ -121,7 +121,7 @@ def test_worker_reads_owning_profiles_vault_bootstrap(homes, tmp_path, monkeypat
             {"alias": alias, "account": alias, "service_account_token_env": name}
             for alias, name in (("vendor", named), ("override", override), ("sibling", sibling_only))
         ]})
-        values.extend(b._env(None).get(primary) for b in (backend, *accounts))
+        values.extend(b._env().get(primary) for b in (backend, *accounts))
         assert primary not in (current_secret_scope() or {})
         assert named not in os.environ
         return True

@@ -373,7 +373,7 @@ class TestOnePasswordSource:
             lambda **kw: ({"SHARED_KEY": "from-bitwarden",
                            "BW_ONLY": "bw-val"}, []),
         )
-        monkeypatch.setattr(op, "find_op", lambda *_a, **_kw: Path("/fake/op"))
+        monkeypatch.setattr(op, "find_onepass", lambda *_a, **_kw: Path("/fake/onepass"))
         monkeypatch.setattr(
             op, "fetch_onepassword_secrets",
             lambda **kw: ({"SHARED_KEY": "from-1password"}, []),
@@ -403,6 +403,6 @@ class TestOnePasswordConformance(SecretSourceConformance):
     def source(self, monkeypatch):
         import agent.secret_sources.onepassword as op
 
-        monkeypatch.setattr(op, "find_op", lambda *_a, **_kw: None)
+        monkeypatch.setattr(op, "find_onepass", lambda *_a, **_kw: None)
         monkeypatch.delenv("OP_SERVICE_ACCOUNT_TOKEN", raising=False)
         return op.OnePasswordSource()

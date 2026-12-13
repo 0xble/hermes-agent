@@ -163,9 +163,9 @@ def test_onepassword_configured_protected_field_is_metadata_only_and_origin_boun
     assert meta.allowed_origins == ("https://www.aa.com",)
     assert "op://" not in json.dumps(meta.to_dict())
 
-    with patch.object(backend, "_run", return_value="643766400\n") as run:
+    with patch.object(backend, "_read_live", return_value={"VALUE": "643766400\n"}) as read:
         assert backend.resolve_secret(meta.id) == {"value": "1990-05-27"}
-    assert run.call_args.args == ("read", "--", "op://vault/item/birthdate")
+    assert read.call_args.args == ({"VALUE": "op://vault/item/birthdate"},)
 
 
 def test_protected_field_handles_are_scoped_to_their_own_account():
@@ -181,11 +181,13 @@ def test_protected_field_handles_are_scoped_to_their_own_account():
     assert other.owns(other_meta.id) and not primary.owns(other_meta.id)
     assert primary.owns(primary_meta.id) and not other.owns(primary_meta.id)
     assert other.get_meta(other_meta.id) == other_meta and primary.get_meta(other_meta.id) is None
-    with patch.object(other, "_run", return_value="1990-04-12\n") as run:
+    with patch.object(other, "_read_live", return_value={"VALUE": "1990-04-12\n"}) as read:
         assert other.resolve_secret(other_meta.id) == {"value": "1990-04-12"}
-    assert run.call_args.args == ("read", "--", "op://vault/item/birthdate")
-    with patch.object(primary, "_run") as primary_run, pytest.raises(Exception):
+    assert read.call_args.args == ({"VALUE": "op://vault/item/birthdate"},)
+    with patch.object(primary, "_read_live") as primary_read, patch.object(primary, "_run") as primary_run, \
+            pytest.raises(Exception):
         primary.resolve_secret(other_meta.id)
+    primary_read.assert_not_called()
     primary_run.assert_not_called()
 
 
@@ -200,7 +202,7 @@ def test_invalid_protected_field_config_is_not_advertised():
 
 def test_malformed_protected_field_reference_does_not_break_valid_or_login_listing():
     login_listing = json.dumps([{
-        "id": "login-id",
+        "item_id": "login-id",
         "category": "LOGIN",
         "title": "Example login",
         "urls": [{"href": "https://www.example.com/login"}],
@@ -212,8 +214,7 @@ def test_malformed_protected_field_reference_does_not_break_valid_or_login_listi
             _protected_config(),
         ]
     })
-    with patch.object(backend, "is_unlocked", return_value=True), \
-         patch.object(backend, "_run", return_value=login_listing):
+    with patch.object(backend, "_run", return_value=login_listing):
         items = backend.list_items()
 
     assert [item.kind for item in items] == ["login", "protected_field"]

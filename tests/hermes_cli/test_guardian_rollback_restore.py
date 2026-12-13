@@ -16,7 +16,7 @@ from datetime import UTC
 def _op_on(tmp_path):
     bindir = tmp_path / "bin"
     bindir.mkdir()
-    op = bindir / "op"
+    op = bindir / "onepass"
     op.write_text("#!/bin/sh\nexit 0\n")
     op.chmod(0o755)
     return str(bindir)
@@ -115,7 +115,7 @@ def test_rollback_definition_without_op_is_refused_before_the_gateway_stops(tmp_
     rollbacks = []
     monkeypatch.setattr(guardian, "rollback", lambda *a_, **k: rollbacks.append(k))
 
-    with pytest.raises(RuntimeError, match="1Password op CLI"):
+    with pytest.raises(RuntimeError, match="onepass CLI"):
         guardian.rollback_switch(home, plist, label, a, domain=f"gui/{os.getuid()}")
 
     assert rollbacks == [] and "bootout" not in calls
@@ -130,7 +130,7 @@ def test_pinned_op_binary_satisfies_the_preflight(tmp_path, monkeypatch):
     monkeypatch.setattr("agent.secret_sources.onepassword.shutil.which", lambda cmd, path=None: None)
     assert guardian.secret_preflight(home, plist.read_bytes()) is not None
     (home / "config.yaml").write_text(
-        f"secrets:\n  onepassword:\n    enabled: true\n    binary_path: {bindir}/op\n")
+        f"secrets:\n  onepassword:\n    enabled: true\n    binary_path: {bindir}/onepass\n")
     assert guardian.secret_preflight(home, plist.read_bytes()) is None
     (home / "config.yaml").write_text("secrets:\n  onepassword:\n    enabled: false\n")
     assert guardian.secret_preflight(home, plist.read_bytes()) is None

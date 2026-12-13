@@ -272,13 +272,14 @@ def canonical_account(onepass: Path, account: str) -> str:
 
 def _run_onepass_batch(onepass: Path, references: dict[str, str], *, account: str = "",
                        token_value: str = "", live: bool = False,
-                       child_env: Optional[dict[str, str]] = None) -> dict[str, str]:
+                       child_env: Optional[dict[str, str]] = None, allow_blank: bool = False) -> dict[str, str]:
     """Resolve unique refs in one onepass call, never putting values on stdout.
 
     By default ``onepass secrets run`` serves exact manifest references from its
     cache and resolves the rest in one live call. ``live=True`` uses ``onepass run``
     instead, which never consults any cache: vault fills and one-time codes must be
-    current. ``account`` is a canonical onepass key. Synthetic variable names keep a
+    current; ``allow_blank`` then hands whitespace-only values to the caller to judge.
+    ``account`` is a canonical onepass key. Synthetic variable names keep a
     Hermes env name from ever selecting a manifest entry by name. The temporary
     directory is private; both files are 0600 and removed on every path. The child
     receives only synthetic env keys, not Hermes's other secrets.
@@ -322,7 +323,8 @@ def _run_onepass_batch(onepass: Path, references: dict[str, str], *, account: st
         except (OSError, ValueError) as exc:
             raise RuntimeError(f"{label} did not produce a valid result") from exc
         if not isinstance(payload, dict) or any(
-            not isinstance(payload.get(name), str) or not payload[name].strip() for name in names
+            not isinstance(payload.get(name), str) or not (payload[name] if allow_blank else payload[name].strip())
+            for name in names
         ):
             raise RuntimeError(f"{label} returned an empty or incomplete result")
         values = dict(zip(unique, (payload[name] for name in names)))
@@ -366,13 +368,14 @@ def _reference_failure(label: str, reference: str, proc: subprocess.CompletedPro
 
 
 def read_live(onepass: Path, references: dict[str, str], *, account: str,
-              child_env: dict[str, str]) -> dict[str, str]:
+              child_env: dict[str, str], allow_blank: bool = False) -> dict[str, str]:
     """Current values for ``references`` (name -> ``op://`` ref), never from a cache.
 
     Dotenv-safe refs share one ``onepass run``; parser-sensitive refs each take an
     exact ``onepass read``. Any failure raises, so a caller never sees a partial set."""
     safe = {name: ref for name, ref in references.items() if _batch_safe_reference(ref)}
-    out = _run_onepass_batch(onepass, safe, account=account, live=True, child_env=child_env) if safe else {}
+    out = _run_onepass_batch(onepass, safe, account=account, live=True, child_env=child_env,
+                             allow_blank=allow_blank) if safe else {}
     for name, ref in references.items():
         if name not in safe:
             out[name] = _run_onepass_read(onepass, ref, account=account, child_env=child_env)

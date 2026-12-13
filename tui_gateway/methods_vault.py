@@ -46,7 +46,8 @@ _profile_scoped = _registry.profile_scoped
 @_profile_scoped
 def _(rid, params: dict) -> dict:
     """Metadata-only listing across every enabled backend (local + unlocked password managers).
-    Each item carries ``backend``; locked managers contribute nothing (see vault.sources)."""
+    Each item carries ``backend``; locked or failing managers contribute nothing (see vault.sources),
+    so one unreachable manager never hides the others."""
     try:
         from agent.vault_backends import enabled_backends
 
@@ -54,7 +55,13 @@ def _(rid, params: dict) -> dict:
         for backend in enabled_backends():
             if backend.needs_unlock and not backend.is_unlocked():
                 continue
-            items.extend({**meta.to_dict(), "backend": backend.name} for meta in backend.list_items())
+            try:
+                metas = backend.list_items()
+            except Exception:
+                if backend.name == "local":
+                    raise
+                continue
+            items.extend({**meta.to_dict(), "backend": backend.name} for meta in metas)
         return _ok(rid, {"items": items})
     except Exception as e:
         return _err(rid, 5095, str(e))
