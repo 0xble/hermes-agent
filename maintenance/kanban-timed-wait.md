@@ -22,6 +22,9 @@ Contract tests: `tests/hermes_cli/test_kanban_db_schedule.py`, `tests/tools/test
   `triage` as `needs_input`. The tool reply states the wake time. A goal-mode card re-runs at the
   wake and still finishes only through `kanban_complete`, so the judge applies. A dependency block
   with an open parent, and every other kind, are unchanged.
+- `kanban_block(kind="needs_input")` requires a non-empty `question` (the exact decision plus a
+  recommended answer) and is refused without one, with an error pointing at the two self-waking
+  routes. The question is stored on the `blocked` event payload.
 
 ## Scope and retirement
 
