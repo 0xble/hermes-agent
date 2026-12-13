@@ -416,13 +416,6 @@ _YIELDED_NOTE = (
 )
 
 
-_SEMAPHORE_YIELDED_NOTE = (
-    "This command is still queued for semaphore admission and has moved to the background "
-    "with the same shell and ticket. You will be notified when it exits "
-    "(notify_on_complete). Do NOT re-run it."
-)
-
-
 def _yield_kwargs(command: str, make_yield_handler, **ctx) -> dict:
     """``env.execute`` kwargs enabling yield-to-background (local backend only)."""
     from agent.incognito import is_incognito
@@ -439,7 +432,7 @@ def _yielded_result_json(result: dict) -> str:
         "output": result.get("output", ""), "exit_code": None, "error": None,
         "status": "yielded_to_background", "session_id": result["yielded_session_id"],
         "pid": result.get("pid"), "notify_on_complete": True,
-        "note": _SEMAPHORE_YIELDED_NOTE if result.get("yield_reason") == "semaphore_wait" else _YIELDED_NOTE,
+        "note": _YIELDED_NOTE,
         **({"cwd_fallback": note} if (note := _cwd_fallback_note(result.get("cwd_fallback"))) else {}),
     }, ensure_ascii=False)
 
