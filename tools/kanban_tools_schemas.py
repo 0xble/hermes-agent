@@ -173,7 +173,8 @@ KANBAN_BLOCK_SCHEMA = _schema(
         "goes to todo and auto-resumes when that task finishes, no human "
         "needed; with no open parent it is a timed wait that wakes by "
         "itself, for your own PR, CI, review or merge queue), "
-        "'needs_input' (you need a human decision/answer), "
+        "'needs_input' (only for a decision Brian must make: requires "
+        "``question``; never for a PR, CI, review, queue or other wait), "
         "'capability' (a hard wall: no access, missing credentials, an action "
         "no agent can do), or 'transient' (a flaky failure that may clear). "
         "``reason`` is shown to the human on the board. If a task keeps "
@@ -199,6 +200,12 @@ KANBAN_BLOCK_SCHEMA = _schema(
                 "The others surface to a human. Omit only if none apply."
             ),
         },
+        "question": _prop("string", (
+            "Required for kind='needs_input': the exact decision only Brian can make, plus your "
+            "recommended answer. Stored on the blocked event so it can be delivered. Anything "
+            "waiting on a PR, CI, review, queue or external event is not a question: use "
+            "kind='dependency' (no parent = timed self-waking wait) or kanban_schedule(until=...)."
+        )),
     },
     ["reason"],
 )

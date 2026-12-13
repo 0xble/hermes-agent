@@ -706,6 +706,39 @@ def test_block_dependency_without_open_parent_is_a_timed_wait(worker_env):
     assert "wakes it at" in d["note"] and "not a block on a human" in d["note"]
 
 
+@pytest.mark.parametrize("question", [None, "", "   "])
+def test_block_needs_input_without_question_is_refused(worker_env, question):
+    """A wait is not a question: needs_input must name the decision, and the refusal
+    points at the self-waking routes. The card stays running."""
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    args = {"reason": "waiting on PR merge", "kind": "needs_input"}
+    if question is not None:
+        args["question"] = question
+    d = json.loads(kt._handle_block(args))
+    assert "question" in d["error"]
+    assert "kind='dependency'" in d["error"] and "kanban_schedule" in d["error"]
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, worker_env)
+    assert task is not None and task.status == "running"
+
+
+def test_block_needs_input_with_question_stores_it_on_the_event(worker_env):
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    question = "Ship the migration tonight? Recommend yes."
+    d = json.loads(kt._handle_block(
+        {"reason": "needs approval", "kind": "needs_input", "question": f"  {question}  "}))
+    assert (d["ok"], d["status"], d["block_kind"]) == (True, "blocked", "needs_input")
+    with kbc.connect() as conn:
+        blocked = [e for e in kb.list_events(conn, worker_env) if e.kind == "blocked"]
+    assert [(e.payload or {}).get("question") for e in blocked] == [question]
+
+
 def test_block_goal_mode_dependency_wait_wakes_and_keeps_judge(monkeypatch, tmp_path):
     """A goal-mode card waiting on its own work parks timed, wakes at the deadline (not
     before), and completion on the next run is still rejected by the judge."""
