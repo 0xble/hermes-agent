@@ -231,12 +231,8 @@ def _recovered_followup_event(data, source, author_id):
         is_bot=bool(data.get("source_is_bot", False)),
         role_authorized=bool(data.get("source_role_authorized", False)),
     )
-    text = data.get("text") or ""
-    if data.get("internal"):
-        from gateway.run_notifications_completion import rescreen_legacy_completion
-        text = rescreen_legacy_completion(text)
     event = MessageEvent(
-        text=text, message_type=recovered_message_type(data), source=source,
+        text=data.get("text") or "", message_type=recovered_message_type(data), source=source,
         user_id=data.get("user_id") or author_id,
         user_name=data.get("user_name") or source.user_name,
         message_id=message_id,
@@ -268,7 +264,8 @@ def _recovered_followup_event(data, source, author_id):
         # This bit is written by the owner spool, independently of inbound metadata.
         from gateway.session_synthetic import mark_synthetic
         mark_synthetic(event)
-    return event
+    from gateway.run_notifications_completion import rescreen_legacy_event
+    return rescreen_legacy_event(event)
 
 
 def recover_pending_shutdown_flush(runner, *, candidates=_NOT_SUPPLIED, platform=None, recovered_events=None) -> int:

@@ -481,8 +481,6 @@ def restore_native(payload, runner=None):
         event._hermes_recovery_id = recovery_id
     if 'automation' in envelope:
         event.internal = True
-        from gateway.run_notifications_completion import rescreen_legacy_completion
-        event.text = rescreen_legacy_completion(event.text)
         if envelope['automation'].get('heartbeat'):
             event._heartbeat_session_id = envelope['automation']['heartbeat']
         event.metadata = {'gateway_session_key': envelope['route'],
@@ -498,7 +496,8 @@ def restore_native(payload, runner=None):
     if 'synthetic' in envelope or 'absorbed_synthetic' in envelope:
         # Absence on a legacy synthetic row is unknown, not proof that no human merged.
         event._native_absorbed_synthetic = deepcopy(envelope.get('absorbed_synthetic'))
-    return event
+    from gateway.run_notifications_completion import rescreen_legacy_event
+    return rescreen_legacy_event(event)
 
 
 async def check_native_route(runner, payload, session_id, available_source, adapter):

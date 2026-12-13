@@ -6,6 +6,8 @@ import logging
 import asyncio
 import contextlib
 import dataclasses
+import functools
+import re
 from typing import Optional
 
 from gateway.run_notifications_ownership import owns_notice_work
@@ -49,12 +51,37 @@ def place_owner_screen_note(text: str) -> str:
     return text + "\n\n" + OWNER_SCREEN_NOTE
 
 
+_LEGACY_BLOCKER_METADATA = frozenset({"background_completion_blocker", "background_completion_blocker_key"})
+
+
+@functools.cache
+def _legacy_forced_reply_suffix() -> re.Pattern:
+    """The old note only as its producer wrote it: right after a provenance footer, ending a wake or
+    one folded segment of it. The same words inside a payload are output, not an instruction."""
+    from gateway.run_notifications import _INTERNAL_NOTIFICATION_FOOTERS
+    footers = "|".join(re.escape(footer) for footer in _INTERNAL_NOTIFICATION_FOOTERS)
+    return re.compile(f"({footers}){re.escape(_LEGACY_FORCED_REPLY_NOTE)}(?=\\n|$)")
+
+
 def rescreen_legacy_completion(text: str) -> str:
     """A wake committed before #7801 asks the owner to report every failure; replay it with the
     screening note instead, so an upgrade cannot push a stale failure onto the user."""
     if not isinstance(text, str) or _LEGACY_FORCED_REPLY_NOTE not in text:
         return text
-    return place_owner_screen_note(text.replace(_LEGACY_FORCED_REPLY_NOTE, ""))
+    rescreened, count = _legacy_forced_reply_suffix().subn(lambda match: match.group(1), text)
+    return place_owner_screen_note(rescreened) if count else text
+
+
+def rescreen_legacy_event(event):
+    """Restore-time migration of an internal wake a pre-#7801 release committed (admission ledger,
+    synthetic descriptor or restart spool): its text is re-screened and the forced-reply metadata
+    dropped, whichever restore path rebuilt it. A human event is never touched."""
+    if not getattr(event, "internal", False):
+        return event
+    event.text = rescreen_legacy_completion(event.text)
+    if isinstance(event.metadata, dict) and not _LEGACY_BLOCKER_METADATA.isdisjoint(event.metadata):
+        event.metadata = {k: v for k, v in event.metadata.items() if k not in _LEGACY_BLOCKER_METADATA}
+    return event
 
 
 class GatewayNotificationsMixin:

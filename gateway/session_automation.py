@@ -847,8 +847,7 @@ def restore_local_automation(authority, ref, row):
     descriptor = row['payload']['local_automation_v1']
     from gateway.session_detached import route_entry
     entry = route_entry(authority, live.route)
-    from gateway.run_notifications_completion import rescreen_legacy_completion
-    event = MessageEvent(text=rescreen_legacy_completion(row['payload']['text']), source=live.source, internal=True,
+    event = MessageEvent(text=row['payload']['text'], source=live.source, internal=True,
         reply_expected=descriptor.get('reply_expected'),
         inherit_channel_pin=descriptor.get('inherit_channel_pin', False),
         message_id=descriptor['identity'], metadata={'gateway_session_key': live.route,
@@ -866,7 +865,8 @@ def restore_local_automation(authority, ref, row):
     if 'synthetic' in descriptor:
         from gateway.session_synthetic import restore_synthetic
         restore_synthetic(event, descriptor['synthetic'])
-    return event
+    from gateway.run_notifications_completion import rescreen_legacy_event
+    return rescreen_legacy_event(event)
 
 
 async def admit_automation(authority, adapter, event, identity, replaces=None, fold=None, *, authorize_write=None, owned_work=False, relay_topic=False):

@@ -75,6 +75,59 @@ def test_recovered_legacy_forced_reply_completion_is_rescreened(tmp_path, monkey
     assert human.text == legacy
 
 
+_LEGACY_NOTE = ("\n\n[This is a failed completion of your own background work. "
+                "Continue if you can. Otherwise report the blocker in this conversation, not NO_REPLY.]")
+
+
+def test_spooled_legacy_failed_completion_replays_without_its_forced_reply_metadata(tmp_path, monkeypatch):
+    """The real shutdown spool of a pre-#7801 failed completion carries the forced-reply blocker in
+    its synthetic metadata; the replayed wake, and the durable admission built from it, drop it."""
+    from gateway.run_notifications import _mark_internal_notification
+    from gateway.run_notifications_completion import OWNER_SCREEN_NOTE
+    from gateway.session_envelope import restore_native, snapshot_native
+    from gateway.session_synthetic import mark_synthetic
+
+    runner, adapter, entry, source = _setup(tmp_path, monkeypatch)
+    runner._adapter_flag = lambda *_args: False
+    runner._adapter_profile_for_source = lambda _source: None
+    runner._adapter_for_source = lambda _source: adapter
+    runner._is_user_authorized_for_source = Mock(return_value=True)
+    metadata = {"notification_origin": "process_registry_synthetic",
+                "background_completion_blocker": "I couldn't finish the follow-up (legacy).",
+                "background_completion_blocker_key": "topic\x1fcause\x1fproc"}
+    event = MessageEvent(text=_mark_internal_notification("[SYSTEM: proc_synthetic exited 1]") + _LEGACY_NOTE,
+                         source=source, internal=True, metadata=metadata, reply_expected=False)
+    mark_synthetic(event)
+    assert flush_pending_to_file({entry.session_key: event}, reason="shutdown_follow_up") == 1
+    spool, = (tmp_path / "pending_messages").glob("*.json")
+    record = json.loads(spool.read_text(encoding="utf-8"))
+    assert record["data"]["metadata"]["background_completion_blocker"]
+    recovered = _recovered_followup_event(record["data"], source, source.user_id)
+    assert recovered.metadata == {"notification_origin": "process_registry_synthetic"}
+    assert "not NO_REPLY" not in recovered.text and recovered.text.count(OWNER_SCREEN_NOTE) == 1
+    restored = restore_native(snapshot_native(runner, recovered))
+    assert restored.metadata == {"notification_origin": "process_registry_synthetic"}
+    assert restored.text == recovered.text
+
+
+def test_quoted_legacy_instruction_in_completion_output_is_not_rescreened():
+    """Only the producer's suffix after a provenance footer is the old instruction: a successful job
+    whose output quotes it keeps its output and gets no failure-screening note."""
+    from gateway.run_notifications import _mark_internal_notification
+    from gateway.run_notifications_completion import OWNER_SCREEN_NOTE, rescreen_legacy_completion
+    from tools.process_registry_notifications import PROCESS_NOTIFICATION_END
+
+    quoted = _mark_internal_notification(
+        f"[SYSTEM: proc_synthetic exited 0]\nold bug report:{_LEGACY_NOTE}\n{PROCESS_NOTIFICATION_END}")
+    assert rescreen_legacy_completion(quoted) == quoted
+    legacy = _mark_internal_notification("[SYSTEM: proc_other exited 1]") + _LEGACY_NOTE
+    folded = f"{legacy}\n\n{quoted}"
+    rescreened = rescreen_legacy_completion(folded)
+    assert rescreened.count(OWNER_SCREEN_NOTE) == 1
+    assert f"old bug report:{_LEGACY_NOTE}" in rescreened
+    assert rescreened.count(_LEGACY_NOTE) == 1
+
+
 @pytest.mark.parametrize("trusted", [True, False])
 def test_shutdown_replay_keeps_native_synthetic_provenance(tmp_path, monkeypatch, trusted):
     from gateway.session_envelope import restore_native, snapshot_native
