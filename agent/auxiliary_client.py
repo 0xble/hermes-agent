@@ -130,7 +130,7 @@ def aux_probe_mode():
 
 from agent.credential_pool import load_pool
 from agent.credential_pool_model_cooldowns import pool_failure_reason
-from agent.auxiliary_wire import record_route_info
+from agent.auxiliary_wire import native_reasoning_config, record_route_info
 from agent.custom_entry_pool import entry_scoped_pool, pool_for_aux_provider
 from agent.message_metadata import data_use_requirement
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, get_model_context_length
@@ -1276,16 +1276,6 @@ class _CodexStreamGuard:
             _close_quietly(self._client, "owner-thread close after timeout failed")
 
 
-def _native_reasoning_config(kwargs: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """Native adapters also receive named custom profiles' Chat Completions projection."""
-    from hermes_constants import parse_reasoning_effort
-
-    extra = kwargs.get("extra_body")
-    if isinstance(extra, dict) and isinstance(extra.get("reasoning"), dict):
-        return extra["reasoning"]
-    return parse_reasoning_effort(kwargs.get("reasoning_effort"))
-
-
 class _CodexCompletionsAdapter:
     """Drop-in shim routing chat.completions.create() kwargs through Codex Responses streaming."""
 
@@ -1398,7 +1388,7 @@ class _CodexCompletionsAdapter:
             service_tier = extra_body.get("service_tier")
             if isinstance(service_tier, str) and service_tier.strip() and not is_xai:
                 resp_kwargs["service_tier"] = service_tier.strip()
-            reasoning_cfg = _native_reasoning_config(kwargs)
+            reasoning_cfg = native_reasoning_config(kwargs)
             if isinstance(reasoning_cfg, dict):
                 # Shared per-model vocabulary with the main transport ("max" only where the model publishes it; "minimal"/"ultra"
                 # clamp to a listed level; ``()`` = the model takes no ``reasoning`` field at all — gpt-4o/4.1 on api.openai.com,
@@ -1635,7 +1625,7 @@ class _AnthropicCompletionsAdapter:
         # extra_body.reasoning; build_anthropic_kwargs translates to ``thinking``.
         reasoning_cfg = kwargs.get("_reasoning_config")
         if reasoning_cfg is None:
-            reasoning_cfg = _native_reasoning_config(kwargs)
+            reasoning_cfg = native_reasoning_config(kwargs)
         # OpenAI tool_choice (str or dict) → Anthropic-style name/mode string.
         tool_choice = kwargs.get("tool_choice")
         if isinstance(tool_choice, dict):

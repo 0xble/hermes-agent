@@ -4,6 +4,15 @@ from openai import AsyncOpenAI, OpenAI
 
 from agent.proxy_request_class import apply_aux_request_class
 from agent.transports.chat_completions import ChatCompletionsTransport
+from hermes_constants import parse_reasoning_effort
+
+
+def native_reasoning_config(kwargs: dict) -> dict | None:
+    """Native adapters also receive named custom profiles' Chat Completions projection."""
+    extra = kwargs.get("extra_body")
+    if isinstance(extra, dict) and isinstance(extra.get("reasoning"), dict):
+        return extra["reasoning"]
+    return parse_reasoning_effort(kwargs.get("reasoning_effort"))
 
 
 def prepare_aux_request(client, kwargs: dict, *, provider: str, api_mode: str | None, task: str | None) -> dict:
