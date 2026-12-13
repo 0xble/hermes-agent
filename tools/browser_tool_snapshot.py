@@ -115,7 +115,7 @@ def _store_full_snapshot(snapshot_text: str) -> Optional[str]:
                 + f"\n\n[... stored copy truncated at {_bt.MAX_STORED_SNAPSHOT_CHARS:,} chars "
                 f"of {len(content):,} ...]"
             )
-        from tools.spill_safety import ensure_spill_dir, write_text_exclusive
+        from utils.spill_safety import ensure_spill_dir, write_text_exclusive
 
         cache_dir = get_hermes_dir("cache/web", "web_cache")
         ensure_spill_dir(cache_dir, private=False)

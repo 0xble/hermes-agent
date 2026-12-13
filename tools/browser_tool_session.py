@@ -283,7 +283,7 @@ def _create_local_session(task_id: str, allow_real_profile: bool = True) -> dict
 
 def _create_lightpanda_session(task_id: str) -> dict[str, Any]:
     """Spawn ``lightpanda serve`` for this session key (Browser Use mode)."""
-    from tools.browser_lightpanda import launch_lightpanda
+    from browser.lightpanda import launch_lightpanda
 
     info = _session_record("lp", None, {"local": True, "lightpanda": True})
     server, err = launch_lightpanda(info["session_name"], block_private_networks=not _cloud._is_local_backend())
@@ -298,7 +298,7 @@ def _local_backend_process_dead(session_info: dict[str, Any]) -> bool:
     """True for a Lightpanda session whose ``lightpanda serve`` is gone."""
     if not (session_info.get("features") or {}).get("lightpanda"):
         return False
-    from tools.browser_lightpanda import get_server
+    from browser.lightpanda import get_server
 
     server = get_server(session_info.get("session_name", ""))
     return server is None or not server.is_alive()
@@ -436,7 +436,7 @@ def _close_unpublished_session(task_id: str, session_info: dict[str, Any]) -> No
     """Close a session that was never put in ``_active_sessions``, by object: its backend ``close``
     and resources only, never a lookup by key (that entry, if any, is another caller's session)."""
     if (session_info.get("features") or {}).get("lightpanda"):  # no daemon to ``close``
-        from tools.browser_lightpanda import stop_lightpanda
+        from browser.lightpanda import stop_lightpanda
         stop_lightpanda(session_info.get("session_name", ""))
     else:
         preflight = _browser_command_preflight()
