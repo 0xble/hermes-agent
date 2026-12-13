@@ -137,11 +137,8 @@ def gate_browser_on_vision(
 ) -> tuple[List[str], List[str], Optional[list]]:
     """Keep browser work on vision-capable children: ``(toolsets, disabled, fallbacks)``.
 
-    Card and protected-date entry refuse screenshots, so a browser child that cannot see pixels
-    has no way to check the page and stalls. A model the catalog or config marks as not vision
-    capable (unknown stays allowed) either fails the spawn loudly when the browser was asked for
-    by name, or loses the inherited browser toolset. A child that keeps the browser also drops known
-    text-only fallback routes, since failover during construction or a turn would swap one in.
+    Require positive vision evidence on the primary and every fallback. Without it,
+    reject explicit requests and remove inherited browser access.
     """
     from agent.image_routing import _lookup_supports_vision, _supports_vision_override
     from agent.models_dev import get_model_capabilities
@@ -166,20 +163,19 @@ def gate_browser_on_vision(
     asked = bool(requested and "browser" in requested)
     if not (asked or _grants_browser_tools(child_toolsets, child_disabled)):
         return child_toolsets, child_disabled, fallbacks
-    if sees(provider, model, requested_provider) is False:
+    if sees(provider, model, requested_provider) is not True:
         if asked:
             raise ValueError(
-                f"Subagent model {model!r} cannot see images, and delegated browser work needs a vision-capable "
-                "model: card and protected-field entry refuse screenshots, so a text-only browser subagent stalls. "
+                f"Subagent model {model!r} has no confirmed vision support. Delegated browser work needs a vision-capable model. "
                 "Pick a vision-capable model for this task, or do the browser step in this session.")
-        logger.info("delegate_task: dropped the inherited browser toolset for text-only child model %s", model)
+        logger.info("delegate_task: dropped the inherited browser toolset for child model %s without confirmed vision", model)
         return ([t for t in child_toolsets if t != "browser"], list(dict.fromkeys([*child_disabled, "browser"])),
                 fallbacks)
     if not _grants_browser_tools(child_toolsets, child_disabled):
         return child_toolsets, child_disabled, fallbacks
     kept = [f for f in fallbacks or ()
-            if not isinstance(f, dict) or sees(str(f.get("provider") or ""), str(f.get("model") or ""),
-                                               str(f.get("provider") or "")) is not False]
+            if isinstance(f, dict) and sees(str(f.get("provider") or ""), str(f.get("model") or ""),
+                                               str(f.get("provider") or "")) is True]
     return child_toolsets, child_disabled, (kept or None) if fallbacks else fallbacks
 
 

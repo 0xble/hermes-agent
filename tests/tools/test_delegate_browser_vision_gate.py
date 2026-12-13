@@ -28,8 +28,14 @@ def test_vision_capable_child_keeps_the_browser():
     assert _gate(None, cfg=_cfg(m=True)) == (BROWSER, [], None)
 
 
-def test_unknown_capability_keeps_the_browser():
-    assert _gate(None, cfg=_cfg()) == (BROWSER, [], None)
+def test_unknown_capability_cannot_inherit_or_request_the_browser():
+    assert _gate(None, cfg=_cfg()) == (["terminal"], ["browser"], None)
+    with pytest.raises(ValueError, match="vision-capable"):
+        _gate(["browser"], cfg=_cfg())
+
+
+def test_unknown_fallback_cannot_receive_browser_tools():
+    assert _gate(None, fallbacks=[{"provider": "p", "model": "unknown"}], cfg=_cfg(m=True))[2] is None
 
 
 def test_text_only_child_loses_an_inherited_browser():
@@ -86,6 +92,7 @@ def test_main_flag_with_no_named_main_provider_does_not_cover_another_providers_
     from tools.delegate_tool_toolsets import gate_browser_on_vision
     cfg = {"model": {"default": "chat", "supports_vision": True},
            "providers": {"b": {"models": {"chat": {"supports_vision": False}}}}}
+    cfg["providers"]["c"] = {"models": {"chat": {"supports_vision": True}}}
     fallbacks = [{"provider": "b", "model": "chat"}]
     with patch("hermes_cli.config.load_config_readonly", return_value=cfg):
         _, disabled, _ = gate_browser_on_vision(list(BROWSER), [], None, None, provider="b", model="chat")
@@ -138,7 +145,7 @@ def test_text_only_fallback_routes_are_dropped_from_a_browser_child():
                  {"provider": "p", "model": "sighted"}]
     cfg = _cfg(m=True, blind=False, sighted=True)
     _, _, kept = _gate(None, fallbacks=fallbacks, cfg=cfg)
-    assert [f["model"] for f in kept] == ["unknown", "sighted"]
+    assert [f["model"] for f in kept] == ["sighted"]
     _, _, all_blind = _gate(None, fallbacks=[fallbacks[0]], cfg=cfg)
     assert all_blind is None
 
@@ -209,7 +216,8 @@ def test_generic_custom_fallback_is_checked_under_its_own_identity_not_the_live_
     from agent.image_routing import _runtime_main  # noqa: F401
     from tools.delegate_tool_toolsets import gate_browser_on_vision
     cfg = {"model": {"model": "other", "provider": "p"},
-           "providers": {"b": {"models": {"chat": {"supports_vision": True}}},
+           "providers": {"p": {"models": {"ok": {"supports_vision": True}}},
+                         "b": {"models": {"chat": {"supports_vision": True}}},
                          "custom": {"models": {"chat": {"supports_vision": False}}}}}
     runtime = {"provider": "custom", "model": "chat", "requested_provider": "custom:b"}
     with patch("hermes_cli.config.load_config_readonly", return_value=cfg), \

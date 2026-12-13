@@ -1167,11 +1167,10 @@ class TestChildCredentialPoolResolution(unittest.TestCase):
     def test_build_child_agent_strict_intersection_when_opted_out(self, mock_cfg):
         parent = _make_mock_parent()
         parent.enabled_toolsets = ["web", "browser", "mcp-MiniMax"]
+        parent.requested_provider = parent.provider
+        cfg = {"model": {"provider": parent.provider, "model": parent.model, "supports_vision": True}}
 
-        with patch("run_agent.AIAgent") as MockAgent:
-            mock_child = MagicMock()
-            MockAgent.return_value = mock_child
-
+        with patch("hermes_cli.config.load_config_readonly", return_value=cfg), patch("run_agent.AIAgent") as MockAgent:
             _build_child_agent(
                 task_index=0,
                 goal="Test narrowed toolsets",
