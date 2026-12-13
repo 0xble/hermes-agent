@@ -138,6 +138,8 @@ def cleanup_spillover_cache(max_age_hours: int | None = None) -> int:
     ``<persisted-output>`` promise outlives the archive's mtime exactly as long as the
     owning session does (#126351) — referenced archives leave with their session, via the
     unlink SessionDB delete/prune performs, not with the age sweep."""
+    from hermes_state_prune_budget import check_prune_budget
+
     age_hours = _spillover_retention_hours() if max_age_hours is None else max_age_hours
     cutoff = time.time() - (age_hours * 3600)
     expired = []
@@ -146,6 +148,7 @@ def cleanup_spillover_cache(max_age_hours: int | None = None) -> int:
     except OSError:
         return 0
     for f in entries:
+        check_prune_budget()
         try:
             if f.is_file() and f.stat().st_mtime < cutoff:
                 expired.append(f)
@@ -156,6 +159,7 @@ def cleanup_spillover_cache(max_age_hours: int | None = None) -> int:
     referenced = referenced_spillover_names(get_spillover_dir())
     removed = 0
     for f in expired:
+        check_prune_budget()
         if referenced is None or f.name in referenced:  # unknown set: fail closed, keep
             continue
         try:

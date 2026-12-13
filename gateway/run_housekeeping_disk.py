@@ -28,15 +28,22 @@ def housekeeping_media_caches() -> None:
     from tools.bot_relay import cleanup_bot_relay_artifacts
     from agent.provider_media import MEDIA_CACHE_MAX_AGE_HOURS
     from gateway.run import _housekeeping_chore
+    from hermes_state_prune_budget import PruneBudget, current_budget, prune_budget, prune_cancelled
 
+    # SQLite installs a shutdown progress handler only inside a budget. Preserve any caller deadline.
+    budget = current_budget() or PruneBudget()
     for cache_name, cleanup_fn in (
         ("Image", cleanup_image_cache), ("Document", cleanup_document_cache),
         ("Audio", cleanup_audio_cache), ("Video", cleanup_video_cache),
         ("Screenshot", cleanup_screenshot_cache), ("Spillover", cleanup_spillover_cache),
         ("Terminal temp", cleanup_terminal_temp_cache), ("Bot DM", cleanup_bot_dm_cache),
         ("Bot relay", cleanup_bot_relay_artifacts)):
+        if prune_cancelled():
+            return
+
         def _one(name=cache_name, fn=cleanup_fn):
-            removed = fn(max_age_hours=None if fn is cleanup_spillover_cache else MEDIA_CACHE_MAX_AGE_HOURS)
+            with prune_budget(budget):
+                removed = fn(max_age_hours=None if fn is cleanup_spillover_cache else MEDIA_CACHE_MAX_AGE_HOURS)
             if removed:
                 logger.info("%s cache cleanup: removed %d stale file(s)", name, removed)
         _housekeeping_chore(f"{cache_name} cache cleanup", _one)

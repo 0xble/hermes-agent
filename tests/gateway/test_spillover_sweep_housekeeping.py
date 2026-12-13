@@ -60,3 +60,51 @@ def test_gateway_drains_deliveries_during_retention_sweep(monkeypatch):
     gateway_run._start_gateway_housekeeping(_TickBudgetStopEvent(61, started), interval=0, adapters={})
 
     assert results == [(None, True)]
+
+
+def test_shutdown_interrupts_active_reference_scan(monkeypatch, tmp_path):
+    import os
+    import sqlite3
+
+    import tools.tool_result_storage as trs
+    from gateway import runtime_ownership
+    from gateway.run_housekeeping_disk import housekeeping_media_caches
+    from gateway.state_db_maintenance import StateDbMaintenancePass
+    from hermes_cli import sqlite_safe_read
+
+    stop = threading.Event()
+    rows = []
+    spill = tmp_path / "cache" / "spillover"
+    spill.mkdir(parents=True)
+    archive = spill / "expired.txt"
+    archive.write_text("keep until the reference check completes")
+    os.utime(archive, (0, 0))
+    (tmp_path / "state.db").touch()
+
+    def read_row(n):
+        rows.append(n)
+        stop.set()  # Signal shutdown inside SQLite, after the initial budget check.
+        return ""
+
+    def connect(*args, **kwargs):
+        conn = sqlite3.connect(":memory:")
+        conn.create_function("read_row", 1, read_row)
+        conn.execute("""CREATE VIEW messages AS
+            WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n < 10000)
+            SELECT read_row(n) AS content, NULL AS api_content FROM seq""")
+        return conn
+
+    chore = gateway_run._housekeeping_chore
+    monkeypatch.setattr(runtime_ownership, "process_ownership", runtime_ownership.ProfileOwnership())
+    monkeypatch.setattr(sqlite_safe_read, "connect_tracked", connect)
+    monkeypatch.setattr(trs, "get_spillover_dir", lambda: spill)
+    monkeypatch.setattr(trs, "_spillover_retention_hours", lambda: 24)
+    monkeypatch.setattr(gateway_run, "_housekeeping_chore",
+                        lambda label, fn: chore(label, fn) if label in {
+                            "Media cache cleanup", "Spillover cache cleanup"} else None)
+    worker = StateDbMaintenancePass("Media cache cleanup", housekeeping_media_caches, stop)
+    worker()
+    worker.join(timeout=5)
+    assert not worker.thread.is_alive()
+    assert 0 < len(rows) < 10000
+    assert archive.exists()
