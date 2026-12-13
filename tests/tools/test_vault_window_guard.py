@@ -1,5 +1,6 @@
 """Synthetic window inventory only. No real driver or vault."""
 import json
+from typing import Any, cast
 from contextlib import nullcontext
 
 import pytest
@@ -44,3 +45,38 @@ def check(monkeypatch, args, *, front):
     monkeypatch.setattr(tool, "_backend_for_call", lambda *_: nullcontext(backend))
     assert json.loads(tool.handle_computer_use(args))["code"] == "vault_window"
     assert not backend.calls
+
+class TestCaptureAfterExactTarget:
+    @pytest.mark.parametrize("owner", ["Qt6Application", "1Password"])
+    def test_followup_capture_reuses_exact_window_identity(self, owner):
+        from tools.computer_use.backend import ActionResult, CaptureResult
+        from tools.computer_use.tool import _maybe_follow_capture
+
+        class GenericWindowBackend:
+            def list_windows(self):
+                return [{"app_name": owner, **self._last_target}]
+
+            _last_app = "Qt6Application"
+            _last_target = {"pid": 7675, "window_id": 42}
+
+            def __init__(self):
+                self.capture_calls = []
+
+            def capture(self, mode="som", app=None, pid=None, window_id=None):
+                self.capture_calls.append({
+                    "mode": mode, "app": app, "pid": pid, "window_id": window_id,
+                })
+                return CaptureResult(
+                    mode=mode, width=0, height=0, png_b64=None,
+                    elements=[], app="Qt6Application", window_title="FreeCAD",
+                )
+
+        backend = GenericWindowBackend()
+        _maybe_follow_capture(cast(Any, backend), ActionResult(ok=True, action="click"), True)
+
+        if owner == "1Password":
+            assert not backend.capture_calls
+            return
+        assert backend.capture_calls == [{
+            "mode": "som", "app": None, "pid": 7675, "window_id": 42,
+        }]
