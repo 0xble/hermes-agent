@@ -76,9 +76,11 @@ def retire_stale_children(conn, epoch):
 
 
 def _retire_children(conn, rows):
+    from hermes_state_worker_compression import drop_staged
     for child, _session_id in rows:
         conn.execute("UPDATE worker_executions SET status='terminal' WHERE execution_id=?", (child,))
         _compact(conn, child)
+        drop_staged(conn, child)
         _end_child_row(conn, child)
 
 
@@ -99,6 +101,8 @@ def compact_terminal_receipts(conn, execution_id):
     retire_child_executions(conn, execution_id)
     _compact(conn, execution_id)
     conn.execute('DELETE FROM state_meta WHERE key=?', (DETACHED_RECORD_PREFIX + execution_id,))
+    from hermes_state_worker_compression import drop_staged
+    drop_staged(conn, execution_id)
     if CHILD_SEPARATOR in execution_id:
         # A child that finished itself (an early close: failed constructor, refused sibling) never
         # reaches _retire_children, which only selects live children: its row ends here.
