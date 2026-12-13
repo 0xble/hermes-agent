@@ -168,12 +168,17 @@ def _ensure_durable_owner(data, *, hand_off_slot_wake=False):
 
 
 def _slot_wake_matches(state, data, sid):
-    """The still-current wake can transfer ownership only to its exact goal instance."""
+    """The still-current wake can transfer ownership only to its exact goal instance.
+
+    A proven same-session merge may also carry superseded wakes (a replaced goal's, an older
+    evaluation's); those retire and the current member transfers once."""
     identities = _wake_identities(data)
     return (data.get("goal_continuation_only") is True and state is not None
-            and isinstance(identities, list) and all(
+            and isinstance(identities, list) and identities and all(
                 isinstance(row, dict) and row.get("goal_continuation_session_id") == sid
-                and row.get("goal_continuation_instance") == state.created_at for row in identities))
+                and (row.get("goal_continuation_instance") == state.created_at
+                     or _goal_wake_superseded(state, row)) for row in identities)
+            and _current_instance_wake(state, data))
 
 
 def _current_instance_wake(state, data):

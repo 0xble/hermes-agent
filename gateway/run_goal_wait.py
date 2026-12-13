@@ -74,12 +74,24 @@ def goal_wait_guard(authority, event):
     key = metadata.get('gateway_session_key')
     waiting_since = metadata.get('goal_waiting_since', 0)
     session_id, scope, same_db = _route_snapshot(authority, key)
+    # Every id the route's admissions can target: the compression root, the physical head and,
+    # for a local chat, its chat id (local automation and human input commit under it).
+    owners = {session_id, authority.logical_owner(session_id)}
+    if event.source.platform == Platform.LOCAL and event.source.chat_id:
+        owners.add(event.source.chat_id)
 
     def acknowledge(conn):
         from hermes_cli.goals import GoalState, _meta_key
         from hermes_cli.session_controls import (
             _definition_fingerprint, _wake_session_matches, compression_successor,
         )
+        marks = ','.join('?' * len(owners))
+        if conn.execute(f"SELECT 1 FROM session_admissions WHERE target_session_id IN ({marks}) "
+                        "AND status IN ('queued','started') "
+                        "AND principal_id NOT LIKE 'automation:%' LIMIT 1", tuple(owners)).fetchone():
+            # A human turn admitted after the watcher's busy probe preempts the wake. The wait
+            # stays; that turn's own post-turn judge decides what runs next.
+            raise RuntimeStoreError('admission_conflict', field='goal_human_turn')
         stamped = metadata.get('goal_continuation_session_id')
         if same_db:
             row = conn.execute('SELECT entry_json FROM gateway_routing WHERE scope=? AND session_key=?',

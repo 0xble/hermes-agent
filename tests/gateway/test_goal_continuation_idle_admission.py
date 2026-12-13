@@ -363,3 +363,78 @@ async def test_retained_spool_of_a_replaced_goal_does_not_wake_its_successor(par
     assert goals.load_goal(sid).waiting_since == 0, "the replaced goal's wake re-armed its successor"
     await runner._goal_wakeup_fire_one(sid)
     assert len(rows()) == 1
+
+
+@pytest.mark.asyncio
+async def test_authored_edit_during_refused_admission_keeps_the_continuation(parked, monkeypatch):
+    """A subgoal added while admission is in flight is not a newer decision; the wake still runs."""
+    runner, _adapter, authority, source, sid, key, manager, rows, _calls = parked
+    manager.stop_waiting()
+
+    async def edit_then_refuse(*_args, **_kwargs):
+        await asyncio.to_thread(lambda: goals.GoalManager(sid).add_subgoal("also cover the edge case"))
+        raise RuntimeStoreError("queue_full")
+
+    with monkeypatch.context() as refusal:
+        refusal.setattr(authority, "admit_automation", edit_then_refuse)
+        await _run_hook(runner, source, key)
+    state = goals.load_goal(sid)
+    assert "also cover the edge case" in state.subgoals
+    assert state.waiting_since > 0, "an authored edit dropped the judged continuation"
+    await runner._goal_wakeup_fire_one(sid)
+    assert len(rows()) == 1
+
+
+@pytest.mark.asyncio
+async def test_merged_slot_with_a_replaced_goal_wake_transfers_the_current_wake(parked):
+    from pathlib import Path
+    from gateway.run_pending_recovery import recover_pending_shutdown_flush
+    from gateway.shutdown_flush import flush_pending_to_file
+    from hermes_constants import get_hermes_home
+
+    runner, _adapter, _authority, source, sid, key, manager, rows, _calls = parked
+    manager.stop_waiting()
+    old = runner._synthetic_prompt_event(
+        source, manager.next_continuation_prompt(), reply_expected=False,
+        goal_continuation=True, goal_session_id=sid, goal_state=manager.state,
+    )
+    successor = goals.GoalManager(sid)
+    successor.set("a different goal")
+    successor.stop_waiting()
+    current = runner._synthetic_prompt_event(
+        source, successor.next_continuation_prompt(), reply_expected=False,
+        goal_continuation=True, goal_session_id=sid, goal_state=successor.state,
+    )
+    current._hermes_absorbed_events = [old]  # the slot merged the replaced goal's wake
+    before = runner.session_store.load_transcript(sid)
+    assert flush_pending_to_file({key: current}, reason="shutdown") == 1
+
+    recover_pending_shutdown_flush(runner, candidates=[])
+    assert runner.session_store.load_transcript(sid) == before
+    assert not list((Path(get_hermes_home()) / "pending_messages").glob("*.json"))
+    assert goals.load_goal(sid).waiting_since > 0, "mixed-instance slot retained with no owner"
+    await runner._goal_wakeup_fire_one(sid)
+    await runner._goal_wakeup_fire_one(sid)
+    assert len(rows()) == 1
+
+
+@pytest.mark.asyncio
+async def test_human_turn_admitted_after_the_busy_probe_preempts_the_wake(parked, monkeypatch):
+    from gateway import run_goal_wait
+    from hermes_state_runtime import admit_session_input
+
+    runner, _adapter, authority, _source, sid, _key, _manager, rows, _calls = parked
+    snapshot = run_goal_wait._route_snapshot
+
+    def human_arrives(*args, **kwargs):
+        # A person's message commits after the watcher's last busy check, before the wake writes.
+        if not any(r["principal_id"].startswith("messaging:") for r in rows()):
+            admit_session_input(authority.db, epoch=authority.epoch, principal_id="messaging:42",
+                                session_id=sid, request_id="human-race", payload={"text": "hi"})
+        return snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(run_goal_wait, "_route_snapshot", human_arrives)
+    waiting_since = goals.load_goal(sid).waiting_since
+    await runner._goal_wakeup_fire_one(sid)
+    assert [r["principal_id"] for r in rows()] == ["messaging:42"], "wake queued behind a live human turn"
+    assert goals.load_goal(sid).waiting_since == waiting_since

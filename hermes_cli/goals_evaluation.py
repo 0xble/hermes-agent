@@ -117,10 +117,14 @@ def hand_off_continuation_to_watcher(
     """
     from hermes_cli.goals import GoalState, _get_session_db, _meta_key
 
-    expected = manager.state.mutation_id if manager.state is not None else None
+    decided = manager.state
     store = db if db is not None else _get_session_db()
-    if not expected or store is None or not manager.session_id:
+    if decided is None or store is None or not manager.session_id:
         return False
+    # The deciding evaluation stamped (instance, last_turn_at). Only a newer evaluation, a
+    # replacement or a lifecycle change supersedes it; an authored edit (subgoal, revision) keeps
+    # it, and the watcher's prompt is built from the current definition at admission.
+    instance, evaluated_at = decided.created_at, decided.last_turn_at
     key = _meta_key(manager.session_id)
 
     def transaction(conn):
@@ -128,8 +132,8 @@ def hand_off_continuation_to_watcher(
             return None
         row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
         state = GoalState.from_json(row[0]) if row and row[0] else None
-        if (state is None or state.mutation_id != expected or state.status != "active"
-                or state.waiting_since or not is_current()):
+        if (state is None or state.created_at != instance or state.last_turn_at != evaluated_at
+                or state.status != "active" or state.waiting_since or not is_current()):
             return None
         state.waiting_since = state.waiting_until = time.time()
         state.waiting_reason = "Continue after adapter turn settled"

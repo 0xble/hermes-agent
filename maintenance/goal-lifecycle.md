@@ -56,11 +56,16 @@ clears the goal once with one short notice, before dispute pause or timed backof
   owns the wake only once its adapter FIFO accepted it. Shutdown recovery transfers a proven, still-current synthetic slot wake
   (including a restored native retry carrying its producer id) to
   the same watcher before deleting the spool, rather than appending an unexecuted
-  prompt to history. The handoff records the spool's identity on the goal, so a
-  spool whose unlink failed is never transferred twice, and a flushed failed-turn
+  prompt to history. A merged slot that also carries a replaced goal's wake retires
+  that member and transfers the current one. The handoff records the spool's identity
+  on the goal (the last 16), so a spool whose unlink failed is not transferred again
+  while its identity is retained, and a flushed failed-turn
   retry keeps its spent retry budget, so a second failure pauses. The watcher also
   admits authority-backed local (TUI/Desktop) chats, unless a classic CLI viewer
-  drives the goal. It defers to human turns and admits with a durable
+  drives the goal. It defers to human turns, including one admitted after its busy
+  probe (the admission transaction refuses while a human row is queued or started),
+  and an authored edit made during a refused admission keeps the decision, which only
+  a newer evaluation supersedes. It admits with a durable
   wait identity. Regression: `tests/gateway/test_goal_continuation_idle_admission.py`.
   Progress cleanup still runs when a newer generation sweeps stale callbacks.
   Native delivery applies the existing intentional-silence policy before sending
