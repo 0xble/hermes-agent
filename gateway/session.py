@@ -13,7 +13,7 @@ from pathlib import Path
 from persistence.core.io_guard import MemoryLock
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field, fields
-from typing import Dict, List, Optional, Any
+from typing import Dict, List, Literal, Optional, Any
 
 from hermes_loop_guard import LoopGuardedLock
 
@@ -1522,28 +1522,34 @@ class SessionStore(
         self, session_key: str, override: Optional[dict[str, Any]], *, scope: Optional[str] = None,
     ) -> None:
         """Persist (or clear, with ``None``) the /model override; non-secret keys only."""
-        from dataclasses import replace
-
         cleaned = sanitize_model_override(override)
         resolved_scope = scope if scope in ("session", "temporary", "once") else "session"
+        self._persist_override(session_key, "model_override", cleaned, resolved_scope)
 
-        def _prepare(entry):
-            if (entry.model_override == cleaned and
-                    (cleaned is None or entry.model_override_scope == resolved_scope)):
-                return "noop", None, None
-            if entry.incognito:
-                entry.model_override = cleaned
-                entry.model_override_scope = resolved_scope if cleaned else "session"
-                return "noop", None, None
-            return "write", replace(entry, model_override=cleaned,
-                                    model_override_scope=resolved_scope if cleaned else "session").to_dict(), None
+    def _persist_override(
+        self, session_key: str, field_name: Literal["model_override", "reasoning_override"],
+        cleaned: Optional[dict[str, Any]], scope: str,
+    ) -> None:
+        """Publish model and reasoning changes only after the matching row commits."""
+        from dataclasses import replace
+
+        scope_name = f"{field_name}_scope"
+        values = {field_name: cleaned, scope_name: scope if cleaned else "session"}
 
         def _publish(entry, _state):
-            entry.model_override = cleaned
-            entry.model_override_scope = resolved_scope if cleaned else "session"
+            for name, value in values.items():
+                setattr(entry, name, value)
             return True
 
-        # Published only after persistence, so a failed clear remains retryable.
+        def _prepare(entry):
+            if (getattr(entry, field_name) == cleaned and
+                    (cleaned is None or getattr(entry, scope_name) == scope)):
+                return "noop", None, None
+            if entry.incognito:
+                _publish(entry, None)
+                return "noop", None, None
+            return "write", replace(entry, **values).to_dict(), None
+
         self._persist_entry_candidate(session_key, _prepare, _publish)
 
     def set_session_yolo(self, session_key: str, enabled: bool) -> bool:
@@ -1573,15 +1579,7 @@ class SessionStore(
         """Persist (or clear, with ``None``) the session's /reasoning pick."""
         cleaned = sanitize_reasoning_override(override)
         resolved_scope = scope if scope in ("session", "temporary") else "session"
-
-        def _apply(entry: SessionEntry):
-            if entry.reasoning_override == cleaned and (cleaned is None or entry.reasoning_override_scope == resolved_scope):
-                return False
-            entry.reasoning_override = cleaned
-            entry.reasoning_override_scope = resolved_scope if cleaned else "session"
-
-        # Row save runs after the store lock is released: storage I/O under it is forbidden.
-        self._update_entry_metadata(session_key, _apply)
+        self._persist_override(session_key, "reasoning_override", cleaned, resolved_scope)
 
     def get_reasoning_override(self, session_key: str) -> Optional[dict[str, Any]]:
         """Return the persisted /reasoning pick for *session_key*, if any."""

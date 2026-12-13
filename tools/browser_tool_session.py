@@ -868,9 +868,9 @@ def _bot_desktop_attach_port(session_info: dict[str, Any]) -> Optional[int]:
     """DevTools port of a human-started Chromium on the Bot Desktop's shared profile, else ``None``."""
     if not _shares_bot_desktop_browser(session_info):
         return None
-    from bots.desktop import browser as _bd_browser  # health: allow PLC0415 -- upstream v1.0.0 keeps the Bot Desktop import lazy (same shape as the sibling lease/runtime imports); hoisting belongs to the tools/ import rework
-    return _bd_browser.running_instance_cdp_port(str(_bd_browser.profile_dir()),
-                                                 exclude_session=session_info["session_name"])
+    from browser import desktop_profile, launcher  # health: allow PLC0415 -- load the desktop launcher only for a shared Bot Desktop session
+    running = launcher.running_instance(str(desktop_profile.profile_dir()))
+    return running[0] if running else None
 
 
 def _dispatch_browser_command(

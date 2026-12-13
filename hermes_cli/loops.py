@@ -1478,12 +1478,14 @@ def _resume_output(mgr: LoopManager) -> str:
     return "No loop to resume." if state is None else f"▶ Loop resumed ({state.cadence_label()}): {state.prompt}"
 
 
+_STOP_WORDS = ("stop", "clear", "cancel", "off")
+
 # Control words -> handler returning the output text. Anything else is a new loop spec.
 _CONTROL_COMMANDS = {
     **dict.fromkeys(("", "status"), lambda mgr: mgr.status_line()),
     "pause": _pause_output,
     "resume": _resume_output,
-    **dict.fromkeys(("stop", "clear", "cancel", "off"),
+    **dict.fromkeys(_STOP_WORDS,
                     lambda mgr: "✓ Loop stopped." if mgr.clear() else "No active loop."),
     **dict.fromkeys(("help", "--help", "-h"), lambda mgr: LOOP_HELP),
 }
@@ -1496,7 +1498,7 @@ _HEARTBEAT_CONTROLS = {
                          if (state := hb.pause()) else "No loop set."),
     "resume": lambda hb: (ContextNotice(f"▶ Loop resumed (every {format_interval(state.interval_seconds)}): {state.prompt}")
                           if (state := hb.resume()) else "No loop to resume."),
-    **dict.fromkeys(("stop", "clear", "cancel", "off"),
+    **dict.fromkeys(_STOP_WORDS,
                     lambda hb: ContextNotice("✓ Loop stopped.") if hb.clear() else "No active loop."),
 }
 
@@ -1552,7 +1554,7 @@ def dispatch_loop_command(
         if heartbeat_result is not None:
             return heartbeat_result
         output = control(mgr)
-        if arg.lower() in {"", "status", "resume", "stop", "clear", "cancel"}:
+        if arg.lower() in {"", "status", "resume", *_STOP_WORDS}:
             if not mgr.state or mgr.state.status != "paused":
                 output = ContextNotice(output)
         return {"output": output, "created": False}

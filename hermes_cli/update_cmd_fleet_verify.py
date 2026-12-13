@@ -563,7 +563,7 @@ def _verify_fleet_after_update(restart, *, _pre_update_plan, _windows_gateway_re
         print_old_backend_notice(_pre_update_plan, restart)
         return
     fleet._clear_fleet_restart_pending_marker()
-    if update_complete:
+    if update_complete and not rollback:
         _migrate_gateways_after_update(update_id)
     print_old_backend_notice(_pre_update_plan, restart)
 

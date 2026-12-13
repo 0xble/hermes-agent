@@ -1193,14 +1193,18 @@ class TestDispatchLoopCommand:
         assert result["created"] is False
         assert "No loop set" in result["output"]
 
-    def test_pause_resume_stop(self, hermes_home):
+    @pytest.mark.parametrize("word", ["stop", "clear", "cancel", "off"])
+    def test_pause_resume_stop(self, hermes_home, word):
+        from agent.notice_style import ContextNotice
         from hermes_cli.loops import LoopManager, dispatch_loop_command
 
         mgr = LoopManager(session_id="d4")
         dispatch_loop_command(mgr, "5m poll")
         assert "paused" in dispatch_loop_command(mgr, "pause")["output"].lower()
         assert "resumed" in dispatch_loop_command(mgr, "resume")["output"].lower()
-        assert "stopped" in dispatch_loop_command(mgr, "stop")["output"].lower()
+        notice = dispatch_loop_command(mgr, word)["output"]
+        assert isinstance(notice, ContextNotice)
+        assert "stopped" in notice.lower()
         assert "No active loop" in dispatch_loop_command(mgr, "stop")["output"]
 
     def test_route_stored(self, hermes_home):

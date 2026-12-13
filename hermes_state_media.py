@@ -8,6 +8,8 @@ from hermes_state_prune_budget import check_prune_budget, prune_sql
 
 PREFIX = 'gateway.media.retired.v1.'
 SPILLOVER_PREFIX = 'gateway.spillover.retired.v1.'
+# The legacy collector handles spillover basenames only, never prune-original paths.
+SPILLOVER_SQL_FILTER = "(instr(content, 'spillover') > 0 OR instr(api_content, 'spillover') > 0)"
 
 
 def collect_retired_media_bounded(db):
@@ -48,7 +50,7 @@ def retire_spillover(conn, session_ids, *, message_ids=None):
     """Record the spillover archives the doomed sessions' messages point at, inside the delete
     transaction (the pointers vanish with the rows), as durable candidates (#126351)."""
     from hermes_state_common import _id_chunks, _placeholders
-    from tools.results import SPILLOVER_SQL_FILTER, spillover_names_in_text
+    from session_rules.media import spillover_names_in_text
     for chunk in _id_chunks(list(session_ids)):
         if message_ids is not None:
             # A bounded id page: unary + keeps the plan on the rowids, never a walk of a large

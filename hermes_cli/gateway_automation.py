@@ -255,8 +255,12 @@ class GatewayLoopManager(_Remote):
     del _Local
 
     def set(self, prompt, *, interval_seconds=None, times=0, until="", route=None, forever=False, later=False):
-        return self._rpc("set", prompt, interval_seconds=interval_seconds, times=times, until=until,
-                         forever=forever, later=later)
+        # Older gateways accept ordinary loops but reject the new flags, even when false.
+        flags = {key: True for key, enabled in (("forever", forever), ("later", later)) if enabled}
+        state = self._rpc("set", prompt, interval_seconds=interval_seconds, times=times, until=until, **flags)
+        if state is None:
+            raise ValueError("The gateway did not confirm the loop. Check /loop status before retrying.")
+        return state
 
     def pause(self, reason="user-paused"):
         return self._rpc("pause", reason=reason)

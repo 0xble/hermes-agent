@@ -165,3 +165,28 @@ def test_goal_draft_drafts_on_the_gateway(cli, monkeypatch):
     assert lines == ['Drafting completion contract…']
     assert result.output.startswith('⊙ Goal set (20-turn budget): ship the API') and result.kickoff
     assert mgr.state.goal == 'ship the API'
+
+
+def test_loop_flags_preserve_legacy_gateway_defaults(cli, monkeypatch):
+    from hermes_cli.gateway_client import GatewayClientError
+    from hermes_cli.loops import dispatch_loop_command
+
+    original = cli.conn.call
+    requests = []
+
+    def legacy(method, **params):
+        if params['kind'] == 'loop' and params['call'] == 'set':
+            options = params['kwargs']
+            requests.append(options)
+            if 'forever' in options or 'later' in options:
+                raise GatewayClientError("unsupported loop option")
+        return original(method, **params)
+
+    monkeypatch.setattr(cli.conn, 'call', legacy)
+    loop = cli.cli._get_loop_manager()
+    assert dispatch_loop_command(loop, '5m check')['created']
+    refused = dispatch_loop_command(loop, '5m --later --forever check')
+    assert not refused['created'] and 'gateway' in refused['output'].lower()
+    assert len(requests) == 2
+    assert requests[-1]['later'] and requests[-1]['forever']
+    assert loop.state.prompt == 'check'

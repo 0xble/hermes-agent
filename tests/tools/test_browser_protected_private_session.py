@@ -265,3 +265,18 @@ def test_failed_close_keeps_pixels_blocked_and_session_tracked(close_result, mon
         assert blocked_protected_date_pixels(task) is None
     finally:
         clear_vault_date_components(task)
+
+
+def test_shared_desktop_reuses_only_its_live_browser(tmp_path, monkeypatch):
+    from browser import desktop_profile, launcher
+    from tools import browser_tool_session as session
+
+    monkeypatch.setattr(session, "_shares_bot_desktop_browser", lambda info: info["shared"])
+    monkeypatch.setattr(desktop_profile, "profile_dir", lambda: tmp_path)
+    probe = Mock(side_effect=[(9222, "/devtools/browser/test", 123), None])
+    monkeypatch.setattr(launcher, "running_instance", probe)
+    assert session._bot_desktop_attach_port({"shared": False}) is None
+    probe.assert_not_called()
+    assert session._bot_desktop_attach_port({"shared": True}) == 9222
+    probe.assert_called_once_with(str(tmp_path))
+    assert session._bot_desktop_attach_port({"shared": True}) is None

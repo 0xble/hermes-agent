@@ -273,3 +273,31 @@ class TestPurgeStaleToolCallMarkers:
                 assert report["row_ids"] == []
             finally:
                 db.close()
+
+
+def test_legacy_projection_repairs_tool_markers_and_excludes_background_turns(tmp_path):
+    from hermes_state_messages import SessionMessagesMixin
+    from persistence.conversation.messages import CONTENT_JSON_PREFIX
+    from persistence.sqlite._holder import StoreHolder
+    from persistence.sqlite.conversation._store.messages import append_message
+    from persistence.sqlite.conversation._store.sessions import create_session
+
+    class LegacyReader(SessionMessagesMixin):
+        _CONTENT_JSON_PREFIX = CONTENT_JSON_PREFIX
+
+    holder = StoreHolder(tmp_path / "state.db")
+    try:
+        create_session(holder, session_id="s1", source="cli")
+        append_message(holder, "s1", role="user", content="Review the conversation above and update the skill library")
+        append_message(holder, "s1", role="assistant", content="internal")
+        append_message(holder, "s1", role="user", content="continue")
+        append_message(holder, "s1", role="assistant", content="[memory]",
+                       tool_calls=[{"id": "1", "function": {"name": "skill_manage", "arguments": "{}"}}])
+        with holder._read_ctx() as conn:
+            rows = conn.execute("SELECT * FROM messages WHERE session_id='s1' ORDER BY id").fetchall()
+        messages = LegacyReader()._rows_to_conversation(
+            rows, session_id="s1", include_ancestors=False, repair_alternation=False)
+        assert [item["content"] for item in messages] == ["continue", ""]
+        assert messages[-1]["tool_calls"][0]["id"] == "1"
+    finally:
+        holder.close()

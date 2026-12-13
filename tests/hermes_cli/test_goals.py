@@ -1718,3 +1718,28 @@ def test_judged_save_loses_to_a_goal_replaced_after_its_identity_read(hermes_hom
         mgr.evaluate_after_turn("finished the old work")
     stored = goals.load_goal(sid)
     assert (stored.goal, stored.status, stored.turns_used, mgr.superseded) == ("new objective", "active", 0, True)
+
+
+@pytest.mark.parametrize("kind", ["goal", "heartbeat"])
+@pytest.mark.parametrize("failure", ["child", "parent"])
+def test_compression_write_failure_keeps_only_the_parent_active(hermes_home, kind, failure):
+    from hermes_cli.goals import manager as goals
+    from hermes_cli.heartbeat import HeartbeatManager, migrate_heartbeat_to_session
+
+    if kind == "goal":
+        goals.save_goal("parent", goals.GoalState(goal="finish the report"))
+        migrate = goals.migrate_goal_to_session
+    else:
+        HeartbeatManager("parent").set("check progress", 600)
+        migrate = migrate_heartbeat_to_session
+    meta = goals._get_session_db().state_meta
+    before = meta.get(f"{kind}:parent")
+    assert before
+    # Exercise the real transaction, including rollback if the second write fails.
+    meta.transaction(lambda cursor: cursor.execute(
+        f"""CREATE TRIGGER reject_move BEFORE INSERT ON state_meta
+            WHEN NEW.key = '{kind}:{failure}'
+            BEGIN SELECT RAISE(ABORT, 'write refused'); END"""))
+    assert not migrate("parent", "child")
+    assert meta.get(f"{kind}:parent") == before
+    assert meta.get(f"{kind}:child") is None

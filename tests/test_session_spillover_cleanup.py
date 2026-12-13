@@ -223,3 +223,33 @@ def test_nonfinite_retention_falls_back_and_still_sweeps(_home):
 
     assert cleanup_spillover_cache() == 1  # .inf → 24h fallback → the 49h orphan goes
     assert not aged.exists()
+
+
+def test_legacy_spillover_retirement_respects_message_page_and_shared_references(_home):
+    from hermes_state_media import collect_retired_spillover, retire_spillover
+
+    db = open_persistence(profile_scope(home=_home))
+    try:
+        holder = raw_holder(db)
+        seed_session(db, "first", "cli")
+        seed_session(db, "other", "cli")
+        unique, shared, later = [_spill(_home, name) for name in ("one.txt", "shared.txt", "later.txt")]
+
+        def message(path):
+            return {"role": "tool", "content": _pointer(_home, path.name)}
+
+        page = seed_messages(db, "first", message(unique), message(shared))
+        seed_messages(db, "first", message(later))
+        seed_messages(db, "other", message(shared))
+
+        def delete_page(conn):
+            retire_spillover(conn, ["first"], message_ids=page)
+            conn.executemany("DELETE FROM messages WHERE id = ?", [(row,) for row in page])
+
+        holder._execute_write(delete_page)
+        assert unique.exists()
+        collect_retired_spillover(holder)
+        assert not unique.exists()
+        assert shared.exists() and later.exists()
+    finally:
+        db.close()

@@ -309,13 +309,27 @@ def migrate_heartbeat_to_session(old_session_id: str, new_session_id: str) -> bo
     if not old_session_id or not new_session_id or old_session_id == new_session_id:
         return False
     try:
-        state = load_heartbeat(old_session_id)
-        if state is None or load_heartbeat(new_session_id) is not None:
+        db = _get_session_db()
+        if db is None:
             return False
-        save_heartbeat(new_session_id, state)
-        state.status = "cleared"
-        save_heartbeat(old_session_id, state)
-        return True
+
+        def migrate(cursor):
+            parent, child = _META_PREFIX + old_session_id, _META_PREFIX + new_session_id
+            raw = cursor.get(parent)
+            if not raw:
+                return False
+            state = HeartbeatState.from_json(raw)
+            existing = cursor.get(child)
+            if state.status == "cleared" or (existing and HeartbeatState.from_json(existing).status != "cleared"):
+                return False
+            state.status = "cleared"
+            for key, value in ((child, raw), (parent, state.to_json())):
+                cursor.set(key, value)
+                if cursor.get(key) != value:
+                    raise RuntimeError("heartbeat transfer did not persist")
+            return True
+
+        return db.state_meta.transaction(migrate)
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("HeartbeatManager: migration failed: %s", exc)
         return False

@@ -9,18 +9,19 @@ from hermes_constants import get_hermes_home
 
 
 @pytest.mark.parametrize(
-    "update_complete,state,migration_warning",
+    "update_complete,state,migration_warning,rollback",
     [
-        (True, "current", None),
-        (True, "current", "Profiles default and example share a Telegram bot token."),
-        (False, "current", None),
-        (True, "stale", None),
-        (True, "down", None),
-        (True, None, None),
+        (True, "current", None, False),
+        (True, "current", None, True),
+        (True, "current", "Profiles default and example share a Telegram bot token.", False),
+        (False, "current", None, False),
+        (True, "stale", None, False),
+        (True, "down", None, False),
+        (True, None, None, False),
     ],
 )
 def test_fleet_completion_preserves_runtime_verdict_and_restart_obligation(
-    update_complete, state, migration_warning, monkeypatch,
+    update_complete, state, migration_warning, rollback, monkeypatch,
 ):
     refreshed, migrated = [], []
     snapshot = [{"profile": "default", "pid": 1234, "state": state}] if state else []
@@ -57,7 +58,7 @@ def test_fleet_completion_preserves_runtime_verdict_and_restart_obligation(
         # Contract C3: neither verdict fails the committed update any more (was SystemExit(1)).
         fleet_verify._verify_fleet_after_update(
             restart, _pre_update_plan=None, _windows_gateway_resume=None,
-            update_complete=update_complete,
+            update_complete=update_complete, rollback=rollback,
         )
 
     for pointer in ("latest-update.json", "latest.json"):
@@ -73,5 +74,5 @@ def test_fleet_completion_preserves_runtime_verdict_and_restart_obligation(
     # The two verdicts stay independent: only the fleet keeps the restart obligation armed.
     assert restart.incomplete is (state != "current")
     assert update_cmd_fleet._fleet_restart_obligation_armed() is (state != "current")
-    assert migrated == ([True] if healthy else [])
+    assert migrated == ([True] if healthy and not rollback else [])
     assert refreshed == [{"already_restarted_units": {"hermes-gateway"}}]

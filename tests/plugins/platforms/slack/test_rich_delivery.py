@@ -97,3 +97,19 @@ async def test_native_block_rejection_keeps_text_and_thread(adapter):
     assert fallback["text"] == first["text"]
     assert fallback["channel"] == first["channel"] == "D1"
     assert fallback["thread_ts"] == first["thread_ts"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("success", [True, False])
+async def test_batch_refused_links_count_confirmed_sends(adapter, monkeypatch, success):
+    import plugins.platforms.slack.adapter as _slack_mod
+
+    slack, client = adapter
+    images = [("https://example.test/image.png", "Preview")]
+    monkeypatch.setattr(_slack_mod, "collect_image_uploads", AsyncMock(return_value=([], [], images)))
+    send = AsyncMock(return_value=_slack_mod.SendResult(success=success))
+    monkeypatch.setattr(slack, "send", send)
+    result = await slack.send_multiple_images("C123", images)
+    assert result.success is success
+    send.assert_awaited_once_with("C123", "Preview\nhttps://example.test/image.png", metadata=None)
+    client.files_upload_v2.assert_not_called()

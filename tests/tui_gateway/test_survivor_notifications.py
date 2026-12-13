@@ -178,7 +178,7 @@ def test_refused_survivor_poller_is_bounded_without_blocking_other_events(tmp_pa
     monkeypatch.setattr(server, "_run_prompt_submit", submit)
     monkeypatch.setattr(server, "_emit", emit)
     monkeypatch.setattr(server, "_background_notifications_off", lambda _: False)
-    for name in ("_poll_bot_live_delivery_guarded", "_maybe_fire_tui_loop_tick",
+    for name in ("_maybe_fire_tui_loop_tick",
                  "_maybe_fire_tui_heartbeat_tick", "_maybe_resume_tui_parked_goal", "_notif_poll_kanban"):
         monkeypatch.setattr(server, name, lambda *args: None)
     monkeypatch.setattr("terminal_backends.process_registry.process_registry", registry)
@@ -217,7 +217,7 @@ def test_poller_path_acks_survivor_after_status_emission(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_emit", emit)
     monkeypatch.setattr(server, "_notif_claim_turn", lambda current: True)
     monkeypatch.setattr(server, "_notif_submit", lambda *args, **kwargs: None)
-    for name in ("_poll_bot_live_delivery_guarded", "_maybe_fire_tui_loop_tick",
+    for name in ("_maybe_fire_tui_loop_tick",
                  "_maybe_fire_tui_heartbeat_tick", "_maybe_resume_tui_parked_goal", "_notif_poll_kanban"):
         monkeypatch.setattr(server, name, lambda *args: None)
     monkeypatch.setattr("terminal_backends.process_registry.process_registry", registry)

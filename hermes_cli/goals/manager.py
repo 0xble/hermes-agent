@@ -579,15 +579,27 @@ def migrate_goal_to_session(old_session_id: str, new_session_id: str, *, reason:
     if not old_session_id or not new_session_id or old_session_id == new_session_id:
         return False
     try:
-        state = load_goal(old_session_id)
-        if state is None or state.status == "cleared":
+        db = _get_session_db()
+        if db is None:
             return False
-        # Don't clobber a goal already set on the child (e.g. a resumed lineage).
-        if load_goal(new_session_id) is not None:
+
+        def migrate(cursor):
+            if cursor.get(_meta_key(new_session_id)) is not None:
+                return False
+            state = load_goal(old_session_id, cursor=cursor, db=db)
+            if state is None or state.status == "cleared":
+                return False
+            # A skipped write must roll back the transfer just like a failed write.
+            for sid in (new_session_id, old_session_id):
+                if sid == old_session_id:
+                    state.status = "cleared"
+                save_goal(sid, state, cursor=cursor)
+                if cursor.get(_meta_key(sid)) != state.to_json():
+                    raise GoalPersistenceError("goal transfer did not persist")
+            return True
+
+        if not db.state_meta.transaction(migrate):
             return False
-        save_goal(new_session_id, state)
-        # Archive the parent's row so it isn't double-counted as active.
-        clear_goal(old_session_id)
         logger.debug("GoalManager: migrated goal %s -> %s (%s)", old_session_id, new_session_id, reason or "rotation")
         return True
     except Exception as exc:  # pragma: no cover - defensive
@@ -613,7 +625,7 @@ def _barrier_lift_note(state: Optional[GoalState]) -> str:
                     "is unknown. Check its output or artifacts and verify the real state before rerunning; "
                     "do not assume it succeeded.]")
         if outcome.get("running"):
-            return (f"{GOAL_WAIT_LIFTED_NOTE_OPEN}background process {sid} is still running after "
+            return (f"{GOAL_WAIT_LIFTED_NOTE_OPEN}background process {sid} is still running. "
                     "Check its progress before waiting again.]")
         if outcome.get("completion_reason") == "killed":
             status = ("stopped" if outcome.get("termination_source") in {"kill_all", "gateway_shutdown"}
@@ -626,7 +638,7 @@ def _barrier_lift_note(state: Optional[GoalState]) -> str:
                 "Read its output with the process tool before continuing.]")
     if state.waiting_on_pid:
         if _pid_alive(state.waiting_on_pid):
-            return (f"{GOAL_WAIT_LIFTED_NOTE_OPEN}pid {state.waiting_on_pid} is still running after "
+            return (f"{GOAL_WAIT_LIFTED_NOTE_OPEN}pid {state.waiting_on_pid} is still running. "
                     "Check its progress before waiting again.]")
         return f"{GOAL_WAIT_LIFTED_NOTE_OPEN}pid {state.waiting_on_pid} has exited. Verify its result before continuing.]"
     return ""
