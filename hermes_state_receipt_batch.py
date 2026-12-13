@@ -242,6 +242,11 @@ def _lead(db, queue: _Queue, leader: _Member) -> None:
     def write(conn):
         nonlocal callback_finished
         deferred[:] = _execute_members(conn, batch, hold[0])
+        if deferred:
+            # Requeue at the cut, not at handoff: a stalled COMMIT must not strand a receipt that
+            # never ran outside the queue where its follower can still time it out.
+            with queue.lock:
+                queue.pending[:0] = [m for m in deferred if m not in queue.pending]
         callback_finished = True
 
     # Keep the batch identity for retry/injection hooks, while preserving the
@@ -281,15 +286,13 @@ def _lead(db, queue: _Queue, leader: _Member) -> None:
                 member.error = RuntimeStoreError('storage_unavailable')
         raise
     finally:
-        _handoff(queue, batch, leader, deferred)
+        _handoff(queue, batch, leader)
 
 
-def _handoff(queue: _Queue, batch: list[_Member], leader: _Member, deferred: list[_Member]) -> None:
+def _handoff(queue: _Queue, batch: list[_Member], leader: _Member) -> None:
     with queue.lock:
         if leader in queue.pending:
             queue.pending.remove(leader)
-        # Members cut by the hold budget never ran. They go first so the next leader keeps order.
-        queue.pending[:0] = [m for m in deferred if m not in queue.pending]
         successor = queue.pending[0] if queue.pending else None
         if successor is None:
             queue.leading = False

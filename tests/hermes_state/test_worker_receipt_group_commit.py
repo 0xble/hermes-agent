@@ -586,3 +586,39 @@ def test_member_refused_at_admission_is_settled_not_deferred(monkeypatch):
     deferred = batching._execute_members(_Conn(), batch, time.monotonic() - 5.0)
     assert batch == [members[0], members[2]] and members[2].error is refused
     assert deferred == [members[1], members[3]]
+
+
+def test_deferred_receipt_times_out_while_commit_is_stalled(monkeypatch):
+    """A receipt the budget cut never ran. It must stay cancellable in the queue, so a COMMIT
+    that stalls past its deadline cannot leave its caller blocked until the stall ends."""
+    monkeypatch.setattr(batching, 'HOLD_BUDGET_S', 0.0)
+    monkeypatch.setattr(batching, '_run', lambda member, conn: None)
+    stall, cut = threading.Event(), threading.Event()
+
+    class _Db:
+        def _execute_write(self, write, *, prepare_admission, **kwargs):
+            prepare_admission()()
+            write(_Conn())
+            cut.set()
+            stall.wait(10)  # COMMIT and post-commit maintenance still running
+            return None
+
+    leader = batching._Member(lambda conn: None, (), 30.0, 'lead', lambda **kw: None)
+    followers = [batching._Member(lambda conn: None, (), 0.3, f'f{i}', lambda **kw: None) for i in range(2)]
+    queue = batching._Queue()
+    queue.pending = [leader, *followers]
+    queue.leading = leader.lead = True
+    lead = threading.Thread(target=batching._lead, args=(_Db(), queue, leader), daemon=True)
+    waiters = [threading.Thread(target=batching._follow, args=(queue, m), daemon=True) for m in followers]
+    try:
+        lead.start()
+        assert cut.wait(5)
+        for waiter in waiters:
+            waiter.start()
+        for waiter in waiters:
+            waiter.join(3)
+        assert not any(waiter.is_alive() for waiter in waiters)
+        assert all(isinstance(m.error, batching.WriterMutexTimeout) for m in followers)
+    finally:
+        stall.set()
+        lead.join(10)
