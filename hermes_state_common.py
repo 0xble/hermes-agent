@@ -119,6 +119,31 @@ def _sql_json_extract(expression: str, path: str) -> str:
     return f"json_extract({safe_json}, {_sql_literal(path)})"
 
 
+_REPLY_ANCHOR_SQL = _sql_json_extract("display_metadata", "$.reply_anchor")
+REPLY_ANCHOR_INDEX = "idx_messages_reply_anchor"
+# Keyed by the guarded JSON expression only, not by session or chat, so one seek sees every
+# qualifying row in the store and a duplicate anywhere still denies.
+REPLY_ANCHOR_DDL = (
+    f"CREATE INDEX IF NOT EXISTS {REPLY_ANCHOR_INDEX} ON messages({_REPLY_ANCHOR_SQL}) "
+    f"WHERE platform_message_id IS NOT NULL AND {_REPLY_ANCHOR_SQL} IS NOT NULL"
+)
+REPLY_ANCHOR_BUILD_HINT = (
+    "python -c 'from pathlib import Path; import sys; from hermes_state_schema import build_reply_anchor_index; "
+    "build_reply_anchor_index(Path(sys.argv[1]))' <absolute state.db path>"
+)
+# Candidate rows for gateway.reply_anchor.bind_reply_anchor. ``{visible}`` is the retirement filter on
+# ``session_id``; the session facts are per-row subqueries so the plan stays one index seek.
+REPLY_ANCHOR_ROWS_SQL = (
+    "SELECT id, session_id, message_uid, platform_message_id, display_metadata, _compressed_summary, "
+    "EXISTS (SELECT 1 FROM sessions WHERE sessions.id = messages.session_id) AS session_exists, "
+    "(SELECT source FROM sessions WHERE sessions.id = messages.session_id) AS session_source, "
+    "(SELECT chat_id FROM sessions WHERE sessions.id = messages.session_id) AS session_chat "
+    f"FROM messages INDEXED BY {REPLY_ANCHOR_INDEX} "
+    "WHERE {visible} AND active = 1 AND role = 'assistant' "
+    f"AND platform_message_id IS NOT NULL AND {_REPLY_ANCHOR_SQL} = ? LIMIT ?"
+)
+
+
 def _sql_ltrim_whitespace(expression: str) -> str:
     return f"LTRIM({expression}, {_SQL_WHITESPACE})"
 
