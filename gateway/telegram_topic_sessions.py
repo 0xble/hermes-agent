@@ -501,7 +501,14 @@ async def _deliver_brief(adapter, dest: SessionSource, brief: str, origin_line: 
     event = MessageEvent(text=session_brief, message_type=MessageType.TEXT, source=replace_source(dest, message_id=anchor),
                          message_id=anchor, internal=True, allow_gateway_control=False,
                          metadata={"notification_category": "result"})
-    await admit_internal_event(adapter, event)
+    try:
+        await admit_internal_event(adapter, event)
+    except Exception as exc:
+        logger.warning("Telegram opening shown but admission unconfirmed for topic %s", dest.thread_id, exc_info=True)
+        raise TopicRequestError(
+            f"Opening brief shown in topic {dest.thread_id}, but turn admission was not confirmed: {exc}. "
+            "Do not resend the opening or recreate the topic. Check the session before retrying work."
+        ) from exc
 
 
 def relay_address(runner, source: SessionSource, session_id: str) -> str:
@@ -575,9 +582,6 @@ async def create_topic_session(runner, source: SessionSource, spec: TopicSpec) -
         if store is not None:
             title = await asyncio.to_thread(_set_title_in_lineage, store, entry.session_id, name)
         await asyncio.to_thread(runner._record_telegram_topic_binding, dest, entry)
-        if icon_id:
-            await _record_icon(runner, dest, str(thread_id), str(icon.emoji), icon_id,
-                               owner="auto" if icon.fallback else "manual")
         settings = await _apply_session_settings(
             runner, dest, entry, model, effort,
             reasoning_reset=spec.reasoning.strip().lower() in {"default", "reset"},
@@ -591,12 +595,23 @@ async def create_topic_session(runner, source: SessionSource, spec: TopicSpec) -
         raise TopicRequestError(
             f"Topic {thread_id} was created, but setting it up failed: {exc}. "
             f"Finish it with action=edit thread_id={thread_id} {retry}.") from exc
+    # Save manual ownership before the first turn can auto-rename. Telegram already applied
+    # the icon, so a local write failure must not invite a second create or lose the brief.
+    if icon_id:
+        try:
+            await _record_icon(runner, dest, str(thread_id), str(icon.emoji), icon_id,
+                               owner="auto" if icon.fallback else "manual")
+        except Exception:
+            logger.warning("Telegram topic %s icon storage failed", thread_id, exc_info=True)
+            warnings.append("Telegram applied the icon, but local icon storage failed. Do not retry creation.")
     relay = relay_address(runner, source, entry.session_id)
     brief = spec.message.strip()
     if brief:
         try:
             origin_line = await _origin_line(runner, adapter, source)
             await _deliver_brief(adapter, dest, brief, origin_line, title=name)
+        except TopicRequestError as exc:
+            raise TopicRequestError(f"Session {relay}: {exc}") from exc
         except Exception as exc:
             logger.warning("Opening brief for topic %s was not delivered", thread_id, exc_info=True)
             raise TopicRequestError(

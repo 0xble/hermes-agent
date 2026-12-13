@@ -78,7 +78,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", lambda provider, **_: {
         "provider": provider, "api_key": "sk-x",
     })
-    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda _: None)
+    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda provider, target_model=None: None)
     # The profile home is the active scope: the runner and its session store resolve this state.db.
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     db = open_persistence(profile_scope(home=tmp_path))
@@ -229,6 +229,7 @@ async def test_create_binds_a_new_session_with_every_setting_and_starts_it(home)
     assert home.db.sessions.get_title(sid) == "Planning Room"
     assert home.db.sessions.get_title_source(sid).value == "user"
     assert home.db.routing.get_topic_icon_state(chat_id=CHAT, thread_id="4242").owner == "manual"
+    assert await home.db.aio.routing.recent_topic_icons(chat_id=CHAT) == ("💡",)
     # The brief is shown in the topic and admitted as the session's first turn, never as a command.
     expected_origin = "Split from [🧵 Calling Topic](https://t.me/hermes_test_bot/297206/297206)"
     assert cast(Any, TelegramAdapter).format_message(None, expected_origin) == expected_origin
@@ -350,6 +351,42 @@ async def test_create_without_an_available_icon_set_warns_and_reports_no_icon(ho
     assert home.db.routing.get_topic_icon_state(chat_id=CHAT, thread_id="4242") is None
     assert home.db.routing.get_topic_binding(chat_id=CHAT, thread_id="4242").session_id == result["session_id"]
     adapter.get_forum_topic_icon_options.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("icon", "failed_write"), [("💡", "record_topic_icon"), ("", "record_topic_icon_history")])
+async def test_icon_storage_failure_does_not_lose_or_repeat_the_opening(home, monkeypatch, icon, failed_write):
+    adapter = FakeTelegram()
+    runner = _runner(home, adapter)
+    original = getattr(type(home.db.routing), failed_write)
+    monkeypatch.setattr(type(home.db.routing), failed_write, MagicMock(side_effect=RuntimeError("write failed")))
+    result = await create_topic_session(runner, _source(), TopicSpec(
+        name="Brainstorm launch ideas", icon=icon, message="start here", model="gpt-test", reasoning="xhigh"))
+
+    assert result["brief_delivered"] and result["icon"] == "💡"
+    assert any("icon storage" in warning for warning in result["warnings"])
+    assert result["model_status"] == result["reasoning_status"] == "applied"
+    assert len(adapter.created) == len(adapter.sent) == len(adapter.admitted) == 1
+    assert adapter.sent[0]["metadata"]["thread_id"] == adapter.admitted[0].source.thread_id == "4242"
+    assert adapter.admitted[0].message_id == "m1"
+    assert adapter.admitted[0].text.endswith("start here")
+
+    # Repair only the icon on the existing topic, never replay its opening.
+    monkeypatch.setattr(type(home.db.routing), failed_write, original)
+    await edit_topic_session(runner, _source(), "4242", TopicSpec(icon="💡"))
+    assert len(adapter.created) == len(adapter.sent) == len(adapter.admitted) == 1
+    assert await home.db.aio.routing.recent_topic_icons(chat_id=CHAT) == ("💡",)
+
+
+@pytest.mark.asyncio
+async def test_visible_brief_without_admission_is_not_reported_as_unsent(home):
+    adapter = FakeTelegram()
+    adapter.handle_message = AsyncMock()  # no gateway acceptance
+    runner = _runner(home, adapter)
+    with pytest.raises(TopicRequestError, match="shown.*admission.*Do not resend"):
+        await create_topic_session(runner, _source(), TopicSpec(name="Room", message="start here"))
+    assert len(adapter.sent) == 1
+    adapter.handle_message.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -945,7 +982,7 @@ async def test_tool_creates_once_with_an_unsupported_icon(home, monkeypatch):
 
 
 def test_tool_reaches_only_telegram_sessions():
-    from toolsets import resolve_toolset
+    from tools.toolsets import resolve_toolset
     from tools.telegram_topic_tool import TELEGRAM_TOPIC_SCHEMA
 
     assert "telegram_topic" in resolve_toolset("hermes-telegram")
