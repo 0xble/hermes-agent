@@ -57,6 +57,24 @@ def test_recovered_internal_event_keeps_recovery_key_out_of_transport_identity(t
     assert _reply_anchor_for_event(recovered) is None
 
 
+def test_recovered_legacy_forced_reply_completion_is_rescreened(tmp_path, monkeypatch):
+    """A failed completion spooled by a pre-#7801 release replays with the owner screening note,
+    not the old instruction to report every failure; a human row with the same words is untouched."""
+    from gateway.run_notifications import INTERNAL_NOTIFICATION_FOOTER, _mark_internal_notification
+    from gateway.run_notifications_completion import OWNER_SCREEN_NOTE
+    _runner, _adapter, _entry, source = _setup(tmp_path, monkeypatch)
+    legacy = (_mark_internal_notification("[SYSTEM: Background process proc_synthetic exited 1]")
+              + "\n\n[This is a failed completion of your own background work. "
+              "Continue if you can. Otherwise report the blocker in this conversation, not NO_REPLY.]")
+    recovered = _recovered_followup_event({"text": legacy, "internal": True, "user_id": source.user_id},
+                                          source, source.user_id)
+    assert "not NO_REPLY" not in recovered.text
+    assert recovered.text.count(OWNER_SCREEN_NOTE) == 1
+    assert recovered.text.endswith(INTERNAL_NOTIFICATION_FOOTER)
+    human = _recovered_followup_event({"text": legacy, "user_id": source.user_id}, source, source.user_id)
+    assert human.text == legacy
+
+
 @pytest.mark.parametrize("trusted", [True, False])
 def test_shutdown_replay_keeps_native_synthetic_provenance(tmp_path, monkeypatch, trusted):
     from gateway.session_envelope import restore_native, snapshot_native

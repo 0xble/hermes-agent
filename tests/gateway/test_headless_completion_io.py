@@ -237,8 +237,14 @@ async def test_completion_spooled_with_a_legacy_forced_blocker_replays_without_i
     """A completion spooled by a release that forced a reply over the owner's silence still admits
     (it is not refused as unknown metadata), and the stale blocker does not ride the restored wake."""
     from gateway.response_filters import persisted_user_metadata_for_event
+    from gateway.run_notifications import _mark_internal_notification
+    from gateway.run_notifications_completion import OWNER_SCREEN_NOTE
     owner, ref = local_owner
     event = _event(owner, ref)
+    # Exactly what the pre-#7801 producer committed: the forced-reply note after the footer.
+    event.text = (_mark_internal_notification('[SYSTEM: Background process proc_synthetic exited 1]')
+                  + '\n\n[This is a failed completion of your own background work. '
+                  'Continue if you can. Otherwise report the blocker in this conversation, not NO_REPLY.]')
     event.metadata['background_completion_blocker'] = "I couldn't finish the follow-up (legacy)."
     event.metadata['background_completion_blocker_key'] = 'topic\x1fcause\x1fdeleg'
     _strict(monkeypatch)
@@ -250,3 +256,6 @@ async def test_completion_spooled_with_a_legacy_forced_blocker_replays_without_i
     restored = await asyncio.to_thread(automation.restore_local_automation, owner, ref, rows[0])
     assert not any(key.startswith('background_completion_blocker')
                    for key in {**restored.metadata, **persisted_user_metadata_for_event(restored)})
+    assert 'not NO_REPLY' not in restored.text and 'Continue if you can' not in restored.text
+    assert restored.text.count(OWNER_SCREEN_NOTE) == 1
+    assert restored.text.rstrip().endswith(']') and 'proc_synthetic exited 1' in restored.text

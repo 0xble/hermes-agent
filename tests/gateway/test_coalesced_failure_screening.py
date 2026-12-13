@@ -80,3 +80,21 @@ def test_coalesced_delegation_group_screening_note_follows_any_failed_member(
     text = adapter.handle_message.await_args.args[0].text
     assert "2 background subagent delegations" in text
     assert text.count(OWNER_SCREEN_NOTE) == int(failed_index is not None)
+
+
+@pytest.mark.parametrize("statuses,screened", [
+    (("waiting_to_resume", "completed"), False),
+    (("waiting_to_resume", "error"), True),
+])
+def test_delegated_child_waiting_on_automatic_resume_is_not_screened_as_failed(statuses, screened):
+    """A mixed unit's promised child reads waiting_to_resume (tools/async_delegation.completion_event):
+    Hermes resumes it itself, so it alone never tells the owner to screen a failure."""
+    from gateway.run_notifications_completion import OWNER_SCREEN_NOTE
+    from tests.gateway.test_owner_screened_background_failures import _wake
+    evt = {**_distinct_async_event("deleg_waiting"), "is_batch": True,
+           "results": [{"task_index": i, "status": s} for i, s in enumerate(statuses)]}
+    runner = _runner(SimpleNamespace(handle_message=AdmittingHandler()))
+    assert runner._completion_screened_as_failure(evt) is screened
+    harness = SimpleNamespace(runner=runner, event=SimpleNamespace(
+        source=SimpleNamespace(platform=SimpleNamespace(value="telegram"))))
+    assert _wake(harness, "[SYSTEM: delegated batch done]", evt).text.count(OWNER_SCREEN_NOTE) == int(screened)

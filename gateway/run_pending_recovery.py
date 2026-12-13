@@ -231,8 +231,12 @@ def _recovered_followup_event(data, source, author_id):
         is_bot=bool(data.get("source_is_bot", False)),
         role_authorized=bool(data.get("source_role_authorized", False)),
     )
+    text = data.get("text") or ""
+    if data.get("internal"):
+        from gateway.run_notifications_completion import rescreen_legacy_completion
+        text = rescreen_legacy_completion(text)
     event = MessageEvent(
-        text=data.get("text") or "", message_type=recovered_message_type(data), source=source,
+        text=text, message_type=recovered_message_type(data), source=source,
         user_id=data.get("user_id") or author_id,
         user_name=data.get("user_name") or source.user_name,
         message_id=message_id,

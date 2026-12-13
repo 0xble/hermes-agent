@@ -151,7 +151,7 @@ class GatewayNotificationsMixin:
         from gateway.run_notifications_completion import BATCH_FAILURE_KEY
         events = [primary_evt, *siblings]
         admission_evt = primary_evt
-        if any(self._completion_is_failure(e) for e in events):
+        if any(self._completion_screened_as_failure(e) for e in events):
             admission_evt = dict(admission_evt, **{BATCH_FAILURE_KEY: True})
         if getattr(self, 'session_authority', None) is not None:
             from gateway.session_automation import producer_identity

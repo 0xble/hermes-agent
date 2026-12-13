@@ -497,7 +497,8 @@ def automation_retry_metadata(descriptor):
 # fingerprint would make the same completion's retry a new identity); execute_admission re-stamps the
 # proof at execution from the target the pre-claim check validated, and the turn's resolver reads it.
 # background_completion_blocker(_key) are accepted and dropped: completions spooled by a release that
-# still forced a reply over the owner's silence must replay, not be refused (#7801).
+# still forced a reply over the owner's silence must replay, not be refused, and their text is
+# re-screened on restore (run_notifications_completion.rescreen_legacy_completion, #7801).
 _AUTOMATION_METADATA = frozenset({'gateway_session_key', 'gateway_session_id', 'automation_identities',
     'turn_author', 'notification_origin', 'original_trigger_message_id', 'notification_category',
     'display_kind', 'display_text', 'gateway_proven_session_id', 'gateway_completion_ids', 'heartbeat_tick',
@@ -846,7 +847,8 @@ def restore_local_automation(authority, ref, row):
     descriptor = row['payload']['local_automation_v1']
     from gateway.session_detached import route_entry
     entry = route_entry(authority, live.route)
-    event = MessageEvent(text=row['payload']['text'], source=live.source, internal=True,
+    from gateway.run_notifications_completion import rescreen_legacy_completion
+    event = MessageEvent(text=rescreen_legacy_completion(row['payload']['text']), source=live.source, internal=True,
         reply_expected=descriptor.get('reply_expected'),
         inherit_channel_pin=descriptor.get('inherit_channel_pin', False),
         message_id=descriptor['identity'], metadata={'gateway_session_key': live.route,

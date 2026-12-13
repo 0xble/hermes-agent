@@ -481,6 +481,8 @@ def restore_native(payload, runner=None):
         event._hermes_recovery_id = recovery_id
     if 'automation' in envelope:
         event.internal = True
+        from gateway.run_notifications_completion import rescreen_legacy_completion
+        event.text = rescreen_legacy_completion(event.text)
         if envelope['automation'].get('heartbeat'):
             event._heartbeat_session_id = envelope['automation']['heartbeat']
         event.metadata = {'gateway_session_key': envelope['route'],
