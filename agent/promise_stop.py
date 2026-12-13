@@ -27,19 +27,17 @@ _PROMISE_RE = re.compile(
 _PROMISE_SENTENCE_RE = re.compile(r"[^.!?\n]*(?:" + _PROMISE_RE.pattern + r")[^.!?\n]*[.!?]?[ \t]*", re.IGNORECASE)
 # Don't treat a promise quoted in a draft, block quote or code sample as the agent's own.
 _QUOTED_RE = re.compile(r'```[\s\S]*?(?:```|\Z)|`[^`\n]+`|(?m:^\s*>[^\n]*)|"[^"\n]+"|“[^”\n]+”')
-_WAKE_TOOLS = frozenset({
-    "cronjob", "cronjob_manage", "delegate_task", "terminal",
-    "goal_set", "loop_set", "kanban_create",
-})
-# Persisted goal/loop mutations that leave an active session wake behind.
+# Count only independent scheduling. A process, subscription or delegation
+# can confirm completion but cannot wake this conversation if it never ends.
+_WAKE_TOOLS = frozenset({"cronjob", "cronjob_manage", "goal_set", "loop_set"})
 _GOAL_LOOP_WAKE_ACTIONS = frozenset({"set", "revise", "replace", "resume", "wait"})
 PROMISE_STOP_FLAG = "_promise_stop_synthetic"
 PROMISE_STOP_BLOCKER = "I couldn't finish the check or arrange a follow-up in this turn."
 PROMISE_STOP_NUDGE = (
-    "[System: your reply was not sent. It promises an update without a follow-up that can deliver it. "
-    "Finish the work now, start background work with a completion notice, or create a one-shot cron job "
-    "that delivers the answer to this exact chat and thread. If you cannot do one of those, give the "
-    "available result or explain the blocker without promising a later update.]"
+    "[System: your reply was not sent. A completion notice cannot detect a stall. "
+    "Finish now or verify a scheduled check in this exact chat and thread. Reuse existing coverage. "
+    "If needed, create a silent one-shot check using the response timing rules. "
+    "Otherwise give the available result or explain the blocker without promising an update.]"
 )
 
 
@@ -102,46 +100,22 @@ def _cron_job_delivers_here(job_id: str) -> bool:
 
 
 def _is_handle(name: str, arguments: dict, result: dict) -> bool:
-    if name == "kanban_create":
-        # The card's completion returns here only when it is subscribed to this conversation.
-        task_id = result.get("task_id")
-        return result.get("ok") is True and isinstance(task_id, str) and bool(task_id) and result.get("subscribed") is True
-    if name in ("goal_set", "loop_set"):
-        action = str(result.get("action") or arguments.get("action") or "").strip().lower()
-        state = _object(result.get("state"))
-        return (
-            result.get("success") is True
-            and result.get("persisted") is True
-            and action in _GOAL_LOOP_WAKE_ACTIONS
-            and state.get("status", "active") == "active"
-            and (result.get("loop_status") or "active") == "active"
-        )
-    if name == "delegate_task":
-        # A partial batch can report an error and still have accepted units.
-        return (
-            result.get("mode") == "background"
-            and result.get("status") in ("dispatched", "queued", "partial")
-            and bool(result.get("delegation_id") or result.get("units"))
-        )
-    if name == "terminal":
-        session_id = result.get("session_id")
-        if not (result.get("notify_on_complete") is True and isinstance(session_id, str)
-                and session_id and not result.get("error")):
-            return False
-        try:
-            from tools.process_registry import process_registry
-            return not process_registry.is_completion_consumed(session_id)
-        except Exception:
-            logger.warning("Promise guard could not read process %s completion state", session_id, exc_info=True)
-            return False
-    if name not in ("cronjob", "cronjob_manage") or result.get("success") is not True or result.get("error"):
+    if result.get("success") is not True or result.get("error"):
         return False
-    action = str(arguments.get("action") or "").strip().lower()
-    if action in ("run", "run_now", "trigger"):
-        job = _object(result.get("job"))
-        return job.get("execution_mode") == "background" and bool(job.get("delegation_id"))
-    job_id = result.get("job_id")
-    return action == "create" and isinstance(job_id, str) and bool(job_id) and _cron_job_delivers_here(job_id)
+    action = str(arguments.get("action") or result.get("action") or "").strip().lower()
+    if name in ("goal_set", "loop_set"):
+        return (
+            not arguments.get("target")
+            and action in _GOAL_LOOP_WAKE_ACTIONS
+            and result.get("action", action) == action
+            and result.get("persisted") is True
+            and _object(result.get("state")).get("status") == "active"
+            and result.get("loop_status", "active") == "active"
+        )
+    if name not in ("cronjob", "cronjob_manage") or action not in ("create", "update", "resume"):
+        return False
+    job_id = result.get("job_id") if action == "create" else _object(result.get("job")).get("job_id")
+    return isinstance(job_id, str) and bool(job_id) and _cron_job_delivers_here(job_id)
 
 
 def _call_has_handle(call: dict, result: dict) -> bool:

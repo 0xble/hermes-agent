@@ -23,6 +23,7 @@ def test_background_payload_tells_parent_to_arm_a_check_in_for_a_waiting_user(co
         origin_owner_session_record=None, origin_session_history_delivery=False, overall_start=time.monotonic(),
     )
     note = _dispatched_payload(batch, [(batch, "call-id")])["note"]
-    assert "Nothing wakes you before the work ends" in note
-    assert "silent one-shot check about 15 min out" in note and "cron job" in note
+    assert "completion notice cannot detect a stall" in note
+    assert "silent one-shot check" in note and "this chat and thread" in note
+    assert "follow the response timing rules" in note
     assert "Do not tell the user a check-in time" in note and "give a check-in time" not in note

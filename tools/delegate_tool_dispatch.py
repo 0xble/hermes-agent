@@ -386,12 +386,11 @@ def _batch_progress_token(child_agents: list[Any]) -> tuple:
             parts.append(None)
     return tuple(parts), in_tool
 
-# A completion wake fires only when the work ends, so a user told "when it finishes" can wait an hour
-# in silence. The parent arms its own silent check and does not name a time to the user.
+# Completion and noncompletion need separate signals. Timing belongs to the response rules.
 _WAITING_USER_NOTE = (
-    "Nothing wakes you before the work ends, and that can take over an hour. If a user is waiting on this result, "
-    "schedule a silent one-shot check about 15 min out (cron job delivering to this chat and thread, in this turn), "
-    "doubling each time it finds the work still running. Do not tell the user a check-in time."
+    "A completion notice cannot detect a stall. If a user is waiting, verify independent coverage. "
+    "If missing, schedule a silent one-shot check for this chat and thread now and follow the response timing rules. "
+    "Do not tell the user a check-in time."
 )
 
 _BACKGROUND_NOTES = {

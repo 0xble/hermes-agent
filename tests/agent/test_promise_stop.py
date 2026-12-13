@@ -72,17 +72,12 @@ def test_io_dec3_unbacked_followup_promise_is_held_then_replaced(monkeypatch):
 
 
 @pytest.mark.parametrize("handle", [
-    ("delegate_task", {}, {"status": "dispatched", "mode": "background", "delegation_id": "d1"}),
-    ("delegate_task", {}, {"status": "queued", "mode": "background", "delegation_id": "d2"}),
-    ("delegate_task", {}, {"status": "partial", "mode": "background", "units": [{"delegation_id": "d3"}], "error": "capacity"}),
-    ("cronjob_manage", {"action": "run"}, {"success": True, "job": {"execution_mode": "background", "delegation_id": "d4"}}),
-    ("terminal", {}, {"session_id": "p1", "notify_on_complete": True}),
-    ("kanban_create", {"title": "check"}, {"ok": True, "task_id": "t_1", "status": "running", "subscribed": True}),
+    ("loop_set", {"action": "replace"}, {"success": True, "action": "replace", "persisted": True, "state": {"status": "active"}}),
     ("loop_set", {"action": "set"}, {"success": True, "action": "set", "persisted": True, "state": {"status": "active"}}),
     ("goal_set", {"action": "set"}, {"success": True, "action": "set", "persisted": True, "state": {"status": "active"}}),
     ("goal_set", {"action": "wait"}, {"success": True, "action": "wait", "persisted": True, "state": {"status": "active"}}),
 ])
-def test_io_dec3_promise_backed_by_a_same_turn_handle_passes(handle):
+def test_io_dec3_promise_backed_by_a_same_turn_scheduled_wake_passes(handle):
     messages = _turn(handle)
     # Stop-gate rows aren't new human turns. A real user turn ends the handle window.
     messages.append({"role": "user", "_late_lsp_note": True, "content": "Check your edits."})
@@ -96,6 +91,8 @@ def test_io_dec3_promise_backed_by_a_same_turn_handle_passes(handle):
     ("kanban_create", {}, {"ok": False, "error": "unknown assignee"}),
     ("loop_set", {"action": "status"}, {"success": True, "action": "status", "state": {"status": "active"}}),
     ("loop_set", {"action": "set"}, {"success": True, "action": "set", "persisted": False}),
+    ("loop_set", {"action": "set"}, {"success": True, "persisted": True}),
+    ("goal_set", {"action": "resume", "target": "hermes:default/other"}, {"success": True, "persisted": True, "state": {"status": "active"}}),
     ("goal_set", {"action": "complete"}, {"success": True, "action": "complete", "persisted": True, "state": {"status": "done"}}),
     ("goal_set", {"action": "set"}, {"success": True, "action": "set", "persisted": True, "state": {"status": "paused"}}),
 ])
@@ -152,6 +149,36 @@ def test_deferred_cron_requires_a_one_shot_readback_in_this_thread(monkeypatch, 
     readback.assert_called_once_with("j1")
 
 
+@pytest.mark.parametrize("callback", [
+    ("delegate_task", {}, {"status": "dispatched", "mode": "background", "delegation_id": "d1"}),
+    ("delegate_task", {}, {"status": "queued", "mode": "background", "delegation_id": "d2"}),
+    ("delegate_task", {}, {"status": "partial", "mode": "background", "units": [{"delegation_id": "d3"}], "error": "capacity"}),
+    ("cronjob_manage", {"action": "run"}, {"success": True, "job": {"execution_mode": "background", "delegation_id": "d4"}}),
+    ("terminal", {}, {"session_id": "p1", "notify_on_complete": True}),
+    ("kanban_create", {"title": "check"}, {"ok": True, "task_id": "t_1", "status": "running", "subscribed": True}),
+])
+def test_completion_alone_cannot_find_a_stall(callback, monkeypatch):
+    from agent import promise_stop
+    monkeypatch.setattr(promise_stop, "_cron_job_delivers_here", lambda job: job == "here")
+    check = ("cronjob_manage", {"action": "create"}, {"success": True, "job_id": "here"})
+    elsewhere = ("cronjob_manage", {"action": "create"}, {"success": True, "job_id": "other"})
+    for rounds in [(callback,), (callback, elsewhere), (elsewhere, callback)]:
+        assert _gate(_agent(), _turn(*rounds), IO_DEC3_PROMISE).continue_turn
+    for rounds in [(check, callback), (callback, check)]:
+        assert not _gate(_agent(), _turn(*rounds), IO_DEC3_PROMISE).continue_turn
+
+
+@pytest.mark.parametrize("action", ["resume", "update"])
+def test_reused_cron_uses_persisted_destination_not_requested_name(monkeypatch, action):
+    from agent import promise_stop
+    readback = MagicMock(return_value=True)
+    monkeypatch.setattr(promise_stop, "_cron_job_delivers_here", readback)
+    handle = ("cronjob_manage", {"action": action, "job_id": "name"},
+              {"success": True, "job": {"job_id": "resolved"}})
+    assert not _gate(_agent(), _turn(handle), IO_DEC3_PROMISE).continue_turn
+    readback.assert_called_once_with("resolved")
+
+
 def test_failed_or_unrelated_tool_result_is_not_a_handle():
     failed = ("tool_call", {"name": "cronjob_manage", "arguments": {"action": "create"}}, {"error": "denied"})
     unrelated = ("terminal", {}, {"session_id": "p1", "output": '{"notify_on_complete":true}'})
@@ -159,7 +186,7 @@ def test_failed_or_unrelated_tool_result_is_not_a_handle():
 
 
 def test_anchored_turn_ignores_an_earlier_turn_handle_behind_scaffolding_text():
-    messages = _turn(("delegate_task", {}, {"status": "dispatched", "mode": "background", "delegation_id": "d1"}))
+    messages = _turn(("loop_set", {"action": "set"}, {"success": True, "persisted": True, "state": {"status": "active"}}))
     messages.append({"role": "user", "content": "[IMPORTANT: Background process proc_x finished. Any update?]"})
     agent = _agent()
     agent._persist_user_message_idx = len(messages) - 1
@@ -167,7 +194,7 @@ def test_anchored_turn_ignores_an_earlier_turn_handle_behind_scaffolding_text():
 
 
 def test_compression_reanchor_past_the_user_row_keeps_this_turns_handle():
-    messages = _turn(("delegate_task", {}, {"status": "dispatched", "mode": "background", "delegation_id": "d1"}))
+    messages = _turn(("loop_set", {"action": "set"}, {"success": True, "persisted": True, "state": {"status": "active"}}))
     agent = _agent()
     # Mid-turn compression adopts a durable parent and re-anchors at the tail, not at a user row.
     agent._persist_user_message_idx = len(messages) - 1
