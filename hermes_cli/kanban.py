@@ -334,11 +334,6 @@ def _cmd_assignees(args: argparse.Namespace) -> int:
     return 0
 
 
-def _auto_subscribe_creator(conn, task_id: str) -> bool:
-    from tools.kanban_tools import _maybe_auto_subscribe
-    return _maybe_auto_subscribe(conn, task_id)
-
-
 def _cmd_create(args: argparse.Namespace) -> int:
     from agent.delegation_context import is_dispatcher_owned_worker_context
     from gateway.session_context import get_session_env
@@ -381,9 +376,13 @@ def _cmd_create(args: argparse.Namespace) -> int:
         mapping = required_mapping(getattr(args, "mapping", None), load_config_readonly() or {})
     except MappingError as exc:
         return _err(f"kanban: --mapping: {exc}", 2)
+    from tools.kanban_tools import _create_subscribed
     with kbc.connect_closing() as conn:
-        task_id = kb.create_task(
-            conn, title=args.title, body=body, assignee=args.assignee,
+        # Same rule as the kanban_create tool: a card made from a topic's terminal reports back to
+        # that topic. Without it the completion never reaches the person waiting on the result.
+        # A worker-created card inherits its creator's subscriptions instead.
+        task_id, subscribed = _create_subscribed(
+            kb, conn, subscribe=not creator_task_id, title=args.title, body=body, assignee=args.assignee,
             created_by=args.created_by or _profile_author(),
             workspace_kind=ws_kind, workspace_path=ws_path, branch_name=branch_name,
             project_id=getattr(args, "project", None), tenant=args.tenant, priority=args.priority,
@@ -409,10 +408,6 @@ def _cmd_create(args: argparse.Namespace) -> int:
             creator_task_id=creator_task_id,
         )
         task = kb.get_task(conn, task_id)
-        # Same rule as the kanban_create tool: a card made from a topic's terminal reports back to
-        # that topic. Without it the completion never reaches the person waiting on the result.
-        # A worker-created card inherits its creator's subscriptions instead.
-        subscribed = False if creator_task_id else _auto_subscribe_creator(conn, task_id)
     if getattr(args, "json", False):
         _print_json({**_task_to_dict(task), "subscribed": subscribed})
     else:
