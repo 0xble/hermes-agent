@@ -27,7 +27,7 @@ import time
 import threading
 import atexit
 from dataclasses import dataclass
-from typing import Optional, Any, Callable
+from typing import Optional, Any
 
 from gateway.session_context import bound_turn_origin
 

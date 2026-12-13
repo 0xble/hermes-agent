@@ -86,8 +86,7 @@ invariants. Rollback reverts its source/test changes without state migration.
 
 ## Verification and retirement
 
-Run through the existing semaphore queue:
-`semaphore --label io-probe-redesign -- scripts/run_tests.sh tests/scripts/test_probe_provider.py`.
+Run `scripts/run_tests.sh tests/scripts/test_probe_provider.py`.
 The HTTP stub observes actual child argv and Authorization headers, reflects
 opaque/vendor-shaped tokens in status reasons and bodies, and checks stdout,
 stderr and DEBUG logs with redaction disabled. Every accepted test fixture is
