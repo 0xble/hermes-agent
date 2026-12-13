@@ -1078,11 +1078,9 @@ class GoalState:
     # True for a timed wait an agent or user chose (``goal_set wait``). A typed message does not
     # lift it; the automatic backoff and gap waits leave it False and still yield to input.
     waiting_explicit: bool = False
-    # A shutdown-flushed continuation retry handed to the idle watcher has already spent its one
-    # failed-turn retry; the watcher's wake carries this count so a second failure pauses.
+    # Failed-turn retries already spent by a shutdown-flushed wake handed to the idle watcher.
     waiting_retry_count: int = 0
-    # Spool identities (recovery_id/message_id) of shutdown-flushed wakes already transferred to
-    # the watcher, newest last and capped: a spool whose unlink failed is fenced on its next read.
+    # Spool ids already handed to the watcher (capped): fences a spool whose unlink failed.
     handed_off_wakes: list[str] = field(default_factory=list)
     contract: GoalContract = field(default_factory=GoalContract)
     # /goal gate add <cmd>: ALL must pass before the judge may declare done.
@@ -1113,14 +1111,16 @@ class GoalState:
     @classmethod
     def from_json(cls, raw: str) -> GoalState:
         data = json.loads(raw)
-        raw_subgoals = data.get("subgoals") or []
+        raw_subgoals, wakes = data.get("subgoals") or [], data.get("handed_off_wakes")
         ints = {k: int(data.get(k) or 0) for k in (
             "turns_used", "consecutive_parse_failures", "consecutive_transport_failures",
             "waiting_on_delegations", "waiting_seconds", "consecutive_no_progress", "backoff_level",
-            "consecutive_continuation_failures")}
+            "consecutive_continuation_failures", "waiting_retry_count")}
         floats = {k: float(data.get(k) or 0.0) for k in (
             "created_at", "last_turn_at", "waiting_until", "waiting_since",
             "last_automatic_continuation_at")}
+        def opt_str(key: str) -> Optional[str]: return str(data[key]) if data.get(key) else None
+        def opt_bool(key: str) -> Optional[bool]: return None if data.get(key) is None else bool(data[key])
         return cls(
             goal=data.get("goal", ""),
             mutation_id=str(data.get("mutation_id") or ""),
@@ -1132,15 +1132,9 @@ class GoalState:
             paused_by=str(data.get("paused_by") or ""),
             subgoals=contract_items("subgoals", raw_subgoals),
             waiting_on_pid=(int(data["waiting_on_pid"]) if data.get("waiting_on_pid") else None),
-            waiting_on_pid_live_at_park=(
-                bool(data["waiting_on_pid_live_at_park"])
-                if data.get("waiting_on_pid_live_at_park") is not None else None
-            ),
-            waiting_on_session=(str(data["waiting_on_session"]) if data.get("waiting_on_session") else None),
-            waiting_on_session_live_at_park=(
-                bool(data["waiting_on_session_live_at_park"])
-                if data.get("waiting_on_session_live_at_park") is not None else None
-            ),
+            waiting_on_pid_live_at_park=opt_bool("waiting_on_pid_live_at_park"),
+            waiting_on_session=opt_str("waiting_on_session"),
+            waiting_on_session_live_at_park=opt_bool("waiting_on_session_live_at_park"),
             pending_peers=parse_pending_peers(data.get("pending_peers", [])),
             waiting_on_user_message=bool(data.get("waiting_on_user_message")),
             waiting_explicit=bool(data.get("waiting_explicit")),
@@ -1152,14 +1146,10 @@ class GoalState:
             ],
             revisions=[r for r in (data.get("revisions") or []) if isinstance(r, dict)]
             if isinstance(data.get("revisions"), list) else [],
-            handed_off_wakes=[str(w) for w in (data.get("handed_off_wakes") or []) if isinstance(w, str)]
-            if isinstance(data.get("handed_off_wakes"), list) else [],
-            waiting_retry_count=int(data.get("waiting_retry_count") or 0),
-            last_wait_notice_key=(str(data["last_wait_notice_key"]) if data.get("last_wait_notice_key") else None),
-            last_continuation_notice_key=(str(data["last_continuation_notice_key"])
-                                         if data.get("last_continuation_notice_key") else None),
-            last_progress_fingerprint=(str(data["last_progress_fingerprint"])
-                                       if data.get("last_progress_fingerprint") else None),
+            handed_off_wakes=[w for w in wakes if isinstance(w, str)] if isinstance(wakes, list) else [],
+            last_wait_notice_key=opt_str("last_wait_notice_key"),
+            last_continuation_notice_key=opt_str("last_continuation_notice_key"),
+            last_progress_fingerprint=opt_str("last_progress_fingerprint"),
             **ints, **floats,
         )
 
