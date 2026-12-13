@@ -31,6 +31,35 @@ from agent.turn_context_compaction import (
 
 logger = logging.getLogger("agent.conversation_loop")
 
+# A request under this share of the model window is sent as-is when a prepared summary is
+# the compaction route: the reply must not wait on a summariser that can take minutes.
+PREFLIGHT_DEFER_FIT_RATIO = 0.6
+
+
+def _defer_compaction_off_reply_path(
+    agent: Any, compressor: Any, request_pressure_tokens: int, *, provider_overflow_preflight: bool,
+    hard_window_preflight: bool,
+) -> bool:
+    """True when this turn's reply can go out uncompacted and the next compaction is prepared in the background.
+
+    Needs ``compression.prepare_ahead`` (the turn-end pass writes the summary after the reply) in a
+    session that outlives the turn, a request that still fits the window with room to spare, and no
+    finished summary waiting (that one splices at once). A summary that stays unavailable keeps the
+    request growing until it passes the fit ratio, and the compaction then runs inline as before.
+    """
+    prepared = getattr(compressor, "prepared_compaction", None)
+    if prepared is None or provider_overflow_preflight or hard_window_preflight:
+        return False
+    context_length = int(getattr(compressor, "context_length", 0) or 0)
+    if context_length <= 0 or request_pressure_tokens >= context_length * PREFLIGHT_DEFER_FIT_RATIO:
+        return False
+    from agent.prepared_compaction import _blocked_for_platform
+
+    if prepared._needs_provider_context or _blocked_for_platform(agent, "turn-end"):
+        return False
+    with prepared._lock:
+        return prepared._entry is None
+
 
 @dataclass
 class PreflightGateVerdict:
@@ -124,6 +153,17 @@ def run_preflight_compression(
             _apply_grown_window(agent, compressor, _grown_window)
             v.api_call_count = _refund_api_call(agent, v.api_call_count)
             return _done("continue")
+        if _defer_compaction_off_reply_path(
+            agent, compressor, request_pressure_tokens,
+            provider_overflow_preflight=provider_overflow_preflight,
+            hard_window_preflight=hard_window_preflight,
+        ):
+            logger.debug(
+                "Pre-API compression deferred off the reply path: ~%s request tokens fit the window "
+                "(context=%s); the prepared summary is written after the reply",
+                f"{request_pressure_tokens:,}", f"{int(getattr(compressor, 'context_length', 0) or 0):,}",
+            )
+            return _done("fallthrough")
         if moa_prepared_request is not None:
             v.pending_moa_prepared_request = moa_prepared_request
         v.compression_attempts += 1
