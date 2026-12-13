@@ -17,33 +17,37 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
+def housekeeping_spillover_cache() -> None:
+    """Only the transcript scan belongs in the cancellable maintenance worker."""
+    from hermes_state_prune_budget import PruneBudget, current_budget, prune_budget
+    from tools.tool_result_storage import cleanup_spillover_cache
+
+    # Enable SQLite's shutdown progress handler without shortening session retention.
+    with prune_budget(current_budget() or PruneBudget()):
+        removed = cleanup_spillover_cache(max_age_hours=None)
+    if removed:
+        logger.info("Spillover cache cleanup: removed %d stale file(s)", removed)
+
+
 def housekeeping_media_caches() -> None:
-    """Hourly media-cache prune (24h max age); spillover (None) keeps the session retention window."""
+    """Hourly media-cache prune (24h max age)."""
     from gateway.platforms.base import (
         cleanup_audio_cache, cleanup_document_cache, cleanup_image_cache, cleanup_screenshot_cache,
         cleanup_video_cache)
-    from tools.tool_result_storage import cleanup_spillover_cache
     from tools.environments.local import cleanup_terminal_temp_cache
     from tools.bot_mode_dm import cleanup_bot_dm_cache
     from tools.bot_relay import cleanup_bot_relay_artifacts
     from agent.provider_media import MEDIA_CACHE_MAX_AGE_HOURS
     from gateway.run import _housekeeping_chore
-    from hermes_state_prune_budget import PruneBudget, current_budget, prune_budget, prune_cancelled
 
-    # SQLite installs a shutdown progress handler only inside a budget. Preserve any caller deadline.
-    budget = current_budget() or PruneBudget()
     for cache_name, cleanup_fn in (
         ("Image", cleanup_image_cache), ("Document", cleanup_document_cache),
         ("Audio", cleanup_audio_cache), ("Video", cleanup_video_cache),
-        ("Screenshot", cleanup_screenshot_cache), ("Spillover", cleanup_spillover_cache),
+        ("Screenshot", cleanup_screenshot_cache),
         ("Terminal temp", cleanup_terminal_temp_cache), ("Bot DM", cleanup_bot_dm_cache),
         ("Bot relay", cleanup_bot_relay_artifacts)):
-        if prune_cancelled():
-            return
-
         def _one(name=cache_name, fn=cleanup_fn):
-            with prune_budget(budget):
-                removed = fn(max_age_hours=None if fn is cleanup_spillover_cache else MEDIA_CACHE_MAX_AGE_HOURS)
+            removed = fn(max_age_hours=MEDIA_CACHE_MAX_AGE_HOURS)
             if removed:
                 logger.info("%s cache cleanup: removed %d stale file(s)", name, removed)
         _housekeeping_chore(f"{cache_name} cache cleanup", _one)

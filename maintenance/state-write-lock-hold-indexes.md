@@ -44,8 +44,8 @@ caps, queues, pauses, or chunking:
 - Prompt and tool-pin updates, including worker receipts, collect only the previous
   hash when its binding changes. Both reference columns are checked in the same
   transaction, so one binding cannot remove a prompt still shared by another.
-- The gateway housekeeping tick schedules the shared
-  `gateway/run_housekeeping_disk.housekeeping_media_caches`, which sweeps spillover archives on
+- The gateway housekeeping tick schedules the dedicated
+  `gateway.run_housekeeping_disk.housekeeping_spillover_cache`, which sweeps spillover archives on
   the session retention window. The fork's tick had kept a private copy that passed the 24h
   media age, so every hourly tick ran `referenced_spillover_names` over every message row that
   mentions a spill. On the 75 GB default store in December 2026 that read held one snapshot for
@@ -54,7 +54,8 @@ caps, queues, pauses, or chunking:
   would otherwise scan message history before returning its first archive path.
   Gateway housekeeping checks references before reclaiming expired files.
   A separate worker keeps scheduled deliveries moving during the hourly
-  media pass. The worker supplies the stop signal and the media pass supplies
+  archive scan. Other cleaners stay on their original tick. The worker supplies
+  the stop signal and the archive scan supplies
   the prune budget needed to interrupt SQLite on shutdown. The regressions in
   `tests/gateway/test_spillover_sweep_housekeeping.py` hold the scan open
   through the next delivery drain and interrupt an active query before deletion.

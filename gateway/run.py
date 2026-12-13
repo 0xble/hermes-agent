@@ -4749,11 +4749,10 @@ def _start_gateway_housekeeping(
     Cadences are ticks of ``interval``; inner gates own the real cadence."""
     from gateway.run_delivery_queue_watch import DRAIN_LABEL, DeliveryQueueWatch, wait_for_next_tick
     from gateway.run_profile_reconcile import _mcp_config_reconciler, profile_scoped_chore
-    from gateway.run_housekeeping_disk import housekeeping_media_caches
+    from gateway.run_housekeeping_disk import housekeeping_media_caches, housekeeping_spillover_cache
     from gateway.reply_latency import record_coverage
     from hermes_cli.plugins_idle_tasks import IdleTaskFence
-    # Run the hourly transcript scan off the delivery thread and cancel it at shutdown.
-    media_cleanup = _StateDbMaintenancePass("Media cache cleanup", housekeeping_media_caches, stop_event)
+    spillover = _StateDbMaintenancePass("Spillover cache cleanup", housekeeping_spillover_cache, stop_event)
     chores: list[tuple[int, str, Any, bool]] = [
         # Stamp first so a wedged chore stops the next runtime heartbeat (#113372),
         # rather than delaying this tick's and hiding the stall.
@@ -4771,7 +4770,8 @@ def _start_gateway_housekeeping(
         chores.append((1, "Runtime epoch watch", lambda: check_runtime_epochs(runner), False))
     chores += [
         (5, "Channel directory refresh", lambda: adapters and _housekeeping_channel_directory(adapters, loop), False),
-        (60, "Media cache cleanup", media_cleanup, False),
+        (60, "Spillover cache cleanup", spillover, False),
+        (60, "Media cache cleanup", housekeeping_media_caches, False),
         (60, "Paste sweep", _housekeeping_paste_sweep, False)]
     if cron_provider is not None:
         chores.append((5, "Misfire catch-up sweep", lambda: _housekeeping_misfire_catch_up(cron_provider, adapters, loop), False))
@@ -4779,7 +4779,7 @@ def _start_gateway_housekeeping(
         # The ticker's own guards keep its loop alive; this is the outer layer for a thread that has
         # already ended (#111010). Runs every tick so the outage is bounded by one housekeeping interval.
         chores.append((1, "Cron ticker supervisor", cron_thread.restart_if_dead, False))
-    # Check every 5 ticks to catch short deletion windows. As with media cleanup,
+    # Check every 5 ticks to catch short deletion windows. As with the archive scan,
     # a full maintenance pass must leave the delivery watcher free.
     state_db_maintenance = _StateDbMaintenancePass("state.db maintenance tick", profile_scoped_chore(
         runner,
@@ -4839,7 +4839,7 @@ def _start_gateway_housekeeping(
             _housekeeping_chore(label, fn)
     # Shutdown set stop_event, the pass's cancel signal: it stops at its next transaction boundary.
     state_db_maintenance.join()
-    media_cleanup.join()
+    spillover.join()
     logger.info("Gateway housekeeping stopped (idle-task runs settled: %s)", idle_fence.close())
 
 
