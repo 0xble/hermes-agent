@@ -194,6 +194,24 @@ async def _queued_behind(tmp_path, monkeypatch, opener, message_id, *, publish_p
 
 
 @pytest.mark.asyncio
+async def test_human_steer_gets_own_admission_during_muted_diagnostic(tmp_path, monkeypatch):
+    from gateway.turn_context import TurnContext
+
+    def opener(runner, source, turn, agent):
+        turn.event = MessageEvent(text='diagnostic', source=source, internal=True, reply_expected=False,
+                                  metadata={'notification_category': 'diagnostic'})
+        turn.ctx = TurnContext(session_key=runner._session_key_for_source(source), source=source,
+                               session_id='session', history=[], mute_notification_reply=True)
+
+    rows, steers, interrupts, _ = await _queued_behind(
+        tmp_path, monkeypatch, opener, 'human', mode='steer',
+    )
+    assert [(row['request_id'], row['status']) for row in rows] == [('human', 'queued')]
+    assert steers == []
+    assert interrupts == [((None,), {'tool_reason': 'gateway user turn preemption'})]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('starting', [False, True], ids=['published', 'pending-then-published'])
 async def test_typed_text_behind_machine_turn_is_soft_preempted_once(tmp_path, monkeypatch, starting):
     """A queued row is preserved while the authority-owned machine turn is cooperatively cut."""

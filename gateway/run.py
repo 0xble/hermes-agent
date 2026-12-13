@@ -4749,9 +4749,10 @@ def _start_gateway_housekeeping(
     Cadences are ticks of ``interval``; inner gates own the real cadence."""
     from gateway.run_delivery_queue_watch import DRAIN_LABEL, DeliveryQueueWatch, wait_for_next_tick
     from gateway.run_profile_reconcile import _mcp_config_reconciler, profile_scoped_chore
-    from gateway.run_housekeeping_disk import housekeeping_media_caches
+    from gateway.run_housekeeping_disk import housekeeping_media_caches, housekeeping_spillover_cache
     from gateway.reply_latency import record_coverage
     from hermes_cli.plugins_idle_tasks import IdleTaskFence
+    spillover = _StateDbMaintenancePass("Spillover cache cleanup", housekeeping_spillover_cache, stop_event)
     chores: list[tuple[int, str, Any, bool]] = [
         # Stamp first so a wedged chore stops the next runtime heartbeat (#113372),
         # rather than delaying this tick's and hiding the stall.
@@ -4769,6 +4770,7 @@ def _start_gateway_housekeeping(
         chores.append((1, "Runtime epoch watch", lambda: check_runtime_epochs(runner), False))
     chores += [
         (5, "Channel directory refresh", lambda: adapters and _housekeeping_channel_directory(adapters, loop), False),
+        (60, "Spillover cache cleanup", spillover, False),
         (60, "Media cache cleanup", housekeeping_media_caches, False),
         (60, "Paste sweep", _housekeeping_paste_sweep, False)]
     if cron_provider is not None:
@@ -4777,10 +4779,8 @@ def _start_gateway_housekeeping(
         # The ticker's own guards keep its loop alive; this is the outer layer for a thread that has
         # already ended (#111010). Runs every tick so the outage is bounded by one housekeeping interval.
         chores.append((1, "Cron ticker supervisor", cron_thread.restart_if_dead, False))
-    # Every 5 ticks so a nightly pass starts as maintenance.deletion_window opens: on the hourly
-    # cadence it began at a random minute, pruned only until the window closed and skipped some
-    # nights entirely. Outside the window each check is a cached config read. Its own thread: a
-    # pass can run the whole window, and the tick must keep draining deliveries and heartbeats.
+    # Check every 5 ticks to catch short deletion windows. As with the archive scan,
+    # a full maintenance pass must leave the delivery watcher free.
     state_db_maintenance = _StateDbMaintenancePass("state.db maintenance tick", profile_scoped_chore(
         runner,
         # Default-bound now, i.e. OUTSIDE any profile scope: this is the launch home's override.
@@ -4806,8 +4806,7 @@ def _start_gateway_housekeeping(
         # Last: a real prune can hold this thread for a while; every other chore of the tick runs first.
         (1, "Checkpoint prune tick", _housekeeping_checkpoint_prune, False)]
 
-    # Between ticks the queue file is watched so a worker's send goes out when it is queued,
-    # not up to ``interval`` later (#117307); the tick's drain above remains the fallback.
+    # Watch for immediate sends between ticks (#117307). The periodic drain is the fallback.
     queue_watch = None
     if watch_delivery_queue:
         def served_homes() -> list:
@@ -4840,6 +4839,7 @@ def _start_gateway_housekeeping(
             _housekeeping_chore(label, fn)
     # Shutdown set stop_event, the pass's cancel signal: it stops at its next transaction boundary.
     state_db_maintenance.join()
+    spillover.join()
     logger.info("Gateway housekeeping stopped (idle-task runs settled: %s)", idle_fence.close())
 
 

@@ -516,7 +516,7 @@ class TestSpillover:
         import time as _time
 
         import tools.tool_result_storage as trs
-        from gateway.run_housekeeping_disk import housekeeping_media_caches
+        from gateway.run_housekeeping_disk import housekeeping_spillover_cache
         spill_dir = get_spillover_dir()
         spill_dir.mkdir(parents=True, exist_ok=True)
         recent, orphan = spill_dir / "recent.txt", spill_dir / "orphan.txt"
@@ -526,7 +526,7 @@ class TestSpillover:
             os.utime(path, (stale, stale))
 
         monkeypatch.setattr(trs, "_spillover_retention_hours", lambda: 90 * 24)
-        housekeeping_media_caches()
+        housekeeping_spillover_cache()
 
         assert recent.exists()
         assert not orphan.exists()
