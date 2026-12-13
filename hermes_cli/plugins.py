@@ -252,6 +252,10 @@ class LoadedPlugin:
     # Bundled platform recorded as a not-yet-imported loader (see _register_deferred_platform).
     deferred: bool = False
     context: PluginContext | None = field(default=None, repr=False, compare=False)
+    # Declared requirements this process cannot import, as the turn-start notice last read them
+    # (agent_init_plugin_deps); None until then, () once satisfied. A rediscovery builds fresh entries.
+    missing_dependencies: Optional[tuple[str, ...]] = None
+    dependencies_read_on: Optional[tuple[str, ...]] = None  # the sys.path that verdict was read under
     revision: Optional[str] = None  # plugins_revision.plugin_revision: its code as this load read it
 
 
