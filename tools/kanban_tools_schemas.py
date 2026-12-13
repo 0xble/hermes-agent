@@ -396,9 +396,10 @@ KANBAN_ATTACHMENTS_SCHEMA = _schema(
 KANBAN_CREATE_SCHEMA = _schema(
     "kanban_create",
     (
-        "Create a kanban task, optionally a child of the current one (via ``parents``). Any session "
-        "starts durable work here instead of a background delegate: work that changes the world, runs "
-        "over about 20 minutes, or must not be dropped gets a card (goal_mode=true) with a body that "
+        "Create a task in the Kanban priority queue, optionally a child via ``parents``. Keep bounded changes "
+        "you can verify yourself in this session, even if a check runs in the background. Any session can "
+        "assign work needing an independent owner and durable recovery here instead of a background delegate. "
+        "Use goal_mode=true and a body that "
         "has `Done when:` and `Proof:` lines. First check for existing work: kanban_list for an open "
         "card on the same work (a dispatched worker checks its own card's children with kanban_show "
         "instead) and continue it, and `tasks query '<key words> is:open'` for an "
