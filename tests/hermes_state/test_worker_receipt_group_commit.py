@@ -540,3 +540,132 @@ def test_a_receipt_already_committing_never_reports_a_timeout(store, monkeypatch
     assert errors == [None] * 3 and results == [{'value': None}] * 3
     for scope in scopes:
         assert db.get_session(scope['session_id'])['last_activity_at'] == 6
+
+
+def test_batch_stops_adding_members_once_hold_budget_is_spent(store, monkeypatch):
+    """One batch must not hold the writer mutex across every queued member. Past the budget the
+    rest are deferred to a later commit, and every receipt is still acknowledged exactly once."""
+    db, epoch = store
+    monkeypatch.setattr(batching, 'HOLD_BUDGET_S', 0.0, raising=False)
+    scopes = [_worker(db, epoch, f'h{i}') for i in range(BURST)]
+    commits = _commits(db)
+    results, errors = _burst(db, [_receipt(db, scope, 1, _activity(50 + i)) for i, scope in enumerate(scopes)])
+    assert errors == [None] * BURST and results == [{'value': None}] * BURST
+    assert commits() == BURST  # budget 0: the leader's own receipt only, each deferred member leads next
+    for i, scope in enumerate(scopes):
+        assert db.get_session(scope['session_id'])['last_activity_at'] == 50 + i
+
+
+class _Conn:
+    def execute(self, sql):
+        return None
+
+
+def _members(count):
+    return [batching._Member(lambda conn: None, (), 30.0, f'e{i}', lambda **kw: None) for i in range(count)]
+
+
+def test_hold_budget_counts_from_mutex_acquisition_not_callback_start(monkeypatch):
+    """A BEGIN that waited on another writer already spent the budget, so the callback must run
+    only the leader instead of starting a fresh budget for the whole cohort."""
+    ran = []
+    monkeypatch.setattr(batching, '_run', lambda member, conn: ran.append(member) or None)
+    batch = _members(4)
+    deferred = batching._execute_members(_Conn(), batch, time.monotonic() - 5.0, batching._Queue())
+    assert ran == batch and len(batch) == 1 and len(deferred) == 3
+
+
+def test_member_refused_at_admission_is_settled_not_deferred(monkeypatch):
+    """A refusal made at admission is final. It stays in the settled batch when the budget cuts
+    the batch, so a later queue timeout cannot overwrite it."""
+    monkeypatch.setattr(batching, '_run', lambda member, conn: None)
+    members = _members(4)
+    batch = list(members)
+    refused = rt.RuntimeStoreError('privacy_denied')
+    members[2].error = refused
+    deferred = batching._execute_members(_Conn(), batch, time.monotonic() - 5.0, batching._Queue())
+    assert batch == [members[0], members[2]] and members[2].error is refused
+    assert deferred == [members[1], members[3]]
+
+
+def test_deferred_receipt_times_out_while_commit_is_stalled(monkeypatch):
+    """A receipt the budget cut never ran. It must stay cancellable in the queue, so a COMMIT
+    that stalls past its deadline cannot leave its caller blocked until the stall ends."""
+    monkeypatch.setattr(batching, 'HOLD_BUDGET_S', 0.0)
+    monkeypatch.setattr(batching, '_run', lambda member, conn: None)
+    stall, cut = threading.Event(), threading.Event()
+
+    class _Db:
+        def _execute_write(self, write, *, prepare_admission, **kwargs):
+            prepare_admission()()
+            write(_Conn())
+            cut.set()
+            stall.wait(10)  # COMMIT and post-commit maintenance still running
+            return None
+
+    leader = batching._Member(lambda conn: None, (), 30.0, 'lead', lambda **kw: None)
+    followers = [batching._Member(lambda conn: None, (), 0.3, f'f{i}', lambda **kw: None) for i in range(2)]
+    queue = batching._Queue()
+    queue.pending = [leader, *followers]
+    queue.leading = leader.lead = True
+    lead = threading.Thread(target=batching._lead, args=(_Db(), queue, leader), daemon=True)
+    waiters = [threading.Thread(target=batching._follow, args=(queue, m), daemon=True) for m in followers]
+    try:
+        lead.start()
+        assert cut.wait(5)
+        for waiter in waiters:
+            waiter.start()
+        for waiter in waiters:
+            waiter.join(3)
+        assert not any(waiter.is_alive() for waiter in waiters)
+        assert all(isinstance(m.error, batching.WriterMutexTimeout) for m in followers)
+    finally:
+        stall.set()
+        lead.join(10)
+
+
+def test_member_reaching_its_deadline_at_the_cut_is_run_not_deferred(monkeypatch):
+    """The deadline check and the requeue are one critical section. A follower that times out
+    between the two would see itself absent from the queue and wait with no bound."""
+    monkeypatch.setattr(batching, '_run', lambda member, conn: None)
+    batch = _members(3)
+    batch[2].deadline = time.monotonic() + 0.3
+    queue = batching._Queue()
+    outcome = []
+    queue.lock.acquire()  # a follower is deciding about its own cancellation at this moment
+    worker = threading.Thread(
+        target=lambda: outcome.append(batching._execute_members(_Conn(), batch, time.monotonic() - 5.0, queue)),
+        daemon=True)
+    try:
+        worker.start()
+        # the member's patience runs out while the cut waits for the lock
+        wait_until(lambda: time.monotonic() > batch[2].deadline, what="member deadline passed")
+    finally:
+        queue.lock.release()
+    worker.join(5)
+    assert outcome == [[]] and len(batch) == 3 and queue.pending == []
+
+
+def test_lead_starts_the_hold_clock_at_prepare_admission(monkeypatch):
+    """The budget counts from mutex acquisition. A BEGIN that waits after prepare_admission must
+    leave the first transaction with the leader only."""
+    clock = [time.monotonic()]
+    ran = []
+    monkeypatch.setattr(batching.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(batching, '_run', lambda member, conn: ran.append(member) or None)
+
+    class _Db:
+        def _execute_write(self, write, *, prepare_admission, **kwargs):
+            admit = prepare_admission()
+            clock[0] += 5.0  # BEGIN waited on another writer
+            admit()
+            write(_Conn())
+            return None
+
+    members = _members(4)
+    queue = batching._Queue()
+    queue.pending = list(members)
+    queue.leading = members[0].lead = True
+    batching._lead(_Db(), queue, members[0])
+    assert ran == [members[0]]
+    assert queue.pending[:3] == members[1:]
