@@ -244,10 +244,11 @@ async def test_simultaneous_wakes_share_one_session(topic_gateway):
 
 
 @pytest.mark.asyncio
-async def test_a_retried_wake_is_admitted_once(topic_gateway):
+@pytest.mark.parametrize("request_id", [CORR1, "81da7742-2eb7-4bca-8d5b-8d1055be1526", "81da77422eb74bca8d5b8d1055be1526"])
+async def test_a_retried_wake_is_admitted_once(topic_gateway, request_id):
     runner, _adapter, authority, relay, _desk, source, _sent, turns = topic_gateway
-    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
-    again = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=request_id)
+    again = await asyncio.to_thread(_inject, relay, "note", correlation_id=request_id)
     assert first.accepted and again.accepted and first.admission_id == again.admission_id
     await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the note")
     assert len(_rows(authority, authority.logical_owner(first.session_id))) == 1
@@ -397,7 +398,8 @@ async def test_a_later_non_relay_admission_ends_the_relay_lane(topic_gateway, pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("correlation_id", [None, "", "r1", "not-a-relay-request", "rt-ABCDEF0123456789", "rt-0123456789abcde", "rt-0123456789abcdef0", "has space"])
+@pytest.mark.parametrize("correlation_id", [None, "", "r1", "not-a-relay-request", "rt-ABCDEF0123456789", "rt-0123456789abcde", "rt-0123456789abcdef0", "has space",
+    "81da7742-2eb7-1bca-8d5b-8d1055be1526", "81da7742-2eb7-4bca-0d5b-8d1055be1526"])
 async def test_a_wake_needs_a_valid_correlation_id(topic_gateway, correlation_id):
     runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
     result = await asyncio.to_thread(_inject, relay, "note", correlation_id=correlation_id)
@@ -984,7 +986,7 @@ async def test_the_reclaim_never_waits_on_the_writer_inside_the_route_lock(topic
 @pytest.mark.asyncio
 async def test_a_reclaim_is_durable_only_once_state_db_drops_the_route(topic_gateway, monkeypatch):
     """The routing save logs a state.db failure and goes on once sessions.json is written. The
-    reclaim treats that as not done: the route stays until a retry removes it from state.db, so a
+    reclaim treats that as not done: a retry removes the stale binding from state.db, so a
     restart cannot load it back."""
     import sqlite3
     from hermes_state_runtime import RuntimeStoreError
@@ -1016,3 +1018,55 @@ async def test_a_reclaim_is_durable_only_once_state_db_drops_the_route(topic_gat
     reloaded._db = authority.db
     assert reloaded.lookup_by_session_key(key) is None
     assert turns == []
+
+@pytest.mark.asyncio
+async def test_mailbox_keyed_followup_after_wake(topic_gateway):
+    # The mailbox owns keyed deduplication and only asks the gateway to schedule.
+    _, _, authority, relay, _, _, sent, turns = topic_gateway
+    first = await _wake(relay, turns)
+    assert await asyncio.to_thread(relay.inject_message, "followup", session_key=first.session_key)
+    await async_wait_until(lambda: len(turns) == 2, timeout=5, what="mailbox followup")
+    assert turns[1].internal and turns[1].text == "followup"
+    rows = _rows(authority, authority.logical_owner(first.session_id))
+    assert len(rows) == 2
+    envelope = rows[1]["payload"]["native_text_v1"]
+    assert envelope["automation"]["relay_topic"] and "provenance" not in envelope
+    assert not [item for item in sent if item[3] == 0]
+
+
+@pytest.mark.asyncio
+async def test_route_open_during_reclaim_never_adopts_the_doomed_row(topic_gateway, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    runner, _, authority, _, _, source, _, _ = topic_gateway
+    store = runner.session_store
+    entry, created = await asyncio.to_thread(store.open_route, source, touch_activity=False)
+    assert created
+    started, proceed = threading.Event(), threading.Event()
+
+    def discard():
+        started.set()
+        assert proceed.wait(5)
+        return authority.db.discard_unused_session(entry.session_id)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        removal = pool.submit(store.release_untouched_route, entry.session_key, entry.session_id, discard)
+        assert await asyncio.to_thread(started.wait, 5)
+        # Release the writer once the opener joins the removal or finishes independently.
+        flight = store._inflight_sessions.get(entry.session_key)
+        if flight is not None:
+            wait = flight.event.wait
+
+            def joining():
+                proceed.set()
+                return wait(5)
+
+            monkeypatch.setattr(flight.event, "wait", joining)
+        opening = pool.submit(store.get_or_create_session, source)
+        opening.add_done_callback(lambda _: proceed.set())
+        assert await asyncio.wrap_future(removal)
+        current = await asyncio.wrap_future(opening)
+    assert current.session_id != entry.session_id
+    assert authority.db.get_session(current.session_id) is not None
+    assert store.lookup_by_session_key(entry.session_key).session_id == current.session_id

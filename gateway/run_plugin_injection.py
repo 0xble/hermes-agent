@@ -464,7 +464,7 @@ class GatewayPluginInjectionMixin:
         from gateway.session_store_async import run_store_call
         from hermes_state_runtime import RuntimeStoreError
         twin = route.guard if route is not None else None
-        lane = (route is not None and route.identity is not None
+        lane = (route is not None
                 and await self._relay_topic_lane(authority, event.source, session_key, plugin_id))
         if not lane or authorize is not None:
             if route is not None and authorize is None and session_relay_topic._topic(event.source) is not None:

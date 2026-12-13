@@ -45,6 +45,7 @@ class InjectionDelivery:
     """Per-dispatch boundary proof; never inherited as a process-global flag."""
     def __init__(self, session_key=None, correlation_id=None):
         self.session_key = session_key
+        self.producer_correlation_id = correlation_id
         self.correlation_id = correlation_id or uuid.uuid4().hex
         self.session_id: str | None = None
         self.started = False

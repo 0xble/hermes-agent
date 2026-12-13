@@ -18,10 +18,11 @@ from hermes_state_runtime import RuntimeStoreError
 logger = logging.getLogger(__name__)
 
 PRODUCER = 'session-relay'
-# Relay's own request-id shape (`rt-` + 16 lowercase hex, relay/internal/route newCorr). The
-# correlation ID is the wake's idempotency identity, so a missing or free-form one must never reach
-# it: an uncorrelated retry would admit the note twice.
-_CORRELATION = re.compile(r'rt-[0-9a-f]{16}')
+# Router correlations, Relay receipt UUIDv4s and the mailbox's compact UUID/digest keys.
+_CORRELATION = re.compile(
+    r'rt-[0-9a-f]{16}|[0-9a-f]{32}|'
+    r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}'
+)
 
 
 class TopicRoute(Enum):
@@ -133,8 +134,8 @@ _RECLAIM_PATIENCE_S = 0.25
 
 def _release_unadmitted(authority, key, session_id):
     """Take back a route this wake created when its admission was refused, so no empty session is
-    left for the topic. The route check and the row removal share the store lock and the row's own
-    write transaction: an admission that committed first keeps both, one that comes after finds the
+    left for the topic. A per-key flight excludes recovery while the row is removed transactionally.
+    An admission that committed first keeps both, one that comes after finds the
     row gone and is refused instead of landing on a dropped route."""
     store = authority.runner.session_store
     if not store.release_untouched_route(
@@ -180,8 +181,8 @@ async def reclaim(runner, authority, key, session_id):
 
 
 def reclaim_retryable(exc):
-    """Whether a failed reclaim changed nothing durable: the writer was held, or the route's removal
-    did not reach state.db (the route is back in memory, so a rerun starts from the same state)."""
+    """Whether the reclaim should retry: the writer was held, or the route's removal
+    did not reach state.db and still needs a routing save."""
     return isinstance(exc, RouteRemovalUnconfirmed) or lock_refusal(exc)
 
 
@@ -325,7 +326,11 @@ async def keyed_route(runner, authority, delivery, key, session_id, content, sou
     if _topic(source) is None:
         return KeyedRoute(source)
     source = await committed_names(runner, authority, key, source)
-    if delivery is None or not correlation_valid(delivery.correlation_id):
+    if delivery is None:
+        # Legacy keyed injection is scheduled without a dispatch receipt. The mailbox owns
+        # retries here, so keep the gateway's ordinary per-injection identity.
+        return KeyedRoute(source)
+    if not correlation_valid(delivery.producer_correlation_id):
         entry = await runner.async_session_store.lookup_by_session_key(key)
         wakeable = entry is not None and await run_store_call(classify, authority, entry) in WAKEABLE
         return KeyedRoute(source, refusal='invalid_correlation' if wakeable else None)

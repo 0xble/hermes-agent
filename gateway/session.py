@@ -1163,17 +1163,8 @@ class SessionStore(
             from gateway.session_detached import detached_entry
             return detached_entry(self, source), False
         session_key = self._generate_session_key(source)
-        inflight_lock = self._lazy("_inflight_lock", threading.Lock)
-        self._lazy("_inflight_sessions", dict)
-
-        with inflight_lock:
-            slot = self._inflight_sessions.get(session_key)
-            owner = slot is None
-            if owner:
-                slot = self._inflight_sessions[session_key] = _SessionFlight()
-
+        slot, owner = self._route_flight(session_key)
         if not owner:
-            slot.event.wait()
             if slot.error is not None:
                 raise slot.error
             assert slot.result is not None
@@ -1190,9 +1181,27 @@ class SessionStore(
             slot.error = exc
             raise
         finally:
+            self._finish_flight(session_key, slot)
+
+    def _route_flight(self, key: str, *, removing: bool = False) -> tuple[_SessionFlight, bool]:
+        """Openers can share an open, but removal must run alone, including during DB recovery."""
+        lock = self._lazy("_inflight_lock", threading.Lock)
+        flights = self._lazy("_inflight_sessions", dict)
+        while True:
+            with lock:
+                slot = flights.get(key)
+                if slot is None:
+                    flights[key] = slot = _SessionFlight()
+                    return slot, True
+            slot.event.wait()
+            # A removal publishes no result. Recheck the route after it finishes.
+            if not removing and (slot.result is not None or slot.error is not None):
+                return slot, False
+
+    def _finish_flight(self, key: str, slot: _SessionFlight) -> None:
+        with self._inflight_lock:
+            self._inflight_sessions.pop(key)
             slot.event.set()
-            with inflight_lock:
-                self._inflight_sessions.pop(session_key, None)
 
     def _get_or_create_session_impl(
         self, source: SessionSource, force_new: bool = False, touch_activity: bool = True,
@@ -1689,39 +1698,32 @@ class SessionStore(
         return True
 
     def release_untouched_route(self, session_key: str, session_id: str, reclaim=None) -> bool:
-        """Drop *session_key*'s entry only while it still names *session_id* and nothing has touched
-        it since creation: a producer that opened an empty route and was refused takes it back. A
-        message's own ``get_or_create_session`` touches ``updated_at`` under this lock, so it either
-        keeps the route or finds it gone and opens its own. *reclaim* runs under the same lock, after
-        the route is validated and before it is dropped, so the row it removes can never be one a
-        message has since claimed through the route; it returns False to keep the route (its row was
-        admitted against meanwhile). True = dropped, durably.
-
-        Only the memory step holds the store lock: the route is validated and unpublished there, so a
-        message arriving after it opens its own route. The row removal and the routing write run
-        after the lock is released, and a held state.db writer never stalls other routing lookups.
-        Any failure puts the route back, so a retry finds the state it started from."""
-        with self._lock:
-            entry = self._entry_locked(session_key)
-            if entry is None or entry.session_id != session_id or entry.updated_at != entry.created_at:
-                return False
-            self._entries.pop(session_key, None)
-            data, generation = self._snapshot_routing_locked()
+        """Exclude same-key recovery until the unused row and its binding are both gone."""
+        slot, _ = self._route_flight(session_key, removing=True)
         try:
-            if reclaim is not None and not reclaim():
-                self._republish_untouched_route(entry)
-                return False
+            with self._lock:
+                entry = self._entry_locked(session_key)
+                if entry is not None:
+                    if entry.session_id != session_id or entry.updated_at != entry.created_at:
+                        return False
+                    self._entries.pop(session_key)
+                data, generation = self._snapshot_routing_locked()
+            if entry is not None and reclaim is not None:
+                removed = False
+                try:
+                    removed = reclaim()
+                finally:
+                    if not removed:
+                        with self._lock:
+                            self._entries.setdefault(session_key, entry)
+                if not removed:
+                    return False
+            # Never republish a deleted row. A retry with no entry repeats only the save.
             self._persist_routing_data(data, generation)
             self._confirm_route_removed(session_key, session_id)
-        except BaseException:
-            self._republish_untouched_route(entry)
-            raise
-        return True
-
-    def _republish_untouched_route(self, entry: SessionEntry) -> None:
-        """Put an unpublished route back unless its key was taken again meanwhile."""
-        with self._lock:
-            self._entries.setdefault(entry.session_key, entry)
+            return True
+        finally:
+            self._finish_flight(session_key, slot)
 
     def _confirm_route_removed(self, session_key: str, session_id: str) -> None:
         """The routing index save logs a state.db failure and carries on once the sessions.json mirror
