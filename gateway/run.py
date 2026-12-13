@@ -4752,8 +4752,7 @@ def _start_gateway_housekeeping(
     from gateway.run_housekeeping_disk import housekeeping_media_caches
     from gateway.reply_latency import record_coverage
     from hermes_cli.plugins_idle_tasks import IdleTaskFence
-    # The hourly spillover reference check can scan the entire message store.
-    # Keep the delivery watcher running and cancel the scan on gateway shutdown.
+    # Run the hourly transcript scan off the delivery thread and cancel it at shutdown.
     media_cleanup = _StateDbMaintenancePass("Media cache cleanup", housekeeping_media_caches, stop_event)
     chores: list[tuple[int, str, Any, bool]] = [
         # Stamp first so a wedged chore stops the next runtime heartbeat (#113372),
@@ -4780,10 +4779,8 @@ def _start_gateway_housekeeping(
         # The ticker's own guards keep its loop alive; this is the outer layer for a thread that has
         # already ended (#111010). Runs every tick so the outage is bounded by one housekeeping interval.
         chores.append((1, "Cron ticker supervisor", cron_thread.restart_if_dead, False))
-    # Every 5 ticks so a nightly pass starts as maintenance.deletion_window opens: on the hourly
-    # cadence it began at a random minute, pruned only until the window closed and skipped some
-    # nights entirely. Outside the window each check is a cached config read. Its own thread: a
-    # pass can run the whole window, and the tick must keep draining deliveries and heartbeats.
+    # Check every 5 ticks to catch short deletion windows. As with media cleanup,
+    # a full maintenance pass must leave the delivery watcher free.
     state_db_maintenance = _StateDbMaintenancePass("state.db maintenance tick", profile_scoped_chore(
         runner,
         # Default-bound now, i.e. OUTSIDE any profile scope: this is the launch home's override.
@@ -4809,8 +4806,7 @@ def _start_gateway_housekeeping(
         # Last: a real prune can hold this thread for a while; every other chore of the tick runs first.
         (1, "Checkpoint prune tick", _housekeeping_checkpoint_prune, False)]
 
-    # Between ticks the queue file is watched so a worker's send goes out when it is queued,
-    # not up to ``interval`` later (#117307); the tick's drain above remains the fallback.
+    # Watch for immediate sends between ticks (#117307). The periodic drain is the fallback.
     queue_watch = None
     if watch_delivery_queue:
         def served_homes() -> list:
