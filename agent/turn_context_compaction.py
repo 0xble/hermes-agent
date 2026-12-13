@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from agent.context_engine import automatic_compaction_status_message
+from agent.prepared_compaction import defer_compaction_behind_reply
 from agent.conversation_compression import (
     IDLE_COMPACTION_STATUS_TEMPLATE, PREFLIGHT_COMPRESSION_STATUS_TEMPLATE,
     compression_pool_saturated, compression_skipped_due_to_lock,
@@ -186,6 +187,9 @@ def _idle_compaction(
         idle_gap_seconds=_idle_gap, tokens=_idle_tokens, floor_tokens=_idle_floor,
         cooldown_active=bool(_idle_cooldown), last_compaction_tokens=_idle_last_compaction,
     ):
+        return
+    if defer_compaction_behind_reply(agent, _compressor, _idle_tokens):
+        logger.debug("Idle compaction deferred behind the reply (~%s tokens)", f"{_idle_tokens:,}")
         return
     logger.info(
         "Idle compaction: %ss idle >= %ss, ~%s tokens > %s floor (last compaction produced ~%s) (session %s)",
@@ -395,6 +399,9 @@ def _run_preflight_passes(
     the loop's sites, default 3)."""
     from agent import turn_context as _tc
 
+    if defer_compaction_behind_reply(agent, _compressor, _preflight_tokens):
+        logger.debug("Turn-start compaction deferred behind the reply (~%s tokens)", f"{_preflight_tokens:,}")
+        return
     out.compressed = True
     # Compression is actually running — reset the dedup so a future blocked turn can
     # warn again.

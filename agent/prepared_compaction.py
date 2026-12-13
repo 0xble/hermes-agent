@@ -239,6 +239,9 @@ class PreparedCompaction:
         # attempt record is emitted.
         self.spliced_attempt_id: Optional[str] = None
         self._boundaries = 0  # discard() calls that dropped something; a wait that spans one was discarded
+        # Request size a compaction was deferred at: the turn-end pass reads it when the provider's usage
+        # (``last_prompt_tokens``) is missing or stale, so a deferral never waits on a pass that cannot start.
+        self._deferred_pressure = 0
 
     def _count_unspliced(self) -> None:
         """A summary take() handed out that adopt() never spliced (the compaction aborted or no-opped after
@@ -254,6 +257,7 @@ class PreparedCompaction:
         self._count_unspliced()
         with self._lock:
             entry, pending, self._entry, self._pending = self._entry, self._pending, None, None
+            self._deferred_pressure = 0
             if pending is not None:
                 pending.cancel(code)  # under the lock: the pass reads its cancel reason after it
             if entry is not None or pending is not None:
@@ -284,6 +288,7 @@ class PreparedCompaction:
         with self._lock:
             entry, pending = self._entry, self._pending
             self._entry = None
+            self._deferred_pressure = 0  # this compaction supersedes any deferral
             boundaries = self._boundaries
         reason = None if eligible else _Miss(
             "provider_context" if self._needs_provider_context else "fresh_required", "fresh summary required",
@@ -372,7 +377,28 @@ class PreparedCompaction:
             return None, _Miss("pass_failed_while_waiting", "running pass failed")
         return entry, None
 
-    def _blocked(self, agent: Any, compressor: Any, origin: str) -> bool:
+    def will_prepare(self, agent: Any, compressor: Any, tokens: int) -> bool:
+        """True when a summary for the next compaction is being written, or the turn's end would start one for a
+        request of ``tokens`` (the gates ``maybe_prepare`` applies, read at ``tokens`` instead of the last
+        reported prompt). False when one is already ready: it splices at once, so compacting now is cheap."""
+        with self._lock:
+            if self._entry is not None:
+                return False
+            pending = self._pending is not None
+        # A pass started by a tool batch must not make a cron, subagent or one-shot session defer: it
+        # compacts inline, and no turn-end pass will follow.
+        if self._excluded(agent, compressor, "turn-end"):
+            return False
+        if pending:
+            return True
+        if self._blocked(agent, compressor, "turn-end", tokens):
+            return False
+        with self._lock:
+            self._deferred_pressure = max(self._deferred_pressure, tokens)
+        return True
+
+    def _excluded(self, agent: Any, compressor: Any, origin: str) -> bool:
+        """Sessions where a prepared summary is never used, whatever the pressure."""
         if not getattr(agent, "compression_enabled", False) or getattr(agent, "_persist_disabled", False):
             return True  # compression off, or a background-review fork of the live session
         if (
@@ -381,13 +407,23 @@ class PreparedCompaction:
             or getattr(compressor, "_micro_compact_enabled", False)
         ):
             return True  # another path owns compaction, or history is rewritten every turn
-        if self._needs_provider_context or _blocked_for_platform(agent, origin):
+        return self._needs_provider_context or _blocked_for_platform(agent, origin)
+
+    def _refused(self, origin: str) -> None:
+        """A turn-end pass that did not start leaves the next compaction inline for a while: a request that was
+        deferred to it must not keep deferring to a pass that never runs."""
+        if origin == "turn-end":
+            with self._lock:
+                self._retry_after = max(self._retry_after, time.monotonic() + _FAILED_PASS_BACKOFF_SECONDS)
+
+    def _blocked(self, agent: Any, compressor: Any, origin: str, tokens: Optional[int] = None) -> bool:
+        if self._excluded(agent, compressor, origin):
             return True
         if compressor.awaiting_real_usage_after_compression or compressor._fallback_compression_streak >= 2:
             return True  # no real usage yet, or the summary model is benched after repeated fallbacks
-        tokens = compressor.last_prompt_tokens
+        pressure: int = max(compressor.last_prompt_tokens, self._deferred_pressure) if tokens is None else tokens
         band_floor = int(compressor.threshold_tokens * (1 - PREPARE_BAND_RATIO))
-        if tokens <= 0 or compressor.threshold_tokens <= 0 or tokens < band_floor:
+        if pressure <= 0 or compressor.threshold_tokens <= 0 or pressure < band_floor:
             return True
         now = time.monotonic()
         return now < compressor._summary_failure_cooldown_until or now < self._retry_after
@@ -400,21 +436,34 @@ class PreparedCompaction:
         token: Optional[_PendingPass] = None
         try:
             self._count_unspliced()
-            if self._blocked(agent, compressor, origin):
+            deferred = False
+            if origin == "turn-end":
+                with self._lock:
+                    deferred = self._deferred_pressure > 0
+            blocked = self._blocked(agent, compressor, origin)
+            if origin == "turn-end":
+                with self._lock:
+                    self._deferred_pressure = 0  # read once: the next request measures afresh
+            if blocked:
+                if deferred:
+                    self._refused(origin)
                 return None
             with self._lock:
                 if self._pending is not None or self._entry is not None:
                     return None  # one summary per compaction: later messages join the tail at the splice
             working, _, start, end = compressor._plan_compaction_window(messages)
             if start >= end:
+                self._refused(origin)
                 return None
             worker = _worker_copy(compressor)
             # Same handoff rehydration and window rows compress() uses (mutates only the worker).
             scan = worker._scan_window_handoffs(working, start, end, working[start:end])
             if scan.tail_start != end:
+                self._refused(origin)
                 return None  # a handoff inside the protected tail: leave it to compress()
             turns = scan.turns_to_summarize
             if not turns:
+                self._refused(origin)
                 return None
             focus = worker._derive_auto_focus_topic(working)
             window = _Window(compressor._session_id, start, end, prefix_identities(working, end))
@@ -423,6 +472,7 @@ class PreparedCompaction:
                 if self._busy_window != (window.session_id, start, end):  # count refused passes, not tool batches
                     self._busy_window = (window.session_id, start, end)
                     _record("skipped_busy", origin=origin)
+                self._refused(origin)
                 return None
             with self._lock:
                 if self._pending is not None or self._entry is not None:
@@ -445,6 +495,7 @@ class PreparedCompaction:
                         self._pending = None
                 token.done.set()
                 _slots.release()
+            self._refused(origin)
             logger.debug("prepared compaction: maybe_prepare failed", exc_info=True)
             _record("internal_error", origin=origin, failure_class="exception")
             return None
@@ -556,3 +607,24 @@ def maybe_prepare(agent: Any, messages: list[dict[str, Any]], *, origin: str) ->
     compressor = getattr(agent, "context_compressor", None)
     state = getattr(compressor, "prepared_compaction", None)
     return state.maybe_prepare(agent, compressor, messages, origin) if state is not None else None
+
+
+# A request under this share of the model window is sent as-is while the next compaction is prepared
+# behind the reply: the reply must not wait on a summariser that can take minutes (#7732).
+DEFER_FIT_RATIO = 0.6
+
+
+def defer_compaction_behind_reply(agent: Any, compressor: Any, request_pressure_tokens: int) -> bool:
+    """True when an automatic compaction may wait until after this turn's reply.
+
+    Needs ``compression.prepare_ahead`` with a summary that is being written or that this turn's end will start
+    (a ready summary splices at once, so compacting now is cheap), in a session that outlives the turn, and a
+    request that still fits the window with room to spare. A summary that stays unavailable lets the request
+    grow past ``DEFER_FIT_RATIO``, where the compaction runs inline as before. Provider-proven overflow and
+    hard-window callers never ask.
+    """
+    state = getattr(compressor, "prepared_compaction", None)
+    context_length = int(getattr(compressor, "context_length", 0) or 0)
+    if not isinstance(state, PreparedCompaction) or context_length <= 0 or request_pressure_tokens >= context_length * DEFER_FIT_RATIO:
+        return False
+    return state.will_prepare(agent, compressor, request_pressure_tokens)
