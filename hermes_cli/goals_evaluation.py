@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+import time
 import uuid
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from hermes_cli.lifecycle_snapshot import commit_and_publish_snapshot, snapshot_control
 
@@ -101,6 +102,24 @@ def commit_goal_snapshot(session_id: str, expected: str, state: GoalState, db: S
         raise
     except Exception as exc:
         raise GoalEvaluationPersistenceError from exc
+
+
+@snapshot_control
+def hand_off_continuation_to_watcher(manager: GoalManager, is_current: Callable[[], bool]) -> bool:
+    """Give the exact saved CONTINUE decision to the gateway's idle wait watcher."""
+    expected = manager.state.mutation_id if manager.state is not None else None
+
+    def _apply(state):
+        if (not expected or state is None or state.mutation_id != expected
+                or state.status != "active" or state.waiting_since or not is_current()):
+            return False
+        state.waiting_since = state.waiting_until = time.time()
+        state.waiting_reason = "Continue after adapter turn settled"
+        # The evaluator stamped the chain floor for this very wake, not a prior turn.
+        state.last_automatic_continuation_at = 0.0
+        return True
+
+    return manager._mutate_current(_apply) is True
 
 
 def evaluate_goal_snapshot(manager: GoalManager, last_response: str, **kwargs: Any) -> dict[str, Any]:

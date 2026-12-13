@@ -1,0 +1,119 @@
+"""A judged goal continuation always ends with an owner that will run it.
+
+The post-turn judge runs 10-40 s after delivery. If its durable admission is refused at that
+moment (route envelope not yet committed, authority draining, queue full), nothing retries it:
+the goal stays active with no wait and no queued turn until a human types. The continuation is
+handed to the durable goal-wait watcher instead, which admits it exactly once and defers to a
+human turn. A shutdown-flushed slot wake transfers to the same watcher rather than being
+appended to the transcript as a prompt that never ran.
+"""
+import asyncio
+from unittest.mock import patch
+import uuid
+
+import pytest
+
+from hermes_cli import goals
+from hermes_state_runtime import RuntimeStoreError
+
+pytest_plugins = ("tests.gateway.test_goal_wait_durable_admission",)
+
+
+def _judge_continue():
+    return patch("hermes_cli.goals.judge_goal",
+                 return_value=("continue", "still needs work", False, None, False))
+
+
+async def _run_hook(runner, source, key):
+    entry = runner.session_store.lookup_by_session_key(key)
+    with _judge_continue(), \
+            patch("hermes_cli.goals._evidence_only_read_only_status", return_value=False), \
+            patch("hermes_cli.goals._goal_progress_fingerprint", side_effect=lambda _e: uuid.uuid4().hex):
+        await runner._post_turn_goal_continuation(
+            session_entry=entry, source=source, final_response="partial progress")
+
+
+def _refuse(monkeypatch, authority, how):
+    if how == "no_receipt":
+        monkeypatch.setattr("gateway.session_automation.committed_route_envelope", lambda *a, **k: None)
+    else:
+        async def refuse(*_args, **_kwargs):
+            raise RuntimeStoreError(how)
+        monkeypatch.setattr(authority, "admit_automation", refuse)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["no_receipt", "runtime_draining", "queue_full"])
+async def test_refused_continuation_is_admitted_later_by_the_watcher(parked, monkeypatch, caplog, how):
+    runner, adapter, authority, source, sid, key, manager, rows, _calls = parked
+    manager.stop_waiting()
+
+    with monkeypatch.context() as refusal:
+        _refuse(refusal, authority, how)
+        await _run_hook(runner, source, key)
+    assert rows() == []
+    assert key not in adapter._pending_messages
+    assert goals.load_goal(sid).waiting_since > 0, "continuation dropped with no owner"
+
+    with caplog.at_level("INFO", logger="gateway.run_goal_wait"):
+        await runner._goal_wakeup_fire_one(sid)
+        await runner._goal_wakeup_fire_one(sid)
+    admitted = rows()
+    assert len(admitted) == 1 and admitted[0]["status"] == "queued", admitted
+    assert any("goal wakeup: continuation for session" in r.getMessage() and "admitted" in r.getMessage()
+               for r in caplog.records)
+    assert goals.load_goal(sid).status == "active"
+
+
+@pytest.mark.asyncio
+async def test_admitted_continuation_is_not_also_handed_to_the_watcher(parked):
+    runner, _adapter, _authority, source, sid, key, manager, rows, _calls = parked
+    manager.stop_waiting()
+
+    await _run_hook(runner, source, key)
+    await runner._goal_wakeup_fire_one(sid)
+
+    assert len(rows()) == 1
+    assert goals.load_goal(sid).waiting_since == 0
+
+
+@pytest.mark.asyncio
+async def test_watcher_defers_to_a_human_turn_that_arrived_after_handoff(parked, monkeypatch):
+    runner, adapter, authority, source, sid, key, manager, rows, _calls = parked
+    manager.stop_waiting()
+    with monkeypatch.context() as refusal:
+        _refuse(refusal, authority, "runtime_draining")
+        await _run_hook(runner, source, key)
+
+    adapter._active_sessions[key] = asyncio.Event()
+    await runner._goal_wakeup_fire_one(sid)
+
+    assert rows() == []
+    assert goals.load_goal(sid).waiting_since > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["shutdown", "adapter_shutdown"])
+async def test_shutdown_slot_wake_gets_one_durable_turn(parked, reason):
+    from gateway.run_pending_recovery import recover_pending_shutdown_flush
+    from gateway.shutdown_flush import flush_pending_to_file
+    from hermes_constants import get_hermes_home
+    from pathlib import Path
+
+    runner, _adapter, _authority, source, sid, key, manager, rows, _calls = parked
+    manager.stop_waiting()
+    wake = runner._synthetic_prompt_event(
+        source, manager.next_continuation_prompt(), reply_expected=False,
+        goal_continuation=True, goal_session_id=sid, goal_state=manager.state,
+    )
+    before = runner.session_store.load_transcript(sid)
+    assert flush_pending_to_file({key: wake}, reason=reason) == 1
+
+    recover_pending_shutdown_flush(runner, candidates=[])
+    recover_pending_shutdown_flush(runner, candidates=[])
+    assert runner.session_store.load_transcript(sid) == before
+    assert not list((Path(get_hermes_home()) / "pending_messages").glob("*.json"))
+    assert goals.load_goal(sid).waiting_since > 0
+    await runner._goal_wakeup_fire_one(sid)
+    await runner._goal_wakeup_fire_one(sid)
+    assert len(rows()) == 1 and rows()[0]["status"] == "queued"

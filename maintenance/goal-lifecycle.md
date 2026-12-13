@@ -48,6 +48,13 @@ clears the goal once with one short notice, before dispute pause or timed backof
   invalidation epoch rejects work displaced by stop/reset/new, including a
   judge returning after invalidation, while ordinary FIFO successors preserve
   the preceding turn's bookkeeping.
+  If the continuation's durable admission is refused or returns no receipt (route
+  envelope not yet committed, authority draining, queue full), the saved CONTINUE
+  decision goes to the durable goal-wait watcher instead of being dropped; an
+  unmanaged runner without an admission still owns the wake. Shutdown recovery transfers a proven, still-current synthetic slot wake to
+  the same watcher before deleting the spool, rather than appending an unexecuted
+  prompt to history. The watcher defers to human turns and admits with a durable
+  wait identity. Regression: `tests/gateway/test_goal_continuation_idle_admission.py`.
   Progress cleanup still runs when a newer generation sweeps stale callbacks.
   Native delivery applies the existing intentional-silence policy before sending
   a bare marker, while the captured model result remains available for judging.

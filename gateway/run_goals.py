@@ -53,6 +53,19 @@ _GOAL_NOTICE_MAX_ATTEMPTS = 3
 _STALL_KINDS = frozenset({"blocked", "paused", "failed"})
 
 
+async def _admission_committed(authority, route, session_id, identity) -> bool:
+    import asyncio
+    from hermes_state_runtime import find_session_admission
+    try:
+        row = await asyncio.to_thread(lambda: find_session_admission(
+            authority.db, principal_id='automation:' + route,
+            session_id=authority.logical_owner(session_id), request_id=identity))
+    except Exception:  # health: allow BLE001 -- unknown means hand off; the watcher's wait guard fences it
+        logger.debug("goal continuation: receipt lookup failed for session %s", session_id, exc_info=True)
+        return False
+    return row is not None
+
+
 def _goal_suspended_while_private(session_entry) -> bool:
     """A goal neither judges nor changes during a private interval and resumes untouched after it.
 
@@ -738,13 +751,14 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                 logger.debug("goal recovery notice failed: %s", exc)
 
     async def _post_turn_goal_continuation(
-        self, *, session_entry: Any, source: Any, final_response: str,
+        self: GatewayRunner, *, session_entry: Any, source: Any, final_response: str,
         user_initiated: bool = False, external_event: bool = False, notice_event: bool = False,
         goal_instance: Optional[float] = None,
         invalidation_epoch: Optional[int] = None,
         run_generation: int | None = None,
     ) -> None:
-        """Judge after delivery and enqueue the continuation behind work already admitted to the route.
+        """Judge after delivery and admit the continuation behind work already admitted to the route.
+        If no admission or live adapter drain can own it, hand it to the durable goal-wait watcher.
         """
         from gateway.wake import automatic_route_available
 
@@ -815,38 +829,62 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         prompt = decision.get("continuation_prompt") or ""
         if not is_current() or not decision.get("should_continue") or not prompt or source is None:
             return
+        runner = cast("GatewayRunner", self)
+        adapter = runner._delivery_adapter_for(source)
+        route = runner._session_key_for_source(source)
+        if await self._admit_goal_continuation(session_entry, source, mgr, prompt, adapter, route):
+            return
+        # No durable row and no live adapter drain owns this wake. Without a handoff the goal
+        # stays active with nothing scheduled until a human types; the wait watcher retries
+        # admission with its busy-session, route and once-only fences.
+        from hermes_cli.goals_evaluation import hand_off_continuation_to_watcher
+        await self._run_in_executor_with_context(hand_off_continuation_to_watcher, mgr, is_current)
+
+    async def _admit_goal_continuation(self, session_entry, source, mgr, prompt, adapter, route) -> bool:
+        """True once a durable row, the unmanaged adapter FIFO, or a privacy suspension owns the wake."""
+        import json
+        import uuid
+        from gateway.session_authorities import active_authority
+        runner = cast("GatewayRunner", self)
+        event = self._synthetic_prompt_event(
+            source, prompt, reply_expected=False, goal_continuation=True,
+            goal_session_id=mgr.session_id, goal_state=mgr.state,
+        )
+        authority = active_authority(self)
+        managed = authority is not None or hasattr(self, "session_authority") or hasattr(self, "session_authorities")
+        if not managed and source.platform != Platform.LOCAL:
+            if adapter is not None and route:
+                runner._enqueue_fifo(route, event, adapter)  # unmanaged embeddings keep the adapter FIFO
+            return True
+        # The adapter slot would jump ahead of already durable human rows.
+        from gateway.session_route_wake import admit_route_wake_receipt
+        from hermes_state_runtime import RuntimeStoreError
+        if _goal_suspended_while_private(session_entry):
+            return True
+        event.metadata.update(gateway_session_strict=True, gateway_session_id=mgr.session_id)
+        identity = json.dumps(["goal-continuation", route, uuid.uuid4().hex], separators=(",", ":"))
+
+        def authorize_write(_conn):
+            # /incognito fences its pending-row read with a transition marker. If
+            # admission commits first, that read sees this row and refuses the switch.
+            if session_private(mgr.session_id, route):
+                raise RuntimeStoreError('admission_conflict', field='incognito')
+
         try:
-            from gateway.session_authorities import active_authority
-            runner = cast("GatewayRunner", self)
-            adapter = runner._delivery_adapter_for(source)
-            event = self._synthetic_prompt_event(
-                source, prompt, reply_expected=False, goal_continuation=True,
-                goal_session_id=mgr.session_id, goal_state=mgr.state,
-            )
-            if active_authority(self) is not None or source.platform == Platform.LOCAL:
-                # The adapter slot would jump ahead of already durable human rows.
-                from gateway.session_route_wake import admit_route_wake_receipt
-                from hermes_state_runtime import RuntimeStoreError
-                if _goal_suspended_while_private(session_entry):
-                    return
-                event.metadata.update(gateway_session_strict=True, gateway_session_id=mgr.session_id)
-                route = runner._session_key_for_source(source)
-
-                def authorize_write(_conn):
-                    # /incognito fences its pending-row read with a transition marker. If
-                    # admission commits first, that read sees this row and refuses the switch.
-                    if session_private(mgr.session_id, route):
-                        raise RuntimeStoreError('admission_conflict', field='incognito')
-
-                if await admit_route_wake_receipt(self, adapter, source, prompt, "goal-continuation",
-                                                  event=event, _authorize_write=authorize_write) is None:
-                    logger.warning("goal continuation: no durable admission for session %s", mgr.session_id)
-                return
-            _quick_key = self._session_key_for_source(source)
-            if adapter and _quick_key:
-                runner._enqueue_fifo(_quick_key, event, adapter)
-        except Exception as exc:
-            logger.debug("goal continuation: enqueue failed: %s", exc)
+            receipt = await admit_route_wake_receipt(self, adapter, source, prompt, "goal-continuation",
+                                                     event=event, identity=identity,
+                                                     _authorize_write=authorize_write)
+        except Exception:  # health: allow BLE001 -- the watcher handoff owns every refusal
+            if authority is not None and await _admission_committed(authority, route, mgr.session_id, identity):
+                return True  # the receipt was lost after commit; a handoff would run the wake twice
+            logger.warning("goal continuation: admission failed for session %s; handing to goal watcher",
+                           mgr.session_id, exc_info=True)
+            return False
+        if receipt is None:
+            logger.warning("goal continuation: no durable admission for session %s; handing to goal watcher",
+                           mgr.session_id)
+            return False
+        return True
 
     async def _defer_post_turn_hooks(
         self, *, agent_result, source, is_internal, event, session_key, generation, invalidation_epoch=None,

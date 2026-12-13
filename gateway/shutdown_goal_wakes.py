@@ -6,17 +6,20 @@ import math
 logger = logging.getLogger("gateway.run")
 
 
-def retire_regenerable_goal_continuation(session_key, data):
+def retire_regenerable_goal_continuation(session_key, data, *, hand_off_slot_wake=False):
     """Decide once before route/admission; never require a chat notice for a wake."""
     from gateway.shutdown_flush import has_user_content
 
-    if (not session_key or not has_user_content(data)
-            or not regenerable_goal_continuation(data) or not _ensure_durable_owner(data)):
+    if not session_key or not has_user_content(data):
+        return False
+    superseded = regenerable_goal_continuation(data)
+    if (not (superseded or hand_off_slot_wake)
+            or not _ensure_durable_owner(data, hand_off_slot_wake=hand_off_slot_wake)):
         return False
     # Polling owns the next goal wake. Replaying duplicates it; waiting for a
     # successful turn or a user-facing notice leaves a suppressed wake immortal.
     logger.info("Restart recovery outcome: session=%s outcome=%s",
-                session_key, "skipped:superseded-goal-continuation")
+                session_key, "skipped:superseded-goal-continuation" if superseded else "handed-off:goal-watcher")
     return True
 
 
@@ -94,7 +97,7 @@ def _all_wakes_superseded(state, data):
     )
 
 
-def _ensure_durable_owner(data):
+def _ensure_durable_owner(data, *, hand_off_slot_wake=False):
     """Atomically re-arm the idle poller before deleting an active goal's last spool."""
     import time
     import uuid
@@ -103,7 +106,11 @@ def _ensure_durable_owner(data):
     db = _get_session_db()
     if db is None:
         return False
-    key = "goal:" + data["metadata"]["goal_continuation_session_id"]
+    metadata = data.get("metadata") or {}
+    sid = metadata.get("goal_continuation_session_id") if isinstance(metadata, dict) else None
+    if not isinstance(sid, str) or not sid or not _pure_goal_wake(data):
+        return False
+    key = "goal:" + sid
 
     def transaction(conn):
         from hermes_cli.session_controls import compression_successor
@@ -122,16 +129,17 @@ def _ensure_durable_owner(data):
             elif conn.execute("SELECT 1 FROM sessions WHERE parent_session_id = ? LIMIT 1",
                               (key[len("goal:"):],)).fetchone():
                 return False  # Ambiguous/forked lineage is not deletion authority.
-        if not _all_wakes_superseded(state, data):
+        superseded = _all_wakes_superseded(state, data)
+        if not superseded and not (hand_off_slot_wake and _slot_wake_matches(state, data, sid)):
             return False
         if state is not None and state.status == "active" and not (
                 state.waiting_on_pid is not None or state.waiting_on_session is not None
                 or state.waiting_on_user_message or state.waiting_until):
-            # A later evaluator saved its decision before enqueue. A crash there can
-            # lose the successor; retain a durable poller owner, never replay this spool.
+            # Persist the poller's ownership of the wake before removing the spool.
             now = time.time()
             state.waiting_until = state.waiting_since = now
-            state.waiting_reason = "Resume goal after superseded shutdown wake"
+            state.waiting_reason = ("Resume goal after superseded shutdown wake" if superseded
+                                    else "Resume goal after shutdown slot flush")
             # That evaluator stamped the automatic-chain floor for the successor it was
             # dispatching. The successor never ran, so the floor would hold this owner for a
             # whole min_continuation_gap_seconds after the restart instead of resuming now.
@@ -145,6 +153,15 @@ def _ensure_durable_owner(data):
     except Exception:
         logger.warning("Could not persist pending goal recovery owner", exc_info=True)
         return False
+
+
+def _slot_wake_matches(state, data, sid):
+    """The still-current wake can transfer ownership only to its exact goal instance."""
+    identities = _wake_identities(data)
+    return (data.get("goal_continuation_only") is True and state is not None
+            and isinstance(identities, list) and all(
+                isinstance(row, dict) and row.get("goal_continuation_session_id") == sid
+                and row.get("goal_continuation_instance") == state.created_at for row in identities))
 
 
 def _legacy_prompt_matches(data: dict, state) -> bool:
@@ -182,11 +199,9 @@ def regenerable_goal_continuation(data: dict) -> bool:
     provenance: require an exact generated prompt match, not a prefix or a quiet
     reply contract, which can also describe human input.
     """
-    metadata = data.get("metadata")
-    if (not isinstance(metadata, dict) or metadata.get("goal_continuation") is not True
-            or data.get("reply_expected") is not False or data.get("message_id")
-            or data.get("media_urls") or data.get("media")):
+    if not _pure_goal_wake(data):
         return False
+    metadata = data["metadata"]
     if data.get("goal_continuation_only") is False:
         return False
     sid = metadata.get("goal_continuation_session_id")
@@ -209,3 +224,10 @@ def regenerable_goal_continuation(data: dict) -> bool:
         # A missing definition or unavailable profile store is not deletion authority.
         logger.debug("Legacy pending goal wake identity unavailable for %s", sid, exc_info=True)
         return False
+
+
+def _pure_goal_wake(data: dict) -> bool:
+    metadata = data.get("metadata")
+    return (isinstance(metadata, dict) and metadata.get("goal_continuation") is True
+            and data.get("reply_expected") is False and not data.get("message_id")
+            and not data.get("media_urls") and not data.get("media"))
