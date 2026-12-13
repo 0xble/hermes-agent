@@ -160,6 +160,18 @@ def test_stale_display_url_cannot_authorize_fill(env):
     assert [row["argv"][:2] for row in calls()] == [["item", "list"], ["item", "get"]]
 
 
+def test_cold_and_expired_origin_miss_do_not_repeat_live_listing(env, monkeypatch):
+    from tools.browser_vault_tool import browser_vault_list
+    _, calls = env
+    backend = backend_for_handle("op:item-p")
+    with patch("agent.vault_backends.enabled_backends", return_value=[backend]):
+        for count in (1, 2):
+            listed = json.loads(browser_vault_list(kind="login", origin="https://missing.example"))
+            assert listed["items"] == [] and not listed.get("errors")
+            assert len(calls("list")) == count
+            monkeypatch.setattr(onepassword, "_LISTING_TTL_SECONDS", 0)
+
+
 def test_origin_filtered_cache_miss_refetches_once_and_finds_new_item(env):
     from tools.browser_vault_tool import browser_vault_list
     op, calls = env
@@ -338,7 +350,7 @@ def test_routed_profile_lists_with_private_state_and_its_own_token(env, tmp_path
         secret_scope.reset_secret_scope(scope_token)
         reset_hermes_home_override(home_token)
     rows = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
-    assert rows and {row["home"] for row in rows} == {str(routed / "onepass_state")}
+    assert rows and all(row["home"] and not Path(row["home"]).exists() for row in rows)
     assert not (routed / "onepass_state" / "auth.json").exists()
 
 
@@ -359,6 +371,13 @@ def test_listing_is_not_reused_across_onepass_identity(env, tmp_path, monkeypatc
     monkeypatch.setenv("ONEPASSWORD_HOME", str(other))
     _backend(tmp_path).list_items()
     assert len(calls("list")) == 3
+    monkeypatch.setenv("ONEPASSWORD_CACHE", str(tmp_path / "other-cache"))
+    _backend(tmp_path).list_items()
+    assert len(calls("list")) == 4
+    exe = tmp_path / "onepass"
+    exe.write_text(exe.read_text() + "\n# reinstalled\n")
+    _backend(tmp_path).list_items()
+    assert len(calls("list")) == 5
 
 
 def test_capped_listing_is_reported_and_a_fill_beyond_it_is_located_by_id(env, tmp_path):

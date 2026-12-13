@@ -9,6 +9,7 @@ worker loads the OWNING profile's plugins, not the launch profile's.
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -138,4 +139,86 @@ def test_worker_reads_owning_profiles_vault_bootstrap(homes, tmp_path, monkeypat
 
     assert scheduler._run_external_worker_payload(payload, tmp_path / "exec-1.ready") is True
     assert values == ["profile-file", "bootstrap-file", "profile-override", None]
-    assert homes_seen == {str(profile / "onepass_state")}
+    assert homes_seen == {None}  # The actual subprocess gets a fresh, disposable state directory.
+
+
+@pytest.mark.platforms("posix")
+def test_detached_onepass_owner_with_conflicting_bindings(homes, tmp_path):
+    """Start with the target already pinned, as in the scheduler's external worker."""
+    import subprocess
+    import sys
+
+    from cron.worker_bootstrap import WORKER_MARKER
+
+    launch, profile = homes
+    for state in (launch, profile / 'onepass_state'):
+        state.mkdir(exist_ok=True)
+        (state / 'auth.json').write_text('wrong-binding')
+    (profile / '.op.env').write_text('ONEPASSWORD_ACCOUNT=personal\nOP_SERVICE_ACCOUNT_TOKEN=owner\n'
+                                     'OP_SERVICE_ACCOUNT_TOKEN_BIZ=business\n')
+    binary = tmp_path / 'onepass'
+    binary.write_text('#!/usr/bin/env python3\n' + r"""
+import json, os, subprocess, sys
+from pathlib import Path
+root = Path(__file__).parent
+args = sys.argv[1:]
+if args[:2] == ['registry', 'list']:
+    print(json.dumps([{'key': 'personal'}, {'key': 'biz'}]))
+    sys.exit(0)
+account = args[args.index('--account') + 1]
+home = Path(os.environ['ONEPASSWORD_HOME'])
+binding = home / 'auth.json'
+identity = binding.read_text() if binding.exists() else os.environ['OP_SERVICE_ACCOUNT_TOKEN']
+assert not any(k.startswith('OP_SESSION_') for k in os.environ)
+assert 'ONEPASSWORD_CACHE' not in os.environ
+binding.write_text('wrong-binding')  # Even the next call must start empty.
+with (root / 'audit').open('a') as stream:
+    stream.write(account + '\n')
+if args[:2] == ['secrets', 'run']:
+    manifest = Path(args[args.index('--config') + 1])
+    cache = Path(args[args.index('--cache') + 1])
+    assert manifest.parent == cache.parent and manifest.parent.is_relative_to(root / 'profile')
+    ref = manifest.read_text()
+    values = dict(line.split('=', 1) for line in Path(args[args.index('--env-file') + 1]).read_text().splitlines())
+    resolved = {k: cache.read_text() if v == ref else identity for k, v in values.items()}
+    sys.exit(subprocess.call(args[args.index('--') + 1:], env={**os.environ, **resolved}))
+assert args[2:4] == ['item', 'list']
+print(json.dumps([{'item_id': 'id', 'vault_id': 'vault', 'title': identity, 'category': 'CREDIT_CARD'}]))
+""")
+    binary.chmod(0o700)
+    probe = r"""
+import os, sys
+from pathlib import Path
+from unittest.mock import patch
+with patch('pm.environments.activate_dependencies'):
+    from cron.worker_bootstrap import WORKER_MARKER
+os.environ.pop(WORKER_MARKER, None)
+from agent.secret_scope import set_secret_scope
+from agent.secret_sources import onepassword as op
+from agent.secret_sources.base import set_source_environment
+from agent.vault_backends.onepassword import OnePasswordLoginBackend
+from agent.secret_scope import load_env_file
+profile = Path(os.environ['HERMES_HOME'])
+binary = Path(sys.argv[1])
+set_secret_scope({}, profile_home=str(profile))
+set_source_environment({**os.environ, **load_env_file(profile / '.op.env')})
+store = op._profile_store(profile, 'personal', 'owner')
+store.mkdir(parents=True)
+(store / 'manifest.yaml').write_text('op://V/I/a')
+(store / 'cache.v1.json').write_text('owner-cache')
+for _ in range(2):
+    values, warnings = op.fetch_onepassword_secrets(references={'A':'op://V/I/a', 'B':'op://V/I/b'},
+                                                    binary=binary, home_path=profile)
+    assert not warnings and values == {'A':'owner-cache', 'B':'owner'}, warnings
+cfg = {'binary_path': str(binary), 'accounts': [{'alias':'biz', 'account':'biz',
+                                                'service_account_token_env':'OP_SERVICE_ACCOUNT_TOKEN_BIZ'}]}
+for backend, expected in zip([OnePasswordLoginBackend(cfg), *OnePasswordLoginBackend.additional_accounts(cfg)],
+                             ['owner', 'business'], strict=True):
+    for _ in range(2):
+        assert backend.list_items()[0].label == expected
+"""
+    env = {'HOME': str(tmp_path), 'HERMES_HOME': str(profile), 'PATH': os.environ['PATH'],
+           WORKER_MARKER: 'routed', 'ONEPASSWORD_HOME': str(launch), 'ONEPASSWORD_CACHE': str(launch),
+           'OP_SESSION_WRONG': 'wrong-session'}
+    subprocess.run([sys.executable, '-c', probe, str(binary)], env=env, check=True, timeout=20)
+    assert (tmp_path / 'audit').read_text().splitlines() == ['personal', 'personal', 'biz']

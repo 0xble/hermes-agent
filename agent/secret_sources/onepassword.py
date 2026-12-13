@@ -26,6 +26,7 @@ import sys
 import threading
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -259,32 +260,44 @@ def safe_diagnostic(stderr: str) -> str:
     return "; ".join(dict.fromkeys(parts)) or "unrecognised onepass error"
 
 
-def private_onepass_home(hermes_home: Path) -> Path:
-    """This profile's own onepass state directory, holding no stored binding unless the
-    profile adds one. Pointing ``ONEPASSWORD_HOME`` here means the token Hermes passes is
-    the credential that answers; the machine user's ``onepass auth`` bindings never do."""
-    path = Path(hermes_home) / "onepass_state"
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
-    return path
+@contextmanager
+def onepass_environment(env: dict[str, str], *, isolated: bool):
+    """A stored binding outranks the supplied token. Never reuse an auth directory,
+    even between calls for the same profile. The secrets cache is separate."""
+    if not isolated:
+        yield env
+        return
+    clean = {k: v for k, v in env.items() if not k.startswith(("OP_", "ONEPASSWORD_"))
+             or k in ("OP_SERVICE_ACCOUNT_TOKEN", "ONEPASSWORD_OP_BIN")}
+    with tempfile.TemporaryDirectory(prefix="hermes-onepass-") as home:
+        clean.update(ONEPASSWORD_HOME=home, OP_CONFIG_DIR=home, OP_LOAD_DESKTOP_APP_SETTINGS="false")
+        yield clean
 
 
-def _onepass_child_env(token_value: str, *, state_home: Optional[Path] = None) -> dict[str, str]:
-    """Allowlisted env for a onepass child. ``state_home`` isolates onepass's state (stored
-    bindings, metadata cache) to one profile: inherited ONEPASSWORD_* locations are replaced."""
+def _profile_store(home: Path, account: str, token: str) -> Path:
+    # onepass secrets uses the platform config/state dirs, NOT ONEPASSWORD_HOME.
+    # Pin both files, even if missing. An absent manifest is a cache miss, not
+    # permission to use the machine user's manifest. Never follow a shared link.
+    base = home.resolve() / "onepass-secrets"
+    store = base / _fingerprint(json.dumps([account, token]))
+    for path in (base, store, store / "manifest.yaml", store / "cache.v1.json"):
+        if path.is_symlink():
+            raise RuntimeError("linked onepass profile state is not allowed")
+    return store
+
+
+def _onepass_child_env(token_value: str) -> dict[str, str]:
+    """Allowlisted env before any additional token-only isolation."""
     # Shared base keeps proxy / CA-bundle vars so onepass works behind a corporate proxy.
     source_env = get_source_environment()
     extra = {k: v for k, v in source_env.items() if k.startswith("OP_SESSION_")}
     if token_value:
         extra["OP_SERVICE_ACCOUNT_TOKEN"] = token_value
-    env = build_minimal_provider_env(source_env, allow_env=_OP_ENV_ALLOWLIST, extra_env=extra)
-    if state_home is not None:
-        env.pop("ONEPASSWORD_CACHE", None)
-        env["ONEPASSWORD_HOME"] = str(state_home)
-    return env
+    return build_minimal_provider_env(source_env, allow_env=_OP_ENV_ALLOWLIST, extra_env=extra)
 
 
-def onepass_identity(onepass: Path, account_key: str, onepass_home: Optional[str]) -> str:
+def onepass_identity(onepass: Path, account_key: str, onepass_home: Optional[str], *,
+                     env=None, store: Optional[Path] = None) -> str:
     """What decides which identity onepass answers as, without reading any secret: the
     binary, the canonical account and the state home's stored-binding file (by stat)."""
     home = Path(onepass_home) if onepass_home else Path.home() / ".config" / "onepass"
@@ -293,7 +306,16 @@ def onepass_identity(onepass: Path, account_key: str, onepass_home: Optional[str
         bindings = f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}"
     except OSError:
         bindings = "absent"
-    return f"{onepass}|{account_key}|{home}|{bindings}"
+    env = get_source_environment() if env is None else env
+    stamp = _binary_stamp(onepass)
+    with _REGISTRY_LOCK:
+        rows = _REGISTRY.get((str(onepass), stamp), ())
+    account = [row for row in rows if row["key"] == account_key]
+    locations = ([str(store)] if store is not None else
+                 [env.get(k, "") for k in ("ONEPASSWORD_CACHE", "HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME",
+                                            "APPDATA", "LOCALAPPDATA", "USERPROFILE")])
+    return _fingerprint(json.dumps([str(onepass), stamp, account_key, account, locations,
+                                    None if store else (str(home), bindings)], sort_keys=True))
 
 
 def _batch_safe_reference(reference: str) -> bool:
@@ -420,9 +442,12 @@ def _run_onepass_batch(onepass: Path, references: dict[str, str], *, account: st
         # -I -S: the child holds resolved secrets in its environment, so it must not import from
         # the working directory, user site-packages or PYTHON* variables before writing them.
         cmd += ["--env-file", str(env_file), "--", sys.executable, "-I", "-S", "-c", child, str(output), *names]
-        env = child_env if child_env is not None else _onepass_child_env(token_value, state_home=state_home)
-        proc = run_cli(cmd, env=env, timeout=_OP_RUN_TIMEOUT, label="onepass",
-                       timeout_message=f"{label} timed out after {_OP_RUN_TIMEOUT}s", stdin=None)
+        env = child_env if child_env is not None else _onepass_child_env(token_value)
+        if state_home is not None:
+            cmd[3:3] = ["--config", str(state_home / "manifest.yaml"), "--cache", str(state_home / "cache.v1.json")]
+        with onepass_environment(env, isolated=state_home is not None) as scoped:
+            proc = run_cli(cmd, env=scoped, timeout=_OP_RUN_TIMEOUT, label="onepass",
+                           timeout_message=f"{label} timed out after {_OP_RUN_TIMEOUT}s", stdin=None)
         if proc.returncode != 0:
             raise RuntimeError(f"{label} failed: {safe_diagnostic(proc.stderr or '')} (exit {proc.returncode})")
         try:
@@ -448,9 +473,10 @@ def _run_onepass_read(onepass: Path, reference: str, *, account: str = "", token
         cmd += ["--account", account]
     cmd += ["read", "--", reference]  # `--` so a reference can never parse as a flag
 
-    env = child_env if child_env is not None else _onepass_child_env(token_value, state_home=state_home)
-    proc = run_cli(cmd, env=env, timeout=_OP_RUN_TIMEOUT, label="onepass",
-                   timeout_message=f"onepass read timed out after {_OP_RUN_TIMEOUT}s for {reference!r}", stdin=None)
+    env = child_env if child_env is not None else _onepass_child_env(token_value)
+    with onepass_environment(env, isolated=state_home is not None) as scoped:
+        proc = run_cli(cmd, env=scoped, timeout=_OP_RUN_TIMEOUT, label="onepass",
+                       timeout_message=f"onepass read timed out after {_OP_RUN_TIMEOUT}s for {reference!r}", stdin=None)
 
     if proc.returncode != 0:
         raise RuntimeError(_reference_failure("onepass read", reference, proc))
@@ -487,16 +513,14 @@ def read_live(onepass: Path, references: dict[str, str], *, account: str,
 
 def _resolve_one(onepass: Path, reference: str, *, account: str, token_value: str,
                  state_home: Optional[Path] = None) -> str:
-    """One reference: cache-first ``secrets run`` when dotenv-safe (live ``onepass run`` for a
-    profile with private onepass state), else exact live read."""
+    """Cache-first even on a single retry, except for parser-sensitive references."""
     if not _batch_safe_reference(reference):
         return _run_onepass_read(onepass, reference, account=account, token_value=token_value,
                                  state_home=state_home)
-    live = state_home is not None
-    label = "onepass run" if live else "onepass secrets run"
+    label = "onepass secrets run"
     try:
         return _run_onepass_batch(onepass, {"V": reference}, account=account, token_value=token_value,
-                                  live=live, state_home=state_home)["V"]
+                                  state_home=state_home)["V"]
     except RuntimeError as exc:
         reason = str(exc).removeprefix(f"{label} failed: ")
         raise RuntimeError(f"{label} failed for {reference!r}: {reason}") from exc
@@ -504,10 +528,11 @@ def _resolve_one(onepass: Path, reference: str, *, account: str, token_value: st
 
 def _is_routed_home(home_path: Optional[Path]) -> bool:
     """True when resolving for a profile other than the one this process serves as its own."""
-    if home_path is None:
-        return False
-    from hermes_constants import get_routing_process_hermes_home
-    return hermes_home_key(home_path) != hermes_home_key(get_routing_process_hermes_home())
+    from agent.secret_scope import is_routed_worker
+    from hermes_constants import get_hermes_home, get_routing_process_hermes_home, profile_name_for_home
+    owner = home_path or get_hermes_home()
+    return (is_routed_worker() or profile_name_for_home(owner) not in (None, "default")
+            or hermes_home_key(owner) != hermes_home_key(get_routing_process_hermes_home()))
 
 
 def _resolution_identity(*, binary: Optional[Path], binary_path: str, account: str, token_env: str,
@@ -519,18 +544,16 @@ def _resolution_identity(*, binary: Optional[Path], binary_path: str, account: s
     onepass = binary or find_onepass(binary_path)
     if onepass is None:
         raise RuntimeError("onepass not found on PATH.  " + _MISSING_BINARY_HINT)
-    # A routed profile (another profile served by this process) gets onepass state of its own and
-    # must authenticate with its own token: the machine user's stored bindings and onepass's shared
-    # manifest cache belong to the launch profile, so a routed profile resolves live.
-    state_home = private_onepass_home(home_path) if _is_routed_home(home_path) else None
-    if state_home is not None and not token_value:
+    from hermes_constants import get_hermes_home
+    routed = _is_routed_home(home_path)
+    if routed and not token_value:
         raise RuntimeError(f"this profile needs its own service-account token in {token_env}: "
                            "stored onepass bindings are not shared across profiles")
     # Fails closed: a name the registry does not know must not silently fall back to
     # onepass's default account, which could resolve the same reference elsewhere.
     account_key = canonical_account(onepass, account, default=source_env.get("ONEPASSWORD_ACCOUNT", ""))
-    identity = onepass_identity(onepass, account_key,
-                                str(state_home) if state_home else source_env.get("ONEPASSWORD_HOME", ""))
+    state_home = _profile_store(home_path or get_hermes_home(), account_key, token_value) if routed else None
+    identity = onepass_identity(onepass, account_key, source_env.get("ONEPASSWORD_HOME", ""), store=state_home)
     return onepass, token_value, state_home, account_key, identity
 
 
@@ -586,7 +609,7 @@ def fetch_onepassword_secrets(
             try:
                 if batch:
                     secrets.update(_run_onepass_batch(onepass, batch, account=account_key,
-                                                      token_value=token_value, live=state_home is not None,
+                                                      token_value=token_value,
                                                       state_home=state_home))
             except (RuntimeError, OSError) as exc:
                 kind = _classify_op_error(str(exc))

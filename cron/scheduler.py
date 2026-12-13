@@ -4145,7 +4145,8 @@ def _launch_external_cron_worker(job: dict) -> bool:
     # off (the desktop ticker is not a multiplexer): the payload says so, and the worker env is built
     # under that context so the scrub and the launch-residue strip both apply. The context is set
     # for exactly the env build; nothing else here reads it.
-    multiplex_active = is_multiplex_active() or routed_profile_fire()
+    routed = routed_profile_fire()
+    multiplex_active = is_multiplex_active() or routed
     try:
         require_restart_safe_scope = bool(
             (load_config_readonly().get("cron") or {}).get("require_restart_safe_scope", False)
@@ -4219,7 +4220,8 @@ def _launch_external_cron_worker(job: dict) -> bool:
         immutable_releases.LOADED_RELEASE_ROOT, worker_env)
     from cron.scheduler_worker_env import pin_hermes_tree_on_pythonpath
     worker_env = pin_hermes_tree_on_pythonpath(worker_env, _LOADED_CODE_ROOT)
-    worker_env[WORKER_MARKER] = "1"
+    # The child boots with the target home, losing the parent/target distinction.
+    worker_env[WORKER_MARKER] = "routed" if routed else "1"
     note_dispatch_stage(job, "launch_spec_ready")
     try:
         stderr_fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

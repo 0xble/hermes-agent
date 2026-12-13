@@ -122,6 +122,9 @@ def _fake_onepass(tmp_path, stdout, *, code=0):
     '{"email": "SENTINEL-LEAK@example.com"}',  # no account UUID: names no live account
     '{"account_uuid": "bad uuid!", "email": "SENTINEL-LEAK@example.com"}',
     '{"account_uuid": "ABCDEF123456", "email": "", "url": ""}',
+    '{"account_uuid": "ABCDEF123456", "email": "SENTINEL-LEAK"}',
+    '{"account_uuid": "ABCDEF123456", "url": "https://my.1password.com/SENTINEL-LEAK"}',
+    '{"account_uuid": "ABCDEF123456", "url": "SENTINEL-LEAK", "email": "me@example.com"}',
 ])
 def test_op_token_rotation_refuses_a_probe_that_names_no_account(op_env, monkeypatch, tmp_path, capsys, stdout):
     """An exit-zero probe whose output is malformed, not an object, empty or nameless proves

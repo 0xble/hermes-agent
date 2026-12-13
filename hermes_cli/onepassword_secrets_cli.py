@@ -391,10 +391,19 @@ def _identity_label(stdout: str) -> Optional[str]:
     account_uuid, email, url = (row.get(k) for k in ("account_uuid", "email", "url"))
     if not (isinstance(account_uuid, str) and _UUID_RE.fullmatch(account_uuid)):
         return None
-    for value in (email, url):
-        if isinstance(value, str) and value.strip() and "\n" not in value and len(value) <= 254:
-            return value.strip()
-    return None
+    # Never echo a provider diagnostic disguised as an identity, even if the
+    # other field is valid. Account URLs are sign-in origins, not arbitrary URLs.
+    if email not in (None, "") and not (
+        isinstance(email, str) and len(email) <= 254 and
+        re.fullmatch(r"[A-Za-z0-9._%+~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", email)
+    ):
+        return None
+    if url not in (None, "") and not (
+        isinstance(url, str) and len(url) <= 254 and
+        re.fullmatch(r"(?:https://)?[a-zA-Z0-9-]+\.1password\.(?:com|ca|eu)/?", url)
+    ):
+        return None
+    return email or url or None
 
 
 def _op_whoami(binary: Path, account: str, *, token_value: str = "") -> Optional[str]:

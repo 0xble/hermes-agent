@@ -49,7 +49,7 @@ from agent.secret_sources.onepassword import (
     find_onepass,
     is_legacy_op_binary,
     onepass_identity,
-    private_onepass_home,
+    onepass_environment,
     read_live,
     safe_diagnostic,
 )
@@ -247,14 +247,18 @@ class OnePasswordLoginBackend(LoginBackend):
         # The account to use when the config names none: this profile's own ONEPASSWORD_ACCOUNT.
         self._default_account = get_secret("ONEPASSWORD_ACCOUNT", "") or ""
         token = get_secret(self._token_env)
-        if token is None and (scope_home := current_secret_scope_home()):
+        if (token is None or not self._default_account) and (scope_home := current_secret_scope_home()):
             # A routed turn or detached worker cannot fall back to the launch environment.
             # Read only this vault's configured token from its owning profile's bootstrap
             # file, without adding the token to the shared scope or subprocess environment.
             from agent.safe_worker_policy import worker_config_snapshot
 
             if worker_config_snapshot() is None:
-                token = load_env_file(Path(scope_home) / ".op.env").get(self._token_env)
+                bootstrap = load_env_file(Path(scope_home) / ".op.env")
+                if token is None:
+                    token = bootstrap.get(self._token_env)
+                if not self._default_account:
+                    self._default_account = bootstrap.get("ONEPASSWORD_ACCOUNT", "")
         self._service_token = token or ""
         # Hermes requires this backend's own token whenever it serves an additional account or
         # another profile; onepass then gets an empty private state directory, so the machine
@@ -310,9 +314,6 @@ class OnePasswordLoginBackend(LoginBackend):
         return canonical_account(self._onepass(), str(self.cfg.get("account") or ""),
                                  default=self._default_account)
 
-    def _state_home(self) -> Optional[Path]:
-        return private_onepass_home(self._profile_home) if self._requires_own_token else None
-
     def _env(self) -> dict[str, str]:
         from agent.secret_scope import get_secret
         env = {k: os.environ[k] for k in _OP_ENV_ALLOWLIST if k in os.environ and not k.startswith("OP_CONNECT_")}
@@ -327,9 +328,9 @@ class OnePasswordLoginBackend(LoginBackend):
             # Without private state onepass prefers the account's stored binding; this is the
             # headless fallback. With private state it is the only credential.
             env["OP_SERVICE_ACCOUNT_TOKEN"] = self._service_token
-        if (state_home := self._state_home()) is not None:
+        if self._requires_own_token:
             env.pop("ONEPASSWORD_CACHE", None)
-            env["ONEPASSWORD_HOME"] = str(state_home)
+            env.pop("ONEPASSWORD_HOME", None)
         return env
 
     def _connect_credentials(self):
@@ -445,9 +446,10 @@ class OnePasswordLoginBackend(LoginBackend):
         self._check_credential()
         onepass = self._onepass()
         account = self._account_key()
-        proc = run_cli([str(onepass), "--account", account, *args], env=self._env(),
-                       timeout=_TIMEOUT, label="onepass", timeout_message="onepass timed out",
-                       stdin=subprocess.DEVNULL)
+        with onepass_environment(self._env(), isolated=self._requires_own_token) as env:
+            proc = run_cli([str(onepass), "--account", account, *args], env=env,
+                           timeout=_TIMEOUT, label="onepass", timeout_message="onepass timed out",
+                           stdin=subprocess.DEVNULL)
         if proc.returncode != 0:
             raise RuntimeError(f"onepass failed: {safe_diagnostic(proc.stderr or '')}")
         return proc
@@ -455,15 +457,16 @@ class OnePasswordLoginBackend(LoginBackend):
     def _read_live(self, references: dict[str, str], *, allow_blank: bool = False) -> dict[str, str]:
         """Current field values by exact reference, never from any cache."""
         self._check_credential()
-        return read_live(self._onepass(), references, account=self._account_key(), child_env=self._env(),
-                         allow_blank=allow_blank)
+        with onepass_environment(self._env(), isolated=self._requires_own_token) as env:
+            return read_live(self._onepass(), references, account=self._account_key(), child_env=env,
+                             allow_blank=allow_blank)
 
     def _listing_key(self) -> _ListingKey:
         # Everything that decides who answers (profile, binary, canonical account, onepass state
         # and its stored bindings, token), so another identity never sees a listing.
-        state_home = self._state_home()
-        identity = onepass_identity(self._onepass(), self._account_key(),
-                                    str(state_home) if state_home else self._env().get("ONEPASSWORD_HOME", ""))
+        env = self._env()
+        identity = onepass_identity(self._onepass(), self._account_key(), env.get("ONEPASSWORD_HOME"),
+                                    env=env, store=self._profile_home if self._requires_own_token else None)
         return (self.name, str(self._profile_home), identity, _fingerprint(self._service_token))
 
     def _item_list_json(self) -> str:
@@ -478,6 +481,7 @@ class OnePasswordLoginBackend(LoginBackend):
         with _LISTING_LOCK:
             hit = _LISTING_CACHE.get(key)
             if hit and time.monotonic() - hit[0] < max_age:
+                self._fill_metadata.listing_cached = True
                 return hit[1]
             pending = _LISTING_INFLIGHT.get(("display", key))
             owner = pending is None
@@ -513,6 +517,9 @@ class OnePasswordLoginBackend(LoginBackend):
                 (_LISTING_TRUNCATED.add if truncated else _LISTING_TRUNCATED.discard)(key)
         pending.set_result(out)
         return out
+
+    def listing_was_cached(self) -> bool:
+        return getattr(self._fill_metadata, "listing_cached", False)
 
     def listing_truncated(self) -> bool:
         """True when this account's last listing hit onepass's item limit (so it is partial)."""
@@ -774,6 +781,7 @@ class OnePasswordLoginBackend(LoginBackend):
 
     # ── backend contract ───────────────────────────────────────────────────
     def list_items(self, *, fresh: bool = False) -> list[VaultItemMeta]:
+        self._fill_metadata.listing_cached = False
         self._connect_credentials()  # Misconfigured Connect must never fall back to another route.
         if self._connect_credentials()[1]:
             out = []

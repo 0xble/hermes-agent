@@ -36,6 +36,20 @@ _AUTO_PINNED_HOME = None
 _MULTIPLEX_CONTEXT: ContextVar[bool] = ContextVar("_MULTIPLEX_CONTEXT", default=False)
 
 
+# A detached worker serves exactly one owner for its entire lifetime. Its own
+# HERMES_HOME already equals the target, even on a cross-profile dispatch.
+_routed_worker = False
+
+
+def mark_routed_worker() -> None:
+    global _routed_worker
+    _routed_worker = True
+
+
+def is_routed_worker() -> bool:
+    return _routed_worker
+
+
 def set_multiplex_active(active: bool) -> None:
     """Mark whether the process is a profile multiplexer (get_secret fails closed).
 

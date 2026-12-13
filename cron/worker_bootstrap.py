@@ -54,6 +54,11 @@ def worker_bootstrap() -> None:
 
     from hermes_cli._startup_fast import project_root_str
     activate_dependencies(Path(project_root_str()))
+    if os.environ[WORKER_MARKER] == "routed":
+        # Persist the scope through finish_worker_boot consuming the marker. Do not
+        # repin the worker's general home: it must still load the owner's dotenv.
+        from agent.secret_scope import mark_routed_worker
+        mark_routed_worker()
 
 
 def finish_worker_boot() -> None:

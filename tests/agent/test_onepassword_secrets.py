@@ -1121,7 +1121,7 @@ def _routed_profile(tmp_path):
 
 def test_onepass_routed_profile_uses_private_state_and_its_own_token(monkeypatch, tmp_path):
     """A profile this process serves for someone else never reaches the launch profile's
-    stored onepass bindings or shared manifest cache: private state home, own token, live run."""
+    stored onepass bindings or shared manifest cache: private state home, own token, cache-first run."""
     binary = _fake_batch_binary(tmp_path)
     launch_state = tmp_path / "launch-onepass"
     launch_state.mkdir()
@@ -1134,8 +1134,9 @@ def test_onepass_routed_profile_uses_private_state_and_its_own_token(monkeypatch
         home_path=profile, use_cache=False)
     assert secrets == {"A": "first\nsecond", "B": "other"} and warnings == []
     calls = _provider_calls(tmp_path)
-    assert [c["cmd"][:1] for c in calls] == [["run"]]
-    assert calls[0]["home"] == str(profile / "onepass_state") and calls[0]["token"]
+    assert [c["cmd"] for c in calls] == [["secrets", "run"]]
+    assert calls[0]["cached"] == calls[0]["live"] == 1
+    assert calls[0]["home"] and not Path(calls[0]["home"]).exists() and calls[0]["token"]
     assert not (profile / "onepass_state" / "auth.json").exists()
 
 
@@ -1253,7 +1254,7 @@ def test_onepass_exact_canonical_key_wins_over_another_rows_selector(monkeypatch
     assert {c["account"] for c in _provider_calls(tmp_path)} == {"personal"}
 
 
-@pytest.mark.parametrize("switch", ["ONEPASSWORD_ACCOUNT", "ONEPASSWORD_HOME", "stored_binding"])
+@pytest.mark.parametrize("switch", ["ONEPASSWORD_ACCOUNT", "ONEPASSWORD_HOME", "ONEPASSWORD_CACHE", "stored_binding"])
 def test_onepass_cache_never_crosses_an_identity_switch(monkeypatch, tmp_path, switch):
     """Same references, different effective onepass identity: the second fetch must ask onepass,
     never serve the first identity's cached values."""
@@ -1269,6 +1270,8 @@ def test_onepass_cache_never_crosses_an_identity_switch(monkeypatch, tmp_path, s
     op._CACHE.clear()
     if switch == "ONEPASSWORD_ACCOUNT":
         monkeypatch.setenv("ONEPASSWORD_ACCOUNT", "hostandhome")
+    elif switch == "ONEPASSWORD_CACHE":
+        monkeypatch.setenv(switch, str(tmp_path / "other-cache"))
     elif switch == "ONEPASSWORD_HOME":
         other = tmp_path / "state-b"
         other.mkdir()
@@ -1281,9 +1284,15 @@ def test_onepass_cache_never_crosses_an_identity_switch(monkeypatch, tmp_path, s
 
 def test_onepass_registry_is_reread_after_a_reinstall(monkeypatch, tmp_path):
     binary = _fake_batch_binary(tmp_path)
-    op.fetch_onepassword_secrets(references={"A": "op://V/I/a"}, binary=binary, account="my", use_cache=False)
+    def fetch():
+        return op.fetch_onepassword_secrets(references={"A": "op://V/I/a"}, binary=binary,
+                                            account="my", home_path=tmp_path)[0]["A"]
+
+    assert fetch() == "first\nsecond"
+    state = tmp_path / "state.json"
+    state.write_text(state.read_text().replace("UUIDPERSONAL", "NEWPERSONAL").replace("first", "new"))
     binary.write_text(binary.read_text() + "\n# reinstalled\n")
-    op.fetch_onepassword_secrets(references={"A": "op://V/I/a"}, binary=binary, account="my", use_cache=False)
+    assert fetch() == "new\nsecond"
     assert [c["cmd"] for c in _fake_calls(tmp_path)].count(["registry", "list"]) == 2
 
 

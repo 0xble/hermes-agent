@@ -480,7 +480,7 @@ def browser_vault_list(kind: Optional[str] = None, origin: Optional[str] = None)
             from agent.vault_origin_aliases import apply_origin_aliases
             metas = apply_origin_aliases(backend.list_items())
             # A cached 1Password display listing can hide an item added by the user moments ago.
-            # An origin-filtered miss is the one case where freshness is worth another op call;
+            # An origin-filtered miss is the one case where freshness is worth another onepass call;
             # matching cached logins, other filters, and unfiltered listings keep the quota-saving path.
             if (origin is not None and kind in (None, "login")
                     and (backend.name == "onepassword" or backend.name.startswith("onepassword@"))
@@ -489,7 +489,7 @@ def browser_vault_list(kind: Optional[str] = None, origin: Optional[str] = None)
                         for saved_origin in (meta.allowed_origins or (meta.origin,))
                     ) for meta in metas)):
                 from agent.vault_backends.onepassword import OnePasswordLoginBackend
-                if isinstance(backend, OnePasswordLoginBackend):
+                if isinstance(backend, OnePasswordLoginBackend) and backend.listing_was_cached():
                     metas = apply_origin_aliases(backend.list_items(fresh=True))
         except Exception as exc:
             errors.append({"backend": backend.name, "error": str(exc)[:200]})
@@ -527,7 +527,7 @@ def browser_vault_list(kind: Optional[str] = None, origin: Optional[str] = None)
     if not items:
         out["hint"] = ("No matching vault items for this filter. Try another kind or origin." if kind is not None or origin is not None else
                        "No saved logins. On a login page, type a password you fetched yourself from an authorized store "
-                       "for that service (credential CLI or 1Password CLI), or call browser_vault_save_login to ask the "
+                       "for that service (onepass), or call browser_vault_save_login to ask the "
                        "user to save one. If the site asks for a code, fetch the newest matching code from the intended "
                        "1Password item, mailbox, or phone and type it with the browser input tool. Card number, expiry, "
                        "and CVC from the routed 1Password Credit Card item may be typed on the verified merchant "

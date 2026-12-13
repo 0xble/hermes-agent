@@ -477,6 +477,7 @@ def test_launch_external_worker_treats_a_routed_fire_as_multiplexed(tmp_path, mo
         reset_hermes_home_override(home_token)
 
     assert payloads[0]["multiplex_active"] is True
+    assert spawned[0][1]["env"][scheduler.WORKER_MARKER] == "routed"
     assert "LAUNCH_ONLY_SECRET" not in spawned[0][1]["env"]
     assert not secret_scope.is_multiplex_active()  # enabled for the handoff span only
     assert os.environ["LAUNCH_ONLY_SECRET"] == "launch-secret"  # parent untouched

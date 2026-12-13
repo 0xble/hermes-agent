@@ -61,6 +61,7 @@ def backend():
     with patch("agent.secret_scope.get_secret",
                side_effect=lambda name, default="": secrets.get(name, "dummy-service-token")):
         backend = OnePasswordLoginBackend()
+    backend._listing_key = Mock(return_value=(backend.name, "fixture", "personal", "synthetic"))
     backend._run = Mock()
     backend._read_live = Mock()
     return backend
