@@ -736,6 +736,18 @@ def test_unroutable_owner_notice_leaves_incident_detected(tmp_path, monkeypatch)
     assert scheduler.drain_delivery_queue(adapters={}, loop=None) == 0
 
 
+def test_the_owner_notice_points_at_the_saved_output_not_cron_list(tmp_path, monkeypatch):
+    from cron import owner_alerts
+
+    sent = []
+    monkeypatch.setattr(owner_alerts, "queue_owner_failure",
+                        lambda job, receipt, content, **kw: sent.append(content))
+    monkeypatch.setattr("cron.jobs._job_output_dir", lambda job_id: tmp_path / "output" / job_id)
+    owner_alerts.queue_delivery_failure({"id": "job-o", "name": "check-in"}, "exec-o", "chat not found")
+    assert str(tmp_path / "output" / "job-o") in sent[0]
+    assert "cron list` shows it" not in sent[0]
+
+
 def test_delivered_and_failure_notice_sends_never_alert_the_owner(tmp_path, monkeypatch):
     import cron.delivery_queue as queue
 

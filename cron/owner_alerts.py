@@ -42,13 +42,17 @@ def queue_delivery_failure(job: dict, execution_id: str, error: str, *, status: 
     """Tell the owner a result's send failed for good, once per execution.
 
     The run succeeded and its output exists, but the queue marked the send ``failed`` or
-    ``unknown``, which only ``hermes cron list`` showed. ``error`` is the queue's stored,
+    ``unknown``, which only ``hermes cron list`` showed. The notice names the job's output directory. ``error`` is the queue's stored,
     redacted error. Failure notices are never alerted about again (a failing failure lane would
     otherwise loop), and the receipt makes a retried call a no-op.
     """
     name = job.get("name") or job.get("id")
     outcome = "may not have been delivered" if status == "unknown" else "was not delivered"
+    try:
+        from cron.jobs import _job_output_dir
+        where = f"Saved run output, when the run kept one, is in {_job_output_dir(job['id'])}."
+    except ValueError:  # an id that cannot name an output directory
+        where = "`hermes cron list` shows the delivery status."
     queue_owner_failure(
         job, f"delivery-failed:{execution_id}",
-        f"The result of {name} ({job.get('id')}) ran but {outcome}: {error}. "
-        "The full output is saved with the job (`hermes cron list` shows it).")
+        f"The result of {name} ({job.get('id')}) ran but {outcome}: {error}. {where}")

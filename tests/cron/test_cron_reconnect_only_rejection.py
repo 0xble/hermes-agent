@@ -338,3 +338,25 @@ def test_rejected_wakeup_after_durable_admission_is_still_a_deferral(monkeypatch
     assert [row["content"] for row in dl.sweep_failed_for_runtime("telegram", profile="satellite")] == ["the report"]
     assert t.job["_delivery_deferred_targets"] == ["telegram:-100:42"]
     assert any("queued 1 delivery row" in e for e in errors)
+
+
+def test_a_wholly_reconnect_deferred_result_does_not_alert_through_the_full_router(monkeypatch, gateway_loop):
+    """The live lane's expected reconnect rejection is not itself a loss: once standalone fails
+    and every part is in the ledger, ``_deliver_result`` reports a deferral, so no owner notice."""
+    t = _degraded_target(monkeypatch, gateway_loop, "full-router")
+    t.job.update(deliver="telegram:-100:42", wrap_response=False)
+    t.live_adapter_ready = True
+
+    async def send(platform, chat_id, content, metadata=None):
+        return SendResult(success=False, error="send_path_degraded", retryable=True)
+
+    t.transport.send = send
+    monkeypatch.setattr(sd, "_prepare_target_delivery", lambda *a, **kw: t)
+    monkeypatch.setattr(sd, "_short_reconnect_wait", lambda *a: None)
+    monkeypatch.setattr(sd, "_standalone_send", lambda *a, **kw: (None, "no token"))
+    error = sd._deliver_result(t.job, "answer\n[[copy]]\ncopy\n[[/copy]]")
+    assert "queued 2 delivery rows" in error
+    assert sorted(row["content"].strip() for row in dl.sweep_failed_for_runtime("telegram", profile="satellite")) == [
+        "[[copy]]\ncopy\n[[/copy]]", "answer"]
+    assert t.job["_delivery_deferred_targets"] == ["telegram:-100:42"]
+    assert t.job["_delivery_deferred_only"] is True

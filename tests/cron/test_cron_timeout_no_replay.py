@@ -93,3 +93,32 @@ def test_timeout_preserves_only_unattempted_payloads(monkeypatch, timed_out_payl
     else:
         queue.assert_not_called()
     assert "may still be in flight" in target_errors[0]
+
+
+def test_a_real_sender_timeout_on_a_copy_block_keeps_the_untouched_suffix(monkeypatch):
+    """Through the real standalone sender: the timed-out block is not replayed, later blocks are."""
+    import gateway.outbound.send as smt
+    from gateway import delivery_ledger as ledger
+    from gateway.copy_blocks import wrap_copy_block
+
+    async def send_to_platform(platform, pconfig, chat_id, message, **kwargs):
+        if message == "first copy":
+            await asyncio.Event().wait()  # only the send timeout ends it
+        return {"success": True}
+
+    monkeypatch.setattr(smt, "_send_to_platform", send_to_platform)
+    monkeypatch.setattr(delivery._sched, "_interpreter_shutting_down", lambda *args: False)
+    monkeypatch.setattr(delivery, "_get_standalone_send_timeout", lambda: 0.05)
+    fields = {name: None for name in delivery._TargetDelivery.__dataclass_fields__}
+    fields.update(job={"id": "real-timeout"}, platform=Platform.TELEGRAM, platform_name="telegram",
+                  chat_id="42", thread_id=None, live_error="send_path_degraded", transport=None,
+                  pconfig=SimpleNamespace(extra={}))
+    target = delivery._TargetDelivery(**fields)
+    target_errors, delivery_errors = [], []
+    assert delivery._deliver_standalone(target, "answer", [], target_errors, delivery_errors,
+                                        copy_blocks=["first copy", "second copy"])
+    assert target.standalone_in_flight and "may still be in flight" in target_errors[0]
+    with ledger._connect() as conn:
+        recovered = conn.execute("SELECT content FROM delivery_obligations").fetchall()
+    assert recovered == [(wrap_copy_block("second copy"),)]
+    assert "_delivery_deferred_targets" not in target.job
