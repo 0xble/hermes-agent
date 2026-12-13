@@ -171,22 +171,28 @@ def _definitive_refusal(exc: BaseException | None) -> bool:
     return isinstance(exc, (RuntimeStoreError, WriterMutexTimeout))
 
 
-def _execute_members(conn, batch: list[_Member], started: float) -> list[_Member]:
+def _execute_members(conn, batch: list[_Member], started: float, queue: _Queue) -> list[_Member]:
     """Run members until the hold budget is spent. Returns the members left for a later batch.
 
     ``started`` is when the writer mutex was taken. Each member is I/O-bound on a large store,
     so one batch of many can hold the mutex for seconds while every other writer waits. Past the
-    budget the unrun members are cut from ``batch`` and the caller requeues them behind this
+    budget the unrun members are cut from ``batch`` and requeued at the queue front, behind this
     commit. A member already refused at admission stays in ``batch`` so its refusal is settled
-    now and cannot be overwritten by a later queue timeout."""
+    now and cannot be overwritten by a later queue timeout.
+
+    The deadline check and the requeue share one ``queue.lock`` critical section. A follower
+    reaching its deadline decides under the same lock whether it is still queued, so it either
+    times out of the queue or sees a member that is already running, never one in between."""
     for index, member in enumerate(batch):
-        now = time.monotonic()
         later = [m for m in batch[index:] if m.error is None]
-        # A member past its own patience stays: a drained receipt must never report a timeout.
-        if index and now - started >= HOLD_BUDGET_S and later and all(now < m.deadline for m in later):
-            batch[index:] = [m for m in batch[index:] if m.error is not None]
-            add_write_rows('receipt_batch', len(batch))
-            return later
+        if index and later and time.monotonic() - started >= HOLD_BUDGET_S:
+            with queue.lock:
+                # A member past its own patience stays: a drained receipt must never report a timeout.
+                if all(time.monotonic() < m.deadline for m in later):
+                    batch[index:] = [m for m in batch[index:] if m.error is not None]
+                    queue.pending[:0] = [m for m in later if m not in queue.pending]
+                    add_write_rows('receipt_batch', len(batch))
+                    return later
         if member.error is not None:
             continue  # Refused at admission, before SQLite saw this member.
         conn.execute(f'SAVEPOINT {_SAVEPOINT}')
@@ -234,19 +240,15 @@ def _retry_member(member: _Member) -> None:
 def _lead(db, queue: _Queue, leader: _Member) -> None:
     from hermes_state_runtime import RuntimeStoreError
     batch: list[_Member] = []
-    deferred: list[_Member] = []
     callback_finished = False
     hold: list[float] = []
     skipped = object()
 
     def write(conn):
         nonlocal callback_finished
-        deferred[:] = _execute_members(conn, batch, hold[0])
-        if deferred:
-            # Requeue at the cut, not at handoff: a stalled COMMIT must not strand a receipt that
-            # never ran outside the queue where its follower can still time it out.
-            with queue.lock:
-                queue.pending[:0] = [m for m in deferred if m not in queue.pending]
+        # Deferred members are requeued inside the cut, not at handoff: a stalled COMMIT must
+        # not strand a receipt that never ran outside the queue where its follower can time it out.
+        _execute_members(conn, batch, hold[0], queue)
         callback_finished = True
 
     # Keep the batch identity for retry/injection hooks, while preserving the
