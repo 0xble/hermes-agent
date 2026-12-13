@@ -1,20 +1,23 @@
-"""1Password Login and Credit Card items as a vault backend (``op`` CLI).
+"""1Password Login and Credit Card items as a vault backend, through the ``onepass`` CLI.
 
-Unlock: ``op signin --raw`` with the master password on stdin (desktop-app
-integration or account-level auth) mints an ``OP_SESSION_<account>`` token.
-A configured service-account token skips the prompt entirely (headless).
-List: ``op item list --categories Login,"Credit Card" --format json`` → title,
-urls, username / masked card number. Display listings are reused for 15 minutes and fetched
-single-flight. Fill authorization instead resolves exactly one handle with a fresh metadata-only
-``op item get <id> --vault <vault-id> --format json``; its verified vault is then used for the
-secret read. Cards carry no origin: the browser binds them to the page it is on and the user
-confirms that origin per fill.
+Hermes never runs ``op`` itself. onepass authenticates each canonical account with
+its own stored binding (falling back to the service-account token Hermes passes),
+so there is nothing to unlock here.
+List: ``onepass item list --json --categories LOGIN,CREDIT_CARD`` → title, urls,
+username / masked card number. Display listings are reused for 15 minutes and fetched
+single-flight. Fill authorization instead resolves exactly one handle with a fresh
+``onepass item get <id> --vault <vault-id> --field-metadata --json``: live field shape
+(id, type, purpose, label, section, populated), never values. The secret read then
+names exact fields of that verified item (``op://<vault-id>/<item-id>/<field-id>``,
+``?attribute=otp`` for a one-time code) and resolves them with ``onepass run``, which
+never serves a cache. Cards carry no origin: the browser binds them to the page it
+is on and the user confirms that origin per fill.
 
 Additional accounts (``vault.onepassword.accounts``) are separate backend instances
-with ``op@<alias>:`` handles. Each authenticates only with its own service-account
-token (never Connect, never an interactive session), so a handle can never resolve
-under another account's credential. ``browser_account`` pins an account's fills to
-one named Camofox browser account.
+with ``op@<alias>:`` handles. Each requires its own service-account token (never
+Connect, never an interactive session), so a handle can never resolve under another
+account's credential. ``browser_account`` pins an account's fills to one named
+Camofox browser account.
 """
 
 from __future__ import annotations
@@ -33,16 +36,20 @@ from typing import Dict, List, Optional, Tuple
 
 from agent.secret_sources._cache import fingerprint as _fingerprint
 from agent.secret_sources.base import run_cli
-from agent.secret_sources.onepassword import _OP_ENV_ALLOWLIST, _scrub, find_onepass as find_op
+from agent.secret_sources.onepassword import (
+    _OP_ENV_ALLOWLIST,
+    _scrub,
+    canonical_account,
+    find_onepass,
+    read_live,
+)
 from agent.vault_backends.base import (
     FILL_METADATA_NOT_APPLICABLE,
     FILL_METADATA_TTL_SECONDS,
     LoginBackend,
     MissingCredential,
     UnlockRequired,
-    run_with_stdin_secret,
 )
-from agent.vault_backends import unlock as _unlock
 from agent.vault_store import VaultItemMeta, normalize_origin, normalize_otp_secret, totp_now
 from datetime import UTC
 
@@ -51,15 +58,16 @@ logger = logging.getLogger(__name__)
 _TIMEOUT = 30.0
 _DEFAULT_TOKEN_ENV = "OP_SERVICE_ACCOUNT_TOKEN"
 _ALIAS_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
-_CATEGORIES = "Login,Credit Card"  # one listing feeds both metadata and the vault selector
-# `op item list` output (metadata only, never secrets), keyed per backend, account and
-# credential fingerprint. Every `op` call spends the account's daily request quota.
+_CATEGORIES = "LOGIN,CREDIT_CARD"  # one listing feeds both metadata and the vault selector
+_LIST_LIMIT = 1000  # onepass's ceiling for one listing
+# `onepass item list` output (metadata only, never secrets), keyed per backend, account and
+# credential fingerprint. Every provider call spends the account's daily request quota.
 # Display listings (browser_vault_list) reuse an answer for 15 minutes.
 _LISTING_TTL_SECONDS = 900.0
 _FILL_METADATA_TTL_SECONDS = FILL_METADATA_TTL_SECONDS
 _LISTING_CACHE: dict[tuple[str, str, str], tuple[float, str]] = {}
 # Single flight: concurrent callers wanting the same listing or item metadata wait on one
-# `op` call. Fill authorization does not use the display cache as authority.
+# onepass call. Fill authorization does not use the display cache as authority.
 _LISTING_INFLIGHT: dict[tuple[str, tuple[str, str, str]], Future] = {}
 _ITEM_META_INFLIGHT: dict[tuple[tuple[str, str, str], str], Future] = {}
 _LISTING_LOCK = threading.Lock()
@@ -99,12 +107,27 @@ def _card_secret(fields) -> dict[str, str]:
         if fid in _CARD_FIELD_IDS:
             out[_CARD_FIELD_IDS[fid]] = "".join(ch for ch in value if ch.isdigit()) if fid == "ccnum" else value.strip()
         elif fid == "expiry":
-            digits = "".join(ch for ch in value if ch.isdigit())
-            if len(digits) == 6:  # YYYYMM as op emits it
-                out["exp_year"], out["exp_month"] = digits[:4], digits[4:]
+            if expiry := _card_expiry(value):
+                out["exp_year"], out["exp_month"] = expiry
         elif label in ("zip", "zip code", "postal code", "postcode") and "billing_postal_code" not in out:
             out["billing_postal_code"] = value.strip()
     return out
+
+
+def _card_expiry(value: str) -> Optional[Tuple[str, str]]:
+    """``(YYYY, MM)`` from op's stored ``YYYYMM`` or a rendered ``MM/YYYY``. A two-digit
+    year is ambiguous and ignored."""
+    value = value.strip()
+    for sep in ("/", "-", " "):
+        if sep in value:
+            month, _, year = value.partition(sep)
+            month, year = month.strip(), year.strip()
+            if month.isdigit() and year.isdigit() and 1 <= int(month) <= 12 and len(year) == 4:
+                return year, month.zfill(2)
+            return None
+    if len(value) == 6 and value.isdigit() and 1 <= int(value[4:]) <= 12:
+        return value[:4], value[4:]
+    return None
 
 
 def _login_password(fields) -> str:
@@ -135,11 +158,71 @@ def _login_password(fields) -> str:
     return candidates[0]
 
 
+def _field_reference(vault_id: str, item_id: str, field: dict, *, otp: bool = False) -> str:
+    section = field.get("section")
+    section_id = section.get("id") if isinstance(section, dict) else None
+    parts = [vault_id, item_id, *([section_id] if isinstance(section_id, str) and section_id else []), field["id"]]
+    return "op://" + "/".join(parts) + ("?attribute=otp" if otp else "")
+
+
+def _shaped_fields(item: dict) -> list:
+    """Field metadata from ``--field-metadata``: shape only, ``populated`` instead of a value."""
+    fields = item.get("fields")
+    if not isinstance(fields, list) or any(
+        not isinstance(f, dict) or not isinstance(f.get("id"), str) or not f["id"]
+        or not isinstance(f.get("type"), str) for f in fields
+    ):
+        raise RuntimeError("1Password item has no usable field metadata")
+    return fields
+
+
+def _login_password_field(fields) -> dict:
+    """Which field holds the login password, chosen exactly as ``_login_password`` chooses a value."""
+    native, custom = [], []
+    for field in fields:
+        if not field.get("populated"):
+            continue
+        purpose = field.get("purpose")
+        if purpose == "PASSWORD":
+            native.append(field)
+        elif purpose in (None, "") and field.get("type") != "OTP" and any(
+            isinstance(field.get(key), str) and field[key].strip().lower() == "password"
+            for key in ("id", "label")
+        ):
+            custom.append(field)
+    candidates = native or custom
+    if len(candidates) != 1:
+        raise RuntimeError("1Password login requires one populated password field")
+    return candidates[0]
+
+
+def _otp_field(fields) -> Optional[dict]:
+    """The first populated one-time-password field, whatever its label or section."""
+    return next((f for f in fields if f.get("type") == "OTP" and f.get("populated")), None)
+
+
+def _card_fields(fields) -> list:
+    """Populated Credit Card fields ``_card_secret`` maps, by stable id or ZIP label."""
+    zip_labels = ("zip", "zip code", "postal code", "postcode")
+    return [f for f in fields if f.get("populated") and (
+        f["id"] in _CARD_FIELD_IDS or f["id"] == "expiry"
+        or str(f.get("label") or "").strip().lower() in zip_labels)]
+
+
+def _op_shaped_row(row: dict) -> dict:
+    """An onepass item row in the shape the rest of this backend reads (``id``, ``vault.id``)."""
+    item = {"id": row.get("item_id"), "title": row.get("title"), "category": row.get("category"),
+            "vault": {"id": row.get("vault_id")}, "urls": row.get("urls") or [],
+            "additional_information": row.get("additional_information") or ""}
+    if "fields" in row:
+        item["fields"] = row["fields"]
+    return item
+
+
 class OnePasswordLoginBackend(LoginBackend):
     name = "onepassword"
     display_name = "1Password"
     prefix = "op:"
-    needs_unlock = True
     binds_cards_to_page = True
 
     def __init__(self, cfg: Optional[dict] = None, *, alias: str = ""):
@@ -151,7 +234,6 @@ class OnePasswordLoginBackend(LoginBackend):
             self.name = f"onepassword@{alias}"
             self.display_name = f"1Password ({alias})"
             self.prefix = f"op@{alias}:"
-            self.needs_unlock = False  # service-account only; there is nothing to prompt for
             self.browser_account = str(self.cfg.get("browser_account") or "").strip().lower()
         from agent.secret_scope import current_secret_scope_home, get_secret, load_env_file
         self._token_env = str(self.cfg.get("service_account_token_env") or _DEFAULT_TOKEN_ENV)
@@ -200,13 +282,17 @@ class OnePasswordLoginBackend(LoginBackend):
 
     # ── auth ────────────────────────────────────────────────────────────────
 
-    def _op(self) -> Path:
-        op = find_op(str(self.cfg.get("binary_path") or ""))
-        if op is None:
-            raise RuntimeError("1Password CLI (op) not found — install it or set vault.onepassword.binary_path")
-        return op
+    def _onepass(self) -> Path:
+        onepass = find_onepass(str(self.cfg.get("binary_path") or ""))
+        if onepass is None:
+            raise RuntimeError("onepass not found — install it or set vault.onepassword.binary_path")
+        return onepass
 
-    def _env(self, session_token: Optional[str]) -> dict[str, str]:
+    def _account_key(self) -> str:
+        # Fails closed: an unregistered name must not fall back to onepass's default account.
+        return canonical_account(self._onepass(), str(self.cfg.get("account") or ""))
+
+    def _env(self) -> dict[str, str]:
         from agent.secret_scope import get_secret
         env = {k: os.environ[k] for k in _OP_ENV_ALLOWLIST if k in os.environ and not k.startswith("OP_CONNECT_")}
         # Connect credentials outrank OP_SERVICE_ACCOUNT_TOKEN inside op, so they must come from the
@@ -216,15 +302,9 @@ class OnePasswordLoginBackend(LoginBackend):
             if v := get_secret(k, ""):
                 env[k] = v
         env["NO_COLOR"] = "1"
-        account = str(self.cfg.get("account") or "")
-        if account:
-            env["OP_ACCOUNT"] = account
         if self._service_token:
+            # onepass prefers the account's own stored binding; this is the headless fallback.
             env["OP_SERVICE_ACCOUNT_TOKEN"] = self._service_token
-        elif session_token:
-            # op signin --raw prints the bare token; the env var name carries the account shorthand,
-            # which op also accepts as plain OP_SESSION for the default account.
-            env[f"OP_SESSION_{account}" if account else "OP_SESSION"] = session_token
         return env
 
     def _connect_credentials(self):
@@ -319,60 +399,41 @@ class OnePasswordLoginBackend(LoginBackend):
                              identifier_type="username" if username else None, identifier=username,
                              allowed_origins=_web_origins(origins))
 
-    def is_unlocked(self) -> bool:
-        try:
-            _, connect_token = self._connect_credentials()
-        except RuntimeError:
-            return False
-        return bool(connect_token) or bool(self._service_token) or _unlock.is_unlocked(self.name)
-
-    def unlock(self, master_password: str) -> None:
-        """Mint a session token from the master password (consumed on stdin, never argv)."""
-        if self.alias:
-            raise MissingCredential(self._missing_token_error())
-        generation = _unlock.begin_unlock(self.name)
-        cmd = [str(self._op()), "signin", "--raw"]
-        if account := str(self.cfg.get("account") or ""):
-            cmd += ["--account", account]
-        proc = run_with_stdin_secret(cmd, env=self._env(None), secret=master_password, timeout=_TIMEOUT, label="op")
-        token = (proc.stdout or "").strip()
-        if proc.returncode != 0 or not token:
-            raise RuntimeError(f"1Password unlock failed: {_scrub(proc.stderr or '')[:200] or 'no session token'}")
-        if not _unlock.store_session_token(self.name, token, generation):
-            raise RuntimeError("1Password was locked while unlocking; try again")
-
     def _missing_token_error(self) -> str:
         return f"{self.display_name} needs its service-account token in {self._token_env}"
 
-    def _run(self, *args: str) -> str:
+    def _check_credential(self) -> None:
+        # An additional account must never fall back to onepass's binding for another account.
         if self.alias and not self._service_token:
             raise MissingCredential(self._missing_token_error())
-        token = None if self._service_token else _unlock.get_session_token(self.name)
-        if not self._service_token and not token:
-            raise UnlockRequired(self)
-        proc = run_cli([str(self._op()), *args], env=self._env(token), timeout=_TIMEOUT, label="op",
-                       timeout_message="op timed out", stdin=subprocess.DEVNULL)
+
+    def _run(self, *args: str) -> str:
+        """One metadata-only onepass call (``item list`` / ``item get``) for this account."""
+        self._check_credential()
+        onepass = self._onepass()
+        account = self._account_key()
+        proc = run_cli([str(onepass), *(["--account", account] if account else []), *args], env=self._env(),
+                       timeout=_TIMEOUT, label="onepass", timeout_message="onepass timed out",
+                       stdin=subprocess.DEVNULL)
         if proc.returncode != 0:
-            err = _scrub(proc.stderr or "")
-            # A service account never holds a session, so an auth failure there is not a lock to undo:
-            # surface op's own error instead of an unlock prompt that reports "already unlocked".
-            if not self._service_token and any(w in err.lower() for w in ("session", "sign in", "not signed in")):
-                _unlock.lock(self.name)
-                raise UnlockRequired(self)
-            raise RuntimeError(f"op failed: {err[:200]}")
+            raise RuntimeError(f"onepass failed: {_scrub(proc.stderr or '')[:200]}")
         return proc.stdout or ""
+
+    def _read_live(self, references: dict[str, str]) -> dict[str, str]:
+        """Current field values by exact reference, never from any cache."""
+        self._check_credential()
+        return read_live(self._onepass(), references, account=self._account_key(), child_env=self._env())
 
     def _listing_key(self) -> tuple[str, str, str]:
         # The credential's fingerprint, so another account, token or session never sees a listing.
-        credential = self._service_token or _unlock.get_session_token(self.name) or ""
-        return (self.name, str(self.cfg.get("account") or ""), _fingerprint(credential))
+        return (self.name, str(self.cfg.get("account") or ""), _fingerprint(self._service_token))
 
     def _item_list_json(self) -> str:
         """Display listing: reuses any listing younger than ``_LISTING_TTL_SECONDS``."""
         return self._shared_listing(_LISTING_TTL_SECONDS)
 
     def _shared_listing(self, max_age: float) -> str:
-        """One display ``op item list`` per credential at a time; concurrent callers share it.
+        """One display ``onepass item list`` per credential at a time; concurrent callers share it.
         Fill authorization intentionally has a different path: it reads one item's current
         metadata instead of treating this account-wide, display-oriented cache as authority."""
         key = self._listing_key()
@@ -389,7 +450,11 @@ class OnePasswordLoginBackend(LoginBackend):
             return pending.result()
         started = time.monotonic()
         try:
-            out = self._run("item", "list", "--categories", _CATEGORIES, "--format", "json")
+            rows = json.loads(self._run("item", "list", "--json", "--categories", _CATEGORIES,
+                                        "--limit", str(_LIST_LIMIT)) or "[]")
+            if not isinstance(rows, list):
+                raise RuntimeError("Invalid 1Password item listing")
+            out = json.dumps([_op_shaped_row(row) for row in rows if isinstance(row, dict)])
         except BaseException as exc:
             with _LISTING_LOCK:
                 if _LISTING_INFLIGHT.get(("display", key)) is pending:
@@ -436,16 +501,10 @@ class OnePasswordLoginBackend(LoginBackend):
         if not isinstance(vault_id, str) or not vault_id:
             return None
         try:
-            detail = json.loads(self._run("item", "get", item_id, "--vault", vault_id, "--format", "json"))
-            if (not isinstance(detail, dict) or detail.get("id") != item_id
-                    or (detail.get("vault") or {}).get("id") != vault_id
-                    or detail.get("category") != "LOGIN" or detail.get("state", "ACTIVE") != "ACTIVE"):
+            detail = self._read_item_metadata(item_id, vault_id, ("LOGIN",))
+            if detail is None:
                 return None
-            fields = detail.get("fields")
-            if not isinstance(fields, list) or any(not isinstance(f, dict) or not isinstance(f.get("type"), str)
-                                                   for f in fields):
-                return None
-            available = any(f["type"] == "OTP" for f in fields)
+            available = _otp_field(_shaped_fields(detail)) is not None
         except (RuntimeError, UnlockRequired, OSError, ValueError, TypeError, AttributeError):
             # A lookup failure is unknown, not evidence that the item has no OTP.
             return None
@@ -517,26 +576,30 @@ class OnePasswordLoginBackend(LoginBackend):
         ))
 
     def _read_item_metadata(self, item_id: str, vault_id: str, categories) -> Optional[dict]:
+        """Live item metadata plus field shape (``--field-metadata``: never values)."""
         try:
             raw = json.loads(self._run(
-                "item", "get", item_id, "--vault", vault_id, "--format", "json"
+                "item", "get", item_id, "--vault", vault_id, "--field-metadata", "--json"
             ) or "{}")
+        except _ItemMetadataRetry:
+            raise
         except BaseException as exc:
             if self._metadata_error_is_retryable(exc):
                 raise _ItemMetadataRetry(str(exc)) from exc
             raise
         if not isinstance(raw, dict):
             raise RuntimeError("Invalid 1Password item metadata")
-        # Never retain or inspect concealed fields from a metadata response, even if a
-        # future CLI version includes them without --reveal.
-        item = {key: raw[key] for key in (
-            "id", "title", "category", "state", "vault", "urls", "created_at",
-            "createdAt", "additional_information") if key in raw}
+        item = _op_shaped_row(raw)
+        # Keep only shape; drop anything value-like a future CLI might add.
+        if isinstance(item.get("fields"), list):
+            item["fields"] = [{k: f[k] for k in ("id", "type", "label", "purpose", "populated") if k in f}
+                              | ({"section": {"id": f["section_id"]}} if f.get("section_id") else {})
+                              for f in item["fields"] if isinstance(f, dict)]
         returned_vault = item.get("vault")
         returned_vault_id = returned_vault.get("id") if isinstance(returned_vault, dict) else None
         if item.get("id") != item_id or returned_vault_id != vault_id:
             raise _ItemMetadataRetry("1Password item identity or vault mismatch")
-        if item.get("state", "ACTIVE") != "ACTIVE" or item.get("category") not in categories:
+        if item.get("category") not in categories:
             return None
         return item
 
@@ -633,10 +696,6 @@ class OnePasswordLoginBackend(LoginBackend):
     # ── backend contract ───────────────────────────────────────────────────
     def list_items(self, *, fresh: bool = False) -> list[VaultItemMeta]:
         self._connect_credentials()  # Misconfigured Connect must never fall back to another route.
-        if self.alias and not self._service_token:
-            raise MissingCredential(self._missing_token_error())  # surfaced, not an empty account
-        if not self.is_unlocked():
-            return []
         if self._connect_credentials()[1]:
             out = []
             for vault in self._connect_get("/v1/vaults"):
@@ -648,6 +707,7 @@ class OnePasswordLoginBackend(LoginBackend):
                         if meta:
                             out.append(meta)
             return out + self.list_protected_fields()
+        self._check_credential()  # surfaced, not an empty account
         raw = json.loads((self._list_json_fresh() if fresh else self._item_list_json()) or "[]")
         out: list[VaultItemMeta] = []
         for item in raw if isinstance(raw, list) else []:
@@ -745,7 +805,7 @@ class OnePasswordLoginBackend(LoginBackend):
         return self._locate(handle, categories)[0]
 
     def _locate(self, handle: str, categories) -> tuple:
-        """``([item_id, "--vault", vault_id], category)`` from fresh per-item metadata."""
+        """``([item_id, "--vault", vault_id], category, fields)`` from fresh per-item metadata."""
         item_id = self._metadata_handle_id(handle)
         item = self._take_fill_metadata(handle, categories)
         if item is None:
@@ -758,28 +818,21 @@ class OnePasswordLoginBackend(LoginBackend):
         vault = item.get("vault")
         vault_id = vault.get("id") if isinstance(vault, dict) else None
         if isinstance(vault_id, str) and vault_id:
-            return [item_id, "--vault", vault_id], category
+            return [item_id, "--vault", vault_id], category, _shaped_fields(item)
         raise RuntimeError("1Password item metadata is missing its verified vault ID")
 
     def resolve_password(self, handle: str) -> str:
         if self._connect_credentials()[1]:
             return _login_password(self._connect_item(handle).get("fields"))
-        return self._read_password(self._item_selector(handle))
+        selector, _category, fields = self._locate(handle, ("LOGIN",))
+        return self._read_password(selector, fields)
 
-    def _read_password(self, selector: list[str]) -> str:
-        # The documented --fields projection cannot select by purpose. Read only the
-        # exact authorized item transiently, never retain its revealed fields in metadata.
-        raw = self._run("item", "get", *selector, "--format", "json", "--reveal")
-        try:
-            item = json.loads(raw)
-        except (TypeError, ValueError):
-            raise RuntimeError("1Password login has invalid password data") from None
-        vault = item.get("vault") if isinstance(item, dict) else None
-        if (not isinstance(item, dict) or item.get("id") != selector[0]
-                or not isinstance(vault, dict) or vault.get("id") != selector[2]
-                or item.get("category") != "LOGIN" or item.get("state", "ACTIVE") != "ACTIVE"):
-            raise RuntimeError("1Password login identity or category mismatch")
-        return _login_password(item.get("fields"))
+    def _read_password(self, selector: list[str], fields: list) -> str:
+        # Field shape picks the password by purpose; only that one field of the exact
+        # authorized item is read, and nothing else of the item is revealed.
+        field = _login_password_field(fields)
+        ref = _field_reference(selector[2], selector[0], field)
+        return self._read_live({"PASSWORD": ref})["PASSWORD"]
 
     def resolve_otp(self, handle: str) -> Optional[str]:
         if self._connect_credentials()[1]:
@@ -787,13 +840,19 @@ class OnePasswordLoginBackend(LoginBackend):
             # never over the CLI. No stored seed → None → the user is asked.
             seed = self._connect_otp_seed(self._connect_item(handle))
             return totp_now(seed) if seed else None
-        # `--otp` mints the current TOTP from the item's one-time-password field; items without one error out.
+        # `?attribute=otp` mints the current code from the item's first one-time-password
+        # field, whatever its label. `onepass run` never caches, so a code is never stale.
         try:
-            code = self._run("item", "get", *self._item_selector(handle), "--otp").strip()
+            selector, _category, fields = self._locate(handle, ("LOGIN",))
+            field = _otp_field(fields)
+            if field is None:
+                return None
+            code = self._read_live({"OTP": _field_reference(selector[2], selector[0], field, otp=True)})["OTP"]
         except MissingCredential:
             raise
         except Exception:
             return None
+        code = code.strip()
         return code if code.isdigit() else None
 
     def resolve_secret(self, handle: str) -> dict[str, str]:
@@ -809,7 +868,7 @@ class OnePasswordLoginBackend(LoginBackend):
                 reference, semantic, value_type, _label, origins = normalized
                 if _protected_field_handle(self.prefix, reference, semantic, value_type, origins) != handle:
                     continue
-                value = self._run("read", "--", reference).rstrip("\r\n")
+                value = self._read_live({"VALUE": reference})["VALUE"].rstrip("\r\n")
                 return {"value": _normalize_protected_date(value)}
             raise RuntimeError("Configured protected field is missing")
         if self._connect_credentials()[1]:
@@ -818,11 +877,13 @@ class OnePasswordLoginBackend(LoginBackend):
                 return {"password": self.resolve_password(handle)}
             fields = item.get("fields", [])
         else:
-            selector, category = self._locate(handle, ("LOGIN", "CREDIT_CARD"))
+            selector, category, shaped = self._locate(handle, ("LOGIN", "CREDIT_CARD"))
             if category != "CREDIT_CARD":
-                return {"password": self._read_password(selector)}
-            item = json.loads(self._run("item", "get", *selector, "--format", "json", "--reveal") or "{}")
-            fields = item.get("fields", []) if isinstance(item, dict) else []
+                return {"password": self._read_password(selector, shaped)}
+            wanted = _card_fields(shaped)
+            values = self._read_live({f"F{i}": _field_reference(selector[2], selector[0], f)
+                                      for i, f in enumerate(wanted)}) if wanted else {}
+            fields = [{**f, "value": values[f"F{i}"]} for i, f in enumerate(wanted)]
         secret = _card_secret(fields)
         if not all(secret.get(k) for k in ("card_number", "exp_month", "exp_year", "cvc")):
             raise RuntimeError("1Password card is missing its number, expiry, or verification number")

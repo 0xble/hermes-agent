@@ -12,6 +12,7 @@ import pytest
 
 from agent.vault_backends.base import backend_for_handle, enabled_backends
 from agent.vault_backends.onepassword import OnePasswordLoginBackend
+from tests.agent.onepass_shim import write_onepass_shim
 
 _FAKE_OP = r'''
 import json
@@ -55,7 +56,7 @@ else:
 '''
 
 def _write_config(home: Path, op: Path, accounts) -> None:
-    lines = ["vault:", "  onepassword:", f"    binary_path: {op}", "    accounts:"]
+    lines = ["vault:", "  onepassword:", f"    binary_path: {write_onepass_shim(op.parent, op)}", "    accounts:"]
     for entry in accounts:
         lines.append("      - " + "\n        ".join(f"{k}: {v}" for k, v in entry.items()))
     home.joinpath("config.yaml").write_text("\n".join(lines if accounts else lines[:-1] + ["    accounts: []"]) + "\n")

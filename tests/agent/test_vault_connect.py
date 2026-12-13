@@ -41,7 +41,7 @@ def test_connect_password_precedence_and_fallback(monkeypatch, capfd, caplog, fi
     set_multiplex_active(True)
     backend, scope = _scoped_backend(server)
     # Any accidental route fallback fails without ever discovering the real executable.
-    monkeypatch.setattr(backend, '_op', lambda: pytest.fail('Connect must not use CLI'))
+    monkeypatch.setattr(backend, '_onepass', lambda: pytest.fail('Connect must not use CLI'))
     original = json.dumps(fields)
     try:
         handle = f'op:connect:{V}:{I}'
@@ -109,7 +109,8 @@ def test_connect_native_metadata_resolution_and_fail_closed(monkeypatch):
         assert len(requests) == prior
         empty = set_secret_scope({})
         try:
-            assert not OnePasswordLoginBackend().is_unlocked()
+            # Without scoped Connect credentials the backend never answers over Connect.
+            assert OnePasswordLoginBackend()._connect_credentials() == ('', '')
         finally: reset_secret_scope(empty)
     finally:
         reset_secret_scope(token); set_multiplex_active(False)

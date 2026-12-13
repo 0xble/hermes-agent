@@ -1,9 +1,9 @@
-"""1Password request quota: how many ``op`` processes one vault list or fill spends.
+"""1Password request quota: how many provider calls one vault list or fill spends.
 
 The CLI's per-account daily request quota was being drained by repeated
 browser_vault_list calls and by fills that listed the account twice (get_meta's
 origin authorization, then _locate's vault selector). These tests count real
-subprocess invocations of an offline fake ``op``.
+subprocess invocations of an offline fake ``op`` behind an offline ``onepass``.
 """
 import json
 import os
@@ -17,6 +17,7 @@ import pytest
 
 from agent.vault_backends import onepassword
 from agent.vault_backends.base import backend_for_handle
+from tests.agent.onepass_shim import onepass_calls, write_onepass_shim
 
 _FAKE_OP = r'''
 import json
@@ -82,15 +83,20 @@ def env(tmp_path, monkeypatch):
     op.chmod(0o700)
     home.joinpath("config.yaml").write_text(
         "vault:\n  onepassword:\n"
-        f"    binary_path: {op}\n"
+        f"    binary_path: {write_onepass_shim(tmp_path, op)}\n"
         "    accounts:\n"
         "      - alias: business\n"
         "        account: business.example.com\n"
         "        service_account_token_env: OP_SERVICE_ACCOUNT_TOKEN_BUSINESS\n")
-    audit = tmp_path / "audit.jsonl"
-
     def calls(kind=None):
-        rows = [json.loads(line) for line in audit.read_text().splitlines()] if audit.exists() else []
+        """Provider calls Hermes spends: one row per ``onepass`` invocation (registry reads are
+        local). The primary backend configures no account, so onepass uses its default (personal)."""
+        rows = []
+        for argv in onepass_calls(tmp_path):
+            account_key = argv[1] if argv[:1] == ["--account"] else "personal"
+            argv = argv[2:] if argv[:1] == ["--account"] else argv
+            if argv[:2] != ["registry", "list"]:
+                rows.append({"argv": argv, "account": account_key})
         return [r for r in rows if kind is None or r["argv"][:2] == ["item", kind]]
     return op, calls
 
@@ -133,8 +139,8 @@ def test_one_fill_reads_fresh_item_metadata_without_listing(env):
     _op, calls = env
     out = _fill("op:item-p", "https://personal.example")
     assert out["success"] is True and "dummy-personal-password" not in json.dumps(out)
-    assert [c["argv"][:2] for c in calls()] == [["item", "list"], ["item", "get"], ["item", "get"]]
-    assert calls()[1]["argv"] == ["item", "get", "item-p", "--vault", "vault-p", "--format", "json"]
+    assert [c["argv"][:2] for c in calls()] == [["item", "list"], ["item", "get"], ["run", "--env-file"]]
+    assert calls()[1]["argv"] == ["item", "get", "item-p", "--vault", "vault-p", "--field-metadata", "--json"]
 
 
 def test_stale_display_url_cannot_authorize_fill(env):
@@ -228,12 +234,10 @@ def test_fill_consumes_authorized_metadata_for_one_secret_read(env):
     assert backend.get_meta("op:item-p") is not None
     backend.resolve_password("op:item-p")
     assert len(calls("list")) == 1
-    assert [row["argv"][:2] for row in calls() if row["argv"][:2] == ["item", "get"]] == [
-        ["item", "get"], ["item", "get"]
-    ]
+    assert [row["argv"][0] for row in calls() if row["argv"][:2] != ["item", "list"]] == ["item", "run"]
     # A later fill gets fresh metadata again rather than reusing a prior authorization.
     backend.resolve_password("op:item-p")
-    assert len([row for row in calls() if row["argv"][:2] == ["item", "get"]]) == 4
+    assert len([row for row in calls() if row["argv"][:2] == ["item", "get"]]) == 2
 
 
 def test_failed_listing_is_never_cached(env, clock):
