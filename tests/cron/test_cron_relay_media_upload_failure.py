@@ -90,20 +90,32 @@ def _job():
             "origin": {"platform": "slack", "chat_id": CHAT}}
 
 
-def test_dropped_attachment_fails_the_queued_cron_delivery(live_relay, tmp_path):
+@pytest.mark.parametrize("owner", [CHAT, "C0OWNER"])
+def test_dropped_attachment_fails_the_queued_cron_delivery(live_relay, tmp_path, owner):
     connector, adapter, loop = live_relay
     pdf = tmp_path / "q3-report.pdf"
     pdf.write_bytes(b"%PDF-1.4 q3")
     connector.media_script = [proxy_403()] * 3
 
-    # The failed result and the owner notice it queues (cron.owner_alerts) drain together.
-    row = _drain(_job(), f"Q3 numbers are in.\n\nMEDIA:{pdf}", adapter, loop, "exec-q3-1", processed=2)
+    # A failure notice goes to a separate owner channel, never back to the refused target.
+    job = dict(_job(), failure_deliver=f"slack:{owner}")
+    row = _drain(job, f"Q3 numbers are in.\n\nMEDIA:{pdf}", adapter, loop, "exec-q3-1",
+                 processed=1 if owner == CHAT else 2)
 
     assert connector.media_calls == 3                      # the upload was retried, then gave up
     sends = connector.ops("send")
     assert sends and sends[0]["content"].startswith("Q3 numbers are in.")  # the text still went out
-    assert sum("ran but was not delivered" in op["content"] for op in sends) == 1
-    assert "Q3 report (job-q3) ran but was not delivered" in sends[-1]["content"]
+    assert sends[0]["chat_id"] == CHAT
+    from cron.delivery_queue import get_status
+    notice = get_status("delivery-failed:exec-q3-1")
+    notices = [op for op in sends if "ran but" in op["content"]]
+    if owner == CHAT:
+        assert notice is None and notices == []
+    else:
+        assert notice["status"] == "delivered"
+        assert len(notices) == 1
+        assert notices[0]["chat_id"] == owner
+        assert "Q3 report (job-q3) ran but delivering its result failed" in notices[0]["content"]
     assert connector.ops("send_media") == []
     assert row["status"] == "failed", row
     assert "q3-report.pdf" in row["error"] and "403" in row["error"]

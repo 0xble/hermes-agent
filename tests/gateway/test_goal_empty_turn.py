@@ -7,6 +7,7 @@ import pytest
 
 from gateway.run_goals import GatewayGoalsMixin
 from tests.fixtures.storage_seed import ensure_session
+from tests.gateway.test_goal_verdict_send import hermes_home as hermes_home
 
 
 @pytest.mark.asyncio
@@ -39,12 +40,12 @@ async def test_post_turn_goal_admission_uses_outcome(text, outcome):
         assert runner._post_turn_goal_continuation.await_args.kwargs["final_response"] == text
 
 
-pytest_plugins = ["tests.gateway.test_goal_verdict_send"]
-
-
+# Bind the fixture locally so the generic conftest home cannot shadow the
+# synchronous store warmup before the loop thread writes the goal.
+@pytest.mark.usefixtures("hermes_home")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["empty", "whitespace", "tool_only", "failed", "interrupted", "incomplete"])
-async def test_gateway_turn_evaluates_empty_success_and_releases_loop(hermes_home, monkeypatch, tmp_path, outcome):
+async def test_gateway_turn_evaluates_empty_success_and_releases_loop(monkeypatch, tmp_path, outcome):
     from hermes_cli.goals import manager as goals
     from hermes_cli import loops
     from tests.gateway.test_duplicate_user_message import _bootstrap, _event
