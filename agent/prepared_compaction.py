@@ -239,6 +239,9 @@ class PreparedCompaction:
         # attempt record is emitted.
         self.spliced_attempt_id: Optional[str] = None
         self._boundaries = 0  # discard() calls that dropped something; a wait that spans one was discarded
+        # Request size a compaction was deferred at: the turn-end pass reads it when the provider's usage
+        # (``last_prompt_tokens``) is missing or stale, so a deferral never waits on a pass that cannot start.
+        self._deferred_pressure = 0
 
     def _count_unspliced(self) -> None:
         """A summary take() handed out that adopt() never spliced (the compaction aborted or no-opped after
@@ -254,6 +257,7 @@ class PreparedCompaction:
         self._count_unspliced()
         with self._lock:
             entry, pending, self._entry, self._pending = self._entry, self._pending, None, None
+            self._deferred_pressure = 0
             if pending is not None:
                 pending.cancel(code)  # under the lock: the pass reads its cancel reason after it
             if entry is not None or pending is not None:
@@ -284,6 +288,7 @@ class PreparedCompaction:
         with self._lock:
             entry, pending = self._entry, self._pending
             self._entry = None
+            self._deferred_pressure = 0  # this compaction supersedes any deferral
             boundaries = self._boundaries
         reason = None if eligible else _Miss(
             "provider_context" if self._needs_provider_context else "fresh_required", "fresh summary required",
@@ -384,7 +389,13 @@ class PreparedCompaction:
         # compacts inline, and no turn-end pass will follow.
         if self._excluded(agent, compressor, "turn-end"):
             return False
-        return pending or not self._blocked(agent, compressor, "turn-end", tokens)
+        if pending:
+            return True
+        if self._blocked(agent, compressor, "turn-end", tokens):
+            return False
+        with self._lock:
+            self._deferred_pressure = max(self._deferred_pressure, tokens)
+        return True
 
     def _excluded(self, agent: Any, compressor: Any, origin: str) -> bool:
         """Sessions where a prepared summary is never used, whatever the pressure."""
@@ -410,7 +421,7 @@ class PreparedCompaction:
             return True
         if compressor.awaiting_real_usage_after_compression or compressor._fallback_compression_streak >= 2:
             return True  # no real usage yet, or the summary model is benched after repeated fallbacks
-        pressure: int = compressor.last_prompt_tokens if tokens is None else tokens
+        pressure: int = max(compressor.last_prompt_tokens, self._deferred_pressure) if tokens is None else tokens
         band_floor = int(compressor.threshold_tokens * (1 - PREPARE_BAND_RATIO))
         if pressure <= 0 or compressor.threshold_tokens <= 0 or pressure < band_floor:
             return True
@@ -425,7 +436,17 @@ class PreparedCompaction:
         token: Optional[_PendingPass] = None
         try:
             self._count_unspliced()
-            if self._blocked(agent, compressor, origin):
+            deferred = False
+            if origin == "turn-end":
+                with self._lock:
+                    deferred = self._deferred_pressure > 0
+            blocked = self._blocked(agent, compressor, origin)
+            if origin == "turn-end":
+                with self._lock:
+                    self._deferred_pressure = 0  # read once: the next request measures afresh
+            if blocked:
+                if deferred:
+                    self._refused(origin)
                 return None
             with self._lock:
                 if self._pending is not None or self._entry is not None:
@@ -474,6 +495,7 @@ class PreparedCompaction:
                         self._pending = None
                 token.done.set()
                 _slots.release()
+            self._refused(origin)
             logger.debug("prepared compaction: maybe_prepare failed", exc_info=True)
             _record("internal_error", origin=origin, failure_class="exception")
             return None

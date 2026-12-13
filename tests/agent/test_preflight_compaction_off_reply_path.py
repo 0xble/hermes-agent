@@ -202,3 +202,56 @@ def test_idle_compaction_does_not_wait_on_the_summary(monkeypatch):
     )
     _idle_compaction(agent, out, "sys", "ask", "task")
     agent._compress_context.assert_not_called()
+
+
+def test_deferral_with_stale_usage_still_starts_the_turn_end_pass(monkeypatch):
+    # A usage-less provider leaves an old reading: the turn-end pass must use the size the request deferred at.
+    from agent.prepared_compaction import maybe_prepare
+
+    prepared = PreparedCompaction()
+    window = (list(_MESSAGES), None, 0, 2)
+    compressor = _compressor(
+        prepared, last_prompt_tokens=100_000, _plan_compaction_window=lambda m: window, _session_id="s",
+    )
+    compressor._scan_window_handoffs = lambda w, s, e, t: SimpleNamespace(tail_start=e, turns_to_summarize=t)
+    compressor._derive_auto_focus_topic = lambda _w: None
+    import agent.memory_provider as mp
+    import agent.prepared_compaction as pc
+
+    thread = MagicMock()  # the pass is started, not run
+    monkeypatch.setattr(mp, "spawn_context_thread", lambda *_a, **_k: thread)
+    monkeypatch.setattr(pc, "_worker_copy", lambda c: c)
+    monkeypatch.setattr(pc, "_slots", pc.threading.BoundedSemaphore(2))
+    agent = _agent()
+    agent.context_compressor = compressor
+    assert defer_compaction_behind_reply(agent, compressor, 250_000) is True
+    assert maybe_prepare(agent, _MESSAGES, origin="turn-end") is thread
+
+
+def test_deferral_with_stale_usage_and_no_pass_returns_to_inline():
+    from agent.prepared_compaction import maybe_prepare
+
+    prepared = PreparedCompaction()
+    compressor = _compressor(prepared, last_prompt_tokens=100_000, awaiting_real_usage_after_compression=False)
+    agent = _agent()
+    agent.context_compressor = compressor
+    assert defer_compaction_behind_reply(agent, compressor, 250_000) is True
+    compressor.awaiting_real_usage_after_compression = True  # turn end cannot start a pass
+    assert maybe_prepare(agent, _MESSAGES, origin="turn-end") is None
+    compressor.awaiting_real_usage_after_compression = False
+    assert defer_compaction_behind_reply(agent, compressor, 250_000) is False
+
+
+def test_pass_that_fails_to_start_returns_the_next_compaction_to_inline():
+    from agent.prepared_compaction import maybe_prepare
+
+    def _boom(_messages):
+        raise RuntimeError("planner failed")
+
+    prepared = PreparedCompaction()
+    compressor = _compressor(prepared, _plan_compaction_window=_boom)
+    agent = _agent()
+    agent.context_compressor = compressor
+    assert defer_compaction_behind_reply(agent, compressor, 240_436) is True
+    assert maybe_prepare(agent, _MESSAGES, origin="turn-end") is None
+    assert defer_compaction_behind_reply(agent, compressor, 240_436) is False
