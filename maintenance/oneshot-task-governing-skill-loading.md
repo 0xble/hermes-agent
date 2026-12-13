@@ -6,13 +6,13 @@ This maintenance unit owns the fork patch identity `oneshot-task-governing-skill
 
 ## Contract
 
-A one-shot session keeps the finite-run footprint reduction: `skill_manage` is hidden and skill-maintenance coaching is omitted. Its `## Skills` block is otherwise the interactive block: the model must load guidance for the work it will perform, the requested method and local constraints, even when it knows the generic process. Mention alone is not an assignment. Reuse guidance only while it remains available and current. There is no separate one-shot load instruction.
+A one-shot session keeps the finite-run footprint reduction: it omits skill-maintenance coaching. The tool policy still permits requested skill authorship. Its `## Skills` block is otherwise the interactive block: the model must load guidance for the work it will perform, the requested method and local constraints, even when it knows the generic process. Mention alone is not an assignment. Reuse guidance only while it remains available and current. There is no separate one-shot load instruction.
 
 This keeps procedural skills discoverable in scripted evaluation, kanban workers, cron and `hermes -z`.
 
 ## Evidence And Disposition
 
-An earlier revision gave one-shot sessions their own softer instruction ("load when it carries domain knowledge, task-specific procedures...; do not load unrelated skills merely because they describe broadly useful process"). Measured on the Claude route (`claude-opus-5-5`, 5 trials per Case, 0 invalid), with only that instruction swapped for the standard block: `skill-trigger-observability-positive-3` loaded 0/5 with the one-shot wording and 5/5 with the standard block. `skill-trigger-humanize-positive-1` and `-3` were 5/5 under both. The change is guidance-only. It does not force-load a named skill, change evaluator checks, or re-enable skill authoring.
+An earlier revision gave one-shot sessions their own softer instruction ("load when it carries domain knowledge, task-specific procedures...; do not load unrelated skills merely because they describe broadly useful process"). Measured on the Claude route (`claude-opus-5-5`, 5 trials per Case, 0 invalid), with only that instruction swapped for the standard block: `skill-trigger-observability-positive-3` loaded 0/5 with the one-shot wording and 5/5 with the standard block. `skill-trigger-humanize-positive-1` and `-3` were 5/5 under both. The change is guidance-only. It does not force-load a named skill, change evaluator checks, or change tool permissions.
 
 At the first preflight upstream's one-shot guidance carried the restrictive knowledge-only wording, and no equivalent upstream change was found in the bounded prior-art search.
 
@@ -29,6 +29,6 @@ Rendered-prompt tests establish the guidance and tool-availability contract, not
 
 ## Retirement And Rollback
 
-Retire this patch when upstream's one-shot matching-skill contract loads task-governing procedural skills without restoring one-shot skill authoring or maintenance coaching. Roll back the index and paired prompt snapshots together. Restore the previous runtime and verify fresh sessions without rewriting existing prefixes. The owning commits carry `Fork-Patch: oneshot-task-governing-skill-loading`.
+Retire this patch when upstream's one-shot matching-skill contract loads task-governing procedural skills without changing tool permissions or adding maintenance coaching. Roll back the index and paired prompt snapshots together. Restore the previous runtime and verify fresh sessions without rewriting existing prefixes. The owning commits carry `Fork-Patch: oneshot-task-governing-skill-loading`.
 
 Contract tests: `tests/agent/test_oneshot_footprint.py`, `tests/agent/test_prompt_builder.py`, `tests/ci/test_prompt_surface.py`.
