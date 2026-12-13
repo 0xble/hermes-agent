@@ -35,7 +35,7 @@ async def test_real_shutdown_offers_resume_for_every_lifecycle_cut_except_user_s
     monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
     monkeypatch.setattr(process_registry, "completion_queue", queue.Queue())
     monkeypatch.setattr(process_registry, "kill_all", lambda **_kwargs: 0)
-    monkeypatch.setattr("terminal_backends.environment.kill_live_foreground_processes", lambda **_kwargs: 0)
+    monkeypatch.setattr("terminal_backends.environment_foreground.kill_live_foreground_processes", lambda **_kwargs: 0)
     monkeypatch.setattr("cron.scheduler.mark_running_jobs_interrupted", lambda *_args, **_kwargs: [])
     monkeypatch.setattr("terminal_backends.lifecycle.cleanup_all_environments", lambda: None)
     monkeypatch.setattr("tools.browser_tool_lifecycle.cleanup_all_browsers", lambda: None)

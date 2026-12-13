@@ -1964,9 +1964,6 @@ def _merge_fts_incrementally(holder: StoreHolder, *, max_pages: int, max_command
         if conn is None:
             return 0
         with prune_sql(conn, write=True):
-            conn = holder._conn
-            if conn is None:
-                return 0
             for tbl in [t for t in _FTS_TABLES if _fts_table_queryable(conn, t)]:
                 check_prune_budget()
                 if not holder._fts_usermerge_floor_applied:

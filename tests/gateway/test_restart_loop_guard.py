@@ -22,7 +22,7 @@ def _resume_runner():
         resume_pending=True, suspended=False, origin=object(), resume_reason="gateway_restart",
     )
     runner.session_store = SimpleNamespace(
-        _lock=threading.RLock(), _entries={"session": entry}, _ensure_loaded_locked=lambda: None,
+        _lock=threading.RLock(), _entries={"session": entry}, _ensure_loaded=lambda: None,
     )
     runner._AUTO_RESUME_REASONS = {"gateway_restart"}
     runner._restart_loop_guard_config = lambda: (3, 60, 300)

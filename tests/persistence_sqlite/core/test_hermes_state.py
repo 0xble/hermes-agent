@@ -71,6 +71,8 @@ class _HolderStore:
     """A store whose holder is one given holder, for the backend's verb classes built over a store."""
 
     def __init__(self, holder):
+        from types import SimpleNamespace
+        self.scope = SimpleNamespace(profile_dir=Path(holder.db_path).parent)
         self._holder = holder
 
     def holder(self, *args, **kwargs):
@@ -2615,6 +2617,7 @@ class TestReconcileColumnsErrorHandling:
         with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
             # A pre-column store also predates triggers that reference it.
             conn.execute("DROP TRIGGER sessions_projection_update")
+            conn.execute("DROP TRIGGER sessions_list_revision_update")
             conn.execute("ALTER TABLE sessions DROP COLUMN last_read_at")
             conn.commit()
         return db_path
@@ -4364,7 +4367,7 @@ class TestAutoMaintenance:
 
         result = db.maybe_auto_prune_and_vacuum(min_interval_hours=0)
 
-        assert result == {"skipped": True, "pruned": 0, "closed": 0, "vacuumed": False}
+        assert result == {"skipped": True, "pruned": 0, "closed": 0, "reaped_open_empty": 0, "vacuumed": False}
         assert acquire_calls == []
         assert prune_calls == []
         assert set_meta_calls == []

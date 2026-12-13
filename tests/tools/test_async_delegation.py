@@ -849,7 +849,7 @@ def test_queued_worker_preserves_parent_prompt_callbacks(monkeypatch):
 
     slot = CallbackSlot()
     callback = object()
-    monkeypatch.setattr(thread_context, "_callback_api", lambda: ((lambda: slot.value, lambda value: setattr(slot, "value", value)),))
+    monkeypatch.setattr(thread_context, "prompt_callback_accessors", lambda: ((lambda: slot.value, lambda value: setattr(slot, "value", value)),))
     slot.value = callback
     release = threading.Event()
     first = ad.dispatch_async_delegation(

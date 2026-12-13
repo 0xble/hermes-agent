@@ -2007,15 +2007,10 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         units.extend(uncounted_runtime_work_units(self))
         for kind, count in (("api", self._active_api_run_count()), ("deferred", self._active_deferred_agent_worker_count())):
             units.extend({"kind": kind, "pid": os.getpid()} for _ in range(count))
-        # Delegations with the parent session each reports back to (restart_when_idle). Its process
-        # and notice units are not listed: the bounded wait below does not hold for them.
-        named: set = set()
-        with suppress(Exception):
-            from gateway.restart_when_idle import background_units
-            for unit in background_units(self):
-                if unit.get("kind") == "delegation":
-                    units.append(unit)
-                    named.add(unit.get("delegation_id"))
+        from gateway.restart_when_idle import background_units
+        background = background_units(self)
+        units.extend(background)
+        named = {unit.get("delegation_id") for unit in background if unit.get("kind") == "delegation"}
         for record in self._active_async_delegation_records():
             if record.get("delegation_id") in named:
                 continue
@@ -2037,25 +2032,28 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         excluded (restart is their remedy). True when drained to zero, False when a budget elapsed,
         a force arrived or only wedged work remains (caller proceeds to ``stop()``).
         """
-        active = self._active_work_count()
-        if active <= 0:
-            return True
-        from gateway.restart_when_idle import _log_view
+        from gateway.restart_when_idle import _log_view, pending_deliveries
+        pending = pending_deliveries(self)
+        active = self._active_work_count() + pending
         force = getattr(self, "_restart_force_event", None)
         if force is not None and force.is_set():
             logger.warning("Forced restart: stopping now and interrupting: %s", _log_view(self._describe_active_work()))
             return False
+        if active <= 0:
+            return True
         delegation_timeout = float(getattr(self, "_restart_delegation_timeout", 0.0) or 0.0)
         turn_timeout = float(getattr(self, "_restart_after_turn_timeout", 0.0) or 0.0)
         delegation_count = self._active_async_delegation_count()
-        non_delegation_awaitable = max(0, self._awaitable_work_count() - delegation_count)
+        non_delegation_awaitable = max(0, self._awaitable_work_count() - delegation_count) + pending
         loop = asyncio.get_running_loop()
-        wait_started = loop.time()
+        wait_started = getattr(self, "_restart_wait_started", loop.time())
         # Each kind's deadline runs from the start of the wait whether or not that kind is live yet:
         # admission stays open, so a turn or delegation that starts mid-wait is waited for inside
         # what is left of its budget, and the wait never outlasts the longer of the two budgets.
         turn_deadline = wait_started + turn_timeout if turn_timeout > 0 else None
         delegation_deadline = wait_started + delegation_timeout if delegation_timeout > 0 else None
+        if not (non_delegation_awaitable or delegation_count):
+            return True  # still settle adapter input when only wedged or restart-safe work remains
         if not ((non_delegation_awaitable > 0 and turn_deadline is not None)
                 or (delegation_count > 0 and delegation_deadline is not None)):
             logger.warning(
@@ -2072,7 +2070,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         self._scale_to_zero_status("draining", "restart wait: status mark failed")
         last_status_at = wait_started - 10.0
         poll_interval = 0.1
-        next_poll_at = wait_started + poll_interval
+        next_poll_at = loop.time() + poll_interval
         # Past the after-turn cap, work still inside its own wait budget (a delegation) is named at
         # WARNING and keeps the wait: that budget's end or a force stops it, never this notice.
         next_warn_at = wait_started + turn_timeout if turn_timeout > 0 else None
@@ -2082,7 +2080,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                 logger.warning("Forced restart: stopping now and interrupting: %s", _log_view(self._describe_active_work()))
                 return False
             delegation_count = self._active_async_delegation_count()
-            non_delegation_awaitable = max(0, self._awaitable_work_count() - delegation_count)
+            non_delegation_awaitable = max(0, self._awaitable_work_count() - delegation_count) + pending_deliveries(self)
             now = loop.time()
             if turn_deadline is not None and now >= turn_deadline:
                 if non_delegation_awaitable:
@@ -2117,7 +2115,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                     awaitable, self._wedged_agent_count(),
                     self._restart_safe_cron_count(), ", ".join(budgets),
                     # A delegation's goal is user content: it stays out of the log.
-                    [{k: v for k, v in unit.items() if k != "goal"} for unit in self._describe_active_work()],
+                    _log_view(self._describe_active_work()),
                 )
                 self._scale_to_zero_status("draining", "restart wait: status mark failed")
                 last_status_at = now
@@ -2134,7 +2132,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             if now >= next_poll_at:
                 next_poll_at = now + poll_interval
             await asyncio.sleep(min(next_poll_at, next_deadline) - now)
-        if self._active_work_count() > 0:
+        if self._awaitable_work_count() + pending_deliveries(self) > 0:
             logger.warning(
                 "Restart deferred wait: %d work unit(s) remain outside configured wait budgets "
                 "(%d wedged, %d restart-safe external cron); "
@@ -2249,7 +2247,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             )
 
         def _kill_foreground_processes() -> None:
-            from terminal_backends.environment import kill_live_foreground_processes
+            from terminal_backends.environment_foreground import kill_live_foreground_processes
             # Only the bounded sweep (deadline/stop_event) skips TERM-wait-KILL; an ordinary graceful
             # stop keeps the SIGTERM grace so foreground command trees can unwind cleanly.
             if deadline is not None or stop_event is not None:

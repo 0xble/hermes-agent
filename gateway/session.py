@@ -1133,12 +1133,10 @@ class SessionStore(
             )
             return True
 
-
-
     def override_session_keys(self) -> set[str]:
         """Return every routing key with a persisted model or reasoning pick."""
+        self._ensure_loaded()
         with self._lock:
-            self._ensure_loaded_locked()
             return {
                 key for key, entry in self._entries.items()
                 if entry.model_override is not None or entry.reasoning_override is not None
@@ -1146,13 +1144,14 @@ class SessionStore(
 
     def role_session_keys(self) -> set[str]:
         """Return every routing key holding a model role."""
+        self._ensure_loaded()
         with self._lock:
-            self._ensure_loaded_locked()
             return {key for key, entry in self._entries.items() if entry.model_role}
 
     def get_model_role(self, session_key: str) -> Optional[str]:
+        self._ensure_loaded()
         with self._lock:
-            entry = self._entry_locked(session_key)
+            entry = self._entries.get(session_key)
             return entry.model_role if entry else None
 
     def set_model_role(self, session_key: str, role: Optional[str], *, clear_overrides: bool = False) -> None:
@@ -1166,29 +1165,44 @@ class SessionStore(
         """
         from dataclasses import replace
         normalized = str(role).strip().lower() if role else None
-        updated_keys: list[str] = []
-        replacements = {}
-        with self._lock:
-            self._ensure_loaded_locked()
-            data, generation = self._snapshot_routing_locked()
-            for session_key in session_keys:
-                entry = self._entries.get(session_key)
-                if entry is None:
-                    continue
-                updated = replace(entry, model_role=normalized)
-                if clear_overrides:
-                    updated = replace(updated, model_override=None, reasoning_override=None,
-                                      model_override_scope="session", reasoning_override_scope="session")
-                if updated == entry:
-                    continue
-                data[session_key] = updated.to_dict()
-                replacements[session_key] = updated
-                updated_keys.append(session_key)
-            if updated_keys:
-                # Keep live and durable routing on the old snapshot if both writers fail.
+        from contextlib import ExitStack
+
+        keys = list(dict.fromkeys(session_keys))
+        self._ensure_loaded()
+        # Order the shared stripes so overlapping multi-session changes cannot deadlock.
+        with ExitStack() as stack:
+            for lock in sorted({self._key_write_lock(k) for k in keys}, key=id):
+                stack.enter_context(lock)
+            while True:
+                with self._lock:
+                    replacements = {}
+                    for key in keys:
+                        entry = self._entries.get(key)
+                        if entry is None:
+                            continue
+                        updated = replace(entry, model_role=normalized)
+                        if clear_overrides:
+                            updated = replace(updated, model_override=None, reasoning_override=None,
+                                              model_override_scope="session", reasoning_override_scope="session")
+                        if updated != entry:
+                            replacements[key] = (entry, updated)
+                    if not replacements:
+                        return []
+                    data, generation = self._routing_save_locked()
+                    for key, (_, updated) in replacements.items():
+                        data[key] = updated.to_dict()
+                # A failed write must leave the prior live snapshot intact.
                 self._persist_routing_data(data, generation)
-                self._entries.update(replacements)
-        return updated_keys
+                with self._lock:
+                    # Do not carry an obsolete role into a replacement session. Retry a
+                    # snapshot overtaken by another save without losing newer metadata.
+                    keys = [k for k, (old, _) in replacements.items() if self._entries.get(k) is old]
+                    if (self._last_full_snapshot_generation > generation or
+                            any(getattr(self, "_key_revisions", {}).get(k, 0) > generation for k in keys)):
+                        continue
+                    for key in keys:
+                        self._entries[key] = replacements[key][1]
+                    return keys
 
     def has_any_sessions(self) -> bool:
         """Whether any session has ever been created. SQLite is the source of truth (ended sessions
@@ -1199,8 +1213,8 @@ class SessionStore(
                 return store.sessions.count_at_least(2)
             except Exception:
                 pass  # fall through to heuristic
+        self._ensure_loaded()
         with self._lock:
-            self._ensure_loaded_locked()
             return len(self._entries) > 1
 
     def get_or_create_session(
@@ -1548,8 +1562,9 @@ class SessionStore(
             return dict(entry.model_override) if entry and entry.model_override else None
 
     def get_model_override_scope(self, session_key: str) -> str:
+        self._ensure_loaded()
         with self._lock:
-            entry = self._entry_locked(session_key)
+            entry = self._entries.get(session_key)
             return getattr(entry, "model_override_scope", "session") if entry else "session"
 
     def set_reasoning_override(
@@ -1572,13 +1587,13 @@ class SessionStore(
         """Return the persisted /reasoning pick for *session_key*, if any."""
         self._ensure_loaded()  # first load reads state.db: do it before the in-memory lock is held
         with self._lock:
-            entry = self._entry_locked(session_key)
+            entry = self._entries.get(session_key)
             return dict(entry.reasoning_override) if entry and entry.reasoning_override else None
 
     def get_reasoning_override_scope(self, session_key: str) -> str:
         self._ensure_loaded()  # first load reads state.db: do it before the in-memory lock is held
         with self._lock:
-            entry = self._entry_locked(session_key)
+            entry = self._entries.get(session_key)
             return getattr(entry, "reasoning_override_scope", "session") if entry else "session"
 
     def get_last_user_activity_at(self, session_key: str, *, refresh: bool = False) -> Optional[datetime]:
@@ -1593,8 +1608,9 @@ class SessionStore(
                 durable = self._routing_entry_from_json(session_key, payload) if payload else None
             except Exception:
                 logger.debug("attended activity refresh failed for %s", session_key, exc_info=True)
+        self._ensure_loaded()
         with self._lock:
-            entry = self._entry_locked(session_key)
+            entry = self._entries.get(session_key)
             if (
                 entry is not None and durable is not None and durable.session_id == entry.session_id
                 and durable.last_user_activity_at is not None
@@ -1611,38 +1627,20 @@ class SessionStore(
         """Persist the last genuine user message without treating relays/wakeups as activity."""
         stamp = _local_naive(when) if when is not None else _now()
 
-        with self._lock:
-            entry = self._entry_locked(session_key)
-            if entry is None:
-                return False
-            if (
-                entry.last_user_activity_at is not None
-                and stamp.timestamp() <= entry.last_user_activity_at.timestamp()
-            ):
-                return False
+        def prepare(entry):
+            if entry.last_user_activity_at is not None and stamp.timestamp() <= entry.last_user_activity_at.timestamp():
+                return "abort", None, None
             candidate = entry.to_dict()
             candidate["last_user_activity_at"] = _local_iso(stamp)
             candidate["updated_at"] = _local_iso(stamp)
-            # A failed save must leave the receipt eligible for its retry.
-            self._save_entry(session_key, entry_data=candidate, lock_held=True)
+            return "write", candidate, None
+
+        def publish(entry, _state):
             entry.last_user_activity_at = stamp
             entry.updated_at = stamp
             return True
 
-    def get_attended_route_active(self, session_key: str) -> Optional[bool]:
-        with self._lock:
-            entry = self._entry_locked(session_key)
-            return getattr(entry, "attended_route_active", None) if entry else None
-
-    def mark_attended_route_active(self, session_key: str, active: bool) -> bool:
-        """Persist which route the session's latest API call committed to (attended or not)."""
-        with self._lock:
-            entry = self._entry_locked(session_key)
-            if entry is None or entry.attended_route_active is bool(active):
-                return False
-            entry.attended_route_active = bool(active)
-            self._save_entry(session_key, entry_data=entry.to_dict(), lock_held=True)
-            return True
+        return self._persist_entry_candidate(session_key, prepare, publish)
 
     def reset_session(self, session_key: str, display_name: Optional[str] = None) -> Optional[SessionEntry]:
         """Force reset a session, creating a new session ID."""

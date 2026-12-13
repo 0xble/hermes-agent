@@ -6,6 +6,10 @@ or how an interrupted child reports why it stopped.
 
 ## Required behavior
 
+- Ordinary restarts use the release's idle cutover. The turn budget also covers watched
+  processes and queued completion notices. Before closing admission at idle, settle fetched
+  Telegram updates, recheck for new work and resume polling if a reply started. Retrying
+  the cutover does not renew either wait budget. A forced pause interrupts the settle.
 - A planned gateway restart waits for live background delegations before `stop()`.
   Live async delegations count in `_active_work_count()` (busy status,
   `gateway_state.json` `active_agents`, restart wait) while `stop()`'s drain counters
@@ -156,7 +160,7 @@ columns on `async_delegations` are additive with safe defaults
 (`resume_state='none'`, `resume_attempts=0`); leaving them in place after a
 rollback is harmless and avoids a destructive table rebuild.
 
-Contract tests: `tests/gateway/test_restart_after_turn.py`, `tests/gateway/test_restart_drain.py`, `tests/gateway/test_cron_active_work_drain.py`, `tests/gateway/test_drain_active_work_report.py`, `tests/tools/test_delegate_interrupt_reason.py`, `tests/tools/test_async_delegation.py`, `tests/tools/test_delegation_resume.py`, `tests/tools/test_delegate_control_actions.py`, `tests/persistence_sqlite/core/test_hermes_state.py`, `tests/hermes_cli/test_gateway_service.py`, `tests/hermes_cli/test_update_wedged_gateway.py`.
+Contract tests: `tests/plugins/platforms/telegram/test_idle_restart.py`, `tests/gateway/test_cancel_pending_restart.py`, `tests/gateway/test_restart_after_turn.py`, `tests/gateway/test_restart_drain.py`, `tests/gateway/test_cron_active_work_drain.py`, `tests/gateway/test_drain_active_work_report.py`, `tests/tools/test_delegate_interrupt_reason.py`, `tests/tools/test_async_delegation.py`, `tests/tools/test_delegation_resume.py`, `tests/tools/test_delegate_control_actions.py`, `tests/persistence_sqlite/core/test_hermes_state.py`, `tests/hermes_cli/test_gateway_service.py`, `tests/hermes_cli/test_update_wedged_gateway.py`.
 
 ## Automatic resume keeps old ids resolvable
 

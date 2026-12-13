@@ -682,8 +682,8 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
         relay = self._primary_adapters().get(Platform.RELAY) if platform == Platform.RELAY else None
         fronts = getattr(relay, "fronts_platform", None)
         try:
+            self.session_store._ensure_loaded()
             with self.session_store._lock:
-                self.session_store._ensure_loaded_locked()
                 candidates = ResumeCandidates([
                     entry for entry in self.session_store._entries.values()
                     if entry.resume_pending
@@ -878,8 +878,8 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
 
     def _snapshot_active_turns_for_recovery(self) -> list:
         """Read active-turn recovery rows under the store lock off the gateway loop."""
+        self.session_store._ensure_loaded()
         with self.session_store._lock:
-            self.session_store._ensure_loaded_locked()
             return [
                 (e.session_key, e.session_id, e.active_turn_token, e.active_turn_started_at, e.origin,
                  e.transport_profile)
