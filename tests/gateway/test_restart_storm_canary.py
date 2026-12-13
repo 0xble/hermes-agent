@@ -25,7 +25,9 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionEntry
 from gateway.wake import WakeNotAccepted, admit_internal_event
+from hermes_constants import get_process_hermes_home
 from plugins.platforms.telegram.adapter import TelegramAdapter
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
 from tests.waiting import async_wait_until
 
@@ -69,6 +71,10 @@ class _Model:
 
 
 def _wire(monkeypatch):
+    # The real session store retains a routing handle after loading resume candidates.
+    # Our mock has none, so keep the same lazy handle through the last delivery.
+    # Otherwise every ledger transition closes the last writer and repeats startup.
+    storage_handle(get_process_hermes_home())
     monkeypatch.setattr(run_background_admission, "BACKGROUND_TURN_SPACING_S", 0.0)
     runner, adapter = make_restart_runner(_telegram_adapter())
     runner.config = GatewayConfig(platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="***")})
