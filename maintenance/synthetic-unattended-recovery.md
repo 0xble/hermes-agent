@@ -103,8 +103,8 @@ clock remains provenance only and never refreshes activity.
 - Boot and in-owner drain recovery use disposable stores and a real native goal
   producer event; verify interrupted/no replay, exactly one notice, and one human
   follower execution. Human and mixed unknowns retain the pause.
-- Run `scripts/run_tests.sh` with checkout-local `HERMES_PYTHON` and file paths,
-  then the committed exact-head `ci-gate gate <sha>` before publishing a draft.
+- Run `scripts/run_tests.sh` with checkout-local `HERMES_PYTHON` and file paths
+  before publishing a draft. The hosted exact-head check is the merge gate.
 - Draft PR only. No merge, activation, runtime restart/update, or live queue/DB
   mutation. Maintenance owns any later activation.
 

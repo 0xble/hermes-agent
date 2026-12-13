@@ -4,9 +4,8 @@
 
 The repository gate must use the exact `uv` and Node versions declared in
 `scripts/ci/toolchain.json` when run locally, even when Homebrew or another
-shell-provided tool is earlier on `PATH`. `git-guard/bin/ci-gate` remains a
-wrapper: it validates the exact SHA and invokes `./bin/ci gate <sha>`; the
-repository gate owns tool resolution and exact-version validation.
+shell-provided tool is earlier on `PATH`. The repository gate owns tool
+resolution and exact-version validation.
 
 Local resolution reads the host mise data directory (`MISE_DATA_DIR`, or
 `$HOME/.local/share/mise`). It first accepts an exact-version `uv` or Node
