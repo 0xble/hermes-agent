@@ -5089,7 +5089,7 @@ def _main() -> int:
 
             setup_logging(hermes_home=_get_hermes_home(), mode="cron")
         except Exception:
-            pass
+            logger.exception("Cron external worker could not set up its log handler")
         return 0 if _run_external_worker_payload(args.external_worker_file, args.ack_file) else 1
     from hermes_agent.compat import install as _install_compat
 
