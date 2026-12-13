@@ -12,7 +12,7 @@ Compaction stays inline for provider-proven overflow, hard-window preflight, a r
 
 Fork patch identity: `compaction-off-reply-path`.
 
-Incident #7732: session 20261026_122312_92913c19 on 2026-12-12 at 15:11:54 PT compacted ~240,436 request tokens on a 1,000,000-token window inline. The claude-proxy summary call timed out at 300s, the kimi-k3.1-pro fallback ran 380s (`aux_call_duration_ms=380291`), and the reply started 6.5 minutes after the message. No upstream issue or PR covers inline preflight compaction latency on a fitting request.
+Incident #7732: session 20261026_122312_92913c19 on 2026-12-12 at 15:11:54 PT compacted ~240,436 request tokens on a 1,000,000-token window inline. That compaction held API dispatch until 402.6 s after the message (startup 401.4 s), and the first reply arrived at 456.2 s. No upstream issue or PR covers inline preflight compaction latency on a fitting request.
 
 ## Verification
 
