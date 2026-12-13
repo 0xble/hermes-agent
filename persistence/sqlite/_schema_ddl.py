@@ -392,10 +392,6 @@ CREATE TABLE IF NOT EXISTS state_meta (
     key TEXT PRIMARY KEY,
     value TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_state_meta_local_policy_route ON state_meta(
-    (CASE WHEN json_valid(value) THEN json_extract(value, '$.entry.session_id') END),
-    (CASE WHEN json_valid(value) THEN json_extract(value, '$.route') END), key)
-    WHERE key GLOB '{POLICY_PREFIX}*';
 
 CREATE TABLE IF NOT EXISTS gateway_routing (
     scope TEXT NOT NULL DEFAULT '',
@@ -610,6 +606,14 @@ CREATE INDEX IF NOT EXISTS idx_state_meta_local_policy_target
     WHERE key GLOB {LOCAL_POLICY_GLOB_LITERAL}
 """
 
+# Cover both JSON expressions used in the full handoff scan.
+LOCAL_POLICY_ROUTE_INDEX_SQL = f"""
+CREATE INDEX IF NOT EXISTS idx_state_meta_local_policy_route ON state_meta(
+    (CASE WHEN json_valid(value) THEN json_extract(value, '$.entry.session_id') END),
+    (CASE WHEN json_valid(value) THEN json_extract(value, '$.route') END), key)
+    WHERE key GLOB {LOCAL_POLICY_GLOB_LITERAL};
+"""
+
 # Keep the expression and partial-index predicate in sync with moved_receipts.
 LOCAL_RECEIPT_TARGET_INDEX_SQL = """
 CREATE INDEX IF NOT EXISTS idx_state_meta_local_target ON state_meta (
@@ -620,7 +624,8 @@ CREATE INDEX IF NOT EXISTS idx_state_meta_local_target ON state_meta (
 
 def create_state_meta_value_indexes(cursor: sqlite3.Cursor) -> None:
     """Create the state_meta indexes that read ``value``; both writable schema paths call this after _reconcile_columns."""
-    for sql in (LOCAL_LINEAGE_INDEX_SQL, LOCAL_POLICY_TARGET_INDEX_SQL, LOCAL_RECEIPT_TARGET_INDEX_SQL):
+    for sql in (LOCAL_LINEAGE_INDEX_SQL, LOCAL_POLICY_TARGET_INDEX_SQL,
+                LOCAL_POLICY_ROUTE_INDEX_SQL, LOCAL_RECEIPT_TARGET_INDEX_SQL):
         cursor.execute(sql)
 
 SESSIONS_LIST_REVISION_KEY = "sessions_list_revision"

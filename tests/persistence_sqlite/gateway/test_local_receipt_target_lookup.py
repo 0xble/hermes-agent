@@ -32,6 +32,9 @@ def test_scoped_handoff_after_repairing_missing_receipt_value(tmp_path, opener):
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("INSERT INTO sessions(id, source, started_at, session_key) VALUES ('head', 'discord', 1, 'peer')")
         conn.execute("UPDATE state_meta SET value=? WHERE key=?", (_receipt("head"), POLICY_PREFIX + "owner"))
+        indexes = {row[1] for row in conn.execute("PRAGMA index_list(state_meta)")}
+        assert {"idx_state_meta_local_policy_route", "idx_state_meta_local_target"} <= indexes
+        assert moved_receipts(conn) == {"owner": ("head", "discord")}
         assert moved_receipts(conn, {"head"}) == {"owner": ("head", "discord")}
 
 

@@ -84,7 +84,7 @@ def test_moved_receipts_is_indexed_and_matches_not_indexed_for_all_target_modes(
         for target_ids in (None, {"s2"}):
             recorder = _RecordingConnection(db._conn)
             actual = moved_receipts(recorder, target_ids)
-            scans = [call for call in recorder.calls if "FROM state_meta" in call[0]]
+            scans = [call for call in recorder.calls if "state_meta m" in call[0]]
             # One query, no "no query solution" fallback: SQLite cannot plan a forced partial index
             # from a bound GLOB, so the production query carries the index's literal predicate.
             assert len(scans) == 1
