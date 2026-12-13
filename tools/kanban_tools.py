@@ -1344,8 +1344,8 @@ def _auto_subscribe_target() -> Optional[dict]:
     try:
         if not cfg_get(load_config(), "kanban", "auto_subscribe_on_create", default=True):
             return None
-    except Exception:
-        pass  # unreadable config keeps the user-friendly default (True)
+    except Exception:  # health: allow BLE001 -- any config read failure keeps the default
+        logger.debug("auto_subscribe_on_create unreadable; keeping the default (on)", exc_info=True)
     target = None
     try:
         target = _resolve_notify_target()
@@ -1360,10 +1360,10 @@ def _auto_subscribe_target() -> Optional[dict]:
         if target.get("delivery_mode") or mode == "wake":
             target = {**target, "delivery_mode": mode}
         return target
-    except Exception as _exc:
+    except Exception:  # health: allow BLE001 -- subscription bookkeeping must never fail a create
         logger.warning(
-            "_auto_subscribe_target failed: %r (platform=%r key_set=%r)",
-            _exc, target["platform"] if target else "", bool(target and target["chat_id"]))
+            "_auto_subscribe_target failed (platform=%r key_set=%r)",
+            target["platform"] if target else "", bool(target and target["chat_id"]), exc_info=True)
         return None
 
 
