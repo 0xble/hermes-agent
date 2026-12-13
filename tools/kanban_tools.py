@@ -1221,8 +1221,8 @@ def _handle_create(args: dict, **kw) -> str:
         if project_id is None and workspace_kind is None and workspace_path is None:
             if self_task is not None and self_task.project_id:
                 project_id, project_source_task_id = self_task.project_id, self_task.id
-        new_tid = kb.create_task(
-            conn, title=_redact(str(title).strip()), body=_redact_opt(_body_with_priority_reason(args)),
+        new_tid, subscribed = _create_subscribed(
+            kb, conn, title=_redact(str(title).strip()), body=_redact_opt(_body_with_priority_reason(args)),
             assignee=str(assignee),
             parents=tuple(parents), tenant=args.get("tenant") or os.environ.get("HERMES_TENANT"),
             priority=_opt_int(args.get("priority"), 0),
@@ -1243,8 +1243,7 @@ def _handle_create(args: dict, **kw) -> str:
         landed = _fields(kb.get_task(conn, new_tid), _CREATED_FIELDS)
         wait = [e for e in kb.list_events(conn, new_tid) if e.kind == "dependency_wait"]
         gate = {"gated": True, "gated_by": wait[-1].payload["parent"]} if wait else {"gated": False}
-        return _ok(task_id=new_tid, **landed, **gate,
-                   subscribed=_maybe_auto_subscribe(conn, new_tid))
+        return _ok(task_id=new_tid, **landed, **gate, subscribed=subscribed)
 
 
 def _live_tui_session_key(session_key: str, profile: Optional[str]) -> str:
@@ -1336,29 +1335,22 @@ def _sub_identity(target: dict) -> dict:
     return {key: target.get(key) for key in ("platform", "chat_id", "thread_id")}
 
 
-def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
-    """Subscribe the calling session to completion/block events; True iff a row was
-    written (surfaced as ``subscribed`` so an orchestrator can fall back to explicit
-    ``kanban_notify-subscribe``). Gated by ``kanban.auto_subscribe_on_create`` (default
-    True). Failures are logged and swallowed: bookkeeping must never fail kanban_create."""
+def _auto_subscribe_target() -> Optional[dict]:
+    """``add_notify_sub`` kwargs for auto-subscribing the calling session to a card it creates,
+    or None when ``kanban.auto_subscribe_on_create`` (default True) is off or the session has no
+    persistent channel. Resolved before the create transaction opens: the TUI lineage lookup reads
+    state.db and must not run while the board's write lock is held. Failures are logged and
+    swallowed: bookkeeping must never fail a create."""
     try:
         if not cfg_get(load_config(), "kanban", "auto_subscribe_on_create", default=True):
-            return False
+            return None
     except Exception:
-        pass  # unreadable config keeps the user-friendly default (True)
+        logger.debug("auto_subscribe_on_create unreadable; keeping the default (on)", exc_info=True)
     target = None
     try:
         target = _resolve_notify_target()
         if target is None:
-            return False  # CLI / cron / test — no persistent channel
-        from hermes_cli import kanban_db_notify as _kbn
-        # Inheritance and explicit subscriptions already encode the delivery policy.
-        # Auto-subscribe must not turn a passive destination into an agent wake.
-        if any(sub["platform"] == target["platform"] and sub["chat_id"] == target["chat_id"]
-               and (sub["thread_id"] or "") == (target["thread_id"] or "")
-               for sub in _kbn.list_notify_subs(conn, task_id)):
-            _kbn.claim_ask_owner(conn, task_id=task_id, **_sub_identity(target))
-            return True
+            return None  # CLI / cron / test — no persistent channel
         mode = _auto_subscribe_delivery_mode()
         # api_server has no passive delivery (its send() always fails): a passive-only "notify"
         # subscription there could never deliver, so it keeps its own wake mode.
@@ -1367,14 +1359,58 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
         # TUI targets default to None (the poller's notify-plus-turn); a configured wake still applies.
         if target.get("delivery_mode") or mode == "wake":
             target = {**target, "delivery_mode": mode}
-        _kbn.add_notify_sub(conn, task_id=task_id, **target)
-        _kbn.claim_ask_owner(conn, task_id=task_id, **_sub_identity(target))
+        return target
+    except Exception:
+        logger.warning(
+            "_auto_subscribe_target failed (platform=%r key_set=%r)",
+            target["platform"] if target else "", bool(target and target["chat_id"]), exc_info=True)
+        return None
+
+
+def _maybe_auto_subscribe(conn: Any, task_id: str, target: Optional[dict], *, claim_owner: bool) -> bool:
+    """Subscribe ``target`` to ``task_id``'s completion/block events; True iff the session ends up
+    subscribed (surfaced as ``subscribed`` so an orchestrator can fall back to explicit
+    ``kanban_notify-subscribe``). ``claim_owner`` makes it the topic that asks the user about the
+    card. Runs in a savepoint: a failed subscription rolls back alone, never the card it rides with."""
+    if target is None:
+        return False
+    from hermes_cli import kanban_db as _kb
+    from hermes_cli import kanban_db_notify as _kbn
+    try:
+        with _kb.write_txn(conn, allow_nested=True):
+            # Inheritance and explicit subscriptions already encode the delivery policy.
+            # Auto-subscribe must not turn a passive destination into an agent wake.
+            if not any(sub["platform"] == target["platform"] and sub["chat_id"] == target["chat_id"]
+                       and (sub["thread_id"] or "") == (target["thread_id"] or "")
+                       for sub in _kbn.list_notify_subs(conn, task_id)):
+                _kbn.add_notify_sub(conn, task_id=task_id, **target)
+            if claim_owner:
+                _kbn.claim_ask_owner(conn, task_id=task_id, **_sub_identity(target))
         return True
     except Exception as _exc:
         logger.warning(
             "_maybe_auto_subscribe failed: %r (platform=%r key_set=%r)",
-            _exc, target["platform"] if target else "", bool(target and target["chat_id"]))
+            _exc, target["platform"], bool(target["chat_id"]))
         return False
+
+
+def _create_subscribed(kb: Any, conn: Any, *, subscribe: bool = True, **create_kwargs) -> tuple[str, bool]:
+    """``kb.create_task`` plus the calling session's auto-subscription; ``(task_id, subscribed)``.
+
+    One write transaction, so the subscription exists before any dispatcher can claim the card:
+    a subscription written after commit starts its cursor at the task's latest event and would
+    skip a completion that landed in between. An idempotent retry returns the existing card and
+    subscribes without claiming ask ownership, so a retry from another topic cannot take the
+    question to the user away from the topic that created it. The key lookup runs under the
+    write lock, so a concurrent first create cannot be mistaken for this call's own."""
+    target = _auto_subscribe_target() if subscribe else None
+    key = create_kwargs.get("idempotency_key")
+    with kb.write_txn(conn):
+        existing = kb.idempotent_task_id(conn, key) if key else None
+        # The lookup decides ownership only. create_task validates even an idempotent retry.
+        task_id = kb.create_task(conn, **create_kwargs)
+        subscribed = _maybe_auto_subscribe(conn, task_id, target, claim_owner=existing is None)
+    return task_id, subscribed
 
 
 @_kanban_handler("kanban_unblock")
