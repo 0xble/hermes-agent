@@ -1221,13 +1221,9 @@ def create_task(
     # Idempotency check BEFORE the write txn (no lock held); a concurrent-create
     # race may insert twice, the next lookup stabilises on the newest.
     if idempotency_key:
-        row = conn.execute(
-            "SELECT id FROM tasks WHERE idempotency_key = ? "
-            "AND status != 'archived' "
-            "ORDER BY created_at DESC LIMIT 1", (idempotency_key,),
-        ).fetchone()
-        if row:
-            return row["id"]
+        existing = idempotent_task_id(conn, idempotency_key)
+        if existing:
+            return existing
 
     now = int(time.time())
 
@@ -1321,6 +1317,16 @@ def create_task(
             if attempt == 1:
                 raise
     raise RuntimeError("unreachable")
+
+
+def idempotent_task_id(conn: sqlite3.Connection, idempotency_key: str) -> Optional[str]:
+    """Id of the non-archived task ``create_task`` returns for ``idempotency_key``, if any."""
+    row = conn.execute(
+        "SELECT id FROM tasks WHERE idempotency_key = ? "
+        "AND status != 'archived' "
+        "ORDER BY created_at DESC LIMIT 1", (idempotency_key,),
+    ).fetchone()
+    return row["id"] if row else None
 
 
 def _board_meta_for(board: Optional[str]) -> dict:

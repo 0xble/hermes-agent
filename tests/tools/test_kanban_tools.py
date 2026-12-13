@@ -1480,6 +1480,84 @@ def test_maybe_auto_subscribe_swallows_add_notify_sub_failure(monkeypatch, worke
     d = json.loads(out)
     assert d["ok"] is True, d
     assert d["subscribed"] is False, d
+    # The subscription shares the card's transaction; its failure must roll back alone.
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    with kbc.connect_closing() as conn:
+        assert kb.get_task(conn, d["task_id"]) is not None
+
+
+def test_create_subscription_sees_a_completion_racing_the_create(monkeypatch, worker_env):
+    """A dispatcher can claim and a worker finish the card the moment its row commits. A
+    subscription written after that commit starts past the completion and never delivers it,
+    so the card and its creator's subscription must commit together."""
+    import threading
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_notify as kbn
+    from tools import kanban_tools as kt
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "chat-42")
+    real_create, writers = kb.create_task, []
+
+    def create_then_race(conn, **kwargs):
+        task_id = real_create(conn, **kwargs)
+
+        def finish():
+            with kbc.connect_closing() as other, kb.write_txn(other):
+                kb._append_event(other, task_id, "completed", {"summary": "done"})
+
+        writer = threading.Thread(target=finish)
+        writer.start()
+        writer.join(timeout=0.5)  # waits on the write lock while create + subscribe are open
+        writers.append(writer)
+        return task_id
+
+    monkeypatch.setattr(kb, "create_task", create_then_race)
+    d = json.loads(kt._handle_create({"title": "fast card", "assignee": "peer"}))
+    for writer in writers:
+        writer.join()
+    assert d["subscribed"] is True, d
+    with kbc.connect_closing() as conn:
+        _, events = kbn.unseen_events_for_sub(
+            conn, task_id=d["task_id"], platform="telegram", chat_id="chat-42")
+    assert "completed" in [e.kind for e in events]
+
+
+def test_idempotent_create_from_another_topic_keeps_the_ask_owner(monkeypatch, worker_env):
+    """A retry with the same idempotency_key returns the existing card; the retrying topic is
+    subscribed but must not take the question to the user from the topic that created it."""
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_notify as kbn
+    from tools import kanban_tools as kt
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "chat-42")
+    monkeypatch.setenv("HERMES_SESSION_THREAD_ID", "topic-a")
+    args = {"title": "once", "assignee": "peer", "idempotency_key": "k1"}
+    first = json.loads(kt._handle_create(args))
+    monkeypatch.setenv("HERMES_SESSION_THREAD_ID", "topic-b")
+    again = json.loads(kt._handle_create(args))
+    assert again["task_id"] == first["task_id"] and again["subscribed"] is True, again
+    with kbc.connect_closing() as conn:
+        assert kbn.ask_owner_key(conn, first["task_id"]) == ("telegram", "chat-42", "topic-a")
+        threads = sorted(s["thread_id"] for s in kbn.list_notify_subs(conn, first["task_id"]))
+    assert threads == ["topic-a", "topic-b"]
+
+
+def test_invalid_retry_does_not_subscribe_the_retrying_topic(monkeypatch, worker_env):
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_notify as kbn
+    from tools import kanban_tools as kt
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "chat-42")
+    monkeypatch.setenv("HERMES_SESSION_THREAD_ID", "topic-a")
+    args = {"title": "once", "assignee": "peer", "idempotency_key": "k1"}
+    first = json.loads(kt._handle_create(args))
+    monkeypatch.setenv("HERMES_SESSION_THREAD_ID", "topic-b")
+    retry = json.loads(kt._handle_create({**args, "completion_contract": "OWNER/REPO"}))
+    assert "placeholder" in retry["error"]
+    with kbc.connect_closing() as conn:
+        assert [s["thread_id"] for s in kbn.list_notify_subs(conn, first["task_id"])] == ["topic-a"]
 
 
 # ---------------------------------------------------------------------------

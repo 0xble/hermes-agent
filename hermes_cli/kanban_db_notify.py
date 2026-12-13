@@ -97,7 +97,9 @@ def add_notify_sub(
     # delivery mechanism at all. Explicit modes still win.
     insert_mode = valid_mode or ("notify+wake" if platform == "api_server" else "notify")
     key = _sub_key(task_id, platform, chat_id, thread_id)
-    with _kb.write_txn(conn):
+    # allow_nested: no post-commit side effects, so a create can subscribe its caller in the
+    # same transaction that inserts the card.
+    with _kb.write_txn(conn, allow_nested=True):
         existing = conn.execute(
             "SELECT delivery_metadata FROM kanban_notify_subs " + _SUB_KEY_WHERE,
             key,
@@ -229,7 +231,7 @@ def claim_ask_owner(
     this the oldest inherited row, not the creating topic, would own the question to the user.
     """
     key = _sub_key(task_id, platform, chat_id, thread_id)
-    with _kb.write_txn(conn):
+    with _kb.write_txn(conn, allow_nested=True):
         conn.execute(
             "UPDATE kanban_notify_subs SET created_at = "
             "(SELECT MIN(created_at) FROM kanban_notify_subs WHERE task_id = ?) - 1 " + _SUB_KEY_WHERE,

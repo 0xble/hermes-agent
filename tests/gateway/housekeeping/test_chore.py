@@ -11,11 +11,15 @@ from gateway.housekeeping import chore
 
 
 def _slow_chore_log(monkeypatch, caplog, thread_name):
-    clock = iter([0.0, chore.SLOW_CHORE_WARN_SECONDS + 1])
-    monkeypatch.setattr(chore.time, "monotonic", lambda: next(clock))
+    # The patch is process-wide (logging and threading may read monotonic too), so the clock is
+    # a fixed reading that only the chore itself advances: any number of extra reads is harmless.
+    now = [0.0]
+    monkeypatch.setattr(chore.time, "monotonic", lambda: now[0])
     caplog.set_level(logging.INFO, logger=chore.logger.name)
-    worker = threading.Thread(target=chore.run_chore, args=("Slow thing", lambda: None),
-                              name=thread_name)
+    worker = threading.Thread(
+        target=chore.run_chore,
+        args=("Slow thing", lambda: now.__setitem__(0, chore.SLOW_CHORE_WARN_SECONDS + 1)),
+        name=thread_name)
     worker.start()
     worker.join()
     return [r for r in caplog.records if "Slow thing" in r.getMessage()]
