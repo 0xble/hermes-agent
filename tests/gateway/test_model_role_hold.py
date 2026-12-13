@@ -74,6 +74,122 @@ def _runner(store, *, config=None, states=None):
     return runner, states
 
 
+@pytest.mark.asyncio
+async def test_queued_reset_cannot_erase_newer_selection(tmp_path, monkeypatch):
+    from hermes_cli.commands import resolve_command
+
+    store = _store(tmp_path, monkeypatch)
+    source = _source()
+    key = store.get_or_create_session(source).session_key
+    runner, _ = _runner(store)
+    runner.config = GatewayConfig()
+    runner._session_state(key)
+    adapter = MagicMock()
+    adapter.defer_command_until_idle.return_value = 1
+    runner._delivery_adapter_for = lambda source: adapter
+    runner._normalize_source_for_session_key = lambda source: source
+    cmd = resolve_command("model")
+    bad = await runner._dispatch_busy_slash_command(_event("/model —reset --global"), cmd, key, source)
+    assert "reset" in bad.lower()
+    adapter.defer_command_until_idle.assert_not_called()
+    event = _event("/model —reset")
+    assert event.get_command_args() == "--reset"
+    await runner._dispatch_busy_slash_command(event, cmd, key, source)
+    adapter.defer_command_until_idle.assert_called_once_with(key, event)
+    await runner._set_session_model_role(key, "fast")
+    reply = await runner._handle_model_command(event)
+    assert "skipped" in reply.lower()
+    assert store.get_model_role(key) == "fast"
+    runner._persist_session_model_override_locked.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_wait_reset_behind_queued_pick_keeps_order_and_wakes_only_on_accept(tmp_path, monkeypatch):
+    from threading import Event
+    from hermes_cli.commands import resolve_command
+
+    store = _store(tmp_path, monkeypatch)
+    source = _source()
+    key = store.get_or_create_session(source).session_key
+    runner, _ = _runner(store)
+    signal = Event()
+    agent = SimpleNamespace(_attended_waiting=True, _attended_model_reset=signal)
+    runner._session_state(key).turn = SimpleNamespace(agent=agent)
+    queue = [(key, 0, _event("/model fast"))]
+    adapter = SimpleNamespace(_deferred_commands={key: queue}, defer_command_until_idle=lambda *_: None)
+    runner._delivery_adapter_for = lambda source: adapter
+    cmd = resolve_command("model")
+    reply = await runner._dispatch_busy_slash_command(_event("/model reset"), cmd, key, source)
+    assert "full" in reply and not signal.is_set()
+
+    def enqueue(key, event):
+        queue.append((key, 0, event))
+        return len(queue)
+
+    adapter.defer_command_until_idle = enqueue
+    for text in ("/model --reset", "/model —reset"):
+        await runner._dispatch_busy_slash_command(_event(text), cmd, key, source)
+    assert signal.is_set()
+    assert [event.text for _, _, event in queue] == ["/model fast", "/model --reset"]
+    runner._persist_session_model_override_locked.assert_not_awaited()
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_busy_reset_retries_original_request_on_default(tmp_path, monkeypatch, pinned):
+    from gateway.run_turn_runner import TurnRunner
+    from hermes_cli.commands import resolve_command
+    from tests.agent.test_attended_reset_wait import _agent, _drive, _ok, _every_route_cooling_until
+
+    agent = _agent()
+    source = _source()
+    with monkeypatch.context() as local:
+        store = _store(tmp_path, local)
+    key = store.get_or_create_session(source).session_key
+    runner, _ = _runner(store)
+    runner.config = GatewayConfig()
+    adapter = MagicMock()
+    adapter.defer_command_until_idle.return_value = 1
+    runner._delivery_adapter_for = lambda source: adapter
+    runner._rehydrate_session_model_override_async = AsyncMock()
+    state = runner._session_state(key)
+    state.turn = SimpleNamespace(agent=agent)
+    role = None if pinned else "fast"
+    pick = {"model": agent.model} if pinned else None
+    state.conversation.model_role = role
+    if role:
+        store.set_model_role(key, role)
+    if pinned:
+        agent._pinned_fallback_model = agent.model
+    turn = TurnRunner.__new__(TurnRunner)
+    turn._runner = runner
+    turn._ctx = SimpleNamespace(session_key=key, source=source, user_config={})
+    turn._model_assignment = {"model_role": role, "override": pick, "reasoning_override": "high"}
+    agent._gateway_before_api_call = lambda s: turn._apply_attended_before_api_call(agent, s, commit=False)
+    monkeypatch.setattr("gateway.run._load_gateway_config", lambda: {"model": {"default": "default-model"}})
+    runner._attended_resolution_for_session = MagicMock(return_value=None)
+    runner._resolve_session_agent_runtime = MagicMock(return_value=("default-model", {"provider": agent.provider}))
+    runner._resolve_session_reasoning_config = MagicMock(return_value={"effort": "high"})
+    replies = []
+
+    async def reset():
+        for text in ("/model --reset", "/model —reset"):
+            replies.append(await runner._dispatch_busy_slash_command(
+                _event(text, source), resolve_command("model"), key, source))
+
+    cooling = _every_route_cooling_until(300)
+    def respond(route, now):
+        return _ok("answered") if route[1] == "default-model" else cooling(route, now)
+
+    result, calls, slices, _, _ = _drive(agent, respond, on_wait=lambda: asyncio.run(reset()))
+    adapter.defer_command_until_idle.assert_not_called()
+    assert len(replies) == 2 and all("reset" in str(reply).lower() for reply in replies)
+    runner._persist_session_model_override_locked.assert_awaited_once_with(key, None)
+    assert store.get_model_role(key) is None
+    assert turn._model_assignment["model_role"] is None and turn._model_assignment["override"] is None
+    assert turn._model_assignment["reasoning_override"] == "high"
+    assert len(slices) == 1 and calls[-1][0][1] == "default-model"
+    assert result["final_response"] == "answered"
+    assert [m["content"] for m in result["messages"] if m["role"] == "user"] == ["hello"]
 
 
 def test_role_alias_reasoning_applies_when_attended_is_unconfigured(tmp_path, monkeypatch):

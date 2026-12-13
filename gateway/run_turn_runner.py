@@ -667,8 +667,14 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         """Apply a changed desired route at the real request boundary, never on fallback retries."""
         runner = self._runner
         ctx = self._ctx
-        from gateway.run_turn_runner_attended import attended_switch_exempt
-        if isinstance(getattr(agent, "_pinned_fallback_model", None), str) or attended_switch_exempt(runner, ctx, agent):
+        from gateway.run_turn_runner_attended import attended_switch_exempt, apply_wait_reset
+        if attended_switch_exempt(runner, ctx, agent):
+            return
+        signal = getattr(agent, "_attended_model_reset", None)
+        if not commit and signal is not None and signal.is_set() is True and not agent._attended_model_reset_applied:
+            apply_wait_reset(self, agent)
+            return
+        if isinstance(getattr(agent, "_pinned_fallback_model", None), str):
             return
         def _handoff(*, conversation=None, runner_state=None):
             handoff = getattr(runner, "_handoff_attended_state", None)

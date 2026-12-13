@@ -61,7 +61,7 @@ def _agent(platform: str = "telegram", *, budget: float | None = None) -> AIAgen
     return agent
 
 
-def _drive(agent: AIAgent, behaviour, *, steer_during_wait: str | None = None):
+def _drive(agent: AIAgent, behaviour, *, steer_during_wait: str | None = None, on_wait=None):
     """One turn. ``behaviour(route, now)`` returns a response or raises. Every provider call costs
     1 fake second and every wait slice advances the clock by its length."""
     clock = _Clock()
@@ -80,6 +80,8 @@ def _drive(agent: AIAgent, behaviour, *, steer_during_wait: str | None = None):
         clock.now += wait
         if agent_._attended_waiting:
             slices.append(wait)
+            if on_wait and len(slices) == 1:
+                on_wait()
             if steer_during_wait is not None and len(slices) == 2:
                 agent_._pending_steer = steer_during_wait
 

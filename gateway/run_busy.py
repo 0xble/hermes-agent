@@ -1430,6 +1430,10 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
             if reject_key is not None:
                 return t(reject_key)
         if policy == "defer_until_idle":
+            if name == "model":
+                reply = await self._busy_model_reset(event, quick_key, source)
+                if reply is not None:
+                    return reply
             prompt = (event.get_command_args() or "").strip() if name == "moa" else None
             if prompt == "":
                 from hermes_cli.moa_config import moa_usage

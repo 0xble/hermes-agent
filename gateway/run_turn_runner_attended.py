@@ -2,6 +2,33 @@
 from __future__ import annotations
 
 
+def apply_wait_reset(turn, agent):
+    """Resolve the reset on the owning thread before request assembly, never on the gateway loop."""
+    from agent.agent_runtime_helpers import switch_model
+    from gateway.run import _load_gateway_config
+    from hermes_cli.fallback_config import get_fallback_chain
+
+    runner, ctx = turn._runner, turn._ctx
+    home = runner._resolve_profile_home_for_source(ctx.source) if runner.config.multiplex_profiles else None
+    config = _load_gateway_config(home / "config.yaml") if home else _load_gateway_config()
+    assignment = dict(turn._model_assignment or {}, model_role=None, override=None, had_override=False,
+                      scope="session", model_scope="session")
+    model, runtime = runner._resolve_session_agent_runtime(
+        source=ctx.source, session_key=ctx.session_key, user_config=config, assignment=assignment, record_notice=False,
+    )
+    effort = runner._resolve_session_reasoning_config(
+        source=ctx.source, session_key=ctx.session_key, model=model, user_config=config, assignment=assignment,
+    )
+    switch_model(agent, model, runtime.get("provider", agent.provider), runtime.get("api_key", ""),
+                 runtime.get("base_url", ""), runtime.get("api_mode", ""), runtime.get("capabilities"))
+    agent._pinned_fallback_model = model if runtime.get("model_pinned") else None
+    runner._apply_fallback_chain_to_agent(agent, get_fallback_chain(config))
+    agent.reasoning_config = effort
+    agent._gateway_attended_decision_key = None
+    turn._model_assignment = assignment
+    agent._attended_model_reset_applied = True
+
+
 def attended_switch_exempt(runner, ctx, agent) -> bool:
     """Return True when the attended route must not rewrite this agent's request.
 
