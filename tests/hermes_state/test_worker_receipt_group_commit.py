@@ -638,7 +638,8 @@ def test_member_reaching_its_deadline_at_the_cut_is_run_not_deferred(monkeypatch
         daemon=True)
     try:
         worker.start()
-        time.sleep(0.5)  # the member's patience runs out while the cut waits for the lock
+        # the member's patience runs out while the cut waits for the lock
+        wait_until(lambda: time.monotonic() > batch[2].deadline, what="member deadline passed")
     finally:
         queue.lock.release()
     worker.join(5)
