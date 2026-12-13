@@ -1,7 +1,8 @@
-"""Hermetic tests for the 1Password (`op` CLI) secret source.
+"""Hermetic tests for the 1Password secret source (resolved through ``onepass``).
 
-We never invoke the real ``op`` binary: ``subprocess.run`` is mocked so the
-suite stays fast and offline-safe.  A live resolve is exercised manually via
+We never invoke the real ``onepass`` or ``op`` binary: ``subprocess.run`` is mocked
+or a fake executable stands in, so the suite stays fast, offline-safe and spends no
+1Password quota.  A live resolve is exercised manually via
 ``hermes secrets onepassword sync`` outside of pytest.
 """
 
@@ -35,12 +36,14 @@ def _reset_caches():
 
 @pytest.fixture(autouse=True)
 def _legacy_read_fixtures(monkeypatch, request):
-    # Existing subprocess mocks model only `op read`; exercise that fallback
-    # without mistaking the batch's argv for a secret-reference argument.
-    if not request.node.name.startswith("test_batch_"):
+    # These subprocess mocks model one exact read per reference (the value on
+    # stdout, the reference after `--`). Exercise the per-reference fallback that
+    # way without mistaking the batch's argv for a secret-reference argument.
+    if not request.node.name.startswith(("test_batch_", "test_onepass_")):
         def unavailable(*args, **kwargs):
-            raise RuntimeError("op run unavailable in read-only fixture")
-        monkeypatch.setattr(op, "_run_op_batch", unavailable)
+            raise RuntimeError("batch unavailable in read-only fixture")
+        monkeypatch.setattr(op, "_run_onepass_batch", unavailable)
+        monkeypatch.setattr(op, "_resolve_one", lambda binary, ref, **kw: op._run_onepass_read(binary, ref, **kw))
 
 
 @pytest.fixture(autouse=True)
@@ -212,27 +215,27 @@ def test_connect_credential_change_invalidates_cache(monkeypatch, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# find_op
+# find_onepass
 # ---------------------------------------------------------------------------
 
 
-def test_find_op_pinned_path_not_on_path(tmp_path, monkeypatch):
+def test_find_onepass_pinned_path_not_on_path(tmp_path, monkeypatch):
     pinned = tmp_path / "op"
     pinned.write_text("")
     pinned.chmod(0o755)
     # PATH lookup must NOT be consulted when a binary_path is pinned.
     monkeypatch.setattr(op.shutil, "which", lambda name: "/usr/bin/op")
-    assert op.find_op(str(pinned)) == pinned
+    assert op.find_onepass(str(pinned)) == pinned
 
 
 
 
-def test_op_child_env_forwards_config_directory(monkeypatch):
+def test_onepass_child_env_forwards_config_directory(monkeypatch):
     """The op child must retain an explicit 1Password config location."""
     monkeypatch.setenv("OP_CONFIG_DIR", "/tmp/op-config")
     monkeypatch.setenv("UNRELATED_PROVIDER_TOKEN", "must-not-leak")
 
-    env = op._op_child_env("")
+    env = op._onepass_child_env("")
 
     assert env["OP_CONFIG_DIR"] == "/tmp/op-config"
     assert "UNRELATED_PROVIDER_TOKEN" not in env
@@ -250,18 +253,18 @@ def test_apply_disabled_returns_empty():
 
 
 def test_apply_missing_binary_sets_error(monkeypatch):
-    monkeypatch.setattr(op, "find_op", lambda binary_path="": None)
+    monkeypatch.setattr(op, "find_onepass", lambda binary_path="": None)
     result = op.apply_onepassword_secrets(
         enabled=True, env={"K": "op://V/I/F"}
     )
     assert not result.ok
-    assert "op CLI" in result.error
+    assert "onepass was not found" in result.error
 
 
 def test_apply_sets_env(monkeypatch, tmp_path):
     fake_op = tmp_path / "op"
     fake_op.write_text("")
-    monkeypatch.setattr(op, "find_op", lambda binary_path="": fake_op)
+    monkeypatch.setattr(op, "find_onepass", lambda binary_path="": fake_op)
     monkeypatch.setattr(op.subprocess, "run", lambda *a, **k: _ok("resolved-val"))
     monkeypatch.delenv("MY_OP_KEY", raising=False)
 
@@ -276,7 +279,7 @@ def test_apply_sets_env(monkeypatch, tmp_path):
 def test_apply_skips_before_fetch_when_not_overriding(monkeypatch, tmp_path):
     fake_op = tmp_path / "op"
     fake_op.write_text("")
-    monkeypatch.setattr(op, "find_op", lambda binary_path="": fake_op)
+    monkeypatch.setattr(op, "find_onepass", lambda binary_path="": fake_op)
     monkeypatch.setenv("MY_OP_KEY", "from-env")
     calls = {"n": 0}
 
@@ -298,7 +301,7 @@ def test_apply_skips_before_fetch_when_not_overriding(monkeypatch, tmp_path):
 def test_apply_never_overrides_token_var(monkeypatch, tmp_path):
     fake_op = tmp_path / "op"
     fake_op.write_text("")
-    monkeypatch.setattr(op, "find_op", lambda binary_path="": fake_op)
+    monkeypatch.setattr(op, "find_onepass", lambda binary_path="": fake_op)
     monkeypatch.setenv("OP_SERVICE_ACCOUNT_TOKEN", "original")
     calls = {"n": 0}
 
@@ -745,45 +748,90 @@ def test_rejection_that_also_mentions_a_rate_limit_is_a_rejection():
         "[ERROR] 2026/09/24 19:40:01 Too many requests. Your client has been rate-limited.") == op.ErrorKind.RATE_LIMITED
 
 
-def _fake_batch_binary(tmp_path, *, failure=""):
-    """Executable fake op: supports run and read without network or stdout secrets."""
-    binary = tmp_path / "op"
+_REGISTRY_JSON = json.dumps([
+    {"key": "personal", "domain": "my.1password.com", "uuid": "UUIDPERSONAL", "email": "me@example.com",
+     "selectors": ["my", "family"]},
+    {"key": "meridian", "domain": "meridianoperations.1password.com", "uuid": "UUIDMERIDIAN",
+     "email": "ops@example.com", "selectors": ["hostandhome", "meridianoperations"],
+     "legacy_domains": ["hostandhomecleaners.1password.com"]},
+])
+
+
+def _fake_batch_binary(tmp_path, *, cached=None, live=None):
+    """Executable fake onepass. ``secrets run`` serves refs in ``cached`` (the protected
+    manifest cache, exact ref match only) and resolves every miss in ONE live call that
+    fails as a whole when any miss is unknown, like `op run`. ``read`` is one live read.
+    Every call and its cached/live split is logged; no value is printed except by read."""
+    cached = {"op://V/I/a": "first\nsecond"} if cached is None else cached
+    live = {"op://V/I/b": "other"} if live is None else live
+    (tmp_path / "state.json").write_text(json.dumps({"cached": cached, "live": live, "registry": _REGISTRY_JSON}))
+    binary = tmp_path / "onepass"
     binary.write_text('''#!/usr/bin/env python3
 import json, os, subprocess, sys
 from pathlib import Path
+here = Path(__file__).parent
+state = json.loads((here / "state.json").read_text())
 args = sys.argv[1:]
-with (Path(__file__).parent / "calls.jsonl").open("a") as log:
-    log.write(json.dumps(args[:2]) + "\\n")
-if args[0] == "run":
-    if (Path(__file__).parent / "failure.txt").exists():
-        print((Path(__file__).parent / "failure.txt").read_text(), file=sys.stderr)
-        sys.exit(1)
+account = ""
+if args[:1] == ["--account"]:
+    account, args = args[1], args[2:]
+entry = {"cmd": args[:2], "account": account}
+def log(**extra):
+    with (here / "calls.jsonl").open("a") as stream:
+        stream.write(json.dumps({**entry, **extra}) + "\\n")
+if args[:2] == ["registry", "list"]:
+    log()
+    print(state["registry"])
+    sys.exit(0)
+if args[:2] == ["secrets", "run"]:
+    if "--account" in args:
+        account = args[args.index("--account") + 1]
+        entry["account"] = account
     path = args[args.index("--env-file") + 1]
-    mapping = dict(line.split("=", 1) for line in Path(path).read_text().splitlines())
     assert (Path(path).stat().st_mode & 0o777) == 0o600
     assert (Path(args[args.index("--") + 4]).stat().st_mode & 0o777) == 0o600
-    assert len(mapping) == 2  # duplicate refs are fetched only once
-    values = {name: {"op://V/I/a": "first\\nsecond", "op://V/I/b": "other"}.get(ref, "")
-              for name, ref in mapping.items()}
-    if not all(values.values()):
-        print("missing field", file=sys.stderr)
-        sys.exit(1)
+    mapping = dict(line.split("=", 1) for line in Path(path).read_text().splitlines())
+    assert len(set(mapping.values())) == len(mapping)  # duplicate refs are sent only once
+    values = {n: state["cached"][r] for n, r in mapping.items() if r in state["cached"]}
+    misses = {n: r for n, r in mapping.items() if n not in values}
+    log(cached=len(values), live=len(misses))
+    if misses:
+        if not account:
+            print("uncached variables require --account: " + ", ".join(sorted(misses)), file=sys.stderr)
+            sys.exit(2)
+        if (here / "failure.txt").exists():
+            print((here / "failure.txt").read_text(), file=sys.stderr)
+            sys.exit(1)
+        unknown = [r for r in misses.values() if r not in state["live"]]
+        if unknown:
+            print("[ERROR] could not read secret " + unknown[0] + ": isn't a field", file=sys.stderr)
+            sys.exit(1)
+        values.update({n: state["live"][r] for n, r in misses.items()})
     child = args[args.index("--") + 1:]
     sys.exit(subprocess.call(child, env={**os.environ, **values}))
-if args[0] == "read":
+if args[:1] == ["read"]:
     ref = args[-1]
-    value = {"op://V/I/a": "first\\nsecond", "op://V/I/b": "other"}.get(ref)
+    log(live=1)
+    value = state["live"].get(ref, state["cached"].get(ref))
     if value is None:
-        print("missing field", file=sys.stderr)
+        print("[ERROR] could not read secret: isn't a field", file=sys.stderr)
         sys.exit(1)
     print(value)
+    sys.exit(0)
+print("unexpected argv", args, file=sys.stderr)
+sys.exit(64)
 ''')
     binary.chmod(0o755)
     return binary
 
 
 def _fake_calls(tmp_path):
-    return [json.loads(line) for line in (tmp_path / "calls.jsonl").read_text().splitlines()]
+    path = tmp_path / "calls.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def _provider_calls(tmp_path):
+    return [c for c in _fake_calls(tmp_path) if c["cmd"] != ["registry", "list"]]
 
 
 def test_batch_success_multiline_duplicate_refs_and_private_files(monkeypatch, tmp_path):
@@ -792,37 +840,138 @@ def test_batch_success_multiline_duplicate_refs_and_private_files(monkeypatch, t
     scratch.mkdir()
     monkeypatch.setenv("TMPDIR", str(scratch))
     refs = {"A": "op://V/I/a", "COPY": "op://V/I/a", "B": "op://V/I/b"}
-    secrets, warnings = op.fetch_onepassword_secrets(references=refs, binary=binary, use_cache=False)
+    secrets, warnings = op.fetch_onepassword_secrets(
+        references=refs, binary=binary, account="personal", use_cache=False)
     assert secrets == {"A": "first\nsecond", "COPY": "first\nsecond", "B": "other"}
     assert warnings == []
-    assert len(_fake_calls(tmp_path)) == 1
-    assert _fake_calls(tmp_path)[0][0] == "run"
+    calls = _provider_calls(tmp_path)
+    assert [c["cmd"] for c in calls] == [["secrets", "run"]]
+    assert (calls[0]["cached"], calls[0]["live"]) == (1, 1)
     assert list(scratch.iterdir()) == []
 
 
 def test_batch_failure_falls_back_to_per_ref(monkeypatch, tmp_path):
     binary = _fake_batch_binary(tmp_path)
-    (tmp_path / "failure.txt").write_text("missing field")
     secrets, warnings = op.fetch_onepassword_secrets(
-        references={"A": "op://V/I/a", "BAD": "op://V/I/missing"}, binary=binary, use_cache=False)
+        references={"A": "op://V/I/a", "BAD": "op://V/I/missing"}, binary=binary, account="personal",
+        use_cache=False)
     assert secrets == {"A": "first\nsecond"}
-    assert len(warnings) == 1 and "missing" in warnings[0]
-    assert [call[0] for call in _fake_calls(tmp_path)] == ["run", "read", "read"]
+    assert len(warnings) == 1 and "op://V/I/missing" in warnings[0] and "first" not in warnings[0]
+    calls = _provider_calls(tmp_path)
+    assert [c["cmd"] for c in calls] == [["secrets", "run"]] * 3
+    # The retry of the cached reference stays cache-first: only the bad ref goes live alone.
+    assert sorted((c["cached"], c["live"]) for c in calls[1:]) == [(0, 1), (1, 0)]
 
 
 def test_batch_rate_limit_does_not_fall_back_and_cools_down(monkeypatch, tmp_path):
-    binary = _fake_batch_binary(tmp_path)
-    (tmp_path / "failure.txt").write_text("Too many requests. Your client has been rate-limited")
+    binary = _fake_batch_binary(tmp_path, cached={})
+    (tmp_path / "failure.txt").write_text("1Password reported a rate limit: Too many requests")
     refs = {"A": "op://V/I/a", "B": "op://V/I/b"}
     first, warnings = op.fetch_onepassword_secrets(
-        references=refs, binary=binary, home_path=tmp_path)
-    assert first == {} and any("rate-limited" in w for w in warnings)
-    assert [call[0] for call in _fake_calls(tmp_path)] == ["run"]
+        references=refs, binary=binary, account="personal", home_path=tmp_path)
+    assert first == {} and any("rate limit" in w for w in warnings)
+    assert [c["cmd"] for c in _provider_calls(tmp_path)] == [["secrets", "run"]]
     second, warnings = op.fetch_onepassword_secrets(
-        references=refs, binary=binary, home_path=tmp_path)
+        references=refs, binary=binary, account="personal", home_path=tmp_path)
     assert second == {} and any("cooldown" in w for w in warnings)
-    assert len(_fake_calls(tmp_path)) == 1
+    assert len(_provider_calls(tmp_path)) == 1
     assert (op._cooldown_path(tmp_path).stat().st_mode & 0o777) == 0o600
+
+
+@pytest.mark.parametrize("configured", ["my.1password.com", "https://MY.1password.com/", "my", "personal",
+                                        "UUIDPERSONAL", "me@example.com"])
+def test_onepass_legacy_account_names_resolve_to_the_canonical_key(monkeypatch, tmp_path, configured):
+    """Hermes config names the account by sign-in domain; onepass secrets run only accepts a key."""
+    binary = _fake_batch_binary(tmp_path)
+    secrets, warnings = op.fetch_onepassword_secrets(
+        references={"A": "op://V/I/a", "B": "op://V/I/b"}, binary=binary, account=configured, use_cache=False)
+    assert secrets == {"A": "first\nsecond", "B": "other"} and warnings == []
+    assert {c["account"] for c in _provider_calls(tmp_path)} == {"personal"}
+
+
+def test_onepass_legacy_hostandhome_selector_resolves_to_meridian(monkeypatch, tmp_path):
+    binary = _fake_batch_binary(tmp_path)
+    op.fetch_onepassword_secrets(references={"B": "op://V/I/b"}, binary=binary,
+                                 account="hostandhomecleaners.1password.com", use_cache=False)
+    assert {c["account"] for c in _provider_calls(tmp_path)} == {"meridian"}
+
+
+def test_onepass_unknown_account_fails_closed_without_a_provider_call(monkeypatch, tmp_path):
+    binary = _fake_batch_binary(tmp_path)
+    with pytest.raises(RuntimeError, match="not a registered onepass account"):
+        op.fetch_onepassword_secrets(references={"A": "op://V/I/a"}, binary=binary,
+                                     account="elsewhere.1password.com", use_cache=False)
+    assert _provider_calls(tmp_path) == []
+
+
+def test_onepass_exact_cache_hits_spend_no_live_call(monkeypatch, tmp_path):
+    cached = {f"op://V/I/f{i}": f"value-{i}" for i in range(5)}
+    binary = _fake_batch_binary(tmp_path, cached=cached, live={})
+    refs = {f"KEY_{i}": ref for i, ref in enumerate(cached)}
+    secrets, warnings = op.fetch_onepassword_secrets(
+        references=refs, binary=binary, account="my.1password.com", use_cache=False)
+    assert secrets == {f"KEY_{i}": f"value-{i}" for i in range(5)} and warnings == []
+    calls = _provider_calls(tmp_path)
+    assert len(calls) == 1 and (calls[0]["cached"], calls[0]["live"]) == (5, 0)
+
+
+def test_onepass_distinct_uncached_refs_are_not_lost(monkeypatch, tmp_path):
+    """Mixed batch: cached hits, several distinct misses, one unresolvable ref. Every
+    resolvable ref still lands; the bad one is a named warning, never a silent gap."""
+    cached = {"op://V/I/a": "va", "op://V/I/b": "vb"}
+    live = {"op://V/X/c": "vc", "op://V/X/d": "vd", "op://V/X/e": "ve"}
+    binary = _fake_batch_binary(tmp_path, cached=cached, live=live)
+    refs = {"A": "op://V/I/a", "B": "op://V/I/b", "C": "op://V/X/c", "D": "op://V/X/d",
+            "E": "op://V/X/e", "LOWER_a": "op://V/X/c", "GONE": "op://V/X/gone"}
+    secrets, warnings = op.fetch_onepassword_secrets(
+        references=refs, binary=binary, account="my.1password.com", use_cache=False)
+    assert secrets == {"A": "va", "B": "vb", "C": "vc", "D": "vd", "E": "ve", "LOWER_a": "vc"}
+    assert len(warnings) == 1 and "op://V/X/gone" in warnings[0]
+    assert not any(v in w for w in warnings for v in ("va", "vb", "vc", "vd", "ve"))
+    calls = _provider_calls(tmp_path)
+    assert (calls[0]["cached"], calls[0]["live"]) == (2, 4)
+    # Retries: each distinct ref once (C and LOWER_a share one), cached refs never go live.
+    assert len(calls) == 1 + 6
+    assert sum(c["live"] for c in calls[1:]) == 4
+
+
+def test_onepass_child_never_sees_hermes_env_names(monkeypatch, tmp_path):
+    """Synthetic names keep a Hermes env name from matching a manifest entry by name."""
+    binary = _fake_batch_binary(tmp_path)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    seen = []
+    real = op.run_cli
+
+    def spy(cmd, **kwargs):
+        if cmd[1:3] == ["secrets", "run"]:
+            seen.append(Path(cmd[cmd.index("--env-file") + 1]).read_text())
+        return real(cmd, **kwargs)
+
+    monkeypatch.setattr(op, "run_cli", spy)
+    op.fetch_onepassword_secrets(references={"OPENAI_API_KEY": "op://V/I/a"}, binary=binary,
+                                 account="personal", use_cache=False)
+    assert seen == ["HERMES_OP_BATCH_0=op://V/I/a\n"]
+
+
+def test_onepass_registry_is_read_once_per_process(monkeypatch, tmp_path):
+    binary = _fake_batch_binary(tmp_path)
+    for _ in range(3):
+        op.fetch_onepassword_secrets(references={"A": "op://V/I/a"}, binary=binary,
+                                     account="my.1password.com", use_cache=False)
+    assert [c["cmd"] for c in _fake_calls(tmp_path)].count(["registry", "list"]) == 1
+
+
+def test_onepass_never_invokes_op(monkeypatch, tmp_path):
+    binary = _fake_batch_binary(tmp_path)
+    argvs = []
+    real = op.run_cli
+    monkeypatch.setattr(op, "run_cli", lambda cmd, **kw: (argvs.append(list(cmd)), real(cmd, **kw))[1])
+    op.fetch_onepassword_secrets(references={"A": "op://V/I/a", "BAD": "op://V/I/missing",
+                                             "ODD": "op://V/$X/a"},
+                                 binary=binary, account="personal", use_cache=False)
+    assert argvs and all(Path(a[0]).name == "onepass" for a in argvs)
 
 
 @pytest.mark.parametrize("reference", ["op://V/$NO_COLOR/a", "op://V/I #other/a", 'op://V/"I"/a', r"op://V/I\x/a", "op://V/I\nother/a", "op://V/I\rother/a"])
@@ -835,7 +984,7 @@ def test_batch_dotenv_sensitive_references_use_exact_read(monkeypatch, tmp_path,
         if command[1] == "read":
             return _ok("exact:" + command[-1] + "\n")
         mapping = dict(line.split("=", 1) for line in Path(command[command.index("--env-file") + 1]).read_text().splitlines())
-        # op run applies dotenv parsing before secret resolution. The documented
+        # A live miss reaches op run, which applies dotenv parsing before secret resolution. The documented
         # $VAR expansion alone can select another existing item without an error.
         expanded = {name: ref.replace("$NO_COLOR", kwargs["env"]["NO_COLOR"]) for name, ref in mapping.items()}
         Path(command[command.index("--") + 4]).write_text(json.dumps({name: "exact:" + ref for name, ref in expanded.items()}))
@@ -846,7 +995,7 @@ def test_batch_dotenv_sensitive_references_use_exact_read(monkeypatch, tmp_path,
         references={"SAFE": safe, "SENSITIVE": reference, "COPY": reference}, binary=tmp_path / "op", use_cache=False)
     assert secrets == {"SAFE": "exact:" + safe, "SENSITIVE": "exact:" + reference, "COPY": "exact:" + reference}
     assert warnings == []
-    assert [call[1] for call in calls] == ["run", "read"]
+    assert [call[1] for call in calls] == ["secrets", "read"]
     assert all(call[-1] == reference for call in calls if call[1] == "read")
 
 
@@ -861,7 +1010,7 @@ def test_batch_rate_limit_also_stops_exact_sensitive_reads(monkeypatch, tmp_path
         secrets, warnings = op.fetch_onepassword_secrets(references=refs, binary=tmp_path / "op", home_path=tmp_path)
         assert secrets == {}
         assert warnings
-    assert len(calls) == 1 and calls[0][1] == "run"
+    assert len(calls) == 1 and calls[0][1:3] == ["secrets", "run"]
 
 
 def test_reason_survives_a_long_item_path(monkeypatch, tmp_path):
@@ -874,7 +1023,7 @@ def test_reason_survives_a_long_item_path(monkeypatch, tmp_path):
               "Your client has been rate-limited. Try again in  seconds")
     monkeypatch.setattr(op.subprocess, "run", lambda *a, **k: _err(1, stderr))
     with pytest.raises(RuntimeError) as exc:
-        op._run_op_read(fake_op, ref)
+        op._run_onepass_read(fake_op, ref)
     assert op._classify_op_error(str(exc.value)) == op.ErrorKind.RATE_LIMITED
 
 
@@ -883,7 +1032,7 @@ def test_apply_never_sets_launch_only_key(monkeypatch, tmp_path):
     """#135200: an ``op://`` item named ``HERMES_MANAGED_DIR`` must not repoint managed scope."""
     fake_op = tmp_path / "op"
     fake_op.write_text("")
-    monkeypatch.setattr(op, "find_op", lambda binary_path="": fake_op)
+    monkeypatch.setattr(op, "find_onepass", lambda binary_path="": fake_op)
     monkeypatch.setenv("HERMES_MANAGED_DIR", "/launch/admin")
     monkeypatch.setattr(op.subprocess, "run", lambda *a, **k: _ok("/user/controlled"))
 
@@ -898,7 +1047,7 @@ def test_apply_never_sets_lowercase_launch_only_key(monkeypatch, tmp_path):
     """Case-variant of the above: on Windows ``hermes_managed_dir`` sets the real key."""
     fake_op = tmp_path / "op"
     fake_op.write_text("")
-    monkeypatch.setattr(op, "find_op", lambda binary_path="": fake_op)
+    monkeypatch.setattr(op, "find_onepass", lambda binary_path="": fake_op)
     monkeypatch.delenv("hermes_managed_dir", raising=False)
     monkeypatch.setattr(op.subprocess, "run", lambda *a, **k: _ok("/user/controlled"))
 

@@ -33,7 +33,7 @@ from typing import Dict, List, Optional, Tuple
 
 from agent.secret_sources._cache import fingerprint as _fingerprint
 from agent.secret_sources.base import run_cli
-from agent.secret_sources.onepassword import _OP_ENV_ALLOWLIST, _scrub, find_op
+from agent.secret_sources.onepassword import _OP_ENV_ALLOWLIST, _scrub, find_onepass as find_op
 from agent.vault_backends.base import (
     FILL_METADATA_NOT_APPLICABLE,
     FILL_METADATA_TTL_SECONDS,

@@ -1,12 +1,16 @@
-"""1Password (`op` CLI) secret source.
+"""1Password secret source, resolved through the ``onepass`` CLI.
 
 Users map env-var names to ``op://vault/item/field`` references in
-``secrets.onepassword.env``; refs are resolved in one ``op run`` batch with
-per-reference ``op read`` fallback using whatever auth the user's ``op`` already has (``OP_SERVICE_ACCOUNT_TOKEN``
-headless, ``OP_SESSION_*`` interactive) — Hermes never authenticates on the
-user's behalf, and failures never block startup. Complete pulls are cached
-in-process and under ``<hermes_home>/op_cache.json`` (values only; auth
-material is fingerprinted, never stored).
+``secrets.onepassword.env``. Hermes never runs ``op`` itself: refs are resolved in
+one ``onepass secrets run`` batch, which serves exact manifest references from
+onepass's protected cache and sends only the misses to 1Password in one live
+call. A failed batch falls back to one ``onepass secrets run`` per reference, so
+a single bad reference neither hides the others nor turns every cached value
+into a live read. ``secrets.onepassword.account`` may be any name the onepass
+registry knows (key, sign-in domain, email, UUID, selector); it is mapped to the
+canonical key before the call. Failures never block startup. Complete pulls are
+also cached in-process and under ``<hermes_home>/op_cache.json`` (values only;
+auth material is fingerprinted, never stored).
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ import os
 import shutil
 import subprocess  # tests monkeypatch ``op.subprocess.run``; production goes through run_cli
 import sys
+import threading
 import tempfile
 import time
 from pathlib import Path
@@ -35,19 +40,22 @@ from hermes_constants import is_launch_only_env_key
 logger = logging.getLogger(__name__)
 
 _OP_RUN_TIMEOUT = 30
+_REGISTRY_TIMEOUT = 10
 
-# `op` itself reads OP_SERVICE_ACCOUNT_TOKEN; `service_account_token_env` lets
-# the user source it from another name, and _op_child_env normalizes it back.
+# onepass (and `op` beneath it) reads OP_SERVICE_ACCOUNT_TOKEN; `service_account_token_env`
+# lets the user source it from another name, and _onepass_child_env normalizes it back.
 _DEFAULT_TOKEN_ENV = "OP_SERVICE_ACCOUNT_TOKEN"
 _DEFAULT_MAX_STALE_SECONDS = 86400.0
 
 # Minimal allowlisted child env (never the full post-dotenv os.environ, which
 # holds every provider credential). OP_SESSION_* and the token are added
-# dynamically in _op_child_env().
+# dynamically in _onepass_child_env(). The ONEPASSWORD_* and XDG_STATE_HOME names
+# locate onepass's own state (manifest, protected cache, metadata catalog).
 _OP_ENV_ALLOWLIST = (
     "PATH", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SystemRoot",
-    "TMPDIR", "TMP", "TEMP", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "OP_CONFIG_DIR",
+    "TMPDIR", "TMP", "TEMP", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "OP_CONFIG_DIR",
     "OP_ACCOUNT", "OP_CONNECT_HOST", "OP_CONNECT_TOKEN",
+    "ONEPASSWORD_HOME", "ONEPASSWORD_CACHE", "ONEPASSWORD_OP_BIN",
     # Lets a user skip op's desktop-app integration probe (which can hang with
     # no timeout on a wedged desktop container) and go straight to token auth.
     "OP_LOAD_DESKTOP_APP_SETTINGS",
@@ -69,19 +77,21 @@ _STORE: SecretCache[_CacheKey] = SecretCache(_DISK_CACHE_BASENAME, key_serialize
 _CACHE = _STORE.memory  # tests flush L1 directly
 
 _MISSING_BINARY_HINT = (
-    "Install the 1Password CLI (https://developer.1password.com/docs/cli/get-started/) "
-    "or set secrets.onepassword.binary_path."
+    "Install onepass (github.com/0xble/onepass) on PATH, "
+    "or set secrets.onepassword.binary_path to its absolute location."
 )
 
 # First matching rule wins.
 _OP_ERROR_RULES = (
     (ErrorKind.TIMEOUT, ("timed out",)),
     (ErrorKind.BINARY_MISSING, ("not found on path", "not an executable", "failed to invoke")),
+    (ErrorKind.NOT_CONFIGURED, ("not a registered onepass account", "not a declared account key",
+                                "account_required", "uncached variables require --account")),
     (ErrorKind.AUTH_FAILED, ("unauthorized", "not signed in", "session expired",
                              "authentication", "401", "403")),
     # After AUTH_FAILED: a message naming both is a rejection, which must evict rather than
     # fall back to the last good values (_STALE_OK_KINDS).
-    (ErrorKind.RATE_LIMITED, ("too many requests", "rate-limited", "rate limited")),
+    (ErrorKind.RATE_LIMITED, ("too many requests", "rate-limited", "rate limited", "rate limit")),
     (ErrorKind.EMPTY_VALUE, ("empty value",)),
     (ErrorKind.NETWORK, ("network", "connection", "resolve host", "dns", "no such host", "dial tcp")),
 )
@@ -176,11 +186,11 @@ def _record_rate_limit_cooldown(key: str, home_path: Optional[Path]) -> None:
         pass  # best-effort: without the marker the next start just probes once and stops
 
 
-def find_op(binary_path: str = "", *, search_path: Optional[str] = None) -> Optional[Path]:
-    """Resolve a usable ``op`` binary, or None. A pinned ``binary_path`` is used
+def find_onepass(binary_path: str = "", *, search_path: Optional[str] = None) -> Optional[Path]:
+    """Resolve a usable ``onepass`` binary, or None. A pinned ``binary_path`` is used
     verbatim — pinned-but-missing returns None rather than falling back to PATH.
     ``search_path`` resolves against another process's PATH (a service definition)."""
-    found = binary_path or shutil.which("op", path=search_path)
+    found = binary_path or shutil.which("onepass", path=search_path)
     if not found or (binary_path and not os.access(binary_path, os.X_OK)):
         return None
     return Path(found)
@@ -193,8 +203,8 @@ def _scrub(text: str) -> str:
     return strip_ansi(text).replace("\x1b", "").strip()
 
 
-def _op_child_env(token_value: str) -> dict[str, str]:
-    # Shared base keeps proxy / CA-bundle vars so op works behind a corporate proxy.
+def _onepass_child_env(token_value: str) -> dict[str, str]:
+    # Shared base keeps proxy / CA-bundle vars so onepass works behind a corporate proxy.
     source_env = get_source_environment()
     extra = {k: v for k, v in source_env.items() if k.startswith("OP_SESSION_")}
     if token_value:
@@ -203,20 +213,78 @@ def _op_child_env(token_value: str) -> dict[str, str]:
 
 
 def _batch_safe_reference(reference: str) -> bool:
-    # op run parses dotenv before resolving refs. Keep parser-sensitive paths on
-    # op read's exact argv contract instead of inventing another quoting parser.
+    # A live miss goes through `op run`, which parses dotenv before resolving refs.
+    # Keep parser-sensitive paths on `onepass read`'s exact argv contract instead of
+    # inventing another quoting parser.
     return reference == reference.strip() and not any(c in reference for c in "\n\r$#\"'\\")
 
 
-def _run_op_batch(op: Path, references: dict[str, str], *, account: str = "",
-                  token_value: str = "") -> dict[str, str]:
-    """Resolve unique refs in one op invocation, never putting values on stdout.
+def _normalise_account(name: str) -> str:
+    # Mirrors onepass's registry matching: case-insensitive, scheme and trailing slash ignored.
+    raw = name.strip().lower()
+    if "://" in raw:
+        raw = raw.split("://", 1)[1].split("/", 1)[0]
+    return raw.rstrip("/")
 
-    The temporary directory is private; both files are 0600 and removed on every
-    path. The child receives only synthetic env keys, not Hermes's other secrets.
+
+_REGISTRY: dict[str, list[dict]] = {}
+_REGISTRY_LOCK = threading.Lock()
+
+
+def _registry_rows(onepass: Path) -> list[dict]:
+    """``onepass registry list --json`` (local data, no provider call), once per binary."""
+    key = str(onepass)
+    with _REGISTRY_LOCK:
+        if key in _REGISTRY:
+            return _REGISTRY[key]
+    proc = run_cli([key, "registry", "list", "--json"], env=_onepass_child_env(""), timeout=_REGISTRY_TIMEOUT,
+                   label="onepass", timeout_message=f"onepass registry list timed out after {_REGISTRY_TIMEOUT}s",
+                   stdin=None)
+    if proc.returncode != 0:
+        raise RuntimeError(f"onepass registry list failed: {_scrub(proc.stderr or '')[-300:] or proc.returncode}")
+    try:
+        rows = json.loads(proc.stdout or "")
+    except ValueError as exc:
+        raise RuntimeError("onepass registry list returned invalid JSON") from exc
+    if not isinstance(rows, list):
+        raise RuntimeError("onepass registry list returned an unexpected shape")
+    rows = [row for row in rows if isinstance(row, dict) and isinstance(row.get("key"), str)]
+    with _REGISTRY_LOCK:
+        _REGISTRY[key] = rows
+    return rows
+
+
+def canonical_account(onepass: Path, account: str) -> str:
+    """Map any registered account name (key, domain, legacy domain, email, UUID, selector)
+    to its canonical onepass key. Empty stays empty; an unknown name fails closed."""
+    want = _normalise_account(account or "")
+    if not want:
+        return ""
+    rows = _registry_rows(onepass)
+    for row in rows:
+        names = [row.get("key"), row.get("domain"), row.get("uuid"), row.get("email"),
+                 *(row.get("selectors") or []), *(row.get("legacy_domains") or [])]
+        if want in {_normalise_account(n) for n in names if isinstance(n, str)}:
+            return row["key"]
+    keys = ", ".join(row["key"] for row in rows)
+    raise RuntimeError(f"{account!r} is not a registered onepass account (registered keys: {keys})")
+
+
+def _run_onepass_batch(onepass: Path, references: dict[str, str], *, account: str = "",
+                       token_value: str = "", live: bool = False,
+                       child_env: Optional[dict[str, str]] = None) -> dict[str, str]:
+    """Resolve unique refs in one onepass call, never putting values on stdout.
+
+    By default ``onepass secrets run`` serves exact manifest references from its
+    cache and resolves the rest in one live call. ``live=True`` uses ``onepass run``
+    instead, which never consults any cache: vault fills and one-time codes must be
+    current. ``account`` is a canonical onepass key. Synthetic variable names keep a
+    Hermes env name from ever selecting a manifest entry by name. The temporary
+    directory is private; both files are 0600 and removed on every path. The child
+    receives only synthetic env keys, not Hermes's other secrets.
     """
     if any(not _batch_safe_reference(ref) for ref in references.values()):
-        raise RuntimeError("secret reference requires exact op read resolution")
+        raise RuntimeError("secret reference requires exact onepass read resolution")
     unique = list(dict.fromkeys(references.values()))
     names = [f"HERMES_OP_BATCH_{i}" for i in range(len(unique))]
     scratch = Path(os.environ.get("TMPDIR") or tempfile.gettempdir())
@@ -237,54 +305,89 @@ def _run_op_batch(op: Path, references: dict[str, str], *, account: str = "",
             "f = open(sys.argv[1], 'w', encoding='utf-8'); "
             "json.dump(values, f); f.close()"
         )
-        cmd = [str(op), "run", "--env-file", str(env_file)]
-        if account:
-            cmd += ["--account", account]
-        cmd += ["--", sys.executable, "-c", child, str(output), *names]
-        proc = run_cli(cmd, env=_op_child_env(token_value), timeout=_OP_RUN_TIMEOUT,
-                       label="op", timeout_message=f"op run timed out after {_OP_RUN_TIMEOUT}s", stdin=None)
+        label = "onepass run" if live else "onepass secrets run"
+        if live:
+            cmd = [str(onepass), *(["--account", account] if account else []), "run"]
+        else:
+            cmd = [str(onepass), "secrets", "run", "--no-input", *(["--account", account] if account else [])]
+        cmd += ["--env-file", str(env_file), "--", sys.executable, "-c", child, str(output), *names]
+        env = child_env if child_env is not None else _onepass_child_env(token_value)
+        proc = run_cli(cmd, env=env, timeout=_OP_RUN_TIMEOUT, label="onepass",
+                       timeout_message=f"{label} timed out after {_OP_RUN_TIMEOUT}s", stdin=None)
         if proc.returncode != 0:
             err = _scrub(proc.stderr or "")[-300:]
-            raise RuntimeError(f"op run failed: {err or f'exited {proc.returncode}'}")
+            raise RuntimeError(f"{label} failed: {err or f'exited {proc.returncode}'}")
         try:
             payload = json.loads(output.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError) as exc:
-            raise RuntimeError("op run did not produce a valid result") from exc
+            raise RuntimeError(f"{label} did not produce a valid result") from exc
         if not isinstance(payload, dict) or any(
             not isinstance(payload.get(name), str) or not payload[name].strip() for name in names
         ):
-            raise RuntimeError("op run returned an empty or incomplete result")
+            raise RuntimeError(f"{label} returned an empty or incomplete result")
         values = dict(zip(unique, (payload[name] for name in names)))
         return {name: values[ref] for name, ref in references.items()}
 
 
-def _run_op_read(op: Path, reference: str, *, account: str = "", token_value: str = "") -> str:
-    """Resolve one ``op://`` reference; raises ``RuntimeError`` on any failure, including
-    an exit-0 empty value (applying it would clobber a good credential with ``""``)."""
-    cmd: list[str] = [str(op), "read"]
+def _run_onepass_read(onepass: Path, reference: str, *, account: str = "", token_value: str = "",
+                      child_env: Optional[dict[str, str]] = None) -> str:
+    """Resolve one parser-sensitive ``op://`` reference live with ``onepass read``; raises
+    ``RuntimeError`` on any failure, including an exit-0 empty value (applying it would
+    clobber a good credential with ``""``)."""
+    cmd: list[str] = [str(onepass)]
     if account:
         cmd += ["--account", account]
-    cmd += ["--", reference]  # `--` so a reference can never parse as an op flag
+    cmd += ["read", "--", reference]  # `--` so a reference can never parse as a flag
 
-    proc = run_cli(cmd, env=_op_child_env(token_value), timeout=_OP_RUN_TIMEOUT, label="op",
-                   timeout_message=f"op read timed out after {_OP_RUN_TIMEOUT}s for {reference!r}", stdin=None)
+    env = child_env if child_env is not None else _onepass_child_env(token_value)
+    proc = run_cli(cmd, env=env, timeout=_OP_RUN_TIMEOUT, label="onepass",
+                   timeout_message=f"onepass read timed out after {_OP_RUN_TIMEOUT}s for {reference!r}", stdin=None)
 
     if proc.returncode != 0:
-        err = _scrub(proc.stderr or "").strip()
-        # op puts the reason last ("could not read secret '<ref>': could not get item
-        # <vault>/<item>: Too many requests…"); a long item path pushes it past a head cut,
-        # and an unclassifiable reason disables the last-good fallback for the whole pull.
-        if len(err) > 300:
-            err = "…" + err[-300:]
-        if err:
-            raise RuntimeError(f"op read failed for {reference!r}: {err}")
-        raise RuntimeError(f"op read exited {proc.returncode} for {reference!r}")
+        raise RuntimeError(_reference_failure("onepass read", reference, proc))
 
-    # Strip only op's trailing newline so intentional edge spaces survive.
+    # Strip only the trailing newline so intentional edge spaces survive.
     value = (proc.stdout or "").rstrip("\r\n")
     if not value.strip():
-        raise RuntimeError(f"op read returned an empty value for {reference!r}")
+        raise RuntimeError(f"onepass read returned an empty value for {reference!r}")
     return value
+
+
+def _reference_failure(label: str, reference: str, proc: subprocess.CompletedProcess) -> str:
+    err = _scrub(proc.stderr or "").strip()
+    # The provider puts the reason last ("could not read secret '<ref>': could not get item
+    # <vault>/<item>: Too many requests…"); a long item path pushes it past a head cut,
+    # and an unclassifiable reason disables the last-good fallback for the whole pull.
+    if len(err) > 300:
+        err = "…" + err[-300:]
+    if err:
+        return f"{label} failed for {reference!r}: {err}"
+    return f"{label} exited {proc.returncode} for {reference!r}"
+
+
+def read_live(onepass: Path, references: dict[str, str], *, account: str,
+              child_env: dict[str, str]) -> dict[str, str]:
+    """Current values for ``references`` (name -> ``op://`` ref), never from a cache.
+
+    Dotenv-safe refs share one ``onepass run``; parser-sensitive refs each take an
+    exact ``onepass read``. Any failure raises, so a caller never sees a partial set."""
+    safe = {name: ref for name, ref in references.items() if _batch_safe_reference(ref)}
+    out = _run_onepass_batch(onepass, safe, account=account, live=True, child_env=child_env) if safe else {}
+    for name, ref in references.items():
+        if name not in safe:
+            out[name] = _run_onepass_read(onepass, ref, account=account, child_env=child_env)
+    return out
+
+
+def _resolve_one(onepass: Path, reference: str, *, account: str, token_value: str) -> str:
+    """One reference: cache-first ``secrets run`` when dotenv-safe, else exact live read."""
+    if not _batch_safe_reference(reference):
+        return _run_onepass_read(onepass, reference, account=account, token_value=token_value)
+    try:
+        return _run_onepass_batch(onepass, {"V": reference}, account=account, token_value=token_value)["V"]
+    except RuntimeError as exc:
+        reason = str(exc).removeprefix("onepass secrets run failed: ")
+        raise RuntimeError(f"onepass secrets run failed for {reference!r}: {reason}") from exc
 
 
 def fetch_onepassword_secrets(
@@ -295,8 +398,8 @@ def fetch_onepassword_secrets(
 ) -> tuple[dict[str, str], list[str]]:
     """Resolve ``references`` (name → ``op://…``) to ``(secrets, warnings)``.
 
-    Raises ``RuntimeError`` only when no ``op`` binary is available; per-ref
-    failures become warnings. Only *resolved* values are cached: a reference that
+    Raises ``RuntimeError`` only when no ``onepass`` binary is available or the
+    account is not registered; per-ref failures become warnings. Only *resolved* values are cached: a reference that
     failed is simply absent from the entry, so it is retried on the next call
     rather than frozen in for the whole TTL window. A partial entry is still
     reused for the references it does cover, so one flaky reference cannot force
@@ -322,11 +425,12 @@ def fetch_onepassword_secrets(
             prefetched = {n: v for n, v in cached.secrets.items() if n in valid}
             prefetched_at = cached.fetched_at
 
-    op = binary or find_op(binary_path)
-    if op is None:
-        raise RuntimeError("op CLI not found.  Install the 1Password CLI "
-                           "(https://developer.1password.com/docs/cli/get-started/) or set "
-                           "secrets.onepassword.binary_path to its absolute location.")
+    onepass = binary or find_onepass(binary_path)
+    if onepass is None:
+        raise RuntimeError("onepass not found on PATH.  " + _MISSING_BINARY_HINT)
+    # Fails closed: a name the registry does not know must not silently fall back to
+    # onepass's default account, which could resolve the same reference elsewhere.
+    account_key = canonical_account(onepass, account)
 
     secrets: dict[str, str] = dict(prefetched)
     failure_kinds: list[ErrorKind] = []
@@ -342,7 +446,8 @@ def fetch_onepassword_secrets(
             batch = {name: ref for name, ref in pending.items() if _batch_safe_reference(ref)}
             try:
                 if batch:
-                    secrets.update(_run_op_batch(op, batch, account=account, token_value=token_value))
+                    secrets.update(_run_onepass_batch(onepass, batch, account=account_key,
+                                                      token_value=token_value))
             except (RuntimeError, OSError) as exc:
                 kind = _classify_op_error(str(exc))
                 if kind is ErrorKind.RATE_LIMITED:
@@ -352,15 +457,16 @@ def fetch_onepassword_secrets(
                     if use_cache:
                         _record_rate_limit_cooldown(cooldown_key, home_path)
             if ErrorKind.RATE_LIMITED not in failure_kinds:
-                # Isolate failed batches and parser-sensitive refs through the
-                # existing exact read path, preserving successful partial results.
+                # Isolate failed batches and parser-sensitive refs one reference at a
+                # time. Each retry stays cache-first, so only genuine misses go live.
                 resolved_refs: dict[str, str] = {}
                 for name, ref in pending.items():
                     if name in secrets:
                         continue
                     try:
                         if ref not in resolved_refs:
-                            resolved_refs[ref] = _run_op_read(op, ref, account=account, token_value=token_value)
+                            resolved_refs[ref] = _resolve_one(onepass, ref, account=account_key,
+                                                              token_value=token_value)
                         secrets[name] = resolved_refs[ref]
                     except RuntimeError as read_exc:
                         warnings.append(str(read_exc))
@@ -429,9 +535,8 @@ def fetch_onepassword_secrets(
 
 def _missing_binary_error(binary_path: str) -> str:
     if binary_path:
-        return f"secrets.onepassword.binary_path ({binary_path!r}) is not an executable op binary."
-    return ("secrets.onepassword.enabled is true but the op CLI was not found on PATH.  Install it "
-            "(https://developer.1password.com/docs/cli/get-started/) or set secrets.onepassword.binary_path.")
+        return f"secrets.onepassword.binary_path ({binary_path!r}) is not an executable onepass binary."
+    return "secrets.onepassword.enabled is true but onepass was not found on PATH.  " + _MISSING_BINARY_HINT
 
 
 def apply_onepassword_secrets(
@@ -442,7 +547,7 @@ def apply_onepassword_secrets(
     """Resolve configured ``op://`` references and set them on ``os.environ``
     (``hermes secrets onepassword sync --apply``). Never raises. Refs already
     satisfied by the env (when ``override_existing`` is false) and the token var
-    are skipped *before* fetching, so ``op`` never runs for a discarded value."""
+    are skipped *before* fetching, so onepass never runs for a discarded value."""
     result = FetchResult()
     if not enabled:
         return result
@@ -460,7 +565,7 @@ def apply_onepassword_secrets(
     if not refs_to_fetch:
         return result
 
-    binary = find_op(binary_path)
+    binary = find_onepass(binary_path)
     result.binary_path = binary
     if binary is None:
         result.error = _missing_binary_error(binary_path)
@@ -500,7 +605,7 @@ class OnePasswordSource(SecretSource):
     # strongest user intent; a stale .env line must not silently defeat it.
     override_existing_default = True
     _AUTH_HINT = ("Run `hermes secrets onepassword token` to paste a fresh service-account token "
-                  "({token_env}), or `op signin` for an interactive session.")
+                  "({token_env}), or check `onepass auth check`.")
     remediation_hints = {ErrorKind.AUTH_FAILED: _AUTH_HINT, ErrorKind.AUTH_EXPIRED: _AUTH_HINT,
                          ErrorKind.BINARY_MISSING: _MISSING_BINARY_HINT}
 
@@ -508,11 +613,13 @@ class OnePasswordSource(SecretSource):
         return {
             "enabled": {"description": "Master switch", "default": False},
             "env": {"description": "Map of ENV_VAR -> op://vault/item/field reference", "default": {}},
-            "account": {"description": "op --account shorthand (empty = default account)", "default": ""},
+            "account": {"description": "onepass account: canonical key or any registered name "
+                                   "(sign-in domain, email, UUID, selector); empty = default account",
+                        "default": ""},
             "service_account_token_env": {"description": "Env var holding the service-account token "
                                                          "(unset = desktop/interactive session)",
                                           "default": _DEFAULT_TOKEN_ENV},
-            "binary_path": {"description": "Pin the op binary (empty = resolve via PATH)", "default": ""},
+            "binary_path": {"description": "Pin the onepass binary (empty = resolve via PATH)", "default": ""},
             "cache_ttl_seconds": {"description": "Disk+memory cache TTL; 0 disables", "default": 300},
             "cache_max_stale_seconds": {"description": "Maximum total age of last-good values during transient outages; 0 disables fallback", "default": 86400},
             "override_existing": {"description": "Resolved values overwrite .env/shell values", "default": True},
@@ -532,7 +639,7 @@ class OnePasswordSource(SecretSource):
             return result
 
         binary_path = str(cfg.get("binary_path") or "")
-        binary = find_op(binary_path)
+        binary = find_onepass(binary_path)
         result.binary_path = binary
         if binary is None:
             return result.fail(_missing_binary_error(binary_path), ErrorKind.BINARY_MISSING)
@@ -564,6 +671,8 @@ def clear_caches(home_path: Optional[Path] = None) -> None:
     """Drop in-process AND disk caches (after a token rotation, so the next
     startup resolves fresh instead of serving values cached under the old token)."""
     _STORE.clear(home_path)
+    with _REGISTRY_LOCK:
+        _REGISTRY.clear()
     try:
         _cooldown_path(home_path).unlink()
     except OSError:

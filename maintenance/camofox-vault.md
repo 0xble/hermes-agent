@@ -214,6 +214,18 @@ before input/change events.
   `test_batch_rate_limit_also_stops_exact_sensitive_reads` in
   `tests/agent/test_onepassword_secrets.py`. The parser contract is documented in
   [1Password environment files](https://www.1password.dev/cli/secrets-environment-variables).
+- Fork patch identity: `onepass-resolution` (own fork change, no upstream
+  submission). Hermes never starts `op` itself: the `secrets.onepassword` loader,
+  the vault backend and the `hermes secrets onepassword` probes call the
+  [onepass](https://github.com/0xble/onepass) CLI. Env references go through
+  `onepass secrets run`, which serves exact manifest references from onepass's
+  protected cache and sends only misses live. The configured account may be any
+  name onepass's registry knows and is mapped to its canonical key before the call;
+  an unknown name fails closed. Vault fills and one-time codes use `onepass run`,
+  which never reads a cache. The batching, parser-sensitive exact reads, last-good
+  fallback and cooldown above carry over unchanged. Verify the `test_onepass_*`
+  regressions in `tests/agent/test_onepassword_secrets.py`. Retire only by reverting
+  to direct `op` calls, which forfeits onepass's shared cache and quota accounting.
 - Fork patch identities: `slice-8-camofox-accounts` (local, no upstream submission),
   `slice-8-camofox-visible-handoff` (fork-only shared-window handoff; upstream does not
   expose these server endpoints); `slice-9-vault-camofox`, `slice-9-vault-shadow-dom`,
