@@ -72,7 +72,7 @@ async def _owner_turn(h, event, finals):
     kind = display_kind_for_event(event)
     result = await h.runner._run_agent(
         message=event.text, context_prompt="", history=[], source=event.source, session_id="silence-test",
-        session_key=SESSION_KEY, run_generation=1, reply_expected=event.reply_expected, internal=True,
+        session_key=SESSION_KEY, run_generation=1, reply_expected=event.reply_expected, internal=event.internal,
         event_metadata=event.metadata, persist_user_display_metadata=persisted_user_metadata_for_event(event),
         persist_user_display_kind=kind, event_message_id=None, inbound_message_id=None)
     shaped = await h.runner._hmwa_shape_agent_response(

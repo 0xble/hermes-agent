@@ -22,6 +22,9 @@ OWNER_SCREEN_NOTE = (
     "waiting on, leaves a material risk you cannot contain, or needs their decision or action: once, "
     "with the impact and the next step.]")
 
+# Set on a coalesced batch's carrier when any member failed, since the carrier may be a success.
+BATCH_FAILURE_KEY = "_batch_failure"
+
 
 class GatewayNotificationsMixin:
     def _prepare_completion_message(self, text: str, evt: dict, source, metadata: dict) -> str:
@@ -38,7 +41,7 @@ class GatewayNotificationsMixin:
         if (
             not platform or platform in NON_MESSAGING_SESSION_SURFACES
             or evt.get("type") not in ("completion", "async_delegation") or evt.get("task_failure_notice")
-            or not self._completion_is_failure(evt)
+            or not (evt.get(BATCH_FAILURE_KEY) or self._completion_is_failure(evt))
         ):
             return text
         # Inside the generated payload (else ahead of the provenance footer), so boundary helpers
@@ -511,6 +514,7 @@ class GatewayNotificationsMixin:
             synth_text = entries[0][0] if len(entries) == 1 else self._format_coalesced_process_completions(entries)
             # None is now a terminal/routeless carrier, not a delivered duplicate: try the next entry.
             delivered = None
+            batch_failed = len(entries) > 1 and any(self._completion_is_failure(e[1]) for e in entries)
             for _text, candidate_evt, _future in entries:
                 candidate_identity = self._completion_delivery_identity(candidate_evt)
                 if candidate_identity in claimed_identities:
@@ -518,6 +522,8 @@ class GatewayNotificationsMixin:
                     claimed_identities.remove(candidate_identity)
                     with self._completion_delivery_lock:
                         self._completion_deliveries_inflight.discard(candidate_identity)
+                if batch_failed:
+                    candidate_evt = {**candidate_evt, BATCH_FAILURE_KEY: True}
                 delivered = await self._deliver_completion_notification(synth_text, candidate_evt)
                 if delivered is not None:
                     break

@@ -146,6 +146,22 @@ class GatewayNotificationsMixin:
             raise
 
 
+    def _coalesced_delegation_admission_event(self, primary_evt: dict, siblings: list[dict]) -> dict:
+        """The primary as it carries the batch: what any member's outcome decides travels with it."""
+        from gateway.run_notifications_completion import BATCH_FAILURE_KEY
+        events = [primary_evt, *siblings]
+        admission_evt = primary_evt
+        if any(self._completion_is_failure(e) for e in events):
+            admission_evt = dict(admission_evt, **{BATCH_FAILURE_KEY: True})
+        if getattr(self, 'session_authority', None) is not None:
+            from gateway.session_automation import producer_identity
+            from tools.process_registry_notifications import completion_resumes_parent, delegation_wakes_parent
+            admission_evt = dict(admission_evt, _automation_identities=[
+                producer_identity(self, event) for event in events],
+                **({"_sibling_failed": True} if any(delegation_wakes_parent(e) for e in events) else {}),
+                **({"_sibling_resumes": True} if any(completion_resumes_parent(e) for e in events) else {}))
+        return admission_evt
+
     async def _deliver_async_delegation_group_scoped(self, group: list[dict]) -> Optional[bool]:
         from gateway.run_notifications import asyncio, claim_siblings_off_loop
         from gateway.run import _format_gateway_process_notification
@@ -239,15 +255,7 @@ class GatewayNotificationsMixin:
             "response. If a result does not change the current conclusion, absorb it silently.]"
         )
         consolidated = "\n\n".join([header, *blocks])
-        admission_evt = primary_evt
-        if getattr(self, 'session_authority', None) is not None:
-            from gateway.session_automation import producer_identity
-            from tools.process_registry_notifications import completion_resumes_parent, delegation_wakes_parent
-            events = [primary_evt, *(e for e, _ in siblings)]
-            admission_evt = dict(primary_evt, _automation_identities=[
-                producer_identity(self, event) for event in events],
-                **({"_sibling_failed": True} if any(delegation_wakes_parent(e) for e in events) else {}),
-                **({"_sibling_resumes": True} if any(completion_resumes_parent(e) for e in events) else {}))
+        admission_evt = self._coalesced_delegation_admission_event(primary_evt, [e for e, _ in siblings])
         delivered = await self._deliver_completion_with_sibling_cleanup(consolidated, admission_evt, siblings)
         if delivered is not False:
             forget(primary_evt)
