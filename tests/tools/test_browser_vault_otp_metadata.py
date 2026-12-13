@@ -19,6 +19,9 @@ def manager(tmp_path, monkeypatch):
         if key.startswith("OP_"):
             monkeypatch.delenv(key)
     monkeypatch.setenv("OP_SERVICE_ACCOUNT_TOKEN", "synthetic-token")
+    monkeypatch.setenv("ONEPASSWORD_ACCOUNT", "personal")
+    monkeypatch.setattr(onepassword, "canonical_account", lambda onepass, account, default="": account or default)
+    monkeypatch.setattr(onepassword, "find_onepass", lambda binary_path="": tmp_path / "onepass")
     onepassword.invalidate_listing_cache()
     backend = onepassword.OnePasswordLoginBackend()
     listing = [{"id": "item-a", "title": "Synthetic login", "category": "LOGIN",

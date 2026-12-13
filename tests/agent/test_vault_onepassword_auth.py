@@ -11,7 +11,9 @@ from agent.vault_backends.onepassword import OnePasswordLoginBackend
 
 def test_service_token_binding_and_connect_auth_boundaries(monkeypatch):
     set_multiplex_active(True)
-    scope = set_secret_scope({'OP_SERVICE_ACCOUNT_TOKEN': 'synthetic-service-token'})
+    scope = set_secret_scope({'OP_SERVICE_ACCOUNT_TOKEN': 'synthetic-service-token', 'ONEPASSWORD_ACCOUNT': 'personal'})
+    monkeypatch.setattr('agent.vault_backends.onepassword.canonical_account',
+                        lambda onepass, account, default='': account or default)
     try:
         backend = OnePasswordLoginBackend({'binary_path': '/synthetic/onepass'})
         with patch.object(backend, '_onepass', return_value='/synthetic/onepass'), patch(
@@ -20,7 +22,7 @@ def test_service_token_binding_and_connect_auth_boundaries(monkeypatch):
             assert cli.call_args.args[0][0] == '/synthetic/onepass'
             assert cli.call_args.kwargs['env']['OP_SERVICE_ACCOUNT_TOKEN'] == 'synthetic-service-token'
             assert 'synthetic-service-token' not in repr(cli.call_args.args)
-        blank = set_secret_scope({})
+        blank = set_secret_scope({'ONEPASSWORD_ACCOUNT': 'personal'})
         try:
             # The primary account has no token of its own here: onepass authenticates it with the
             # account's stored binding, and Hermes neither prompts nor forwards another credential.

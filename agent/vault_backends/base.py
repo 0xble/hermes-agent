@@ -138,11 +138,12 @@ def is_installed(name: str) -> bool:
     import shutil
     section = _cfg().get(name) or {}
     explicit = str(section.get("binary_path") or "") if isinstance(section, dict) else ""
+    if name == "onepassword":
+        # Same validation as execution: a pin that is (or resolves to) `op` is not onepass.
+        from agent.secret_sources.onepassword import find_onepass
+        return find_onepass(explicit) is not None
     if explicit:
         return Path(explicit).is_file()
-    if name == "onepassword":
-        from agent.secret_sources.onepassword import find_onepass
-        return find_onepass() is not None
     return shutil.which("bw") is not None
 
 

@@ -54,15 +54,34 @@ def fail(proc):
 if args[:2] == ["registry", "list"]:
     print(json.dumps(REGISTRY))
     sys.exit(0)
+def onepass_row(r):
+    return {"item_id": r.get("id"), "title": r.get("title"), "category": r.get("category"),
+            "vault_id": (r.get("vault") or {}).get("id"), "updated_at": "",
+            "urls": r.get("urls") or [], "additional_information": r.get("additional_information") or ""}
+
+
 if args[:2] == ["item", "list"]:
     proc = op("item", "list", "--categories", "Login,Credit Card", "--format", "json")
     if proc.returncode:
         fail(proc)
     rows = json.loads(proc.stdout or "[]")
-    print(json.dumps([{"item_id": r.get("id"), "title": r.get("title"), "category": r.get("category"),
-                       "vault_id": (r.get("vault") or {}).get("id"), "updated_at": "",
-                       "urls": r.get("urls") or [], "additional_information": r.get("additional_information") or ""}
-                      for r in rows]))
+    cap = here / "list_cap"  # like onepass at --limit: drop the rest and say so on stderr
+    if cap.exists() and len(rows) > int(cap.read_text()):
+        hidden = len(rows) - int(cap.read_text())
+        rows = rows[:int(cap.read_text())]
+        sys.stderr.write("warning: %%d more item(s) not shown; results capped by --limit 1000\n" %% hidden)
+    print(json.dumps([onepass_row(r) for r in rows]))
+    sys.exit(0)
+if args[:2] == ["item", "get"] and "--vault" not in args and "--field-metadata" not in args:
+    # Metadata by exact ID across every vault (never values).
+    proc = op("item", "list", "--categories", "Login,Credit Card", "--format", "json")
+    if proc.returncode:
+        fail(proc)
+    match = [r for r in json.loads(proc.stdout or "[]") if r.get("id") == args[2]]
+    if len(match) != 1:
+        print("item_not_found", file=sys.stderr)
+        sys.exit(4)
+    print(json.dumps(onepass_row(match[0])))
     sys.exit(0)
 if args[:2] == ["item", "get"] and "--field-metadata" in args:
     item_id, vault = args[2], args[args.index("--vault") + 1]
@@ -148,3 +167,10 @@ def write_onepass_shim(directory: Path, op: Path, registry=None) -> Path:
 def onepass_calls(directory: Path) -> list[list[str]]:
     audit = Path(directory) / "onepass_audit.jsonl"
     return [json.loads(line) for line in audit.read_text().splitlines()] if audit.exists() else []
+
+
+def onepass_verbs(directory: Path) -> list[list[str]]:
+    """Provider-facing onepass calls with the leading ``--account <key>`` dropped (registry
+    reads are local and omitted)."""
+    calls = [argv[2:] if argv[:1] == ["--account"] else argv for argv in onepass_calls(directory)]
+    return [argv for argv in calls if argv[:2] != ["registry", "list"]]

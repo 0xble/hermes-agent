@@ -7,6 +7,8 @@ and fail cleanly without a TTY.
 from __future__ import annotations
 
 import argparse
+import json
+import sys
 from pathlib import Path
 from unittest import mock
 
@@ -102,3 +104,41 @@ def test_op_token_non_tty_requires_flag(op_env, monkeypatch):
     rc = op_cli.cmd_token(_op_args())
     assert rc == 1
     assert op_env == {}
+
+
+def _fake_onepass(tmp_path, stdout, *, code=0):
+    """An offline onepass whose ``account show`` prints ``stdout``; registry is local."""
+    exe = tmp_path / "onepass"
+    registry = json.dumps([{"key": "personal", "domain": "my.1password.com", "selectors": ["my"]}])
+    exe.write_text(f"#!{sys.executable}\nimport sys\n"
+                   f"if sys.argv[1:3] == ['registry', 'list']:\n    print({registry!r}); sys.exit(0)\n"
+                   f"print({stdout!r})\nsys.exit({code})\n")
+    exe.chmod(0o700)
+    return exe
+
+
+@pytest.mark.parametrize("stdout", [
+    "not json SENTINEL-LEAK", "[\"SENTINEL-LEAK\"]", "{}", '"SENTINEL-LEAK"',
+    '{"email": "SENTINEL-LEAK@example.com"}',  # no account UUID: names no live account
+    '{"account_uuid": "bad uuid!", "email": "SENTINEL-LEAK@example.com"}',
+    '{"account_uuid": "ABCDEF123456", "email": "", "url": ""}',
+])
+def test_op_token_rotation_refuses_a_probe_that_names_no_account(op_env, monkeypatch, tmp_path, capsys, stdout):
+    """An exit-zero probe whose output is malformed, not an object, empty or nameless proves
+    nothing: the working token stays and the probe's output is never printed."""
+    exe = _fake_onepass(tmp_path, stdout)
+    monkeypatch.setattr(op_cli.op_src, "find_onepass", lambda binary_path="": exe)
+    monkeypatch.setenv("ONEPASSWORD_ACCOUNT", "my")
+    assert op_cli._op_whoami(exe, "", token_value="candidate") is None
+    rc = op_cli.cmd_token(_op_args(token="candidate-token"))
+    assert rc == 1 and op_env == {}
+    assert "SENTINEL-LEAK" not in capsys.readouterr().out
+
+
+def test_op_token_rotation_accepts_a_live_identity(op_env, monkeypatch, tmp_path):
+    exe = _fake_onepass(tmp_path, json.dumps({"account_uuid": "ABCDEF123456", "email": "me@example.com"}))
+    monkeypatch.setattr(op_cli.op_src, "find_onepass", lambda binary_path="": exe)
+    monkeypatch.setenv("ONEPASSWORD_ACCOUNT", "my")
+    assert op_cli._op_whoami(exe, "") == "me@example.com"
+    assert op_cli.cmd_token(_op_args(token="candidate-token")) == 0
+    assert op_env == {"OP_SERVICE_ACCOUNT_TOKEN": "candidate-token"}

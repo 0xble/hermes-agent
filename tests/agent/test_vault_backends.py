@@ -211,7 +211,8 @@ def test_onepassword_multi_url_item_binds_every_saved_web_origin():
         "item_id": "single", "title": "Shop", "updated_at": "2026-01-01T00:00:00Z",
         "urls": [{"href": "https://shop.example.com"}],
     }])
-    with patch.object(backend, "_run", return_value=items_json):
+    with patch.object(backend, "_run", return_value=items_json), \
+            patch.object(backend, "_listing_key", return_value=("onepassword", "home", "id", "fp")):
         metas = {m.id: m for m in backend.list_items()}
     assert metas["op:multi"].origin == "https://amazon.co.uk"
     assert list(metas["op:multi"].allowed_origins) == ["https://amazon.co.uk", "https://www.amazon.co.uk",
@@ -268,7 +269,9 @@ def fake_op_service_account(tmp_path):
     exe = tmp_path / "op"
     exe.write_text(_FAKE_OP, encoding="utf-8")
     exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
-    token = lambda name, default="": "dummy-sa-token" if name == "OP_SERVICE_ACCOUNT_TOKEN" else default
+    # The live shape: no vault.onepassword.account, ONEPASSWORD_ACCOUNT from .op.env picks it.
+    secrets = {"OP_SERVICE_ACCOUNT_TOKEN": "dummy-sa-token", "ONEPASSWORD_ACCOUNT": "my"}
+    token = lambda name, default="": secrets.get(name, default)
     with patch("agent.secret_scope.get_secret", side_effect=token):
         # a fresh backend per tool call, exactly as backend_for_handle builds one: nothing listed yet
         shim = write_onepass_shim(tmp_path, exe)
@@ -310,5 +313,6 @@ def test_onepassword_service_account_refusals_name_the_real_cause(fake_op_servic
         new_backend().resolve_password("op:--help")
     assert new_backend().resolve_otp("op:ghost") is None
     assert all(json.loads(a)[:2] != ["item", "get"] for a in log.read_text(encoding="utf-8-sig").splitlines())
-    with pytest.raises(RuntimeError, match="DecodeSACredentials"):
+    # The cause is named by kind (a rejected token), never by echoing the child's text.
+    with pytest.raises(RuntimeError, match="unauthorized"):
         new_backend().resolve_password("op:item-c")

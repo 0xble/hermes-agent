@@ -470,7 +470,7 @@ def browser_vault_list(kind: Optional[str] = None, origin: Optional[str] = None)
         except VaultError:
             return json.dumps({"success": False, "error_type": "invalid_origin", "error": "Origin must include a scheme and host."})
 
-    items, locked, errors = [], [], []
+    items, locked, errors, truncated = [], [], [], []
     for backend in enabled_backends():
         if backend.needs_unlock and not backend.is_unlocked():
             locked.append({"backend": backend.name, "display_name": backend.display_name,
@@ -494,6 +494,8 @@ def browser_vault_list(kind: Optional[str] = None, origin: Optional[str] = None)
         except Exception as exc:
             errors.append({"backend": backend.name, "error": str(exc)[:200]})
             continue
+        if getattr(backend, "listing_truncated", lambda: False)():
+            truncated.append(backend.name)
         metas = [meta for meta in metas
                  if (kind is None or meta.kind == kind)
                  and (origin is None or not (meta.origin or meta.allowed_origins)
@@ -540,6 +542,9 @@ def browser_vault_list(kind: Optional[str] = None, origin: Optional[str] = None)
         out["locked"] = locked
     if errors:
         out["errors"] = errors
+    if truncated:
+        # A capped listing is partial: absence from it proves nothing, but a fill by handle works.
+        out["truncated"] = truncated
     return json.dumps(out, ensure_ascii=False)
 
 

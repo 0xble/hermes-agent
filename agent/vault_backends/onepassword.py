@@ -18,6 +18,11 @@ with ``op@<alias>:`` handles. Each requires its own service-account token (never
 Connect, never an interactive session), so a handle can never resolve under another
 account's credential. ``browser_account`` pins an account's fills to one named
 Camofox browser account.
+
+Whenever Hermes requires a specific token (an additional account, or any account of a
+profile this process serves for someone else: a routed turn or a scheduled job), onepass
+runs against that profile's own empty state directory, so no stored ``onepass auth``
+binding can answer in place of the token.
 """
 
 from __future__ import annotations
@@ -38,10 +43,15 @@ from agent.secret_sources._cache import fingerprint as _fingerprint
 from agent.secret_sources.base import run_cli
 from agent.secret_sources.onepassword import (
     _OP_ENV_ALLOWLIST,
-    _scrub,
+    LEGACY_OP_PIN_ERROR,
+    _is_routed_home,
     canonical_account,
     find_onepass,
+    is_legacy_op_binary,
+    onepass_identity,
+    private_onepass_home,
     read_live,
+    safe_diagnostic,
 )
 from agent.vault_backends.base import (
     FILL_METADATA_NOT_APPLICABLE,
@@ -59,17 +69,21 @@ _TIMEOUT = 30.0
 _DEFAULT_TOKEN_ENV = "OP_SERVICE_ACCOUNT_TOKEN"
 _ALIAS_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _CATEGORIES = "LOGIN,CREDIT_CARD"  # one listing feeds both metadata and the vault selector
-_LIST_LIMIT = 1000  # onepass's ceiling for one listing
+_LIST_LIMIT = 1000  # onepass's ceiling for one listing; it has no continuation
+# onepass's stderr notice when a listing hit --limit (absence then proves nothing).
+_TRUNCATION_NOTICE = "results capped by --limit"
 # `onepass item list` output (metadata only, never secrets), keyed per backend, account and
 # credential fingerprint. Every provider call spends the account's daily request quota.
 # Display listings (browser_vault_list) reuse an answer for 15 minutes.
 _LISTING_TTL_SECONDS = 900.0
 _FILL_METADATA_TTL_SECONDS = FILL_METADATA_TTL_SECONDS
-_LISTING_CACHE: dict[tuple[str, str, str], tuple[float, str]] = {}
+_ListingKey = tuple[str, str, str, str]  # (backend name, profile home, onepass identity, token fp)
+_LISTING_CACHE: dict[_ListingKey, tuple[float, str]] = {}
+_LISTING_TRUNCATED: set[_ListingKey] = set()
 # Single flight: concurrent callers wanting the same listing or item metadata wait on one
 # onepass call. Fill authorization does not use the display cache as authority.
-_LISTING_INFLIGHT: dict[tuple[str, tuple[str, str, str]], Future] = {}
-_ITEM_META_INFLIGHT: dict[tuple[tuple[str, str, str], str], Future] = {}
+_LISTING_INFLIGHT: dict[tuple[str, _ListingKey], Future] = {}
+_ITEM_META_INFLIGHT: dict[tuple[_ListingKey, str], Future] = {}
 _LISTING_LOCK = threading.Lock()
 _LISTING_GENERATION = [0]  # bumped on invalidation so a fetch already in flight is not stored
 
@@ -82,6 +96,7 @@ def invalidate_listing_cache() -> None:
     """Forget every reused listing. Call after anything changes 1Password items."""
     with _LISTING_LOCK:
         _LISTING_CACHE.clear()
+        _LISTING_TRUNCATED.clear()
         _LISTING_INFLIGHT.clear()
         _ITEM_META_INFLIGHT.clear()
         _LISTING_GENERATION[0] += 1
@@ -225,7 +240,12 @@ class OnePasswordLoginBackend(LoginBackend):
             self.prefix = f"op@{alias}:"
             self.browser_account = str(self.cfg.get("browser_account") or "").strip().lower()
         from agent.secret_scope import current_secret_scope_home, get_secret, load_env_file
+        from hermes_constants import get_hermes_home
         self._token_env = str(self.cfg.get("service_account_token_env") or _DEFAULT_TOKEN_ENV)
+        # The profile this backend serves: the bound secret scope's home, else this task's home.
+        self._profile_home = Path(current_secret_scope_home() or get_hermes_home())
+        # The account to use when the config names none: this profile's own ONEPASSWORD_ACCOUNT.
+        self._default_account = get_secret("ONEPASSWORD_ACCOUNT", "") or ""
         token = get_secret(self._token_env)
         if token is None and (scope_home := current_secret_scope_home()):
             # A routed turn or detached worker cannot fall back to the launch environment.
@@ -236,6 +256,10 @@ class OnePasswordLoginBackend(LoginBackend):
             if worker_config_snapshot() is None:
                 token = load_env_file(Path(scope_home) / ".op.env").get(self._token_env)
         self._service_token = token or ""
+        # Hermes requires this backend's own token whenever it serves an additional account or
+        # another profile; onepass then gets an empty private state directory, so the machine
+        # user's stored bindings (which outrank an ambient token) can never answer instead.
+        self._requires_own_token = bool(alias) or _is_routed_home(self._profile_home)
         # A get_meta call authorizes the browser page, then the same thread's immediately
         # following secret read consumes this item metadata. It is never a general-purpose cache.
         self._fill_metadata = threading.local()
@@ -272,14 +296,22 @@ class OnePasswordLoginBackend(LoginBackend):
     # ── auth ────────────────────────────────────────────────────────────────
 
     def _onepass(self) -> Path:
-        onepass = find_onepass(str(self.cfg.get("binary_path") or ""))
+        pinned = str(self.cfg.get("binary_path") or "")
+        onepass = find_onepass(pinned)
         if onepass is None:
+            if pinned and is_legacy_op_binary(pinned):
+                raise RuntimeError(f"vault.onepassword.binary_path ({pinned!r}) {LEGACY_OP_PIN_ERROR}")
             raise RuntimeError("onepass not found — install it or set vault.onepassword.binary_path")
         return onepass
 
     def _account_key(self) -> str:
-        # Fails closed: an unregistered name must not fall back to onepass's default account.
-        return canonical_account(self._onepass(), str(self.cfg.get("account") or ""))
+        # Fails closed: an unregistered, ambiguous or absent name must not fall back to
+        # onepass's own default account.
+        return canonical_account(self._onepass(), str(self.cfg.get("account") or ""),
+                                 default=self._default_account)
+
+    def _state_home(self) -> Optional[Path]:
+        return private_onepass_home(self._profile_home) if self._requires_own_token else None
 
     def _env(self) -> dict[str, str]:
         from agent.secret_scope import get_secret
@@ -292,8 +324,12 @@ class OnePasswordLoginBackend(LoginBackend):
                 env[k] = v
         env["NO_COLOR"] = "1"
         if self._service_token:
-            # onepass prefers the account's own stored binding; this is the headless fallback.
+            # Without private state onepass prefers the account's stored binding; this is the
+            # headless fallback. With private state it is the only credential.
             env["OP_SERVICE_ACCOUNT_TOKEN"] = self._service_token
+        if (state_home := self._state_home()) is not None:
+            env.pop("ONEPASSWORD_CACHE", None)
+            env["ONEPASSWORD_HOME"] = str(state_home)
         return env
 
     def _connect_credentials(self):
@@ -392,21 +428,29 @@ class OnePasswordLoginBackend(LoginBackend):
         return f"{self.display_name} needs its service-account token in {self._token_env}"
 
     def _check_credential(self) -> None:
-        # An additional account must never fall back to onepass's binding for another account.
-        if self.alias and not self._service_token:
+        # An additional account, or any account of another profile, must never fall back to
+        # a stored binding that belongs to someone else.
+        if self._requires_own_token and not self._service_token:
             raise MissingCredential(self._missing_token_error())
 
     def _run(self, *args: str) -> str:
-        """One metadata-only onepass call (``item list`` / ``item get``) for this account."""
+        """One metadata-only onepass call (``item list`` / ``item get``) for this account.
+        A listing that hit onepass's limit is recorded on this thread (see list truncation)."""
+        proc = self._run_proc(*args)
+        if args[:2] == ("item", "list"):
+            self._fill_metadata.listing_capped = _TRUNCATION_NOTICE in (proc.stderr or "")
+        return proc.stdout or ""
+
+    def _run_proc(self, *args: str) -> subprocess.CompletedProcess:
         self._check_credential()
         onepass = self._onepass()
         account = self._account_key()
-        proc = run_cli([str(onepass), *(["--account", account] if account else []), *args], env=self._env(),
+        proc = run_cli([str(onepass), "--account", account, *args], env=self._env(),
                        timeout=_TIMEOUT, label="onepass", timeout_message="onepass timed out",
                        stdin=subprocess.DEVNULL)
         if proc.returncode != 0:
-            raise RuntimeError(f"onepass failed: {_scrub(proc.stderr or '')[:200]}")
-        return proc.stdout or ""
+            raise RuntimeError(f"onepass failed: {safe_diagnostic(proc.stderr or '')}")
+        return proc
 
     def _read_live(self, references: dict[str, str], *, allow_blank: bool = False) -> dict[str, str]:
         """Current field values by exact reference, never from any cache."""
@@ -414,9 +458,13 @@ class OnePasswordLoginBackend(LoginBackend):
         return read_live(self._onepass(), references, account=self._account_key(), child_env=self._env(),
                          allow_blank=allow_blank)
 
-    def _listing_key(self) -> tuple[str, str, str]:
-        # The credential's fingerprint, so another account, token or session never sees a listing.
-        return (self.name, str(self.cfg.get("account") or ""), _fingerprint(self._service_token))
+    def _listing_key(self) -> _ListingKey:
+        # Everything that decides who answers (profile, binary, canonical account, onepass state
+        # and its stored bindings, token), so another identity never sees a listing.
+        state_home = self._state_home()
+        identity = onepass_identity(self._onepass(), self._account_key(),
+                                    str(state_home) if state_home else self._env().get("ONEPASSWORD_HOME", ""))
+        return (self.name, str(self._profile_home), identity, _fingerprint(self._service_token))
 
     def _item_list_json(self) -> str:
         """Display listing: reuses any listing younger than ``_LISTING_TTL_SECONDS``."""
@@ -440,11 +488,17 @@ class OnePasswordLoginBackend(LoginBackend):
             return pending.result()
         started = time.monotonic()
         try:
+            self._fill_metadata.listing_capped = False
             rows = json.loads(self._run("item", "list", "--json", "--categories", _CATEGORIES,
                                         "--limit", str(_LIST_LIMIT)) or "[]")
             if not isinstance(rows, list):
                 raise RuntimeError("Invalid 1Password item listing")
             out = json.dumps([_op_shaped_row(row) for row in rows if isinstance(row, dict)])
+            truncated = bool(getattr(self._fill_metadata, "listing_capped", False))
+            if truncated:
+                logger.warning("%s: the item listing hit onepass's %d-item limit; items beyond it are not "
+                               "listed, and a fill for one is located by its ID instead", self.display_name,
+                               _LIST_LIMIT)
         except BaseException as exc:
             with _LISTING_LOCK:
                 if _LISTING_INFLIGHT.get(("display", key)) is pending:
@@ -456,8 +510,34 @@ class OnePasswordLoginBackend(LoginBackend):
                 del _LISTING_INFLIGHT[("display", key)]
             if generation == _LISTING_GENERATION[0]:
                 _LISTING_CACHE[key] = (started, out)
+                (_LISTING_TRUNCATED.add if truncated else _LISTING_TRUNCATED.discard)(key)
         pending.set_result(out)
         return out
+
+    def listing_truncated(self) -> bool:
+        """True when this account's last listing hit onepass's item limit (so it is partial)."""
+        try:
+            key = self._listing_key()
+        except RuntimeError:
+            return False
+        with _LISTING_LOCK:
+            return key in _LISTING_TRUNCATED
+
+    def _vault_by_item_id(self, item_id: str) -> Optional[str]:
+        """The vault of one item, by exact ID, across every vault (bounded: one metadata call).
+        Used only when a capped listing cannot prove the item absent."""
+        try:
+            row = json.loads(self._run("item", "get", item_id, "--json") or "{}")
+        except RuntimeError as exc:
+            if self._metadata_error_is_retryable(exc):
+                return None
+            raise
+        except ValueError as exc:
+            raise RuntimeError("Invalid 1Password item metadata") from exc
+        if not isinstance(row, dict) or row.get("item_id") != item_id:
+            return None
+        vault_id = row.get("vault_id")
+        return vault_id if isinstance(vault_id, str) and vault_id else None
 
     def _list_json_fresh(self) -> str:
         """Explicitly refresh the display listing for a vault hint or origin filter."""
@@ -472,7 +552,10 @@ class OnePasswordLoginBackend(LoginBackend):
         if self._connect_credentials()[1]:
             return None
         item_id = self._metadata_handle_id(handle)
-        key = self._listing_key()
+        try:
+            key = self._listing_key()
+        except RuntimeError:
+            return None
         with _LISTING_LOCK:
             snapshot = _LISTING_CACHE.get(key)
         if not snapshot or time.monotonic() - snapshot[0] >= _LISTING_TTL_SECONDS:
@@ -538,6 +621,11 @@ class OnePasswordLoginBackend(LoginBackend):
         if len(matches) != 1:
             if not loaded_fresh:
                 return self._listing_vault_hint(item_id, fresh=True)
+            if not matches:
+                with _LISTING_LOCK:
+                    truncated = key in _LISTING_TRUNCATED
+                if truncated:
+                    return self._vault_by_item_id(item_id)
             return None
         vault = matches[0].get("vault")
         if not isinstance(vault, dict):

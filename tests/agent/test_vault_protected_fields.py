@@ -214,7 +214,8 @@ def test_malformed_protected_field_reference_does_not_break_valid_or_login_listi
             _protected_config(),
         ]
     })
-    with patch.object(backend, "_run", return_value=login_listing):
+    with patch.object(backend, "_run", return_value=login_listing), \
+            patch.object(backend, "_listing_key", return_value=("onepassword", "home", "id", "fp")):
         items = backend.list_items()
 
     assert [item.kind for item in items] == ["login", "protected_field"]

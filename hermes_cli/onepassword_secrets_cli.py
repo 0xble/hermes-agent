@@ -8,7 +8,9 @@ authenticated ``onepass`` and never downloads one.
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -374,17 +376,44 @@ def cmd_disable(args: argparse.Namespace) -> int:
     )
 
 
+_UUID_RE = re.compile(r"^[A-Za-z0-9]{6,64}$")
+
+
+def _identity_label(stdout: str) -> Optional[str]:
+    """The probe's proof of authentication: a JSON object naming a live account (an account UUID
+    plus an email or account URL). Anything else proves nothing and is never echoed."""
+    try:
+        row = json.loads(stdout or "")
+    except ValueError:
+        return None
+    if not isinstance(row, dict):
+        return None
+    account_uuid, email, url = (row.get(k) for k in ("account_uuid", "email", "url"))
+    if not (isinstance(account_uuid, str) and _UUID_RE.fullmatch(account_uuid)):
+        return None
+    for value in (email, url):
+        if isinstance(value, str) and value.strip() and "\n" not in value and len(value) <= 254:
+            return value.strip()
+    return None
+
+
 def _op_whoami(binary: Path, account: str, *, token_value: str = "") -> Optional[str]:
     """Short identity string if onepass can authenticate ``account``, else None.
 
     ``onepass account show`` proves the live identity against the account's registry entry.
     Normally onepass uses its stored binding for the account. ``token_value`` probes a candidate
     token instead: onepass then runs with an empty private home, so no stored binding can stand
-    in for the candidate, and the caller's environment is untouched."""
-    cmd = [str(binary), *(["--account", account] if account else []), "account", "show", "--json"]
+    in for the candidate, and the caller's environment is untouched. A response that does not
+    name a live account is a failure, and its contents are never returned."""
+    try:
+        account_key = op_src.canonical_account(binary, account, default=os.environ.get("ONEPASSWORD_ACCOUNT", ""))
+    except RuntimeError:
+        return None
+    cmd = [str(binary), "--account", account_key, "account", "show", "--json"]
     env = op_src._onepass_child_env(token_value or os.environ.get(op_src._DEFAULT_TOKEN_ENV, ""))
     with tempfile.TemporaryDirectory(prefix="hermes-onepass-probe-") as private_home:
         if token_value:
+            env.pop("ONEPASSWORD_CACHE", None)
             env["ONEPASSWORD_HOME"] = private_home
         try:
             res = subprocess.run(
@@ -396,11 +425,4 @@ def _op_whoami(binary: Path, account: str, *, token_value: str = "") -> Optional
             return None
     if res.returncode != 0:
         return None
-    out = (res.stdout or "").strip()
-    try:
-        import json
-        row = json.loads(out)
-        out = str(row.get("email") or row.get("url") or row.get("account_uuid") or "") if isinstance(row, dict) else out
-    except ValueError:
-        pass
-    return out.replace("\n", " ")[:120] or "authenticated"
+    return _identity_label(res.stdout)

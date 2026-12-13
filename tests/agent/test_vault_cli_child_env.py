@@ -110,9 +110,10 @@ def test_op_whoami_probe_gets_only_allowlisted_env(monkeypatch):
     monkeypatch.setenv("OP_SERVICE_ACCOUNT_TOKEN", "ops.ambient")
     monkeypatch.setenv("OP_SESSION_demo", "session")
     monkeypatch.setenv("SSL_CERT_FILE", "/etc/corp-ca.pem")
-    seen = _capture(monkeypatch, op_cli, stdout="me@example")
-    assert op_cli._op_whoami(Path("/fake/op"), "") == "me@example"
-    assert op_cli._op_whoami(Path("/fake/op"), "", token_value="ops.candidate") == "me@example"
+    monkeypatch.setattr(op_cli.op_src, "canonical_account", lambda onepass, account, default="": "personal")
+    seen = _capture(monkeypatch, op_cli, stdout='{"account_uuid": "ABCDEF123456", "email": "me@example"}')
+    assert op_cli._op_whoami(Path("/fake/onepass"), "") == "me@example"
+    assert op_cli._op_whoami(Path("/fake/onepass"), "", token_value="ops.candidate") == "me@example"
     ambient, candidate = seen
     for env in seen:
         _assert_no_provider_keys(env)

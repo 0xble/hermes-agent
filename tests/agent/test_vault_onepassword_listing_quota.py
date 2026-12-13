@@ -31,7 +31,8 @@ args = sys.argv[1:]
 token = os.environ.get("OP_SERVICE_ACCOUNT_TOKEN")
 account = {"dummy-personal-token": "personal", "dummy-business-token": "business"}.get(token)
 with (root / "audit.jsonl").open("a") as stream:
-    stream.write(json.dumps({"argv": args, "account": account}) + "\n")
+    stream.write(json.dumps({"argv": args, "account": account,
+                             "home": os.environ.get("ONEPASSWORD_HOME", "")}) + "\n")
 if (root / "fail").exists() or account is None:
     print("synthetic failure", file=sys.stderr)
     sys.exit(1)
@@ -45,8 +46,11 @@ if account == "personal" and (root / "new-item").exists():
 if account == "personal" and (root / "fresh-url").exists():
     item = ("item-p", "vault-p", "https://fresh.personal.example/login")
 if args == ["item", "list", "--categories", "Login,Credit Card", "--format", "json"]:
-    print(json.dumps([{"id": item[0], "title": account, "category": "LOGIN", "vault": {"id": item[1]},
-                       "urls": [{"href": item[2]}], "additional_information": account + "@example.com"}]))
+    filler = int((root / "filler").read_text()) if (root / "filler").exists() else 0
+    print(json.dumps([{"id": "filler-%d" % i, "title": "filler", "category": "LOGIN", "vault": {"id": "vault-f"},
+                       "urls": [{"href": "https://filler.example"}]} for i in range(filler)]
+                     + [{"id": item[0], "title": account, "category": "LOGIN", "vault": {"id": item[1]},
+                         "urls": [{"href": item[2]}], "additional_information": account + "@example.com"}]))
 elif args == ["item", "get", item[0], "--vault", item[1], "--format", "json"]:
     print(json.dumps({"id": item[0], "title": account, "category": "LOGIN", "state": "ACTIVE",
                       "vault": {"id": item[1]}, "urls": [{"href": item[2]}],
@@ -78,6 +82,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("OP_SERVICE_ACCOUNT_TOKEN", "dummy-personal-token")
     monkeypatch.setenv("OP_SERVICE_ACCOUNT_TOKEN_BUSINESS", "dummy-business-token")
+    # The live shape: the primary backend names no account; ONEPASSWORD_ACCOUNT selects it.
+    monkeypatch.setenv("ONEPASSWORD_ACCOUNT", "my")
     op = tmp_path / "op"
     op.write_text(f"#!{sys.executable}\n" + _FAKE_OP)
     op.chmod(0o700)
@@ -90,7 +96,7 @@ def env(tmp_path, monkeypatch):
         "        service_account_token_env: OP_SERVICE_ACCOUNT_TOKEN_BUSINESS\n")
     def calls(kind=None):
         """Provider calls Hermes spends: one row per ``onepass`` invocation (registry reads are
-        local). The primary backend configures no account, so onepass uses its default (personal)."""
+        local). The primary backend configures no account, so ONEPASSWORD_ACCOUNT selects personal."""
         rows = []
         for argv in onepass_calls(tmp_path):
             account_key = argv[1] if argv[:1] == ["--account"] else "personal"
@@ -286,3 +292,100 @@ def test_invalidation_forgets_listings_and_drops_a_fetch_in_flight(env):
     worker.join(10)
     backend.list_items()
     assert len(calls("list")) == 4
+
+
+# ---------------------------------------------------------------------------
+# Review regressions: routed-profile state, listing identity, capped listings.
+# ---------------------------------------------------------------------------
+
+
+def _backend(tmp_path):
+    return onepassword.OnePasswordLoginBackend({"binary_path": str(tmp_path / "onepass")})
+
+
+def test_routed_profile_lists_with_private_state_and_its_own_token(env, tmp_path, monkeypatch):
+    """A profile this process serves for someone else gets an empty onepass state directory,
+    so the launch user's stored bindings cannot answer instead of the profile's own token."""
+    from agent import secret_scope
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    _, calls = env
+    launch_state = tmp_path / "launch-onepass"
+    launch_state.mkdir()
+    (launch_state / "auth.json").write_text('{"version": 1}')  # a conflicting stored binding
+    monkeypatch.setenv("ONEPASSWORD_HOME", str(launch_state))
+    routed = tmp_path / "routed"
+    routed.mkdir()
+    routed.joinpath("config.yaml").write_text((tmp_path / "home" / "config.yaml").read_text())
+    home_token = set_hermes_home_override(routed)
+    scope_token = secret_scope.set_secret_scope({"OP_SERVICE_ACCOUNT_TOKEN": "dummy-personal-token",
+                                                 "ONEPASSWORD_ACCOUNT": "my"})
+    previous = secret_scope.is_multiplex_active()
+    secret_scope.set_multiplex_active(True)
+    try:
+        backend = onepassword.OnePasswordLoginBackend({"binary_path": str(tmp_path / "onepass")})
+        assert [m.id for m in backend.list_items()] == ["op:item-p"]
+        empty = secret_scope.set_secret_scope({"ONEPASSWORD_ACCOUNT": "my"})
+        try:
+            before = len(calls())
+            with pytest.raises(onepassword.MissingCredential):
+                onepassword.OnePasswordLoginBackend({"binary_path": str(tmp_path / "onepass")}).list_items()
+            assert len(calls()) == before
+        finally:
+            secret_scope.reset_secret_scope(empty)
+    finally:
+        secret_scope.set_multiplex_active(previous)
+        secret_scope.reset_secret_scope(scope_token)
+        reset_hermes_home_override(home_token)
+    rows = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
+    assert rows and {row["home"] for row in rows} == {str(routed / "onepass_state")}
+    assert not (routed / "onepass_state" / "auth.json").exists()
+
+
+def test_listing_is_not_reused_across_onepass_identity(env, tmp_path, monkeypatch):
+    """Same token, different onepass state or stored bindings: a new listing, never the old one."""
+    _, calls = env
+    state = tmp_path / "state-a"
+    state.mkdir()
+    monkeypatch.setenv("ONEPASSWORD_HOME", str(state))
+    _backend(tmp_path).list_items()
+    _backend(tmp_path).list_items()
+    assert len(calls("list")) == 1
+    (state / "auth.json").write_text("{}")  # `onepass auth` stored a binding
+    _backend(tmp_path).list_items()
+    assert len(calls("list")) == 2
+    other = tmp_path / "state-b"
+    other.mkdir()
+    monkeypatch.setenv("ONEPASSWORD_HOME", str(other))
+    _backend(tmp_path).list_items()
+    assert len(calls("list")) == 3
+
+
+def test_capped_listing_is_reported_and_a_fill_beyond_it_is_located_by_id(env, tmp_path):
+    """onepass caps a listing at --limit with a stderr notice; Hermes reports the listing as
+    partial, and a handle outside it is located by exact ID rather than refused as missing."""
+    from tools.browser_vault_tool import browser_vault_list
+
+    _, calls = env
+    (tmp_path / "filler").write_text("3")
+    (tmp_path / "list_cap").write_text("3")  # item-p is the 4th row, past the cap
+    backend = _backend(tmp_path)
+    assert "op:item-p" not in [m.id for m in backend.list_items()]
+    assert backend.listing_truncated()
+    with patch("agent.vault_backends.enabled_backends", lambda: [backend]):
+        out = json.loads(browser_vault_list())
+    assert out["truncated"] == ["onepassword"]
+    assert backend.resolve_password("op:item-p") == "dummy-personal-password"
+    assert ["item", "get", "item-p", "--json"] in [c["argv"] for c in calls("get")]
+    (tmp_path / "list_cap").unlink()
+    onepassword.invalidate_listing_cache()
+    backend.list_items()
+    assert not backend.listing_truncated()
+
+
+def test_uncapped_listing_still_refuses_an_unknown_handle_without_an_id_lookup(env, tmp_path):
+    _, calls = env
+    backend = _backend(tmp_path)
+    with pytest.raises(RuntimeError):
+        backend.resolve_password("op:ghost")
+    assert not [c for c in calls("get") if c["argv"][2:3] == ["ghost"]]

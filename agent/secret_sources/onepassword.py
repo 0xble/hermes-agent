@@ -91,7 +91,7 @@ _OP_ERROR_RULES = (
                                 "account_required", "uncached variables require --account",
                                 "ambiguous onepass account", "needs its own service-account token")),
     (ErrorKind.AUTH_FAILED, ("unauthorized", "not signed in", "session expired",
-                             "authentication", "401", "403")),
+                             "authentication", "401", "403", "decodesacredentials")),
     # After AUTH_FAILED: a message naming both is a rejection, which must evict rather than
     # fall back to the last good values (_STALE_OK_KINDS).
     (ErrorKind.RATE_LIMITED, ("too many requests", "rate-limited", "rate limited", "rate limit")),
@@ -510,6 +510,30 @@ def _is_routed_home(home_path: Optional[Path]) -> bool:
     return hermes_home_key(home_path) != hermes_home_key(get_routing_process_hermes_home())
 
 
+def _resolution_identity(*, binary: Optional[Path], binary_path: str, account: str, token_env: str,
+                         home_path: Optional[Path]) -> tuple[Path, str, Optional[Path], str, str]:
+    """Who answers a fetch: ``(onepass, token, private state home or None, account key, identity)``.
+    Raises before any provider call when nothing can answer safely."""
+    source_env = get_source_environment()
+    token_value = source_env.get(token_env, "").strip()
+    onepass = binary or find_onepass(binary_path)
+    if onepass is None:
+        raise RuntimeError("onepass not found on PATH.  " + _MISSING_BINARY_HINT)
+    # A routed profile (another profile served by this process) gets onepass state of its own and
+    # must authenticate with its own token: the machine user's stored bindings and onepass's shared
+    # manifest cache belong to the launch profile, so a routed profile resolves live.
+    state_home = private_onepass_home(home_path) if _is_routed_home(home_path) else None
+    if state_home is not None and not token_value:
+        raise RuntimeError(f"this profile needs its own service-account token in {token_env}: "
+                           "stored onepass bindings are not shared across profiles")
+    # Fails closed: a name the registry does not know must not silently fall back to
+    # onepass's default account, which could resolve the same reference elsewhere.
+    account_key = canonical_account(onepass, account, default=source_env.get("ONEPASSWORD_ACCOUNT", ""))
+    identity = onepass_identity(onepass, account_key,
+                                str(state_home) if state_home else source_env.get("ONEPASSWORD_HOME", ""))
+    return onepass, token_value, state_home, account_key, identity
+
+
 def fetch_onepassword_secrets(
     *, references: dict[str, str], account: str = "", token_env: str = _DEFAULT_TOKEN_ENV,
     binary: Optional[Path] = None, binary_path: str = "", use_cache: bool = True,
@@ -530,23 +554,8 @@ def fetch_onepassword_secrets(
     if not valid:
         return {}, warnings
 
-    source_env = get_source_environment()
-    token_value = source_env.get(token_env, "").strip()
-    onepass = binary or find_onepass(binary_path)
-    if onepass is None:
-        raise RuntimeError("onepass not found on PATH.  " + _MISSING_BINARY_HINT)
-    # A routed profile (another profile served by this process) gets onepass state of its own and
-    # must authenticate with its own token: the machine user's stored bindings and onepass's shared
-    # manifest cache belong to the launch profile, so a routed profile resolves live.
-    state_home = private_onepass_home(home_path) if _is_routed_home(home_path) else None
-    if state_home is not None and not token_value:
-        raise RuntimeError(f"this profile needs its own service-account token in {token_env}: "
-                           "stored onepass bindings are not shared across profiles")
-    # Fails closed: a name the registry does not know must not silently fall back to
-    # onepass's default account, which could resolve the same reference elsewhere.
-    account_key = canonical_account(onepass, account, default=source_env.get("ONEPASSWORD_ACCOUNT", ""))
-    identity = onepass_identity(onepass, account_key,
-                                str(state_home) if state_home else source_env.get("ONEPASSWORD_HOME", ""))
+    onepass, token_value, state_home, account_key, identity = _resolution_identity(
+        binary=binary, binary_path=binary_path, account=account, token_env=token_env, home_path=home_path)
     cache_key: _CacheKey = (_auth_fingerprint(token_env, onepass_identity=identity), account_key,
                             str(home_path) if home_path is not None else "", _refs_fingerprint(valid))
 

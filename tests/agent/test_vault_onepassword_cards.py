@@ -57,7 +57,9 @@ def _live(fields, vault, item_id):
 
 @pytest.fixture
 def backend():
-    with patch("agent.secret_scope.get_secret", return_value="dummy-service-token"):
+    secrets = {"ONEPASSWORD_ACCOUNT": "personal"}  # every other name is the service token
+    with patch("agent.secret_scope.get_secret",
+               side_effect=lambda name, default="": secrets.get(name, "dummy-service-token")):
         backend = OnePasswordLoginBackend()
     backend._run = Mock()
     backend._read_live = Mock()

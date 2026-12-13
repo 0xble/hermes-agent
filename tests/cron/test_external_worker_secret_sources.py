@@ -99,6 +99,12 @@ def test_worker_reads_owning_profiles_vault_bootstrap(homes, tmp_path, monkeypat
     (launch / ".op.env").write_text(f"{sibling_only}=launch-file\n", encoding="utf-8")
     monkeypatch.setenv(primary, "launch-env")
     monkeypatch.setenv(sibling_only, "launch-env")
+    # The launch user's onepass state holds a stored binding; a scheduled job for another
+    # profile must never authenticate through it (stored bindings outrank a token).
+    launch_onepass = tmp_path / "launch-onepass"
+    launch_onepass.mkdir()
+    (launch_onepass / "auth.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("ONEPASSWORD_HOME", str(launch_onepass))
     (profile / ".op.env").write_text(
         f"{primary}=profile-file\n{named}=bootstrap-file\n{override}=old-value\n", encoding="utf-8",
     )
@@ -114,6 +120,7 @@ def test_worker_reads_owning_profiles_vault_bootstrap(homes, tmp_path, monkeypat
         lambda execution_id: {"id": execution_id, "status": "running"},
     )
     values = []
+    homes_seen = set()
 
     def capture(*_args, **_kwargs):
         backend = OnePasswordLoginBackend({})
@@ -122,6 +129,7 @@ def test_worker_reads_owning_profiles_vault_bootstrap(homes, tmp_path, monkeypat
             for alias, name in (("vendor", named), ("override", override), ("sibling", sibling_only))
         ]})
         values.extend(b._env().get(primary) for b in (backend, *accounts))
+        homes_seen.update(b._env().get("ONEPASSWORD_HOME") for b in (backend, *accounts))
         assert primary not in (current_secret_scope() or {})
         assert named not in os.environ
         return True
@@ -130,3 +138,4 @@ def test_worker_reads_owning_profiles_vault_bootstrap(homes, tmp_path, monkeypat
 
     assert scheduler._run_external_worker_payload(payload, tmp_path / "exec-1.ready") is True
     assert values == ["profile-file", "bootstrap-file", "profile-override", None]
+    assert homes_seen == {str(profile / "onepass_state")}
