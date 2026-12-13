@@ -8,21 +8,18 @@ Fork patch identity: `release-retention-terminal-pins`.
 recent rollback candidates, releases that a live process imports, receipt pins, and
 releases named by the cron execution ledger (`~/.hermes/cron/executions.db`).
 
-A ledger row pins its `code_sha` release only while it can still run: a NULL or
-unrecognized status, `claimed`, `running`, or `unknown` (an owner that vanished
-mid-run). An `unknown` row stops pinning 3 days after its claim
-(`UNKNOWN_EXECUTION_PIN_DAYS`): its owner is already gone, and on 2026-12-11 one such
-row per old release kept 6 releases (about 10 GB) for weeks. An unparseable claim time
-still pins. Finished rows (`completed`, `failed`, `cancelled`, `missed`, see
-`cron/executions.py` `_TERMINAL_STATES`) do not pin. Otherwise every release that
-ever ran a cron job is kept forever. On 2026-11-23 the ledger's 84k finished rows
-pinned all 32 releases (48.9 GB, 2.59M files), so `retain()` removed none. That
-filled the disk and timed out the Hermes backup size walk.
+`claimed`, `running`, NULL and unrecognized statuses pin their release. An
+`unknown` row means the owner disappeared. It pins for 3 days after the claim
+(`UNKNOWN_EXECUTION_PIN_DAYS`), or indefinitely if the claim time is missing or
+unreadable. Finished rows (`completed`, `failed`, `cancelled`, `missed`) do not
+pin. Otherwise every release that ever ran a cron job would stay on disk.
 
-The live-process pin skips zombie processes: the OS hides a zombie's
-cmdline/environ/cwd/exe, and treating that as unreadable pinned every release. Rollback
-depth is current, previous and 1 more (`RELEASE_ROLLBACK_COUNT`). `retain()` also removes
-a `.staging-*` tree untouched for a day, because a killed build never publishes it.
+A zombie has exited and cannot use a release. Skip it rather than treating its
+missing process metadata as a reason to keep every release. Keep the current and
+previous releases plus 1 additional rollback candidate (`RELEASE_ROLLBACK_COUNT`).
+Leave staging directories to the builder. Directory age does not prove that a
+build has stopped. Install GC still waits for checkout removal because existing
+checkouts may have preferences and readers without leases.
 
 The check stays fail closed. A ledger without a `status` column pins every row, and
 an unreadable ledger raises instead of allowing deletion.

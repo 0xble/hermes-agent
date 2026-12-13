@@ -1889,8 +1889,8 @@ def test_zombie_process_does_not_pin_every_release(tmp_path, monkeypatch):
 
 def test_old_unknown_execution_rows_stop_pinning_but_recent_ones_pin(tmp_path, monkeypatch):
     home = tmp_path / "profile"
-    old, recent, running = (f"{i:040x}" for i in (1, 2, 3))
-    for sha in (old, recent, running):
+    old, recent, running, unset, invalid = (f"{i:040x}" for i in range(1, 6))
+    for sha in (old, recent, running, unset, invalid):
         _fake_release(home / "releases" / sha, sha)
     database = home / "cron" / "executions.db"
     database.parent.mkdir(parents=True)
@@ -1900,12 +1900,14 @@ def test_old_unknown_execution_rows_stop_pinning_but_recent_ones_pin(tmp_path, m
             (old, "unknown", "2020-01-01T00:00:00-08:00"),
             (recent, "unknown", "2999-01-01T00:00:00-08:00"),
             (running, "running", "2020-01-01T00:00:00-08:00"),
+            (unset, None, "2020-01-01T00:00:00-08:00"),
+            (invalid, "unknown", "bad timestamp"),
         ])
     pins = {p.name for p in releases._execution_code_sha_pins(home)}
-    assert pins == {recent, running}
+    assert pins == {recent, running, unset, invalid}
 
 
-def test_retention_removes_only_stale_staging(tmp_path, monkeypatch):
+def test_retention_leaves_staging_to_the_builder(tmp_path, monkeypatch):
     import psutil
     monkeypatch.setattr(psutil, "process_iter", lambda attrs: iter(()))
     home = tmp_path / "profile"
@@ -1919,5 +1921,5 @@ def test_retention_removes_only_stale_staging(tmp_path, monkeypatch):
         (path / "f").write_text("x")
     os.utime(stale, (1, 1))
     removed = releases.retain(home)
-    assert stale in removed and not stale.exists()
+    assert stale not in removed and stale.exists()
     assert fresh.exists()

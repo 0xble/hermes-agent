@@ -1337,15 +1337,14 @@ def _receipt_pins(home: Path) -> set[Path]:
 
 UNKNOWN_EXECUTION_PIN_DAYS = 3
 RELEASE_ROLLBACK_COUNT = 1  # previous + 1 beyond current/previous
-STALE_STAGING_SECONDS = 24 * 60 * 60
 
 
 def _execution_code_sha_pins(home: Path) -> set[Path]:
     """Keep releases referenced by the durable cron execution ledger.
 
     Detached cron workers import an immutable release and persist its ``code_sha``.
-    Only rows that may still run pin a release. ``unknown`` stays a pin because its
-    owner may have disappeared mid-run, and NULL or unrecognized statuses pin so the
+    Keep ``unknown`` rows for a grace period after the claim because their owners
+    disappeared mid-run. NULL or unrecognized statuses always pin so the
     check fails closed. Finished rows (completed, failed, cancelled, missed) do not,
     otherwise every release that ever ran a cron job would be kept forever.
     Read the ledger without acquiring a writer handle; an unreadable ledger must
@@ -1365,17 +1364,20 @@ def _execution_code_sha_pins(home: Path) -> set[Path]:
                 return set()
             if "status" in columns:
                 terminal = ("completed", "failed", "cancelled", "missed")
-                # ``unknown`` means the owner is already proved gone (it can never run again), so
-                # it pins only for a bounded window. Without the bound each such row keeps its
-                # ~1.6 GB release forever. Unparseable claim times still pin (fail closed).
-                values = connection.execute(
+                query = (
                     "SELECT DISTINCT code_sha FROM executions "
                     "WHERE code_sha IS NOT NULL "
-                    "AND (status IS NULL OR status NOT IN (?, ?, ?, ?)) "
-                    "AND NOT (status = 'unknown' AND julianday(claimed_at) IS NOT NULL "
-                    "AND julianday(claimed_at) < julianday('now') - ?)",
-                    (*terminal, UNKNOWN_EXECUTION_PIN_DAYS),
-                ).fetchall()
+                    "AND (status IS NULL OR status NOT IN (?, ?, ?, ?))"
+                )
+                params: tuple[str | int, ...] = terminal
+                if "claimed_at" in columns:
+                    # Only an explicitly lost owner with a readable timestamp can age out.
+                    query += (
+                        " AND NOT (status IS 'unknown' AND julianday(claimed_at) IS NOT NULL "
+                        "AND julianday(claimed_at) < julianday('now') - ?)"
+                    )
+                    params += (UNKNOWN_EXECUTION_PIN_DAYS,)
+                values = connection.execute(query, params).fetchall()
             else:
                 # A ledger without statuses cannot say which rows finished, so every row pins.
                 values = connection.execute(
@@ -1442,23 +1444,6 @@ def _live_process_pins(home: Path) -> set[Path]:
     return pins
 
 
-def _remove_stale_staging(paths: ReleasePaths, pinned: set[Path]) -> list[Path]:
-    """Delete ``.staging-*`` trees a killed build left behind. Staging is never published
-    (``.release-ready`` is written last, then the tree is renamed), so an old one is dead."""
-    removed = []
-    now = time.time()
-    for staging in sorted(paths.releases.glob(".staging-*")):
-        try:
-            if (not staging.is_dir() or staging.is_symlink() or staging.resolve() in pinned
-                    or now - staging.stat().st_mtime < STALE_STAGING_SECONDS):
-                continue
-            shutil.rmtree(staging)
-            removed.append(staging)
-        except OSError:
-            continue
-    return removed
-
-
 def retain(home: Path, *, extra_pins: Iterable[Path] = (), rollback_count: int = RELEASE_ROLLBACK_COUNT) -> list[Path]:
     paths = ReleasePaths.for_home(home)
     releases = sorted((p for p in paths.releases.iterdir() if p.is_dir() and not p.name.startswith(".")),
@@ -1482,7 +1467,6 @@ def retain(home: Path, *, extra_pins: Iterable[Path] = (), rollback_count: int =
             continue
         shutil.rmtree(release)
         removed.append(release)
-    removed.extend(_remove_stale_staging(paths, keep))
     return removed
 
 
