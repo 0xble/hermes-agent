@@ -287,10 +287,6 @@ def _stage_prefix(execution_id):
     return STAGE_PREFIX + quote(execution_id, safe='') + '/'
 
 
-def _stage_key(conn, sid, token, field, index):
-    return f"{_stage_base(conn, sid, token)}{field}/{index}"
-
-
 def drop_staged(conn, execution_id):
     """Chunks a compaction staged but never consumed (it failed or the worker died) end with the execution."""
     prefix = _stage_prefix(execution_id)
@@ -302,6 +298,10 @@ def _stage_token(value):
     if not isinstance(value, str) or len(value) != 32 or set(value) - _STAGE_TOKEN_CHARS:
         raise RuntimeStoreError('invalid_params')
     return value
+
+
+def _binding(operation, sid, owners):
+    return json.dumps([operation, sid, sorted(set(owners))])
 
 
 def worker_stage(db, conn, sid, payload):
@@ -319,13 +319,13 @@ def worker_stage(db, conn, sid, payload):
         # The same check worker_archive applies to these fields: they carry persistence markers
         # (_db_persisted, _retired_row) outside the closed handoff projection.
         raise RuntimeStoreError('invalid_params')
-    # The token is bound to the one receipt that may consume it: its operation and owner set are
-    # fixed by the first chunk, and the consuming receipt must present the same binding. The set must
-    # name the assigned session, as worker_owners of the consumer always does, so a chunk staged on a
-    # parent can never be consumed by a receipt of the child the token namespace follows to.
+    # The token is bound to the one receipt that may consume it: its operation, assigned session and
+    # owner set are fixed by the first chunk, and the consuming receipt must present the same binding.
+    # The assigned session is bound explicitly: after a rotation the token namespace follows the
+    # execution to the child, whose receipt may name the very same owner set through provenance.
     if not isinstance(payload['owners'], list) or sid not in payload['owners']:
         raise RuntimeStoreError('invalid_params')
-    binding = json.dumps([payload['operation'], sorted(set(payload['owners']))])
+    binding = _binding(payload['operation'], sid, payload['owners'])
     base = _stage_base(conn, sid, token)
     held = conn.execute('SELECT value FROM state_meta WHERE key=?', (base + 'binding',)).fetchone()
     if held is not None and held[0] != binding:
@@ -353,7 +353,7 @@ def unstage(conn, sid, operation, payload):
     base = _stage_base(conn, sid, token)
     binding_key = base + 'binding'
     bound = conn.execute('SELECT value FROM state_meta WHERE key=?', (binding_key,)).fetchone()
-    if bound is None or bound[0] != json.dumps([operation, sorted(set(worker_owners(sid, operation, payload)))]):
+    if bound is None or bound[0] != _binding(operation, sid, worker_owners(sid, operation, payload)):
         raise RuntimeStoreError('invalid_params')
     keys = {}
     for field, count in staged['fields'].items():

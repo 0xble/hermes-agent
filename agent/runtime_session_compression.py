@@ -134,9 +134,7 @@ class RuntimeSessionCompressionMixin:
         like any other mandatory capacity rejection, before anything is published, so the failure
         stays visible to flush and finish even if the caller swallows the exception.
         """
-        from agent.runtime_session_journal import OutboxCapacityError
-        from hermes_state_worker_compression import (
-            MAX_HANDOFF_ROWS, MAX_STAGED_BYTES, MAX_STAGED_CHUNKS, STAGEABLE_FIELDS)
+        from hermes_state_worker_compression import MAX_STAGED_BYTES, MAX_STAGED_CHUNKS, STAGEABLE_FIELDS
         self._require_public_consumer(operation, payload)
         self._refuse_over_row_limit(operation, payload)
         if _encoded_size(payload) <= STAGE_OVER_BYTES:

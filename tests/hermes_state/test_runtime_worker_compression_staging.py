@@ -181,7 +181,7 @@ def test_a_consumer_that_turns_private_after_the_early_check_is_denied_without_l
 @pytest.mark.parametrize('prior', ['failure', 'pending'])
 def test_a_capacity_refusal_never_overwrites_an_earlier_failure_or_pending_receipt(worker, prior):
     from agent.runtime_session_store import WorkerPersistenceError
-    db, store = worker
+    _, store = worker
     store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
     if prior == 'failure':
         store.failure = 'worker_answer_timeout'
@@ -260,6 +260,27 @@ def test_a_receipt_naming_other_owners_cannot_consume_the_staged_chunks(worker):
         mutate_worker_execution(db, **store.scope, sequence=store.journal['next_sequence'],
                                 operation='compression.archive', payload=_archive_payload('f' * 32))
     assert len(_stage_keys(db, chunks_only=True)) == 1
+
+
+def test_a_chunk_staged_on_the_parent_cannot_be_consumed_by_the_child_with_the_same_owner_set(worker):
+    from hermes_state_runtime import RuntimeStoreError, mutate_worker_execution
+    db, store = worker
+    store.append_messages_batch('owned', [{'role': 'user', 'content': 'before'}])
+    assert store.try_acquire_compression_lock('owned', 'holder')
+    # Staged on the parent for a publish whose owner set is {owned, child, grand}.
+    store._apply('compression.stage', dict(token='c' * 32, field='messages', index=0, rows=_rows(1, 1_000),
+                                           owners=['child', 'grand', 'owned'], operation='compression.publish'))
+    # The parent rotates to the child through a different handoff; the token namespace follows the execution.
+    store.publish_compression_child(parent_session_id='owned', child_session_id='child', source='cli',
+        messages=[{'role': 'user', 'content': 'handoff'}], system_prompt='prefix', compression_lock_holder='holder')
+    assert store.scope['session_id'] == 'child' and store.failure is None
+    assert store.try_acquire_compression_lock('child', 'holder')
+    # The child's publish reproduces the same owner set through provenance, but the assigned session differs.
+    payload = dict(_publish_payload('c' * 32), child_session_id='grand', model_config={'_compressed_from': 'owned'})
+    with pytest.raises(RuntimeStoreError, match='invalid_params'):
+        mutate_worker_execution(db, **store.scope, sequence=store.journal['next_sequence'],
+                                operation='compression.publish', payload=payload)
+    assert db.get_messages_as_conversation('grand') == []
 
 
 def test_consuming_a_token_leaves_none_of_its_chunks_behind(worker):
@@ -358,7 +379,7 @@ def test_every_multi_row_chunk_fits_the_budget_including_list_overhead():
 
 
 def test_a_best_effort_archive_over_the_row_limit_is_refused_without_latching(worker, monkeypatch):
-    db, store = worker
+    _, store = worker
     store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
     rows = [{'role': 'assistant', 'content': 'x'} for _ in range(1001)]
     calls = []
@@ -381,7 +402,7 @@ def test_a_short_row_list_over_the_owners_row_limit_is_refused_even_when_it_fits
 
 
 def test_a_payload_with_nothing_to_stage_is_left_to_the_entry_cap(worker, monkeypatch):
-    db, store = worker
+    _, store = worker
     store.append_messages_batch('owned', [{'role': 'user', 'content': 'old'}])
     # Empty row lists, the size is all in a scalar: no reference may be emitted, as no chunk would bind it.
     sent = []
