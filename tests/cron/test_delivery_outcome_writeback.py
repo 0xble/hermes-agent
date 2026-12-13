@@ -51,9 +51,10 @@ def test_drained_delivery_outcome_is_written_back(tmp_path, monkeypatch, transpo
     scheduler.run_one_job(job)
     if drain_timing == "after_run":
         assert sent == [], "the run only queues; the gateway drain sends"
-        assert scheduler.drain_delivery_queue({}, None) == 1
+        # A refused send also queues the owner notice (cron.owner_alerts), which the same drain sends.
+        assert scheduler.drain_delivery_queue({}, None) == (1 if transport_ok else 2)
 
-    assert len(sent) == 1
+    assert len(sent) == 1  # the owner notice has no chat to go to in this fixture
     saved = jobs.get_job(job["id"])
     row = executions.latest_execution(job["id"])
     if transport_ok:

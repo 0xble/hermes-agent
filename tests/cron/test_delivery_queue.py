@@ -700,3 +700,159 @@ def test_same_gateway_recovers_terminalization_failure_without_resending(
     status = queue.get_status("exec-4")
     assert status["status"] == "unknown"
     assert "not retried" in status["error"]
+
+
+def test_a_failed_result_delivery_is_queued_to_the_owner_once(tmp_path, monkeypatch):
+    """2026-12-12: a finished check-in never reached its topic and only `hermes cron list` knew."""
+    import cron.delivery_queue as queue
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    alerts = []
+    monkeypatch.setattr("cron.owner_alerts.queue_owner_failure",
+                        lambda job, receipt, content, **kw: alerts.append((job["id"], receipt, content)))
+    queue.enqueue("exec-a", {"id": "job-a", "name": "check-in"}, "result")
+
+    queue.drain(Mock(return_value="telegram: chat not found"))
+    queue.drain(Mock(return_value="telegram: chat not found"))
+
+    assert [(j, r) for j, r, _ in alerts] == [("job-a", "delivery-failed:exec-a")]
+    assert "check-in" in alerts[0][2] and "chat not found" in alerts[0][2]
+
+
+def test_unroutable_owner_notice_leaves_incident_detected(tmp_path, monkeypatch):
+    from cron import delivery_queue as queue, incidents, scheduler, scheduler_delivery
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    monkeypatch.setattr(incidents, "_db_path", lambda: tmp_path / "incidents.db")
+    monkeypatch.setattr(scheduler_delivery, "_iter_home_target_platforms", lambda: ())
+    queue.enqueue("exec-a", {"id": "job-a", "deliver": "telegram:42"}, "result")
+    assert queue.drain(Mock(return_value="chat not found"), limit=1) == 1
+    assert scheduler.drain_delivery_queue(adapters={}, loop=None) == 1
+
+    notice = queue.get_status("delivery-failed:exec-a")
+    assert notice["status"] == "failed"
+    assert "no delivery target" in notice["error"]
+    assert [row["job_id"] for row in incidents.list_incidents(state="detected")] == ["job-a"]
+    assert scheduler.drain_delivery_queue(adapters={}, loop=None) == 0
+
+
+def test_the_owner_notice_points_at_the_saved_output_not_cron_list(tmp_path, monkeypatch):
+    from cron import owner_alerts
+
+    sent = []
+    monkeypatch.setattr(owner_alerts, "queue_owner_failure",
+                        lambda job, receipt, content, **kw: sent.append(content))
+    monkeypatch.setattr("cron.jobs._job_output_dir", lambda job_id: tmp_path / "output" / job_id)
+    owner_alerts.queue_delivery_failure({"id": "job-o", "name": "check-in"}, "exec-o", "chat not found")
+    assert str(tmp_path / "output" / "job-o") in sent[0]
+    assert "cron list` shows it" not in sent[0]
+
+
+def test_delivered_and_failure_notice_sends_never_alert_the_owner(tmp_path, monkeypatch):
+    import cron.delivery_queue as queue
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    alerts = []
+    monkeypatch.setattr("cron.owner_alerts.queue_owner_failure",
+                        lambda *a, **kw: alerts.append(a))
+    queue.enqueue("exec-ok", {"id": "job-ok"}, "result")
+    queue.enqueue("exec-notice", {"id": "job-n"}, "failed", for_failure=True)
+    queue.drain(lambda job, content, for_failure: "boom" if for_failure else None)
+
+    assert queue.get_status("exec-notice")["status"] == "failed"
+    assert alerts == []
+
+
+def _capture_owner_alerts(monkeypatch):
+    alerts = []
+    monkeypatch.setattr("cron.owner_alerts.queue_owner_failure",
+                        lambda job, receipt, content, **kw: alerts.append((job["id"], receipt, content)))
+    return alerts
+
+
+def test_owner_alert_carries_the_redacted_error(tmp_path, monkeypatch):
+    import cron.delivery_queue as queue
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    alerts = _capture_owner_alerts(monkeypatch)
+    queue.enqueue("exec-r", {"id": "job-r"}, "result")
+    queue.drain(Mock(return_value="request failed: https://example.test/?token=TOKEN123"))
+
+    assert len(alerts) == 1
+    assert "TOKEN123" not in alerts[0][2] and "token=***" in alerts[0][2]
+
+
+@pytest.mark.parametrize("terminalize", ["recover_abandoned", "wait_timeout"])
+def test_an_unknown_result_send_alerts_the_owner_once(tmp_path, monkeypatch, terminalize):
+    """A gateway that died mid-send, or a worker wait that fenced the send, still tells the owner."""
+    import cron.delivery_queue as queue
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    alerts = _capture_owner_alerts(monkeypatch)
+    queue.enqueue("exec-u", {"id": "job-u", "name": "check-in"}, "result")
+    queue.enqueue("exec-un", {"id": "job-un"}, "failed", for_failure=True)
+    assert queue.claim_next() is not None and queue.claim_next() is not None
+    if terminalize == "recover_abandoned":
+        monkeypatch.setattr(queue, "_PROCESS_ID", "replacement-gateway")
+        monkeypatch.setattr(queue, "_owner_is_live", lambda _pid, _started: False)
+    else:
+        with queue._lock:
+            queue._ACTIVE_DELIVERIES.clear()
+        queue._terminalize_wait_timeout("exec-u")
+        queue._terminalize_wait_timeout("exec-un")
+
+    send = Mock()
+    assert queue.drain(send) == 0
+    queue.drain(send)
+    send.assert_not_called()
+    assert queue.get_status("exec-u")["status"] == "unknown"
+    assert [(j, r) for j, r, _ in alerts] == [("job-u", "delivery-failed:exec-u")]
+    assert "check-in" in alerts[0][2] and "may not have been delivered" in alerts[0][2]
+
+
+def test_a_result_held_for_reconnect_redelivery_does_not_alert(tmp_path, monkeypatch):
+    import cron.delivery_queue as queue
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    alerts = _capture_owner_alerts(monkeypatch)
+    queue.enqueue("exec-d", {"id": "job-d"}, "result")
+
+    def deferred(job, content, for_failure):
+        job["_delivery_deferred_only"] = True
+        return "queued text for telegram:-100:42 for redelivery once the live adapter reconnects"
+
+    queue.drain(deferred)
+    assert queue.get_status("exec-d")["status"] == "failed"
+    assert alerts == []
+
+
+def test_an_owner_alert_that_fails_to_queue_is_retried_without_resending(tmp_path, monkeypatch):
+    import cron.delivery_queue as queue
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    monkeypatch.setattr(queue, "MAX_TERMINAL_DELIVERIES", 0)
+    attempts = []
+
+    def flaky(job, receipt, content, **kw):
+        attempts.append(receipt)
+        if len(attempts) == 1:
+            raise OSError("outbox locked")
+
+    monkeypatch.setattr("cron.owner_alerts.queue_owner_failure", flaky)
+    queue.enqueue("exec-f", {"id": "job-f"}, "result")
+    send = Mock(return_value="telegram: chat not found")
+    queue.drain(send)
+    assert attempts == ["delivery-failed:exec-f"]
+    # Retention cannot drop the row or its job while the notice is still owed, but the result
+    # itself is scrubbed: the notice needs only the job metadata.
+    assert queue.get_status("exec-f")["status"] == "failed"
+    with queue._transaction() as conn:
+        row = conn.execute("SELECT job_json, content FROM deliveries WHERE execution_id='exec-f'").fetchone()
+    assert row["content"] == "" and '"job-f"' in row["job_json"]
+
+    queue.drain(send)
+    queue.drain(send)
+    assert send.call_count == 1
+    assert attempts == ["delivery-failed:exec-f"] * 2
+    with queue._transaction() as conn:  # retention resumes once the notice is queued
+        assert conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0] == 0

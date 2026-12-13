@@ -98,9 +98,9 @@ def test_route_beside_a_delivered_one_still_names_the_install(feature, route):
         standalone_sender_fn=sender, cron_deliver_env_var="STANDIN_HOME_CHANNEL"))
     try:
         with patch("gateway.config.load_gateway_config", return_value=_config("standin")):
-            error = _deliver_result(
-                {"id": "j1", "name": "Report", "deliver": "standin:chat-0," + route.format(p=feature.platform)},
-                "the report", adapters=None, loop=None)
+            job = {"id": "j1", "name": "Report", "deliver": "standin:chat-0," + route.format(p=feature.platform)}
+            error = _deliver_result(job, "the report", adapters=None, loop=None)
+            assert job["_delivery_deferred_only"] is False
     finally:
         platform_registry.unregister("standin")
     assert sent == ["chat-0"]

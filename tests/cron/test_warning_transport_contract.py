@@ -71,8 +71,11 @@ def test_warning_policy_at_real_transport_boundary(tmp_path, monkeypatch, loop_t
     payload = "Requested warning quotation" if not for_failure else "Automatic failure notice"
     delivery_queue.enqueue("run", job, payload, for_failure=for_failure)
 
+    # A requested send that fails for good also queues one owner notice, drained in the same pass.
+    owner_notice = lane == "relay-failure" and not for_failure
+
     def drain():
-        assert scheduler.drain_delivery_queue(adapters, loop_thread) == 1
+        assert scheduler.drain_delivery_queue(adapters, loop_thread) == 1 + owner_notice
 
     if lane == "standalone-async":
         async def inside_loop():

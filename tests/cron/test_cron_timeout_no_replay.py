@@ -1,4 +1,6 @@
 """Ambiguous standalone sends must never become reconnect replay candidates."""
+import asyncio
+import concurrent.futures
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -29,7 +31,7 @@ def test_ambiguous_standalone_timeout_is_not_replayed(monkeypatch, thread_fallba
             raise RuntimeError("asyncio.run() cannot be called from a running event loop")
         raise TimeoutError()
 
-    monkeypatch.setattr(delivery.asyncio, "run", run)
+    monkeypatch.setattr(asyncio, "run", run)
     pool = MagicMock()
     if thread_fallback:
         def submit(_context, _run, coro):
@@ -39,7 +41,7 @@ def test_ambiguous_standalone_timeout_is_not_replayed(monkeypatch, thread_fallba
             return future
 
         pool.submit.side_effect = submit
-        monkeypatch.setattr(delivery.concurrent.futures, "ThreadPoolExecutor", lambda **kwargs: pool)
+        monkeypatch.setattr(concurrent.futures, "ThreadPoolExecutor", lambda **kwargs: pool)
     target_errors, delivery_errors = [], []
     delivery._deliver_standalone(target, "answer", [], target_errors, delivery_errors)
     assert "may still be in flight" in target_errors[0]
@@ -62,18 +64,19 @@ def test_timeout_preserves_only_unattempted_payloads(monkeypatch, timed_out_payl
     copies, media = ["first copy", "second copy"], [("attachment.png", "image")]
     attempted = []
 
-    def send(_target, content, files, **kwargs):
-        attempted.append((content, files))
+    async def send(platform, config, chat_id, content, **kwargs):
+        attempted.append((content, kwargs["media_files"]))
         if len(attempted) - 1 == timed_out_payload:
-            return None, delivery._StandaloneTimeout("send may still be in flight")
-        return {}, None
+            raise TimeoutError
+        return {}
 
-    monkeypatch.setattr(delivery, "_standalone_send", send)
+    monkeypatch.setattr("gateway.outbound.send._send_to_platform", send)
     queue = MagicMock(wraps=reconnect.queue_for_live_reconnect)
     monkeypatch.setattr(reconnect, "queue_for_live_reconnect", queue)
     target_errors, delivery_errors = [], []
-    delivery._deliver_standalone(target, "answer", media, target_errors,
-                                 delivery_errors, copy_blocks=copies)
+    assert delivery._deliver_standalone(target, "answer", media, target_errors,
+                                        delivery_errors, copy_blocks=copies)
+    assert "_delivery_deferred_targets" not in target.job
 
     assert len(attempted) == timed_out_payload + 1
     from tests.fixtures.storage_holder import raw_holder
@@ -92,3 +95,32 @@ def test_timeout_preserves_only_unattempted_payloads(monkeypatch, timed_out_payl
     else:
         queue.assert_not_called()
     assert "may still be in flight" in target_errors[0]
+
+
+def test_a_real_sender_timeout_on_a_copy_block_keeps_the_untouched_suffix(monkeypatch):
+    """Through the real standalone sender: the timed-out block is not replayed, later blocks are."""
+    import gateway.outbound.send as smt
+    from gateway import delivery_ledger as ledger
+    from gateway.copy_blocks import wrap_copy_block
+
+    async def send_to_platform(platform, pconfig, chat_id, message, **kwargs):
+        if message == "first copy":
+            await asyncio.Event().wait()  # only the send timeout ends it
+        return {"success": True}
+
+    monkeypatch.setattr(smt, "_send_to_platform", send_to_platform)
+    monkeypatch.setattr(delivery._sched, "_interpreter_shutting_down", lambda *args: False)
+    monkeypatch.setattr(delivery, "_get_standalone_send_timeout", lambda: 0.05)
+    fields = {name: None for name in delivery._TargetDelivery.__dataclass_fields__}
+    fields.update(job={"id": "real-timeout"}, platform=Platform.TELEGRAM, platform_name="telegram",
+                  chat_id="42", thread_id=None, live_error="send_path_degraded", transport=None,
+                  pconfig=SimpleNamespace(extra={}))
+    target = delivery._TargetDelivery(**fields)
+    target_errors, delivery_errors = [], []
+    assert delivery._deliver_standalone(target, "answer", [], target_errors, delivery_errors,
+                                        copy_blocks=["first copy", "second copy"])
+    assert target.standalone_in_flight and "may still be in flight" in target_errors[0]
+    with ledger._connect() as conn:
+        recovered = conn.execute("SELECT content FROM delivery_obligations").fetchall()
+    assert recovered == [(wrap_copy_block("second copy"),)]
+    assert "_delivery_deferred_targets" not in target.job
