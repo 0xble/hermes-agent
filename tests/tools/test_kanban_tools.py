@@ -1545,6 +1545,22 @@ def test_idempotent_create_from_another_topic_keeps_the_ask_owner(monkeypatch, w
     assert threads == ["topic-a", "topic-b"]
 
 
+def test_invalid_retry_does_not_subscribe_the_retrying_topic(monkeypatch, worker_env):
+    from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_db_notify as kbn
+    from tools import kanban_tools as kt
+    monkeypatch.setenv("HERMES_SESSION_PLATFORM", "telegram")
+    monkeypatch.setenv("HERMES_SESSION_CHAT_ID", "chat-42")
+    monkeypatch.setenv("HERMES_SESSION_THREAD_ID", "topic-a")
+    args = {"title": "once", "assignee": "peer", "idempotency_key": "k1"}
+    first = json.loads(kt._handle_create(args))
+    monkeypatch.setenv("HERMES_SESSION_THREAD_ID", "topic-b")
+    retry = json.loads(kt._handle_create({**args, "completion_contract": "OWNER/REPO"}))
+    assert "placeholder" in retry["error"]
+    with kbc.connect_closing() as conn:
+        assert [s["thread_id"] for s in kbn.list_notify_subs(conn, first["task_id"])] == ["topic-a"]
+
+
 # ---------------------------------------------------------------------------
 # Attachments — kanban_attach / kanban_attach_url / kanban_attachments
 # ---------------------------------------------------------------------------

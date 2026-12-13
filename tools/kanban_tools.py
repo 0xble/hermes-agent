@@ -1344,7 +1344,7 @@ def _auto_subscribe_target() -> Optional[dict]:
     try:
         if not cfg_get(load_config(), "kanban", "auto_subscribe_on_create", default=True):
             return None
-    except Exception:  # health: allow BLE001 -- any config read failure keeps the default
+    except Exception:
         logger.debug("auto_subscribe_on_create unreadable; keeping the default (on)", exc_info=True)
     target = None
     try:
@@ -1360,7 +1360,7 @@ def _auto_subscribe_target() -> Optional[dict]:
         if target.get("delivery_mode") or mode == "wake":
             target = {**target, "delivery_mode": mode}
         return target
-    except Exception:  # health: allow BLE001 -- subscription bookkeeping must never fail a create
+    except Exception:
         logger.warning(
             "_auto_subscribe_target failed (platform=%r key_set=%r)",
             target["platform"] if target else "", bool(target and target["chat_id"]), exc_info=True)
@@ -1407,7 +1407,8 @@ def _create_subscribed(kb: Any, conn: Any, *, subscribe: bool = True, **create_k
     key = create_kwargs.get("idempotency_key")
     with kb.write_txn(conn):
         existing = kb.idempotent_task_id(conn, key) if key else None
-        task_id = existing or kb.create_task(conn, **create_kwargs)
+        # The lookup decides ownership only. create_task validates even an idempotent retry.
+        task_id = kb.create_task(conn, **create_kwargs)
         subscribed = _maybe_auto_subscribe(conn, task_id, target, claim_owner=existing is None)
     return task_id, subscribed
 

@@ -106,3 +106,17 @@ def test_cli_idempotent_retry_from_another_topic_keeps_the_ask_owner(tmp_path, m
         assert kn.ask_owner_key(conn, first["id"]) == ("telegram", "2027045491", "320785")
         threads = sorted(s["thread_id"] for s in kn.list_notify_subs(conn, first["id"]))
     assert threads == ["320785", "999"]
+
+
+def test_cli_invalid_retry_does_not_subscribe_the_retrying_topic(tmp_path, monkeypatch, capsys):
+    _topic_env(monkeypatch, tmp_path)
+    args = ["kanban", "create", "once", "--idempotency-key", "k1", "--json"]
+    first = _create(args, capsys)
+    monkeypatch.setenv("HERMES_SESSION_THREAD_ID", "999")
+    parser = argparse.ArgumentParser()
+    build_parser(parser.add_subparsers())
+    retry = parser.parse_args([*args, "--completion-contract", "OWNER/REPO"])
+    assert kanban_command(retry) != 0
+    assert "placeholder" in capsys.readouterr().err
+    with kbc.connect_closing() as conn:
+        assert [s["thread_id"] for s in kn.list_notify_subs(conn, first["id"])] == ["320785"]
