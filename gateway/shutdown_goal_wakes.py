@@ -116,6 +116,28 @@ def _all_wakes_superseded(state, data, same=None):
     )
 
 
+_SUPERSEDED_WAKE = "Resume goal after superseded shutdown wake"
+_SLOT_WAKE = "Resume goal after shutdown slot flush"
+
+
+def _pending_successor(conn, state, same):
+    """An admitted continuation may still be queued when recovery precedes drain startup."""
+    import json
+
+    for (encoded,) in conn.execute(
+            "SELECT payload_json FROM session_admissions WHERE status IN ('queued','started') "
+            "AND principal_id LIKE 'automation:%'"):
+        payload = json.loads(encoded)
+        descriptor = payload.get('local_automation_v1') or payload.get('native_text_v1') or {}
+        metadata = (descriptor.get('synthetic') or {}).get('metadata') or {}
+        if (metadata.get('goal_continuation') is True
+                and metadata.get('goal_continuation_instance') == state.created_at
+                and same(metadata.get('goal_continuation_session_id'))
+                and not _goal_wake_superseded(state, metadata)):
+            return True
+    return False
+
+
 def _ensure_durable_owner(data, *, hand_off_slot_wake=False):
     """Atomically re-arm the idle poller before deleting an active goal's last spool."""
     import time
@@ -157,14 +179,13 @@ def _ensure_durable_owner(data, *, hand_off_slot_wake=False):
             return False
         if state is None or state.status != "active" or (superseded and not _current_instance_wake(state, data)):
             return True  # a replaced or ended goal's wake retires; the current goal owns its own wakes
-        if not (
-                state.waiting_on_pid is not None or state.waiting_on_session is not None
-                or state.waiting_on_user_message or state.waiting_until):
+        parked = (state.waiting_on_pid is not None or state.waiting_on_session is not None
+                  or state.waiting_on_user_message or state.waiting_until)
+        if not parked and not _pending_successor(conn, state, same):
             # Persist the poller's ownership of the wake before removing the spool.
             now = time.time()
             state.waiting_until = state.waiting_since = now
-            state.waiting_reason = ("Resume goal after superseded shutdown wake" if superseded
-                                    else "Resume goal after shutdown slot flush")
+            state.waiting_reason = _SUPERSEDED_WAKE if superseded else _SLOT_WAKE
             if not superseded:
                 # A flushed failed-turn retry already spent the one retry; keep that budget.
                 state.waiting_retry_count = _retry_count(state, data)
@@ -172,6 +193,9 @@ def _ensure_durable_owner(data, *, hand_off_slot_wake=False):
             # dispatching. The successor never ran, so the floor would hold this owner for a
             # whole min_continuation_gap_seconds after the restart instead of resuming now.
             state.last_automatic_continuation_at = 0.0
+        elif not superseded and state.waiting_until and state.waiting_reason in {_SUPERSEDED_WAKE, _SLOT_WAKE}:
+            # Slot and overflow files may arrive in either order. Only merge into a recovery wait.
+            state.waiting_retry_count = max(state.waiting_retry_count, _retry_count(state, data))
         elif spool_id is None:
             return True  # an existing wait already owns the wake and there is nothing to fence
         if spool_id is not None:

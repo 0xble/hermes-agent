@@ -589,3 +589,80 @@ async def test_superseded_member_does_not_spend_the_surviving_wakes_retry(parked
     state = goals.load_goal(sid)
     assert state.waiting_since > 0
     assert state.waiting_retry_count == 0, "a superseded member's spent retry cost the newer wake its retry"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commit", [False, True])
+async def test_cancelled_hook_settles_the_judged_wake_once(parked, monkeypatch, commit):
+    from gateway.session_runtime_workers import mutation_tasks
+    from gateway import session_route_wake
+
+    runner, _adapter, authority, source, sid, key, manager, rows, _calls = parked
+    manager.stop_waiting()
+    entered, release = asyncio.Event(), asyncio.Event()
+    admit = session_route_wake.admit_route_wake_receipt
+
+    async def held(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return await admit(*args, **kwargs) if commit else None
+
+    with monkeypatch.context() as capture:
+        capture.setattr(session_route_wake, "admit_route_wake_receipt", held)
+        hook = asyncio.create_task(_run_hook(runner, source, key))
+        await asyncio.wait_for(entered.wait(), 10)
+        hook.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await hook
+        await asyncio.wait_for(asyncio.gather(*mutation_tasks(authority)), 10)
+    assert bool(rows()) == commit
+    assert bool(goals.load_goal(sid).waiting_since) != commit
+    await runner._goal_wakeup_fire_one(sid)
+    assert len(rows()) == 1
+
+
+@pytest.mark.asyncio
+async def test_older_spool_does_not_duplicate_queued_successor(parked):
+    from gateway.run_pending_recovery import recover_pending_shutdown_flush
+    from gateway.shutdown_flush import flush_pending_to_file
+
+    runner, _adapter, _authority, source, sid, key, manager, rows, _calls = parked
+    manager.stop_waiting()
+    older = runner._synthetic_prompt_event(
+        source, manager.next_continuation_prompt(), reply_expected=False,
+        goal_continuation=True, goal_session_id=sid, goal_state=manager.state)
+    assert flush_pending_to_file({key: older}) == 1
+    await _run_hook(runner, source, key)
+    assert len(rows()) == 1 and rows()[0]["status"] == "queued"
+    assert goals.load_goal(sid).last_turn_at > older.metadata["goal_continuation_created_at"]
+    recover_pending_shutdown_flush(runner, candidates=[])
+    await runner._goal_wakeup_fire_one(sid)
+    assert len(rows()) == 1
+    assert not goals.load_goal(sid).waiting_since
+
+
+@pytest.mark.asyncio
+async def test_separate_retry_spool_preserves_budget_after_older_handoff(parked):
+    import time
+    from gateway.run_pending_recovery import recover_pending_shutdown_flush
+    from gateway.shutdown_flush import flush_pending_to_file, flush_overflow_to_file
+
+    runner, _adapter, _authority, source, sid, key, manager, _rows, _calls = parked
+    manager.stop_waiting()
+    older = runner._synthetic_prompt_event(
+        source, manager.next_continuation_prompt(), reply_expected=False,
+        goal_continuation=True, goal_session_id=sid, goal_state=manager.state)
+    older.metadata["goal_continuation_created_at"] = time.time() - 10
+    manager.state.last_turn_at = time.time() - 5
+    manager._save()
+    retry = runner._synthetic_prompt_event(
+        source, manager.next_continuation_prompt(), reply_expected=False,
+        goal_continuation=True, goal_session_id=sid, goal_state=manager.state)
+    retry.metadata["gateway_internal_retry_count"] = 1
+    assert flush_pending_to_file({key: older}) == 1
+    recover_pending_shutdown_flush(runner, candidates=[])
+    assert goals.load_goal(sid).waiting_since
+    assert flush_overflow_to_file({key: [retry]}) == 1
+    recover_pending_shutdown_flush(runner, candidates=[])
+    assert goals.load_goal(sid).waiting_retry_count == 1

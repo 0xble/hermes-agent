@@ -799,57 +799,67 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         turn_state = getattr(self, "_peek_session_state", lambda _key: None)(
             getattr(session_entry, "session_key", ""))
         turn_started_at = (turn_state.conversation.last_turn_started_at or None) if turn_state else None
-        decision = await self._run_in_executor_with_context(
-            lambda: mgr.evaluate_after_turn(
-                final_response or "", user_initiated=user_initiated, external_event=external_event, notice_event=notice_event,
-                turn_started_at=turn_started_at,
-                background_processes=_bg_procs,
-                active_delegations=_active_deleg,
-            ) if is_current() else {},
-        )
-        if not is_current():
-            return
-        msg = decision.get("message") or ""
-        # Routine parked/continuing/wait-age text remains durable bookkeeping and log output, but
-        # never consumes chat budget. Outcome/control notices still follow the visible path.
-        if msg and source is not None:
-            notice_kind = _goal_notice_kind(msg)
-            if notice_kind in {"achieved", "blocked", "paused", "failed", "resumed"}:
-                await self._defer_goal_status_notice_after_delivery(
-                    source, msg, run_generation=run_generation)
-            else:
-                logger.info("goal continuation: routine status notice suppressed kind=%s message=%s",
-                            notice_kind, msg)
-        prompt = decision.get("continuation_prompt") or ""
-        if not is_current() or not decision.get("should_continue") or not prompt or source is None:
-            return
-        runner = cast("GatewayRunner", self)
-        adapter = runner._delivery_adapter_for(source)
-        route = runner._session_key_for_source(source)
-        owned, identity = await self._admit_goal_continuation(session_entry, source, mgr, prompt, adapter, route)
-        if owned:
-            return
-        # No durable row and no live adapter drain owns this wake. Without a handoff the goal
-        # stays active with nothing scheduled until a human types; the wait watcher retries
-        # admission with its busy-session, route and once-only fences.
         from gateway.session_authorities import active_authority
-        from hermes_cli.goals_evaluation import hand_off_continuation_to_watcher
+        from gateway.session_runtime_workers import track_mutation
         authority = active_authority(self)
 
-        def hand_off():
-            committed = None
-            if authority is not None and identity:
-                # The admission may have committed and lost its receipt. Its row decides, in the
-                # same transaction that would install the wait, so the wake never runs twice.
-                committed = functools.partial(_admission_row_exists, key=('automation:' + route, identity))
-            return hand_off_continuation_to_watcher(
-                mgr, is_current, db=authority.db if authority is not None else None, committed=committed)
+        async def settle():
+            decision = cast(dict[str, Any], await self._run_in_executor_with_context(
+                lambda: mgr.evaluate_after_turn(
+                    final_response or "", user_initiated=user_initiated, external_event=external_event, notice_event=notice_event,
+                    turn_started_at=turn_started_at,
+                    background_processes=_bg_procs,
+                    active_delegations=_active_deleg,
+                ) if is_current() else {},
+            ))
+            if not is_current():
+                return
+            msg = decision.get("message") or ""
+            # Routine parked/continuing/wait-age text remains durable bookkeeping and log output, but
+            # never consumes chat budget. Outcome/control notices still follow the visible path.
+            if msg and source is not None:
+                notice_kind = _goal_notice_kind(msg)
+                if notice_kind in {"achieved", "blocked", "paused", "failed", "resumed"}:
+                    await self._defer_goal_status_notice_after_delivery(
+                        source, msg, run_generation=run_generation)
+                else:
+                    logger.info("goal continuation: routine status notice suppressed kind=%s message=%s",
+                                notice_kind, msg)
+            prompt = decision.get("continuation_prompt") or ""
+            if not is_current() or not decision.get("should_continue") or not prompt or source is None:
+                return
+            runner = cast("GatewayRunner", self)
+            adapter = runner._delivery_adapter_for(source)
+            route = runner._session_key_for_source(source)
+            owned, identity = await self._admit_goal_continuation(session_entry, source, mgr, prompt, adapter, route)
+            if owned:
+                return
+            # No durable row and no live adapter drain owns this wake. Without a handoff the goal
+            # stays active with nothing scheduled until a human types; the wait watcher retries
+            # admission with its busy-session, route and once-only fences.
+            from hermes_cli.goals_evaluation import hand_off_continuation_to_watcher
 
-        try:
-            await self._run_in_executor_with_context(hand_off)
-        except Exception:  # health: allow BLE001 -- the store refused both owners; say so loudly
-            logger.error("goal continuation: could not hand session %s to the goal watcher; "
-                         "the goal stays idle until its next turn", mgr.session_id, exc_info=True)
+            def hand_off():
+                committed = None
+                if authority is not None and identity:
+                    # The admission may have committed and lost its receipt. Its row decides, in the
+                    # same transaction that would install the wait, so the wake never runs twice.
+                    committed = functools.partial(_admission_row_exists, key=('automation:' + route, identity))
+                return hand_off_continuation_to_watcher(
+                    mgr, is_current, db=authority.db if authority is not None else None, committed=committed)
+
+            try:
+                await self._run_in_executor_with_context(hand_off)
+            except Exception:  # health: allow BLE001 -- the store refused both owners; say so loudly
+                logger.error("goal continuation: could not hand session %s to the goal watcher; "
+                             "the goal stays idle until its next turn", mgr.session_id, exc_info=True)
+
+        # The executor can commit a decision even after adapter teardown cancels its observer.
+        # Drain the decision and its admission together, never race a still-running writer.
+        if authority is None:
+            await settle()
+        else:
+            await asyncio.shield(track_mutation(authority, settle()))
 
     async def _admit_goal_continuation(self, session_entry, source, mgr, prompt, adapter, route):
         """``(owned, identity)``: owned once a durable row, the unmanaged adapter FIFO, or a privacy
