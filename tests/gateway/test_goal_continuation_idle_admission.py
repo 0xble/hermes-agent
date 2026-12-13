@@ -8,6 +8,7 @@ human turn. A shutdown-flushed slot wake transfers to the same watcher rather th
 appended to the transcript as a prompt that never ran.
 """
 import asyncio
+import json
 from unittest.mock import patch
 import uuid
 
@@ -117,3 +118,77 @@ async def test_shutdown_slot_wake_gets_one_durable_turn(parked, reason):
     await runner._goal_wakeup_fire_one(sid)
     await runner._goal_wakeup_fire_one(sid)
     assert len(rows()) == 1 and rows()[0]["status"] == "queued"
+
+
+@pytest.mark.asyncio
+async def test_lost_receipt_with_failed_lookup_runs_the_wake_once(parked, monkeypatch):
+    runner, _adapter, authority, source, sid, key, manager, rows, _calls = parked
+    manager.stop_waiting()
+    original = authority.admit_automation
+
+    async def commit_then_lose_receipt(*args, **kwargs):
+        await original(*args, **kwargs)
+        raise ConnectionError("acknowledgement lost after commit")
+
+    def lookup_unavailable(*_args, **_kwargs):
+        raise OSError("receipt lookup unavailable")
+
+    with monkeypatch.context() as lost:
+        lost.setattr(authority, "admit_automation", commit_then_lose_receipt)
+        lost.setattr("hermes_state_runtime.find_session_admission", lookup_unavailable)
+        await _run_hook(runner, source, key)
+    assert len(rows()) == 1
+    assert goals.load_goal(sid).waiting_since == 0, "a committed wake was also handed to the watcher"
+    await runner._goal_wakeup_fire_one(sid)
+    assert len(rows()) == 1
+
+
+@pytest.mark.asyncio
+async def test_flushed_native_retry_with_producer_id_gets_one_durable_turn(parked):
+    from gateway.run_pending_recovery import recover_pending_shutdown_flush
+    from gateway.shutdown_flush import flush_pending_to_file
+
+    runner, _adapter, _authority, source, sid, key, manager, rows, _calls = parked
+    manager.stop_waiting()
+    wake = runner._synthetic_prompt_event(
+        source, manager.next_continuation_prompt(), reply_expected=False,
+        goal_continuation=True, goal_session_id=sid, goal_state=manager.state,
+    )
+    # A restored native continuation keeps its producer admission identity as message_id.
+    wake.message_id = json.dumps(["goal-continuation", key, "retry"])
+    before = runner.session_store.load_transcript(sid)
+    assert flush_pending_to_file({key: wake}, reason="shutdown") == 1
+
+    recover_pending_shutdown_flush(runner, candidates=[])
+    assert runner.session_store.load_transcript(sid) == before
+    assert goals.load_goal(sid).waiting_since > 0, "proven synthetic retry stranded in the spool"
+    await runner._goal_wakeup_fire_one(sid)
+    await runner._goal_wakeup_fire_one(sid)
+    assert len(rows()) == 1
+
+
+@pytest.mark.asyncio
+async def test_handed_off_continuation_executes_as_a_goal_turn(parked, monkeypatch):
+    from tests.waiting import async_wait_until
+
+    runner, _adapter, authority, source, sid, key, manager, rows, adapter_calls = parked
+    manager.stop_waiting()
+    with monkeypatch.context() as refusal:
+        _refuse(refusal, authority, "runtime_draining")
+        await _run_hook(runner, source, key)
+
+    ran = []
+
+    async def turn(event, *args, **kwargs):
+        ran.append(dict(event.metadata))
+        return "continued"
+
+    monkeypatch.setattr(runner, "_handle_message_with_agent", turn)
+    monkeypatch.setattr(runner, "_defer_post_turn_hooks", lambda **_kw: asyncio.sleep(0))
+    monkeypatch.setattr(authority, "_schedule", type(authority)._schedule.__get__(authority))
+    await runner._goal_wakeup_fire_one(sid)
+    await async_wait_until(lambda: bool(ran) and rows()[0]["status"] == "terminal",
+                           timeout=20, what="handed-off continuation turn")
+    assert len(ran) == 1 and ran[0].get("goal_continuation") is True
+    assert len(rows()) == 1
+    adapter_calls.assert_not_called()

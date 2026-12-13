@@ -105,21 +105,45 @@ def commit_goal_snapshot(session_id: str, expected: str, state: GoalState, db: S
 
 
 @snapshot_control
-def hand_off_continuation_to_watcher(manager: GoalManager, is_current: Callable[[], bool]) -> bool:
-    """Give the exact saved CONTINUE decision to the gateway's idle wait watcher."""
-    expected = manager.state.mutation_id if manager.state is not None else None
+def hand_off_continuation_to_watcher(
+    manager: GoalManager, is_current: Callable[[], bool], *,
+    db: Any = None, committed: Callable[[Any], bool] | None = None,
+) -> bool:
+    """Give the exact saved CONTINUE decision to the gateway's idle wait watcher.
 
-    def _apply(state):
-        if (not expected or state is None or state.mutation_id != expected
-                or state.status != "active" or state.waiting_since or not is_current()):
-            return False
+    ``committed(conn)`` reports whether the original admission row exists. It runs in the
+    same write transaction that installs the wait, so an admission whose receipt was lost
+    (or whose lookup failed) can never also be handed to the watcher under a new identity.
+    """
+    from hermes_cli.goals import GoalState, _get_session_db, _meta_key
+
+    expected = manager.state.mutation_id if manager.state is not None else None
+    store = db if db is not None else _get_session_db()
+    if not expected or store is None or not manager.session_id:
+        return False
+    key = _meta_key(manager.session_id)
+
+    def transaction(conn):
+        if committed is not None and committed(conn):
+            return None
+        row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
+        state = GoalState.from_json(row[0]) if row and row[0] else None
+        if (state is None or state.mutation_id != expected or state.status != "active"
+                or state.waiting_since or not is_current()):
+            return None
         state.waiting_since = state.waiting_until = time.time()
         state.waiting_reason = "Continue after adapter turn settled"
         # The evaluator stamped the chain floor for this very wake, not a prior turn.
         state.last_automatic_continuation_at = 0.0
-        return True
+        state.mutation_id = uuid.uuid4().hex
+        conn.execute("UPDATE state_meta SET value = ? WHERE key = ?", (state.to_json(), key))
+        return state
 
-    return manager._mutate_current(_apply) is True
+    live = store._execute_write(transaction)
+    if live is None:
+        return False
+    manager._adopt(live)
+    return True
 
 
 def evaluate_goal_snapshot(manager: GoalManager, last_response: str, **kwargs: Any) -> dict[str, Any]:

@@ -53,17 +53,10 @@ _GOAL_NOTICE_MAX_ATTEMPTS = 3
 _STALL_KINDS = frozenset({"blocked", "paused", "failed"})
 
 
-async def _admission_committed(authority, route, session_id, identity) -> bool:
-    import asyncio
-    from hermes_state_runtime import find_session_admission
-    try:
-        row = await asyncio.to_thread(lambda: find_session_admission(
-            authority.db, principal_id='automation:' + route,
-            session_id=authority.logical_owner(session_id), request_id=identity))
-    except Exception:  # health: allow BLE001 -- unknown means hand off; the watcher's wait guard fences it
-        logger.debug("goal continuation: receipt lookup failed for session %s", session_id, exc_info=True)
-        return False
-    return row is not None
+def _admission_row_exists(conn, *, key) -> bool:
+    """Whether the (principal, target, request) admission committed, read in the caller's txn."""
+    return conn.execute('SELECT 1 FROM session_admissions WHERE principal_id=? AND target_session_id=? '
+                        'AND request_id=?', key).fetchone() is not None
 
 
 def _goal_suspended_while_private(session_entry) -> bool:
@@ -832,16 +825,35 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         runner = cast("GatewayRunner", self)
         adapter = runner._delivery_adapter_for(source)
         route = runner._session_key_for_source(source)
-        if await self._admit_goal_continuation(session_entry, source, mgr, prompt, adapter, route):
+        owned, identity = await self._admit_goal_continuation(session_entry, source, mgr, prompt, adapter, route)
+        if owned:
             return
         # No durable row and no live adapter drain owns this wake. Without a handoff the goal
         # stays active with nothing scheduled until a human types; the wait watcher retries
         # admission with its busy-session, route and once-only fences.
+        from gateway.session_authorities import active_authority
         from hermes_cli.goals_evaluation import hand_off_continuation_to_watcher
-        await self._run_in_executor_with_context(hand_off_continuation_to_watcher, mgr, is_current)
+        authority = active_authority(self)
 
-    async def _admit_goal_continuation(self, session_entry, source, mgr, prompt, adapter, route) -> bool:
-        """True once a durable row, the unmanaged adapter FIFO, or a privacy suspension owns the wake."""
+        def hand_off():
+            committed = None
+            if authority is not None and identity:
+                # The admission may have committed and lost its receipt. Its row decides, in the
+                # same transaction that would install the wait, so the wake never runs twice.
+                key = ('automation:' + route, authority.logical_owner(mgr.session_id), identity)
+                committed = functools.partial(_admission_row_exists, key=key)
+            return hand_off_continuation_to_watcher(
+                mgr, is_current, db=authority.db if authority is not None else None, committed=committed)
+
+        try:
+            await self._run_in_executor_with_context(hand_off)
+        except Exception:  # health: allow BLE001 -- the store refused both owners; say so loudly
+            logger.error("goal continuation: could not hand session %s to the goal watcher; "
+                         "the goal stays idle until its next turn", mgr.session_id, exc_info=True)
+
+    async def _admit_goal_continuation(self, session_entry, source, mgr, prompt, adapter, route):
+        """``(owned, identity)``: owned once a durable row, the unmanaged adapter FIFO, or a privacy
+        suspension owns the wake; ``identity`` is the durable request id an admission attempt used."""
         import json
         import uuid
         from gateway.session_authorities import active_authority
@@ -855,12 +867,13 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         if not managed and source.platform != Platform.LOCAL:
             if adapter is not None and route:
                 runner._enqueue_fifo(route, event, adapter)  # unmanaged embeddings keep the adapter FIFO
-            return True
+            # Only an accepted FIFO entry owns the wake; an adapter without one leaves it unowned.
+            return getattr(event, "_gateway_accepted", False) is True, None
         # The adapter slot would jump ahead of already durable human rows.
         from gateway.session_route_wake import admit_route_wake_receipt
         from hermes_state_runtime import RuntimeStoreError
         if _goal_suspended_while_private(session_entry):
-            return True
+            return True, None
         event.metadata.update(gateway_session_strict=True, gateway_session_id=mgr.session_id)
         identity = json.dumps(["goal-continuation", route, uuid.uuid4().hex], separators=(",", ":"))
 
@@ -875,16 +888,14 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                                                      event=event, identity=identity,
                                                      _authorize_write=authorize_write)
         except Exception:  # health: allow BLE001 -- the watcher handoff owns every refusal
-            if authority is not None and await _admission_committed(authority, route, mgr.session_id, identity):
-                return True  # the receipt was lost after commit; a handoff would run the wake twice
             logger.warning("goal continuation: admission failed for session %s; handing to goal watcher",
                            mgr.session_id, exc_info=True)
-            return False
+            return False, identity
         if receipt is None:
             logger.warning("goal continuation: no durable admission for session %s; handing to goal watcher",
                            mgr.session_id)
-            return False
-        return True
+            return False, identity
+        return True, identity
 
     async def _defer_post_turn_hooks(
         self, *, agent_result, source, is_internal, event, session_key, generation, invalidation_epoch=None,

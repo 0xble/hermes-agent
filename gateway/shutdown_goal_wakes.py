@@ -228,6 +228,10 @@ def regenerable_goal_continuation(data: dict) -> bool:
 
 def _pure_goal_wake(data: dict) -> bool:
     metadata = data.get("metadata")
+    # A flush-time proven synthetic wake (``goal_continuation_only``) may carry its producer's
+    # admission identity as message_id (a restored native retry); only an unproven legacy spool
+    # treats message_id as human transport provenance.
     return (isinstance(metadata, dict) and metadata.get("goal_continuation") is True
-            and data.get("reply_expected") is False and not data.get("message_id")
+            and data.get("reply_expected") is False
+            and (not data.get("message_id") or data.get("goal_continuation_only") is True)
             and not data.get("media_urls") and not data.get("media"))

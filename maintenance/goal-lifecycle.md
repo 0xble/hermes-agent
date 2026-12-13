@@ -50,8 +50,11 @@ clears the goal once with one short notice, before dispute pause or timed backof
   the preceding turn's bookkeeping.
   If the continuation's durable admission is refused or returns no receipt (route
   envelope not yet committed, authority draining, queue full), the saved CONTINUE
-  decision goes to the durable goal-wait watcher instead of being dropped; an
-  unmanaged runner without an admission still owns the wake. Shutdown recovery transfers a proven, still-current synthetic slot wake to
+  decision goes to the durable goal-wait watcher instead of being dropped. The
+  handoff checks the original admission row in the same transaction that installs
+  the wait, so a commit whose receipt was lost never runs twice. An unmanaged runner
+  owns the wake only once its adapter FIFO accepted it. Shutdown recovery transfers a proven, still-current synthetic slot wake
+  (including a restored native retry carrying its producer id) to
   the same watcher before deleting the spool, rather than appending an unexecuted
   prompt to history. The watcher defers to human turns and admits with a durable
   wait identity. Regression: `tests/gateway/test_goal_continuation_idle_admission.py`.
