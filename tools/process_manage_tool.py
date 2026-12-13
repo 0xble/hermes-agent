@@ -91,11 +91,8 @@ _SESSION_ACTIONS = {
 
 
 def _handoff_process(session_id: str, args: dict, task_id: Optional[str]) -> dict:
-    from tools.terminal_tool_background import handoff_process
+    from tools.process_registry_handoff import handoff_process
     return handoff_process(session_id, args, task_id)
-
-
-_MAX_HANDOFFS_PER_CHILD = 3
 
 
 def _handle_process(args, **kw):

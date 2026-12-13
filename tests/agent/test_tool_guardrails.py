@@ -201,7 +201,9 @@ def test_context_loss_reanchors_reads_without_erasing_failure_protection():
     for _ in range(5):
         assert controller.before_call("skill_view", skill_args).action == "allow"
         controller.after_call("skill_view", skill_args, skill_result, failed=False)
-    assert controller.before_call("skill_view", skill_args).code == "idempotent_no_progress_block"
+    decision = controller.before_call("skill_view", skill_args)
+    assert decision.action == "steer"
+    assert decision.code == "idempotent_no_progress_steer"
 
     failing_args = {"path": "/missing"}
     for _ in range(4):
@@ -214,10 +216,14 @@ def test_context_loss_reanchors_reads_without_erasing_failure_protection():
     for _ in range(4):
         assert controller.before_call("skill_view", skill_args).action == "allow"
         controller.after_call("skill_view", skill_args, skill_result, failed=False)
-    assert controller.before_call("skill_view", skill_args).code == "idempotent_no_progress_block"
+    decision = controller.before_call("skill_view", skill_args)
+    assert decision.action == "steer"
+    assert decision.code == "idempotent_no_progress_steer"
 
     controller.after_call("read_file", failing_args, '{"error":"missing"}', failed=True)
-    assert controller.before_call("read_file", failing_args).code == "repeated_exact_failure_block"
+    decision = controller.before_call("read_file", failing_args)
+    assert decision.action == "steer"
+    assert decision.code == "repeated_exact_failure_steer"
 
 
 def test_context_loss_clears_success_read_observation_state_and_stale_halt():

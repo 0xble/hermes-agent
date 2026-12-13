@@ -115,20 +115,21 @@ def expected_revision(home: Path, receipt: dict) -> tuple[str | None, str | None
 def update_receipt_path(home: Path) -> Path:
     """The update's receipt: ``latest.json`` unless a ``pm`` receipt replaced it.
 
-    ``pm`` sync and plugin-check receipts (they carry ``kind``) also replace the shared
-    ``latest.json`` pointer, so a sync that finishes after the update would otherwise be
-    read as the update's own outcome. Then fall back to the newest per-run
-    ``update_*.json``, which only the updater writes. An update-owned ``latest.json`` stays
-    authoritative because a live-fleet settle rewrites only that pointer.
+    Update records may be untyped or carry ``kind="update"``. A later package sync
+    can replace the shared pointer. In that case prefer the dedicated update pointer,
+    which includes fleet settlement, over the original per-run archive.
     """
+    from hermes_cli.update_receipt import _is_update_receipt
+    from pm import receipt as pm_receipt
+
     directory = home / "logs" / "update_receipts"
-    latest = directory / "latest.json"
-    try:
-        data = json.loads(latest.read_text(encoding="utf-8-sig"))
-        if not (isinstance(data, dict) and data.get("kind")):
-            return latest
-    except (OSError, ValueError):
+    latest = directory / pm_receipt.LATEST_FILENAME
+    data = pm_receipt.read_receipt_file(latest)
+    if data is None or _is_update_receipt(data):
         return latest
+    dedicated = directory / pm_receipt.LATEST_UPDATE_FILENAME
+    if _is_update_receipt(pm_receipt.read_receipt_file(dedicated)):
+        return dedicated
     newest: tuple[float, Path] | None = None
     for path in directory.glob("update_*.json"):
         try:

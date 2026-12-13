@@ -116,10 +116,13 @@ async def test_receipt_answers_when_the_session_retires_during_its_admission_rea
     ref, loop, retired = SessionRef(owner.profile_id, 'conv'), asyncio.get_running_loop(), []
     read = owner.persistence.admissions.get
 
+    async def retire_during_read():
+        target = await asyncio.to_thread(owner.physical_target, ref)
+        return await retire_idle(owner, 'conv', owner.sessions['conv'], target)
+
     def read_then_retire(**kwargs):
-        # Queued before the read's own completion, so it runs on the loop before receipt resumes.
-        loop.call_soon_threadsafe(lambda: retired.append(
-            retire_idle(owner, 'conv', owner.sessions['conv'], owner.physical_target(ref))))
+        # Keep the admission read off-loop until the asynchronous idle probe and retirement finish.
+        retired.append(asyncio.run_coroutine_threadsafe(retire_during_read(), loop).result(timeout=10))
         return read(**kwargs)
 
     owner.persistence.admissions.get = read_then_retire

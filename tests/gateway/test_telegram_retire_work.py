@@ -272,6 +272,10 @@ async def test_pending_retirement_rechecks_same_receipt_on_resume(runtime, monke
     await retire.advance(r.runner, r.source)
     state = await retire.load(r.runner, r.source)
     assert state["phase"] == "pending"
+    assert state["source"] == r.source.to_dict()
+    # A pre-sync retirement may include non-init dataclass fields.
+    state["source"]["_transport_adapter_ref"] = None
+    await retire.save(r.runner, r.source, state)
     assert state["handoffs"]["context:next"]["receipt_id"] == "r1"
     assert not state["handoffs"]["context:next"]["moved"]
     r.adapter.send.assert_not_awaited()

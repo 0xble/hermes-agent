@@ -130,8 +130,10 @@ def route_retired_params(session_key, entry_json, now):
 def route_save_batches(routes, size):
     """``(session_key, entry_json)`` *routes* as ``:wanted`` JSON arrays of at most *size* routes each.
     Bounded batches keep ``json_each`` from materialising the whole index at once."""
+    # Reject lone surrogates at SQLite bind time so the gateway can fall back
+    # to sessions.json instead of json_each decoding them as invalid UTF-8.
     return [json.dumps([{'key': key, 'entry': entry, 'ns': route_namespace(key)}
-                        for key, entry in routes[start:start + size]])
+                        for key, entry in routes[start:start + size]], ensure_ascii=False)
             for start in range(0, len(routes), size)]
 
 

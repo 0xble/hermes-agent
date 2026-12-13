@@ -263,7 +263,8 @@ def test_protected_birth_date_refuses_externally_launched_cdp_browser(browser, m
 
 
 @pytest.mark.parametrize('aliased_root', [False, True])
-def test_vault_fill_finds_shadow_login_not_unrelated_first_tab(browser, aliased_root):
+@pytest.mark.parametrize("username_box", [False, True])
+def test_vault_fill_finds_shadow_login_not_unrelated_first_tab(browser, aliased_root, username_box):
     from agent.vault_store import get_vault_store
 
     sup, task, origin, new_page = browser
@@ -271,6 +272,9 @@ def test_vault_fill_finds_shadow_login_not_unrelated_first_tab(browser, aliased_
     login_origin = origin.replace('127.0.0.1', 'localhost')
     new_page(login_origin + '/page')
     shadow_form(sup)
+    if username_box:
+        evaluate(sup, """testRoot.querySelector('form').insertAdjacentHTML(
+            'afterbegin', '<input autocomplete="username">')""")
     if aliased_root:
         # Synthetic-shadow adapters can expose the same root via multiple hosts.
         # Repeated traversal must not overwrite a control's inspection stamp.
@@ -286,15 +290,20 @@ def test_vault_fill_finds_shadow_login_not_unrelated_first_tab(browser, aliased_
                                      'password': 'dummy-live-value'}, origin=login_origin)
     raw = registry.dispatch('browser_vault', {'action': 'fill', 'handle': item.id}, task_id=task)
     result = json.loads(raw)
-    assert result['success'], result
-    assert result['filled_fields'] == 1 and result['origin'] == login_origin
+    if username_box:
+        assert result['success'] and result['identifier_filled'], result
+        assert evaluate(sup, "testRoot.querySelector('[autocomplete=username]').value === 'test'")
+    else:
+        assert not result['success'] and result['error_type'] == 'partial_fill'
+        assert result['missing_fields'] == ['username']
+    assert result['filled_fields'] == (2 if username_box else 1) and result['origin'] == login_origin
     assert 'dummy-live-value' not in raw
-    assert evaluate(sup, "testRoot.querySelector('input').value === 'dummy-live-value'")
+    assert evaluate(sup, "testRoot.querySelector('[type=password]').value === 'dummy-live-value'")
     # Framework observers outside both shadow roots must see the input event,
     # with normal shadow-DOM retargeting and without exposing the field value.
     assert evaluate(sup, 'window.testInputObservers') == [
         {'observer': observer, 'composed': True, 'retargeted': True, 'inputType': 'insertText'}
-        for observer in ('host', 'document')
+        for observer in ('host', 'document') * (2 if username_box else 1)
     ]
     assert sup.focus_page(origin)['ok']
     assert evaluate(sup, "document.querySelectorAll('input').length") == 0

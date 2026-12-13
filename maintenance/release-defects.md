@@ -843,9 +843,10 @@ here; move a section into a behavior-specific unit when that unit starts owning 
   update to finalize, then releases its admission without sending anything.
 - The notice also read `logs/update_receipts/latest.json`, which `pm` sync and plugin-check
   receipts replace. A sync finishing after the update made a successful update read as
-  `Updater outcome: ok. Runtime completion is unverified.` When `latest.json` holds a `pm` receipt
-  (it carries `kind`), the notice now reads the newest per-run `update_*.json` instead. An
-  update-owned `latest.json` stays authoritative because the live-fleet settle rewrites only it.
+  `Updater outcome: ok. Runtime completion is unverified.` The shared pointer stays authoritative for
+  legacy update records and records with `kind="update"`. When a package operation replaces
+  it, use `latest-update.json` so a settled fleet survives. Fall back to the newest per-run
+  archive when the dedicated pointer is unavailable.
 - Regression coverage: `test_update_lifecycle_notifications.py`
   (`test_unroutable_marker_waits_for_the_outcome_then_clears`,
   `test_final_outcome_reads_the_update_receipt_after_a_pm_sync_overwrites_latest`), both red on the

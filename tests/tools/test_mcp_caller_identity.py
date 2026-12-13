@@ -21,7 +21,7 @@ import pytest
 from gateway import session_context
 from gateway.session_context import clear_session_vars, set_session_vars
 from agent.delegation_context import delegated_child_context
-import tools.mcp.connection as mcp_tool
+from tools.mcp.models import get_runtime_store, _server_key
 import tools.mcp.manager as mcp_tool_discovery
 import tools.mcp.handlers as mcp_tool_handlers
 import tools.mcp.runtime as mcp_tool_loop
@@ -33,6 +33,10 @@ CALLER = "hermes/caller"
 def _result(text="ok"):
     return SimpleNamespace(content=[SimpleNamespace(text=text, type="text")], isError=False,
                            structuredContent=None)
+
+
+# The SDK now supplies the input-required continuation fields on every initial call.
+_INITIAL_CALL = {"allow_input_required": True, "input_responses": None, "request_state": None}
 
 
 def _fake_server():
@@ -53,13 +57,15 @@ def home(tmp_path, monkeypatch):
 @pytest.fixture
 def servers(home):
     """``relay`` opted in, ``other`` not; calls run on the REAL MCP loop thread."""
+    store = get_runtime_store()
+    relay_key, other_key = _server_key("relay"), _server_key("other")
     relay, other = _fake_server(), _fake_server()
     mcp_tool_loop._ensure_mcp_loop()
     try:
-        with patch.dict(mcp_tool._servers, {"relay": relay, "other": other}), \
-             patch.object(mcp_tool, "_caller_identity_servers", {"relay"}), \
-             patch.dict(mcp_tool._server_trust_levels, {"relay": "full", "other": "full"}), \
-             patch.dict(mcp_tool._server_error_counts, {}, clear=True):
+        with patch.dict(store.servers, {relay_key: relay, other_key: other}), \
+             patch.object(store, "caller_identity", {relay_key}), \
+             patch.dict(store.trust_levels, {relay_key: "full", other_key: "full"}), \
+             patch.dict(store.error_counts, {}, clear=True):
             yield relay.session.call_tool, other.session.call_tool
     finally:
         mcp_tool_loop._stop_mcp_loop()
@@ -92,11 +98,12 @@ def test_only_opted_in_server_receives_identity(servers, tmp_path):
     mcp_tool_handlers._make_tool_handler("other", "send", 30.0)({"body": "hi", "_meta": spoof})
 
     assert relay.await_args.kwargs == {
+        **_INITIAL_CALL,
         "arguments": {"body": "hi", "_meta": spoof},
         "meta": {CALLER: {"profile": "work", "session_id": "topic-1", "topic_session_id": "topic-1"}},
     }
     # A server that did not opt in gets exactly today's request: no meta keyword at all.
-    assert other.await_args.kwargs == {"arguments": {"body": "hi", "_meta": spoof}}
+    assert other.await_args.kwargs == {**_INITIAL_CALL, "arguments": {"body": "hi", "_meta": spoof}}
 
 
 def test_concurrent_sessions_each_send_their_own_identity(servers, monkeypatch, tmp_path):
@@ -171,12 +178,12 @@ def test_no_bound_session_sends_no_meta(servers, monkeypatch):
 
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
     handler({})
-    assert relay.await_args.kwargs == {"arguments": {}}
+    assert relay.await_args.kwargs == {**_INITIAL_CALL, "arguments": {}}
 
     monkeypatch.setenv("HERMES_SESSION_ID", "other-turn")
     monkeypatch.setattr(session_context, "_session_context_engaged", True)
     handler({})
-    assert relay.await_args.kwargs == {"arguments": {}}
+    assert relay.await_args.kwargs == {**_INITIAL_CALL, "arguments": {}}
 
 
 @pytest.mark.parametrize("value,opted_in", [
@@ -185,12 +192,14 @@ def test_no_bound_session_sends_no_meta(servers, monkeypatch):
 def test_caller_identity_config_is_validated_like_other_booleans(monkeypatch, caplog, value, opted_in):
     monkeypatch.setattr(mcp_tool_discovery, "_connect_cooldown_active", lambda name: False)
     config = {"command": "relay"} if value == "absent" else {"command": "relay", "caller_identity": value}
-    with patch.object(mcp_tool, "_caller_identity_servers", {"relay"} if not opted_in else set()), \
-         patch.object(mcp_tool, "_server_connecting", set()), \
-         patch.dict(mcp_tool._server_scope_keys, {}), \
-         patch.dict(mcp_tool._server_connect_errors, {}), \
-         patch.object(mcp_tool, "_parallel_safe_servers", set()), \
-         caplog.at_level(logging.WARNING, logger="tools.mcp.connection"):
+    store = get_runtime_store()
+    relay_key = _server_key("relay")
+    with patch.object(store, "caller_identity", {relay_key} if not opted_in else set()), \
+         patch.object(store, "connecting", set()), \
+         patch.dict(store.scope_keys, {}), \
+         patch.dict(store.connect_errors, {}), \
+         patch.object(store, "parallel_safe", set()), \
+         caplog.at_level(logging.WARNING, logger="tools.mcp.client"):
         mcp_tool_discovery._select_new_servers({"relay": config})
         assert mcp_tool_discovery.mcp_server_wants_caller_identity("relay") is opted_in
     assert ("boolean-ish" in caplog.text) is (value == "sometimes")

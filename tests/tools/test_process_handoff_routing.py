@@ -97,7 +97,8 @@ class _Child:
 def handoff_runtime(monkeypatch):
     reg = processes.ProcessRegistry()
     monkeypatch.setattr(processes, "process_registry", reg)
-    monkeypatch.setattr(processes, "_SYSTEMD_SCOPE_AVAILABLE", False)
+    monkeypatch.setattr("tools.process_manage_tool.process_registry", reg)
+    monkeypatch.setattr("gateway.systemd_scope._SYSTEMD_SCOPE_AVAILABLE", False)
     monkeypatch.setattr(delegate_tool, "_get_worktree_isolation", lambda: False)
     monkeypatch.setattr(delegate_tool, "_get_child_timeout", lambda: 20)
     yield reg

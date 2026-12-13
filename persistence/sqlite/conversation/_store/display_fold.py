@@ -319,10 +319,10 @@ def _rekey_removed_steers(holder: StoreHolder, conn, session_id: str) -> None:
     sidecar was keyed holds the prompt's identity, which the removed-row reads compare by."""
     last_id = 0
     while True:
-        rows = fold_rows(conn, _select_columns((*_DISPLAY_FOLD_COLUMNS, "active", "compacted"))
-                         + f" WHERE session_id = ? AND id > ? AND active = 0 AND compacted = 0 "
-                           f"AND display_kind = '{STEER_DISPLAY_KIND}' ORDER BY id LIMIT 1000",
-                         (session_id, last_id), (*_DISPLAY_FOLD_COLUMNS, "active", "compacted"))
+        # Match the partial index instead of walking every archived message under the writer lock.
+        rows = _payload_page(
+            conn, f"session_id = ? AND id > ? AND active = 0 AND compacted = 0 AND display_kind = '{STEER_DISPLAY_KIND}'",
+            (session_id, last_id), by_session=False)
         if not rows:
             return
         last_id = rows[-1]["id"]

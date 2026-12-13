@@ -876,3 +876,40 @@ def test_no_session_store_route_mutation_remains_allowlisted():
     from persistence.core import io_guard
 
     assert not [s for s in io_guard.allowlist() if s.startswith("session_store gateway/session.py:")]
+
+
+@pytest.mark.asyncio
+async def test_local_session_restores_prove_their_route_off_the_lock(tmp_path, monkeypatch):
+    """Startup preparation (``_prepare``) and both ``publish_local_session`` branches load the index
+    and run the stray-route check (a state.db read) before taking ``SessionStore._lock``."""
+    from types import SimpleNamespace
+
+    from gateway import run
+    from tests.fakes.runtime_owner import initialize_session_authority
+    from gateway.session_contract import SessionActor
+    from gateway.session_local import create_local_session
+    from gateway.session_local_recovery import restore_local_session
+    from persistence.core import io_guard
+
+    monkeypatch.setattr(run, "_load_gateway_config", lambda: {"platform_toolsets": {"cli": []}})
+
+    def runner():
+        store = SessionStore(tmp_path / "sessions", GatewayConfig())
+        return SimpleNamespace(session_store=store, _session_db=store.persistence, adapters={}, _draining=False)
+
+    authority = await initialize_session_authority(runner(), profile_id="fixture", instance_id="first")
+    actor = SessionActor("owner", "fixture", frozenset({"session:create", "session:read"}), "socket")
+    ref = create_local_session(authority, actor, {"request_id": "r", "source": "gui", "cwd": str(tmp_path),
+                                                  "model": "frozen", "toolsets": []})
+    monkeypatch.setattr(io_guard, "_mode", "raise")
+    monkeypatch.setattr(io_guard, "allowlist", frozenset)
+    second = runner()
+    cold = await initialize_session_authority(second, profile_id="fixture", instance_id="second")
+    store, route = second.session_store, cold.sessions[ref.session_id].route
+    target = store._entries[route].session_id
+    store._entries[route].session_id = "stray-sid"
+    restore_local_session(cold, ref.session_id)
+    assert store._entries[route].session_id == target
+    del cold.sessions[ref.session_id]
+    restore_local_session(cold, ref.session_id)
+    assert cold.sessions[ref.session_id].route == route and store._entries[route].session_id == target

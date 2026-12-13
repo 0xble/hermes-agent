@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -416,7 +417,7 @@ def test_remote_backend_commands_carry_parent_address_only_for_children(tmp_path
     monkeypatch.delenv(RELAY_PARENT_ADDRESS_ENV, raising=False)
     calls: list[list[str]] = []
     module = docker_env if backend == "docker" else ssh_env
-    monkeypatch.setattr(module, "_popen_bash", lambda cmd, stdin_data=None, **kw: calls.append(cmd) or object())
+    monkeypatch.setattr(module, "_popen_bash", lambda cmd, stdin_data=None, **kw: calls.append(cmd) or SimpleNamespace())
     env = _docker_env_capturing(calls) if backend == "docker" else _ssh_env_capturing(monkeypatch)
     tokens = _bind("parent-session")
     try:

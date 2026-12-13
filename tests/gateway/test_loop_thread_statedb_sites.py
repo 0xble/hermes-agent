@@ -287,12 +287,12 @@ async def test_gateway_start_arms_the_guard_and_stop_disarms_it(monkeypatch, tmp
             pass
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    for name in ("GATEWAY_ALLOW_ALL_USERS", "WEIXIN_ALLOW_ALL_USERS"):
+    for name in ("GATEWAY_ALLOW_ALL_USERS", "WHATSAPP_ALLOW_ALL_USERS"):
         monkeypatch.delenv(name, raising=False)
     # An open-policy platform without its opt-in ends the real startup at the access gate, right
     # after the loop is bound and before any adapter or background service starts.
     config = GatewayConfig(
-        platforms={Platform.WEIXIN: PlatformConfig(enabled=True, extra={"dm_policy": "open"})},
+        platforms={Platform.WHATSAPP: PlatformConfig(enabled=True, extra={"dm_policy": "open"})},
         sessions_dir=tmp_path / "sessions",
     )
     runner = GatewayRunner(config)

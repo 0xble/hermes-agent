@@ -45,6 +45,12 @@ native active-conversation replay access paths in `hermes_state_messages.py`.
   a chat moves to another conversation without blocking the gateway loop or bypassing its guard.
   The real headless completion contract is in `tests/tools/test_completed_process_results.py`,
   with detached-conversation lifecycle and result coverage in `tests/gateway/`.
+- Bot Chat uses the same asynchronous creation and restore as local producer sessions.
+  Startup and runtime restores load the routing index and check for stray targets outside the
+  store lock. They recheck the route under the lock before publishing through the revision fence.
+  This ports the local-session portion of upstream `0345795fe1c` to both fork restore paths.
+  Retire the port when the released restore passes the same cold-load and held-writer cases.
+  Roll back the shared route proof and its startup consumer together.
 - Cold WebSocket `session.resume` runs route restoration and authorization on the bounded
   session-store executor. Manual `/compress` resolves persisted reasoning and attended routing
   on the context-preserving worker before building the compressor. Both paths have regressions
@@ -352,7 +358,9 @@ gate is installed, with no await in between, or fresh inbound can overtake a cla
 **Retire** an offload when upstream moves the same call off the loop. Retire the herd bounds when
 upstream bounds restart replay and cron catch-up itself.
 
-Contract tests: `tests/tools/test_completed_process_results.py`, `tests/persistence_sqlite/core/test_active_conversation_replay.py`, `tests/gateway/test_lifecycle_state_db_check.py`, `tests/gateway/test_lifecycle_ledger.py`, `tests/gateway/test_admission_adapter_reconnect_wait.py`, `tests/gateway/test_startup_resume_admission.py`, `tests/gateway/test_reaped_eviction_interrupts_run.py`, `tests/gateway/test_classic_slot_holds_fifo_head.py`, `tests/cron/test_scheduler.py`, `tests/agent/test_turn_facade_lease.py`, `tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py`, `tests/persistence_sqlite/core/test_generation_checkpoint_durability.py`, `tests/persistence_sqlite/core/test_hermes_state.py`, `tests/persistence_sqlite/core/test_gateway_routing_replace_diff.py`, `tests/persistence_sqlite/core/test_db_identity_probe_off_lock.py`, `tests/persistence_sqlite/core/test_archive_compact_off_writer_lock.py`, `tests/agent/test_turn_liveness_watchdog.py`, `tests/persistence_sqlite/core/test_loop_guard.py`, `tests/persistence_sqlite/core/test_holder_scan_bounded.py`, `tests/gateway/test_turn_state_db_off_loop.py`, `tests/hermes_cli/test_worktree_pushed_tier.py`, `tests/gateway/test_loop_thread_statedb_sites.py`, `tests/gateway/test_loop_thread_statedb_sweep.py`,
+Contract tests: `tests/gateway/test_owner_loop_writes_bot_chat_create.py`,
+  `tests/gateway/test_session_store_lock_off_io.py`,
+  `tests/tools/test_completed_process_results.py`, `tests/persistence_sqlite/core/test_active_conversation_replay.py`, `tests/gateway/test_lifecycle_state_db_check.py`, `tests/gateway/test_lifecycle_ledger.py`, `tests/gateway/test_admission_adapter_reconnect_wait.py`, `tests/gateway/test_startup_resume_admission.py`, `tests/gateway/test_reaped_eviction_interrupts_run.py`, `tests/gateway/test_classic_slot_holds_fifo_head.py`, `tests/cron/test_scheduler.py`, `tests/agent/test_turn_facade_lease.py`, `tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py`, `tests/persistence_sqlite/core/test_generation_checkpoint_durability.py`, `tests/persistence_sqlite/core/test_hermes_state.py`, `tests/persistence_sqlite/core/test_gateway_routing_replace_diff.py`, `tests/persistence_sqlite/core/test_db_identity_probe_off_lock.py`, `tests/persistence_sqlite/core/test_archive_compact_off_writer_lock.py`, `tests/agent/test_turn_liveness_watchdog.py`, `tests/persistence_sqlite/core/test_loop_guard.py`, `tests/persistence_sqlite/core/test_holder_scan_bounded.py`, `tests/gateway/test_turn_state_db_off_loop.py`, `tests/hermes_cli/test_worktree_pushed_tier.py`, `tests/gateway/test_loop_thread_statedb_sites.py`, `tests/gateway/test_loop_thread_statedb_sweep.py`,
   `tests/gateway/test_routing_save_delta.py`, `tests/gateway/test_api_admission_off_loop.py`,
   `tests/gateway/test_api_observer_generation.py`,
   `tests/gateway/test_adversarial_responses_eviction.py`, and

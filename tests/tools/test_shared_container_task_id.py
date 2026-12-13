@@ -600,6 +600,7 @@ def test_an_unresolvable_home_keeps_the_shared_default_key(monkeypatch):
     def _boom():
         raise RuntimeError("no home")
 
-    monkeypatch.setattr(hermes_constants, "get_hermes_home", _boom)
-    assert home_profile_name() == "default"
-    assert _docker_sandbox_dir_candidates()[0] == "default"
+    with monkeypatch.context() as home:
+        home.setattr(hermes_constants, "get_hermes_home", _boom)
+        assert home_profile_name() == "default"
+        assert _docker_sandbox_dir_candidates()[0] == "default"

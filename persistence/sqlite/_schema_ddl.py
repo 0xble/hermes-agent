@@ -696,6 +696,8 @@ CREATE INDEX IF NOT EXISTS idx_messages_session_active
 CREATE INDEX IF NOT EXISTS idx_messages_display_page
     ON messages(session_id, display_order, active DESC, id DESC)
     WHERE active = 1 OR compacted = 1;
+CREATE INDEX IF NOT EXISTS idx_messages_removed_steer
+    ON messages(session_id, id) WHERE active = 0 AND compacted = 0 AND display_kind = 'steer';
 CREATE INDEX IF NOT EXISTS idx_messages_display_backfill
     ON messages(session_id) WHERE (display_order IS NULL OR display_identity IS NULL)
     AND (active = 1 OR compacted = 1);

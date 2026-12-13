@@ -160,7 +160,6 @@ class SQLiteRoutingRepository:
         """Replace *routing_scope* writing only its diff inside SQLite (a per-row diff in Python held the writer
         lock for seconds on a large index); return the retired route keys skipped. During a private interval a
         stored private row stays byte-exact and a private entry is never written."""
-        from persistence.gateway.routing import route_namespace
         now = time.time()
         routes = [(k, v) for k, v in entries.items() if k and v]
         # Every payload is serialised before the write starts: the transaction below is a fixed

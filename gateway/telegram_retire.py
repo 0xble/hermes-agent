@@ -12,7 +12,6 @@ import logging
 import re
 import time
 import uuid
-from dataclasses import asdict
 
 from gateway.config import Platform
 from gateway.session import SessionSource
@@ -296,7 +295,7 @@ async def request(runner, source, *, target=None, now=False, cancel=False, owner
             "generation": uuid.uuid4().hex, "phase": "pending", "session_id": session_id,
             "session_key": session_key, "target": selected_target, "owners": selected_owners,
             "reason": selected_reason, "context": selected_context, "mode": "now" if now else "after_turn",
-            "requested_at": time.time(), "source": {**asdict(source), "platform": "telegram"},
+            "requested_at": time.time(), "source": source.to_dict(),
             "handoffs": (existing or {}).get("handoffs", {}) if existing and existing["phase"] != "cancelled" else {},
         }
         # Receipt idempotency and executor cancellation are different identities.
@@ -703,7 +702,7 @@ async def _record_failure(runner, source, generation, exc):
         return
     if not current:
         return
-    logger.warning("Topic retirement failed for %s: %s", current["session_key"], exc, exc_info=True)
+    logger.warning("Topic retirement failed for %s: %s", current["session_key"], exc, exc_info=exc)
     retries = int(current.get("auto_retries") or 0)
     retryable = current["phase"] == "failed" and _retryable(current) and await asyncio.to_thread(
         runner.session_store.peek_session_id, current["session_key"]) == current["session_id"]
@@ -818,7 +817,7 @@ async def resume_all(runner):
             state = json.loads(raw)
             if state["phase"] in {"cancelled", "done"}:
                 return
-            source = SessionSource(**{**state["source"], "platform": Platform.TELEGRAM})
+            source = SessionSource.from_dict({**state["source"], "platform": Platform.TELEGRAM.value})
             async with semaphore:
                 async with runner._async_profile_scope_for_source(source):
                     await advance(runner, source)

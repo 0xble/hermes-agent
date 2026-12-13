@@ -687,6 +687,21 @@ def test_final_outcome_reads_the_update_receipt_after_a_pm_sync_overwrites_lates
     assert result is not None and result[0] is True, result
 
 
+def test_pm_sync_preserves_a_settled_update_over_the_original_archive(tmp_path):
+    from gateway.update_notifications import update_receipt_path
+
+    pending(tmp_path)
+    archive = finalize_update(tmp_path)
+    pointer = archive.parent / "latest-update.json"
+    assert pointer.exists()
+    _overwrite_latest_with_pm_sync(tmp_path)
+    assert update_receipt_path(tmp_path) == pointer
+    pointer.write_text("malformed")
+    assert update_receipt_path(tmp_path) == archive
+    pointer.unlink()
+    assert update_receipt_path(tmp_path) == archive
+
+
 def _unroutable_pending(home):
     """A request_update from cron or the CLI has no chat to report back to."""
     launch_native_update(home=home, hermes_cmd=["hermes"], spawn=Mock(), pending={

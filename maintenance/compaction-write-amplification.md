@@ -17,6 +17,11 @@ presentation metadata. Do not reread historical user metadata to validate that
 identity. Reactions and model-only membership remain authoritative on the read
 path, not cached in a fold plan.
 
+Removed steers keep a separate identity based on the sidecar text. During
+compaction, page only those rows through the same bounded payload reader.
+The partial index `idx_messages_removed_steer` keeps the lookup independent
+of unrelated archived messages. Opening the store builds it after column repair.
+
 ## Evidence And Verification
 
 `tests/persistence_sqlite/core/test_archive_compact_off_writer_lock.py` covers metadata-key
@@ -51,7 +56,7 @@ The off-lock snapshot records each visible row's stored identity, canonical iden
 
 Before the reader snapshot, briefly hold the existing process writer guard and capture the writer connection object, `total_changes`, and `PRAGMA main.data_version`. After `BEGIN IMMEDIATE`, before any callback mutation, compare all 3 signals on the acquired writer. This rejects same-connection writes, rolled-back writes counted by SQLite, other-connection commits, visibility/order/metadata changes, and connection replacement. Capturing before the snapshot is essential. A write between capture and snapshot is a conservative rejection, never evidence of freshness.
 
-For a fresh attempt, seed the closure with repair groups, canonical and stored preimages of rows leaving the population, actual inserted rows and clones, and every remaining NULL-identity or NULL-order row. Query `idx_messages_display_identity` by session and `display_identity IN (...)`, with at most 500 identities per query. Validate each fetched row against the snapshot and recompute unseen or changed payloads. Expand through newly discovered canonical groups, their stored aliases, and foreign/colliding aliases until closed. Reuse the existing fold on selected rows in id order. No schema, index, identity-function or projection change is involved.
+For a fresh attempt, seed the closure with repair groups, canonical and stored preimages of rows leaving the population, actual inserted rows and clones, and every remaining NULL-identity or NULL-order row. Query `idx_messages_display_identity` by session and `display_identity IN (...)`, with at most 500 identities per query. Validate each fetched row against the snapshot and recompute unseen or changed payloads. Expand through newly discovered canonical groups, their stored aliases, and foreign/colliding aliases until closed. Reuse the existing fold on selected rows in id order. The visible-row identity function and projection stay unchanged.
 
 Stored-alias expansion is load-bearing. A canonical repair key enters `repair_keys`, but an index lookup for that key alone cannot find rows stored only under distinct, non-NULL aliases. For example, 2 rows with the same recomputed identity, different stored aliases, and `display_order = 99` need `plan.aliases` to enqueue both stored identities. Without that expansion, neither the new-row scan nor the NULL-backfill scan finds them, and the incremental fold leaves the group unrepaired. `test_alias_only_repair_requires_stored_alias_expansion` compares this group with the full-fold oracle and includes an alias-expansion-disabled negative control.
 
@@ -143,4 +148,4 @@ Each page reads the actual inserted ids and logical message ids through the exis
 
 `scripts/bench_compaction_insert.py` compares the base inserter and snapshot hash with batch-only, hash-only, and combined variants. It alternates variants on the same synthetic 400-row scratch store, compacts 201 rows per sample, performs 1 warmup and 5 measured rounds, and measures both idle execution and contention from 1 CPU-bound thread. Every sample must have identical stored rows and correct MATCH results and integrity checks for all 3 FTS tables. This tests scheduling amplification, not cold-cache behavior or the absolute hold bound of the live 73 GB store. If the combined variant leaves the loaded insert phase and hold cost unchanged, the scheduling hypothesis is falsified for this workload.
 
-Contract tests: `tests/persistence_sqlite/core/test_archive_compact_off_writer_lock.py`, `tests/persistence_sqlite/core/test_display_fold_writer_steps.py`, `tests/persistence_sqlite/core/test_compaction_insert_batches.py`, `tests/agent/test_transcript_snapshot_hash_steps.py`.
+Contract tests: `tests/persistence_sqlite/conversation_store/test_steer_sidecar_display_identity.py`, `tests/persistence_sqlite/core/test_display_fold_incremental.py`, `tests/persistence_sqlite/core/test_archive_compact_off_writer_lock.py`, `tests/persistence_sqlite/core/test_display_fold_writer_steps.py`, `tests/persistence_sqlite/core/test_compaction_insert_batches.py`, `tests/agent/test_transcript_snapshot_hash_steps.py`.
