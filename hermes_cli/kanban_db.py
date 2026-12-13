@@ -3193,9 +3193,10 @@ def block_task(
             ).rowcount
             if classified != 1:
                 return False
-            _append_event(conn, task_id, "blocked", {
-                "kind": kind, "reason": reason, "classified_in_place": True,
-            })
+            classified_payload = {"kind": kind, "reason": reason, "classified_in_place": True}
+            if question:
+                classified_payload["question"] = question
+            _append_event(conn, task_id, "blocked", classified_payload)
             return True
         source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
         requested_kind = kind

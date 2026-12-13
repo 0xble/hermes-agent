@@ -295,7 +295,7 @@ KANBAN_GUIDANCE = (
     "your recommended answer>\")` and stop. Don't guess. The user will unblock with context and the dispatcher will "
     "respawn you. `needs_input` is only for a decision a human must make and is refused without `question`. A wait on "
     "a PR, CI, a review, a queue, a semaphore, peer output or any other event is not a question: nothing wakes a "
-    "`needs_input` card, so use `kanban_block(kind=\"dependency\")` with no parent (a timed wait that wakes itself) "
+    "`needs_input` card, so use `kanban_block(kind=\"dependency\", reason=\"...\")` with no parent (a timed wait that wakes itself) "
     "or `kanban_schedule(until=<ISO8601>)`.\n"
     "5. **Finish with the review model encoded by the task graph.** Always include the structured handoff (`summary`, "
     "`metadata`) on the lifecycle transition itself; never put secrets, tokens, or raw PII in these durable fields. If "
