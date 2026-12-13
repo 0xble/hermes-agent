@@ -54,9 +54,10 @@ _STALL_KINDS = frozenset({"blocked", "paused", "failed"})
 
 
 def _admission_row_exists(conn, *, key) -> bool:
-    """Whether the (principal, target, request) admission committed, read in the caller's txn."""
-    return conn.execute('SELECT 1 FROM session_admissions WHERE principal_id=? AND target_session_id=? '
-                        'AND request_id=?', key).fetchone() is not None
+    """Whether the (principal, request) admission committed, read in the caller's txn. The request
+    id is unique per attempt, so the target (a local chat id, a compression root) is not needed."""
+    return conn.execute('SELECT 1 FROM session_admissions WHERE principal_id=? AND request_id=?',
+                        key).fetchone() is not None
 
 
 def _goal_suspended_while_private(session_entry) -> bool:
@@ -840,8 +841,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             if authority is not None and identity:
                 # The admission may have committed and lost its receipt. Its row decides, in the
                 # same transaction that would install the wait, so the wake never runs twice.
-                key = ('automation:' + route, authority.logical_owner(mgr.session_id), identity)
-                committed = functools.partial(_admission_row_exists, key=key)
+                committed = functools.partial(_admission_row_exists, key=('automation:' + route, identity))
             return hand_off_continuation_to_watcher(
                 mgr, is_current, db=authority.db if authority is not None else None, committed=committed)
 

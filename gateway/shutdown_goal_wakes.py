@@ -135,8 +135,8 @@ def _ensure_durable_owner(data, *, hand_off_slot_wake=False):
         superseded = _all_wakes_superseded(state, data)
         if not superseded and not (hand_off_slot_wake and _slot_wake_matches(state, data, sid)):
             return False
-        if state is None or state.status != "active":
-            return True
+        if state is None or state.status != "active" or (superseded and not _current_instance_wake(state, data)):
+            return True  # a replaced or ended goal's wake retires; the current goal owns its own wakes
         if not (
                 state.waiting_on_pid is not None or state.waiting_on_session is not None
                 or state.waiting_on_user_message or state.waiting_until):
@@ -174,6 +174,14 @@ def _slot_wake_matches(state, data, sid):
             and isinstance(identities, list) and all(
                 isinstance(row, dict) and row.get("goal_continuation_session_id") == sid
                 and row.get("goal_continuation_instance") == state.created_at for row in identities))
+
+
+def _current_instance_wake(state, data):
+    """A later evaluation of this same goal superseded the wake and may have lost its successor."""
+    identities = _wake_identities(data)
+    return isinstance(identities, list) and any(
+        isinstance(row, dict) and row.get("goal_continuation_instance") == state.created_at
+        for row in identities)
 
 
 _HANDED_OFF_WAKES_KEPT = 16

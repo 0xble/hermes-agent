@@ -285,3 +285,81 @@ async def test_local_chat_goal_wait_is_admitted_by_the_watcher(tmp_path, monkeyp
 def _hand_off(manager, authority):
     from hermes_cli.goals_evaluation import hand_off_continuation_to_watcher
     return hand_off_continuation_to_watcher(manager, lambda: True, db=authority.db)
+
+
+@pytest.mark.asyncio
+async def test_lost_receipt_on_a_reset_local_chat_runs_the_wake_once(tmp_path, monkeypatch):
+    """A local chat's automation commits under its chat id, not the reset transcript's id."""
+    import dataclasses
+    from gateway.session_mutations import mutate_session
+    from tests.gateway.test_session_end_delegations import _local
+
+    runner, authority, ref, actor = await _local(tmp_path, monkeypatch)
+    monkeypatch.setattr(goals, "_get_session_db", lambda: authority.db)
+    row = authority.db.get_session(ref.session_id)
+    actor = dataclasses.replace(actor, capabilities=actor.capabilities | {"session:control"})
+    reset = await mutate_session(authority, actor, ref, dict(
+        session_id=ref.session_id, request_id="reset", expected_revision=row["runtime_revision"],
+        expected_generation=row["runtime_generation"], operation="reset", payload={}))
+    current = reset["target_session_id"]
+    assert current != ref.session_id
+    live = authority.sessions[ref.session_id]
+    manager = goals.GoalManager(current)
+    manager.set("finish the local goal")
+    manager.stop_waiting()
+    original = authority.admit_automation
+
+    async def commit_then_lose_receipt(*args, **kwargs):
+        await original(*args, **kwargs)
+        raise ConnectionError("acknowledgement lost after commit")
+
+    def automation_rows():
+        with authority.db._read_ctx() as conn:
+            return conn.execute("SELECT target_session_id FROM session_admissions "
+                                "WHERE principal_id LIKE 'automation:%'").fetchall()
+
+    with monkeypatch.context() as lost:
+        lost.setattr(authority, "admit_automation", commit_then_lose_receipt)
+        await _run_hook(runner, live.source, live.route)
+    assert len(automation_rows()) == 1
+    assert goals.load_goal(current).waiting_since == 0, "a committed local wake was also handed to the watcher"
+    await runner._goal_wakeup_fire_one(current)
+    assert len(automation_rows()) == 1
+
+
+@pytest.mark.asyncio
+async def test_retained_spool_of_a_replaced_goal_does_not_wake_its_successor(parked, monkeypatch):
+    from pathlib import Path
+    from gateway.run_pending_recovery import recover_pending_shutdown_flush
+    from gateway.shutdown_flush import flush_pending_to_file
+    from hermes_constants import get_hermes_home
+
+    runner, _adapter, _authority, source, sid, key, manager, rows, _calls = parked
+    manager.stop_waiting()
+    wake = runner._synthetic_prompt_event(
+        source, manager.next_continuation_prompt(), reply_expected=False,
+        goal_continuation=True, goal_session_id=sid, goal_state=manager.state,
+    )
+    assert flush_pending_to_file({key: wake}, reason="shutdown") == 1
+    spool_dir = Path(get_hermes_home()) / "pending_messages"
+    real_unlink = Path.unlink
+
+    def stuck_unlink(self, *args, **kwargs):
+        if self.parent == spool_dir:
+            raise PermissionError("spool is read-only")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", stuck_unlink)
+    recover_pending_shutdown_flush(runner, candidates=[])
+    await runner._goal_wakeup_fire_one(sid)
+    assert len(rows()) == 1
+
+    # Goal A is replaced by goal B, which has no wait of its own; A's retained spool is read again.
+    successor = goals.GoalManager(sid)
+    successor.set("a different goal")
+    successor.stop_waiting()
+    assert successor.state.created_at != manager.state.created_at
+    recover_pending_shutdown_flush(runner, candidates=[])
+    assert goals.load_goal(sid).waiting_since == 0, "the replaced goal's wake re-armed its successor"
+    await runner._goal_wakeup_fire_one(sid)
+    assert len(rows()) == 1
