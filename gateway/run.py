@@ -49,6 +49,7 @@ from agent.turn_context import compression_made_progress
 from agent.session_activity import ActivityProvenance, AwakeIdleMeter
 from hermes_cli.config import _is_ssh_remote_tilde_cwd, cfg_get, config_exists
 from gateway.run_common import _csv_or_list_to_set
+from gateway.housekeeping import HOUSEKEEPING_THREAD_NAME, run_chore as _housekeeping_chore
 from gateway.state_db_maintenance import (
     StateDbMaintenancePass as _StateDbMaintenancePass, housekeeping_state_db_maintenance as _housekeeping_state_db_maintenance)
 from gateway.turn_executor import _UnboundedThreadExecutor
@@ -4573,15 +4574,6 @@ def _run_planned_stop_watcher(
         stop_event.wait(poll_interval)
 
 
-def _housekeeping_chore(label: str, fn, *args, **kwargs) -> None:
-    """Run one housekeeping chore; failures log at debug (a persistent failure such as a broken
-    import after a partial update would otherwise warn every tick forever) and never stop the loop."""
-    try:
-        fn(*args, **kwargs)
-    except Exception as exc:
-        logger.debug("%s error: %s", label, exc)
-
-
 def _housekeeping_channel_directory(adapters, loop) -> None:
     from gateway.channel_directory import build_channel_directory
     if loop is not None:
@@ -5617,7 +5609,7 @@ def _start_gateway_start_cron_and_housekeeping(runner):
         target=_start_gateway_housekeeping, args=(cron_stop,),
         kwargs={"adapters": runner.adapters, "loop": asyncio.get_running_loop(),
                 "cron_provider": cron_provider, "runner": runner, "cron_thread": cron_thread},
-        daemon=True, name="gateway-housekeeping")
+        daemon=True, name=HOUSEKEEPING_THREAD_NAME)
     housekeeping_thread.start()
     return cron_stop, cron_provider, cron_thread, housekeeping_thread
 
