@@ -67,5 +67,8 @@ def queue_for_live_reconnect(
         note = f"queued {row_count} delivery {row_label} for {t.where} for redelivery once the live adapter reconnects"
     if media_files:
         note += f" ({len(media_files)} attachment(s) not queued)"
+    else:
+        # Every unsent byte is in the ledger, which redelivers it: a deferral, not a lost result.
+        t.job.setdefault("_delivery_deferred_targets", []).append(t.where)
     logger.warning("Job '%s': %s", t.job.get("id"), note)
     delivery_errors.append(note)

@@ -732,3 +732,94 @@ def test_delivered_and_failure_notice_sends_never_alert_the_owner(tmp_path, monk
 
     assert queue.get_status("exec-notice")["status"] == "failed"
     assert alerts == []
+
+
+def _capture_owner_alerts(monkeypatch):
+    alerts = []
+    monkeypatch.setattr("cron.owner_alerts.queue_owner_failure",
+                        lambda job, receipt, content, **kw: alerts.append((job["id"], receipt, content)))
+    return alerts
+
+
+def test_owner_alert_carries_the_redacted_error(tmp_path, monkeypatch):
+    import cron.delivery_queue as queue
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    alerts = _capture_owner_alerts(monkeypatch)
+    queue.enqueue("exec-r", {"id": "job-r"}, "result")
+    queue.drain(Mock(return_value="request failed: https://example.test/?token=TOKEN123"))
+
+    assert len(alerts) == 1
+    assert "TOKEN123" not in alerts[0][2] and "token=***" in alerts[0][2]
+
+
+@pytest.mark.parametrize("terminalize", ["recover_abandoned", "wait_timeout"])
+def test_an_unknown_result_send_alerts_the_owner_once(tmp_path, monkeypatch, terminalize):
+    """A gateway that died mid-send, or a worker wait that fenced the send, still tells the owner."""
+    import cron.delivery_queue as queue
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    alerts = _capture_owner_alerts(monkeypatch)
+    queue.enqueue("exec-u", {"id": "job-u", "name": "check-in"}, "result")
+    queue.enqueue("exec-un", {"id": "job-un"}, "failed", for_failure=True)
+    assert queue.claim_next() is not None and queue.claim_next() is not None
+    if terminalize == "recover_abandoned":
+        monkeypatch.setattr(queue, "_PROCESS_ID", "replacement-gateway")
+        monkeypatch.setattr(queue, "_owner_is_live", lambda _pid, _started: False)
+    else:
+        with queue._lock:
+            queue._ACTIVE_DELIVERIES.clear()
+        queue._terminalize_wait_timeout("exec-u")
+        queue._terminalize_wait_timeout("exec-un")
+
+    send = Mock()
+    assert queue.drain(send) == 0
+    queue.drain(send)
+    send.assert_not_called()
+    assert queue.get_status("exec-u")["status"] == "unknown"
+    assert [(j, r) for j, r, _ in alerts] == [("job-u", "delivery-failed:exec-u")]
+    assert "check-in" in alerts[0][2] and "may not have been delivered" in alerts[0][2]
+
+
+def test_a_result_held_for_reconnect_redelivery_does_not_alert(tmp_path, monkeypatch):
+    import cron.delivery_queue as queue
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    alerts = _capture_owner_alerts(monkeypatch)
+    queue.enqueue("exec-d", {"id": "job-d"}, "result")
+
+    def deferred(job, content, for_failure):
+        job["_delivery_deferred_only"] = True
+        return "queued text for telegram:-100:42 for redelivery once the live adapter reconnects"
+
+    queue.drain(deferred)
+    assert queue.get_status("exec-d")["status"] == "failed"
+    assert alerts == []
+
+
+def test_an_owner_alert_that_fails_to_queue_is_retried_without_resending(tmp_path, monkeypatch):
+    import cron.delivery_queue as queue
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    monkeypatch.setattr(queue, "MAX_TERMINAL_DELIVERIES", 0)
+    attempts = []
+
+    def flaky(job, receipt, content, **kw):
+        attempts.append(receipt)
+        if len(attempts) == 1:
+            raise OSError("outbox locked")
+
+    monkeypatch.setattr("cron.owner_alerts.queue_owner_failure", flaky)
+    queue.enqueue("exec-f", {"id": "job-f"}, "result")
+    send = Mock(return_value="telegram: chat not found")
+    queue.drain(send)
+    assert attempts == ["delivery-failed:exec-f"]
+    # Retention cannot drop the row or its job while the notice is still owed.
+    assert queue.get_status("exec-f")["status"] == "failed"
+
+    queue.drain(send)
+    queue.drain(send)
+    assert send.call_count == 1
+    assert attempts == ["delivery-failed:exec-f"] * 2
+    with queue._transaction() as conn:  # retention resumes once the notice is queued
+        assert conn.execute("SELECT COUNT(*) FROM deliveries").fetchone()[0] == 0

@@ -42,8 +42,11 @@ Hardening invariants — each guards a real failure; don't weaken without answer
   fire. `cron.catch_up_missed: false` records past-grace misses and queues a durable owner notice
   (`cron/owner_alerts.py`); a job whose failure lane is `local` records a `detected` incident instead.
   An alert outbox storage failure is logged and does not block the next slot (#107485).
-  A result send the queue terminalizes `failed`/`unknown` also queues a once-per-execution owner notice
-  (`queue_delivery_failure`); a failure-notice send never does, so a broken failure lane cannot loop.
+  A result send the queue terminalizes `failed`/`unknown` (including a gateway death or wait-timeout
+  fence) owes a once-per-execution owner notice (`queue_delivery_failure`). The `owner_alert_pending`
+  flag commits with the terminal transition and holds the row out of retention until the notice is
+  queued, so a crash in between cannot lose it. A send whose only errors are reconnect-ledger
+  deferrals owes none. A failure-notice send never does, so a broken failure lane cannot loop.
 - Per-home tick lock `<home>/cron/.tick.lock` prevents duplicate ticks across processes for
   that profile's store; never a `~/.hermes/...` literal.
 - **Headless ticks refuse, never spawn.** `hermes cron tick` (system crontab / external scheduler)

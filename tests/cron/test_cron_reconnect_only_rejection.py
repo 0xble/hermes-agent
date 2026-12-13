@@ -59,6 +59,7 @@ def _deliver_through_router(monkeypatch, loop, *, live_error: str):
     assert not sd._deliver_via_live_adapter(
         t, "the report", [], target_errors=target_errors, delivery_errors=delivery_errors, unverified_targets=[])
     sd._deliver_standalone(t, "the report", [], target_errors, delivery_errors)
+    _deliver_through_router.last_job = t.job
     return standalone_calls, delivery_errors
 
 
@@ -66,6 +67,8 @@ def test_reconnect_only_rejection_survives_a_failed_standalone_for_the_sweep(mon
     standalone_calls, errors = _deliver_through_router(monkeypatch, gateway_loop, live_error="send_path_degraded")
     assert standalone_calls == ["the report"]  # standalone still gets its chance first
     assert any("queued 1 delivery row for telegram:-100:42" in e for e in errors)
+    # A deferral the ledger will redeliver, so the cron queue does not tell the owner it failed.
+    assert _deliver_through_router.last_job["_delivery_deferred_targets"] == ["telegram:-100:42"]
     claimed = dl.sweep_failed_for_runtime("telegram", profile="satellite")
     assert [(row["chat_id"], row["thread_id"], row["content"]) for row in claimed] == [("-100", "42", "the report")]
 
@@ -239,3 +242,4 @@ def test_other_live_failures_still_fall_to_standalone_and_queue_nothing(monkeypa
     assert standalone_calls == ["the report"]
     assert any("BotFather" in e for e in errors) and not any("queued" in e for e in errors)
     assert dl.sweep_failed_for_runtime("telegram", profile="satellite") == []
+    assert "_delivery_deferred_targets" not in _deliver_through_router.last_job

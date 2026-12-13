@@ -1707,6 +1707,8 @@ def _deliver_result(
     job.pop("_bot_chat_delivery_receipts", None)
     job.pop("_notification_all_targets_suppressed", None)
     job.pop("_formatting_degraded_targets", None)
+    job.pop("_delivery_deferred_targets", None)
+    job.pop("_delivery_deferred_only", None)
     targets = _resolve_delivery_targets(job, for_failure=for_failure)
     if not targets:
         from cron.scheduler_delivery_origin import unresolved_delivery_outcome
@@ -1812,6 +1814,7 @@ def _deliver_result(
         return msg
 
     delivery_errors = []
+    lost_targets = 0  # targets whose error is not a reconnect-ledger deferral
     reached = 0  # targets that received the text (bot chat / room / local count when error-free)
     suppressed_targets = 0  # local: `job` is snapshotted into durable deferred records mid-loop
     for target in targets:
@@ -1834,11 +1837,13 @@ def _deliver_result(
             # claimed one adds no error); anything else reached nobody.
             reached += len(delivery_errors) == errors_before or bool(
                 receipt and receipt["status"] in ("queued", "claimed", "ambiguous"))
+            lost_targets += len(delivery_errors) != errors_before
             continue
         if target["platform"] == ROOM_PLATFORM:
             room_error = deliver_to_room(job, content, target["chat_id"], for_failure=for_failure)
             delivery_errors.extend([room_error] if room_error else [])
             reached += not room_error
+            lost_targets += bool(room_error)
             continue
         if target["platform"] == "local":
             from gateway.session_cron import deliver_to_local_chat
@@ -1848,13 +1853,16 @@ def _deliver_result(
             if local_error:
                 delivery_errors.append(local_error)
             reached += not local_error
+            lost_targets += bool(local_error)
             continue
 
+        errors_before = len(delivery_errors)
         t = _prepare_target_delivery(
             job, target, adapters=adapters, loop=loop, config=config,
             notify_delivery=notify_delivery,
             mirror_enabled=mirror_enabled, mirror_text=mirror_text, delivery_errors=delivery_errors)
         if t is None:
+            lost_targets += len(delivery_errors) != errors_before
             continue
         t.force_document = "[[as_document]]" in content  # the job output, never the wrapped job name
         target_errors: list = []
@@ -1873,6 +1881,8 @@ def _deliver_result(
                 t, remaining_content, media_files, target_errors, delivery_errors,
                 copy_blocks=remaining_blocks))
         reached += bool(delivered)
+        lost_targets += (len(delivery_errors) != errors_before
+                         and t.where not in job.get("_delivery_deferred_targets", ()))
 
     # Filter-time drops apply to every target; report them once. A run whose every target was
     # suppressed sent nothing, so there is no drop to report.
@@ -1880,6 +1890,9 @@ def _deliver_result(
         job["_notification_all_targets_suppressed"] = True
     else:
         delivery_errors.extend(policy_drop_errors)
+        lost_targets += bool(policy_drop_errors)
+    # Every error is a result the reconnect ledger holds for redelivery: the owner hears nothing yet.
+    job["_delivery_deferred_only"] = bool(delivery_errors) and not lost_targets
     job["_delivery_reached_none"] = bool(delivery_errors) and not reached
     _record_delivery_verification(job, unverified_targets)
     return "; ".join(delivery_errors) if delivery_errors else None
