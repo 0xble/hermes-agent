@@ -1463,15 +1463,6 @@ def clear_goal_wait_if_since(session_id: str, waiting_since: float) -> tuple[boo
         return False, None
 
 
-def clear_goal(session_id: str) -> None:
-    """Mark a goal cleared in the DB (preserved for audit, status=cleared)."""
-    state = load_goal(session_id)
-    if state is None:
-        return
-    state.status = "cleared"
-    save_goal(session_id, state)
-
-
 def migrate_goal_to_session(old_session_id: str, new_session_id: str, *, reason: str = "") -> bool:
     """Carry a persistent /goal from a parent session to its continuation. Best-effort, never raises
     (a failure here must not block compression). Returns True when a goal was migrated.
@@ -1480,25 +1471,31 @@ def migrate_goal_to_session(old_session_id: str, new_session_id: str, *, reason:
     ``goal:<session_id>`` lookup with no parent-lineage walk — so an active goal silently dies at the
     compaction boundary (#33618). Copy the goal onto the new session and archive the old row as ``cleared``
     so exactly one active goal row exists per logical conversation (avoids the "two active goals" hazard of
-    a pure copy).
+    a pure copy). Copy and archive commit in one writer transaction: a concurrent goal write (a continuation
+    handoff) lands wholly before the move, and travels with it, or wholly after, on the child.
     """
-    if not old_session_id or not new_session_id or old_session_id == new_session_id:
+    db = _get_session_db() if old_session_id and new_session_id and old_session_id != new_session_id else None
+    if db is None:
         return False
-    try:
-        state = load_goal(old_session_id)
-        if state is None or state.status == "cleared":
-            return False
+
+    def _txn(conn) -> bool:
+        state = load_goal(old_session_id, cursor=conn, db=db)
         # Don't clobber a goal already set on the child (e.g. a resumed lineage).
-        if load_goal(new_session_id) is not None:
+        if state is None or state.status == "cleared" or load_goal(new_session_id, cursor=conn, db=db) is not None:
             return False
-        save_goal(new_session_id, state)
-        # Archive the parent's row so it isn't double-counted as active.
-        clear_goal(old_session_id)
-        logger.debug("GoalManager: migrated goal %s -> %s (%s)", old_session_id, new_session_id, reason or "rotation")
+        save_goal(new_session_id, state, cursor=conn)
+        state.status = "cleared"  # archive the parent's row so it isn't double-counted as active
+        save_goal(old_session_id, state, cursor=conn)
         return True
+
+    try:
+        moved = db._execute_write(_txn)
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("GoalManager: goal migration failed: %s", exc)
         return False
+    if moved:
+        logger.debug("GoalManager: migrated goal %s -> %s (%s)", old_session_id, new_session_id, reason or "rotation")
+    return moved
 
 
 # ── Judge ─────────────────────────────────────────────────────────────
@@ -3910,7 +3907,6 @@ __all__ = [
     "GoalGate",
     "GoalManager",
     "GoalState",
-    "clear_goal",
     "draft_contract",
     "judge_goal",
     "load_goal",

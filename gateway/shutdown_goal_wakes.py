@@ -88,11 +88,30 @@ def _wake_identities(data):
     return data.get("goal_continuation_wakes") or [data["metadata"]]
 
 
-def _all_wakes_superseded(state, data):
+def _same_goal_row(sid, target, conn=None):
+    """Members stamped on any session of the head's compression chain own the same goal row.
+
+    Compression rebinds a slot's head while absorbed wakes keep their original session id; a
+    reset or fork child never qualifies because only compression edges are followed."""
+    from hermes_cli.session_controls import compression_successor
+
+    known = {sid: True, target: True}
+
+    def same(row_sid):
+        if not isinstance(row_sid, str) or not row_sid:
+            return False
+        if row_sid not in known:
+            known[row_sid] = compression_successor(row_sid, cursor=conn) == target
+        return known[row_sid]
+    return same
+
+
+def _all_wakes_superseded(state, data, same=None):
     sid = data["metadata"]["goal_continuation_session_id"]
+    same = same or _same_goal_row(sid, sid)
     identities = _wake_identities(data)
     return isinstance(identities, list) and all(
-        isinstance(row, dict) and row.get("goal_continuation_session_id") == sid
+        isinstance(row, dict) and same(row.get("goal_continuation_session_id"))
         and _goal_wake_superseded(state, row) for row in identities
     )
 
@@ -132,8 +151,9 @@ def _ensure_durable_owner(data, *, hand_off_slot_wake=False):
                 return False  # Ambiguous/forked lineage is not deletion authority.
         if state is not None and spool_id is not None and spool_id in state.handed_off_wakes:
             return True  # an earlier recovery already transferred this spool; its unlink failed
-        superseded = _all_wakes_superseded(state, data)
-        if not superseded and not (hand_off_slot_wake and _slot_wake_matches(state, data, sid)):
+        same = _same_goal_row(sid, target_key[len("goal:"):], conn)
+        superseded = _all_wakes_superseded(state, data, same)
+        if not superseded and not (hand_off_slot_wake and _slot_wake_matches(state, data, same)):
             return False
         if state is None or state.status != "active" or (superseded and not _current_instance_wake(state, data)):
             return True  # a replaced or ended goal's wake retires; the current goal owns its own wakes
@@ -167,7 +187,7 @@ def _ensure_durable_owner(data, *, hand_off_slot_wake=False):
         return False
 
 
-def _slot_wake_matches(state, data, sid):
+def _slot_wake_matches(state, data, same):
     """The still-current wake can transfer ownership only to its exact goal instance.
 
     A proven same-session merge may also carry superseded wakes (a replaced goal's, an older
@@ -175,7 +195,7 @@ def _slot_wake_matches(state, data, sid):
     identities = _wake_identities(data)
     return (data.get("goal_continuation_only") is True and state is not None
             and isinstance(identities, list) and identities and all(
-                isinstance(row, dict) and row.get("goal_continuation_session_id") == sid
+                isinstance(row, dict) and same(row.get("goal_continuation_session_id"))
                 and (row.get("goal_continuation_instance") == state.created_at
                      or _goal_wake_superseded(state, row)) for row in identities)
             and _current_instance_wake(state, data))
@@ -202,7 +222,7 @@ def _spool_identity(data):
 
 
 def _retry_count(state, data):
-    """The spent retry budget of the surviving current-instance wake(s), not the slot head's."""
+    """The spent retry budget of the surviving wake(s), not the slot head's or a superseded member's."""
     def spent(row):
         count = row.get("gateway_internal_retry_count", 0) if isinstance(row, dict) else 0
         return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0
@@ -211,7 +231,8 @@ def _retry_count(state, data):
             isinstance(row, dict) and "gateway_internal_retry_count" in row for row in identities):
         return spent(data.get("metadata") or {})  # spooled before members carried their budget
     return max((spent(row) for row in identities if isinstance(row, dict)
-                and row.get("goal_continuation_instance") == state.created_at), default=0)
+                and row.get("goal_continuation_instance") == state.created_at
+                and not _goal_wake_superseded(state, row)), default=0)
 
 
 def _legacy_prompt_matches(data: dict, state) -> bool:

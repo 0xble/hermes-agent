@@ -496,3 +496,96 @@ async def test_merged_slot_keeps_the_current_wakes_spent_retry(parked):
     state = goals.load_goal(sid)
     assert state.waiting_since > 0
     assert state.waiting_retry_count == 1, "merged slot head reset the current wake's spent retry"
+
+
+@pytest.mark.asyncio
+async def test_handoff_racing_an_in_progress_migration_lands_on_the_child(parked, monkeypatch):
+    """A refusal handoff between the child copy and the parent archive must not strand the goal."""
+    import threading
+
+    _runner, _adapter, authority, _source, sid, _key, manager, _rows, _calls = parked
+    manager.stop_waiting()
+    child = sid + "-child"
+    authority.db.publish_compression_child(
+        parent_session_id=sid, child_session_id=child, source="discord",
+        messages=[{"role": "user", "content": "summary"}], require_compression_lease=False)
+    real_save, handoffs = goals.save_goal, []
+
+    def save_then_hand_off(session_id, state, **kwargs):
+        real_save(session_id, state, **kwargs)
+        if session_id == child and not handoffs:
+            worker = threading.Thread(target=lambda: handoffs.append(_hand_off(manager, authority)))
+            handoffs.append(worker)
+            worker.start()
+            worker.join(timeout=2)  # unserialized: lands before the parent archive
+
+    monkeypatch.setattr(goals, "save_goal", save_then_hand_off)
+    await asyncio.to_thread(goals.migrate_goal_to_session, sid, child)
+    handoffs[0].join(timeout=20)
+    assert handoffs[1:] == [True]
+    assert goals.load_goal(sid).status == "cleared"
+    assert goals.load_goal(child).waiting_since > 0, "handoff wrote the parent row the migration then archived"
+
+
+@pytest.mark.asyncio
+async def test_merged_slot_across_a_compression_boundary_gets_one_durable_turn(parked):
+    from pathlib import Path
+    from gateway.run_pending_recovery import recover_pending_shutdown_flush
+    from gateway.shutdown_flush import flush_pending_to_file
+    from hermes_constants import get_hermes_home
+
+    runner, _adapter, authority, source, sid, key, manager, rows, _calls = parked
+    manager.stop_waiting()
+    parent_wake = runner._synthetic_prompt_event(
+        source, manager.next_continuation_prompt(), reply_expected=False,
+        goal_continuation=True, goal_session_id=sid, goal_state=manager.state,
+    )
+    child = sid + "-child"
+    authority.db.publish_compression_child(
+        parent_session_id=sid, child_session_id=child, source="discord",
+        messages=[{"role": "user", "content": "summary"}], require_compression_lease=False)
+    assert goals.migrate_goal_to_session(sid, child)
+    runner.session_store.advance_compression_session(key, sid, child)
+    moved = goals.GoalManager(child)
+    child_wake = runner._synthetic_prompt_event(
+        source, moved.next_continuation_prompt(), reply_expected=False,
+        goal_continuation=True, goal_session_id=child, goal_state=moved.state,
+    )
+    child_wake._hermes_absorbed_events = [parent_wake]  # same goal, stamped across the rotation
+    assert flush_pending_to_file({key: child_wake}, reason="shutdown") == 1
+
+    recover_pending_shutdown_flush(runner, candidates=[])
+    assert not list((Path(get_hermes_home()) / "pending_messages").glob("*.json"))
+    assert goals.load_goal(child).waiting_since > 0, "parent/child merged slot retained with no owner"
+    await runner._goal_wakeup_fire_one(child)
+    await runner._goal_wakeup_fire_one(child)
+    assert len(rows()) == 1
+
+
+@pytest.mark.asyncio
+async def test_superseded_member_does_not_spend_the_surviving_wakes_retry(parked):
+    import time
+    from gateway.run_pending_recovery import recover_pending_shutdown_flush
+    from gateway.shutdown_flush import flush_pending_to_file
+
+    runner, _adapter, _authority, source, sid, key, manager, _rows, _calls = parked
+    manager.stop_waiting()
+    older = runner._synthetic_prompt_event(
+        source, manager.next_continuation_prompt(), reply_expected=False,
+        goal_continuation=True, goal_session_id=sid, goal_state=manager.state,
+    )
+    older.metadata["gateway_internal_retry_count"] = 1
+    older.metadata["goal_continuation_created_at"] = time.time() - 10
+    manager.state.last_turn_at = time.time() - 5  # a later evaluation superseded the older retry
+    manager._save()
+    newer = runner._synthetic_prompt_event(
+        source, manager.next_continuation_prompt(), reply_expected=False,
+        goal_continuation=True, goal_session_id=sid, goal_state=manager.state,
+    )
+    newer._hermes_absorbed_events = [older]
+    assert flush_pending_to_file({key: newer}, reason="shutdown") == 1
+
+    recover_pending_shutdown_flush(runner, candidates=[])
+    state = goals.load_goal(sid)
+    assert state.waiting_since > 0
+    assert state.waiting_retry_count == 0, "a superseded member's spent retry cost the newer wake its retry"
