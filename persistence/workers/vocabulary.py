@@ -12,12 +12,17 @@ __all__ = [
     "CONTEXT_ROUTE_MODEL_CONFIG_KEY",
     "FALLBACK_PROBE_AT_MODEL_CONFIG_KEY",
     "HANDOFF_MESSAGE_FIELDS",
+    "HANDOFF_PROJECTED_FIELDS",
+    "MAX_HANDOFF_ROWS",
+    "MAX_STAGED_BYTES",
+    "MAX_STAGED_CHUNKS",
     "PROACTIVE_PRUNE_COLD_CREDIT_MODEL_CONFIG_KEY",
     "PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY",
     "REASONING_REJECTED_CARRIERS_MODEL_CONFIG_KEY",
     "RECEIPT_PAYLOAD_MAX_BYTES",
     "ROW_ANNOTATION_KEYS",
     "SIDECAR_KEYS",
+    "STAGEABLE_FIELDS",
     "TRANSCRIPT_BATCH_MAX",
     "USAGE_ANCHOR_MODEL_CONFIG_KEY",
     "WORKER_CONSTRUCTOR_CONFIG_KEYS",
@@ -28,6 +33,14 @@ __all__ = [
 
 #: A delegated child's execution id is its parent's id, this separator and a random suffix, so every descendant of an execution shares one id prefix.
 CHILD_SEPARATOR = "/child:"
+
+# Oversized compaction receipts stage lists before one atomic publish. Both sides
+# enforce the same limits before the owner assembles rows inside its transaction.
+MAX_HANDOFF_ROWS = 1000
+STAGEABLE_FIELDS = ("messages", "held_messages", "held_for_cas", "carried_messages", "unresolved_held")
+HANDOFF_PROJECTED_FIELDS = ("messages", "held_messages")
+MAX_STAGED_BYTES = 32 * 1024 * 1024
+MAX_STAGED_CHUNKS = 128
 
 #: The persistence-only keys every persisted message dict may carry (agent/message_metadata.py:42-52): row identity, repair bookkeeping and the alternation repair's row counts.
 _PERSISTENCE_ONLY_FIELDS = frozenset({

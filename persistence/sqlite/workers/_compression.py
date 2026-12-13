@@ -12,10 +12,15 @@ from contextlib import AbstractContextManager, nullcontext
 from functools import partial
 import math
 import time
+from urllib.parse import quote
 
 from persistence.authority.vocabulary import admission_fingerprint
 from persistence.core.errors import AuthorityRefusal, CooldownRestoreRefused
-from persistence.workers.vocabulary import HANDOFF_MESSAGE_FIELDS, SIDECAR_KEYS, row_annotations
+from persistence.workers import vocabulary
+from persistence.workers.vocabulary import (
+    HANDOFF_MESSAGE_FIELDS, HANDOFF_PROJECTED_FIELDS, MAX_HANDOFF_ROWS, SIDECAR_KEYS, STAGEABLE_FIELDS,
+    row_annotations,
+)
 from session_rules.automation import GoalState, HeartbeatState, LoopState
 
 from ..authority._runtime import _text, _worker_assignment
@@ -250,8 +255,9 @@ def worker_watermark(holder, conn, sid, payload):
                                   (sid,)).fetchone()[0]}
 
 
+
 def _handoff_messages(conn, sid, messages):
-    if not isinstance(messages, list) or len(messages) > 1000:
+    if not isinstance(messages, list) or len(messages) > MAX_HANDOFF_ROWS:
         raise AuthorityRefusal('invalid_params')
     for msg in messages:
         if not isinstance(msg, dict) or set(msg) - HANDOFF_MESSAGE_FIELDS or msg.get('role') not in ('user', 'assistant', 'system', 'tool'):
@@ -268,7 +274,124 @@ def _watermarks(payload):
             raise AuthorityRefusal('invalid_params')
 
 
+STAGE_PREFIX = 'worker.stage.v1.'
+_STAGE_TOKEN_CHARS = frozenset('0123456789abcdef')
+STAGE_OPERATIONS = ('compression.archive', 'compression.publish')
+
+
+def _stage_base(conn, sid, token):
+    row = conn.execute("SELECT execution_id FROM worker_executions WHERE session_id=? "
+                       "AND status IN ('registered','running')", (sid,)).fetchone()
+    if row is None:
+        raise AuthorityRefusal('stale_generation')
+    return _stage_prefix(row['execution_id']) + token + '/'
+
+
+def _stage_prefix(execution_id):
+    # The id is percent-encoded so '/' only ever separates key parts: the range of 'run' can never
+    # reach the chunks of a distinct execution such as 'run/other'.
+    return STAGE_PREFIX + quote(execution_id, safe='') + '/'
+
+
+def drop_staged(conn, execution_id):
+    """Chunks a compaction staged but never consumed (it failed or the worker died) end with the execution."""
+    prefix = _stage_prefix(execution_id)
+    # A key-range scan, so the primary-key index serves it ('0' is the character after '/').
+    conn.execute('DELETE FROM state_meta WHERE key >= ? AND key < ?', (prefix, prefix[:-1] + '0'))
+
+
+def _stage_token(value):
+    if not isinstance(value, str) or len(value) != 32 or set(value) - _STAGE_TOKEN_CHARS:
+        raise AuthorityRefusal('invalid_params')
+    return value
+
+
+def _binding(operation, sid, owners):
+    return json.dumps([operation, sid, sorted(set(owners))])
+
+
+def worker_stage(holder, conn, sid, payload):
+    """Hold one chunk of a compaction's row list until the receipt that names it commits."""
+    _fields(payload, ('token', 'field', 'index', 'rows', 'owners', 'operation'))
+    token = _stage_token(payload['token'])
+    if payload['operation'] not in STAGE_OPERATIONS:
+        raise AuthorityRefusal('invalid_params')
+    if payload['field'] not in STAGEABLE_FIELDS or type(payload['index']) is not int or not 0 <= payload['index'] < 100000:
+        raise AuthorityRefusal('invalid_params')
+    if payload['field'] in HANDOFF_PROJECTED_FIELDS:
+        _handoff_messages(conn, sid, payload['rows'])
+    elif not isinstance(payload['rows'], list) or len(payload['rows']) > 1000 \
+            or any(not isinstance(m, dict) for m in payload['rows']):
+        # The same check worker_archive applies to these fields: they carry persistence markers
+        # (_db_persisted, _retired_row) outside the closed handoff projection.
+        raise AuthorityRefusal('invalid_params')
+    # The token is bound to the one receipt that may consume it: its operation, assigned session and
+    # owner set are fixed by the first chunk, and the consuming receipt must present the same binding.
+    # The assigned session is bound explicitly: after a rotation the token namespace follows the
+    # execution to the child, whose receipt may name the very same owner set through provenance.
+    if not isinstance(payload['owners'], list) or sid not in payload['owners']:
+        raise AuthorityRefusal('invalid_params')
+    binding = _binding(payload['operation'], sid, payload['owners'])
+    base = _stage_base(conn, sid, token)
+    held = conn.execute('SELECT value FROM state_meta WHERE key=?', (base + 'binding',)).fetchone()
+    if held is not None and held[0] != binding:
+        raise AuthorityRefusal('invalid_params')
+    conn.execute('INSERT OR REPLACE INTO state_meta(key,value) VALUES(?,?)', (base + 'binding', binding))
+    conn.execute('INSERT OR REPLACE INTO state_meta(key,value) VALUES(?,?)',
+                 (f"{base}{payload['field']}/{payload['index']}", json.dumps(payload['rows'], allow_nan=False)))
+    return {'value': None}
+
+
+def unstage(conn, sid, operation, payload):
+    """Rejoin staged chunks into *payload* and drop them, inside the consuming receipt's transaction.
+
+    The receipt must be the operation and owner set the chunks were staged for. Its owners are
+    privacy-resolved before this handler runs, so matching them re-checks every staged byte's owners.
+    """
+    from ..authority.runtime_privacy import worker_owners
+    payload = dict(payload)
+    staged = payload.pop('staged', None)
+    if staged is None:
+        return payload
+    if not isinstance(staged, dict) or set(staged) != {'token', 'fields'} or not isinstance(staged['fields'], dict):
+        raise AuthorityRefusal('invalid_params')
+    token = _stage_token(staged['token'])
+    base = _stage_base(conn, sid, token)
+    binding_key = base + 'binding'
+    bound = conn.execute('SELECT value FROM state_meta WHERE key=?', (binding_key,)).fetchone()
+    if bound is None or bound[0] != _binding(operation, sid, worker_owners(sid, operation, payload)):
+        raise AuthorityRefusal('invalid_params')
+    keys = {}
+    for field, count in staged['fields'].items():
+        # The staged field must travel empty, so a chunk is never merged with inline rows.
+        if field not in STAGEABLE_FIELDS or type(count) is not int or count < 1 or payload.get(field) != []:
+            raise AuthorityRefusal('invalid_params')
+        keys[field] = [f'{base}{field}/{index}' for index in range(min(count, vocabulary.MAX_STAGED_CHUNKS + 1))]
+    if sum(len(chunk_keys) for chunk_keys in keys.values()) > vocabulary.MAX_STAGED_CHUNKS:
+        raise AuthorityRefusal('invalid_params')
+    # Size every chunk without decoding it, so an over-budget reference is refused before it is materialized.
+    total = 0
+    for chunk_keys in keys.values():
+        for key in chunk_keys:
+            held = conn.execute('SELECT length(value) FROM state_meta WHERE key=?', (key,)).fetchone()
+            if held is None:
+                raise AuthorityRefusal('invalid_params')
+            total += held[0]
+            if total > vocabulary.MAX_STAGED_BYTES:
+                raise AuthorityRefusal('invalid_params')
+    for field, chunk_keys in keys.items():
+        rows = []
+        for key in chunk_keys:
+            rows.extend(json.loads(conn.execute('SELECT value FROM state_meta WHERE key=?', (key,)).fetchone()[0]))
+        payload[field] = rows
+    # The whole token namespace goes with the binding: a chunk the receipt did not name must not
+    # outlive the owners it was bound to and be consumed later under a different binding.
+    conn.execute('DELETE FROM state_meta WHERE key >= ? AND key < ?', (base, base[:-1] + '0'))
+    return payload
+
+
 def worker_archive(holder, conn, sid, payload):
+    payload = unstage(conn, sid, 'compression.archive', payload)
     _fields(payload, ('messages', 'model_config_patch', 'watermark', 'lock_holder', 'tail_count'),
             optional=('carried_messages', 'covered_ids', 'unresolved_held', 'held_messages', 'held_for_cas'))
     _handoff_messages(conn, sid, payload['messages'])
@@ -330,6 +453,7 @@ def _migrate_worker_automation(holder, conn, parent, child):
 
 
 def worker_publish(holder, conn, sid, payload):
+    payload = unstage(conn, sid, 'compression.publish', payload)
     _fields(payload, ('child_session_id', 'source', 'messages', 'model', 'model_config', 'system_prompt',
                       'cwd', 'profile_name', 'compression_lock_holder', 'require_compression_lease',
                       'require_lease_refresh', 'lease_ttl_seconds', 'watermark', 'watermark_ceiling'))
@@ -531,6 +655,7 @@ WORKER_COMPRESSION_HANDLERS = {
     'compression.reopen': worker_reopen,
     'compression.cleanup': worker_compression_cleanup,
     'compression.watermark': worker_watermark,
+    'compression.stage': worker_stage,
     'compression.archive': worker_archive,
     'compression.publish': worker_publish,
     'compression.context': worker_lineage_context,

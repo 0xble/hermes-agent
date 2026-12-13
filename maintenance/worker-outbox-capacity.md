@@ -158,3 +158,34 @@ streak with its own local deadline rather than changing summary backoff. Exact
 `optional archive` issue search found only unrelated workflow orchestration.
 The selected fix preserves upstream summary behavior and introduces no service,
 configuration, or public API.
+
+## Staged compaction handoffs
+
+The 4 MiB owner payload limit also applies to a mandatory compaction. A session of about
+1M tokens hands over about 5 MB of compacted rows in one `compression.archive` or
+`compression.publish` receipt. The worker refused it with `outbox_full` before sending,
+and the new session was left unindexed. Gzip does not help, because the limit is on the
+canonical payload, not the journal bytes.
+
+Above 2 MiB the row lists (`messages`, `held_messages`, `held_for_cas`, `carried_messages`,
+`unresolved_held`) travel as `compression.stage` receipts packed to about 1 MiB or 500 rows (rows are never split, so a row larger than that travels alone, bounded by the 4 MiB entry cap). The
+archive or publish receipt carries a `staged` reference and empty lists. The owner rejoins
+the chunks and deletes them inside that receipt's transaction, so the compaction stays one
+atomic write. Every chunk names the owners its consuming receipt will touch (a publish's child
+and `model_config` provenance), so a private owner is refused before any transcript byte is
+journaled or staged. The worker refuses a plan over 128 chunks or 32 MiB before sending the first chunk (`outbox_full`). The first chunk binds its token to the consuming operation, the assigned session and the owner set, which must include that session, and a receipt from a different operation, assigned session or owner set is `invalid_params`. The assigned session is bound explicitly because after a rotation the child inherits the execution's token namespace and may name the same owner set through provenance. A capacity refusal re-checks privacy under the store lock first, so a consumer that turned private is `privacy_denied` with nothing latched, and an earlier failure or unanswered receipt keeps precedence over `outbox_full`. A missing chunk or an over-budget reference is also `invalid_params`, checked by length before any chunk is decoded, and consumes nothing. Chunks
+are `state_meta` rows keyed by the percent-encoded execution id and are dropped when the execution ends. A single
+row over the limit is still refused with `outbox_full` before anything is published, and
+latches the store like any mandatory capacity rejection. Optional prunes (`best_effort`) are not staged, so they keep their
+keep-the-original refusal.
+
+Contract tests: `tests/persistence_sqlite/core/test_runtime_worker_compression_staging.py`. RED on the
+unchanged baseline: 4 of 5 failed. GREEN: 267 tests across the worker, privacy, compression
+and worker-capacity suites passed. Retire this section with the patch when the baseline
+chunks or references oversized compaction handoffs. Before rolling back, let in-flight
+compactions finish (or end their executions): the baseline has no `compression.stage` handler and
+cannot replay a pending stage or a staged publish. A stage row left behind is inert, holds a copy of
+the transcript in `state_meta`, and is removed only by the patched code when its execution ends.
+After a rollback, find leftovers read-only with
+`sqlite3 -readonly state.db "SELECT key, length(value) FROM state_meta WHERE key LIKE 'worker.stage.v1.%'"`
+and delete them once their execution is terminal.

@@ -732,6 +732,41 @@ def test_generated_launchd_gateway_acknowledges_only_its_release(tmp_path, monke
 
 
 @pytest.mark.platforms("macos")
+def test_descendant_exiting_mid_scan_does_not_abort_acknowledgement(tmp_path, monkeypatch):
+    """macOS psutil reports a descendant that exits mid-scan as ``SystemError`` from
+    ``proc_cmdline``. The scan skips it and still acknowledges the intended gateway after it,
+    instead of failing the activation of a release that came up healthy."""
+    import psutil
+    from hermes_cli import gateway as gateway_cli, gateway_launchd
+
+    home, _, plist, _, b, _, _, intended = _fixture(tmp_path, "promote")
+    assert releases.activate_release(home, b, plist_path=plist, plist_body=intended,
+                                     reload_callback=lambda: "deferred")["reload_pending"]
+    monkeypatch.setattr(gateway_cli, "get_hermes_home", lambda: home)
+    target = releases.read_pointer(home / "current")
+    definition = plistlib.loads(gateway_cli.generate_launchd_plist(release_target=target).encode())
+    shell, _ = json.JSONDecoder().raw_decode(definition["ProgramArguments"][-1].split("$.system(", 1)[1])
+    wrapper = shlex.split(shell.removeprefix("exec ").split(" >> ", 1)[0])
+    argv = wrapper[wrapper.index("--") + 1:]
+
+    def exited_mid_scan():
+        raise SystemError("<built-in function proc_cmdline> returned a result with an exception set")
+
+    interpreter = tmp_path / "interpreter"
+    monkeypatch.setattr(releases, "_interpreter_process_executable", lambda _: interpreter)
+    process = lambda pid, cmd: SimpleNamespace(
+        pid=pid, cmdline=cmd, exe=lambda: str(interpreter), cwd=lambda: str(target),
+        environ=dict, children=lambda **_: [])
+    supervisor = process(31415, lambda: definition["ProgramArguments"])
+    supervisor.children = lambda **_: [process(31416, exited_mid_scan), process(31417, lambda: argv)]
+    monkeypatch.setattr(gateway_launchd, "_launchctl_supervised_pid", lambda _, **kwargs: supervisor.pid)
+    monkeypatch.setattr(psutil, "Process", lambda _: supervisor)
+
+    assert releases.acknowledge_running_release(home)
+    assert not (home / "release-txn.json").exists()
+
+
+@pytest.mark.platforms("macos")
 def test_no_gateway_restart_pending_txn_has_no_launchctl_or_pointer_writes(tmp_path, monkeypatch):
     from hermes_cli import update_cmd
 

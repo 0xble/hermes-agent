@@ -16,7 +16,7 @@ _ASSIGNED_ONLY = frozenset({
     'session.row_role', 'transcript.append', 'transcript.append_one', 'execution.finish',
     'usage.main', 'usage.auxiliary', 'turn.acquire', 'turn.renew', 'turn.release', 'turn.expires',
     'compression.append', 'compression.reopen', 'compression.watermark', 'compression.archive',
-    'compression.lock.acquire', 'compression.lock.renew', 'compression.lock.release', 'compression.lock.holder',
+    'compression.prune.rewrite', 'compression.stage', 'compression.lock.acquire', 'compression.lock.renew', 'compression.lock.release', 'compression.lock.holder',
     'compression.cooldown.record', 'compression.cooldown.restore', 'compression.cooldown.clear',
     'compression.fallback', 'compression.ineffective', 'compression.recovery', 'child.reserve',
     'delegation.child', 'delegation.read', 'delegation.claim', 'delegation.unscheduled',
@@ -65,6 +65,12 @@ def worker_owners(session_id, operation, payload):
         _identity(payload.get('child_session_id'))
     if operation in {'session.create', 'compression.publish'} and payload.get('model_config') is not None:
         owners += _optional_owners(payload['model_config'], _PROVENANCE_FIELDS)
+    if operation == 'compression.stage':
+        # A staged chunk carries the owners of the receipt that will consume it.
+        named = payload.get('owners')
+        if not isinstance(named, list) or len(named) > 16:
+            _refuse('invalid_params')
+        owners += tuple(_identity(owner) for owner in named)
     if operation == 'delegation.complete':
         owners += _optional_owners(payload.get('event'), _ROUTE_FIELDS)
     return owners

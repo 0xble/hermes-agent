@@ -961,7 +961,8 @@ def _is_intended_gateway(process, root: Path, expected_python: Path) -> bool:
     """Does ``process`` run the gateway from ``root`` on its expected interpreter?
 
     A descendant that exits or is a zombie mid-scan is not the gateway; skip it
-    rather than abandoning the scan.
+    rather than abandoning the scan. On macOS psutil reports that exit race from
+    ``proc_cmdline`` as ``SystemError`` (KERN_PROCARGS2), not ``NoSuchProcess``.
     """
     import psutil
     from gateway.status import looks_like_gateway_command_line
@@ -976,7 +977,7 @@ def _is_intended_gateway(process, root: Path, expected_python: Path) -> bool:
         return (Path(process.exe()).resolve() == _interpreter_process_executable(expected_python) and
                 Path(process.cwd()).resolve() == root and
                 _runs_hermes_main(argv, root, pythonpath=process.environ().get("PYTHONPATH", "")))
-    except (psutil.NoSuchProcess, psutil.ZombieProcess):
+    except (psutil.NoSuchProcess, psutil.ZombieProcess, SystemError):
         return False
 
 
