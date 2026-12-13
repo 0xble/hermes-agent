@@ -61,7 +61,7 @@ def goal_wake_identities(event) -> list[dict]:
         for row in projections:
             identities.append({key: row.get(key) for key in (
                 "goal_continuation_session_id", "goal_continuation_instance",
-                "goal_continuation_created_at",
+                "goal_continuation_created_at", "gateway_internal_retry_count",
             )})
         pending.extend(getattr(item, "_hermes_absorbed_events", ()) or ())
     return identities
@@ -147,7 +147,7 @@ def _ensure_durable_owner(data, *, hand_off_slot_wake=False):
                                     else "Resume goal after shutdown slot flush")
             if not superseded:
                 # A flushed failed-turn retry already spent the one retry; keep that budget.
-                state.waiting_retry_count = _retry_count(data)
+                state.waiting_retry_count = _retry_count(state, data)
             # That evaluator stamped the automatic-chain floor for the successor it was
             # dispatching. The successor never ran, so the floor would hold this owner for a
             # whole min_continuation_gap_seconds after the restart instead of resuming now.
@@ -201,10 +201,17 @@ def _spool_identity(data):
     return None
 
 
-def _retry_count(data):
-    metadata = data.get("metadata") or {}
-    count = metadata.get("gateway_internal_retry_count", 0)
-    return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0
+def _retry_count(state, data):
+    """The spent retry budget of the surviving current-instance wake(s), not the slot head's."""
+    def spent(row):
+        count = row.get("gateway_internal_retry_count", 0) if isinstance(row, dict) else 0
+        return count if isinstance(count, int) and not isinstance(count, bool) and count > 0 else 0
+    identities = data.get("goal_continuation_wakes")
+    if not isinstance(identities, list) or not any(
+            isinstance(row, dict) and "gateway_internal_retry_count" in row for row in identities):
+        return spent(data.get("metadata") or {})  # spooled before members carried their budget
+    return max((spent(row) for row in identities if isinstance(row, dict)
+                and row.get("goal_continuation_instance") == state.created_at), default=0)
 
 
 def _legacy_prompt_matches(data: dict, state) -> bool:

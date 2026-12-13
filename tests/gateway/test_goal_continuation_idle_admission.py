@@ -438,3 +438,61 @@ async def test_human_turn_admitted_after_the_busy_probe_preempts_the_wake(parked
     await runner._goal_wakeup_fire_one(sid)
     assert [r["principal_id"] for r in rows()] == ["messaging:42"], "wake queued behind a live human turn"
     assert goals.load_goal(sid).waiting_since == waiting_since
+
+
+@pytest.mark.asyncio
+async def test_compression_during_refused_admission_hands_the_wake_to_the_child(parked, monkeypatch):
+    """Compression moves the goal row to its child mid-admission; the refusal hands off there."""
+    runner, _adapter, authority, source, sid, key, manager, rows, _calls = parked
+    manager.stop_waiting()
+    child = sid + "-child"
+
+    async def compress_then_refuse(*_args, **_kwargs):
+        def rotate():
+            authority.db.publish_compression_child(
+                parent_session_id=sid, child_session_id=child, source="discord",
+                messages=[{"role": "user", "content": "summary"}], require_compression_lease=False)
+            goals.migrate_goal_to_session(sid, child)
+            runner.session_store.advance_compression_session(key, sid, child)
+        await asyncio.to_thread(rotate)
+        raise RuntimeStoreError("queue_full")
+
+    with monkeypatch.context() as refusal:
+        refusal.setattr(authority, "admit_automation", compress_then_refuse)
+        await _run_hook(runner, source, key)
+    assert goals.load_goal(sid).status == "cleared"
+    assert goals.load_goal(child).waiting_since > 0, "rotated goal left with no wait and no admission"
+    await runner._goal_wakeup_fire_one(child)
+    await runner._goal_wakeup_fire_one(child)
+    admitted = rows()
+    assert len(admitted) == 1 and admitted[0]["target_session_id"] in {sid, child}, admitted
+    assert goals.load_goal(child).waiting_since == 0
+
+
+@pytest.mark.asyncio
+async def test_merged_slot_keeps_the_current_wakes_spent_retry(parked):
+    """A replaced goal's wake at the slot head must not reset the current wake's retry budget."""
+    from gateway.run_pending_recovery import recover_pending_shutdown_flush
+    from gateway.shutdown_flush import flush_pending_to_file
+
+    runner, _adapter, _authority, source, sid, key, manager, _rows, _calls = parked
+    manager.stop_waiting()
+    old = runner._synthetic_prompt_event(
+        source, manager.next_continuation_prompt(), reply_expected=False,
+        goal_continuation=True, goal_session_id=sid, goal_state=manager.state,
+    )
+    successor = goals.GoalManager(sid)
+    successor.set("a different goal")
+    successor.stop_waiting()
+    current = runner._synthetic_prompt_event(
+        source, successor.next_continuation_prompt(), reply_expected=False,
+        goal_continuation=True, goal_session_id=sid, goal_state=successor.state,
+    )
+    current.metadata["gateway_internal_retry_count"] = 1  # the current wake already spent its retry
+    old._hermes_absorbed_events = [current]  # the replaced goal's ordinary wake heads the slot
+    assert flush_pending_to_file({key: old}, reason="shutdown") == 1
+
+    recover_pending_shutdown_flush(runner, candidates=[])
+    state = goals.load_goal(sid)
+    assert state.waiting_since > 0
+    assert state.waiting_retry_count == 1, "merged slot head reset the current wake's spent retry"

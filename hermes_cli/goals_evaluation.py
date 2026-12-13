@@ -125,13 +125,26 @@ def hand_off_continuation_to_watcher(
     # replacement or a lifecycle change supersedes it; an authored edit (subgoal, revision) keeps
     # it, and the watcher's prompt is built from the current definition at admission.
     instance, evaluated_at = decided.created_at, decided.last_turn_at
-    key = _meta_key(manager.session_id)
+    sid = manager.session_id
+    own_key = _meta_key(sid)
 
     def transaction(conn):
+        from hermes_cli.session_controls import compression_successor
+
         if committed is not None and committed(conn):
             return None
+        key = own_key
         row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
         state = GoalState.from_json(row[0]) if row and row[0] else None
+        if state is None or state.status == "cleared":
+            # Compression may have rotated the session while admission was in flight: the goal
+            # row moved to the child unchanged. Follow compression edges only (never reset or
+            # fork) and fence the child's row exactly as the original.
+            successor = compression_successor(sid, cursor=conn)
+            if successor:
+                key = _meta_key(successor)
+                row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
+                state = GoalState.from_json(row[0]) if row and row[0] else None
         if (state is None or state.created_at != instance or state.last_turn_at != evaluated_at
                 or state.status != "active" or state.waiting_since or not is_current()):
             return None
