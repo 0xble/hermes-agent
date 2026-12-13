@@ -814,8 +814,12 @@ def test_an_owner_alert_that_fails_to_queue_is_retried_without_resending(tmp_pat
     send = Mock(return_value="telegram: chat not found")
     queue.drain(send)
     assert attempts == ["delivery-failed:exec-f"]
-    # Retention cannot drop the row or its job while the notice is still owed.
+    # Retention cannot drop the row or its job while the notice is still owed, but the result
+    # itself is scrubbed: the notice needs only the job metadata.
     assert queue.get_status("exec-f")["status"] == "failed"
+    with queue._transaction() as conn:
+        row = conn.execute("SELECT job_json, content FROM deliveries WHERE execution_id='exec-f'").fetchone()
+    assert row["content"] == "" and '"job-f"' in row["job_json"]
 
     queue.drain(send)
     queue.drain(send)

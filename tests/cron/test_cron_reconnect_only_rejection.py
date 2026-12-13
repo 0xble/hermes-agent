@@ -243,3 +243,62 @@ def test_other_live_failures_still_fall_to_standalone_and_queue_nothing(monkeypa
     assert any("BotFather" in e for e in errors) and not any("queued" in e for e in errors)
     assert dl.sweep_failed_for_runtime("telegram", profile="satellite") == []
     assert "_delivery_deferred_targets" not in _deliver_through_router.last_job
+
+
+def _degraded_target(monkeypatch, loop, job_id, *, runner=None):
+    adapter = type("Adapter", (), {"_owner_profile": "satellite", "gateway_runner": runner})()
+    fields = {name: None for name in sd._TargetDelivery.__dataclass_fields__}
+    fields.update(job={"id": job_id}, platform=Platform.TELEGRAM, platform_name="telegram", chat_id="-100",
+                  thread_id="42", transport=type("T", (), {"adapter": adapter, "is_relay": False})(),
+                  config=GatewayConfig(), loop=loop, target_adapters={}, mirror_text="", origin={},
+                  live_error="send_path_degraded")
+    return sd._TargetDelivery(**fields)
+
+
+@pytest.mark.parametrize("fail_on, expected", [
+    ("the report", ["the report", "[[copy]]\nfirst\n[[/copy]]", "[[copy]]\nsecond\n[[/copy]]"]),
+    ("first", ["[[copy]]\nfirst\n[[/copy]]", "[[copy]]\nsecond\n[[/copy]]"]),
+])
+def test_multipart_standalone_failure_queues_every_unsent_part(monkeypatch, gateway_loop, fail_on, expected):
+    """Text plus copy blocks: the text and the block that failed are queued, not just later blocks."""
+    t = _degraded_target(monkeypatch, gateway_loop, "job-multi")
+    sent = []
+
+    def standalone(_t, content, media, **kwargs):
+        if content == fail_on:
+            return None, "You must pass the token from BotFather"
+        sent.append(content)
+        return {"success": True}, None
+
+    monkeypatch.setattr(sd, "_standalone_send", standalone)
+    delivery_errors = []
+    assert not sd._deliver_standalone(t, "the report", [], [], delivery_errors, copy_blocks=["first", "second"])
+    claimed = dl.sweep_failed_for_runtime("telegram", profile="satellite")
+    assert sorted(row["content"] for row in claimed) == sorted(expected)
+    assert t.job["_delivery_deferred_targets"] == ["telegram:-100:42"]
+
+
+def test_unqueued_media_keeps_the_target_lost(monkeypatch, gateway_loop):
+    t = _degraded_target(monkeypatch, gateway_loop, "job-media")
+    monkeypatch.setattr(sd, "_standalone_send", lambda *a, **k: (None, "You must pass the token from BotFather"))
+    delivery_errors = []
+    sd._deliver_standalone(t, "the report", ["/tmp/chart.png"], [], delivery_errors)
+    assert any("attachment(s) not queued" in e for e in delivery_errors)
+    assert "_delivery_deferred_targets" not in t.job
+
+
+def test_rejected_wakeup_after_durable_admission_is_still_a_deferral(monkeypatch):
+    """A loop shutting down cannot turn a durably queued result into a reported loss."""
+    class ClosedLoop:
+        def call_soon_threadsafe(self, *_a):
+            raise RuntimeError("Event loop is closed")
+
+    runner = type("Runner", (), {"_schedule_flood_redelivery": lambda self, *a, **k: None})()
+    t = _degraded_target(monkeypatch, ClosedLoop(), "job-wake", runner=runner)
+    from cron.scheduler_delivery_reconnect import queue_for_live_reconnect
+
+    errors = []
+    queue_for_live_reconnect(t, "the report", [], errors)
+    assert [row["content"] for row in dl.sweep_failed_for_runtime("telegram", profile="satellite")] == ["the report"]
+    assert t.job["_delivery_deferred_targets"] == ["telegram:-100:42"]
+    assert any("queued 1 delivery row" in e for e in errors)

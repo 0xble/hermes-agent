@@ -40,11 +40,12 @@ MISSING_EXECUTION_GRACE = timedelta(hours=24)
 
 def _prune_terminal_unlocked(conn: sqlite3.Connection) -> None:
     """Redact terminal payloads and retain only bounded outcome metadata."""
+    # A pending owner notice needs only the job metadata, never the result itself.
     conn.execute(
-        """UPDATE deliveries SET job_json='{}', content=''
+        """UPDATE deliveries
+              SET job_json=CASE WHEN owner_alert_pending=0 THEN '{}' ELSE job_json END, content=''
            WHERE status IN ('delivered','failed','unknown','suppressed')
-             AND owner_alert_pending=0
-             AND (job_json != '{}' OR content != '')"""
+             AND ((job_json != '{}' AND owner_alert_pending=0) OR content != '')"""
     )
     keep = max(0, int(MAX_TERMINAL_DELIVERIES))
     terminal_count = int(

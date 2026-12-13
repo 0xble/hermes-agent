@@ -1517,11 +1517,19 @@ def _deliver_standalone(
             logger.warning("Job '%s': not queueing ambiguous standalone failure for %s", job["id"], t.where)
             return True
         # A definite pre-send failure may be safely handed back to the live reconnect ledger.
-        remaining_copy_blocks = (copy_blocks or [])[delivered_copy_count + (1 if err is not None and last_is_copy_block else 0):]
-        if (content and not delivered_text) or remaining_copy_blocks or (media_files and last_is_copy_block):
+        # Payloads go text, copy blocks, then media, and nothing after the failed one was sent. A
+        # definite failure sent nothing, so the failed payload is queued too. A timed-out one may
+        # still land, so it is never replayed. The ledger carries text only, so unsent media
+        # after a copy block is reported in the queue note, never queued.
+        in_flight = isinstance(err, _StandaloneTimeout)
+        text_failed = bool(content) and not delivered_text and not last_is_copy_block
+        unsent_text = content if content and not delivered_text and not (in_flight and text_failed) else ""
+        remaining_copy_blocks = (copy_blocks or [])[
+            delivered_copy_count + (1 if in_flight and last_is_copy_block else 0):]
+        if unsent_text or remaining_copy_blocks or (media_files and last_is_copy_block):
             _queue_for_live_reconnect(
-                t, "" if copy_blocks or delivered_text else content, media_files, delivery_errors,
-                copy_blocks=remaining_copy_blocks)
+                t, unsent_text, media_files, delivery_errors, copy_blocks=remaining_copy_blocks,
+                in_flight=in_flight)
         return False
     _mark_formatting_degraded(t)
     # Standalone senders report per-file attachment failures in ``warnings`` while returning
