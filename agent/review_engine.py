@@ -137,8 +137,7 @@ def build_review_task(snapshot: list[dict[str, str]], user_prompt: str = "", loa
 
 
 def _load_review_credentials_cfg() -> Optional[dict[str, Any]]:
-    """``auxiliary.review`` as a delegation-credentials dict, or None when unconfigured (provider auto/empty
-    and no model/base_url) so the reviewer inherits the parent's credentials."""
+    """Map an explicit auxiliary review route to delegation, or use normal delegation defaults."""
     try:
         from hermes_cli.config import load_config_readonly
         review = (load_config_readonly().get("auxiliary") or {}).get("review") or {}
@@ -147,11 +146,18 @@ def _load_review_credentials_cfg() -> Optional[dict[str, Any]]:
     if not isinstance(review, dict):
         return None
 
-    cfg = {k: str(review.get(k) or "").strip() for k in ("provider", "model", "base_url", "api_key", "api_mode")}
+    cfg: dict[str, Any] = {k: str(review.get(k) or "").strip() for k in ("provider", "model", "base_url", "api_key", "api_mode")}
     if cfg["provider"].lower() == "auto":
         cfg["provider"] = ""
+    # Delegation normalizes the child-owned chain. Keep [] distinct from inheritance.
+    if isinstance(review.get("fallback_chain"), list):
+        cfg["fallback_providers"] = review["fallback_chain"]
+    if "reasoning_effort" in review:
+        cfg["reasoning_effort"] = review["reasoning_effort"]
     if not (cfg["provider"] or cfg["model"] or cfg["base_url"]):
-        return None
+        if "fallback_providers" not in cfg and "reasoning_effort" not in cfg:
+            return None
+        cfg["api_key"] = cfg["api_mode"] = ""
     return cfg
 
 
