@@ -1193,6 +1193,18 @@ def _normalize_task_skills(skills: Optional[Iterable[str]]) -> Optional[list[str
     return cleaned
 
 
+def _check_create_policy(body: Optional[str], idempotency_key: Optional[str], board: Optional[str]) -> None:
+    """A refusal must propagate out of any enclosing graph or subscription transaction."""
+    from hermes_cli.lifecycle import invoke_hook
+
+    for decision in invoke_hook(
+        "kanban_task_pre_create", body=body, idempotency_key=idempotency_key,
+        board=board or get_current_board(),
+    ):
+        if isinstance(decision, dict) and decision.get("action") == "block":
+            raise ValueError(decision.get("message") or "Kanban creation refused by plugin")
+
+
 def create_task(
     conn: sqlite3.Connection, *, title: str, body: Optional[str] = None,
     assignee: Optional[str] = None, created_by: Optional[str] = None,
@@ -1271,6 +1283,7 @@ def create_task(
         if existing:
             return existing
 
+    _check_create_policy(body, idempotency_key, board)
     now = int(time.time())
 
     workspace_path = anchor_workspace_path(

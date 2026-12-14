@@ -62,7 +62,7 @@ _HOOK_CALL_IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
 }
 
 # Policy hooks: timeout / still-running must fail closed (block the tool).
-_HOOK_TIMEOUT_FAIL_CLOSED_HOOKS: set[str] = {"pre_tool_call"}
+_HOOK_TIMEOUT_FAIL_CLOSED_HOOKS: set[str] = {"pre_tool_call", "kanban_task_pre_create"}
 # Documented parent-thread serialization contract — never run on a timeout worker (hooks.md).
 _HOOK_CALLER_THREAD_HOOKS: set[str] = {"subagent_stop"}
 # Separate hung and live limits: the abandoned threshold must not throttle healthy parallel
@@ -527,7 +527,7 @@ class PluginDispatchMixin:
                             failed.append(cb)
                         if cb_fail_closed:  # policy hook: fail closed with a block directive
                             message = (_PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE
-                                       if ret.reason in {
+                                       if hook_name == "pre_tool_call" and ret.reason in {
                                            "callback_timeout", "callback_already_running"} else
                                        f"{hook_name} plugin callback refused: {ret.reason}. "
                                        "This tool call was not authorized.")
@@ -582,8 +582,10 @@ class PluginDispatchMixin:
         """
         callback_name = _callback_identity(cb)
         callback_key = (hook_name, id(cb))
-        gate_key = (*callback_key, _hook_call_identity(kwargs, hook_name))
         token = object()
+        # Independent inserts on different boards can overlap without a session or tool call ID.
+        identity = token if hook_name == "kanban_task_pre_create" else _hook_call_identity(kwargs, hook_name)
+        gate_key = (*callback_key, identity)
         with self._hook_timeout_lock:
             abandoned = self._hook_abandoned.get(callback_key)
             if abandoned and len(abandoned) >= _HOOK_ABANDONED_LIMIT:

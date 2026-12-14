@@ -18,7 +18,10 @@ same rule; the tool description must not contradict them.
   tool, which topics read as not meant for them.
 - Quick, disposable work whose result only matters to the conversation stays a delegate.
 - The `kanban_create` description also asks for `Done when:` and `Proof:` lines in the body, which
-  the card's claim requires.
+  the card's claim requires. The CLI and scripts bypass tool hooks, so `kanban_task_pre_create`
+  lets the bridge and projects plugins veto invalid bodies at both inserts, including triage
+  fan-out. Keep the policy in the plugins. Retire this extension when upstream provides an
+  equivalent pre-insert veto. Verify with `tests/hermes_cli/test_kanban_lifecycle_hooks.py`.
 - Children cannot create, edit or close Kanban cards or send a relay that needs a card ID, so the
   `delegate_task` description says the parent does those itself. A goal or context that tells a
   child to create a card (`kanban create`, `kanban_create`, "create a Kanban card") adds a

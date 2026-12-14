@@ -217,7 +217,7 @@ def _insert_decomposed_child(
     ``<repo>/.worktrees/<child-id>`` per child from the board anchor.
     """
     from hermes_cli.kanban_db import (
-        _new_task_id, _canonical_assignee, _append_event,
+        _new_task_id, _canonical_assignee, _append_event, _check_create_policy,
     )
     from hermes_cli.kanban_db_workspace import anchor_workspace_path
     from hermes_cli.config import load_config_readonly
@@ -243,13 +243,15 @@ def _insert_decomposed_child(
                                                   load_config_readonly() or {})
     new_id = _new_task_id()
     body = child.get("body")
+    body = body if isinstance(body, str) else None
+    _check_create_policy(body, None, None)
     conn.execute(
         "INSERT INTO tasks "
         "(id, title, body, assignee, status, workspace_kind, "
         " workspace_path, tenant, created_at, created_by, mapping) "
         "VALUES (?, ?, ?, ?, 'todo', ?, ?, ?, ?, ?, ?)",
         (
-            new_id, child["title"].strip(), body if isinstance(body, str) else None,
+            new_id, child["title"].strip(), body,
             _canonical_assignee(child.get("assignee")), child_ws_kind, child_ws_path,
             root_row["tenant"], now, (author or "decomposer"), child_mapping,
         ),

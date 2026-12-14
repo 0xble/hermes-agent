@@ -50,6 +50,42 @@ def captured_hooks(monkeypatch):
 
 
 
+def test_cli_create_refuses_missing_done_when(kanban_home, monkeypatch):
+    from hermes_cli import kanban
+
+    assert "kanban_task_pre_create" in VALID_HOOKS
+
+    def gate(body, idempotency_key, board):
+        if not (body or "").startswith("Done when:"):
+            return {"action": "block", "message": "Missing Done when:"}
+
+    monkeypatch.setitem(get_plugin_manager()._hooks, "kanban_task_pre_create", [gate])
+    assert "Missing Done when:" in kanban.run_slash("create incident --body 'Proof: receipt'")
+    with kbc.connect_closing() as conn:
+        assert conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == 0
+        tid = kb.create_task(conn, title="incident", body="Done when: fixed", idempotency_key="key")
+        assert kb.create_task(conn, title="retry", idempotency_key="key") == tid
+
+
+def test_pre_create_policy_failure_rolls_back_decomposition(kanban_home, monkeypatch):
+    from hermes_cli.kanban_db_graph import decompose_triage_task
+
+    def gate(body):
+        if not body:
+            raise RuntimeError("policy unavailable")
+
+    monkeypatch.setitem(get_plugin_manager()._hooks, "kanban_task_pre_create", [gate])
+    with kbc.connect_closing() as conn:
+        root = kb.create_task(conn, title="incident", body="root", triage=True)
+        with pytest.raises(ValueError, match="policy unavailable"):
+            decompose_triage_task(conn, root, root_assignee=None, children=[
+                {"title": "first", "body": "valid"}, {"title": "second"},
+            ])
+        assert conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == 1
+        task = kb.get_task(conn, root)
+        assert task is not None and task.status == "triage"
+
+
 def test_claim_fires_hook(kanban_home, captured_hooks):
     conn = kbc.connect()
     try:
