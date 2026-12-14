@@ -628,7 +628,10 @@ class SessionAuthority:
         if key is None:
             yield None
             return
-        arrived = self.route_epoch(key)
+        # A busy voice steer can fall back to this task after STT. Do not reset
+        # its Stop boundary when the admission task first gets the event loop.
+        voice = getattr(event, '_gateway_voice_fence', None)
+        arrived = voice[1] if voice and voice[0] == key else self.route_epoch(key)
 
         def fence(_conn=None):
             if self.route_epoch(key) != arrived:

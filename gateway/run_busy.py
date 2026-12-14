@@ -513,6 +513,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
             and not any(getattr(candidate, "_gateway_compression_deferred", False)
                         for candidate in (existing, event))
             and MessageType.PHOTO in merge_types
+            and not self._overflow_queue(session_key)
             and merge_types <= {MessageType.TEXT, MessageType.PHOTO}
             and not any(self._pending_event_audio_paths(item) for item in (existing, event))
         ):
@@ -1299,7 +1300,8 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         # Compression-held inputs wait silently, including arrivals admitted by
         # this busy path rather than cold ingress. Keep ordinary busy acks intact.
         if (_steer.demoted_for_compression
-                or await self._session_has_compression_in_flight(session_key)):
+                or await self._session_has_compression_in_flight(session_key)
+                or self._voice_cancelled(event)):
             return True
 
         # Disabled ack: still process input. Checked before debounce so an undelivered ack never

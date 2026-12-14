@@ -1274,7 +1274,7 @@ class GatewayInboundMixin(
             yield_machine_to_durable_input()
             return False
         await self._busy_interrupt_and_ack(event, _quick_key, adapter, state, running_agent, outcome)
-        return bool(outcome.steered or outcome.redirected)
+        return bool(outcome.steered or outcome.redirected or self._voice_cancelled(event))
 
     async def _hm_handle_running_session_message(
         self, event: MessageEvent, source: SessionSource, _quick_key: str
@@ -2159,7 +2159,7 @@ class GatewayInboundMixin(
                      or await self._hm_busy_preempt(event, source, _quick_key)):
             return True, None
         _consumed, _consumer_reply = await self._hm_post_admission_consume(event, source, _quick_key)
-        if _consumed:
+        if _consumed or self._voice_cancelled(event):
             return True, _consumer_reply
         if getattr(event, "_fifo_only", False) and event._stop_epoch != self._route_stop_epoch(_quick_key):
             return True, None  # a /stop or /new came after its command, as it clears the slot
@@ -2169,6 +2169,8 @@ class GatewayInboundMixin(
             # The FIFO turn restores a fresh event: it reuses the transcript and echo paid above.
             from gateway.run_inbound_transcription import hand_prepared_voice_to_turn
             await asyncio.to_thread(hand_prepared_voice_to_turn, event)
+            if self._voice_cancelled(event):
+                return True, None
         note_busy_admitting(event)
         notice = pending_setup_busy_notice(self, _quick_key, source) if busy else None
         if notice is not None:  # sent now: the admission below waits until this follow-up has run

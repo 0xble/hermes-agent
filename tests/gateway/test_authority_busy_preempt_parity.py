@@ -881,6 +881,107 @@ async def test_classic_queue_text_waits_behind_machine_media(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('full', [True, False])
+async def test_photo_burst_ends_at_queued_voice(tmp_path, monkeypatch, full):
+    from gateway.session_ingress import QUEUE_FULL_REPLY
+    runner, authority, source, agent, sent, turn = await _setup(tmp_path, monkeypatch, 'queue')
+    _goal_turn(runner, source, turn, agent)
+    agent._executing_tools = True
+    key = runner._session_key_for_source(source)
+    photo = MessageEvent(text='photo', source=source, message_type=MessageType.PHOTO,
+                         media_urls=['a.jpg'], media_types=['image/jpeg'])
+    voice = MessageEvent(text='', source=source, message_type=MessageType.VOICE,
+                         media_urls=['b.ogg'], media_types=['audio/ogg'])
+    text = MessageEvent(text='after voice', source=source, reply_expected=True)
+    tasks = []
+    monkeypatch.setattr(runner, '_retain_background_task', tasks.append)
+    monkeypatch.setattr(runner, '_prefetch_queued_voice_transcript', lambda *args: None)
+    monkeypatch.setattr(runner, '_BUSY_QUEUE_MAX_PENDING', 2 if full else 3)
+    try:
+        for event in (photo, voice, text):
+            assert await runner._handle_active_session_busy_message(event, key)
+        assert photo.text == 'photo'
+        assert runner._overflow_queue(key) == ([voice] if full else [voice, text])
+        assert sent == ([QUEUE_FULL_REPLY] if full else [])
+    finally:
+        agent._executing_tools = False
+        await asyncio.gather(*tasks)
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stop', ['compression', 'consume', 'handoff', 'ack', 'none'])
+async def test_partial_voice_stop_before_fifo(tmp_path, monkeypatch, stop):
+    runner, authority, source, agent, sent, _ = await _setup(tmp_path, monkeypatch, 'steer')
+    key = runner._session_key_for_source(source)
+    event = MessageEvent(text='caption', message_type=MessageType.VOICE, source=source,
+                         media_urls=['a.ogg', 'b.ogg'], media_types=['audio/ogg'] * 2, reply_expected=True)
+    admitted = []
+
+    async def partial(*args, **kwargs):
+        event.__dict__.update(_gateway_pending_stt_clips={'a.ogg': ('speech', '')})
+        return 'speech', ['speech']
+
+    async def compression(*args):
+        if stop == 'compression':
+            authority.fence_route(key)
+        return False
+
+    async def ack(*args):
+        sent.append('ack')
+        if stop == 'ack':
+            authority.fence_route(key)
+
+    async def consume(*args):
+        if stop == 'consume':
+            authority.fence_route(key)
+        return False, None
+
+    def handoff(*args):
+        if stop == 'handoff':
+            authority.fence_route(key)
+
+    async def admit(owner, message):
+        admitted.append(message)
+
+    monkeypatch.setattr(runner, '_transcribe_and_echo_pending_voice', partial)
+    monkeypatch.setattr(runner, '_session_has_compression_in_flight', compression)
+    monkeypatch.setattr(runner, '_send_busy_ack_reply', ack)
+    monkeypatch.setattr(runner, '_hm_post_admission_consume', consume)
+    monkeypatch.setattr('gateway.run_inbound_transcription.hand_prepared_voice_to_turn', handoff)
+    monkeypatch.setattr('gateway.session_ingress.admit_message', admit)
+    try:
+        assert await runner._hm_admit_to_fifo(authority, event, source, key, True) == (True, None)
+        assert admitted == ([event] if stop == 'none' else [])
+        assert sent == ([] if stop == 'compression' else ['ack'])
+        assert not agent.steers and not agent.interrupts
+    finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+async def test_stop_before_native_admission_task_starts(tmp_path, monkeypatch):
+    from gateway.session_ingress import admit_message
+    runner, authority, source, _, sent, _ = await _setup(tmp_path, monkeypatch, 'steer')
+    key = runner._session_key_for_source(source)
+    event = MessageEvent(text='voice', source=source, message_type=MessageType.VOICE)
+    runner._capture_voice_fence(event, runner._delivery_adapter_for(source))
+    entered = []
+
+    async def capture(*args):
+        entered.append(event)
+        raise AssertionError('cancelled recording reached native capture')
+
+    monkeypatch.setattr(authority, '_admit_native', capture)
+    try:
+        asyncio.get_running_loop().call_soon(authority.fence_route, key)
+        assert await admit_message(authority, event) is None
+        assert not entered and not sent
+    finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('reverse', [True, False])
 @pytest.mark.parametrize('full', [True, False])
 async def test_voice_never_joins_photo_burst(tmp_path, monkeypatch, reverse, full):
