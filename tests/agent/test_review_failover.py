@@ -134,7 +134,7 @@ def test_routed_background_fork_shares_named_primary_cooldown(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("failure", ["overload", "content_filter", "after_tool", "explicit_budget", "filter_usage",
-                                     "filter_explicit", "filter_stream"])
+                                     "filter_explicit", "filter_stream", "length_usage", "length_explicit"])
 def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path, monkeypatch, failure):
     from types import SimpleNamespace
 
@@ -142,7 +142,7 @@ def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path,
         status_code = 503
 
     cfg = {"fallback_chain": [SPARE]}
-    if failure in ("explicit_budget", "filter_explicit"):
+    if failure in ("explicit_budget", "filter_explicit", "length_explicit"):
         cfg["max_input_tokens"] = 50000
     _offline_home(tmp_path, monkeypatch, {"auxiliary": {"background_review": cfg}})
     history = [{"role": role, "content": f"turn-{i}:" + " original" * 500}
@@ -160,6 +160,12 @@ def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path,
                 if failure in ("after_tool", "explicit_budget") and len(calls) == 1:
                     from tests.agent.test_background_review_input_budget import _tool_response
                     return _tool_response(30000)
+                if failure in ("length_usage", "length_explicit") and len(calls) == 1:
+                    # An output-cap truncation with headroom: recovery continues, then the continuation fails.
+                    message = SimpleNamespace(role="assistant", content="partial", tool_calls=None)
+                    usage = SimpleNamespace(prompt_tokens=30000, completion_tokens=1, total_tokens=30001)
+                    return SimpleNamespace(id="cut", model=child.model, usage=usage,
+                                           choices=[SimpleNamespace(message=message, finish_reason="length")])
                 if failure in ("content_filter", "filter_usage", "filter_explicit", "filter_stream"):
                     # filter_stream: a stream the filter cut mid-answer arrives as a length-truncated stub.
                     stream = failure == "filter_stream"
@@ -185,8 +191,9 @@ def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path,
 
             monkeypatch.setattr(child, "_execute_tool_calls", execute)
             result = child.run_conversation(user_message="Check this history", conversation_history=history)
-        billed = ("after_tool", "explicit_budget", "filter_usage", "filter_explicit", "filter_stream")
-        blocked = ("after_tool", "filter_usage", "filter_stream")
+        billed = ("after_tool", "explicit_budget", "filter_usage", "filter_explicit", "filter_stream",
+                  "length_usage", "length_explicit")
+        blocked = ("after_tool", "filter_usage", "filter_stream", "length_usage")
         if failure in billed:
             assert child.session_input_tokens >= 30000 and child._fallback_activated
             from agent.background_review import _record_review_usage_to_parent, _snapshot_review_usage
@@ -216,7 +223,9 @@ def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path,
         replay = calls[-1][1]
         assert "Earlier conversation digest" in replay and history[0]["content"] not in replay
         assert history[-1]["content"] in replay and "Check this history" in replay
-        assert result["final_response"] == "Reviewed."
+        # A length continuation joins the truncated fragment onto the spare's answer.
+        assert result["final_response"].endswith("Reviewed.")
+        assert failure.startswith("length") or result["final_response"] == "Reviewed."
         assert child._review_input_token_budget == cfg.get("max_input_tokens", 24000)
 
 
