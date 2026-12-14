@@ -1131,6 +1131,26 @@ class GatewayInboundMixin(
     def _hm_text_only(event: MessageEvent) -> bool:
         return event.message_type == MessageType.TEXT and not event.media_urls and not event.media_types
 
+    @staticmethod
+    def _is_preempting_media(event: MessageEvent) -> bool:
+        return event.message_type in _PREEMPTING_MEDIA_TYPES or (
+            event.message_type == MessageType.TEXT and bool(event.media_urls or event.media_types))
+
+    def _queue_machine_media(self, event, key, state, *, ack: bool) -> Optional[str]:
+        """Keep the original sender and media together even if the machine turn ends during STT."""
+        from gateway.run import _AGENT_PENDING_SENTINEL
+        from gateway.run_turn_pending_preemption import preempt_queued_machine_turn
+        from gateway.session_ingress import QUEUE_FULL_REPLY
+        if not self._queue_or_replace_pending_event(key, event):
+            return QUEUE_FULL_REPLY if event.reply_expected is not False else None
+        turn = state.turn
+        if turn.agent is not None and turn.agent is not _AGENT_PENDING_SENTINEL:
+            self._retain_background_task(asyncio.create_task(preempt_queued_machine_turn(
+                self, event, event.source, key, state, turn, self._current_session_run_generation(key),
+                turn.agent, turn.running_event(), ack=ack,
+            )))
+        return None
+
     def _hm_busy_steer(self, event: MessageEvent, running_agent: Any, _quick_key: str) -> None:
         """Steer mode: inject text mid-run via ``agent.steer()``, else fall back to queue semantics."""
         steer_text = (event.text or "").strip()
@@ -1195,27 +1215,19 @@ class GatewayInboundMixin(
         # event may carry text and media while still being a bot, webhook, notification or relay.
         human_preempts = (_is_human_event(event)
                           and self._human_preempts_autonomous_turn(event, state))
-        media_preempts = (event.message_type in _PREEMPTING_MEDIA_TYPES and mode == "queue"
+        media_preempts = (self._is_preempting_media(event) and mode in ("queue", "steer")
                           and not superseded and not getattr(source, "is_bot", False)
                           and human_preempts)
         text_busy = (event.message_type == MessageType.TEXT and mode != "steer"
                      and not superseded and self._effective_busy_text_mode(source) == "queue")
 
-        # A voice transcription can finish after the same agent starts a new turn.
-        generation = self._current_session_run_generation(_quick_key)
-        running_event = state.turn.running_event()
-
         def yield_machine_to_durable_input():
             from gateway.run_turn_pending_preemption import schedule_authority_machine_preemption
-            # In-band follow-ups reuse both the published agent and its generation.
-            if (self._draining or state.turn.running_event() is not running_event
-                    or getattr(running_agent, "_interrupt_requested", False) is True):
-                return
             if not getattr(event, "_gateway_machine_preemption_scheduled", False):
                 event._gateway_machine_preemption_scheduled = True
                 schedule_authority_machine_preemption(
                     self, event, source, _quick_key, state, state.turn,
-                    generation, running_agent,
+                    self._current_session_run_generation(_quick_key), running_agent,
                 )
 
         preemptible_input = event.message_type == MessageType.TEXT or event.message_type in _PREEMPTING_MEDIA_TYPES
@@ -1235,9 +1247,7 @@ class GatewayInboundMixin(
             return False
         # A person's text redirects a live machine turn: steer alone waits for its next tool result.
         outcome = await self._resolve_busy_steer_or_redirect(
-            event, _quick_key, mode, running_agent, preempt=mode == "steer" and human_preempts)
-        if outcome is None:  # /stop or /new fenced this voice before admission
-            return True
+            event, _quick_key, mode, running_agent, preempt=human_preempts)
         note_busy_outcome(event, outcome)
         if (human_preempts and mode == "steer" and preemptible_input
                 and not (outcome.steered or outcome.redirected)):
@@ -1301,6 +1311,9 @@ class GatewayInboundMixin(
                 return EphemeralReply(t("gateway.stop.force_stopped_pending"))
             self._hm_merge_pending_for_source(source, _quick_key, event, merge_text=True)  # picked up after start
             return pending_setup_busy_notice(self, _quick_key, source)
+        if (effective_busy_input_mode in ("queue", "steer") and self._is_preempting_media(event)
+                and _is_human_event(event) and self._human_preempts_autonomous_turn(event, _ra_state)):
+            return self._queue_machine_media(event, _quick_key, _ra_state, ack=False)
         if effective_busy_input_mode == "queue":
             logger.debug("PRIORITY queue follow-up for session %s", _quick_key)
             self._queue_or_replace_pending_event(_quick_key, event)
@@ -3195,7 +3208,15 @@ class GatewayInboundMixin(
         if not self._pending_event_audio_paths(event):
             return text, []
         try:
+            key = self._session_key_for_source(source)
+            epoch = self._route_stop_epoch(key)
+            generations = getattr(adapter, "_session_generations", {})
+            generation = generations.get(key, 0)
+            invalidation = self._session_invalidation_epoch(key)
             enriched_text, transcripts = await self._transcribe_pending_audio_event_once(event, text)
+            if (epoch != self._route_stop_epoch(key) or (generation != generations.get(key, 0)
+                    and invalidation != self._session_invalidation_epoch(key))):
+                return text, []
             if metadata is _UNSET:
                 metadata = self._thread_metadata_for_source(source, self._reply_anchor_for_event(event))
             await self._echo_pending_stt_transcripts_once(

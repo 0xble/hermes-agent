@@ -552,7 +552,8 @@ async def test_persons_media_behind_another_users_turn_never_preempts(tmp_path, 
 
 
 @pytest.mark.asyncio
-async def test_queued_voice_note_behind_machine_turn_is_transcribed_once_after_delayed_prep(tmp_path, monkeypatch):
+@pytest.mark.parametrize('mode', ['queue', 'steer'])
+async def test_queued_voice_note_behind_machine_turn_is_transcribed_once_after_delayed_prep(tmp_path, monkeypatch, mode):
     """The real FIFO drain restores and delivers the queued voice note exactly once."""
     from gateway.run_inbound_transcription import _HANDED_OFF
     from tests.waiting import async_wait_until
@@ -567,7 +568,7 @@ async def test_queued_voice_note_behind_machine_turn_is_transcribed_once_after_d
     monkeypatch.setattr('tools.transcription_tools.transcribe_audio', transcribe_audio)
     _HANDED_OFF.clear()
     runner, authority, source, agent, sent, turn = await _setup(
-        tmp_path, monkeypatch, 'queue', run_drain=True,
+        tmp_path, monkeypatch, mode, run_drain=True,
     )
     monkeypatch.setattr(runner, '_effective_busy_text_mode', lambda source: 'queue')
     monkeypatch.setattr(runner, '_should_echo_stt_transcripts', lambda: False)
@@ -633,6 +634,7 @@ async def test_steer_mode_preempts_a_pending_machine_turn(tmp_path, monkeypatch)
 
 
 class _RedirectableAgent(_RunningAgent):
+    _executing_tools = False
     _turn_user_intervened = False
     _interrupt_requested = False
     _supports_active_turn_redirect = True
@@ -678,140 +680,87 @@ async def test_adapter_never_injects_machine_voice(tmp_path, monkeypatch, origin
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('clips, successes, duplicate', [(1, 1, False), (1, 0, False), (2, 1, False), (2, 1, True)])
-async def test_voice_redirects_machine_with_transcript_not_caption_alone(
-    tmp_path, monkeypatch, clips, successes, duplicate,
-):
-    runner, authority, source, _, _, turn = await _setup(tmp_path, monkeypatch, 'steer')
-    agent = _RedirectableAgent()
-    _goal_turn(runner, source, turn, agent)
-    paths = [str(tmp_path / name) for name in ['note.ogg', 'second.ogg'][:clips]]
-    if duplicate:  # Same clip attached directly and via a reply, STT returns 1 result.
-        for name in ['note.ogg', 'second.ogg']:
-            (tmp_path / name).write_bytes(b'OggS')
-
-    async def transcribe(*args, **kwargs):
-        return ('caption plus speech', ['speech']) if successes else ('caption', [])
-
-    monkeypatch.setattr(runner, '_transcribe_and_echo_pending_voice', transcribe)
-    monkeypatch.setattr(runner, '_pending_event_audio_paths', lambda event: event.media_urls)
-    try:
-        event = MessageEvent(text='caption', message_type=MessageType.VOICE, source=source,
-                             media_urls=paths.copy(), media_types=['audio/ogg'] * clips, reply_expected=True)
-        consumed = await runner._hm_busy_preempt(event, source, runner._session_key_for_source(source))
-        if successes < clips and not duplicate:
-            assert not consumed and not agent.redirects and not agent.steers
-            assert event.media_urls == paths and event.text == 'caption'
-            return
-        assert consumed
-        assert len(agent.redirects) == 1 and agent.redirects[0].endswith('caption plus speech')
-        assert not agent.steers and not _admitted(authority)
-    finally:
-        authority.db.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('mode, race', [('queue', 'human'), ('steer', 'human'), ('queue', 'drain'),
-                                        ('queue', 'older'), ('queue', 'full'), ('queue', 'stop'),
-                                        ('queue', 'fenced'), ('steer', 'fenced')])
-async def test_adapter_voice_rechecks_queue_policy_after_stt(tmp_path, monkeypatch, mode, race):
-    runner, authority, source, _, sent, turn = await _setup(tmp_path, monkeypatch, mode)
-    agent = _RedirectableAgent()
+@pytest.mark.parametrize('mode', ['queue', 'steer'])
+@pytest.mark.parametrize('path', ['adapter', 'priority'])
+async def test_classic_voice_capacity_refused(tmp_path, monkeypatch, mode, path):
+    from gateway.session_ingress import QUEUE_FULL_REPLY
+    runner, authority, source, agent, sent, turn = await _setup(tmp_path, monkeypatch, mode)
     _goal_turn(runner, source, turn, agent)
     key = runner._session_key_for_source(source)
     adapter = runner._delivery_adapter_for(source)
+    older = MessageEvent(text='first', source=source, reply_expected=True)
+    adapter._pending_messages[key] = older
+    monkeypatch.setattr(runner, '_BUSY_QUEUE_MAX_PENDING', 1)
     event = MessageEvent(text='caption', message_type=MessageType.VOICE, source=source,
                          media_urls=['note.ogg'], media_types=['audio/ogg'], reply_expected=True)
-    older = MessageEvent(text='first', source=source, reply_expected=True)
-    if race in ('older', 'full'):
-        adapter._pending_messages[key] = older
-    if race == 'full':
-        monkeypatch.setattr(runner, '_BUSY_QUEUE_MAX_PENDING', 1)
-
-    async def transcribe(*args, **kwargs):
-        if race == 'human':
-            agent._turn_user_intervened = True
-        if race == 'drain':
-            runner._draining = True
-        if race == 'stop':
-            agent._interrupt_requested = True
-        if race == 'fenced':
-            authority.fence_route(key)
-        return ('caption', []) if race == 'full' else ('speech', ['speech'])
-
-    monkeypatch.setattr(runner, '_transcribe_and_echo_pending_voice', transcribe)
-    monkeypatch.setattr(runner, '_prefetch_queued_voice_transcript', lambda *_: None)
     try:
-        if race == 'fenced' and mode == 'steer':
-            assert await runner._hm_busy_preempt(event, source, key)
-        else:
+        if path == 'adapter':
             assert await runner._handle_active_session_busy_message(event, key)
-        assert not agent.redirects and not agent.interrupts
-        if race == 'fenced':
-            assert not agent.steers and not sent and key not in adapter._pending_messages
-            return
-        if mode == 'steer':
-            assert len(agent.steers) == 1 and key not in adapter._pending_messages
-            return
-        assert not agent.steers
-        if race == 'full':
-            from gateway.session_ingress import QUEUE_FULL_REPLY
-            assert sent == [QUEUE_FULL_REPLY] and not event._gateway_accepted
-            assert adapter._pending_messages[key] is older
-        elif race == 'older':
-            assert adapter._pending_messages[key] is older and runner._overflow_queue(key) == [event]
+            assert sent == [QUEUE_FULL_REPLY]
         else:
-            assert adapter._pending_messages[key] is event and event.media_urls == ['note.ogg']
-            if race == 'drain':
-                assert event._drain_deferred and not sent
+            assert await runner._hm_handle_running_session_message(event, source, key) == QUEUE_FULL_REPLY
+        assert not event._gateway_accepted and adapter._pending_messages[key] is older
+        assert not agent.steers and not agent.interrupts
     finally:
         authority.db.close()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('later', ['text', 'voice', 'stop'])
-async def test_promoted_voice_waits_in_arrival_order_but_not_across_stop(tmp_path, monkeypatch, later):
-    runner, authority, source, _, sent, turn = await _setup(tmp_path, monkeypatch, 'queue')
+@pytest.mark.parametrize('mode', ['queue', 'steer'])
+async def test_machine_voice_keeps_envelope_before_takeover(tmp_path, monkeypatch, mode):
+    runner, authority, source, _, _, turn = await _setup(tmp_path, monkeypatch, mode)
     agent = _RedirectableAgent()
     _goal_turn(runner, source, turn, agent)
     key = runner._session_key_for_source(source)
     adapter = runner._delivery_adapter_for(source)
-    first = MessageEvent(text='first', message_type=MessageType.VOICE, source=source,
-                         media_urls=['first.ogg'], media_types=['audio/ogg'], reply_expected=True)
-    second = MessageEvent(text='later', source=source, reply_expected=True)
-    if later == 'voice':
-        second.message_type = MessageType.VOICE
-        second.media_urls, second.media_types = ['later.ogg'], ['audio/ogg']
+    first, second = [MessageEvent(text='caption', message_type=MessageType.VOICE, source=source,
+                                  media_urls=[name], media_types=['audio/ogg'], message_id=name,
+                                  reply_expected=True) for name in ('a.ogg', 'b.ogg')]
     started, release = asyncio.Event(), asyncio.Event()
 
-    async def transcribe(event, *args, **kwargs):
-        if event is first:
-            started.set()
-            await release.wait()
-            return ('first', [])
-        return ('later speech', ['speech'])
+    async def transcribe(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return 'speech', ['speech']
 
     monkeypatch.setattr(runner, '_transcribe_and_echo_pending_voice', transcribe)
-    monkeypatch.setattr(runner, '_prefetch_queued_voice_transcript', lambda *_: None)
-    pending = asyncio.create_task(runner._handle_active_session_busy_message(first, key))
     try:
-        await asyncio.wait_for(started.wait(), 5)
-        if later == 'stop':
-            await runner._busy_stop_command(MessageEvent(text='/stop', source=source), key, source)
-        else:
-            following = asyncio.create_task(runner._handle_active_session_busy_message(second, key))
-            await asyncio.sleep(0)  # let the second admission enter before transcription returns
-        release.set()
-        assert await pending
-        if later == 'stop':
-            assert key not in adapter._pending_messages and not sent
-        else:
-            assert await following
-            assert adapter._pending_messages[key] is first and runner._overflow_queue(key) == [second]
+        task = asyncio.create_task(runner._handle_active_session_busy_message(first, key))
+        await asyncio.wait_for(started.wait(), 3)
+        assert adapter._pending_messages.get(key) is first
+        agent._turn_user_intervened = True
+        if mode == 'queue':
+            assert await runner._handle_active_session_busy_message(second, key)
+            assert runner._overflow_queue(key) == [second]
         assert not agent.redirects and not agent.steers
+        assert first.media_urls == ['a.ogg'] and first.message_id == 'a.ogg'
     finally:
         release.set()
-        await pending
+        await task
+        await asyncio.gather(*getattr(runner, '_background_tasks', ()))
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stop', [True, False])
+async def test_stop_before_voice_echo(tmp_path, monkeypatch, stop):
+    runner, authority, source, _, sent, _ = await _setup(tmp_path, monkeypatch, 'queue')
+    key = runner._session_key_for_source(source)
+    event = MessageEvent(text='', message_type=MessageType.VOICE, source=source, message_id='stop-echo',
+                         media_urls=['note.ogg'], media_types=['audio/ogg'])
+
+    async def transcribe(*args):
+        if stop:
+            authority.fence_route(key)
+        return 'speech', ['speech']
+
+    monkeypatch.setattr(runner, '_transcribe_pending_audio_event_once', transcribe)
+    monkeypatch.setattr(runner, '_should_echo_stt_transcripts', lambda: True)
+    try:
+        runner._prefetch_admitted_voice(event)
+        await event._gateway_pending_stt_prefetch
+        assert len(sent) == int(not stop)
+    finally:
         authority.db.close()
 
 
@@ -839,43 +788,55 @@ async def test_failed_voice_marker_follows_durable_copy(tmp_path, monkeypatch, d
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('race', ['generation-bump', 'agent-swap', 'machine', 'person', 'failed-stt'])
-async def test_voice_transcribed_after_its_turn_ended_queues_with_media(tmp_path, monkeypatch, race):
-    """STT outlives the turn: the transcript never steers a successor that reuses the agent."""
-    runner, authority, source, _, _, turn = await _setup(tmp_path, monkeypatch, 'steer')
+@pytest.mark.parametrize('race', ['child', 'successor', 'normal', 'silent', 'tools', 'takeover'])
+async def test_voice_admission_precedes_stt_and_rechecks_children(tmp_path, monkeypatch, race):
+    runner, authority, source, _, sent, turn = await _setup(tmp_path, monkeypatch, 'steer')
     agent = _RedirectableAgent()
     _goal_turn(runner, source, turn, agent)
     key = runner._session_key_for_source(source)
+    if race == 'silent':
+        monkeypatch.setenv('HERMES_GATEWAY_BUSY_STEER_ACK_ENABLED', 'false')
+    children = []
+    probing = asyncio.Event()
 
-    async def transcribe(*args, **kwargs):
-        if race == 'generation-bump':
-            turn.publish_agent(agent, None, runner._begin_session_run_generation(key))
-        elif race == 'agent-swap':
-            turn.publish_agent(_RedirectableAgent(), None, runner._current_session_run_generation(key))
-        elif race == 'person':
-            turn.follow_up_event = MessageEvent(source=source, text='new request', reply_expected=True)
-        else:
+    async def compression(*args):
+        if race in ('tools', 'takeover') and not probing.is_set():
+            agent._executing_tools = True
+            probing.set()
+        if race == 'child':
+            children.append(object())
+        elif race == 'successor':
             turn.follow_up_event = runner._synthetic_prompt_event(
                 source, 'next goal', reply_expected=False, goal_continuation=True,
                 goal_session_id='goal-session', goal_instance=2.0)
-            if race == 'failed-stt':
-                return ('caption', [])
-        return ('caption plus speech', ['speech'])
+        return False
 
+    async def transcribe(*args, **kwargs):
+        return 'caption plus speech', ['speech']
+
+    monkeypatch.setattr(runner, '_agent_has_active_subagents', lambda _: bool(children))
+    monkeypatch.setattr(runner, '_session_has_compression_in_flight', compression)
     monkeypatch.setattr(runner, '_transcribe_and_echo_pending_voice', transcribe)
-    monkeypatch.setattr(runner, '_pending_event_audio_paths', lambda event: event.media_urls)
     try:
         event = MessageEvent(text='caption', message_type=MessageType.VOICE, source=source,
                              media_urls=['note.ogg'], media_types=['audio/ogg'], reply_expected=True)
         tasks = []
         monkeypatch.setattr(runner, '_retain_background_task', tasks.append)
-        consumed = await runner._hm_busy_preempt(event, source, key)
-        assert not consumed and not agent.redirects and not agent.steers
+        assert not await runner._hm_busy_preempt(event, source, key)
+        assert not agent.redirects and not agent.steers and not agent.interrupts
         assert event.media_urls == ['note.ogg'] and event.text == 'caption'
-        if commit := getattr(event, '_on_commit', None):
-            commit()
-            await asyncio.gather(*tasks)
-        assert not turn.agent.interrupts
+        event._on_commit()
+        if race in ('tools', 'takeover'):
+            await asyncio.wait_for(probing.wait(), 3)
+            try:
+                assert not agent.interrupts
+                agent._turn_user_intervened = race == 'takeover'
+            finally:
+                agent._executing_tools = False
+        await asyncio.gather(*tasks)
+        assert len(agent.interrupts) == int(race in ('normal', 'silent', 'tools'))
+        if race == 'silent':
+            assert not sent
     finally:
         authority.db.close()
 

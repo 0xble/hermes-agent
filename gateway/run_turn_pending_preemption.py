@@ -111,11 +111,11 @@ async def preempt_machine_holder(runner: Any, event: Any, quick_key: str, holder
         await runner._send_busy_ack_reply(event, adapter, notice)
 
 
-async def _authority_preemption(
+async def preempt_queued_machine_turn(
     runner: Any, event: Any, source: Any, quick_key: str, state: Any, turn: Any, generation: int,
-    running_agent: Any, running_event: Any,
+    running_agent: Any, running_event: Any, *, ack: bool = True,
 ) -> None:
-    """Authority path: the FIFO row is admitted; cut the machine turn without delaying it."""
+    """Yield only after the adapter slot or durable FIFO owns the whole event."""
     from gateway.run import _AGENT_PENDING_SENTINEL
     from gateway.run_turn_lease_wait import lease_wait_max_seconds
     adapter = runner._delivery_adapter_for(source)
@@ -124,7 +124,8 @@ async def _authority_preemption(
     pending = running_agent is _AGENT_PENDING_SENTINEL
 
     def owns_target() -> bool:
-        return (turn.running_event() is running_event
+        return (runner._peek_session_state(quick_key) is state and state.turn is turn
+                and turn.running_event() is running_event
                 and int(runner._current_session_run_generation(quick_key)) == int(generation)
                 and runner._human_preempts_autonomous_turn(event, state))
 
@@ -152,18 +153,35 @@ async def _authority_preemption(
     agent = current()
     if agent is None:
         return
-    subagents = bool(runner._agent_has_active_subagents(agent))
-    compression = bool(await runner._session_has_compression_in_flight(quick_key))
-    if current() is not agent:
-        return
-    if subagents or compression:
-        await runner._busy_interrupt_and_ack(event, quick_key, adapter, state, agent, outcome("queue", subagents, compression))
-        return
+
+    def should_ack() -> bool:
+        return ack and (not runner._pending_event_audio_paths(event) or runner._busy_steer_ack_enabled(event, quick_key))
+
+    # Even a soft interrupt signals tool workers. Wait off the receive path and
+    # check ownership again after every await, including the compression probe.
+    while True:
+        compression = bool(await runner._session_has_compression_in_flight(quick_key))
+        if current() is not agent or runner._draining or getattr(agent, "_interrupt_requested", False) is True:
+            return
+        subagents = bool(runner._agent_has_active_subagents(agent))
+        if subagents or compression:
+            if should_ack():
+                await runner._busy_interrupt_and_ack(
+                    event, quick_key, adapter, state, agent, outcome("queue", subagents, compression))
+            return
+        if getattr(agent, "_executing_tools", False) is not True:
+            break
+        while getattr(agent, "_executing_tools", False) is True:
+            await asyncio.sleep(0.1)
+            if current() is not agent or runner._draining or runner._agent_has_active_subagents(agent):
+                return
     try:
         stamp_preemption_target(agent, getattr(turn, "ctx", None))
         agent.interrupt(None, tool_reason=_REASON)
     except Exception:
-        logger.debug("Authority machine-turn preemption failed", exc_info=True)
+        logger.debug("Queued machine-turn preemption failed", exc_info=True)
+        return
+    if not should_ack():
         return
     preempted = outcome("interrupt")
     preempted.machine_preempted = True  # type: ignore[attr-defined]
@@ -186,7 +204,7 @@ def schedule_authority_machine_preemption(
     def on_commit() -> None:
         if earlier is not None:
             earlier()
-        task = asyncio.create_task(_authority_preemption(
+        task = asyncio.create_task(preempt_queued_machine_turn(
             runner, event, source, quick_key, state, turn, generation, running_agent, running_event))
         retain = getattr(runner, "_retain_background_task", None)
         if callable(retain):

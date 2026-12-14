@@ -744,7 +744,14 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         return False
 
     def _human_preempts_autonomous_turn(self, event: MessageEvent, state: Any) -> bool:
-        """Queue behind human work, including automation a person has taken over."""
+        """Whether a typed message should cut into the running turn instead of queueing behind it.
+
+        ``busy_input_mode: queue`` exists so the user's follow-ups wait for the user's own work.
+        Goal continuations, boot auto-resume, completion follow-ups, heartbeats and agent relays
+        run as turns in the same session too, sometimes for an hour, and the user waiting behind
+        one of those just sees an unresponsive chat. Once the user has steered or redirected the
+        turn it is theirs again.
+        """
         if state is None:
             return False
         turn = state.turn
@@ -759,12 +766,12 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
     async def _resolve_busy_steer_or_redirect(
         self, event: MessageEvent, session_key: str, effective_mode: str, running_agent: Any,
         *, preempt: bool = False,
-    ) -> GatewayRunner._BusySteerOutcome | None:
-        """None when /stop or /new cancelled the input during transcription."""
+    ) -> GatewayRunner._BusySteerOutcome:
+        """Apply interrupt->queue demotions, then attempt steer (steer mode) or redirect (interrupt mode)."""
         from gateway.run import _AGENT_PENDING_SENTINEL
-        promoted = effective_mode == "queue" and preempt
-        if promoted:
-            effective_mode = "steer"
+        # Steer injects mid-run via running_agent.steer(), falling back to queue (nothing lost) when
+        # the agent isn't running yet, lacks steer(), or the payload is empty. Interrupt is demoted
+        # to queue while subagents run (interrupt() would abort them); /stop and /new still cancel all.
         demoted_for_subagents = (
             effective_mode == "interrupt" and self._agent_has_active_subagents(running_agent)
         )
@@ -788,52 +795,31 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
             event.message_type == MessageType.TEXT and not event.media_urls and not event.media_types
         )
         if effective_mode == "steer":
-            # STT can outlive this turn, including reuse of its agent by a successor.
-            generation = self._current_session_run_generation(session_key)
-            original = self._peek_session_state(session_key)
-            running_event = original.turn.running_event() if original else None
-            adapter = self._delivery_adapter_for(event.source)
-            incarnations = getattr(adapter, "_session_generations", {})
-            incarnation = incarnations.get(session_key, 0)
-            invalidation = self._session_invalidation_epoch(session_key)
-            stop_epoch = self._route_stop_epoch(session_key)
-
-            def cancelled():
-                # Adapter replacement alone is not Stop. Eviction alone isn't either.
-                return (stop_epoch != self._route_stop_epoch(session_key)
-                        or (incarnation != incarnations.get(session_key, 0)
-                            and invalidation != self._session_invalidation_epoch(session_key)))
-
-            # Reserve arrival order before STT. Commands and approval replies bypass this lane.
-            from gateway.session_authority import keyed_turn
-            lanes = self.__dict__.setdefault("_busy_steer_lanes", {})
-            waited = session_key in lanes
-            async with keyed_turn(lanes, session_key):
-                if waited and cancelled():
-                    return None
-                steer_text = await self._prepare_busy_steer_text(event)
-            if cancelled():
-                return None
-            voice = bool(event.media_urls) and len(self._pending_event_audio_paths(event)) == len(event.media_urls)
-            if voice or promoted or waited:
-                state = self._peek_session_state(session_key)
-                preempt = preempt and self._human_preempts_autonomous_turn(event, state)
-                if (self._draining or not state or state is not original or state.turn.agent is not running_agent
-                        or getattr(running_agent, "_interrupt_requested", False) is True
-                        or (promoted and (not preempt or self._queue_depth(session_key, adapter=adapter)))
-                        or state.turn.running_event() is not running_event
-                        or generation != self._current_session_run_generation(session_key)):
-                    steer_text = ""
+            steer_text = await self._prepare_busy_steer_text(event)
+            # Steerable: plain text, OR every attachment is voice media folded into steer_text.
+            # A follow-up qualifies for steering when it is plain text, OR when every attachment is
+            # STT-eligible voice media whose transcript was just folded into steer_text — otherwise a voice
+            # note in steer mode silently degrades to queue mode (#58780).
+            _steer_media_urls = getattr(event, "media_urls", None) or []
+            _steer_all_voice = bool(_steer_media_urls) and (
+                len(self._pending_event_audio_paths(event)) == len(_steer_media_urls)
+            )
             if (
-                preempt and steer_text and (plain_text or voice) and agent_live and hasattr(running_agent, "redirect")
-                and not self._agent_has_active_subagents(running_agent)
+                preempt and plain_text and agent_live and hasattr(running_agent, "redirect")
                 and getattr(running_agent, "_supports_active_turn_redirect", False) is True
             ):
                 # Redirect reaches the model now: it re-issues an in-flight request with the
                 # message, or yields a foreground command to the background; it never kills.
-                redirected = self._redirect_active_turn(running_agent, steer_text, session_key, event)
-            if not redirected and steer_text and (plain_text or voice) and agent_live and hasattr(running_agent, "steer"):
-                steered = self._try_agent_verb(running_agent, "steer", steer_text, session_key, event=event)
+                redirected = self._redirect_active_turn(
+                    running_agent, (event.text or "").strip(), session_key, event
+                )
+            if (
+                not redirected and steer_text and (plain_text or _steer_all_voice) and agent_live
+                and hasattr(running_agent, "steer")
+            ):
+                steered = self._try_agent_verb(
+                    running_agent, "steer", steer_text, session_key, event=event
+                )
             if not steered and not redirected:
                 effective_mode = "queue"
         elif (
@@ -863,37 +849,37 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
                     and not is_agent_origin_text(event.text))
 
     def _try_agent_verb(
-        self, running_agent, verb: str, text: str, session_key: str, *, event: MessageEvent
+        self, running_agent, verb: str, text: str, session_key: str, *, event: Optional[MessageEvent] = None
     ) -> bool:
-        if self._needs_separate_reply(session_key, running_agent, event):
+        """Call ``running_agent.<verb>(text)`` (steer/redirect); False + warning on failure."""
+        if event is not None and self._needs_separate_reply(session_key, running_agent, event):
             return False
-        generation = self._current_session_run_generation(session_key)
-        turn = self._session_state(session_key).turn
-        running = turn.running_event()
-
-        def on_delivered():
-            # redirect() during tools buffers a steer. Neither its ledger identity nor its
-            # reply obligation belongs to the opener until the tool result incorporates it.
-            state = self._peek_session_state(session_key)
-            if (state and state.turn is turn and turn.agent is running_agent and turn.running_event() is running
-                    and self._current_session_run_generation(session_key) == generation):
-                folded = self._fold_into_running_turn(running_agent, session_key, event)
-                if folded is not None and verb == "redirect":
-                    self._anchor_redirect(folded, event)
-
         try:
-            call_text = self._steer_text_with_origin(text, event)
+            call_text = self._steer_text_with_origin(text, event) if event else text
+            on_delivered = (
+                functools.partial(self._fold_into_running_turn, running_agent, session_key, event)
+                if event is not None else None
+            )
             if verb == "steer":
                 return self._steer_running_agent(running_agent, call_text, on_delivered=on_delivered, human=True)
-            return _call_with_steer_delivery(running_agent.redirect, call_text, on_delivered, human=True)
+            return _call_with_steer_delivery(getattr(running_agent, verb), call_text, on_delivered, human=True)
         except Exception as exc:
             logger.warning("Gateway %s failed for session %s: %s", verb, session_key, exc)
             return False
 
     def _redirect_active_turn(self, running_agent, text: str, session_key: str, event: MessageEvent) -> bool:
-        return self._try_agent_verb(running_agent, "redirect", text, session_key, event=event)
+        """``redirect()`` the running turn onto *event* and re-anchor its delivery to that message.
 
-    def _anchor_redirect(self, turn, event: MessageEvent) -> None:
+        The turn's reply anchor and ledger identity were bound to the message that OPENED it, and
+        the final send is bracketed against that event; after a successful redirect the answer is
+        to *event*, so the reply must quote it (#115001). Both redirect entry points (busy
+        interrupt mode and the priority path) go through here.
+        """
+        if not self._try_agent_verb(running_agent, "redirect", text, session_key, event=event):
+            return False
+        turn = self._session_state(session_key).turn
+        if turn.agent is not running_agent:
+            return True  # a newer turn already owns the slot; never re-anchor it
         anchor = self._reply_anchor_for_event(event)
         inbound_id = str(event.message_id) if event.message_id else None
         if turn.event is not None and turn.event is not event:
@@ -902,6 +888,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         if turn.ctx is not None:
             turn.ctx.event_message_id = anchor
             turn.ctx.inbound_message_id = inbound_id
+        return True
 
     def _fold_into_running_turn(self, running_agent, session_key: str, event: MessageEvent):
         """The running turn now answers *event* too (steer, redirect): if *event* was addressed to
@@ -1151,13 +1138,21 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
             self._queue_or_replace_pending_event(session_key, event)
             return True
         _busy_state = self._peek_session_state(session_key)
-        preempt = (effective_mode == "queue" and _is_human_event(event)
-                   and self._human_preempts_autonomous_turn(event, _busy_state))
+        autonomous = _is_human_event(event) and self._human_preempts_autonomous_turn(event, _busy_state)
+        if effective_mode in ("queue", "steer") and autonomous and self._is_preempting_media(event):
+            refusal = self._queue_machine_media(event, session_key, _busy_state, ack=True)
+            if refusal:
+                await self._send_busy_reply(event, adapter, refusal)
+            return True
+        preempt = effective_mode == "queue" and autonomous
+        if preempt:
+            logger.info("Typed message preempts autonomous turn for session %s", session_key)
+            effective_mode = "steer"
         _waiting_agent = _busy_state.turn.agent if _busy_state else None
         if (
             event.message_type == MessageType.TEXT
             and self._effective_busy_text_mode(event.source) == "queue"
-            and not preempt and effective_mode != "steer"
+            and effective_mode != "steer"
             # A turn only sleeping until a route reopens must not hold new text behind it (#7049).
             and getattr(_waiting_agent, "_attended_waiting", False) is not True
         ):
@@ -1177,17 +1172,10 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         _steer = await self._resolve_busy_steer_or_redirect(
             event, session_key, effective_mode, running_agent, preempt=preempt
         )
-        if _steer is None:
-            return True
-        if not _steer.steered and not _steer.redirected:
-            if self._draining:
-                self._preserve_drain_event(session_key, event)
-                return True
-            if self._queue_or_replace_pending_event(session_key, event) is False:
-                if _is_human_event(event) and event.reply_expected is not False:
-                    from gateway.session_ingress import QUEUE_FULL_REPLY
-                    await self._send_busy_reply(event, adapter, QUEUE_FULL_REPLY)
-                return True
+        effective_mode, redirected = _steer.effective_mode, _steer.redirected
+        # FIFO preserves text boundaries (#43066) and album merges. Never replay a successful steer/redirect.
+        if not _steer.steered and not redirected:
+            self._queue_or_replace_pending_event(session_key, event)
         else:
             event._gateway_accepted = True  # folded into the running turn: admitted, not queued
         await self._busy_interrupt_and_ack(event, session_key, adapter, _busy_state, running_agent, _steer)
@@ -1291,6 +1279,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         effective_mode, redirected = _steer.effective_mode, _steer.redirected
         is_queue_mode = effective_mode == "queue"
         is_steer_mode = effective_mode == "steer"
+        is_redirect_mode = effective_mode == "interrupt" and redirected
         if (
             effective_mode == "interrupt" and not redirected
             and not getattr(_steer, "machine_preempted", False)
@@ -1321,8 +1310,8 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         self._session_state(session_key).turn.busy_ack_ts = now
 
         message = self._compose_busy_ack_message(
-            event, now, _busy_state, running_agent, is_steer_mode=is_steer_mode and not redirected,
-            is_queue_mode=is_queue_mode, is_redirect_mode=redirected,
+            event, now, _busy_state, running_agent, is_steer_mode=is_steer_mode,
+            is_queue_mode=is_queue_mode, is_redirect_mode=is_redirect_mode,
             demoted_for_subagents=_steer.demoted_for_subagents,
             demoted_for_compression=_steer.demoted_for_compression,
         )

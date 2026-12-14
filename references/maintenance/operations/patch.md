@@ -3,7 +3,7 @@
 ## human-preempts-autonomous
 
 See [Typed messages preempt autonomous turns](../../../maintenance/human-preempts-autonomous.md)
-for separate replies during muted wakes, voice redirects, regression coverage,
+for separate replies during muted wakes, queued voice preemption, regression coverage,
 rollback and retirement.
 
 ## state-write-lock-hold-indexes
