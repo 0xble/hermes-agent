@@ -1026,17 +1026,19 @@ def _storage_transient_streak(conn: sqlite3.Connection, task_id: str) -> int:
 
 def _mark_storage_transient(conn: sqlite3.Connection, task_id: str, dead: _DeadWorker,
                             *, provider_wall: bool = False, unstarted: bool = False,
-                            owner_deadline: bool = False) -> None:
+                            owner_deadline: bool = False, evidence: Optional[str] = None) -> None:
     """Book a transient state.db, pre-admission owner, or exhausted provider-route failure as
     infrastructure while the card's streak is under :data:`STORAGE_TRANSIENT_RETRY_LIMIT`; past it
     the crash is charged. An admitted attempt the owner lost stays an ordinary crash unless its last
     output proves a provider wall (``provider_wall``) or the board proves the turn never started
     (``unstarted``), or the worker reports the gateway never answered within the retry deadline
-    (``owner_deadline``), which bounds the retry the same way."""
+    (``owner_deadline``), which bounds the retry the same way. ``evidence`` replaces the error text
+    as the text matched, for a run whose exact result carries its own output."""
     if dead.event_kind != "crashed" or dead.rate_limited or dead.terminal_provider or dead.owner_restart:
         return
-    if not (provider_wall or unstarted or owner_deadline) and not (_is_storage_transient(dead.error_text) or (
-            _OWNER_UNAVAILABLE_RE.search(dead.error_text or "") and _owner_never_admitted(conn, task_id))):
+    text = dead.error_text if evidence is None else evidence
+    if not (provider_wall or unstarted or owner_deadline) and not (_is_storage_transient(text) or (
+            _OWNER_UNAVAILABLE_RE.search(text or "") and _owner_never_admitted(conn, task_id))):
         return
     dead.storage_transient = True
     dead.event_payload["storage_transient"] = True
@@ -1263,7 +1265,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = _kb._host_prefix()
-        from hermes_cli.kanban_owner_recovery import (apply_attempt_note, managed_run_exit_code,
+        from hermes_cli.kanban_owner_recovery import (apply_attempt_note, managed_run_exit_code, managed_run_result,
                                                      owner_reclaim_blocked, terminal_storage_failure)
         for row in rows:
             lock = row["claim_lock"] or ""
@@ -1296,7 +1298,10 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 dead.event_payload["source_status"] = retry_status
                 retry_status = "blocked"
             else:
-                _mark_storage_transient(conn, row["id"], dead)
+                # The per-task log is append-only across attempts, so its tail can carry an earlier
+                # attempt's save failure. An exact managed result is judged by its own output.
+                _mark_storage_transient(conn, row["id"], dead, evidence=None if exit_code is None else (
+                    managed_run_result(conn, row["id"]).get("last_output") or ""))
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "

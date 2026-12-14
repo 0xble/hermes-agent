@@ -397,6 +397,9 @@ def bind_worker_context(frame):
 
 
 _TURNS_DONE = threading.Event()
+# Held while the watcher decides to exit and while the turn enters its result phase, so a watcher
+# already past its wait cannot end the interpreter once the result is being written.
+_RESULT_PHASE = threading.Lock()
 
 
 def _watch_submitter(db, run_id):
@@ -415,7 +418,10 @@ def _watch_submitter(db, run_id):
                 except sqlite3.Error:
                     continue
                 if row and row[0] and row[0] != os.getpid() and not _worker_alive(row[0], row[1]):
-                    os._exit(1)
+                    with _RESULT_PHASE:
+                        if not _TURNS_DONE.is_set():
+                            os._exit(1)
+                    return
     threading.Thread(target=watch, name='kanban-submitter-watch', daemon=True).start()
 
 
@@ -547,7 +553,8 @@ def record_start_failure(frame, exc):
 
 
 def _record_worker_result(context, code, last_output, *, storage_failure=False):
-    _TURNS_DONE.set()
+    with _RESULT_PHASE:
+        _TURNS_DONE.set()
     import os
     from hermes_cli.kanban_db_connect import connect_closing
     from hermes_cli import kanban_db as kb

@@ -476,6 +476,12 @@ def wait_for_bound_result(conn, task_id, attempts=10, delay=0.5):
         time.sleep(delay)
 
 
+def managed_run_result(conn, task_id):
+    """The current run's latest ``worker_result`` payload. Callers first prove it is this run's
+    own with :func:`managed_run_exit_code`."""
+    return _latest_run_event(conn, task_id, 'worker_result')
+
+
 def managed_run_exit_code(conn, task_id, worker_pid, claim_lock):
     """The exit code a managed run's authority recorded for the task's CURRENT run, else None.
 

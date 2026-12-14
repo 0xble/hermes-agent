@@ -169,3 +169,31 @@ def test_a_goal_continuation_that_fails_to_save_records_the_storage_failure(tmp_
 
     result = session_kanban.worker_result(path, context)
     assert result["exit_code"] == 1 and result["terminal_storage_failure"] is True
+
+
+def test_a_watcher_already_past_its_wait_never_ends_an_interpreter_writing_its_result(tmp_path, monkeypatch):
+    """The submitter dies while the watcher is mid-check and the turn starts recording its result:
+    the watcher must not exit the interpreter, or the result never lands and the run is replayed."""
+    import threading
+    from pathlib import Path
+    from hermes_cli import kanban_db_dispatch
+
+    path, context, _frame = _claimed_frame(tmp_path, monkeypatch)
+    with connect_closing(path) as conn, kb.write_txn(conn):
+        conn.execute("UPDATE task_runs SET worker_pid = ? WHERE id = ?", (os.getpid() + 999_999, context["run_id"]))
+    checking, resume, exits = threading.Event(), threading.Event(), []
+
+    def paused_probe(pid, started_at=None):
+        checking.set()
+        resume.wait(5)
+        return False
+    monkeypatch.setattr(kanban_db_dispatch, "_worker_alive", paused_probe)
+    monkeypatch.setattr(session_kanban, "_TURNS_DONE", threading.Event())
+    monkeypatch.setattr(os, "_exit", exits.append)
+    session_kanban._watch_submitter(Path(path), context["run_id"])
+    assert checking.wait(5)
+    session_kanban._record_worker_result(context, 1, "", storage_failure=True)
+    resume.set()
+    watcher = next(t for t in threading.enumerate() if t.name == "kanban-submitter-watch")
+    watcher.join(5)
+    assert exits == [] and session_kanban.worker_result(path, context)["terminal_storage_failure"] is True

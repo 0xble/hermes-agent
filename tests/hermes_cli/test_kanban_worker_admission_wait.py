@@ -114,3 +114,19 @@ async def test_an_unsettled_receipt_ends_on_the_bound_turns_storage_failure(monk
         receipt = await asyncio.wait_for(kanban_worker_client._await_receipt(
             client, params, str(tmp_path / 'kanban.db'), kanban_worker_client._Claim(answered=0.0)), 5)
     assert receipt['status'] == 'unknown'
+
+
+@pytest.mark.asyncio
+async def test_a_reconnect_never_postpones_the_storage_result_check(monkeypatch, tmp_path):
+    """Each new connection re-reads the receipt; the check's clock must survive it, or short-lived
+    connections that keep answering ``started`` avoid the check forever."""
+    monkeypatch.setattr(kanban_worker_client, 'RECEIPT_POLL_S', 0)
+    monkeypatch.setattr(kanban_worker_client, 'STORAGE_RESULT_CHECK_S', 600)
+    monkeypatch.setattr(kanban_worker_client, '_bound_result',
+                        lambda params, db: {'exit_code': 1, 'last_output': '', 'terminal_storage_failure': True})
+    params = {'board': 'b', 'task_id': 't1', 'run_id': 1, 'claim_lock': 'lock'}
+    claim = kanban_worker_client._Claim(answered=0.0, session_id='s1', admission_id='a1')
+    async with GatewayClient(_OpenReceiptOwner()) as client:
+        receipt = await asyncio.wait_for(kanban_worker_client._await_receipt(
+            client, params, str(tmp_path / 'kanban.db'), claim), 5)
+    assert receipt['status'] == 'unknown'

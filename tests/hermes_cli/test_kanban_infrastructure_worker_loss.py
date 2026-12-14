@@ -264,6 +264,43 @@ def test_a_live_bound_interpreter_still_writing_its_result_keeps_the_claim(board
     assert (row["status"], row["claim_lock"], row["consecutive_failures"]) == ("running", lock, 0)
 
 
+def test_ttl_reclaim_alone_ends_a_stale_submitter_on_a_storage_failure_and_keeps_the_claim(board):
+    """With max-runtime and stale-heartbeat checks off, the TTL path must still end a submitter
+    stuck on an unsettled receipt, and must not release the run for replay."""
+    from tests.hermes_cli.test_kanban_managed_worker_loss import _absent_pid
+    tid = "t_ttl_stuck"
+    _storage_result(board, tid, pid=_absent_pid(base=3_980_000), expired=True, admission=("started", None))
+    board.conn.execute("UPDATE tasks SET last_heartbeat_at = ? WHERE id = ?",
+                       (board.state(tid)["claim_expires"] - kb.DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS - 600, tid))
+    board.conn.commit()
+    submitter, signals = board.state(tid)["worker_pid"], []
+    assert kb.release_stale_claims(board.conn, signal_fn=lambda p, s: signals.append(p)) == 0
+    assert signals == [submitter]
+    row = board.state(tid)
+    assert (row["status"], row["consecutive_failures"]) == ("running", 0) and row["claim_lock"]
+
+
+@pytest.mark.parametrize("current_output, charged", [("", True), ("WriterMutexTimeout: waited 30s", False)])
+def test_an_earlier_attempts_save_failure_in_the_log_never_excuses_a_current_card_failure(
+        board, current_output, charged):
+    """The per-task log spans attempts. A bound run's exact result is judged by its own output."""
+    from tests.hermes_cli.test_kanban_managed_worker_loss import _absent_pid
+    tid = "t_stale_log"
+    run = board.running(tid, claim_expires_in=900, heartbeat_age=30, worker_lost="managed_worker_exception")
+    lock = board.state(tid)["claim_lock"]
+    binding = dict(pid=_absent_pid(base=3_985_000), claim_lock=lock)
+    board.event(tid, run, "worker_bound", binding, 1)
+    board.event(tid, run, "worker_result", dict(binding, exit_code=1, last_output=current_output), 2)
+    board.conn.commit()
+    log = kb.worker_log_path(tid)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("previous attempt: WriterMutexTimeout: waited 30s\n", encoding="utf-8")
+    board.tick()
+    meta = json.loads(board.run(run)["metadata"] or "{}")
+    assert board.state(tid)["consecutive_failures"] == (1 if charged else 0)
+    assert bool(meta.get("infrastructure")) is not charged
+
+
 def test_card_side_worker_exception_is_not_mistaken_for_a_channel_loss(board):
     """The worker's broad exception frame is deliberately not infrastructure."""
     run_id = board.running("t_card_exception", claim_expires_in=900, heartbeat_age=30,
