@@ -11,6 +11,7 @@ import pytest
 
 from gateway.bot_loop_guard import BotLoopGuard, BotLoopGuardSettings, load_settings, settings_from_config
 from gateway.session import Platform, SessionSource
+from gateway.session_state import SessionState, TurnState
 
 GROUP_CHAT = "-1001234567890"
 OTHER_GROUP = "-1009876543210"
@@ -127,7 +128,7 @@ async def test_busy_path_counts_a_bot_message_once_before_steering(monkeypatch, 
     runner._effective_busy_text_mode = lambda source: "steer"
     runner._route_plaintext_approval_while_busy = AsyncMock(return_value=False)
     runner._delivery_adapter_for = lambda source: SimpleNamespace(_pending_messages={})
-    runner._peek_session_state = lambda key: SimpleNamespace(turn=SimpleNamespace(agent=object()))
+    runner._peek_session_state = lambda session_key: SessionState(turn=TurnState(agent=object()))
     steer = AsyncMock(return_value=runner._BusySteerOutcome(
         effective_mode="steer", demoted_for_subagents=False,
         demoted_for_compression=False, steered=True, redirected=False,
