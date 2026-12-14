@@ -410,8 +410,10 @@ def _arm_rate_limit_cooldown(
     if reason not in _SHARED_COOLDOWN_REASONS:
         return None
     if getattr(agent, "_shared_primary_probe_token", None):
-        from agent.shared_primary_cooldown import primary_probe_is_owned
+        from agent.shared_primary_cooldown import primary_probe_is_owned, retain_probe_evidence
         if primary_probe_is_owned(agent):
+            # The lease owner settles later; a headerless retry must not lose this hint.
+            retain_probe_evidence(agent, reason, reset_at)
             return 0
     request_id = str(getattr(agent, "_current_api_request_id", "") or "").strip()
     if not request_id:

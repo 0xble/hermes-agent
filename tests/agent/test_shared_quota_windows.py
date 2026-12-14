@@ -385,11 +385,16 @@ def test_retry_upgrades_transient_window(monkeypatch, caplog, probe, status, mes
         assert "172800" in caplog.text
 
 
-def test_first_overload_survives_headerless_retry_with_pending_fallback(caplog, monkeypatch):
+@pytest.mark.parametrize("probe", [False, True])
+def test_first_overload_survives_headerless_retry_with_pending_fallback(caplog, monkeypatch, probe):
     from tests.agent.test_quota_429_advances_chain import h
     agent = h._agent("telegram")
     monkeypatch.setattr(agent, "_api_max_retries", 2)
     primary = store.live_route_from_agent(agent)
+    if probe:
+        # A due ordinary backoff makes this turn the primary's half-open probe.
+        store.arm_cooldown(primary, reason="rate_limit")
+        monkeypatch.setattr(time, "time", lambda: NOW + 61)
     hints = iter(["172800", None])
 
     def respond(route, _now):
@@ -400,7 +405,7 @@ def test_first_overload_survives_headerless_retry_with_pending_fallback(caplog, 
     _, calls, _ = h._drive(agent, respond)
     assert [route for route, _ in calls] == [h.PRIMARY, h.PRIMARY, h.FALLBACK]
     record = store.active_cooldown(primary)
-    assert record and record["reset_at"] == NOW + DAY
+    assert record and record["reset_at"] == time.time() + DAY
     assert "172800" in caplog.text
 
 

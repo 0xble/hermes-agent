@@ -994,6 +994,25 @@ def _fail_agent_probe(agent, reason=None, reset_at=None) -> bool:
     return settle_primary_probe_on_exit(agent, reason=reason, reset_at=reset_at)
 
 
+def retain_probe_evidence(agent, reason, reset_at) -> None:
+    """Keep validated reset evidence for the held primary lease until that lease settles."""
+    from agent.fallback_cooldown import upgrades_transient_backoff
+    token = _probe_token_value(getattr(agent, "_shared_primary_probe_token", None))
+    if token and upgrades_transient_backoff(reason, reset_at):
+        agent._shared_primary_probe_evidence = (token, reason, reset_at)
+
+
+def _probe_evidence(agent, token, reason, reset_at):
+    """Prefer this exit's own validated evidence, else what the same lease saw earlier."""
+    from agent.fallback_cooldown import upgrades_transient_backoff
+    retained = getattr(agent, "_shared_primary_probe_evidence", None)
+    agent._shared_primary_probe_evidence = None
+    if (isinstance(retained, tuple) and retained[0] == token
+            and not upgrades_transient_backoff(reason, reset_at)):
+        return retained[1], retained[2]
+    return reason, reset_at
+
+
 def settle_primary_probe_on_exit(agent, *, reason=None, reset_at=None) -> bool:
     """Settle a held primary probe exactly when the request leaves the primary route.
 
@@ -1017,10 +1036,12 @@ def settle_primary_probe_on_exit(agent, *, reason=None, reset_at=None) -> bool:
         if reason is not None and reason_value not in _PROBE_OUTAGE_REASONS:
             settled = _release_probe(route, outage_id, token)
         else:
+            reason, reset_at = _probe_evidence(agent, token, reason, reset_at)
             settled = _settle_probe(route, outage_id, token, success=False, reset_at=reset_at, reason=reason)
     # The primary exit consumes the local lease even if clear/takeover or an I/O
     # failure prevented settlement. A stale token must never bypass future arming.
     agent._shared_primary_probe_token = None
+    agent._shared_primary_probe_evidence = None
     if settled:
         if reason not in {"success", "primary_success", "interrupt", "cancel", "release"}:
             agent._shared_primary_probe_failed_outage_id = outage_id
