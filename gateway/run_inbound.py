@@ -1191,17 +1191,18 @@ class GatewayInboundMixin(
         adapter = self._delivery_adapter_for(source)
         if self._draining or adapter is None or running_agent is None:
             return False
-        from gateway.response_filters import is_agent_origin_text
-        human = _is_human_event(event) and not is_agent_origin_text(event.text)
-        human_preempts = human and self._human_preempts_autonomous_turn(event, state)
-        if human and mode == "steer" and not human_preempts and event.reply_expected is not False:
-            from gateway.run_turn_pending_preemption import signal_queued_person
-            signal_queued_person(event, running_agent)
+        # Human provenance gates the preemption decision for both typed text and attachments.  An
+        # event may carry text and media while still being a bot, webhook, notification or relay.
+        human_preempts = (_is_human_event(event)
+                          and self._human_preempts_autonomous_turn(event, state))
         media_preempts = (event.message_type in _PREEMPTING_MEDIA_TYPES and mode == "queue"
                           and not superseded and not getattr(source, "is_bot", False)
                           and human_preempts)
         text_busy = (event.message_type == MessageType.TEXT and mode != "steer"
                      and not superseded and self._effective_busy_text_mode(source) == "queue")
+
+        # A voice transcription can finish after the same agent starts a new turn.
+        generation = self._current_session_run_generation(_quick_key)
 
         def yield_machine_to_durable_input():
             from gateway.run_turn_pending_preemption import schedule_authority_machine_preemption
@@ -1209,7 +1210,7 @@ class GatewayInboundMixin(
                 event._gateway_machine_preemption_scheduled = True
                 schedule_authority_machine_preemption(
                     self, event, source, _quick_key, state, state.turn,
-                    self._current_session_run_generation(_quick_key), running_agent,
+                    generation, running_agent,
                 )
 
         preemptible_input = event.message_type == MessageType.TEXT or event.message_type in _PREEMPTING_MEDIA_TYPES
@@ -1217,6 +1218,8 @@ class GatewayInboundMixin(
             if human_preempts:
                 if ((mode == "queue" and (event.message_type == MessageType.TEXT or media_preempts))
                         or (mode == "steer" and preemptible_input)):
+                    # Keep the user message as a durable FIFO row and cut the machine turn
+                    # cooperatively; admission never awaits publication or the interrupt.
                     yield_machine_to_durable_input()
                 else:
                     # Steer mode keeps queue semantics: saved as a queued row, say so.

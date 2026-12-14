@@ -647,52 +647,25 @@ class _RedirectableAgent(_RunningAgent):
 
 
 @pytest.mark.asyncio
-async def test_committed_photo_prompts_answer_without_cutting_folded_turn(tmp_path, monkeypatch):
-    from agent.plugin_live_notes import append_continuation_notice
-
-    def opener(runner, source, turn, agent):
-        _goal_turn(runner, source, turn, agent)
-        agent._turn_user_intervened = True
-        agent._turn_reply_expected = True
-        agent._current_turn_id = 'folded'
-        agent.platform = 'telegram'
-
-    async def after_commit(runner, source, turn, agent):
-        messages = [{'role': 'tool', 'content': 'receipt'}]
-        assert append_continuation_notice(agent, messages)
-        assert 'queued' in messages[-1]['content']
-        assert 'check now' not in messages[-1]['content']
-        assert not append_continuation_notice(agent, [{'role': 'tool', 'content': 'second'}])
-        agent._current_turn_id = 'successor'
-        agent._turn_user_intervened = False
-        assert not append_continuation_notice(agent, [{'role': 'tool', 'content': 'third'}])
-
-    image = tmp_path / 'caption.jpg'
-    image.write_bytes(b'image')
-    rows, steers, interrupts, _ = await _queued_behind(
-        tmp_path, monkeypatch, opener, 'caption', mode='steer', message_type=MessageType.PHOTO,
-        attachment=image, after_admit=after_commit, wait_for_busy=False)
-    assert [row['request_id'] for row in rows] == ['caption']
-    assert not steers and not interrupts
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('complete', [True, False])
-async def test_voice_redirects_machine_with_transcript_not_caption_alone(tmp_path, monkeypatch, complete):
+@pytest.mark.parametrize('clips, successes', [(1, 1), (1, 0), (2, 1)])
+async def test_voice_redirects_machine_with_transcript_not_caption_alone(tmp_path, monkeypatch, clips, successes):
     runner, authority, source, _, _, turn = await _setup(tmp_path, monkeypatch, 'steer')
     agent = _RedirectableAgent()
     _goal_turn(runner, source, turn, agent)
+    paths = ['note.ogg', 'second.ogg'][:clips]
+
     async def transcribe(*args, **kwargs):
-        return ('caption plus speech', ['speech']) if complete else ('caption', [])
+        return ('caption plus speech', ['speech']) if successes else ('caption', [])
+
     monkeypatch.setattr(runner, '_transcribe_and_echo_pending_voice', transcribe)
     monkeypatch.setattr(runner, '_pending_event_audio_paths', lambda event: event.media_urls)
     try:
         event = MessageEvent(text='caption', message_type=MessageType.VOICE, source=source,
-                             media_urls=['note.ogg'], media_types=['audio/ogg'], reply_expected=True)
+                             media_urls=paths.copy(), media_types=['audio/ogg'] * clips, reply_expected=True)
         consumed = await runner._hm_busy_preempt(event, source, runner._session_key_for_source(source))
-        if not complete:
+        if successes < clips:
             assert not consumed and not agent.redirects and not agent.steers
-            assert event.media_urls == ['note.ogg'] and event.text == 'caption'
+            assert event.media_urls == paths and event.text == 'caption'
             return
         assert consumed
         assert len(agent.redirects) == 1 and agent.redirects[0].endswith('caption plus speech')
@@ -722,9 +695,15 @@ async def test_voice_transcribed_after_its_turn_ended_queues_with_media(tmp_path
     try:
         event = MessageEvent(text='caption', message_type=MessageType.VOICE, source=source,
                              media_urls=['note.ogg'], media_types=['audio/ogg'], reply_expected=True)
+        tasks = []
+        monkeypatch.setattr(runner, '_retain_background_task', tasks.append)
         consumed = await runner._hm_busy_preempt(event, source, key)
         assert not consumed and not agent.redirects and not agent.steers
         assert event.media_urls == ['note.ogg'] and event.text == 'caption'
+        if commit := getattr(event, '_on_commit', None):
+            commit()
+            await asyncio.gather(*tasks)
+        assert not turn.agent.interrupts
     finally:
         authority.db.close()
 

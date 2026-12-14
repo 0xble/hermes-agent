@@ -72,37 +72,6 @@ def with_plugin_notices(agent: Any, row: dict[str, Any]) -> dict[str, Any]:
     return combined
 
 
-def _reply_checkpoint(agent: Any, *, correction: bool) -> None:
-    """One host instruction at a safe continuation, never a message to the chat.
-
-    Only real pressure asks for an answer: a person's message committed to the
-    queue behind this turn, or a human steer joining this request. An ordinary
-    multi-step turn with nobody waiting keeps working undisturbed.
-    """
-    turn = getattr(agent, "_current_turn_id", None)
-    if (not turn or getattr(agent, "platform", None) != "telegram"
-            or getattr(agent, "is_subagent", False) or getattr(agent, "_delegate_depth", 0)):
-        return
-    queued = getattr(agent, "_queued_person_turn", None) == turn
-    # A steer can arrive after this iteration drained its inputs. Don't prompt a
-    # silent machine turn until the correction actually joins its model request.
-    steered = correction and getattr(agent, "_turn_user_intervened", False) is True
-    if not (queued or steered):
-        return
-    # Renew only for a new human steer; machine steers never repeat the notice.
-    key = (turn, queued, getattr(agent, "_human_steer_count", 0))
-    if getattr(agent, "_reply_checkpoint", None) == key:
-        return
-    agent._reply_checkpoint = key
-    queue_plugin_notice(agent, "reply_checkpoint", (
-        ("A follow-up from the person is queued separately. Do not infer its contents. " if queued
-         else "The person just joined this turn. ")
-        + "Give them a useful final reply now from verified results if possible. Do not send an "
-        "acknowledgment or progress report. If work remains, preserve approvals and secure its "
-        "continuation before ending this turn. Do not repeat completed actions."
-    ))
-
-
 def append_redirect_correction(agent: Any, messages: list[dict], text: str, checkpoint: str) -> None:
     """Compose pending controls before the redirect's fresh correction is persisted.
 
@@ -113,7 +82,6 @@ def append_redirect_correction(agent: Any, messages: list[dict], text: str, chec
     from agent.message_metadata import append_message
     from agent.steer_delivery import report_steer_delivered
 
-    _reply_checkpoint(agent, correction=True)
     steer_text = agent._drain_pending_steer()
     human_text = f"{steer_text}\n\n{text}" if steer_text else text
     correction = f"[Context from the interrupted assistant response]\n{checkpoint}\n\n{human_text}"
@@ -150,7 +118,6 @@ def append_continuation_notice(agent: Any, messages: list[dict], steer_text: str
 
     row = steer_user_row(steer_text) if steer_text else {
         "role": "user", "content": "", "display_kind": "internal_notification"}
-    _reply_checkpoint(agent, correction=bool(steer_text))
     row = with_plugin_notices(agent, row)
     if not row["content"]:
         return False

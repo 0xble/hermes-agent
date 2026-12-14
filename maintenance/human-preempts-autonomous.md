@@ -24,14 +24,6 @@ classification.
   boundary. A complete voice transcript can redirect the same machine turn after
   a generation check. Partial transcription keeps the media and caption together
   for admission. Photos and documents still queue.
-- On Telegram, a model-only reminder to answer from verified results and
-  preserve unfinished work joins the next complete tool batch only under real
-  pressure: a person's follow-up committed to the queue behind this turn, or a
-  human steer or redirect incorporated into it. Each new human steer renews it;
-  machine steers never do. A turn with nobody waiting keeps working. The queued
-  content is never injected, tools never replay and answers are not cut off. No
-  new platform sends or progress settings. This is guidance, not a bound on
-  model or tool runtime.
 - The running turn answers incorporated typed input. Its reply expectation moves
   only when a steer is inserted into model history. Input buffered after the last
   boundary becomes a human successor without changing the predecessor's silence
@@ -58,8 +50,6 @@ classification.
 in `_handle_active_session_busy_message` and `_resolve_busy_steer_or_redirect`.
 `gateway/run_inbound.py` and `gateway/run_turn_pending_preemption.py`: the authority-owned busy path.
 `gateway/run_goals.py`: post-turn continuation admission.
-`agent/plugin_live_notes.py`: combine reply guidance with existing host notices
-and corrections before persistence. Keep the prompt prefix and tool results intact.
 
 ## Verification
 
@@ -81,9 +71,9 @@ exercise delivery through the adapter after the durable queue drains.
 - Evidence (2026-11-15): under the session authority, "check now" was admitted
   behind a 68-call goal turn and waited 12 minutes with no reply. Steering it in
   instead was reverted: a restart would have lost it.
-- Upstream `16f2d5e1526f` supports busy voice transcription but not the
-  fork's autonomous-turn redirect and durable admission checkpoint.
-  Exercise the model request with `scripts/run_tests.sh tests/agent/test_plugin_live_notes_delivery.py`.
+- Upstream `16f2d5e1526f` transcribes busy voice but does not redirect an
+  autonomous turn with it. Exercise the voice path with
+  `scripts/run_tests.sh tests/gateway/test_authority_busy_preempt_parity.py -k voice`.
 - Upstream has no equivalent; upstream defaults to `interrupt`, which applies to
   every turn. Retire this when upstream distinguishes autonomous turns in busy
   admission.
