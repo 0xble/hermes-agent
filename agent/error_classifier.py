@@ -179,6 +179,8 @@ _LONG_QUOTA_WINDOW_PATTERNS = (
     # the window turns over, not throttled for a retry.
     "hour usage limit",
 )
+# Explicit cycle exhaustion on a 429. The billing-cycle suffix is optional wording.
+_MONTHLY_ROUTE_LIMIT_PATTERNS = ("reached your monthly usage limit", "monthly usage limit reached")
 _QUOTA_WINDOW_PATTERNS = _LONG_QUOTA_WINDOW_PATTERNS + ("quota exceeded", "quota_exceeded", "upgrade for higher limits")
 # An account wall on a 403, 404, 429 or status-less body; bare "billing" is not one.
 _ACCOUNT_WALL_PATTERNS = _BILLING_PATTERNS + _QUOTA_WINDOW_PATTERNS + (
@@ -1381,7 +1383,7 @@ def _status_429(c: _Ctx) -> Verdict:
         ctx = {"upstream_provider": upstream} if upstream else {}
         return _v(_R.upstream_rate_limit, should_fallback=True, error_context=ctx)
     # A cycle limit is a route 429, not credential billing. The wording may omit a reset.
-    if "reached your monthly usage limit for this billing cycle" in c.msg:
+    if any(p in c.msg for p in _MONTHLY_ROUTE_LIMIT_PATTERNS):
         return _v(_R.rate_limit, **_ROTATE_FALLBACK, error_context={
             "quota_exhausted": True, "monthly_quota": True,
         })

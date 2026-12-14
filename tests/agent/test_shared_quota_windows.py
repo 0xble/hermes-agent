@@ -563,3 +563,70 @@ def test_live_probe_ownership_after_binding(monkeypatch, auxiliary):
         assert store.read_cooldown(route) is None
     else:
         assert store.monthly_probe_failed(agent, FailoverReason.rate_limit)
+
+
+@pytest.mark.parametrize("held", ["backoff", "recheck"])
+def test_renewal_from_another_binding_supersedes_an_older_probe(monkeypatch, held):
+    store.arm_cooldown(ROUTE, reason="rate_limit", reset_at=monthly() if held == "recheck" else None)
+    monkeypatch.setattr(time, "time", lambda: NOW + (DAY + 1 if held == "recheck" else 61))
+    record = store.read_cooldown(ROUTE)
+    assert record
+    probe = store.claim_probe(ROUTE, record["outage_id"])
+    assert probe.token
+    end = time.time() + 10 * DAY
+    store.arm_cooldown(ROUTE, reason="rate_limit", reset_at=monthly(end), request_id="fallback")
+    assert not store._settle_probe(ROUTE, record["outage_id"], probe.token, success=False, reason="server_error")
+    current = store.active_cooldown(ROUTE)
+    assert current["reset_at"] == end and current["monthly_quota"] == "confirmed"
+    assert not current.get("probe_owner")
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_top_level_cycle_reset_beside_nested_error(wrapped):
+    import httpx
+    msg = "You've reached your monthly usage limit for this billing cycle."
+    inner = httpx.HTTPStatusError("HTTP 429", request=httpx.Request("GET", ROUTE[1]), response=httpx.Response(
+        429, json={"error": {"message": msg}, "reset_at": NOW + 10 * DAY}))
+    err: Exception = inner
+    if wrapped:
+        err = Exception("provider error")
+        err.__cause__ = inner
+    hint = cooldown.route_reset_hint(classify_api_error(err), extract_api_error_context(err), err)
+    assert hint == cooldown.MonthlyQuota(NOW + 10 * DAY, True)
+
+
+@pytest.mark.parametrize("message, held", [
+    ("You've reached your monthly usage limit.", "recheck"),
+    ("Monthly usage limit reached. Upgrade your plan.", "recheck"),
+    ("Rate limit exceeded. Retry later.", None),
+])
+def test_monthly_wording_without_billing_cycle_suffix(message, held):
+    from tests.agent.test_noninteractive_fallback_retry import _ProviderError
+    err = _ProviderError(429, message, retry_after="300")
+    classified = classify_api_error(err)
+    assert classified.reason == FailoverReason.rate_limit
+    hint = cooldown.route_reset_hint(classified, extract_api_error_context(err), err)
+    record = store.arm_cooldown(ROUTE, reason="rate_limit", reset_at=hint)
+    assert record.get("monthly_quota") == held
+    assert record["reset_at"] == (NOW + DAY if held else NOW + 300)
+
+
+def test_credential_billing_is_not_a_monthly_route_limit():
+    from tests.agent.test_noninteractive_fallback_retry import _ProviderError
+    classified = classify_api_error(_ProviderError(402, "Insufficient credits. Add more credits to continue."))
+    assert classified.reason == FailoverReason.billing
+    assert not (classified.error_context or {}).get("monthly_quota")
+
+
+def test_held_voice_route_keeps_the_healthy_session_model(monkeypatch):
+    from tests.agent.test_quota_429_advances_chain import h
+    agent = h._agent("telegram", with_fallback=False)
+    voice = (h.FALLBACK[0], h._FALLBACK_BASE, h.FALLBACK[1])
+    store.arm_cooldown(voice, reason="rate_limit", reset_at=monthly())
+    monkeypatch.setattr(agent, "_voice_turn_pending", True, raising=False)
+    monkeypatch.setattr("agent.auxiliary_task_config._get_auxiliary_task_config", lambda *a, **kw: {
+        "provider": h.FALLBACK[0], "model": h.FALLBACK[1], "base_url": h._FALLBACK_BASE,
+    })
+    result, calls, _ = h._drive(agent, lambda *_: h._ok("served by session model"))
+    assert [route for route, _ in calls] == [h.PRIMARY]
+    assert result["final_response"] == "served by session model"

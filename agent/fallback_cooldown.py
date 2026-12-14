@@ -298,9 +298,9 @@ def _overload_hint(payload, retry, hint):
 def route_reset_hint(classified, context, error):
     """Retry-After is a minimum wait, never evidence of a billing-cycle renewal."""
     hint = context.get("reset_at") if isinstance(context, dict) else None
-    payload = _extract_error_body(error)
-    if isinstance(payload.get("error"), dict):
-        payload = payload["error"]
+    outer = _extract_error_body(error)
+    # Providers put reset fields beside or inside ``error``; the nested value wins.
+    payload = {**outer, **(outer["error"] if isinstance(outer.get("error"), dict) else {})}
     headers = _from_cause_chain(error, _headers_of, {})
     retry = headers.get("Retry-After") or headers.get("retry-after")
     if (getattr(classified, "error_context", None) or {}).get("monthly_quota"):

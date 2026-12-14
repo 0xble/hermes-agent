@@ -175,6 +175,12 @@ def begin_voice_turn_route(agent: Any, messages: list[dict[str, Any]], system_pr
             reason = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
         if not reason and not _fits(agent, messages, system_prompt):
             reason = "the conversation is larger than its context window"
+        from agent.shared_primary_cooldown import (
+            ProbeClaimKind, claim_monthly_fallback, live_route_from_agent, settle_primary_probe_on_exit,
+        )
+        claim = None if reason else claim_monthly_fallback(live_route_from_agent(agent))
+        if claim is not None and claim.kind not in (ProbeClaimKind.CLEARED, ProbeClaimKind.CLAIMED):
+            reason = "its monthly usage limit is still in effect"
         if reason:
             _reinstall(agent, state)
             _warn_once(agent, target, reason)
@@ -182,8 +188,9 @@ def begin_voice_turn_route(agent: Any, messages: list[dict[str, Any]], system_pr
             return agent._cached_system_prompt or system_prompt
         # A successful bind supersedes either turn-start lease. A rejected
         # bind keeps the original route and its right to probe.
-        from agent.shared_primary_cooldown import settle_primary_probe_on_exit
         settle_primary_probe_on_exit(agent, reason="release")
+        if claim is not None and claim.kind == ProbeClaimKind.CLAIMED:
+            agent._shared_fallback_cooldown_record = claim.record
         if (choice := getattr(agent, "_route_pool_choice", None)) is not None:
             choice.commit()  # the voice model takes the turn: its pool key is now in use
         from agent.chat_completion_helpers import rewrite_prompt_model_identity

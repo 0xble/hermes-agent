@@ -610,9 +610,9 @@ def arm_cooldown(
                 prior_count = 0
             still_active = _active(old, now)
             old_reset = float(old.get("reset_at", 0) or 0) if still_active else 0.0
-            if still_active and old.get("probe_owner") and old.get("monthly_quota"):
-                return None  # Only the lease owner can settle a monthly probe.
             requested_reset, monthly = _route_window(reason, reset_at, now, previous=old)
+            if still_active and old.get("probe_owner") and old.get("monthly_quota") and monthly != "confirmed":
+                return None  # Only the lease owner settles a monthly probe, unless a renewal date supersedes it.
             if still_active and old_reset > now and _keep_window(old, reason, monthly, requested_reset):
                 if changed:
                     _write_state(path, state)
@@ -684,6 +684,10 @@ def arm_cooldown(
                 entry["monthly_quota"] = monthly
             if same_outage:
                 _carry_outage_state(entry, old)
+            if monthly and entry.pop("probe_owner", None):
+                # Cycle evidence supersedes an older probe: its settlement must not erase this window.
+                entry.pop("probe_until", None)
+                entry["state"] = "active"
             if prior_ids:
                 entry["failure_request_ids"] = sorted(prior_ids)[-16:]
             state["routes"][key] = entry
