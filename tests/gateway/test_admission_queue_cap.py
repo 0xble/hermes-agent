@@ -130,7 +130,7 @@ async def test_submit_overflow_respects_stopping_guards(tmp_path, monkeypatch, g
 @pytest.mark.parametrize('held', ['r0', 'cancelled-earlier'])
 async def test_submit_overflow_leaves_a_held_head_queued_but_wakes_past_a_stale_hold(tmp_path, monkeypatch, held):
     """``held_requests`` keeps cancelled/edited ids, so only a hold naming the queued head keeps it
-    queued; the drain's ``holds_head`` decides that, not a non-empty set."""
+    queued; the drain's ``held_through`` decides that, not a non-empty set."""
     from gateway import session_finite
     from persistence_assembly import close_stores_under
     from tests.gateway.test_session_end_delegations import _open, _owner

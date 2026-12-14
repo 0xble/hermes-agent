@@ -73,8 +73,9 @@ async def test_unproven_input_does_not_pass_a_relay(_no_retry_clock):
     del unknown['payload']['native_text_v1']['attended_activity']
     person = _person_row('3', 'm2')
     assert await retry.claimable_head(object(), [relay, unknown, person]) == (relay, ())
-    note = _plugin_row('4', 'desk', 'b')
-    note['payload'] = {'local_automation_v1': {'identity': '["completion","job"]'}}
+    identity = '["completion","job",123]'
+    note = {'admission_id': '4', 'status': 'queued', 'principal_id': 'automation:local',
+            'request_id': identity, 'payload': {'local_automation_v1': {'identity': identity}}}
     assert await retry.claimable_head(object(), [relay, note, person]) == (relay, ())
 
 
@@ -89,8 +90,11 @@ async def test_other_plugin_turns_keep_their_fifo_place(_no_retry_clock):
     row, passing = await retry.claimable_head(object(), [relay, other, person])
     assert row is relay and passing == ()
 
+
 @pytest.mark.asyncio
-async def test_relay_gets_a_turn_even_under_continuous_native_input(tmp_path, monkeypatch):
+@pytest.mark.parametrize('deferred_until', [0, 5])
+async def test_relay_gets_a_turn_even_under_continuous_native_input(tmp_path, monkeypatch, deferred_until):
+    from gateway.reply_latency import stamp_received
     from gateway.session_contract import SessionRef
     from gateway.platforms.event import MessageEvent
     from gateway.session_ingress_context import native_callback
@@ -111,16 +115,111 @@ async def test_relay_gets_a_turn_even_under_continuous_native_input(tmp_path, mo
     try:
         await authority._drain(ref)
         seen.clear()
+        if deferred_until:
+            monkeypatch.setattr(retry, 'retry_state', lambda store, admission_id: {
+                'due_at': float('inf') if len(seen) < deferred_until else 0})
         assert await runner._admit_plugin_injection(
             adapter, source, session_key=metadata['gateway_session_key'], session_id=ref.session_id,
             content='relay', plugin_id='session-relay')
         for i in range(6):
             event = MessageEvent(text=str(i), source=adapter.build_source(**_SOURCE, message_id=str(i)),
                                  message_id=str(i))
-            vars(event)['_attended_activity_received_at'] = 1000.0 + i
+            assert stamp_received(event) is not None
             with native_callback(runner, event, tmp_path):
                 await authority.admit_native(event)
         await authority._drain(ref)
-        assert seen == ['0', '1', '2', '3', 'relay', '4', '5']
+        expected = list('012345')
+        expected.insert(max(4, deferred_until), 'relay')
+        assert seen == expected
+    finally:
+        runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stop', ['none', 'before_photo', 'during_claim', 'late_photo'])
+async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypatch, stop):
+    from pathlib import Path
+
+    from gateway import session_queue_hold
+    from gateway.config import Platform, PlatformConfig
+    from gateway.platforms.event import MessageEvent, MessageType
+    from gateway.reply_latency import record_received
+    from gateway.session_ingress_context import native_callback, register_transport_home
+    from gateway.session_results import execution_result
+    from plugins.platforms.telegram.adapter import TelegramAdapter
+    from tests.gateway.test_automation_notification_category import _authority
+
+    from gateway.session_authority import SessionAuthority
+
+    schedule = SessionAuthority._schedule
+    runner, authority = await _authority(tmp_path, monkeypatch)
+    monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', '42')
+    adapter = TelegramAdapter(PlatformConfig(enabled=True, token='fixture', typing_indicator=False))
+    runner.adapters = {Platform.TELEGRAM: adapter}
+    runner._wire_adapter_handlers(adapter)
+    register_transport_home(runner, None, tmp_path)
+    source = adapter.build_source(chat_id='42', chat_type='dm', user_id='42', thread_id='77')
+    route = runner.session_store._generate_session_key(source)
+    image = tmp_path / 'photo.png'
+    data = b'\x89PNG\r\n\x1a\nphoto'
+    image.write_bytes(data)
+    seen, photos = [], []
+
+    async def admit(event):
+        with native_callback(runner, event, tmp_path):
+            assert record_received(event) is not None
+            return await authority.admit_native(event)
+
+    async def execute(event):
+        seen.append(event.text)
+        if event.text == 'seed':
+            for content in ('first', 'second'):
+                assert await runner._admit_plugin_injection(
+                    adapter, source, session_key=route, session_id=ref.session_id,
+                    content=content, plugin_id='session-relay')
+            generation = authority._handle(ref).execution_generation
+            if stop == 'before_photo':
+                assert session_queue_hold.hold(authority, ref, generation)
+            async def photo():
+                await admit(MessageEvent(text='look', source=source, message_id='2', message_type=MessageType.PHOTO,
+                                         media_urls=[str(image)], media_types=['image/png']))
+                image.unlink()
+
+            if stop != 'late_photo':
+                await photo()
+            if stop in ('during_claim', 'late_photo'):
+                original = authority._classic_turn_holds
+
+                async def race(key):
+                    monkeypatch.setattr(authority, '_classic_turn_holds', original)
+                    if stop == 'late_photo':
+                        # Restore the real scheduling hook with this manual drain as the active task.
+                        import asyncio
+                        authority.sessions[ref.session_id].task = asyncio.current_task()
+                        monkeypatch.setattr(authority, '_schedule', schedule.__get__(authority))
+                        await photo()
+                    else:
+                        assert session_queue_hold.hold(authority, ref, generation)
+                    return False
+
+                monkeypatch.setattr(authority, '_classic_turn_holds', race)
+        if event.message_type == MessageType.PHOTO:
+            photos.append((event.source.user_id, runner.session_store._generate_session_key(event.source),
+                           event.media_types, Path(event.media_urls[0]).read_bytes()))
+        result = execution_result.get()
+        assert result is not None
+        result['result'] = {'final_response': '', 'messages': [], 'api_calls': 1}
+
+    monkeypatch.setattr(runner, '_handle_message', execute)
+    try:
+        ref = (await admit(MessageEvent(text='seed', source=source, message_id='1'))).ref
+        await authority._drain(ref)
+        if stop in ('before_photo', 'during_claim'):
+            assert seen == ['seed']
+            assert authority.sessions[ref.session_id].passed_head == ('', 0)
+            assert session_queue_hold.release(authority, ref)
+            await authority._drain(ref)
+        assert seen == ['seed', 'look', 'first', 'second']
+        assert photos == [('42', route, ['image/png'], data)]
     finally:
         runner.session_store.close_all_db_handles()

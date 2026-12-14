@@ -932,7 +932,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
 
     def _wake_full_fifo(self, ref, exc=None):
         """Schedule a drain when a full FIFO refused new input (#166476); also ``tracked_write``'s
-        ``refused`` hook (``exc``). A held head stays queued: the drain's ``holds_head`` decides."""
+        ``refused`` hook (``exc``). A held head stays queued: the drain's ``held_through`` decides."""
         if exc is not None and getattr(exc, 'reason', None) != 'queue_full':
             return
         if self.retiring or getattr(self.runner, '_draining', False) or ref.session_id not in self.sessions:
@@ -1519,15 +1519,16 @@ class SessionAuthority(SessionAuthorityDrainMixin):
             store = authority_persistence(self)
             # Read in a worker (once per turn, on every drain): the claim below only takes the head this
             # read validated (``head=``), so input or a cancel committed meanwhile is re-read, not lost.
+            live.rescan = False
             pending = [admission_row(row) for row in await asyncio.to_thread(store.admissions.list, session_id=ref.session_id)]
             if any(row['status'] == 'unknown' for row in pending):
                 raise AuthorityRefusal('unknown_execution')
             from gateway.session_automation_retry import claimable_head
-            first, passing = await claimable_head(self, [row for row in pending if row['status'] == 'queued'],
-                                                  passed_head=live.passed_head)
-            from gateway.session_queue_hold import holds_head
-            if holds_head(live, pending, first):
-                return 'held', first
+            queued = [row for row in pending if row['status'] == 'queued']
+            first, passing = await claimable_head(self, queued, passed_head=live.passed_head)
+            from gateway.session_queue_hold import held_through
+            if (held := held_through(live, queued, first)) is not None:
+                return 'held', held
             from gateway.config import Platform
             if live.source.platform == Platform.LOCAL:
                 # A reasoning command or a model pick made while the previous turn ran lands here, at the
@@ -1612,7 +1613,12 @@ class SessionAuthority(SessionAuthorityDrainMixin):
                     return 'automation_wait', first
             self._require_admission_open(owned_work=True)
             from gateway.session_runtime_workers import tracked_write
-            live.rescan = False  # a _schedule from here on may not be visible to this claim's read
+            if live.rescan and first is not None:
+                # A native admission can commit during route preflight without taking mutation_lock.
+                # Revalidate priority, not just the FIFO head: more automation must not starve it.
+                from gateway.session_automation_retry import priority_changed
+                if await priority_changed(self, store, ref, live, first):
+                    return False, first
             # The row these checks validated, never whichever is first when the write runs: a
             # cancellation commits from a worker thread and can advance the FIFO at any point.
             head = first['admission_id'] if first is not None else None
@@ -1626,11 +1632,11 @@ class SessionAuthority(SessionAuthorityDrainMixin):
                     except AuthorityRefusal:
                         await self._return_claim(store, claimed)
                         raise
-                    if claimed.request_id in live.held_requests:
+                    if held_through(live, queued, first) is not None:
                         await self._return_claim(store, claimed)
                         # The Stop's hold may have published this row as started: show it queued (held).
                         self._publish_pending(ref)
-                        return 'held'
+                        return False  # Re-read: Resume or a cancellation may have raced the return.
                     previous, count = live.passed_head
                     live.passed_head = (passing[0], count + 1 if previous == passing[0] else 1) if passing else ('', 0)
                 return self._stamp_claim(ref, live, admission_row(claimed) if claimed else claimed)
@@ -1774,8 +1780,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
             if row == 'held':
                 # Decided in the step the drain exits in: a Resume that landed while a held claim was
                 # being returned found this drain still running (``_schedule`` only set ``rescan``).
-                from gateway.session_queue_hold import holds_head
-                if holds_head(live, None, first):
+                if first['request_id'] in live.held_requests:
                     return None
                 continue
             if row not in ('classic_busy', 'automation_wait'):

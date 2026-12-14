@@ -171,7 +171,8 @@ def _clear_refusal(authority, row):
                                                                   admission_id=row['admission_id'])
 
 
-# Give a burst of human messages priority without starving a runnable relay in a busy chat.
+# Per live owner, count all committed passes, including during backoff. A relay that has
+# already waited through a burst gets the next turn once ready, never before its retry deadline.
 _RELAY_PASS_LIMIT = 4
 
 
@@ -209,6 +210,17 @@ async def claimable_head(authority, queued, *, passed_head=('', 0)):
                 return row, tuple(item['admission_id'] for item in queued[:index])
             break
     return head, ()
+
+
+async def priority_changed(authority, store, ref, live, first):
+    """Only a yielding head can lose its place to newly appended input."""
+    if not _yields_to_person(first):
+        return False
+    from gateway.session_authority import admission_row
+    pending = await asyncio.to_thread(store.admissions.list, session_id=ref.session_id)
+    queued = [admission_row(row) for row in pending if row.status == 'queued']
+    selected, _ = await claimable_head(authority, queued, passed_head=live.passed_head)
+    return selected is None or selected['admission_id'] != first['admission_id']
 
 
 def _native_person(row):
