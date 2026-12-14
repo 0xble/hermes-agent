@@ -8,6 +8,37 @@ import pytest
 BROWSER = ["terminal", "browser"]
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("collision", ["endpoint", "legacy"])
+def test_browser_vision_is_bound_to_the_resolved_route(collision, fallback):
+    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    cfg = _cfg(m=True)
+    if collision == "endpoint":
+        cfg["model"] = {"default": "chat", "provider": "custom", "supports_vision": True,
+                        "base_url": "https://proxy.invalid/A"}
+        route = {"provider": "custom", "model": "chat", "base_url": "https://proxy.invalid/B"}
+    else:
+        cfg["custom_providers"] = [{"name": "deepseek", "base_url": "https://legacy.invalid",
+                                    "models": {"chat": {"supports_vision": True}}}]
+        cfg["model_overrides"] = {"deepseek": {"chat": {"supports_vision": False}}}
+        route = {"provider": "deepseek", "model": "chat"}
+    if fallback:
+        assert _gate(None, fallbacks=[route], cfg=cfg)[2] is None
+    else:
+        with patch("hermes_cli.config.load_config_readonly", return_value=cfg), pytest.raises(ValueError, match="vision-capable"):
+            gate_browser_on_vision(list(BROWSER), [], ["browser"], None, **route)
+
+
+
+def test_same_endpoint_can_use_the_main_vision_flag():
+    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    cfg = {"model": {"default": "chat", "provider": "custom", "supports_vision": True,
+                     "base_url": "https://proxy.invalid/A"}}
+    route = {"provider": "custom", "model": "chat", "base_url": "https://PROXY.invalid/A/"}
+    with patch("hermes_cli.config.load_config_readonly", return_value=cfg):
+        assert gate_browser_on_vision(list(BROWSER), [], ["browser"], [route], **route) == (BROWSER, [], [route])
+
+
 def _cfg(main_vision=None, provider="p", **models):
     """Config with real per-model capability overrides (no lookup mocking): models maps name -> supports_vision
     on ``provider`` (the main route's provider too)."""

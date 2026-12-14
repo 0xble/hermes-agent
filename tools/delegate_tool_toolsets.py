@@ -131,9 +131,34 @@ def _provider_key(name: object) -> str:
     return str(name or "").strip().lower()
 
 
+def _vision_route_config(cfg: dict, identity: str, model: str, base_url: str) -> Optional[dict]:
+    """Expose only the selected provider's evidence, never a namesake or an unrelated endpoint."""
+    from hermes_cli.providers import get_provider
+    from hermes_cli.route_identity import normalize_route_base_url
+    from hermes_cli.runtime_provider_custom import _entry_url, named_custom_provider_config_path
+
+    scoped = _child_vision_cfg(cfg, identity, model)
+    path = named_custom_provider_config_path(identity, cfg)
+    if path:
+        entry = cfg[path[0]][path[1]]
+    else:
+        # Built-in tuning blocks may omit a URL. A shadowed legacy entry is not a tuning block.
+        entry = (cfg.get("providers") or {}).get(identity) or {}
+    endpoint = _entry_url(entry)
+    main = scoped.get("model") or {}
+    if isinstance(main, dict) and main.get("provider") == identity:
+        endpoint = main.get("base_url") or endpoint
+    if base_url:
+        if not endpoint and identity not in ("custom", "local"):
+            endpoint = getattr(get_provider(identity, allow_network=False), "base_url", None)
+        if normalize_route_base_url(base_url) != normalize_route_base_url(endpoint):
+            return None
+    return {**scoped, "providers": {identity: entry}, "custom_providers": []}
+
+
 def gate_browser_on_vision(
     child_toolsets: List[str], child_disabled: List[str], requested: Optional[List[str]], fallbacks: Optional[list], *,
-    provider: str, model: str, requested_provider: str = "",
+    provider: str, model: str, requested_provider: str = "", base_url: str = "",
 ) -> tuple[List[str], List[str], Optional[list]]:
     """Keep browser work on vision-capable children: ``(toolsets, disabled, fallbacks)``.
 
@@ -146,9 +171,11 @@ def gate_browser_on_vision(
 
     cfg = load_config_readonly()
 
-    def sees(route_provider: str, route_model: str, route_requested: str = "") -> Optional[bool]:
+    def sees(route_provider: str, route_model: str, route_requested: str = "", url: str = "") -> Optional[bool]:
         identity = _route_identity(route_provider, route_requested)
-        scoped = _child_vision_cfg(cfg, route_provider, route_model, identity)
+        scoped = _vision_route_config(cfg, identity, route_model, url)
+        if scoped is None:
+            return False
         # Use the backend throughout. The generic transport may declare opposite capabilities.
         verdict = _supports_vision_override(scoped, identity, route_model, requested_provider=identity)
         if verdict is None:
@@ -163,7 +190,7 @@ def gate_browser_on_vision(
     asked = bool(requested and "browser" in requested)
     if not (asked or _grants_browser_tools(child_toolsets, child_disabled)):
         return child_toolsets, child_disabled, fallbacks
-    if sees(provider, model, requested_provider) is not True:
+    if sees(provider, model, requested_provider, base_url) is not True:
         if asked:
             raise ValueError(
                 f"Subagent model {model!r} has no confirmed vision support. Delegated browser work needs a vision-capable model. "
@@ -175,7 +202,7 @@ def gate_browser_on_vision(
         return child_toolsets, child_disabled, fallbacks
     kept = [f for f in fallbacks or ()
             if isinstance(f, dict) and sees(str(f.get("provider") or ""), str(f.get("model") or ""),
-                                               str(f.get("provider") or "")) is True]
+                                           url=str(f.get("base_url") or "")) is True]
     return child_toolsets, child_disabled, (kept or None) if fallbacks else fallbacks
 
 

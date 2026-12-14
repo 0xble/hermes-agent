@@ -306,7 +306,7 @@ def _build_child_agent(
         child_toolsets, child_disabled_toolsets, rt["fallback_model"] = gate_browser_on_vision(
             child_toolsets, child_disabled_toolsets, toolsets, rt.get("fallback_model"),
             provider=str(rt.get("provider") or ""), model=str(rt.get("model") or ""),
-            requested_provider=str(rt.get("requested_provider") or ""))
+            requested_provider=str(rt.get("requested_provider") or ""), base_url=str(rt.get("base_url") or ""))
         if child_progress_cb is not None and hasattr(child_progress_cb, "toolsets"):
             child_progress_cb.toolsets = child_toolsets  # events advertise the post-gate toolsets
         child_route = dict(child_model=rt.get("model"), child_provider=rt.get("provider"),

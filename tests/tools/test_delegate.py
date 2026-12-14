@@ -1168,7 +1168,8 @@ class TestChildCredentialPoolResolution(unittest.TestCase):
         parent = _make_mock_parent()
         parent.enabled_toolsets = ["web", "browser", "mcp-MiniMax"]
         parent.requested_provider = parent.provider
-        cfg = {"model": {"provider": parent.provider, "model": parent.model, "supports_vision": True}}
+        cfg = {"model": {"provider": parent.provider, "model": parent.model,
+                         "base_url": parent.base_url, "supports_vision": True}}
 
         with patch("hermes_cli.config.load_config_readonly", return_value=cfg), patch("run_agent.AIAgent") as MockAgent:
             _build_child_agent(
