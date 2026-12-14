@@ -134,7 +134,8 @@ def test_routed_background_fork_shares_named_primary_cooldown(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize("failure", ["overload", "content_filter", "after_tool", "explicit_budget", "filter_usage",
-                                     "filter_explicit", "filter_stream", "length_usage", "length_explicit"])
+                                     "filter_explicit", "filter_stream", "length_usage", "length_explicit",
+                                     "invalid_usage", "invalid_explicit"])
 def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path, monkeypatch, failure):
     from types import SimpleNamespace
 
@@ -142,7 +143,7 @@ def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path,
         status_code = 503
 
     cfg = {"fallback_chain": [SPARE]}
-    if failure in ("explicit_budget", "filter_explicit", "length_explicit"):
+    if failure in ("explicit_budget", "filter_explicit", "length_explicit", "invalid_explicit"):
         cfg["max_input_tokens"] = 50000
     _offline_home(tmp_path, monkeypatch, {"auxiliary": {"background_review": cfg}})
     history = [{"role": role, "content": f"turn-{i}:" + " original" * 500}
@@ -166,6 +167,10 @@ def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path,
                     usage = SimpleNamespace(prompt_tokens=30000, completion_tokens=1, total_tokens=30001)
                     return SimpleNamespace(id="cut", model=child.model, usage=usage,
                                            choices=[SimpleNamespace(message=message, finish_reason="length")])
+                if failure in ("invalid_usage", "invalid_explicit"):
+                    # A billed response the transport rejects (no choices) triggers the eager fallback.
+                    usage = SimpleNamespace(prompt_tokens=30000, completion_tokens=1, total_tokens=30001)
+                    return SimpleNamespace(id="bad", model=child.model, usage=usage, choices=[])
                 if failure in ("content_filter", "filter_usage", "filter_explicit", "filter_stream"):
                     # filter_stream: a stream the filter cut mid-answer arrives as a length-truncated stub.
                     stream = failure == "filter_stream"
@@ -192,8 +197,8 @@ def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path,
             monkeypatch.setattr(child, "_execute_tool_calls", execute)
             result = child.run_conversation(user_message="Check this history", conversation_history=history)
         billed = ("after_tool", "explicit_budget", "filter_usage", "filter_explicit", "filter_stream",
-                  "length_usage", "length_explicit")
-        blocked = ("after_tool", "filter_usage", "filter_stream", "length_usage")
+                  "length_usage", "length_explicit", "invalid_usage", "invalid_explicit")
+        blocked = ("after_tool", "filter_usage", "filter_stream", "length_usage", "invalid_usage")
         if failure in billed:
             assert child.session_input_tokens >= 30000 and child._fallback_activated
             from agent.background_review import _record_review_usage_to_parent, _snapshot_review_usage
@@ -227,6 +232,43 @@ def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path,
         assert result["final_response"].endswith("Reviewed.")
         assert failure.startswith("length") or result["final_response"] == "Reviewed."
         assert child._review_input_token_budget == cfg.get("max_input_tokens", 24000)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_truncated_tool_call_retry_on_the_spare_respects_review_budget(tmp_path, monkeypatch, explicit):
+    """A billed truncated tool call re-sends inside the retry loop; the aggregate budget gates that re-send."""
+    from types import SimpleNamespace
+
+    class Overloaded(RuntimeError):
+        status_code = 503
+
+    cfg = {"fallback_chain": [SPARE], **({"max_input_tokens": 50000} if explicit else {})}
+    _offline_home(tmp_path, monkeypatch, {"auxiliary": {"background_review": cfg}})
+    calls = []
+    with closing(_parent()) as parent:
+        child, _, _ = build_cache_parity_fork(parent, cfg, max_iterations=4)
+        monkeypatch.setattr("agent.model_metadata.get_model_context_length",
+                            lambda model, **kw: 32000 if model == SPARE["model"] else 256000)
+
+        def request(kwargs, **unused):
+            calls.append(child.model)
+            if child.model == parent.model:
+                raise Overloaded("503 Service Unavailable: overloaded")
+            if calls.count(SPARE["model"]) == 1:
+                cut = SimpleNamespace(type="tool_use", id="t1", name="read_file", input={"path": "a"})
+                return SimpleNamespace(id="cut", model=child.model, stop_reason="max_tokens", type="message",
+                                       content=[cut], usage=SimpleNamespace(input_tokens=25000, output_tokens=1))
+            return SimpleNamespace(id="r", model=child.model, stop_reason="end_turn", type="message",
+                                   content=[SimpleNamespace(type="text", text="Reviewed.")], usage=None)
+
+        with closing(child):
+            monkeypatch.setattr(child, "_interruptible_api_call", request)
+            monkeypatch.setattr(child, "_interruptible_streaming_api_call", request)
+            monkeypatch.setattr("agent.turn_api_error.interruptible_backoff_sleep", lambda *a, **kw: None)
+            result = child.run_conversation(user_message="Check", conversation_history=[])
+        assert child.session_input_tokens == 25000
+        assert calls.count(SPARE["model"]) == (2 if explicit else 1), calls
+        assert result["completed"] is explicit
 
 
 @pytest.mark.parametrize("before_construction", [True, False])
