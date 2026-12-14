@@ -385,6 +385,51 @@ def test_retry_upgrades_transient_window(monkeypatch, caplog, probe, status, mes
         assert "172800" in caplog.text
 
 
+def test_first_overload_survives_headerless_retry_with_pending_fallback(caplog, monkeypatch):
+    from tests.agent.test_quota_429_advances_chain import h
+    agent = h._agent("telegram")
+    monkeypatch.setattr(agent, "_api_max_retries", 2)
+    primary = store.live_route_from_agent(agent)
+    hints = iter(["172800", None])
+
+    def respond(route, _now):
+        if route == h.PRIMARY:
+            raise h._ProviderError(503, "Service Unavailable", next(hints))
+        return h._ok("served")
+
+    _, calls, _ = h._drive(agent, respond)
+    assert [route for route, _ in calls] == [h.PRIMARY, h.PRIMARY, h.FALLBACK]
+    record = store.active_cooldown(primary)
+    assert record and record["reset_at"] == NOW + DAY
+    assert "172800" in caplog.text
+
+
+def test_voice_replaces_fallback_probe_and_records_own_limit(monkeypatch):
+    from tests.agent.test_quota_429_advances_chain import _chain_agent, KIMI, MINIMAX, h
+    agent = _chain_agent("telegram")
+    leased = (KIMI[0], h._FALLBACK_BASE, KIMI[1])
+    store.arm_cooldown(leased, reason="rate_limit", reset_at=monthly())
+    monkeypatch.setattr(time, "time", lambda: NOW + DAY + 1)
+    store.arm_cooldown(store.live_route_from_agent(agent), reason="rate_limit", reset_at=monthly())
+    monkeypatch.setattr(agent, "_voice_turn_pending", True, raising=False)
+    monkeypatch.setattr("agent.auxiliary_task_config._get_auxiliary_task_config", lambda *a, **kw: {
+        "provider": h.FALLBACK[0], "model": h.FALLBACK[1], "base_url": h._FALLBACK_BASE,
+    })
+    routes = []
+
+    def respond(route, _now):
+        if route == h.FALLBACK:
+            routes.append(store.live_route_from_agent(agent))
+            raise h._ProviderError(429, "You've reached your monthly usage limit for this billing cycle.")
+        return h._ok("served")
+
+    _, calls, _ = h._drive(agent, respond)
+    assert [route for route, _ in calls] == [h.FALLBACK, MINIMAX]
+    held = store.active_cooldown(routes[0])
+    assert held and held["monthly_quota"]
+    assert store.claim_monthly_fallback(leased).token
+
+
 def test_voice_failure_does_not_consume_primary_probe(monkeypatch):
     from tests.agent.test_quota_429_advances_chain import h
     from agent import voice_turn_route

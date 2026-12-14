@@ -1911,6 +1911,11 @@ def route_classified_error(
     _provider_wide_overload = classified.reason == FailoverReason.overloaded and bool(
         (getattr(classified, "error_context", None) or {}).get("provider_wide")
     )
+    _should_fallback = not hold_noninteractive_transient and (
+        (is_rate_limited and _wrapped_output_cap_budget is None)
+        or _provider_wide_overload
+        or (_is_transport_failure and retry_count >= 2)
+    ) and not (getattr(classified, "error_context", None) or {}).get("usage_window")  # never switch models on a plan limit
     # A known account/provider outage must reach the cross-process breaker before any local
     # backoff, even when the fallback chain is empty or its switch is deferred. Ordinary 5xx,
     # timeouts and request-specific errors do not poison other sessions' primary route.
@@ -1935,16 +1940,13 @@ def route_classified_error(
         from agent.fallback_cooldown import _arm_rate_limit_cooldown, switch_deferred_by_reset
         if (
             not pool_may_recover
-            and (not getattr(_retry, "shared_cooldown_arm_attempted", False)
-                 or upgrade)
-            and (
-                agent._fallback_index >= len(agent._fallback_chain)
-                # try_activate_fallback returns before arming when the reset is near enough
-                # to wait out, so a deferred switch must reach the shared breaker here.
-                or switch_deferred_by_reset(agent, classified.reason, reset_at)
-            )
+            and (upgrade or not getattr(_retry, "shared_cooldown_arm_attempted", False))
+            # An eager switch owns the write only if it will actually run. A local
+            # retry can lose the header, even with a healthy fallback pending.
+            and ((upgrade and not _should_fallback)
+                 or agent._fallback_index >= len(agent._fallback_chain)
+                 or switch_deferred_by_reset(agent, classified.reason, reset_at))
         ):
-            # With no fallback candidate (or a deferred switch), arm once for this turn's retries.
             # A durable-write failure still returns the local cooldown, so it never escalates
             # backoff per retry. Mark the guard only when a cooldown was armed: an unarmed attempt
             # (e.g. a rate limit from an active fallback) must leave terminal exhaustion its window.
@@ -1955,11 +1957,6 @@ def route_classified_error(
     _is_zai_coding_overload = is_zai_coding_overload_error(base_url=str(base_url), model=model, error=api_error)
     if _is_zai_coding_overload:
         max_retries = max(max_retries, zai_coding_overload_retry_ceiling())
-    _should_fallback = not hold_noninteractive_transient and (
-        (is_rate_limited and _wrapped_output_cap_budget is None)
-        or _provider_wide_overload
-        or (_is_transport_failure and retry_count >= 2)
-    ) and not (getattr(classified, "error_context", None) or {}).get("usage_window")  # never switch models on a plan limit
     if _should_fallback and agent._fallback_index < len(agent._fallback_chain):
         # No eager fallback while credential pool rotation may recover. Exception: an
         # upstream-aggregator 429 — the pool can't help, always fall back.

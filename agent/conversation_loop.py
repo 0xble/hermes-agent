@@ -47,7 +47,7 @@ from agent.turn_retry_state import TurnRetryState
 from agent.turn_scripted_prelude import Prelude, play_prelude
 # Phase helpers of the turn loop, bound at import so a source-tree swap cannot load a
 # skewed phase mid-turn.
-from agent.turn_api_call import handle_api_interrupt, nous_rate_limit_guard, perform_api_call
+from agent.turn_api_call import handle_api_interrupt, nous_rate_limit_guard, perform_api_call, stop_thinking_spinner
 from agent.turn_api_error import handle_api_error
 from agent.turn_api_request import build_api_request
 from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, OPEN_TURN_TAIL_ROLES, failed_turn_notice, site_copy
@@ -1631,6 +1631,7 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
         try:
             _run_phase(build_api_request, agent, s)
             if not live_route_admitted(agent):
+                s.thinking_spinner = stop_thinking_spinner(agent, s.thinking_spinner)
                 # Another worker may have hit quota during backoff or preflight. Re-enter
                 # iteration admission before selecting and preflighting another route.
                 s._retry.restart_with_rebuilt_messages = True

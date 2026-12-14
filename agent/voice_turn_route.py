@@ -180,10 +180,10 @@ def begin_voice_turn_route(agent: Any, messages: list[dict[str, Any]], system_pr
             _warn_once(agent, target, reason)
             agent._voice_route_state = {name: state[name] for name in _REASONING_FIELDS}
             return agent._cached_system_prompt or system_prompt
-        # Turn setup may have reserved a primary probe before voice took
-        # the turn. No request was sent on that lease.
-        from agent.shared_primary_probe_runtime import release_primary_probe
-        release_primary_probe(agent, getattr(agent, "_shared_primary_probe_token", None))
+        # A successful bind supersedes either turn-start lease. A rejected
+        # bind keeps the original route and its right to probe.
+        from agent.shared_primary_cooldown import settle_primary_probe_on_exit
+        settle_primary_probe_on_exit(agent, reason="release")
         if (choice := getattr(agent, "_route_pool_choice", None)) is not None:
             choice.commit()  # the voice model takes the turn: its pool key is now in use
         from agent.chat_completion_helpers import rewrite_prompt_model_identity

@@ -954,7 +954,9 @@ def settle_fallback_probe(agent, *, reason, reset_at=None) -> bool:
     if route == live_route_from_agent(agent) and getattr(reason, "value", reason) in _PROBE_OUTAGE_REASONS:
         return _settle_probe(route, record["outage_id"], record["probe_owner"], success=False,
                              reset_at=reset_at, reason=reason)
-    return _release_probe(route, record["outage_id"], record["probe_owner"])
+    released = _release_probe(route, record["outage_id"], record["probe_owner"])
+    # Releasing a superseded lease never accounts for the live route's failure.
+    return released and route == live_route_from_agent(agent)
 
 
 def admit_live_route(agent) -> bool:
