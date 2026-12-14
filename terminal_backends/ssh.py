@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Iterable
 
-from hermes_constants import socket_safe_tmpdir
+from hermes_constants import hermes_home_key, socket_safe_tmpdir
 from terminal_backends.environment import BaseEnvironment, EnvironmentConnectionError
 from terminal_backends.environment_output import _popen_bash
 from terminal_backends.file_sync import (
@@ -126,7 +126,9 @@ class SSHEnvironment(BaseEnvironment):
         # stability across reconnects keeps ControlMaster reuse working. A probe gets its own
         # per-instance socket so its cleanup() cannot close another caller's master.
         # Physical-node (no file sync) scopes are isolated for the same reason.
-        socket_key = f"{user}@{host}:{port}"
+        # A master retains the identity that authenticated it. Scope reuse to the same profile and key.
+        identity = os.path.abspath(os.path.expanduser(key_path)) if key_path else ""
+        socket_key = repr((hermes_home_key(), user, host, port, identity, os.environ.get("SSH_AUTH_SOCK")))
         if probe_only or not sync_files:
             socket_key = f"{socket_key}:scope:{self._session_id}"
         _socket_id = hashlib.sha256(socket_key.encode()).hexdigest()[:16]

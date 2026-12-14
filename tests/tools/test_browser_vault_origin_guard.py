@@ -126,6 +126,22 @@ def _refused_before_resolution(out: dict, backend: _RecordingBackend, page: _Fak
     assert page.writes == []
 
 
+@pytest.mark.parametrize("otp", [False, True])
+def test_vault_uses_selected_session_for_same_origin_tabs(vault, monkeypatch, otp):
+    from tools import browser_vault_tool as tool
+
+    store, _, _ = vault
+    meta = _login(store, otp=otp)
+    controls = _OTP_CONTROLS if otp else _LOGIN_CONTROLS
+    pages = {name: _FakePage("https://bank.example/", controls) for name in ("task", "task::local")}
+    monkeypatch.setattr(tool, "_browser_key", lambda task: "task::local")
+    monkeypatch.setattr(tool, "_ensure_supervisor", pages.__getitem__)
+    action = tool.browser_vault_enter_code if otp else tool.browser_vault_fill
+    action(meta.id, task_id="task")
+    assert not pages["task"].writes
+    assert len(pages["task::local"].writes) == 1
+
+
 class TestOneTimeCode:
     def test_saved_code_is_not_minted_for_a_page_on_another_origin(self, vault):
         from tools import browser_vault_tool

@@ -8,6 +8,9 @@ import time
 from typing import Any, Dict, List, Optional
 
 from agent.redact import redact_sensitive_text
+from hermes_constants import get_hermes_home
+from terminal_backends.hosted_scope import hosted_scope
+from terminal_backends.teardown_scope import profile_home_scope
 from tools.process_registry_survival import has_exit_marker, is_restart_safe
 from gateway.systemd_scope import _stop_systemd_unit
 
@@ -21,11 +24,20 @@ class ProcessCheckpointMixin:
 
     # ----- Checkpoint (crash recovery) -----
 
+    def _checkpoint_producer(self, session) -> None:
+        """Completion threads can run outside the spawning profile."""
+        if session.sandbox_key or hosted_scope() is not None:
+            return
+        with profile_home_scope(session._producer_home) as bound:
+            if bound:
+                self._write_checkpoint()
+            else:
+                logger.warning("Cannot bind producer profile for process checkpoint %s", session.id)
+
     def _write_checkpoint(self, extra_entries: Optional[list[dict[str, Any]]] = None, *, required: bool = False):
         """Write running process metadata to the checkpoint file atomically."""
         from terminal_backends.process_registry import _checkpoint_path, _CHECKPOINT_FIELDS
         from tools.process_registry_ssh import binding_record
-        from terminal_backends.hosted_scope import hosted_scope
 
         # A hosted caller only changes its own agent's records, which are never persisted here, so
         # it has no host change to write: it neither takes the lock nor rewrites this host's file.
@@ -34,6 +46,7 @@ class ProcessCheckpointMixin:
         from agent.runtime_session_store import is_worker_process
         # Every interpreter on the home writes this file; ``hermes update --force`` sweeps only what
         # the gateway it killed owns (update_cmd_force_stop): a managed worker's jobs are its owner's.
+        home = get_hermes_home()
         owner_pid = os.getppid() if is_worker_process() else os.getpid()  # windows-footgun: ok — getppid exists on Windows
         try:
             with self._lock:
@@ -45,7 +58,9 @@ class ProcessCheckpointMixin:
                 for s in (*self._running.values(), *pending_survivors):
                     # A hosted agent's process is not this host's to persist: its record (command,
                     # cwd, owner) stays in memory, whoever triggers the write (scoped or not).
-                    if s.sandbox_key or (s.exited and not is_restart_safe(s) and not self._retain_drain_completion(s)):
+                    if s.sandbox_key or s._producer_home != home:
+                        continue
+                    if s.exited and not is_restart_safe(s) and not self._retain_drain_completion(s):
                         continue
                     # Backfill the start time so recovery can detect PID recycling
                     # even for sessions spawned before this field existed.
@@ -158,8 +173,7 @@ class ProcessCheckpointMixin:
             # node-bound process registry.
             if self._checkpoint_identity_missing(pid, survivor, pid_scope):
                 continue
-            # The registry is process-global, so every profile's checkpoint carries every live
-            # process; a multiplexer recovering several homes must adopt each session once.
+            # Legacy checkpoints could include another profile's live processes. Never adopt twice.
             with self._lock:
                 already_tracked = (entry.get("session_id") in self._running
                                    or entry.get("session_id") in self._finished)

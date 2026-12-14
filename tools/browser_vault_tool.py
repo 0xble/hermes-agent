@@ -1017,6 +1017,7 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None, re
     backend = backend_for_handle(handle) if handle else None
     if backend is not None and (refusal := _browser_account_refusal(backend, effective_task_id)):
         return refusal
+    browser_key = _browser_key(effective_task_id)
     raw_meta = meta = None
     if handle:
         try:
@@ -1029,7 +1030,7 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None, re
         if meta is None or meta.kind != "login":
             return json.dumps({"success": False, "error_type": "credential_missing",
                                "error": f"No login with handle {handle!r}. Use browser_vault action=list."})
-        page = _bound_page_origin(effective_task_id, meta, "otp")
+        page = _bound_page_origin(browser_key, meta, "otp")
         if isinstance(page, dict):
             if page.get("error_type") == "origin_mismatch":
                 page["next"] = ("If this page asks for the code of a different account, call enter_code without a "
@@ -1039,17 +1040,17 @@ def browser_vault_enter_code(handle: str = "", task_id: Optional[str] = None, re
                 refusal := _authorize_alias_code(effective_task_id, handle, raw_meta, page.origin, saved)):
             return refusal
     else:
-        _focus_bound_origin(effective_task_id, "", "otp")
-        page = _current_page_check(effective_task_id)
+        _focus_bound_origin(browser_key, "", "otp")
+        page = _current_page_check(browser_key)
         if page is None:
-            return json.dumps(_unreadable_page_refusal(effective_task_id, "No page with a code field is open."))
-    with _pinned_page_session(effective_task_id, page) as unpinned:
+            return json.dumps(_unreadable_page_refusal(browser_key, "No page with a code field is open."))
+    with _pinned_page_session(browser_key, page) as unpinned:
         if unpinned is not None:
             return json.dumps(unpinned)
         nonce = secrets.token_hex(8)
-        with _stamps_removed(effective_task_id, nonce):
+        with _stamps_removed(browser_key, nonce):
             return _enter_code_on_page(backend, handle, meta, page.origin, effective_task_id, nonce,
-                                       raw_meta=raw_meta, remember=remember)
+                                       browser_key=browser_key, raw_meta=raw_meta, remember=remember)
 
 
 _NO_CODE_FIELD = ("No one-time-code field on the current page. If the site wants a passkey, use a "
@@ -1061,7 +1062,7 @@ _NO_CODE_FIELD = ("No one-time-code field on the current page. If the site wants
 
 
 def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effective_task_id: str,
-                        nonce: str, *, raw_meta: Any = None, remember: bool = True) -> str:
+                        nonce: str, *, browser_key: str, raw_meta: Any = None, remember: bool = True) -> str:
     """Inspect the page for its code field (stamping under ``nonce``) and write the code (minted, else
     asked of the user)."""
     from agent.redact import register_vault_redaction_value  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
@@ -1071,7 +1072,7 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
                                               classify_otp_controls)
 
     site = origin.split("://", 1)[-1]
-    inspect = _eval_js(effective_task_id, build_inspection_js(nonce))
+    inspect = _eval_js(browser_key, build_inspection_js(nonce))
     raw_controls = _parse_json_result(inspect.get("result")) if inspect.get("success") else None
     if isinstance(raw_controls, str):
         raw_controls = _parse_json_result(raw_controls)
@@ -1081,7 +1082,7 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
     # Inspection (and an alias prompt before it) can race navigation. The checked origin is only a
     # filter: before a saved login's code is minted, re-read the live page on the pinned channel. The
     # write script re-asserts the origin for every code, minted or typed by the user.
-    if backend is not None and _current_page_origin(effective_task_id) != origin:
+    if backend is not None and _current_page_origin(browser_key) != origin:
         return json.dumps({"success": False, "error_type": "origin_changed",
                            "error": "The page navigated before the code could be resolved. Nothing was written."})
     if raw_meta is not None and (refusal := _alias_fill_revalidation_refusal(raw_meta, origin)):
@@ -1094,7 +1095,7 @@ def _enter_code_on_page(backend: Any, handle: str, meta: Any, origin: str, effec
         if backend is not None and (refusal := _browser_account_refusal(backend, effective_task_id)):
             return refusal  # re-checked at the write: the browser selection may have changed meanwhile
         fills = build_otp_fills(otp_controls, code)
-        result = _eval_js_secret(effective_task_id, build_fill_js(
+        result = _eval_js_secret(browser_key, build_fill_js(
             fills, expected_origin=origin, nonce=nonce, remember=remember and _remember_login(effective_task_id)))
         del code
         if not result.get("success"):
@@ -1193,7 +1194,7 @@ def _authorized_fill(backend: Any, handle: str, raw_meta: Any, saved: tuple[str,
     """Bind the item to the page origin (before the user is asked to confirm a card, before the backend's
     fill_context is entered and before any value is resolved; the authoritative re-check runs inside the
     fill script), then fill."""
-    browser_key = _browser_key(effective_task_id) if meta.kind == "protected_field" else effective_task_id
+    browser_key = _browser_key(effective_task_id)
     if meta.kind == "protected_field" and (
             refusal := _private_protected_field_refusal(effective_task_id, browser_key)):
         return refusal
@@ -1205,8 +1206,8 @@ def _authorized_fill(backend: Any, handle: str, raw_meta: Any, saved: tuple[str,
         # A password manager's card has no site of its own. Bind it to the checkout tab (the supervisor's
         # default session may be the daemon's blank tab), so the confirmation names the exact origin the
         # card would be written to.
-        _focus_bound_origin(effective_task_id, "", "payment")
-        current = _current_page_check(effective_task_id)
+        _focus_bound_origin(browser_key, "", "payment")
+        current = _current_page_check(browser_key)
         if current is None:
             return json.dumps({"success": False, "error": "Could not determine the current page origin. "
                                                           "Navigate to the checkout page first."})
@@ -1224,7 +1225,7 @@ def _authorized_fill(backend: Any, handle: str, raw_meta: Any, saved: tuple[str,
             return authorization
         raw_meta, meta = authorization
     if meta.kind == "payment":
-        return _fill_payment(backend, handle, meta, page, effective_task_id)
+        return _fill_payment(backend, handle, meta, page, effective_task_id, browser_key)
 
     with backend.fill_context(), _pinned_page_session(browser_key, page) as unpinned:
         refusal = unpinned or snapshot_refusal(backend, handle, meta, page.origin)
@@ -1751,11 +1752,11 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
     # JS value write. ``Input.insertText`` types into whatever holds focus, so the focus is
     # asserted immediately before every single keystroke (build_focus_js) and the value is read
     # back after it. A page backend (plugin browser) has no CDP channel: that path stays on JS.
-    supervisor, insert_text, page_backend = _typing_channel(effective_task_id)
+    supervisor, insert_text, page_backend = _typing_channel(browser_key)
     # The trusted path types into the SUPERVISOR's page: only use it when that page is the page the
     # inspection stamped (no plugin page backend in front of it).
     trusted = (bool(callable(insert_text)) and page_backend is None
-               and _eval_js(effective_task_id, _FRAME_PROBE).get("result") is not True)
+               and _eval_js(browser_key, _FRAME_PROBE).get("result") is not True)
     # Only a login's identifier is typed: Input.insertText lands wherever focus is when the browser
     # processes it, and a frame inside a closed shadow root (which no page script can see) can take
     # focus after the check. The password and address values go by the guarded JS write, which
@@ -1767,16 +1768,16 @@ def _fill_bound_page(backend: Any, handle: str, meta: Any, page_origin: str, eff
     js_fills = [f for f in fills if f not in type_fills]
 
     if trusted and type_fills:
-        written = _trusted_typing_fill(supervisor, effective_task_id, type_fills, js_fills,
+        written = _trusted_typing_fill(supervisor, browser_key, type_fills, js_fills,
                                        page_origin, nonce, secret, remember=remember_box)
         if not written.get("ok"):
             return json.dumps({k: v for k, v in written.items() if k != "ok"})
     else:
-        written = _js_write(effective_task_id, fills, page_origin, nonce, secret, remember=remember_box)
+        written = _js_write(browser_key, fills, page_origin, nonce, secret, remember=remember_box)
         if not written.get("success"):
             return json.dumps(written)
 
-    checked = _read_back(effective_task_id, fills, nonce, page_origin)
+    checked = _read_back(browser_key, fills, nonce, page_origin)
     if not checked.get("success"):
         return json.dumps(checked)
     landed = int(checked["landed"])
@@ -1909,7 +1910,7 @@ def _inspect_payment(task_id: str, page_origin: str, nonce: str) -> tuple[list[d
     return contexts, inspection_error
 
 
-def _fill_payment(backend: Any, handle: str, meta: Any, page: _CheckedPage, effective_task_id: str) -> str:
+def _fill_payment(backend: Any, handle: str, meta: Any, page: _CheckedPage, effective_task_id: str, browser_key: str) -> str:
     """Fill a card after the user confirms it for this exact origin.
 
     The user is asked only once a stamped inspection found a card-number target on the bound origin (or
@@ -1929,12 +1930,12 @@ def _fill_payment(backend: Any, handle: str, meta: Any, page: _CheckedPage, effe
         return json.dumps({"success": False, "error_type": "payment_retry_refused",
                            "error": "Card confirmation was declined or unanswered on this origin. Do not retry; "
                                     "hand card entry to the user."})
-    with _pinned_page_session(effective_task_id, page) as unpinned:
+    with _pinned_page_session(browser_key, page) as unpinned:
         if unpinned is not None:
             return json.dumps(unpinned)
         nonce = secrets.token_hex(8)
-        with _stamps_removed(effective_task_id, nonce):
-            advisory = _inspect_payment(effective_task_id, page.origin, nonce)
+        with _stamps_removed(browser_key, nonce):
+            advisory = _inspect_payment(browser_key, page.origin, nonce)
     if isinstance(advisory, str):
         return advisory
     prompt_started = time.monotonic()
@@ -1950,13 +1951,13 @@ def _fill_payment(backend: Any, handle: str, meta: Any, page: _CheckedPage, effe
         if isinstance(refreshed, VaultItemMeta):
             meta = replace(refreshed, origin=page.origin, allowed_origins=(page.origin,))
 
-    with backend.fill_context(), _pinned_page_session(effective_task_id, page) as unpinned:
+    with backend.fill_context(), _pinned_page_session(browser_key, page) as unpinned:
         refusal = unpinned or snapshot_refusal(backend, handle, meta, page.origin)
         if refusal is not None:
             return json.dumps(refusal)
         nonce = secrets.token_hex(8)
-        with _stamps_removed(effective_task_id, nonce):
-            inspected = _inspect_payment(effective_task_id, page.origin, nonce)
+        with _stamps_removed(browser_key, nonce):
+            inspected = _inspect_payment(browser_key, page.origin, nonce)
             if isinstance(inspected, str):
                 return inspected
             contexts, inspection_error = inspected
@@ -1968,13 +1969,13 @@ def _fill_payment(backend: Any, handle: str, meta: Any, page: _CheckedPage, effe
             selected, ambiguous = payment.plan(contexts, secret)
             # PAN/CVC are profile-global exact secrets; short, human-readable card metadata is scoped
             # to this browser session and origin. Registered before injection.
-            payment.register_redaction(secret, _browser_key(effective_task_id), page.origin,
+            payment.register_redaction(secret, browser_key, page.origin,
                                        register_vault_redaction_value)
             from agent.redact import mark_vault_card_tab  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
-            mark_vault_card_tab(_browser_key(effective_task_id), page.origin)
+            mark_vault_card_tab(browser_key, page.origin)
             if refusal := _browser_account_refusal(backend, effective_task_id):
                 return refusal  # re-checked at the write: the browser selection may have changed meanwhile
-            result = payment.fill(effective_task_id, page.origin, selected, ambiguous, _eval_js_secret,
+            result = payment.fill(browser_key, page.origin, selected, ambiguous, _eval_js_secret,
                                   inspection_error)
             result.update({"backend": backend.name, "kind": meta.kind, "origin": page.origin})
             return json.dumps(result)

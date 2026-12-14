@@ -1571,4 +1571,10 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
   masking active during private turns without persisting output to the host or remote sandbox.
   Hosted processes must also skip local shutdown receipts. See `tests/tools/test_incognito_private_temp_sinks.py`
   and `tests/tools/test_process_registry_exit_marker_semantics.py`.
+- Use the selected browser session for inspection, entry and readback, even when another tab
+  has the same origin. Keep the original task for authorization. See
+  `tests/tools/test_browser_vault_origin_guard.py` and `tests/tools/test_browser_vault_manager_card.py`.
+- Scope SSH connection reuse to the profile, key path and agent socket. Keep local process
+  lookups, recovery checkpoints and shutdown receipts with the spawning profile.
+  See `tests/terminal_backends/test_ssh_environment.py` and `tests/tools/test_multiplex_tool_memo_scope.py`.
 - Retire each correction when the corresponding upstream path passes its guard with the fork enabled.

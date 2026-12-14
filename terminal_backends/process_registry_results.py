@@ -6,6 +6,7 @@ parents cannot overwrite each other's results in the running-PID checkpoint.
 """
 
 import json
+from functools import wraps
 import logging
 import re
 import threading
@@ -13,6 +14,8 @@ import time
 from hermes_dir_acl import make_user_dir
 
 from hermes_constants import get_hermes_home
+from terminal_backends.teardown_scope import profile_home_scope
+from terminal_backends.hosted_scope import hosted_scope
 from persistence import STORE_FAILURES
 from utils import atomic_json_write
 from utils.text import strip_ansi
@@ -148,12 +151,27 @@ def _completed_result_snapshot(session) -> dict:
         }
 
 
+def _in_producer_home(*, skipped):
+    """A shutdown sweep may finish jobs belonging to several profiles on the same thread."""
+    def decorate(write):
+        @wraps(write)
+        def scoped(session, *args, **kwargs):
+            if session.sandbox_key or hosted_scope() is not None:
+                return skipped
+            with profile_home_scope(session._producer_home) as bound:
+                if not bound:
+                    logger.warning("Cannot bind producer profile for process receipt %s", session.id)
+                    return skipped
+                return write(session, *args, **kwargs)
+        return scoped
+    return decorate
+
+
+@_in_producer_home(skipped=None)
 def save_completed_result(
     session, *, completion_reason: str | None = None, termination_source: str | None = None,
     prune: bool = True, only_if_owner_done: bool = False,
 ) -> None:
-    if session.sandbox_key:
-        return
     from agent.redact import redact_sensitive_text, redact_terminal_output
 
     # An in-flight owner reconciles the kill itself; do not make the kill wait for its IO.
@@ -212,6 +230,7 @@ def refresh_completed_result(session, finalization_claimed: bool, *, prune: bool
         save_completed_result(session, only_if_owner_done=True, prune=prune)
 
 
+@_in_producer_home(skipped=False)
 def save_cut_pending_result(
     session, source: str, *, include_output: bool = True, prune: bool = True,
     lock_timeout: float | None = None,
@@ -222,8 +241,6 @@ def save_cut_pending_result(
     sweep passes its remaining budget so an unrelated writer holding the lock can
     never delay the stop signals; a skipped write returns False and stays retryable.
     """
-    if session.sandbox_key:
-        return False
     from agent.redact import redact_sensitive_text, redact_terminal_output
     from terminal_backends.process_registry import MAX_OUTPUT_CHARS
 
@@ -301,7 +318,6 @@ def load_completed_results(prefix: str = "") -> dict:
     from terminal_backends.process_registry import ProcessSession
 
     from gateway.session_context import get_session_env
-    from terminal_backends.hosted_scope import hosted_scope
 
     owner = get_session_env("HERMES_SESSION_ID", "")
     # A hosted agent's processes leave no receipt here and it sees no local one: never read or prune them.

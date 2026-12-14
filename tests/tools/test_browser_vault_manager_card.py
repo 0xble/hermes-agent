@@ -57,8 +57,10 @@ def _run_fill(page_url, decision="accept", focused=None, controls=_CONTROLS, aft
     from tools import browser_vault_tool
     prompts, secret_exprs, focus_calls, order, nonces = [], [], [], [], []
     page = {"url": page_url, "controls": controls}
+    _run_fill.page_keys = []
 
     def fake_focus(task_id, origin, kind):
+        _run_fill.page_keys.append(task_id)
         # Mirrors _focus_bound_origin: returns the requested origin (or the focused tab's URL when asked
         # for any tab) once a tab holding a payment form is focused, else None.
         focus_calls.append((origin, kind))
@@ -68,6 +70,7 @@ def _run_fill(page_url, decision="accept", focused=None, controls=_CONTROLS, aft
         return origin or focused
 
     def fake_eval(task_id, expression):
+        _run_fill.page_keys.append(task_id)
         if "location.href" in expression:
             return {"success": True, "result": page["url"]}
         if "unstamped" in expression:  # each inspection's stamps are removed when its operation ends
@@ -77,6 +80,7 @@ def _run_fill(page_url, decision="accept", focused=None, controls=_CONTROLS, aft
         return {"success": True, "result": json.dumps(page["controls"])}
 
     def fake_eval_secret(task_id, expression):
+        _run_fill.page_keys.append(task_id)
         secret_exprs.append(expression)
         fills = json.loads(expression.split('const fills = ', 1)[1].split(';', 1)[0])
         return {"success": True, "result": json.dumps({"filled": len(fills), "fieldResults": [
@@ -129,6 +133,7 @@ def test_card_fill_scopes_low_entropy_values_but_not_pan_or_cvc(monkeypatch):
     try:
         with patch.object(browser_vault_tool, "_browser_key", return_value="sidecar"):
             assert json.loads(_run_fill("https://shop.test/checkout")[0])["success"]
+        assert set(_run_fill.page_keys) == {"sidecar"}
         log = "2029-09-28 12:39:07,821 INFO user=A User line 708 postal=94110"
         assert redact.redact_registered_vault_values(log) == log
         assert redact.redact_registered_vault_values(log, tab="elsewhere", origin="https://shop.test") == log

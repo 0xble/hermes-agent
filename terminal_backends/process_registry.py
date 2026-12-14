@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 _IS_WINDOWS = platform.system() == "Windows"
-from terminal_backends.hosted_scope import hosted_scope, producer_fields
+from terminal_backends.hosted_scope import hosted_scope, producer_fields, sandbox_visible
 from terminal_backends.local import _append_dropped_path_entries, _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env, _terminal_env, routed_terminal_base
 from hermes_cli._subprocess_compat import windows_hide_flags
 from dataclasses import dataclass, field
@@ -63,9 +63,7 @@ from tools.process_registry_stdin import send_pty_eof, write_pty
 logger = logging.getLogger(__name__)
 
 def _checkpoint_path() -> Path:
-    """Active profile's crash-recovery checkpoint file, resolved per call: the multiplexed gateway
-    serves every profile from one process, so an import-time path would pin every profile's
-    process checkpoint to the launch home."""
+    """Resolve the active profile at each write, including on multiplexed gateways."""
     return get_hermes_home() / "processes.json"
 
 MAX_OUTPUT_CHARS = 200_000      # rolling output buffer
@@ -227,6 +225,7 @@ class ProcessSession:
     # Stopped by a restart/bounded sweep: the final receipt keeps cut retention even when
     # it is written before (or instead of) the pre-signal cut_pending snapshot.
     _cut_receipt: bool = field(default=False, repr=False)
+    _producer_home: Path = field(default_factory=get_hermes_home, init=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     # Readers cut ``output_buffer``; a cut through a registered secret leaves a fragment no exact scrub
     # matches, so values are masked on the way in. Built in the spawning tool's profile, not the reader's.
@@ -689,7 +688,7 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
                 session.exited_at = time.time()
                 self._running.pop(session.id, None)
             self._finished[session.id] = session
-        self._write_checkpoint()
+        self._checkpoint_producer(session)
         session._completion_event.set()
 
     def _prune_uncollected_detached(self, session: ProcessSession) -> Optional[ProcessSession]:
@@ -1146,7 +1145,7 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
     def _publish_finished(self, session: ProcessSession, publish_completion: bool) -> None:
         self._release_finished_handles(session)
         if session._kill_deadline is None or time.monotonic() < session._kill_deadline:
-            self._write_checkpoint()
+            self._checkpoint_producer(session)
         if publish_completion and session.notify_on_complete:
             self._queue_completion(session)
 
@@ -1355,11 +1354,15 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
     # Minimum suffix chars for prefix resolution; "p"/"proc_1" are too collision-prone.
     _MIN_PREFIX_CHARS = 4
 
+    @staticmethod
+    def _visible_in_profile(session: ProcessSession) -> bool:
+        return sandbox_visible(session.sandbox_key) and (
+            bool(session.sandbox_key) or session._producer_home == get_hermes_home())
+
     def _lookup_session(self, session_id: str) -> Optional[ProcessSession]:
         """Session by full ID or unique prefix (``proc_4dae`` / bare ``4dae``, like git
         short hashes); ambiguous or too-short prefixes resolve to None, never a guess.
         Inside a hosted scope another agent's process is indistinguishable from a missing one."""
-        from terminal_backends.hosted_scope import sandbox_visible
         if not isinstance(session_id, str) or not session_id:
             return None
         with self._lock:
@@ -1367,7 +1370,7 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
         if session is None:
             session = load_completed_results(session_id).get(session_id)
         session = session if session is not None else self._resolve_prefix(session_id)
-        if session is not None and not sandbox_visible(session.sandbox_key):
+        if session is not None and not self._visible_in_profile(session):
             return None
         return session  # no backend probe here: get() refreshes, callers that must not probe use this
 
@@ -1381,7 +1384,6 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
             query = f"proc_{query}"
         if len(query) - len("proc_") < self._MIN_PREFIX_CHARS:
             return None
-        from terminal_backends.hosted_scope import sandbox_visible
         matches = load_completed_results(query)
         with self._lock:
             matches.update({
@@ -1389,7 +1391,7 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
                 for sid, s in store.items() if sid.startswith(query)
             })
         # Another agent's process neither matches nor makes a prefix ambiguous.
-        matches = {sid: s for sid, s in matches.items() if sandbox_visible(s.sandbox_key)}
+        matches = {sid: s for sid, s in matches.items() if self._visible_in_profile(s)}
         return next(iter(matches.values())) if len(matches) == 1 else None
 
     def _reconcile_local_exit(self, session: ProcessSession) -> None:
@@ -1714,7 +1716,7 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
                 self._write_survivor_termination(session, session.completion_reason, source)
             refresh_completed_result(session, self._move_to_finished(session), prune=deadline is None)
             if deadline is None or time.monotonic() < deadline:
-                self._write_checkpoint()
+                self._checkpoint_producer(session)
             return {
                 "status": "killed", "session_id": session.id, "completion_reason": session.completion_reason,
                 "termination_source": session.termination_source, **output}
@@ -1899,10 +1901,8 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
         with self._lock:
             sessions.update(self._finished)
             sessions.update(self._running)
-        from hermes_constants import get_hermes_home
-        from terminal_backends.hosted_scope import sandbox_visible
         home = str(get_hermes_home())
-        selected = [s for s in sessions.values() if self._matches_ssh_scope(s, home, node) and sandbox_visible(s.sandbox_key)]
+        selected = [s for s in sessions.values() if self._matches_ssh_scope(s, home, node) and self._visible_in_profile(s)]
         all_sessions = [
             refreshed for refreshed in (
                 self._refresh_detached_session(s) for s in selected
@@ -2027,7 +2027,7 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
                                    **{field: getattr(session, f"watcher_{field}") for field in _WATCHER_ROUTE_KEYS})
         # Checkpoints acquire the same lock. Persist after releasing it, including
         # crash-surviving watcher routes rather than only the in-memory owner.
-        self._write_checkpoint()
+        self._checkpoint_producer(session)
         return session
 
     def has_active_for_session(self, session_key: str, max_active_age: Optional[float] = None) -> bool:
@@ -2079,16 +2079,14 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
         session end / compression / error recovery (#41225). An explicit operator stop
         (``process.kill`` via process_manage, CLI /stop) passes its own source and still
         reaches them, so the user can always stop a persisted process on purpose."""
-        from terminal_backends.hosted_scope import sandbox_visible
         lifecycle = source in self._LIFECYCLE_KILL_SOURCES
         # A sweep reaches only the current activity's own processes; a hosted agent's run in its
         # sandbox and end with it (its kill would go through that agent's scope anyway).
         with self._lock:
             all_sessions = (*self._running.values(), *self._finished.values())
             if task_id is not None:
-                from hermes_constants import get_hermes_home
                 home = str(get_hermes_home())
-                all_sessions = tuple(s for s in all_sessions if self._matches_ssh_scope(s, home))
+                all_sessions = tuple(s for s in all_sessions if self._matches_ssh_scope(s, home) and self._visible_in_profile(s))
             candidates = [
                 s for s in all_sessions
                 if (task_id is None or s.owner_task_id == task_id) and sandbox_visible(s.sandbox_key)

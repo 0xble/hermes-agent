@@ -225,6 +225,18 @@ class TestControlSocketPath:
         second = SSHEnvironment(host="example.com", user="alice", port=2222)
         assert first.control_socket == second.control_socket
 
+    def test_socket_scope_includes_profile_and_identity(self, monkeypatch, tmp_path):
+        def socket_for(key):
+            return SSHEnvironment(host="example.com", user="alice", key_path=key).control_socket
+
+        first = socket_for("key-a")
+        assert first != socket_for("key-b")
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "other"))
+        assert first != socket_for("key-a")
+        default = socket_for("")
+        monkeypatch.setenv("SSH_AUTH_SOCK", str(tmp_path / "agent"))
+        assert default != socket_for("")
+
     def test_path_differs_for_different_targets(self):
         """Different (user, host, port) triples must produce different paths."""
         base = SSHEnvironment(host="h", user="u", port=22).control_socket
