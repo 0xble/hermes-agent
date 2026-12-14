@@ -190,6 +190,65 @@ async def test_deferred_reset_tracks_commits_not_restoration(tmp_path, monkeypat
     assert store.get_model_role(key) == ("attended" if prior == "fast --all" else None)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause_at", ["listing", "hydration"])
+async def test_topic_role_edit_survives_deferred_reset(tmp_path, monkeypatch, pause_at):
+    from gateway.telegram_topic_sessions import _apply_session_settings
+
+    store = _store(tmp_path, monkeypatch)
+    source = _source()
+    entry = store.get_or_create_session(source)
+    key = entry.session_key
+    runner, states = _runner(store)
+    runner._sessions = states
+    runner.config = GatewayConfig()
+    runner._session_state(key)
+    runner._is_session_running = lambda key: False
+    monkeypatch.setattr("gateway.run._load_gateway_config", _attended_cfg)
+    reset = _event("/model reset")
+    adapter = SimpleNamespace(_deferred_commands={key: []})
+    runner._delivery_adapter_for = lambda source: adapter
+    assert await runner._busy_model_reset(reset, key, source) is None
+    reset._deferred_session_key = key
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(*args):
+        started.set()
+        await release.wait()
+
+    if pause_at == "listing":
+        adapter._deferred_commands[key].append((key, 0, reset))
+        listing = _event("/model")
+        listing._deferred_session_key = key
+        monkeypatch.setattr(runner, "_handle_model_command_locked", pause)
+        command = asyncio.create_task(runner._handle_model_command(listing))
+    else:
+        monkeypatch.setattr(runner, "_rehydrate_session_model_override_async", pause)
+        command = asyncio.create_task(runner._handle_model_command(reset))
+    await asyncio.wait_for(started.wait(), 2)
+    lock = runner._model_switch_lock()
+    attempted = asyncio.Event()
+
+    def switch_lock():
+        attempted.set()
+        return lock
+
+    runner._model_switch_lock = switch_lock
+    edit = asyncio.create_task(_apply_session_settings(runner, source, entry, ("role", "fast"), None))
+    waiting = asyncio.create_task(attempted.wait())
+    try:
+        await asyncio.wait({edit, waiting}, return_when=asyncio.FIRST_COMPLETED, timeout=2)
+    finally:
+        waiting.cancel()
+        release.set()
+    await asyncio.gather(command, edit)
+    if pause_at == "listing":
+        monkeypatch.delattr(runner, "_handle_model_command_locked")
+        await runner._handle_model_command(adapter._deferred_commands[key].pop()[2])
+    assert store.get_model_role(key) == "fast"
+    assert states[key].conversation.model_role == "fast"
+
+
 @pytest.mark.parametrize("pinned", [True, False])
 def test_busy_reset_retries_original_request_on_default(tmp_path, monkeypatch, pinned):
     from gateway.run_turn_runner import TurnRunner

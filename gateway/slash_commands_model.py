@@ -262,7 +262,7 @@ class GatewayModelCommandsMixin:
             f"{'This override applies to the next turn only. ' if one_turn else ''}"
             f"Adjust your self-identification accordingly.]"
         )
-        self._session_state(ctx.session_key).conversation.model_selection_epoch += 1
+        self._record_model_selection(ctx.session_key)
         self._bump_session_model_override_epoch(ctx.session_key)
         self._session_model_overrides[ctx.session_key] = {
             "model": result.new_model, "provider": result.target_provider, "api_key": result.api_key,
@@ -917,7 +917,7 @@ class GatewayModelCommandsMixin:
 
     def _apply_role_memory(self, session_key: str, role: Optional[str]) -> None:
         state = self._session_state(session_key)
-        state.conversation.model_selection_epoch += 1
+        self._record_model_selection(session_key)
         state.conversation.model_role = role
         if role:
             state.conversation.model_override = None
@@ -1023,20 +1023,18 @@ class GatewayModelCommandsMixin:
         """Handle /model command — switch model. Taken under the switch lock BEFORE the first await so
         concurrent commands commit in issue order (see ``_model_switch_lock``)."""
         async with self._model_switch_lock():
-            key = getattr(event, "_deferred_session_key", None)
-            if key is None:
+            # A predecessor in this FIFO cannot supersede a later queued reset.
+            # Mark only its own task and session, never a callback or another topic.
+            self._deferred_model_owner = (asyncio.current_task(), getattr(event, "_deferred_session_key", None))
+            try:
                 return await self._handle_model_command_locked(event)
-            conversation = self._session_state(key).conversation
-            before = conversation.model_selection_epoch
-            reply = await self._handle_model_command_locked(event)
-            # Only a committed predecessor in this FIFO can carry a reset forward.
-            # Refusals, listings and pending confirmations leave the fence intact.
-            if conversation.model_selection_epoch != before:
-                adapter = self._delivery_adapter_for(event.source)
-                for _, _, queued in getattr(adapter, "_deferred_commands", {}).get(key, ()):
-                    if queued.metadata.get("deferred_reset_epoch") == before:
-                        queued.metadata["deferred_reset_epoch"] = conversation.model_selection_epoch
-            return reply
+            finally:
+                self._deferred_model_owner = None
+
+    def _record_model_selection(self, session_key: str) -> None:
+        owner = getattr(self, "_deferred_model_owner", None)
+        if owner is None or owner != (asyncio.current_task(), session_key):
+            self._session_state(session_key).conversation.model_selection_epoch += 1
 
     async def _handle_model_role_command(self, event, request, source, session_key, profile_home):
         from gateway.run import _load_gateway_config
