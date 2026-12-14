@@ -16,6 +16,11 @@ def native_reasoning_config(kwargs: dict) -> dict | None:
 
 
 def prepare_aux_request(client, kwargs: dict, *, provider: str, api_mode: str | None, task: str | None) -> dict:
+    # The SDK client can be shared by several named routes. Keep the profile request-local.
+    from agent.auxiliary_client import AsyncCodexAuxiliaryClient, CodexAuxiliaryClient
+
+    if isinstance(client, (CodexAuxiliaryClient, AsyncCodexAuxiliaryClient)) and provider:
+        kwargs = {**kwargs, "_aux_provider": provider}
     return apply_aux_request_class(client, prepare_chat_messages(client, kwargs), provider, api_mode, task)
 
 
