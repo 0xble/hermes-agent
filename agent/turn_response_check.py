@@ -18,7 +18,7 @@ from agent.retry_budget import record_success
 from agent.turn_api_call import stop_thinking_spinner
 from agent.turn_failure_copy import invalid_response_failure_reason, provider_label_for, site_copy, stamp_failure
 from agent.turn_truncation import handle_content_policy_refusal, recover_from_truncation
-from agent.turn_usage import record_response_ledger, record_response_usage
+from agent.turn_usage import bill_response, fold_response_context
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -130,6 +130,12 @@ def check_api_response(
         logging.debug(f"API Response received - Model: {resp_model}, Usage: {response.usage if hasattr(response, 'usage') else 'N/A'}")
 
     response_invalid, error_details = validate_response_shape(agent, response)
+    # Bill once, before any branch below can switch routes: a usage-bearing response is spent
+    # even when it is rejected, refused or truncated, so budgets and per-route accounting see
+    # the serving route's spend. A rejected response without usage is not a completed request.
+    billed = None
+    if getattr(response, "usage", None) or not response_invalid:
+        billed = bill_response(agent, response, api_duration=api_duration)
     if response_invalid:
         _iv = retry_invalid_response(
             agent, response=response, error_details=error_details, _retry=_retry,
@@ -160,13 +166,6 @@ def check_api_response(
 
     # HTTP-200 refusals are deterministic: one fallback try, else return the refusal.
     if finish_reason == "content_filter":
-        # A refusal is still a billed response: fold it on its serving route before any
-        # fallback switch so budgets and per-route accounting see the primary's spend.
-        compression_attempts = record_response_usage(
-            agent, response, messages=messages, api_call_count=api_call_count,
-            api_duration=api_duration, compression_attempts=compression_attempts,
-            max_compression_attempts=max_compression_attempts,
-        ).compression_attempts
         _rv = handle_content_policy_refusal(
             agent, response, _retry, thinking_spinner=thinking_spinner, messages=messages,
             api_messages=api_messages, api_kwargs=api_kwargs,
@@ -183,21 +182,7 @@ def check_api_response(
         compression_attempts = 0
         return _verdict("break")
 
-    # A filter-cut stream escalates to the fallback chain inside truncation recovery.
-    filter_cut = finish_reason == "length" and getattr(response, "_content_filter_terminated", False)
     if finish_reason == "length":
-        # Truncation recovery can return before the normal accounting fold. Queue the
-        # physical response first, then suppress the fold's duplicate ledger note.
-        record_response_ledger(agent, response)
-        if filter_cut:
-            # Fold its usage on the serving route before any switch, as the refusal branch
-            # does; the fold below is then skipped.
-            _usage_outcome = record_response_usage(
-                agent, response, messages=messages, api_call_count=api_call_count,
-                api_duration=api_duration, compression_attempts=compression_attempts,
-                max_compression_attempts=max_compression_attempts, ledger_already_recorded=True,
-            )
-            compression_attempts = _usage_outcome.compression_attempts
         _tv = recover_from_truncation(
             agent, response, finish_reason, _retry, messages=messages,
             conversation_history=conversation_history, api_kwargs=api_kwargs,
@@ -215,28 +200,16 @@ def check_api_response(
         retry_count = _tv.retry_count
         compression_attempts = _tv.compression_attempts
         if _tv.action in ("return", "break", "continue"):
-            if not filter_cut:
-                # Recovery always exits here, so bill this response now, before any restart
-                # can reach a spare route. Billing only: compressor and anchor state keep
-                # their pre-existing behaviour for continuations.
-                record_response_usage(
-                    agent, response, messages=messages, api_call_count=api_call_count,
-                    api_duration=api_duration, compression_attempts=compression_attempts,
-                    max_compression_attempts=max_compression_attempts, ledger_already_recorded=True,
-                    billing_only=True,
-                )
+            # Already billed; a truncated prompt never judges compressor or anchor state.
             return _verdict(_tv.action, _tv.result)
 
-    # Fold provider usage into compressor / anchors / session counters / state.db
-    # (agent/turn_usage.py). A rearmed budget also clears the preflight-block latch.
-    if not filter_cut:
-        _usage_outcome = record_response_usage(
-            agent, response, messages=messages, api_call_count=api_call_count,
-            api_duration=api_duration, compression_attempts=compression_attempts,
-            max_compression_attempts=max_compression_attempts,
-            ledger_already_recorded=(finish_reason == "length"),
-        )
-        compression_attempts = _usage_outcome.compression_attempts
+    # Fold the billed usage into compressor / anchors (agent/turn_usage.py). A rearmed
+    # budget also clears the preflight-block latch.
+    _usage_outcome = fold_response_context(
+        agent, billed, messages=messages, api_call_count=api_call_count,
+        compression_attempts=compression_attempts, max_compression_attempts=max_compression_attempts,
+    )
+    compression_attempts = _usage_outcome.compression_attempts
     if _usage_outcome.rearmed:
         _preflight_compression_blocked = False
         _last_preflight_pressure = None

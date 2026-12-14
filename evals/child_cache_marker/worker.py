@@ -50,7 +50,7 @@ def task_tail(context):
             + "\n\n# Project Context\n\n" + open(os.path.join(ws, "AGENTS.md"), encoding="utf-8").read()
             + "\n\nComplete this task using the tools available to you. When finished, provide a clear, concise summary.")
 
-_orig = trc.record_response_usage
+_orig = trc.bill_response
 
 
 def _rec(agent, *a, **k):
@@ -61,7 +61,7 @@ def _rec(agent, *a, **k):
     return out
 
 
-trc.record_response_usage = _rec
+trc.bill_response = _rec
 
 CHILDREN = [
     ("A", "The parent is auditing numbers; report digits only.", "alpha", "4127"),

@@ -1,9 +1,10 @@
 """Per-response usage accounting for the conversation turn loop.
 
-After every successful model API call, ``record_response_usage`` folds ``response.usage``
-into: the context compressor (``update_from_response`` + the compression-budget rearm
-latch), the usage anchor for display/compression math, per-session token/cost counters,
-the state.db token-delta queue, and the observability log line. MoA sessions additionally
+After every model API call that reported usage, ``bill_response`` bills it once (per-session
+token/cost counters, the serving route's row, the state.db token-delta queue and the
+observability log line) and ``fold_response_context`` folds a validated response into the
+context compressor (``update_from_response`` + the compression-budget rearm latch) and the
+usage anchor for display/compression math; ``record_response_usage`` does both. MoA sessions additionally
 fold advisor fan-out usage into the reported counts and price the aggregator at its REAL
 model/provider. Logger name stays ``agent.conversation_loop`` for caplog parity.
 """
@@ -119,25 +120,6 @@ def _note_response_usage(agent: Any, usage: Any = None) -> None:
         note_response(agent, usage)
 
 
-def _note_response_if_needed(agent: Any, usage: Any, already_recorded: bool) -> None:
-    if not already_recorded:
-        _note_response_usage(agent, usage)
-
-
-def record_response_ledger(agent: Any, response: Any) -> None:
-    """Queue the ledger row for a provider response before retry branching.
-
-    Response handling can return early for truncation/refusal, before the normal
-    accounting fold below.  This helper deliberately does only the content-free
-    ledger side effect; full accounting still happens in ``record_response_usage``.
-    """
-    usage = getattr(response, "usage", None)
-    canonical = with_served_service_tier(
-        normalize_usage(usage, provider=agent.provider, api_mode=agent.api_mode), response
-    ) if usage else None
-    _note_response_usage(agent, canonical)
-
-
 def _fold_route_usage(agent: Any, usage: Any = None, cost_usd: Any = None) -> None:
     """Per-serving-route usage for agents that opt in with ``_route_usage = {}`` (cache-parity forks, whose
     parent attributes their spend per model). The session counters stay aggregate for budgets."""
@@ -152,45 +134,75 @@ def _fold_route_usage(agent: Any, usage: Any = None, cost_usd: Any = None) -> No
         row["estimated_cost_usd"] = (row.get("estimated_cost_usd") or 0.0) + float(cost_usd)
 
 
+@dataclass
+class BilledUsage:
+    """What ``bill_response`` measured, for ``fold_response_context`` to reuse."""
+
+    usage_dict: dict[str, Any]
+    context_prompt_tokens: Any
+    aggregator_usage: Any
+
+
 def record_response_usage(
     agent: Any, response: Any, *, messages: list[dict[str, Any]], api_call_count: int,
     api_duration: float, compression_attempts: int, max_compression_attempts: int,
-    ledger_already_recorded: bool = False, billing_only: bool = False,
 ) -> ResponseUsageOutcome:
-    """Fold ``response.usage`` into compressor, anchors, session counters, state.db
-    and the API-call log line (see module docstring). No-usage responses only
-    consume a pending compaction verdict. ``billing_only`` folds session counters, cost,
-    route usage and state.db but leaves compressor and anchor state alone: a truncated
-    response is billed, yet its continuation must not be judged against its prompt.
-    Returns the loop-visible outcome."""
-    rearmed = False
+    """Bill ``response`` and fold its usage into compressor and anchor state, in one step.
+    The turn loop calls the two halves separately (``check_api_response``)."""
+    billed = bill_response(agent, response, api_duration=api_duration)
+    return fold_response_context(
+        agent, billed, messages=messages, api_call_count=api_call_count,
+        compression_attempts=compression_attempts, max_compression_attempts=max_compression_attempts,
+    )
+
+
+def fold_response_context(
+    agent: Any, billed: BilledUsage | None, *, messages: list[dict[str, Any]], api_call_count: int,
+    compression_attempts: int, max_compression_attempts: int,
+) -> ResponseUsageOutcome:
+    """Compressor, anchor and context-probe state from a billed response. No-usage responses
+    only consume a pending compaction verdict."""
     compressor = agent.context_compressor
+    if billed is None:
+        if getattr(compressor, "awaiting_real_usage_after_compression", False):
+            # No usage -> cannot adjudicate the prior compaction; consume the
+            # pending verdict so later readings aren't charged to it and
+            # preflight deferral isn't latched indefinitely.
+            compressor.update_from_response({})
+        _note_usage_less = getattr(compressor, "note_usage_less_response", None)
+        if callable(_note_usage_less):
+            _note_usage_less()
+        return ResponseUsageOutcome(compression_attempts=compression_attempts)
+    compression_attempts, rearmed = _fold_context_state(
+        agent, messages, billed.usage_dict, api_call_count=api_call_count,
+        context_prompt_tokens=billed.context_prompt_tokens, aggregator_usage=billed.aggregator_usage,
+        compression_attempts=compression_attempts, max_compression_attempts=max_compression_attempts,
+    )
+    return ResponseUsageOutcome(compression_attempts=compression_attempts, rearmed=rearmed)
+
+
+def bill_response(agent: Any, response: Any, *, api_duration: float) -> BilledUsage | None:
+    """Bill one provider response exactly once: request ledger, session counters, cost, the
+    serving route's usage row, state.db and the API-call log line. Runs before any branch can
+    switch routes, so budgets and per-route accounting always see the serving route's spend.
+    Returns the measured usage, or None when the response reported none."""
     # Count every completed provider attempt, including providers that omit usage.
     # Token/cost accounting below stays gated on real usage, but the request itself
     # must remain observable.
     agent.session_api_calls += 1
     if not (hasattr(response, 'usage') and response.usage):
-        if not billing_only:
-            if getattr(compressor, "awaiting_real_usage_after_compression", False):
-                # No usage -> cannot adjudicate the prior compaction; consume the
-                # pending verdict so later readings aren't charged to it and
-                # preflight deferral isn't latched indefinitely.
-                compressor.update_from_response({})
-            _note_usage_less = getattr(compressor, "note_usage_less_response", None)
-            if callable(_note_usage_less):
-                _note_usage_less()
         logger.info(
             "API call #%d: model=%s provider=%s in=? out=? total=? latency=%.1fs usage=unavailable effort=%s",
             agent.session_api_calls, agent.model, agent.provider or "unknown", api_duration,
             effort_log_label(getattr(agent, "reasoning_config", None)),
         )
-        _note_response_if_needed(agent, None, ledger_already_recorded)
+        _note_response_usage(agent, None)
         _fold_route_usage(agent)
-        return ResponseUsageOutcome(compression_attempts=compression_attempts, rearmed=rearmed)
+        return None
 
     canonical_usage = with_served_service_tier(
         normalize_usage(response.usage, provider=agent.provider, api_mode=agent.api_mode), response)
-    _note_response_if_needed(agent, canonical_usage, ledger_already_recorded)
+    _note_response_usage(agent, canonical_usage)
     # Aggregator-only usage kept for pricing: advisor tokens are priced at each advisor's
     # OWN model rate and added as dollars below.
     aggregator_usage = canonical_usage
@@ -216,12 +228,6 @@ def record_response_usage(
         "cache_write_tokens": canonical_usage.cache_write_tokens,
         "reasoning_tokens": canonical_usage.reasoning_tokens,
     }
-    if not billing_only:
-        compression_attempts, rearmed = _fold_context_state(
-            agent, response, messages, usage_dict, api_call_count=api_call_count,
-            context_prompt_tokens=context_prompt_tokens, aggregator_usage=aggregator_usage,
-            compression_attempts=compression_attempts, max_compression_attempts=max_compression_attempts,
-        )
 
     agent.session_prompt_tokens += prompt_tokens
     agent.session_completion_tokens += completion_tokens
@@ -362,11 +368,11 @@ def record_response_usage(
             f"{cached:,}/{prompt:,} tokens "
             f"({hit_pct:.0f}% hit, {written:,} written)"
         )
-    return ResponseUsageOutcome(compression_attempts=compression_attempts, rearmed=rearmed)
+    return BilledUsage(usage_dict, context_prompt_tokens, aggregator_usage)
 
 
 def _fold_context_state(
-    agent: Any, response: Any, messages: list[dict[str, Any]], usage_dict: dict[str, Any], *,
+    agent: Any, messages: list[dict[str, Any]], usage_dict: dict[str, Any], *,
     api_call_count: int, context_prompt_tokens: Any, aggregator_usage: Any,
     compression_attempts: int, max_compression_attempts: int,
 ) -> tuple[int, bool]:
