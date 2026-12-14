@@ -27,6 +27,35 @@ _STAMP = struct.Struct("=QdQ8s")
 _SLOT_SIZE = 2048
 _SLOTS = 64
 _COOLDOWN_S = 600.0
+_ACQUIRE_LOG_INTERVAL_S = 60.0
+_acquire_lock = threading.Lock()
+# Bound paths retained by processes that open many disposable databases.
+_acquire_totals: dict[Path, tuple[int, float, float]] = {}
+
+
+def _reset_acquire_stats() -> None:
+    global _acquire_lock
+    _acquire_lock = threading.Lock()
+    _acquire_totals.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_acquire_stats)
+
+
+def _record_acquire(db_path: Path, elapsed: float) -> None:
+    """Emit cumulative snapshots after unlocking. Difference by PID and path, not log line count."""
+    with _acquire_lock:
+        now = time.monotonic()
+        if db_path not in _acquire_totals and len(_acquire_totals) >= 64:
+            del _acquire_totals[next(iter(_acquire_totals))]
+        count, total, last = _acquire_totals.pop(db_path, (0, 0.0, float("-inf")))
+        count += 1
+        total += elapsed
+        due = now - last >= _ACQUIRE_LOG_INTERVAL_S
+        _acquire_totals[db_path] = (count, total, now if due else last)
+    if due:
+        logger.info("state.db acquire stats pid=%d path=%s count=%d total_s=%.9f", os.getpid(), db_path, count, total)
 
 
 class WriteStallWatchdog:
@@ -283,6 +312,8 @@ class WriteObservation:
         # batch identity itself stays on _state_operation for hooks and retries.
         operation = getattr(fn, "_state_operation_detail", None) or getattr(fn, "_state_operation", None)
         self.operation = (operation if isinstance(operation, str) else name.split(".<locals>.")[0])[:160]
+        self.db_path = Path(db_path)
+        self.acquire_s: float | None = None
         self.wal_path = Path(str(db_path) + "-wal")
         self.warnings = []
         self.watchdog = observe_safely(_get_watchdog)
@@ -300,6 +331,9 @@ class WriteObservation:
         self.warnings.append((warning_logger, message, args))
 
     def flush(self):
+        elapsed, self.acquire_s = self.acquire_s, None
+        if elapsed is not None:
+            observe_safely(_record_acquire, self.db_path, elapsed)
         warnings, self.warnings = self.warnings, []
         for warning_logger, message, args in warnings:
             try:

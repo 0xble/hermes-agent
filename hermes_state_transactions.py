@@ -15,7 +15,7 @@ from typing import Any, Callable, TypeVar
 from agent.message_metadata import CANONICAL_ROW, DB_ROW_SNAPSHOT
 from hermes_state_write_metrics import WriteMetrics, current_write_metrics, gc_pause_total
 from hermes_state_publication import publication_is_active, record_publication_write
-from hermes_state_write_stalls import current_observation, observe_safely
+from hermes_state_write_stalls import WriteObservation, current_observation, observe_safely
 
 
 # GC time inside one hold is named in the slow-write line only when it could matter.
@@ -112,6 +112,9 @@ def settle_write_transaction(
     Either acquisition or transaction hold time can trigger the warning. No payload or SQL is logged.
     """
     from persistence.sqlite._state.write import note_writer_pressure
+    observation = current_observation.get()
+    if isinstance(observation, WriteObservation):
+        observation.acquire_s = acquire_s
     note_writer_pressure(acquire_s)
     started = clock.monotonic()
     cursors = [] if publication_is_active() else None
@@ -119,7 +122,6 @@ def settle_write_transaction(
         conn.publication_cursors = cursors
     cpu_started = clock.thread_time()
     callback_s = callback_cpu_s = commit_s = commit_cpu_s = rollback_s = 0.0
-    observation = current_observation.get()
     outcome = "rollback_failed"
     metrics = WriteMetrics()
     metrics_token = current_write_metrics.set(metrics)

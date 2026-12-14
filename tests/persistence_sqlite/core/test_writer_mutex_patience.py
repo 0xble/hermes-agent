@@ -165,3 +165,43 @@ def test_queued_token_delta_survives_a_mutex_refusal(db, monkeypatch, caplog):
     assert db.flush_token_counts(timeout=10.0)
     row = get_session(db, "owned")
     assert (row["input_tokens"], row["output_tokens"]) == (7, 3), "queued token delta was lost"
+
+
+def test_acquisition_totals_include_fast_and_rolled_back_begins_only(db, monkeypatch, caplog):
+    import hermes_state_write_stalls as stalls
+    import hermes_state_transactions as transactions
+    from persistence.sqlite._state.write import note_writer_pressure
+
+    monkeypatch.setattr(stalls, "_ACQUIRE_LOG_INTERVAL_S", 0, raising=False)
+    caplog.set_level(logging.INFO, logger="hermes_state")
+    elapsed = []
+    settle = transactions.settle_write_transaction
+
+    def measured(*args, **kwargs):
+        elapsed.append(kwargs["acquire_s"])
+        return settle(*args, **kwargs)
+
+    monkeypatch.setattr(transactions, "settle_write_transaction", measured)
+    emitted_locked = []
+    log = stalls.logger.info
+
+    def capture(message, *args, **kwargs):
+        if message.startswith("state.db acquire stats"):
+            emitted_locked.append(db._lock.locked())
+        log(message, *args, **kwargs)
+
+    monkeypatch.setattr(stalls.logger, "info", capture)
+    db._execute_write(lambda conn: None)
+    note_writer_pressure(5.0)  # Receipt waits are pressure, not acquisitions.
+    with db._lock, pytest.raises(WriterMutexTimeout):
+        _refresh_shaped_write(db)
+
+    def fail(conn):
+        raise ValueError("roll back")
+
+    with pytest.raises(ValueError, match="roll back"):
+        db._execute_write(fail)
+    rows = [r.args for r in caplog.records if r.msg.startswith("state.db acquire stats")]
+    assert emitted_locked == [False, False]
+    assert rows[1][-2] - rows[0][-2] == 1
+    assert rows[1][-1] - rows[0][-1] == pytest.approx(elapsed[1])
