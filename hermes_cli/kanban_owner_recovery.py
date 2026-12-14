@@ -103,6 +103,19 @@ def _run_worker_pids(conn, task_row, task_id):
     return [(int(pid), fingerprint) for pid, fingerprint in recorded if pid]
 
 
+def _admission_outcome(conn, task_id, receipt):
+    """An explicit precommit refusal is an unstarted outcome, never inferred from absence."""
+    admission = _admission_row(receipt, missing=('absent', None))
+    if admission != ('absent', None):
+        return admission
+    refusal = _latest_run_event(conn, task_id, 'admission_refused')
+    if (refusal == {'session_id': receipt['session_id'], 'request_id': receipt['request_id'],
+                    'reason': 'runtime_draining'} and not _has_execution_event(
+                        conn, task_id, ('worker_bound', 'worker_result', 'worker_lost'))):
+        return ('refused', 'runtime_draining')
+    return None
+
+
 def owner_attempt_provably_over(conn, task_id) -> bool:
     """Require terminal settlement and no live launcher. Without recorded pids also require
     expiry and no fresh heartbeat. An unresolved admission is escalated, not retried.
@@ -122,12 +135,8 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
     pids = _run_worker_pids(conn, row, task_id)
     if any(_worker_alive(pid, fingerprint) for pid, fingerprint in pids):
         return False
-    admission = _admission_row(receipt, missing=('absent', None))
-    settled = admission is not None and admission[0] == 'terminal'
-    if admission == ('absent', None) and not _has_execution_event(conn, task_id, ('worker_result', 'worker_lost')):
-        refusal = _latest_run_event(conn, task_id, 'admission_refused')
-        settled = refusal == {'session_id': receipt['session_id'], 'request_id': receipt['request_id'],
-                              'reason': 'runtime_draining'}
+    admission = _admission_outcome(conn, task_id, receipt)
+    settled = admission is not None and admission[0] in ('terminal', 'refused')
     # A dead gateway is not a verdict on an admission. Only settlement can release
     # an unbound claim. A still-queued turn can be picked up by its successor.
     if not settled:
@@ -185,7 +194,9 @@ def owner_attempt_note(conn, task_id, lost=None) -> str:
     receipt = _owner_receipt(conn, task_id)
     if receipt is None:
         return ""
-    admission = _admission_row(receipt)
+    admission = _admission_outcome(conn, task_id, receipt)
+    if admission is not None and admission[0] == 'refused':
+        return 'owner refused admission before commit: runtime_draining'
     if admission is not None and admission[0] == 'terminal':
         return f"owner admission settled {admission[1] or 'terminal'}"
     return ""
@@ -268,6 +279,14 @@ def owner_restart_metadata(conn, task_id, lost=None) -> dict:
     return _restart_metadata(conn, task_id, lost, code) or _unstarted_loss_metadata(conn, task_id, lost)
 
 
+def _unstarted_loss(conn, task_id, lost):
+    if lost:
+        return lost.get('reason') == 'managed_worker_failed' and not _has_execution_event(
+            conn, task_id, ('worker_bound', 'worker_result'))
+    return (_has_execution_event(conn, task_id, ('admission_refused',)) and
+            _admission_outcome(conn, task_id, _owner_receipt(conn, task_id)) == ('refused', 'runtime_draining'))
+
+
 def _unstarted_loss_metadata(conn, task_id, lost) -> dict:
     """A reclaim's verdict for a worker that lost its owner link before binding to the card.
 
@@ -275,8 +294,7 @@ def _unstarted_loss_metadata(conn, task_id, lost) -> dict:
     death is seen first, so the verdict does not depend on which reclaim path wins. Past the
     streak cap the run is still marked (so the streak holds) but charged.
     """
-    if lost.get('reason') != 'managed_worker_failed' or _has_execution_event(
-            conn, task_id, ('worker_bound', 'worker_result')):
+    if not _unstarted_loss(conn, task_id, lost):
         return {}
     from hermes_cli.kanban_db_dispatch import STORAGE_TRANSIENT_RETRY_LIMIT, _storage_transient_streak
     return {'storage_transient': True, 'unstarted': True,
@@ -310,6 +328,7 @@ def apply_attempt_note(conn, task_id, pid, dead, *, exit_code=None) -> None:
     restart = bool(extra) or (evidence is None and lost.get('restart') is True
                               and not (dead.rate_limited or dead.terminal_provider))
     note = owner_attempt_note(conn, task_id, lost) or ("owner restarted" if restart else "")
+    unstarted = _unstarted_loss(conn, task_id, lost)
     if extra:
         # The owner stopped under this attempt (its turn never settled): re-queue, never charge.
         dead.owner_restart, dead.protocol_violation, dead.event_kind = True, False, "reclaimed"
@@ -326,9 +345,10 @@ def apply_attempt_note(conn, task_id, pid, dead, *, exit_code=None) -> None:
         _head, sep, output = dead.error_text.partition(WORKER_OUTPUT_SEP)
         dead.error_text = (f"pid {pid} ended in its owner's restart {OWNER_RESTART_LIMIT + 1} times in a row; "
                            f"charged as a failure{sep}{output}")
-    elif lost:
+    elif lost or unstarted:
         from hermes_cli import kanban_db_dispatch
-        dead.event_payload["worker_lost"] = lost
+        if lost:
+            dead.event_payload["worker_lost"] = lost
         if (str(lost.get("reason") or "") == "EOFError"
                 and kanban_db_dispatch._is_provider_wall_output(dead.error_text)):
             # The pipe closed after every provider route failed. The typed exit/result frame was
@@ -344,8 +364,7 @@ def apply_attempt_note(conn, task_id, pid, dead, *, exit_code=None) -> None:
             # Keep the worker's last output that _classify_dead_worker appended.
             dead.error_text = (f"pid {pid} exited cleanly after its managed worker was lost."
                                + dead.error_text.removeprefix(_PROTOCOL_VIOLATION_ERROR))
-        if (lost.get("reason") == "managed_worker_failed"
-                and not _has_execution_event(conn, task_id, ("worker_bound", "worker_result"))):
+        if unstarted:
             # The worker lost its owner link before binding to the card (``worker.adopt`` behind a
             # gateway handshake that timed out under load): no card code ran, so a retry is safe,
             # bounded by the same streak cap as other host-transient losses. A bare EOF stays

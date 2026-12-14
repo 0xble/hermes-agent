@@ -30,7 +30,7 @@ def test_concurrent_local_restore_does_not_kill_authorization():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('state', ['queued', 'expired', 'run_expired', 'task_expired', 'retry', 'draining', 'psutil', 'transient', 'reclaimed', 'slow', 'lost', 'persistent', 'wrong_owner', 'unknown', 'missing'])
+@pytest.mark.parametrize('state', ['queued', 'expired', 'run_expired', 'task_expired', 'retry', 'draining', 'draining_crash', 'draining_ttl', 'psutil', 'transient', 'reclaimed', 'slow', 'lost', 'persistent', 'wrong_owner', 'unknown', 'missing'])
 async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
     from gateway import run, session_local_recovery
     from gateway.config import GatewayConfig
@@ -73,8 +73,8 @@ async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
         with closing(connect(board='owned')) as board:
             _set_worker_pid(board, task.id, os.getpid())
             monkeypatch.setattr(session_local_recovery, 'restore_local_session', preflight)
-            if state == 'draining':
-                await _refused_before_commit(owner, client, params, monkeypatch, board)
+            if state.startswith('draining'):
+                await _refused_before_commit(owner, client, params, monkeypatch, board, state)
                 return
             if state == 'retry':
                 accepted = await _retry_before_commit(owner, client, params, monkeypatch)
@@ -151,13 +151,19 @@ async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
         owner.db.close()
 
 
-async def _refused_before_commit(owner, client, params, monkeypatch, board):
+async def _refused_before_commit(owner, client, params, monkeypatch, board, state):
+    import json
+    from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch
     from gateway.session_kanban import run_task
     from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked
     from hermes_state_runtime import RuntimeStoreError
     submit = owner.submit
 
     async def draining(*args, **kwargs):
+        if state != 'draining':
+            board.execute('UPDATE task_runs SET claim_expires=1')
+            board.execute('UPDATE tasks SET claim_expires=1, started_at=1')
+            board.commit()
         owner.runner._draining = True
         return await submit(*args, **kwargs)
 
@@ -171,12 +177,27 @@ async def _refused_before_commit(owner, client, params, monkeypatch, board):
     monkeypatch.setattr('hermes_cli.kanban_db_dispatch._worker_alive', lambda *_: False)
     assert not owner_reclaim_blocked(board, params['task_id'])
     assert not owner.db._conn.execute('SELECT 1 FROM session_admissions').fetchone()
+    monkeypatch.setattr(dispatch, '_classify_worker_exit', lambda pid: ('nonzero_exit', 1))
+    if state == 'draining_ttl':
+        monkeypatch.setattr(kb, '_worker_alive', dispatch._worker_alive)
+        def gone(*_):
+            raise ProcessLookupError
+        assert kb.release_stale_claims(board, signal_fn=gone) == 1
+    else:
+        monkeypatch.setattr(kb, '_resolve_crash_grace_seconds', lambda: 0)
+        dispatch.detect_crashed_workers(board, board='owned')
+    assert tuple(board.execute('SELECT status, consecutive_failures FROM tasks').fetchone()) == ('ready', 0)
+    metadata = json.loads(board.execute('SELECT metadata FROM task_runs').fetchone()[0])
+    assert metadata['unstarted'] and metadata['infrastructure']
 
 
 async def _retry_before_commit(owner, client, params, monkeypatch):
     from gateway.session_kanban import run_task
     from gateway.session_controls import AuthorityConnection
-    submit = owner.submit
+    from unittest.mock import AsyncMock
+    submit = AsyncMock(wraps=owner.submit)
+    monkeypatch.setattr(owner, 'submit', submit)
+    attach = owner.attach
     paused, resume = asyncio.Event(), asyncio.Event()
     calls = []
 
@@ -185,9 +206,9 @@ async def _retry_before_commit(owner, client, params, monkeypatch):
         if len(calls) == 1:
             paused.set()
             await resume.wait()
-        return await submit(*args, **kwargs)
+        return await attach(*args, **kwargs)
 
-    monkeypatch.setattr(owner, 'submit', gated)
+    monkeypatch.setattr(owner, 'attach', gated)
     other = AuthorityConnection(owner, object(), {'user_id': 'owner', 'native_bootstrap': True})
     original = asyncio.create_task(run_task(client, params))
     await asyncio.wait_for(paused.wait(), 5)
@@ -202,9 +223,12 @@ async def _retry_before_commit(owner, client, params, monkeypatch):
         original.cancel()
         with pytest.raises(asyncio.CancelledError):
             await original
+        await client.close()
         resume.set()
         answer = await asyncio.wait_for(retry, 5)
-        assert len(calls) == 1
+        assert len(calls) == 2
+        submit.assert_awaited_once()
+        assert client.actor not in owner.sessions[answer['session_id']].subscribers.values()
         return answer
     finally:
         resume.set()

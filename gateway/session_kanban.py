@@ -336,24 +336,33 @@ async def _run_attempt(connection, params, request_id):
                     raise RuntimeStoreError('stale_kanban_claim')
                 # Existing markers only authorize a lookup. The original request may still
                 # be between resume and submit, or the claim may already have closed.
-                return False
+                return None
             else:
                 if not _live_claim(conn, context):
                     raise RuntimeStoreError('stale_kanban_claim')
-                kb._append_event(conn, params['task_id'], 'owner_admitted',
-                    {'db': owner_db, 'session_id': ref.session_id,
-                     'request_id': request_id, 'pid': os.getpid(), 'birth': worker_birth(psutil.Process())},
-                    run_id=params['run_id'])
+                marker_payload = {'db': owner_db, 'session_id': ref.session_id, 'request_id': request_id,
+                                  'pid': os.getpid(), 'birth': worker_birth(psutil.Process())}
+                kb._append_event(conn, params['task_id'], 'owner_admitted', marker_payload, run_id=params['run_id'])
             # The run row exists from claim time, before any session does; the admitted
             # session is the one the worker executes under, so the run names it from here.
             bind_run_worker_session(conn, params['run_id'], ref.session_id)
-            return True
+            return marker_payload
     from gateway.session_runtime_workers import tracked_write
-    first_request = await tracked_write(authority, admit_claim)
-    await connection.resume(ref, {})
+    marker_payload = await tracked_write(authority, admit_claim)
+    # A shielded submission may outlive the socket. Don't retain a viewer if
+    # close already took its subscription snapshot while attach was awaiting I/O.
+    if not getattr(connection, 'closing', False):
+        try:
+            await connection.resume(ref, {})
+        finally:
+            if getattr(connection, 'closing', False):
+                subscription = connection.subscriptions.pop(ref.session_id, None)
+                live = authority.sessions.get(ref.session_id)
+                if live and subscription in live.subscribers:
+                    await authority.detach(connection.actor, subscription, orphaned=True)
     payload = {'text': f'work kanban task {params["task_id"]}', 'finite': True}
     card = {k: context[k] for k in ('board', 'task_id', 'run_id')}
-    if first_request:
+    if marker_payload:
         from gateway.session_authority import AdmissionDraining
         try:
             receipt = await authority.submit(connection.actor, Submission(request_id, ref, payload, 'queue'),
@@ -363,7 +372,14 @@ async def _run_attempt(connection, params, request_id):
             # only reads, even if the original socket lost this explicit refusal.
             def refused():
                 with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
-                    if _live_claim(conn, context):
+                    # Expiry fences execution, not the original owner's report of non-execution.
+                    from hermes_cli.kanban_owner_recovery import _owner_receipt
+                    current = conn.execute(
+                        "SELECT 1 FROM tasks t JOIN task_runs r ON r.id=t.current_run_id "
+                        "WHERE t.id=? AND r.task_id=t.id AND r.id=? AND t.status='running' AND r.status='running' "
+                        "AND t.claim_lock=? AND r.claim_lock=t.claim_lock",
+                        (context['task_id'], context['run_id'], context['claim_lock'])).fetchone()
+                    if current and _owner_receipt(conn, context['task_id']) == marker_payload:
                         kb._append_event(conn, params['task_id'], 'admission_refused',
                             {'session_id': ref.session_id, 'request_id': request_id, 'reason': 'runtime_draining'},
                             run_id=params['run_id'])
