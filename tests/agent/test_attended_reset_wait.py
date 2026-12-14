@@ -61,7 +61,7 @@ def _agent(platform: str = "telegram", *, budget: float | None = None) -> AIAgen
     return agent
 
 
-def _drive(agent: AIAgent, behaviour, *, steer_during_wait: str | None = None, on_wait=None):
+def _drive(agent: AIAgent, behaviour, *, steer_during_wait: str | None = None, on_wait=None, history=None):
     """One turn. ``behaviour(route, now)`` returns a response or raises. Every provider call costs
     1 fake second and every wait slice advances the clock by its length."""
     clock = _Clock()
@@ -108,7 +108,7 @@ def _drive(agent: AIAgent, behaviour, *, steer_during_wait: str | None = None, o
               side_effect=lambda model, *a, **kw: 32000 if model == "default-model" else 200000),
         patch("agent.shared_primary_cooldown.read_cooldown", return_value=None),
     ):
-        result = agent.run_conversation("hello", turn_origin="user")
+        result = agent.run_conversation("hello", turn_origin="user", conversation_history=history)
     return result, calls, slices, statuses, clock
 
 

@@ -100,6 +100,8 @@ class ConversationState:
 
     model_override: Optional[dict[str, Any]] = None  # /model per-session override
     model_override_scope: str = "session"  # session, temporary, or once
+    # Explicit selections only. Hydration and --once restoration also change model_override_epoch.
+    model_selection_epoch: int = 0
     model_pick_expired: bool = False  # stage a notice once the replacement route resolves
     one_turn_restore: Optional[dict[str, Any]] = None  # /model --once snapshot
     reasoning_override: Optional[dict[str, Any]] = None  # /reasoning override

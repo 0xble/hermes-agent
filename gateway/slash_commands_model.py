@@ -262,6 +262,7 @@ class GatewayModelCommandsMixin:
             f"{'This override applies to the next turn only. ' if one_turn else ''}"
             f"Adjust your self-identification accordingly.]"
         )
+        self._session_state(ctx.session_key).conversation.model_selection_epoch += 1
         self._bump_session_model_override_epoch(ctx.session_key)
         self._session_model_overrides[ctx.session_key] = {
             "model": result.new_model, "provider": result.target_provider, "api_key": result.api_key,
@@ -916,6 +917,7 @@ class GatewayModelCommandsMixin:
 
     def _apply_role_memory(self, session_key: str, role: Optional[str]) -> None:
         state = self._session_state(session_key)
+        state.conversation.model_selection_epoch += 1
         state.conversation.model_role = role
         if role:
             state.conversation.model_override = None
@@ -971,51 +973,49 @@ class GatewayModelCommandsMixin:
             return request.error_messages()[0]
         if not request.is_reset or request.is_all or source.platform != Platform.TELEGRAM:
             return None
-        state = self._peek_session_state(session_key)
         if getattr(event, "_deferred_session_key", None) is not None:
             return None  # A parked event keeps its original order and generation.
+        state = self._peek_session_state(session_key)
         agent = getattr(getattr(state, "turn", None), "agent", None)
         signal = getattr(agent, "_attended_model_reset", None)
         adapter = self._delivery_adapter_for(source)
-        pending = getattr(adapter, "_deferred_commands", {}).get(session_key, ())
         # An earlier queued pick must commit before the reset. Otherwise a direct
         # selection made after enqueue must supersede this command at drain time.
         from gateway.run_turn_runner_attended import attended_switch_exempt
 
-        def queued_pick(item):
+        def queued_mutation(item):
             if item.get_command() != "model":
                 return False
             pick = parse_model_switch_args(item.get_command_args())
-            return not pick.errors and not pick.is_reset and bool(pick.target or pick.explicit_provider)
+            return not pick.errors and bool(pick.target or pick.explicit_provider)
 
-        behind_pick = any(queued_pick(item) for _, _, item in pending)
-        if (
-            signal is None or attended_switch_exempt(self, source, session_key, agent)
-            or getattr(agent, "_attended_model_reset_applied", False) is True
-            or (getattr(agent, "_attended_waiting", False) is not True and signal.is_set() is not True)
-        ):
-            if state and not behind_pick:
-                event.metadata["deferred_reset_epoch"] = self._session_model_override_epoch(session_key)
-            return None
-        if behind_pick:
-            # Wake this turn, but leave durable edits in issue order. Never wake on queue refusal.
-            last = next(item for _, _, item in reversed(pending) if item.get_command() == "model")
-            if last.metadata.get("reset_after_pick"):
-                signal.set()
-                return "The reset is already queued after the model change."
-            event.metadata["reset_after_pick"] = True
-            if adapter.defer_command_until_idle(session_key, event) is None:
-                return "The command queue is full. Try /model reset again after the turn ends."
-            signal.set()
-            return "Retrying on the session default. The reset will follow the queued model change."
         async with self._model_switch_lock():
-            if signal.is_set():
-                return t("gateway.model.reset_done")
+            epoch = state.conversation.model_selection_epoch if state else 0
+            event.metadata["deferred_reset_epoch"] = epoch
+            if (
+                signal is None or attended_switch_exempt(self, source, session_key, agent)
+                or getattr(agent, "_attended_model_reset_applied", False) is True
+                or (getattr(agent, "_attended_waiting", False) is not True and signal.is_set() is not True)
+            ):
+                return None
             if self._peek_session_state(session_key) is not state or state.turn.agent is not agent or (
                 agent._attended_model_reset is not signal
             ):
                 return "The turn ended. Use /model reset to clear the current selection."
-            await self._clear_session_model_pick_and_role(session_key)
+            pending = getattr(adapter, "_deferred_commands", {}).get(session_key, ())
+            last = next((item for _, _, item in reversed(pending) if queued_mutation(item)), None)
+            if last is not None:
+                # Wake this turn, but leave durable edits in issue order. Never wake on queue refusal.
+                if last.metadata.get("deferred_reset_epoch") == epoch:
+                    signal.set()
+                    return "The reset is already queued after the model change."
+                if adapter.defer_command_until_idle(session_key, event) is None:
+                    return "The command queue is full. Try /model reset again after the turn ends."
+                signal.set()
+                return "Retrying on the session default. The reset will follow the queued model change."
+            if not signal.is_set() or getattr(agent, "_attended_reset_epoch", None) != epoch:
+                await self._clear_session_model_pick_and_role(session_key)
+                agent._attended_reset_epoch = state.conversation.model_selection_epoch
             signal.set()
         return t("gateway.model.reset_done")
 
@@ -1023,7 +1023,20 @@ class GatewayModelCommandsMixin:
         """Handle /model command — switch model. Taken under the switch lock BEFORE the first await so
         concurrent commands commit in issue order (see ``_model_switch_lock``)."""
         async with self._model_switch_lock():
-            return await self._handle_model_command_locked(event)
+            key = getattr(event, "_deferred_session_key", None)
+            if key is None:
+                return await self._handle_model_command_locked(event)
+            conversation = self._session_state(key).conversation
+            before = conversation.model_selection_epoch
+            reply = await self._handle_model_command_locked(event)
+            # Only a committed predecessor in this FIFO can carry a reset forward.
+            # Refusals, listings and pending confirmations leave the fence intact.
+            if conversation.model_selection_epoch != before:
+                adapter = self._delivery_adapter_for(event.source)
+                for _, _, queued in getattr(adapter, "_deferred_commands", {}).get(key, ()):
+                    if queued.metadata.get("deferred_reset_epoch") == before:
+                        queued.metadata["deferred_reset_epoch"] = conversation.model_selection_epoch
+            return reply
 
     async def _handle_model_role_command(self, event, request, source, session_key, profile_home):
         from gateway.run import _load_gateway_config
@@ -1118,7 +1131,7 @@ class GatewayModelCommandsMixin:
                     role_set = bool(await asyncio.to_thread(store.get_model_role, session_key))
         if request.target.strip().lower() == "reset" and not request.explicit_provider:
             epoch = event.metadata.get("deferred_reset_epoch")
-            if epoch is not None and epoch != self._session_model_override_epoch(session_key):
+            if epoch is not None and epoch != conversation.model_selection_epoch:
                 return "Skipped the queued reset because the session model changed."
             await self._rehydrate_session_model_override_async(session_key)
         if request.target.strip().lower() == "reset" and not request.explicit_provider and (
