@@ -1147,21 +1147,26 @@ class GatewayInboundMixin(
         header, end, _ = text.partition(']')
         return not (is_agent_origin_text(text) or (end and is_agent_origin_text(header + end)))
 
+    def _human_media_waiting(self, key, adapter) -> bool:
+        head = getattr(adapter, '_pending_messages', {}).get(key)
+        return any(item is not None and self._is_preempting_media(item) and self._human_busy_input(item)
+                   for item in (head, *(self._overflow_queue(key) or ())))
+
     def _queue_busy_media(self, event, key, state=None, *, ack: bool = False) -> Optional[str]:
         """Keep the original sender and media together even if the machine turn ends during STT."""
         from gateway.run import _AGENT_PENDING_SENTINEL
-        from gateway.run_turn_pending_preemption import preempt_queued_machine_turn
+        from gateway.run_turn_pending_preemption import schedule_machine_preemption
         from gateway.session_ingress import QUEUE_FULL_REPLY
         if not self._queue_or_replace_pending_event(key, event):
             return QUEUE_FULL_REPLY if event.reply_expected is not False else None
         if state is None:
             return None
         turn = state.turn
-        if turn.agent is not None and turn.agent is not _AGENT_PENDING_SENTINEL:
-            self._retain_background_task(asyncio.create_task(preempt_queued_machine_turn(
+        if turn.agent is not None:
+            schedule_machine_preemption(
                 self, event, event.source, key, state, turn, self._current_session_run_generation(key),
-                turn.agent, turn.running_event(), ack=ack,
-            )))
+                turn.agent, admitted=True, ack=ack and turn.agent is not _AGENT_PENDING_SENTINEL,
+            )
         return None
 
     def _hm_busy_steer(self, event: MessageEvent, running_agent: Any, _quick_key: str) -> None:
@@ -1235,10 +1240,10 @@ class GatewayInboundMixin(
                      and not superseded and self._effective_busy_text_mode(source) == "queue")
 
         def yield_machine_to_durable_input():
-            from gateway.run_turn_pending_preemption import schedule_authority_machine_preemption
+            from gateway.run_turn_pending_preemption import schedule_machine_preemption
             if not getattr(event, "_gateway_machine_preemption_scheduled", False):
                 event._gateway_machine_preemption_scheduled = True
-                schedule_authority_machine_preemption(
+                schedule_machine_preemption(
                     self, event, source, _quick_key, state, state.turn,
                     self._current_session_run_generation(_quick_key), running_agent,
                 )
@@ -3019,8 +3024,14 @@ class GatewayInboundMixin(
         if not paths:
             return text
         state = self._peek_session_state(key)
+        # Finalization clears the interrupt before releasing the slot. The preemption
+        # stamp survives that gap and is consumed on the next agent adoption.
+        def settling():
+            return (getattr(agent, '_interrupt_requested', False) is True
+                    or getattr(agent, '_gateway_preempt_ctx', _UNSET) is state.turn.ctx)
+
         if (not self._human_busy_input(event) or len(paths) != len(event.media_urls)
-                or state is None or getattr(agent, '_interrupt_requested', False) is True):
+                or state is None or settling()):
             return ""
         running = state.turn.running_event()
         generation = self._current_session_run_generation(key)
@@ -3037,7 +3048,7 @@ class GatewayInboundMixin(
         if (self._voice_cancelled(event) or self._peek_session_state(key) is not state
                 or state.turn.agent is not agent or state.turn.running_event() is not running
                 or generation != self._current_session_run_generation(key)
-                or getattr(agent, '_interrupt_requested', False) is True):
+                or settling()):
             return ""
         return (enriched_text or "").strip() if paths == event.media_urls else ""
 

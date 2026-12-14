@@ -136,7 +136,7 @@ async def preempt_queued_machine_turn(
 
     if pending and await _wait_for_events([turn.agent_published_event, turn.turn_ended_event], lease_wait_max_seconds()):
         # Never published within the bound: behave exactly as plain queue mode (no interrupt, one ack).
-        if owns_target():
+        if ack and owns_target():
             await runner._busy_interrupt_and_ack(event, quick_key, adapter, state, running_agent, outcome("queue"))
         return
 
@@ -188,27 +188,34 @@ async def preempt_queued_machine_turn(
     await runner._busy_interrupt_and_ack(event, quick_key, adapter, state, agent, preempted)
 
 
-def schedule_authority_machine_preemption(
+def schedule_machine_preemption(
     runner: Any, event: Any, source: Any, quick_key: str, state: Any, turn: Any, generation: int,
-    running_agent: Any,
+    running_agent: Any, *, admitted: bool = False, ack: bool = True,
 ) -> None:
-    """Cut the machine turn once the person's row is durably queued, as one tracked background task.
+    """Classic slots are already admitted. Durable rows must wait for commit.
 
     Never before the commit: the cut turn's drain claims the next FIFO head, and a person's row still
     in flight (a held writer, a slow capture) is not there yet, so the queued goal continuations
     behind the cut one would run first. Admission itself never waits on this.
     """
     running_event = turn.running_event()
-    earlier = getattr(event, "_on_commit", None)
 
-    def on_commit() -> None:
-        if earlier is not None:
-            earlier()
+    def launch() -> None:
         task = asyncio.create_task(preempt_queued_machine_turn(
-            runner, event, source, quick_key, state, turn, generation, running_agent, running_event))
+            runner, event, source, quick_key, state, turn, generation, running_agent, running_event, ack=ack))
         retain = getattr(runner, "_retain_background_task", None)
         if callable(retain):
             retain(task)
         else:
             task.add_done_callback(lambda done: done.cancelled() or done.exception())
+
+    if admitted:
+        launch()
+        return
+    earlier = getattr(event, "_on_commit", None)
+
+    def on_commit() -> None:
+        if earlier is not None:
+            earlier()
+        launch()
     event._on_commit = on_commit
