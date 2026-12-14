@@ -62,7 +62,12 @@ def test_once_with_global_conflict():
 
 
 def test_reset_is_its_own_request_and_takes_no_flags():
-    assert parse_model_switch_args("  Reset ").is_reset
+    for spelling in ("  Reset ", "--reset", "—reset"):
+        assert parse_model_switch_args(spelling).is_reset
+    for invalid in ("--reset --all", "--reset --global", "--reset=other", "—reset foo", "--resett",
+                    "reset --refresh", "reset --provider", "reset --typo"):
+        req = parse_model_switch_args(invalid)
+        assert req.errors and not req.is_reset, invalid
     for raw in ("reset --global", "reset --once", "reset --provider nous", "reset --reasoning high"):
         req = parse_model_switch_args(raw)
         assert req.errors == (MODEL_SWITCH_ERR_RESET_WITH_FLAGS,) and not req.is_reset, raw

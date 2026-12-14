@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import time
 import hermes_time
 from dataclasses import dataclass
@@ -158,6 +159,9 @@ def reset_turn_state(agent: Any) -> None:
     for name in _TURN_FIELDS:
         setattr(agent, name, None)
     agent._attended_wait_cycles = 0
+    # Replace rather than clear: a late gateway write cannot wake a reused agent's next turn.
+    agent._attended_model_reset = threading.Event()
+    agent._attended_model_reset_applied = False
     agent._attended_wait_announced = False
     agent._attended_waiting = False
 
@@ -276,6 +280,16 @@ def wait_out_short_reset(
                 return {"action": "return", "result": interrupted}
             if _retry.restart_with_redirected_messages:
                 return {"action": "break"}
+            if getattr(agent, "_pending_steer", None):
+                return {"action": "return",
+                        "result": _cancelled_result(agent, messages, conversation_history, api_call_count)}
+            if agent._attended_model_reset.is_set() and not agent._attended_model_reset_applied:
+                # Leave the inner retry loop. Only the turn owner may change the route and
+                # reassemble this same logical request through destination preflight.
+                prompt = _restart_from_top_of_chain(agent, _retry, api_messages, active_system_prompt)
+                from agent.conversation_loop import _arm_fallback_restart
+                prompt = _arm_fallback_restart(agent, api_messages, prompt, _retry)
+                return {"action": "break", "active_system_prompt": prompt}
             left -= slice_s
     finally:
         agent._attended_waiting = False
