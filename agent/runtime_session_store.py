@@ -117,6 +117,15 @@ class GatewayHandshakeTimeout(TimeoutError):
         super().__init__(message)
 
 
+def _refused_sidecar(entry, exc):
+    """An owner's validation refusal of a never-sent ``session.sidecars`` patch. Sidecars are best-effort
+    per-session state, and the owner refused inside the receipt transaction, which rolled back and consumed no
+    sequence, so the outcome is known: the entry is dropped and the caller's write fails, never the worker."""
+    from persistence.core.errors import AuthorityRefusal
+    return (entry['operation'] == 'session.sidecars' and str(exc) == 'invalid_params'
+            and (type(exc) is WorkerPersistenceError or isinstance(exc, AuthorityRefusal)))
+
+
 def owner_link_lost(exc):
     """True when *exc*, or an exception it was explicitly raised from, is the owner link's loss:
     a typed link failure, an answer or handshake timeout, or an owner that did not return in time.
@@ -575,7 +584,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
 
     def retry_pending(self, *, _first_send=False):
         with self.lock:
-            results = []
+            results, refused = [], False
             try:
                 while self.journal['pending']:
                     entry = self.journal['pending'][0]
@@ -591,7 +600,10 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                     except Exception as exc:
                         # Reopened/retried entries may already have committed under
                         # a lost ACK. A later privacy refusal cannot disprove that.
-                        if _first_send and authoritative_privacy_denial(exc):
+                        if _first_send and _refused_sidecar(entry, exc):
+                            discard_refused_entry(self, entry)
+                            refused = True
+                        elif _first_send and authoritative_privacy_denial(exc):
                             discard_refused_entry(self, entry)
                         raise
                     candidate = dict(self.journal, pending=self.journal['pending'][1:])
@@ -602,7 +614,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                     results.append(result)
             except Exception as exc:
                 from agent.runtime_session_privacy import authoritative_privacy_denial
-                if not authoritative_privacy_denial(exc):
+                if not (authoritative_privacy_denial(exc) or refused):
                     self._record_failure(exc)
                 raise
             self.failure = None

@@ -79,14 +79,19 @@ WORKTREES_MODEL_CONFIG_KEY = "_worktrees"
 FALLBACK_PROBE_AT_MODEL_CONFIG_KEY = "_fallback_probe_at"
 CODEX_THREAD_ID_MODEL_CONFIG_KEY = "codex_thread_id"
 REASONING_REJECTED_CARRIERS_MODEL_CONFIG_KEY = "reasoning_rejected_carriers"
+# A closed chat's completed prepared summary (agent/prepared_compaction.py), saved for the session's next agent.
+PREPARED_SUMMARY_MODEL_CONFIG_KEY = "_prepared_compaction_summary"
 
 #: The ``model_config`` keys a worker may patch (``patch_session_sidecars`` and a compaction's ``model_config_patch``).
 SIDECAR_KEYS = frozenset({
     USAGE_ANCHOR_MODEL_CONFIG_KEY, CONTEXT_ROUTE_MODEL_CONFIG_KEY, PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY,
     PROACTIVE_PRUNE_COLD_CREDIT_MODEL_CONFIG_KEY, ANTHROPIC_REJECTED_THINKING_MODEL_CONFIG_KEY,
     WORKTREES_MODEL_CONFIG_KEY, FALLBACK_PROBE_AT_MODEL_CONFIG_KEY, CODEX_THREAD_ID_MODEL_CONFIG_KEY,
-    REASONING_REJECTED_CARRIERS_MODEL_CONFIG_KEY,
+    REASONING_REJECTED_CARRIERS_MODEL_CONFIG_KEY, PREPARED_SUMMARY_MODEL_CONFIG_KEY,
 })
+
+#: The largest encoded ``session.sidecars`` patch the owner merges into the shared session row.
+SIDECAR_PATCH_MAX_BYTES = 1024 * 1024
 
 #: The ``model_config`` keys the worker's constructor upsert accepts.
 WORKER_CONSTRUCTOR_CONFIG_KEYS = frozenset({"max_iterations", "max_tokens", "reasoning_config", "yolo_mode"})

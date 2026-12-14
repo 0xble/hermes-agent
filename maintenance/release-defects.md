@@ -1610,3 +1610,17 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
   `tests/agent/test_async_token_accounting.py` and
   `tests/gateway/test_loop_lock_waits.py`. Reverting restores global read
   waits without changing stored usage or schema.
+
+## Worker-saved prepared summaries
+
+- Fork patch identity: `release-defects`.
+- A managed worker saves a closed chat's prepared summary under
+  `_prepared_compaction_summary` as a `session.sidecars` patch. The key is in
+  `SIDECAR_KEYS` (`persistence/workers/vocabulary.py`), and the owner refuses a
+  sidecar patch over `SIDECAR_PATCH_MAX_BYTES` (1 MiB).
+- The worker store drops a sidecar patch the owner refuses as `invalid_params`
+  on its first send instead of latching it. The receipt rolled back, so only
+  that best-effort write fails, never the close-time flush or finish (#8072).
+- Retire when upstream lets workers save prepared summaries and keeps refused
+  best-effort sidecars non-fatal. Guard:
+  `tests/persistence_sqlite/workers/test_runtime_worker_prepared_summary.py`.

@@ -7,7 +7,7 @@ the ``session.context`` operation it served has no producer and no handler.
 import json
 
 from persistence.core.errors import AuthorityRefusal
-from persistence.workers.vocabulary import SIDECAR_KEYS
+from persistence.workers.vocabulary import SIDECAR_KEYS, SIDECAR_PATCH_MAX_BYTES
 
 # _fallback_route: a worker's provider fallback marks its route turn-scoped on the row (#152333).
 SIDECAR_KEYS = frozenset(set(SIDECAR_KEYS) | {'_fallback_route'})
@@ -44,6 +44,8 @@ def worker_prompt(holder, conn, session_id, payload):
 def worker_sidecars(holder, conn, session_id, payload):
     if set(payload) != {'patch'} or not isinstance(payload['patch'], dict) or set(payload['patch']) - SIDECAR_KEYS:
         raise AuthorityRefusal('invalid_params')
+    if len(json.dumps(payload['patch']).encode('utf-8', errors='surrogatepass')) > SIDECAR_PATCH_MAX_BYTES:
+        raise AuthorityRefusal('invalid_params', field='patch', detail='sidecar patch too large')
     from ..conversation._store.sessions import _merge_model_config_json
     merged = _merge_model_config_json(holder, conn, session_id, payload['patch'], on_missing='raise')
     conn.execute('UPDATE sessions SET model_config=? WHERE id=?', (merged, session_id))
