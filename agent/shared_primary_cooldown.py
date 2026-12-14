@@ -564,10 +564,14 @@ def _recovered_request(old: Any, now: float, request_id: str | None, request_sta
     return bool(request_id) and now - recovered_at < _RECOVERY_TOMBSTONE_GRACE_SECONDS
 
 
-def _carry_outage_state(entry: dict[str, Any], old: dict[str, Any]) -> None:
+def _carry_outage_state(entry: dict[str, Any], old: dict[str, Any], *, superseded_probe: bool = False) -> None:
     for field in ("merged_outage_ids", "probe_owner", "probe_until", "state"):
         if field in old:
             entry[field] = old[field]
+    if superseded_probe and entry.pop("probe_owner", None):
+        # Cycle evidence supersedes an older probe: its settlement must not erase this window.
+        entry.pop("probe_until", None)
+        entry["state"] = "active"
     if old.get("notice_fallback"):
         entry["notice_fallback"] = old["notice_fallback"]
 
@@ -683,11 +687,7 @@ def arm_cooldown(
             if monthly:
                 entry["monthly_quota"] = monthly
             if same_outage:
-                _carry_outage_state(entry, old)
-            if monthly and entry.pop("probe_owner", None):
-                # Cycle evidence supersedes an older probe: its settlement must not erase this window.
-                entry.pop("probe_until", None)
-                entry["state"] = "active"
+                _carry_outage_state(entry, old, superseded_probe=bool(monthly))
             if prior_ids:
                 entry["failure_request_ids"] = sorted(prior_ids)[-16:]
             state["routes"][key] = entry
