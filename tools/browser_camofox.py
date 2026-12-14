@@ -1315,8 +1315,48 @@ def camofox_snapshot(full: bool = False, task_id: Optional[str] = None, user_tas
 
 
 @task_pinned
+def camofox_heading(task_id: Optional[str], heading: Optional[dict] = None, *, ref: Optional[str] = None) -> str:
+    """Inspect or consume a static-text ref on its original task-created tab only."""
+    from agent.redact import has_vault_scoped_components, redact_registered_vault_snapshot
+    from tools.browser_tool import _last_session_key
+
+    task = task_id or "default"
+
+    def body(session):
+        with _sessions_lock:
+            tab = session["tab_id"]
+            key = _owned_tab_key(task, tab)
+            record = _owned_tabs.get(key)
+            group = session.get("session_key")
+            protected = _protected_tabs_on_disk()
+            if (not record or record.get("kept") or not group or group in {SHARED_IDENTITY_GROUP, "__popups__"}
+                    or record["user_id"] != session["user_id"] or record["session_key"] != group
+                    or session.get("closing_tab_id") or session["user_id"] in _handoffs_in_flight
+                    or any(tab in _session_tab_ids(s) for owner, s in _sessions.items() if owner != task)
+                    or any(k != key and k[2:] == key[2:] for k in _owned_tabs)
+                    or protected is None or tab in protected or tab in _protected_tab_ids
+                    or has_vault_scoped_components(_last_session_key(task))):
+                return tool_error("Heading requires an unprotected task-created tab", success=False)
+            previous = record.pop("heading_ref", None)
+            if ref is not None and previous != (task, ref):
+                return tool_error("Stale heading ref", success=False)
+            path = _tab_path(session, "heading")
+            payload = {"userId": session["user_id"], "sessionKey": group}
+        payload.update({"ref": ref} if ref is not None else {"heading": heading})
+        result = _post(path, payload, allow_redirects=False)
+        if ref is None and result.get("success") and result.get("ref"):
+            with _sessions_lock:
+                record["heading_ref"] = (task, result["ref"])
+        return redact_registered_vault_snapshot(json.dumps(result), tab=task, origin="")
+
+    return _with_tab(task_id, "inspect or select a heading", body)
+
+
+@task_pinned
 def camofox_click(ref: str, task_id: Optional[str] = None) -> str:
     """Click an element by ref via Camofox."""
+    if ref.startswith("@heading-"):
+        return camofox_heading(task_id, ref=ref)
     clean_ref = ref.lstrip("@")  # our tool convention prefixes refs with @
     return _tab_action(task_id, "click", "click", {"ref": clean_ref},
                        lambda data: {"success": True, "clicked": clean_ref, "url": data.get("url", "")})

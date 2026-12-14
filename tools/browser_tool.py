@@ -525,6 +525,16 @@ BROWSER_TOOL_SCHEMAS = [
                     "description": "If true, returns complete page content. If false (default), returns compact view with interactive elements only.",
                     "default": False
                 },
+                "heading": {
+                    "type": "object",
+                    "description": "Camofox task-created tab only. Inspect one static heading or paragraph by exact top URL, nested frame URLs (outer first), section data-page, node ID and source text. Use browser_click on its single-use ref within 30s. selectionFocused is a static caret, NOT editable focus. Never type based on it.",
+                    "properties": {
+                        "top": {"type": "string"}, "frames": {"type": "array", "items": {"type": "string"}},
+                        "page": {"type": "string"}, "id": {"type": "string"}, "text": {"type": "string"},
+                    },
+                    "required": ["top", "frames", "page", "id", "text"],
+                    "additionalProperties": False,
+                },
                 "scope": {
                     "type": "string",
                     "description": "Optional. Return only one subtree: a ref such as @e5, or a role such as dialog or dialog \"Payment\" (name matched as a substring). Use it to read a payment or other dialog without the whole page. Refs inside the subtree stay valid. An unmatched scope returns an error, never the whole page."
@@ -926,13 +936,19 @@ def _add_navigate_warnings(response: dict[str, Any], title: str, first_nav_sessi
 
 def browser_snapshot(
     full: bool = False, task_id: Optional[str] = None, user_task: Optional[str] = None,
-    scope: Optional[str] = None,
+    scope: Optional[str] = None, heading: Optional[dict] = None,
 ) -> str:
     """Text snapshot of the page's accessibility tree (compact unless ``full``), optionally
     narrowed to ``scope`` (a ref or role selector such as ``dialog``).
     ``user_task`` is deprecated and unused (oversized snapshots always truncate-and-store)."""
     if _task_cdp.use_camofox(task_id):
+        if heading is not None:
+            if scope or full:
+                return tool_error("Do not combine heading with scope or full", success=False)
+            return _camofox("camofox_heading", task_id, heading)
         return _camofox("camofox_snapshot", full, task_id, None, scope)
+    if heading is not None:
+        return tool_error("Heading inspection requires Camofox", success=False)
     effective_task_id = _last_session_key(task_id or "default")
     result = _session._run_browser_command(effective_task_id, "snapshot", [] if full else ["-c"])
     if not result.get("success"):
@@ -1508,7 +1524,7 @@ def _fallback_call(fn_name: str, arg_defaults: dict[str, Any], extra_kw: tuple =
 # use the per-action gate; get_images/console/vision keep the plain requirement checks.
 _BROWSER_TOOL_TABLE = (
     ("browser_navigate", "🌐", None, {"url": "", "account": None}),
-    ("browser_snapshot", "📸", None, {"full": False, "scope": None}, ("user_task",)),
+    ("browser_snapshot", "📸", None, {"full": False, "scope": None, "heading": None}, ("user_task",)),
     ("browser_click", "👆", None, {"ref": ""}),
     ("browser_type", "⌨️", None, {"ref": "", "text": ""}),
     ("browser_scroll", "📜", None, {"direction": "down"}),
