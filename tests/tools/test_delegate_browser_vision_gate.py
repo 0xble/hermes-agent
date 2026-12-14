@@ -340,3 +340,14 @@ def test_catalog_alias_of_a_stripped_entry_cannot_grant_vision(child_url, sees, 
     cfg = {"model": {"default": "deepseek-flash", "provider": "acme-relay", "base_url": "https://proxy.invalid/A"},
            "providers": {"acme-relay": {"base_url": "https://proxy.invalid/B", "catalog_provider": "deepseek"}}}
     _assert_route_sees(cfg, {"provider": "acme-relay", "model": "deepseek-flash", "base_url": child_url}, sees, fallback)
+
+
+
+@pytest.mark.parametrize("main_sees", [False, True])
+def test_urlless_fallback_on_a_dedicated_branch_is_judged_at_its_builtin_endpoint(main_sees):
+    # OpenRouter's dedicated branch never reads a providers: entry's URL, so the fallback runs at the canonical host.
+    cfg = {"model": {"default": "chat", "provider": "openrouter", "base_url": "https://openrouter.ai/api/v1",
+                     "supports_vision": main_sees},
+           "providers": {"openrouter": {"base_url": "https://proxy.invalid/B",
+                                        "models": {"chat": {"supports_vision": not main_sees}}}}}
+    _assert_route_sees(cfg, {"provider": "openrouter", "model": "chat"}, main_sees, fallback=True)
