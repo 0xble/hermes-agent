@@ -403,9 +403,12 @@ def begin_iteration(
         return _verdict("break")
 
     from agent.shared_primary_cooldown import admit_cached_fallback
+    previous_prompt = getattr(agent, "_cached_system_prompt", None)
     if not admit_cached_fallback(agent):
         _turn_exit_reason = "monthly_quota_exhausted"
         return _verdict("break")
+    if getattr(agent, "_cached_system_prompt", None) is not previous_prompt:
+        active_system_prompt = agent._cached_system_prompt
     api_call_count += 1
     agent._api_call_count = api_call_count
     agent._touch_activity(f"starting API call #{api_call_count}")

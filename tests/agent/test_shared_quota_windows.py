@@ -163,16 +163,48 @@ def test_fallback_probe_exit(reason, monkeypatch):
     assert record["reset_at"] == (NOW + DAY if reason == "cancel" else time.time() + DAY)
 
 
-def test_cached_fallback_obeys_another_agents_monthly_hold():
+@pytest.mark.parametrize("mode", ["advance", "exhausted", "preflight"])
+def test_cached_fallback_obeys_another_agents_monthly_hold(mode, monkeypatch):
+    from functools import wraps
+    from agent import conversation_loop
     from tests.agent.test_quota_429_advances_chain import _chain_agent, KIMI, MINIMAX, h
 
     cached = _chain_agent("cron")
-    store.arm_cooldown(store.route_from_agent(cached), reason="rate_limit", reset_at=NOW + 3600)
+    store.arm_cooldown(store.route_from_agent(cached), reason="rate_limit", reset_at=NOW + 2 * DAY)
     h._drive(cached, h._primary_down_fallback_up(h._billing))
     assert (cached.provider, cached.model) == KIMI
     other = _chain_agent("cron")
     h._drive(other, h._primary_down_fallback_up(h._billing))
     cooldown._arm_rate_limit_cooldown(other, FailoverReason.rate_limit, monthly())
+    route = store.live_route_from_agent(cached)
+    if mode == "exhausted":
+        cached._fallback_chain = cached._fallback_chain[:1]
+    if mode == "preflight":
+        monkeypatch.setattr(time, "time", lambda: NOW + DAY + 1)
+    prompts = []
+    gate = conversation_loop.run_preflight_gate
+
+    @wraps(gate)
+    def observe(agent, **kwargs):
+        verdict = gate(agent, **kwargs)
+        prompts.append(kwargs["api_messages"][0]["content"])
+        if mode == "preflight":
+            record = store.read_cooldown(route)
+            assert record and record.get("probe_owner")
+            verdict.action = "return"
+            verdict.result = {"failed": True, "error": "deferred", "messages": kwargs["messages"]}
+        return verdict
+
+    monkeypatch.setattr(conversation_loop, "run_preflight_gate", observe)
     result, calls, _ = h._drive(cached, h._primary_down_fallback_up(h._billing))
-    assert result["final_response"] == "served by fallback"
-    assert [route for route, _ in calls] == [MINIMAX]
+    if mode == "exhausted":
+        assert not calls and result["failed"] and result["failure_reason"] == "rate_limit"
+        assert "quota" in result["final_response"].lower()
+    elif mode == "preflight":
+        assert not calls and result["error"] == "deferred"
+        record = store.read_cooldown(route)
+        assert record and not record.get("probe_owner")
+    else:
+        assert result["final_response"] == "served by fallback"
+        assert [route for route, _ in calls] == [MINIMAX]
+        assert MINIMAX[1] in prompts[0]

@@ -1949,6 +1949,8 @@ def run_conversation(
                 prelude=prelude,
             )
         finally:
+            from agent.shared_primary_cooldown import settle_fallback_probe
+            settle_fallback_probe(agent, reason="release")
             end_voice_turn_route(agent)
             from agent.turn_preflight_gate import _clear_preflight_output_state
             _clear_preflight_output_state(agent)

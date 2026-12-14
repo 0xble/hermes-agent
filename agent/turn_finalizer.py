@@ -676,8 +676,6 @@ def finalize_turn(
     from agent.conversation_loop import logger
     from agent.turn_context import PRE_LLM_BLOCK_EXIT_REASON
 
-    from agent.shared_primary_cooldown import settle_fallback_probe
-    settle_fallback_probe(agent, reason="release")
     vetoed = _turn_exit_reason == PRE_LLM_BLOCK_EXIT_REASON  # a pre_llm_call block: no model call at all
 
     agent._empty_response_retry_hint = None
@@ -733,6 +731,8 @@ def finalize_turn(
     _exit_failure = None if interrupted else exit_reason_failure(_turn_exit_reason)
     if _exit_failure is not None and _exit_failure.fails_turn:
         failed = True
+        if _turn_exit_reason == "monthly_quota_exhausted":
+            final_response = "The fallback model reached its monthly quota and no other route is available. Try another model with /model."
 
     # Sibling producers (``turn_recovery``, ``codex_runtime``) return ``completed=False`` for an
     # interrupted turn; the gateway stream gate and the API run status rely on that contract.
