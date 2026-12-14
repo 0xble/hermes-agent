@@ -486,7 +486,7 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
     from agent.provider_route_hooks import ask_on_error_path
     from agent.fallback_cooldown import (
         hold_noninteractive_transient_retry, noninteractive_transient_retry_remaining,
-        settle_noninteractive_retry_budget,
+        route_reset_hint, settle_noninteractive_retry_budget,
     )
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> UnrecoveredErrorVerdict:
@@ -500,7 +500,7 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
             from agent.shared_primary_cooldown import settle_primary_probe_on_exit
             settle_primary_probe_on_exit(
                 agent, reason=classified.reason,
-                reset_at=error_context.get("reset_at") if isinstance(error_context, dict) else None,
+                reset_at=route_reset_hint(classified, error_context),
             )
 
     def _wait_out() -> Optional[UnrecoveredErrorVerdict]:
@@ -588,7 +588,7 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
             if agent._has_pending_fallback():
                 _label = _NONRETRYABLE_LABELS.get(classified.reason, f"Non-retryable error (HTTP {status_code})")
                 agent._buffer_diagnostic_status(f"⚠️ {_label} — trying fallback...")
-            reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
+            reset_at = route_reset_hint(classified, error_context)
             if (
                 (not getattr(_retry, "shared_cooldown_arm_attempted", False) or agent._has_pending_fallback())
                 and agent._try_activate_fallback(reason=classified.reason, reset_at=reset_at)
@@ -721,7 +721,7 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
             return _verdict("continue")
         if agent._has_pending_fallback():
             agent._buffer_diagnostic_status(f"⚠️ Max retries ({max_retries}) exhausted — trying fallback...")
-        reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
+        reset_at = route_reset_hint(classified, error_context)
         # An empty-chain rate-limit arm already happened in classified-error routing.
         # Do not arm again on terminal exhaustion, including after a durable-write failure.
         if (

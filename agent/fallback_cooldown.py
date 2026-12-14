@@ -4,6 +4,7 @@ fallback walk (chat_completion_helpers) and restore_primary_runtime (agent_runti
 Also owns the unattended transient-retry window policy: subagent, cron and side-agent sessions
 keep retrying the same route through transient provider errors for
 ``delegation.fallback.transient_retry_window_seconds`` before the fallback chain runs."""
+from dataclasses import dataclass
 import logging
 import math
 import time
@@ -254,9 +255,28 @@ def clear_noninteractive_transient_retry(agent) -> None:
     agent._recovery_totals = None
 
 
+@dataclass(frozen=True)
+class MonthlyQuota:
+    """Explicit cycle exhaustion. Missing dates mean recheck, not a known renewal."""
+    reset_at: object
+    renewal: bool
+
+
+def route_reset_hint(classified, context):
+    """Keep cycle evidence specific to route selection, not credential billing or retry sleeps."""
+    if not isinstance(context, dict):
+        return None
+    hint = context.get("reset_at")
+    if (getattr(classified, "error_context", None) or {}).get("monthly_quota"):
+        return MonthlyQuota(hint, classified.error_context.get("renewal", False))
+    return hint
+
+
 def _provider_reset_epoch(reset_at) -> float | None:
     """Absolute epoch for a future provider reset, or None when missing/invalid/expired."""
     from agent.credential_pool import _parse_absolute_timestamp
+    if isinstance(reset_at, MonthlyQuota):
+        reset_at = reset_at.reset_at
     try:
         parsed = _parse_absolute_timestamp(reset_at)
     except (OverflowError, ValueError, TypeError):
@@ -358,10 +378,16 @@ def _arm_rate_limit_cooldown(
         primary_route = canonical_route(route_from_agent(agent))
         if live_route != primary_route:
             # Fallback routes have their own breaker. A fallback failure is never evidence that
-            # the primary recovered, and the reason is deliberately rate_limit-only.
-            from agent.shared_primary_cooldown import arm_cooldown
+            # the primary recovered. Settle a leased fallback before any ordinary re-arm.
+            from agent.shared_primary_cooldown import arm_cooldown, _settle_probe, route_from_record
+            probe = getattr(agent, "_shared_fallback_cooldown_record", None)
+            if isinstance(probe, dict) and probe.get("probe_owner") and route_from_record(probe) == live_route:
+                _settle_probe(live_route, probe["outage_id"], probe["probe_owner"], success=False,
+                              reset_at=reset_at, reason=reason)
+                agent._shared_fallback_cooldown_record = None
+                return None
             fallback_record = arm_cooldown(
-                live_route, reason=FailoverReason.rate_limit, reset_at=reset_at,
+                live_route, reason=reason, reset_at=reset_at,
                 backoff_count=0, request_id=request_id,
                 request_started_at=getattr(agent, "_current_api_request_started_at", None),
                 short_window=(reset_at is None and reason != FailoverReason.overloaded
@@ -371,7 +397,9 @@ def _arm_rate_limit_cooldown(
                 agent._shared_fallback_cooldown_record = fallback_record
             return None
     agent._rate_limit_backoff_count = backoff_count + 1
-    provider_delay = _provider_reset_delay(reset_at)
+    from agent.shared_primary_cooldown import _route_window
+    local_reset, _ = _route_window(reason, reset_at, time.time(), warn=False)
+    provider_delay = _provider_reset_delay(local_reset)
     if provider_delay is not None:
         backoff_seconds = math.ceil(provider_delay)
         source = "provider reset"
@@ -402,7 +430,7 @@ def _arm_rate_limit_cooldown(
             return None
         record = arm_cooldown(
             primary_route, reason=reason,
-            reset_at=_provider_reset_epoch(reset_at),
+            reset_at=reset_at,
             backoff_count=backoff_count,
             request_id=request_id,
             request_started_at=getattr(agent, "_current_api_request_started_at", None),

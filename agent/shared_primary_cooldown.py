@@ -16,7 +16,7 @@ Invariants:
 """
 from __future__ import annotations
 
-from agent.fallback_cooldown import _SHARED_COOLDOWN_REASONS
+from agent.fallback_cooldown import _SHARED_COOLDOWN_REASONS, MonthlyQuota, _provider_reset_epoch
 from agent.error_classifier import FailoverReason
 from agent.notice_style import ContextNotice
 
@@ -60,6 +60,7 @@ _STALE_GRACE_FLOOR_SECONDS = 600
 # Furthest-out reset a reader or writer accepts. Weekly usage caps reset within 7 days;
 # 31 days leaves room for monthly billing caps without letting a corrupt value pin a route.
 _MAX_PROVIDER_RESET_SECONDS = 31 * 86_400
+_RECHECK_SECONDS = 86_400
 _FIRST_BACKOFF_SECONDS = 15
 _PROBE_LEASE_SECONDS = 120
 _RECOVERY_TOMBSTONE_SECONDS = 5 * 60
@@ -336,6 +337,25 @@ def _plausible_reset(value: Any, now: float) -> float | None:
     return reset_at
 
 
+def _record_reset(entry, now):
+    # A small backwards clock step must not invalidate a full 31-day window.
+    recorded = _finite_float(entry.get("recorded_at")) or now
+    return _plausible_reset(entry.get("reset_at", 0), max(now, min(recorded, now + 300)))
+
+
+def _route_window(reason, hint, now, *, warn=True):
+    reset = _plausible_reset(_provider_reset_epoch(hint), now)
+    if isinstance(hint, MonthlyQuota):
+        if reset and hint.renewal:
+            return reset, "confirmed"
+        return max(reset or 0, now + _RECHECK_SECONDS), "recheck"
+    if getattr(reason, "value", reason) == FailoverReason.overloaded.value and reset and reset > now + _RECHECK_SECONDS:
+        if warn:
+            logger.warning("Clamping overload reset hint %r to 24 hours", hint)
+        reset = now + _RECHECK_SECONDS
+    return reset or 0.0, None
+
+
 def _stale(entry: Any, now: float) -> bool:
     """True when a record is malformed, or expired past its grace and no longer the current outage."""
     if not isinstance(entry, dict):
@@ -343,7 +363,7 @@ def _stale(entry: Any, now: float) -> bool:
     tombstone_until = _finite_float(entry.get("tombstone_until"))
     if tombstone_until is not None:
         return tombstone_until <= now
-    reset_at = _plausible_reset(entry.get("reset_at", 0), now)
+    reset_at = _record_reset(entry, now)
     recorded_at = _finite_float(entry.get("recorded_at", reset_at)) if reset_at is not None else None
     if reset_at is None or recorded_at is None:
         return True
@@ -443,21 +463,24 @@ def _cap_backoff_window(entry: dict[str, Any]) -> bool:
     """Shorten a record an older release let escalate past the cap; True when it changed.
 
     The level is clamped on every record (no window depends on a level past the cap any more).
-    The time is touched only on an exponential window: a provider-declared reset (a quota
-    wall) keeps the time the provider gave, whatever its length.
+    Old overload hints get the same cap as new ones, anchored to the original observation.
     """
     changed = False
     count = int(entry.get("backoff_count", 0) or 0)
     if count > _capped_backoff_count(count):
         entry["backoff_count"] = _capped_backoff_count(count)
         changed = True
-    if str(entry.get("source") or "") != "backoff":
+    overload = (entry.get("reason") == "overloaded" and entry.get("source") == "provider_reset"
+                and not entry.get("monthly_quota"))
+    if not overload and entry.get("source") != "backoff":
         return changed
     recorded_at = _finite_float(entry.get("recorded_at"))
     reset_at = _finite_float(entry.get("reset_at"))
     if recorded_at is not None and reset_at is not None:
-        capped = recorded_at + _NO_RESET_COOLDOWN_SECONDS
+        capped = recorded_at + (_RECHECK_SECONDS if overload else _NO_RESET_COOLDOWN_SECONDS)
         if reset_at > capped:
+            if overload:
+                logger.warning("Clamping stored overload reset hint %r to 24 hours", reset_at)
             entry["reset_at"] = capped
             changed = True
     return changed
@@ -470,7 +493,7 @@ def _active(entry: Any, now: float | None = None) -> bool:
     probe_until = _finite_float(entry.get("probe_until"))
     if probe_until is not None and probe_until > now:
         return True
-    reset_at = _plausible_reset(entry.get("reset_at", 0), now)
+    reset_at = _record_reset(entry, now)
     return reset_at is not None and reset_at > now and entry.get("state") != "tombstone"
 
 
@@ -509,6 +532,15 @@ def active_cooldown(route: tuple[str, str, str]) -> dict[str, Any] | None:
     return entry if _active(entry) else None
 
 
+def _keep_window(old, reason, monthly, requested_reset):
+    if old.get("monthly_quota"):
+        # A fresh provider date can replace an estimate. No weaker signal can move it.
+        return monthly != "confirmed" or (
+            old["monthly_quota"] == "confirmed" and float(old["reset_at"]) >= requested_reset)
+    return (getattr(reason, "value", reason) == FailoverReason.overloaded.value
+            and old.get("source") == "provider_reset" and float(old["reset_at"]) > requested_reset)
+
+
 def arm_cooldown(
     route: tuple[str, str, str], *, reason: Any, reset_at: Any = None,
     backoff_count: int | None = None, request_id: str | None = None,
@@ -520,14 +552,7 @@ def arm_cooldown(
         # future caller reaches this durable writer without going through the arming helper.
         return None
     now = time.time()
-    # All callers may receive provider hints in epoch seconds, epoch milliseconds, or ISO-8601
-    # form. Normalize at the durable boundary so a new caller cannot silently fall back to 60 s.
-    from agent.fallback_cooldown import _provider_reset_epoch
-    normalized_reset = _provider_reset_epoch(reset_at) if reset_at is not None else None
-    requested_reset = _plausible_reset(normalized_reset, now) if normalized_reset is not None else None
-    requested_reset = requested_reset or 0.0
-    if requested_reset <= now:
-        requested_reset = 0.0
+    requested_reset, monthly = _route_window(reason, reset_at, now)
     route = canonical_route(route)
     key = route_key(provider=route[0], base_url=route[1], model=route[2])
     try:
@@ -561,6 +586,12 @@ def arm_cooldown(
                 prior_count = 0
             still_active = _active(old, now)
             old_reset = float(old.get("reset_at", 0) or 0) if still_active else 0.0
+            if still_active and old.get("probe_owner") and old.get("monthly_quota"):
+                return None  # Only the lease owner can settle a monthly probe.
+            if still_active and old_reset > now and _keep_window(old, reason, monthly, requested_reset):
+                if changed:
+                    _write_state(path, state)
+                return dict(old)
             prior_ids = set(old.get("failure_request_ids") or ()) if same_outage else set()
             distinct_request = bool(request_id and request_id not in prior_ids)
             distinct_escalation = (
@@ -575,6 +606,8 @@ def arm_cooldown(
             # the route closed for as long as the failures kept arriving and the half-open probe
             # never came due.
             in_flight = still_active and bool(request_id) and not distinct_escalation and old_reset > now
+            if monthly == "confirmed" and still_active and old.get("monthly_quota") == "recheck":
+                in_flight = False  # An actual renewal supersedes the estimated recheck.
             if request_id:
                 prior_ids.add(str(request_id))
             if requested_reset:
@@ -585,7 +618,7 @@ def arm_cooldown(
                 # Retry-After of a few seconds on every request, which re-opened the breaker every
                 # few seconds at any backoff level. Past the first arm the doubling window is the
                 # floor and a longer provider reset still wins, the rule _settle_probe applies.
-                if backoff_count > 1 and not in_flight:
+                if backoff_count > 1 and not in_flight and not monthly:
                     floor = now + _backoff_window(backoff_count)
                     if floor > effective_reset:
                         effective_reset, source = floor, "backoff"
@@ -622,6 +655,8 @@ def arm_cooldown(
                 "outage_id": outage_id,
                 "recorded_at": float(old.get("recorded_at", now) or now) if window_kept else now,
             }
+            if monthly:
+                entry["monthly_quota"] = monthly
             if same_outage:
                 for field in ("merged_outage_ids", "probe_owner", "probe_until", "state"):
                     if field in old:
@@ -731,7 +766,7 @@ def claim_probe(
                 if changed:
                     _write_state(path, state)
                 return _claim_outcome(ProbeClaimKind.OWNED_ELSEWHERE, record=entry)
-            reset_at = _plausible_reset(entry.get("reset_at", 0), now)
+            reset_at = _record_reset(entry, now)
             if reset_at is not None and reset_at > now:
                 if changed:
                     _write_state(path, state)
@@ -748,9 +783,19 @@ def claim_probe(
         return _claim_outcome(ProbeClaimKind.UNAVAILABLE)
 
 
+def claim_monthly_fallback(route):
+    """Compete with primary callers for the same recheck, only at a real bind."""
+    record = get_cooldown(route)
+    if not record or not record.get("monthly_quota"):
+        return _claim_outcome(ProbeClaimKind.CLEARED)
+    from hermes_cli.timeouts import get_provider_request_timeout
+    timeout = _finite_float(get_provider_request_timeout(route[0], route[2])) or 600.0
+    return claim_probe(route, record["outage_id"], lease_seconds=timeout + _PROBE_LEASE_SECONDS)
+
+
 def _settle_probe(
     route: tuple[str, str, str], outage_id: str, token: str, *, success: bool,
-    reset_at: Any = None,
+    reset_at: Any = None, reason: Any = None,
 ) -> bool:
     """Settle only the lease owner, clearing on success or doubling on failure.
 
@@ -792,11 +837,16 @@ def _settle_probe(
             entry["state"] = "active"
             entry["backoff_count"] = count
             backoff_reset = now + _backoff_window(count)
-            from agent.fallback_cooldown import _provider_reset_epoch
-            provider_reset = _provider_reset_epoch(reset_at)
-            if (provider_reset is not None
-                    and provider_reset <= now + _MAX_PROVIDER_RESET_SECONDS
-                    and provider_reset > backoff_reset):
+            provider_reset, monthly = _route_window(reason or entry.get("reason"), reset_at, now)
+            if entry.get("monthly_quota") == "recheck" and not monthly:
+                # A transient failure cannot demonstrate that an undated cycle has renewed.
+                provider_reset, monthly = max(provider_reset, now + _RECHECK_SECONDS), "recheck"
+            entry.pop("monthly_quota", None)
+            if monthly:
+                entry["monthly_quota"] = monthly
+            if reason is not None:
+                entry["reason"] = getattr(reason, "value", reason)
+            if monthly or provider_reset > backoff_reset:
                 entry["reset_at"] = provider_reset
                 entry["source"] = "provider_reset"
             else:
@@ -883,7 +933,7 @@ def settle_primary_probe_on_exit(agent, *, reason=None, reset_at=None) -> bool:
         if reason is not None and reason_value not in _PROBE_OUTAGE_REASONS:
             settled = _release_probe(route, outage_id, token)
         else:
-            settled = _settle_probe(route, outage_id, token, success=False, reset_at=reset_at)
+            settled = _settle_probe(route, outage_id, token, success=False, reset_at=reset_at, reason=reason)
     # The primary exit consumes the local lease even if clear/takeover or an I/O
     # failure prevented settlement. A stale token must never bypass future arming.
     agent._shared_primary_probe_token = None
@@ -935,7 +985,7 @@ def earliest_available(routes: list[tuple[str, str, str]], *, now: float | None 
             continue
         if not isinstance(record, dict):
             continue
-        reset_at = _plausible_reset(record.get("reset_at"), now)
+        reset_at = _record_reset(record, now)
         if reset_at is not None and reset_at > now:
             known[index] = reset_at
     if not known:
@@ -976,7 +1026,9 @@ def list_cooldowns(*, strict: bool = False) -> list[dict[str, Any]]:
             changed = _prune_stale(state, now) or changed
             if changed:
                 _write_state(path, state)
-            return [dict(entry) for entry in state["routes"].values() if _active(entry, now)]
+            # Reviewers compare reset_at directly. Do not advertise a leased probe as ready.
+            return [dict(entry, reset_at=max(float(entry.get("reset_at", 0)), _finite_float(entry.get("probe_until")) or 0))
+                    for entry in state["routes"].values() if _active(entry, now)]
     except OSError as exc:
         logger.debug("Could not list primary cooldowns: %s", exc)
         if strict:
@@ -1058,6 +1110,9 @@ def complete_primary_recovery(agent) -> bool:
         if live_route_from_agent(agent) != route:
             return False
         outage_id = str(fallback_record.get("outage_id") or "")
+        if fallback_record.get("probe_owner"):
+            agent._shared_fallback_cooldown_record = None
+            return _settle_probe(route, outage_id, fallback_record["probe_owner"], success=True)
         if not outage_id or not clear_if_current(route, outage_id, tombstone=True):
             return False
         agent._shared_fallback_cooldown_record = None

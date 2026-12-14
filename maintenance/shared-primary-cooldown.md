@@ -37,7 +37,9 @@ Overload (`FailoverReason.overloaded`: HTTP 529 or 503 unless the body reads as 
 overflow, any 5xx or 400 whose body names a local memory ceiling, a 429 with overload
 wording, a status-less overload message, Gemini `unavailable`, and 403
 `upstream_unavailable`) arms exactly like a rate limit. A `Retry-After` on the overload response is the
-provider reset; without one the shared no-reset backoff applies. The record's `reason`
+provider reset, capped at 24 hours with a warning that includes the raw hint. Readers
+apply the same bound from the original observation. Without a hint the shared no-reset
+backoff applies. The record's `reason`
 is `overloaded`, so `hermes fallback status` shows it and the outage notice reads
 "is overloaded until HH:MM". Generic 500/502 (`server_error`), timeouts and connection
 errors do not arm; they keep the per-session retry, the generic fallback notice and the
@@ -62,7 +64,15 @@ window, so a header-less 429 cannot pull a known two-hour reset forward. A provi
 time still replaces the window, since it is the authoritative answer. Backoff escalates
 only on a 429 after the window lapsed, which is a real re-probe.
 
-A failure with no provider reset is not quota evidence, so its shared window is
+An explicit monthly usage-limit 429 names an exhausted billing cycle, even if it
+omits the renewal date. Use the provider's valid cycle reset, otherwise recheck after
+24 hours or a longer valid retry minimum. `monthly_quota` distinguishes a confirmed
+reset from a recheck. Neither a concurrent throttle nor an overload can shorten that
+hold. Primary requests and fallback binds compete for the same probe lease. The
+listed deadline includes the lease so reviewers do not fan out while a probe runs.
+Only a successful response from that route proves recovery.
+
+An ordinary transient failure with no provider reset is not quota evidence, so its shared window is
 bounded: the no-reset ladder is 60 → 120 → 240 → 300 s and stops there
 (`_NO_RESET_COOLDOWN_SECONDS`); the stored level stops at 4. Only real re-probes move
 the level, and only the record's own level counts: an agent's in-memory streak never
@@ -71,7 +81,7 @@ sharing one route cannot compound it past the cap. Readers clamp a record an old
 release let escalate (level and, for a backoff-sourced record, window), so an inflated
 live record stops holding its route within five minutes of when it was written, with no
 operator reset. A provider-declared reset (a quota wall such as a 30 h limit) keeps the
-time the provider gave, whatever its length; only its level is clamped.
+time the provider gave within the 31-day horizon. Only its level is clamped.
 
 An attended turn (gateway platforms and the CLI, i.e. a person waiting on the reply; not
 kanban workers, cron runs, subagents or delegated children) makes at least one real
@@ -135,6 +145,7 @@ the cross-process state lock; alias merging cannot parse config while holding th
   agents already on a fallback, and turn-start gating.
 - `agent/chat_completion_helpers.py` and `agent/chat_completion_nonstream.py`: notice claim and recovery clear.
 - `hermes_cli/fallback_cmd.py`, `hermes_cli/subcommands/fallback.py`: `status` and `cooldowns [clear]`.
+- `tests/agent/test_shared_quota_windows.py`: overload cap, monthly recheck and concurrent probe ownership.
 - `tests/agent/test_shared_primary_cooldown.py`: separate-process persistence, one-claim regression,
   real request-path (`run_conversation`) outage and recovery tests for the streaming,
   non-streaming and `direct_api_call` wrappers, and notice-retention tests. It also covers a

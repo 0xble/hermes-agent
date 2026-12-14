@@ -23,6 +23,7 @@ from agent.fast_mode import fast_mode_unprovisioned, mark_fast_mode_unavailable
 from agent.model_metadata import is_output_cap_error, parse_available_output_tokens_from_error
 from agent.retry_utils import is_zai_coding_overload_error, zai_coding_overload_retry_ceiling
 from agent.error_classifier import FailoverReason, classify_api_error, is_context_overflow_reason
+from agent.fallback_cooldown import route_reset_hint
 from agent.message_sanitization import (
     _looks_like_corrupt_image_rejection, _looks_like_image_content_rejection, _messages_carry_images,
     _sanitize_messages_non_ascii,
@@ -1918,7 +1919,7 @@ def route_classified_error(
             False if classified.reason == FailoverReason.upstream_rate_limit or _provider_wide_overload
             else _ra()._pool_may_recover_from_rate_limit(agent._credential_pool)
         )
-        reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
+        reset_at = route_reset_hint(classified, error_context)
         # OpenAI TPM responses from the local multiplexer include explicit accounting.
         # That is stronger evidence than a gateway's occasionally absurd prose Retry-After
         # (e.g. 138h): arm this route for the short token bucket window and let the shared
@@ -1966,7 +1967,7 @@ def route_classified_error(
         )
         if not pool_may_recover:
             agent._buffer_diagnostic_status(_eager_fallback_status(classified, _is_upstream, _is_transport_failure))
-            reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
+            reset_at = route_reset_hint(classified, error_context)
             from agent.retry_utils import tpm_overage_cooldown_seconds
             tpm_window = tpm_overage_cooldown_seconds(api_error)
             if tpm_window is not None:

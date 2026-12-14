@@ -215,6 +215,14 @@ def try_bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model
             _close_failed_route_client(agent, client)
         return RouteBind(None, "pinned")
 
+    from agent.shared_primary_cooldown import claim_monthly_fallback, ProbeClaimKind, _release_probe
+    candidate = (provider, base_url, model)
+    claim = None if explicit_switch else claim_monthly_fallback(candidate)
+    if claim is not None and claim.kind not in (ProbeClaimKind.CLEARED, ProbeClaimKind.CLAIMED):
+        if client is not getattr(agent, "client", None):
+            _close_failed_route_client(agent, client)
+        return RouteBind(None, "fenced")
+
     from agent.route_verdicts import reset_route_verdicts, save_primary_route_verdicts
     save_primary_route_verdicts(agent)  # before the swap: stamped with the endpoint that earned them
     old_model, old_provider, old_base_url = agent.model, agent.provider, agent.base_url
@@ -258,6 +266,8 @@ def try_bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model
         if commit_pool_choice and choice is not None:
             choice.commit()
     except Exception:
+        if claim:
+            _release_probe(candidate, claim.record["outage_id"], claim.token)
         # Restore the pre-bind route (retiring clients the swap installed), and close the resolved
         # client too in case the failure came before it became reachable.
         from agent.fallback_route_recovery import _restore_route_state
@@ -269,6 +279,8 @@ def try_bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model
         if not installed and client is not pre_bind.get("client"):
             _close_failed_route_client(agent, client)
         raise
+    if claim:
+        agent._shared_fallback_cooldown_record = claim.record
     # Start the optional stay clock only after the route was successfully bound.
     from time import monotonic
     agent._active_fallback_entry = entry
