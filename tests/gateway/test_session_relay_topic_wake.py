@@ -1035,6 +1035,35 @@ async def test_mailbox_keyed_followup_after_wake(topic_gateway):
 
 
 @pytest.mark.asyncio
+async def test_other_topic_save_during_refused_reclaim_preserves_admitted_note(topic_gateway):
+    from gateway.session import SessionStore
+    from gateway.session_envelope import restore_native_source
+
+    runner, adapter, authority, relay, _, source, _, turns = topic_gateway
+    store = runner.session_store
+    entry, created = await asyncio.to_thread(store.open_route, source, touch_activity=False)
+    assert created
+    result = await asyncio.to_thread(_keyed, relay, entry.session_key, "other", CORR1)
+    assert result.accepted
+    await async_wait_until(lambda: len(turns) == 1, timeout=5, what="keyed admission")
+    other = adapter.build_source(chat_id="42", chat_type="dm", user_id="42", thread_id="8")
+    attempted = []
+
+    def discard():
+        attempted.append(store.get_or_create_session(other))
+        return authority.db.discard_unused_session(entry.session_id)
+
+    assert not await asyncio.to_thread(store.release_untouched_route, entry.session_key, entry.session_id, discard)
+    assert attempted
+    reloaded = SessionStore(store.sessions_dir, store.config)
+    reloaded._db = authority.db
+    runner.session_store = reloaded
+    payload = _rows(authority, authority.logical_owner(entry.session_id))[0]["payload"]
+    assert restore_native_source(payload, runner).thread_id == "7"
+    assert reloaded.peek_session_id(entry.session_key) == entry.session_id
+
+
+@pytest.mark.asyncio
 async def test_route_open_during_reclaim_never_adopts_the_doomed_row(topic_gateway, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     import threading

@@ -1706,19 +1706,15 @@ class SessionStore(
                 if entry is not None:
                     if entry.session_id != session_id or entry.updated_at != entry.created_at:
                         return False
-                    self._entries.pop(session_key)
+            # Other topics save the entire index. Keep this binding in their snapshots until
+            # SQLite confirms no admission claimed the row. The flight excludes same-key opens.
+            if entry is not None and reclaim is not None and not reclaim():
+                return False
+            with self._lock:
+                if self._entries.get(session_key) is entry:
+                    self._entries.pop(session_key, None)
                 data, generation = self._snapshot_routing_locked()
-            if entry is not None and reclaim is not None:
-                removed = False
-                try:
-                    removed = reclaim()
-                finally:
-                    if not removed:
-                        with self._lock:
-                            self._entries.setdefault(session_key, entry)
-                if not removed:
-                    return False
-            # Never republish a deleted row. A retry with no entry repeats only the save.
+            # A retry with no entry repeats only the save.
             self._persist_routing_data(data, generation)
             self._confirm_route_removed(session_key, session_id)
             return True
