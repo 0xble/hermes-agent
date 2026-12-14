@@ -36,6 +36,7 @@ def apply_wait_reset(turn, agent):
                  runtime.get("base_url", ""), runtime.get("api_mode", ""), runtime.get("capabilities"))
     agent._pinned_fallback_model = model if runtime.get("model_pinned") else None
     runner._apply_fallback_chain_to_agent(agent, get_fallback_chain(config))
+    agent._gateway_attended_chain_decision = None
     agent.reasoning_config = effort
     agent.reasoning_override = assignment.get("reasoning_override")
     agent._pre_fallback_reasoning_override = None

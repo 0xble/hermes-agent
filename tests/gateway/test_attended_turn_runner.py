@@ -30,6 +30,7 @@ def _runner(decision, runtime=None):
     state = SimpleNamespace(conversation=SimpleNamespace(last_resolved_model=""))
     runner._session_state = lambda _key: state
     runner._peek_session_state = lambda _key: state
+    runner._apply_fallback_chain_to_agent = lambda _agent, _chain: None
     turn = TurnRunner.__new__(TurnRunner)
     turn._runner = runner
     turn._ctx = _ctx()
@@ -567,6 +568,7 @@ def test_notices_must_be_a_boolean():
 def _chain_config():
     return {
         "model": {"default": "gpt-6.2-sol", "provider": "custom:openai-proxy"},
+        "providers": {"openai-proxy": {"base_url": "https://proxy.invalid/v1", "api_key": "fake-key"}},
         "fallback_providers": [
             {"model": "muse-wonder-full-1.0", "provider": "custom:openai-proxy"},
             {"model": "grok-4.7", "provider": "xai-oauth"},
@@ -601,21 +603,162 @@ def test_default_route_keeps_the_configured_chain():
     assert attended_fallback_chain(config["fallback_providers"], decision, config) == config["fallback_providers"]
 
 
-def test_attended_boundary_applies_the_prefixed_chain_to_the_agent():
-    decision = AttendedResolution("claude-opus-5-5", "custom:claude-proxy", "high", "attended", True)
-    turn, runner, _state = _runner(decision, runtime=(
-        "claude-opus-5-5", {"provider": "custom:claude-proxy", "api_mode": "anthropic_messages"}))
-    config = _chain_config()
+_ATTENDED = AttendedResolution("claude-opus-5-5", "custom:claude-proxy", "high", "attended", True)
+
+
+def _chain_agent(**fields):
+    return SimpleNamespace(**{
+        "model": "claude-opus-5-5", "provider": "custom:claude-proxy", "api_mode": "anthropic_messages",
+        "reasoning_config": {}, "_fallback_chain": [], "_fallback_index": 0, "_fallback_activated": False,
+        "_rate_limited_until": 0, "_unavailable_fallback_keys": set(), **fields,
+    })
+
+
+def _chain_turn(decision, config, runtime):
+    from gateway.run_config_loaders import GatewayConfigLoadersMixin
+    turn, runner, _state = _runner(decision, runtime=runtime)
     turn._ctx.user_config = config
-    runner._refresh_fallback_model = lambda: list(config["fallback_providers"])
-    applied = []
-    runner._apply_fallback_chain_to_agent = lambda agent, chain: applied.append(chain)
-    agent = SimpleNamespace(
-        model="claude-opus-5-5", provider="custom:claude-proxy", api_mode="anthropic_messages",
-        _gateway_attended_decision_key=decision.decision_key, reasoning_config={},
-    )
+    runner._apply_fallback_chain_to_agent = GatewayConfigLoadersMixin._apply_fallback_chain_to_agent
 
-    with patch("gateway.run._load_gateway_config", return_value=config):
-        turn._apply_attended_before_api_call(agent)
+    def _no_disk_read():
+        raise AssertionError("the boundary uses its own config snapshot")
+    runner._refresh_fallback_model = _no_disk_read
+    return turn, runner
 
-    assert _routes(applied[-1]) == _PREFIXED
+
+def _boundary(turn, agent, config):
+    with patch("gateway.run._load_gateway_config", return_value=config), \
+            patch("agent.agent_runtime_helpers.switch_model") as switch:
+        turn._apply_attended_before_api_call(agent, commit=True)
+    return switch
+
+
+def test_attended_boundary_applies_the_prefixed_chain_from_its_snapshot():
+    config = _chain_config()
+    turn, _ = _chain_turn(_ATTENDED, config, ("claude-opus-5-5", {
+        "provider": "custom:claude-proxy", "api_mode": "anthropic_messages"}))
+    agent = _chain_agent(_gateway_attended_decision_key=_ATTENDED.decision_key)
+
+    _boundary(turn, agent, config)
+
+    assert _routes(agent._fallback_chain) == _PREFIXED
+
+
+def test_turn_start_reuse_keeps_the_attended_chain_and_its_unavailable_memo():
+    """The cached agent's next turn installs the same chain the boundary did, so the memo survives."""
+    from gateway.attended_model import attended_fallback_chain
+    from gateway.run_config_loaders import GatewayConfigLoadersMixin
+    config = _chain_config()
+    turn, _ = _chain_turn(_ATTENDED, config, ("claude-opus-5-5", {
+        "provider": "custom:claude-proxy", "api_mode": "anthropic_messages"}))
+    agent = _chain_agent(_gateway_attended_decision_key=_ATTENDED.decision_key)
+    _boundary(turn, agent, config)
+    agent._unavailable_fallback_keys.add(("xai-oauth", "grok-4.7"))
+
+    GatewayConfigLoadersMixin._apply_fallback_chain_to_agent(agent, attended_fallback_chain(
+        list(config["fallback_providers"]), agent._gateway_attended_chain_decision, config))
+    _boundary(turn, agent, config)
+
+    assert _routes(agent._fallback_chain) == _PREFIXED
+    assert agent._unavailable_fallback_keys == {("xai-oauth", "grok-4.7")}
+
+
+def test_switch_back_restores_the_configured_chain():
+    config = _chain_config()
+    idle = AttendedResolution("gpt-6.2-sol", "custom:openai-proxy", "xhigh", "default", False, switched_back=True)
+    turn, runner = _chain_turn(idle, config, ("gpt-6.2-sol", {
+        "provider": "custom:openai-proxy", "api_mode": "chat_completions"}))
+    runner._log_attended_decision = lambda *_a, **_k: None
+    agent = _chain_agent(_gateway_attended_decision_key=_ATTENDED.decision_key,
+                         _gateway_attended_decision=_ATTENDED, _gateway_attended_chain_decision=_ATTENDED)
+    agent._fallback_chain = attended_chain = [{"model": "gpt-6.2-sol", "provider": "custom:openai-proxy"}]
+
+    with patch("gateway.attended_model.attended_request_context_too_large", return_value=False):
+        switch = _boundary(turn, agent, config)
+
+    assert switch.called
+    assert agent._fallback_chain == config["fallback_providers"] and agent._fallback_chain != attended_chain
+    assert agent._gateway_attended_chain_decision is idle
+
+
+def test_rejected_switch_back_keeps_the_attended_chain():
+    config = _chain_config()
+    idle = AttendedResolution("gpt-6.2-sol", "custom:openai-proxy", "xhigh", "default", False, switched_back=True)
+    turn, runner = _chain_turn(idle, config, ("gpt-6.2-sol", {"provider": "custom:openai-proxy"}))
+    runner._log_attended_decision = lambda *_a, **_k: None
+    agent = _chain_agent(_gateway_attended_decision_key=_ATTENDED.decision_key,
+                         _gateway_attended_decision=_ATTENDED, _gateway_attended_chain_decision=_ATTENDED)
+    prefixed = [dict(model=m, provider=p) for m, p in _PREFIXED]
+    agent._fallback_chain = list(prefixed)
+
+    with patch("gateway.attended_model.attended_request_context_too_large", return_value=True):
+        switch = _boundary(turn, agent, config)
+
+    assert not switch.called
+    assert agent._fallback_chain == prefixed and agent._gateway_attended_chain_decision is _ATTENDED
+
+
+@pytest.mark.parametrize("cooldown", [False, True], ids=["no-cooldown", "cooldown"])
+def test_active_fallback_keeps_its_chain_and_cursor_until_recovery(cooldown):
+    """A decision change mid-fallback must not shift the next untried candidate."""
+    import time
+    config = _chain_config()
+    turn, _ = _chain_turn(_ATTENDED, config, ("claude-opus-5-5", {"provider": "custom:claude-proxy"}))
+    plain = [dict(entry) for entry in config["fallback_providers"]]
+    agent = _chain_agent(model="muse-wonder-full-1.0", provider="custom:openai-proxy",
+                         _fallback_activated=True, _fallback_index=1, _fallback_chain=list(plain),
+                         _rate_limited_until=time.monotonic() + 60 if cooldown else 0)
+
+    _boundary(turn, agent, config)
+
+    assert agent._fallback_chain == plain and agent._fallback_index == 1
+    assert not hasattr(agent, "_gateway_attended_chain_decision")
+
+
+def test_pinned_session_keeps_its_chain():
+    config = _chain_config()
+    turn, _ = _chain_turn(_ATTENDED, config, ("claude-opus-5-5", {"provider": "custom:claude-proxy"}))
+    pinned = [{"model": "claude-opus-5-5", "provider": "anthropic"}]
+    agent = _chain_agent(_pinned_fallback_model="claude-opus-5-5", _fallback_chain=list(pinned))
+
+    _boundary(turn, agent, config)
+
+    assert agent._fallback_chain == pinned
+
+
+def _primary(config):
+    from gateway.attended_model import attended_fallback_chain
+    chain = attended_fallback_chain([], _ATTENDED, config)
+    return chain[0] if chain else None
+
+
+def test_named_primary_is_resolved_by_its_own_definition():
+    """A named provider owns endpoint and key; the model block's base_url is never promoted."""
+    config = {
+        "model": {"default": "gpt-6.2-sol", "provider": "openai-proxy", "base_url": "https://old.invalid/v1"},
+        "providers": {"openai-proxy": {"base_url": "https://proxy.invalid/v1", "api_key": "fake-key"}},
+    }
+
+    assert _primary(config) == {"model": "gpt-6.2-sol", "provider": "openai-proxy"}
+
+
+@pytest.mark.parametrize("model_block", [
+    {"default": "gpt-6.2-sol", "provider": "custom:missing", "base_url": "https://private.invalid/v1",
+     "api_key": "fake-key"},
+    {"default": "gpt-6.2-sol", "provider": "openrouter", "base_url": "http://192.168.1.20:8080/v1"},
+    {"default": "gpt-6.2-sol", "provider": "auto"},
+    {"default": "gpt-6.2-sol"},
+], ids=["undefined-named", "endpoint-without-own-key", "auto", "unset"])
+def test_primary_without_an_owned_credential_is_left_out(model_block):
+    config = {"model": model_block, "fallback_providers": [{"model": "grok-4.7", "provider": "xai-oauth"}]}
+    from gateway.attended_model import attended_fallback_chain
+
+    assert attended_fallback_chain(config["fallback_providers"], _ATTENDED, config) == config["fallback_providers"]
+
+
+def test_direct_primary_keeps_its_transport_and_inline_key():
+    config = {"model": {"default": "local-model", "provider": "custom", "base_url": "https://primary.invalid/v1",
+                        "api_mode": "anthropic_messages", "api_key": "fake-key"}}
+
+    assert _primary(config) == {"model": "local-model", "provider": "custom", "base_url": "https://primary.invalid/v1",
+                                "api_key": "fake-key", "api_mode": "anthropic_messages"}

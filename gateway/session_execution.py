@@ -223,7 +223,12 @@ class GatewaySessionAgentMixin:
             with cache_lock:
                 cache.pop(ctx.session_key, None)
         if found.reused and agent is not None:
-            self._runner._apply_fallback_chain_to_agent(agent, None if locked else runner._refresh_fallback_model())
+            from gateway.attended_model import attended_fallback_chain
+            # Keep the chain the last request boundary installed, so it stays the same across turns.
+            chain = None if locked else attended_fallback_chain(
+                runner._refresh_fallback_model(), getattr(agent, "_gateway_attended_chain_decision", None),
+                ctx.user_config)
+            self._runner._apply_fallback_chain_to_agent(agent, chain)
         if found.evicted is not None:
             self._release_evicted_agent(found.evicted)
         if agent is None:

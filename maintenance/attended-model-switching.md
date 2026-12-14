@@ -10,7 +10,15 @@ When the attended configuration is unset or disabled, all attended activity trac
 
 ## Fallback chain while attended
 
-An attended route goes in front of the configured route instead of replacing it. At each attended request boundary the agent's fallback chain becomes the configured primary (`model.default` and `model.provider`, resolved through aliases) followed by `fallback_providers`, with the attended and primary routes removed from the rest. Default and role decisions keep the configured chain unchanged. A confirmed API runtime lock leaves the chain alone, as on the reuse path. `attended_fallback_chain` in `gateway/attended_model.py` owns the composition, and `tests/gateway/test_attended_turn_runner.py` pins it.
+An attended route goes in front of the configured route instead of replacing it. While attended, the agent's fallback chain is the configured primary followed by `fallback_providers`, with the attended and primary routes removed from the rest. Default and role decisions keep the configured chain unchanged. `attended_fallback_chain` in `gateway/attended_model.py` owns the composition, and `tests/gateway/test_attended_turn_runner.py` pins it.
+
+The configured primary is written exactly as a hand-written `fallback_providers` entry would be, so it binds through the ordinary fallback path and nothing else:
+
+- A named provider (`providers:` or `custom_providers:`) becomes `{provider, model}`. Its own definition supplies endpoint, credential, headers and transport. A `model.base_url` is never promoted over it, and a `custom:<name>` with no definition adds no entry.
+- A direct route keeps the model block's `base_url`, `api_mode` and inline key or `key_env`. An alias that retargets brings its own endpoint and key instead.
+- An endpoint with no key of its own, or an unset or `auto` provider, adds no entry. The fallback path would fill the key from the provider's credential, which that endpoint may not own.
+
+The chain is installed from the request boundary's own config snapshot after any route switch, and the reuse path at turn start composes it from the decision that boundary installed, so the chain and its unavailable-route memo stay the same across turns. A rejected switch-back keeps the attended chain. The chain is never rewritten while a fallback serves the turn, with or without a cooldown, so the active entry and the untried ones after it keep their positions. The next boundary back on the primary installs the current chain. A confirmed API runtime lock or a model pin leaves the chain alone.
 
 ## Switch Cards
 

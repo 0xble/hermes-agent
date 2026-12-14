@@ -378,6 +378,62 @@ def resolve_attended_model(
     )
 
 
+def _configured_primary_entry(config: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The configured primary written as a ``fallback_providers`` entry, or None when it can't be.
+
+    The entry is what a user would hand-write for that route, so it resolves through the ordinary
+    fallback path and never binds an endpoint to a credential the route does not own:
+
+    - A named provider (``providers:``/``custom_providers:``) is ``{provider, model}`` only. Its own
+      definition supplies endpoint, key, headers and transport; a ``model.base_url`` is never
+      promoted over it. A ``custom:<name>`` with no definition in the snapshot is no primary.
+    - Otherwise the route keeps the ``model:`` block's endpoint, ``api_mode`` and credential, or an
+      alias's own endpoint and key when the alias retargets. An endpoint with no key of its own is
+      left out, since the fallback path would fill the key from the provider's credential.
+    - An unset or ``auto`` provider is left out: the runtime picks it from the environment, which a
+      fallback entry cannot reproduce without guessing the credential.
+    """
+    from hermes_cli.model_alias_runtime import CREDENTIAL_KEYS, alias_retargets, resolve_default_route, resolve_model_alias
+    from hermes_cli.runtime_provider_custom import _get_named_custom_provider
+
+    try:
+        route = resolve_default_route(dict(config))
+    except (ValueError, TypeError):
+        logger.warning("attended fallback: configured default route unavailable; keeping fallback chain")
+        return None
+    model, provider = str(route.model or "").strip(), str(route.provider or "").strip()
+    if not model or provider.lower() in ("", "auto"):
+        return None
+    model_cfg = config.get("model") if isinstance(config.get("model"), Mapping) else {}
+    alias = resolve_model_alias(route.name, dict(config)) if route.name else None
+    retargets = bool(alias and alias_retargets(alias, model_cfg.get("provider")))
+    entry: dict[str, Any] = {"model": model, "provider": provider}
+    if _get_named_custom_provider(provider, config=dict(config), resolve_credentials=False) is not None:
+        if not (retargets and route.base_url):
+            return entry
+        # An alias with its own endpoint owns its destination and key as a bundle.
+        entry["provider"] = "custom"
+    elif provider.lower().startswith("custom:"):
+        return None
+    if route.base_url:
+        entry["base_url"] = route.base_url
+    if route.api_key:
+        entry["api_key"] = route.api_key
+    if not retargets:
+        if isinstance(mode := model_cfg.get("api_mode"), str) and mode.strip():
+            entry["api_mode"] = mode.strip()
+        if "api_key" not in entry:
+            for key in CREDENTIAL_KEYS:
+                if isinstance(value := model_cfg.get(key), str) and value.strip():
+                    entry["api_key" if key == "api" else key] = value.strip()
+                    break
+    if entry.get("base_url") and not any(entry.get(key) for key in ("api_key", "key_env", "api_key_env")):
+        # A fallback entry resolves a missing key from its provider's own credential, which this
+        # endpoint may not own. Without a key the route carries, there is no safe primary entry.
+        return None
+    return entry
+
+
 def attended_fallback_chain(
     chain: list[dict[str, Any]] | None, decision: Any, config: Mapping[str, Any] | None,
 ) -> list[dict[str, Any]] | None:
@@ -389,30 +445,19 @@ def attended_fallback_chain(
     """
     if decision is None or getattr(decision, "reason", "") != "attended":
         return chain
-    from hermes_cli.model_alias_runtime import resolve_default_route
+    from hermes_cli.fallback_config import _entry_identity
 
-    try:
-        route = resolve_default_route(dict(config or {}))
-    except (ValueError, TypeError):
-        logger.warning("attended fallback: configured default route unavailable; keeping fallback chain")
-        return chain
-    default_model, default_provider = str(route.model or ""), str(route.provider or "")
-    if not default_model or not default_provider:
-        return chain
+    def route(entry: Mapping[str, Any]) -> tuple[str, str]:
+        return _entry_identity(dict(entry))[:2]
 
-    def identity(model: Any, provider: Any) -> tuple[str, str]:
-        return str(provider or "").strip().lower(), str(model or "").strip().lower()
-
-    attended = identity(decision.model, decision.provider)
-    default = identity(default_model, default_provider)
-    if attended == default:
+    primary = _configured_primary_entry(config or {})
+    if primary is None:
         return chain
-    primary = {"model": default_model, "provider": default_provider}
-    if route.base_url:
-        primary["base_url"] = route.base_url
-    rest = [entry for entry in (chain or [])
-            if identity(entry.get("model"), entry.get("provider")) not in {attended, default}]
-    return [primary, *rest]
+    attended = route({"provider": decision.provider, "model": decision.model})
+    if route(primary) == attended:
+        return chain
+    excluded = {attended, route(primary)}
+    return [primary, *(entry for entry in (chain or []) if route(entry) not in excluded)]
 
 
 def is_genuine_user_message(event: Any) -> bool:
