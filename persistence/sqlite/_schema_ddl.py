@@ -562,6 +562,12 @@ CREATE TABLE IF NOT EXISTS resumable_subagents (
     updated_at REAL NOT NULL,
     expires_at REAL
 );
+-- The limits pass (TTL retire, expired prune, pin cap) runs inside every record write's transaction. Without these
+-- it scans every row and its record_json overflow pages while holding the writer.
+CREATE INDEX IF NOT EXISTS idx_resumable_subagents_state
+    ON resumable_subagents(state, expires_at, updated_at);
+CREATE INDEX IF NOT EXISTS idx_resumable_subagents_pinned
+    ON resumable_subagents(updated_at) WHERE pinned = 1;
 
 CREATE INDEX IF NOT EXISTS idx_sessions_source ON sessions(source);
 CREATE INDEX IF NOT EXISTS idx_sessions_source_id ON sessions(source, id);

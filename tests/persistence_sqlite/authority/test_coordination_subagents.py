@@ -3,11 +3,15 @@ open, and the records of a profile whose store was removed, which no write or re
 
 from __future__ import annotations
 
+import json
 import sqlite3
 
 from hermes_constants import get_hermes_home, profile_tombstone_path
-from persistence.authority.subagents import SubagentState, SubagentWrite
+from persistence.authority.subagents import (
+    SUBAGENT_EXPIRED_RETENTION_SECONDS, SubagentLimits, SubagentState, SubagentWrite,
+)
 from persistence.sqlite import SQLiteBackend
+from persistence.sqlite.authority.subagents import _apply_limits
 from tests.contracts._scopes import profile_scope
 from tests.persistence_sqlite.conftest import store_for
 
@@ -44,8 +48,54 @@ def test_a_fresh_store_has_mains_resumable_subagents_table(store, scope_a):
     with sqlite3.connect(store_for(scope_a)) as conn:
         assert _columns(conn) == _main_columns()
         indexes = conn.execute("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='resumable_subagents' "
-                               "AND sql IS NOT NULL").fetchall()
-    assert indexes == []
+                               "AND sql IS NOT NULL ORDER BY name").fetchall()
+    assert indexes == [("idx_resumable_subagents_pinned",), ("idx_resumable_subagents_state",)]
+
+
+def _limits_plan(conn: sqlite3.Connection) -> list[str]:
+    """The query plan of every statement the limits pass runs inside a record write."""
+    captured: list[str] = []
+
+    class _Recording:  # captures the statements without running them
+        def execute(self, sql, params=()):
+            captured.append(sql)
+
+    _apply_limits(_Recording(), SubagentLimits(ttl_hours=24, max_resumable=2), 1000.0)
+    return [row[3] for sql in captured for row in conn.execute("EXPLAIN QUERY PLAN " + sql, (0,) * sql.count("?"))]
+
+
+def _seed(conn: sqlite3.Connection) -> None:
+    rows = []
+    for i in range(200):
+        state = ("resumable", "completed", "stopped", "superseded", "expired", "running", "claimed")[i % 7]
+        owed = {"auto_promised": True} if i % 11 == 0 else {}
+        rows.append((f"sa-{i:03d}", state, int(i % 3 == 0), None, None, None, json.dumps({"pad": "x" * 2000, **owed}),
+                     float(i), float(i * 5), None if i % 5 == 0 else float(i * 10)))
+    conn.executemany("INSERT INTO resumable_subagents VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+
+
+def test_the_limits_pass_seeks_its_rows_and_writes_what_a_full_scan_would(backend, scope_a):
+    """Every record write runs the limits pass under the writer, so it must not read every record body: each statement
+    uses an index, and the indexed pass leaves exactly the rows and pins a NOT INDEXED pass does."""
+    backend.open(scope_a).ready()
+    path = store_for(scope_a)
+    backend.close()
+    with sqlite3.connect(path) as conn:
+        _seed(conn)
+        plan = _limits_plan(conn)
+        assert not [step for step in plan if step.startswith("SCAN resumable_subagents") and "USING" not in step], plan
+        assert any("idx_resumable_subagents_state" in step for step in plan), plan
+        assert any("idx_resumable_subagents_pinned" in step for step in plan), plan
+        with sqlite3.connect(":memory:") as ref:
+            ref.execute(MAIN_RESUMABLE_SUBAGENTS)
+            _seed(ref)
+            limits = SubagentLimits(ttl_hours=0, max_resumable=7)
+            now = 1200.0 + SUBAGENT_EXPIRED_RETENTION_SECONDS
+            _apply_limits(conn, limits, now)
+            _apply_limits(ref, limits, now)
+            dump = "SELECT subagent_id, state, pinned FROM resumable_subagents ORDER BY subagent_id"
+            assert conn.execute(dump).fetchall() == ref.execute(dump).fetchall()
+            assert conn.execute("SELECT count(*) FROM resumable_subagents WHERE pinned=1").fetchone() == (7,)
 
 
 def test_a_removed_profiles_records_are_never_created_again():
