@@ -1152,7 +1152,7 @@ class GatewayInboundMixin(
         return any(item is not None and self._is_preempting_media(item) and self._human_busy_input(item)
                    for item in (head, *(self._overflow_queue(key) or ())))
 
-    def _queue_busy_media(self, event, key, state=None, *, ack: bool = False) -> Optional[str]:
+    def _queue_busy_followup(self, event, key, state=None, *, ack: bool = False) -> Optional[str]:
         """Keep the original sender and media together even if the machine turn ends during STT."""
         from gateway.run import _AGENT_PENDING_SENTINEL
         from gateway.run_turn_pending_preemption import schedule_machine_preemption
@@ -1169,7 +1169,7 @@ class GatewayInboundMixin(
             )
         return None
 
-    def _hm_busy_steer(self, event: MessageEvent, running_agent: Any, _quick_key: str) -> None:
+    def _hm_busy_steer(self, event: MessageEvent, running_agent: Any, _quick_key: str) -> Optional[str]:
         """Steer mode: inject text mid-run via ``agent.steer()``, else fall back to queue semantics."""
         steer_text = (event.text or "").strip()
         steered = False
@@ -1182,7 +1182,7 @@ class GatewayInboundMixin(
             logger.debug("PRIORITY steer for session %s", _quick_key)
             return
         logger.debug("PRIORITY steer-fallback-to-queue for session %s", _quick_key)
-        self._queue_or_replace_pending_event(_quick_key, event)
+        return self._queue_busy_followup(event, _quick_key)
 
     async def _hm_busy_interrupt(
         self, event: MessageEvent, source: SessionSource, running_agent: Any, _quick_key: str
@@ -1320,7 +1320,7 @@ class GatewayInboundMixin(
             grace = self._hm_in_telegram_grace(event, source, _quick_key)
             preempt = not grace and self._human_busy_input(event) and self._human_preempts_autonomous_turn(event, state)
             if preempt or self._pending_event_audio_paths(event):
-                refusal = self._queue_busy_media(event, _quick_key, state if preempt else None)
+                refusal = self._queue_busy_followup(event, _quick_key, state if preempt else None)
                 if not grace and state and state.turn.agent is _AGENT_PENDING_SENTINEL and event._gateway_accepted:
                     return pending_setup_busy_notice(self, _quick_key, source)
                 return refusal
@@ -1341,11 +1341,9 @@ class GatewayInboundMixin(
             return pending_setup_busy_notice(self, _quick_key, source)
         if effective_busy_input_mode == "queue":
             logger.debug("PRIORITY queue follow-up for session %s", _quick_key)
-            self._queue_or_replace_pending_event(_quick_key, event)
-            return None
+            return self._queue_busy_followup(event, _quick_key)
         if effective_busy_input_mode == "steer":
-            self._hm_busy_steer(event, running_agent, _quick_key)
-            return None
+            return self._hm_busy_steer(event, running_agent, _quick_key)
         # Subagent protection: an interrupt cascades through ``_active_children`` and aborts
         # in-flight delegate_task work (/stop reached its handler above — still an escape hatch).
         # Compression protection: an interrupt would start a new turn on the pre-rotation parent
@@ -1358,8 +1356,7 @@ class GatewayInboundMixin(
             await self._hm_busy_interrupt(event, source, running_agent, _quick_key)
             return None
         logger.info("PRIORITY interrupt demoted to queue for session %s %s", _quick_key, _demote)
-        self._queue_or_replace_pending_event(_quick_key, event)
-        return None
+        return self._queue_busy_followup(event, _quick_key)
 
     def _hm_quick_commands(self) -> dict:
         """User-defined ``quick_commands`` mapping from config (empty dict when unset/malformed)."""
@@ -3011,6 +3008,8 @@ class GatewayInboundMixin(
                                           self._session_invalidation_epoch(key))
 
     def _voice_cancelled(self, event) -> bool:
+        if getattr(event, '_gateway_voice_cancelled', False):
+            return True
         fence = getattr(event, '_gateway_voice_fence', None)
         if fence is None:
             return False
@@ -3196,6 +3195,13 @@ class GatewayInboundMixin(
                 self.__dict__.setdefault("_admitted_voice_prefetches", {})[key] = event
         except Exception:
             logger.warning("Queued voice prefetch could not start; the turn will transcribe", exc_info=True)
+
+    def _cancel_admitted_voice(self, authority, admission_id) -> None:
+        for event in self.__dict__.get('_admitted_voice_prefetches', {}).values():
+            if getattr(event, '_voice_admission', None) == (id(authority), admission_id):
+                event._gateway_voice_cancelled = True
+                self._forget_admitted_voice(event)
+                return
 
     def _forget_admitted_voice(self, event) -> None:
         key = self._admitted_voice_key(event)

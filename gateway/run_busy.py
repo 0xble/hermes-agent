@@ -1144,7 +1144,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         media = self._is_preempting_media(event)
         if autonomous and ((media and effective_mode in ("queue", "steer")) or (
                 effective_mode == "queue" and self._human_media_waiting(session_key, adapter))):
-            refusal = self._queue_busy_media(event, session_key, _busy_state if media else None, ack=True)
+            refusal = self._queue_busy_followup(event, session_key, _busy_state if media else None, ack=True)
             if refusal:
                 await self._send_busy_reply(event, adapter, refusal)
             return True

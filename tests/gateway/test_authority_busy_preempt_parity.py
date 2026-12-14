@@ -1013,6 +1013,78 @@ async def test_cancelled_recording_does_not_end_machine_work(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['queue', 'steer'])
+async def test_priority_text_refused_after_voice_overflow(tmp_path, monkeypatch, mode):
+    from gateway.session_ingress import QUEUE_FULL_REPLY
+    runner, authority, source, agent, _, turn = await _setup(tmp_path, monkeypatch, mode)
+    turn.event.reply_expected = True
+    key = runner._session_key_for_source(source)
+    monkeypatch.setattr(agent, 'steer', lambda *args, **kwargs: False)
+    monkeypatch.setattr(runner, '_prefetch_queued_voice_transcript', lambda *args: None)
+    monkeypatch.setattr(runner, '_BUSY_QUEUE_MAX_PENDING', 2)
+    photo = MessageEvent(text='photo', source=source, message_type=MessageType.PHOTO,
+                         media_urls=['a.jpg'], media_types=['image/jpeg'])
+    voice = MessageEvent(text='', source=source, message_type=MessageType.VOICE,
+                         media_urls=['b.ogg'], media_types=['audio/ogg'])
+    try:
+        for event in (photo, voice):
+            assert runner._queue_or_replace_pending_event(key, event)
+        text = MessageEvent(text='after voice', source=source, reply_expected=True)
+        assert await runner._hm_handle_running_session_message(text, source, key) == QUEUE_FULL_REPLY
+        assert photo.text == 'photo' and runner._overflow_queue(key) == [voice]
+    finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('late', [False, True])
+async def test_cancel_during_voice_prefetch(tmp_path, monkeypatch, late):
+    from copy import copy
+    from gateway.session_contract import SessionActor, SessionRef
+    runner, authority, source, agent, sent, turn = await _setup(tmp_path, monkeypatch, 'steer')
+    _goal_turn(runner, source, turn, agent)
+    key = runner._session_key_for_source(source)
+    voice = tmp_path / 'note.ogg'
+    voice.write_bytes(b'OggS')
+    event = MessageEvent(text='', source=source, message_type=MessageType.VOICE, message_id='cancel',
+                         media_urls=[str(voice)], media_types=['audio/ogg'], reply_expected=True)
+    started, release = asyncio.Event(), asyncio.Event()
+    agent._executing_tools = True
+    tasks = []
+
+    async def transcribe(*args):
+        started.set()
+        await release.wait()
+        return 'speech', ['speech']
+
+    monkeypatch.setattr(runner, '_retain_background_task', lambda task: tasks.append(task) or task)
+    monkeypatch.setattr(runner, '_transcribe_pending_audio_event_once', transcribe)
+    monkeypatch.setattr(runner, '_should_echo_stt_transcripts', lambda: True)
+    delivery = asyncio.create_task(runner._hm_authority_admission(event, source, key, False))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        row, = _admitted(authority)
+        actor = SessionActor('human', 'default', frozenset({'session:submit', 'session:control'}), 'cli')
+        ref = SessionRef('default', next(iter(authority.sessions)))
+        await authority.cancel_queued(actor, ref, row['admission_id'])
+        await asyncio.wait_for(delivery, 5)
+        if late:
+            # The ordered worker read the queued row before cancellation settled on the loop.
+            authority._admitted(ref, copy(event), row)
+        agent._executing_tools = False
+        release.set()
+        await asyncio.gather(*tasks)
+        assert not agent.interrupts
+        assert not sent
+    finally:
+        release.set()
+        agent._executing_tools = False
+        delivery.cancel()
+        await asyncio.gather(delivery, *tasks, return_exceptions=True)
+        authority.db.close()
+
+
+@pytest.mark.asyncio
 async def test_stop_before_native_admission_task_starts(tmp_path, monkeypatch):
     runner, authority, source, agent, sent, turn = await _setup(tmp_path, monkeypatch, 'steer')
     _goal_turn(runner, source, turn, agent)

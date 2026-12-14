@@ -543,6 +543,7 @@ class SessionAuthority:
             }, event_type='session.info')
         from gateway.session_bot_mailbox import wake_bot_receipts
         wake_bot_receipts(self, ref.session_id)
+        return pending
 
     def _schedule(self, ref):
         from gateway.session_retirement import restore_retired
@@ -795,27 +796,28 @@ class SessionAuthority:
     def _admitted(self, ref, event, row):
         if event is not None:
             event._gateway_accepted = True
-            # Every native entry point (including relay and /queue) crosses this committed
-            # boundary before scheduling, regardless of a racy busy snapshot or later row read.
-            # A first delivery always commits as queued; 'started' here is a replayed delivery
-            # whose turn already consumed the transcript, so prefetching again would re-echo it.
-            if row['status'] == 'queued':
-                if prefetch := getattr(self.runner, '_prefetch_admitted_voice', None):
-                    prefetch(event)
-                if committed := getattr(event, '_on_commit', None):
-                    committed()  # a queued slash command's ack follows its commit
-                if launch := getattr(event, '_preempt_on_admission', None):
-                    self._preempt_while_queued(row['admission_id'], launch)
+            if row['status'] == 'queued' and (committed := getattr(event, '_on_commit', None)):
+                committed()  # a queued slash command's ack follows its commit
             mark_producer_admission(self, event, row)
+        pending = ()
         try:
-            self._publish_pending(ref)
+            pending = self._publish_pending(ref)
         except sqlite3.OperationalError as exc:
             if not is_sqlite_lock_error(exc):
                 raise
-            # The row is committed and its drain still gets scheduled: only this viewer refresh of
-            # the queue is skipped, never the input itself (#6594).
+            # The drain still gets scheduled. Skip speculative work without a fresh snapshot (#6594).
             logging.getLogger(__name__).warning('Admitted input %s not published to viewers: %s',
                                                 row['admission_id'], exc)
+        # A worker may have read a queued receipt before cancellation or claim settled.
+        # Reuse the current queue snapshot rather than reviving a stale delivery.
+        if event is not None and row['status'] == 'queued' and any(
+            item['admission_id'] == row['admission_id'] and item['status'] == 'queued' for item in pending
+        ):
+            if prefetch := getattr(self.runner, '_prefetch_admitted_voice', None):
+                event._voice_admission = (id(self), row['admission_id'])
+                prefetch(event)
+            if launch := getattr(event, '_preempt_on_admission', None):
+                self._preempt_while_queued(row['admission_id'], launch)
         return self._receipt(row)
 
     def _schedule_admitted(self, ref, _receipt=None):
@@ -872,7 +874,9 @@ class SessionAuthority:
                     from gateway.session_envelope import restore_native
                     for row in native:
                         if row['status'] == 'queued':
-                            prefetch(await asyncio.to_thread(restore_native, row['payload'], self.runner))
+                            event = await asyncio.to_thread(restore_native, row['payload'], self.runner)
+                            event._voice_admission = (id(self), row['admission_id'])
+                            prefetch(event)
                 self._schedule(SessionRef(self.profile_id, sid))
                 results[sid] = 'ready'
             except RuntimeStoreError as exc:
@@ -1039,6 +1043,8 @@ class SessionAuthority:
         # the admission (native delivery, API/webhook/hosted waiters, ACP and viewer streams)
         # settles here, or a cancelled row that never reaches _drain blocks them forever.
         self.queued_preemptions.discard(admission_id)
+        if cancel := getattr(self.runner, '_cancel_admitted_voice', None):
+            cancel(self, admission_id)
         live = self.sessions[ref.session_id]
         with live.event_stream.lock:
             self._publish_pending(ref)
