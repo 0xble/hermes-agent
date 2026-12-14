@@ -335,10 +335,9 @@ async def run_task(connection, params):
     import psutil
     from hermes_cli.process_identity import worker_birth
     context = json.loads(policy.kanban_json)
-    committed = None if saved is None else await tracked_write(authority, lambda: store.admissions.find(
-        principal_id=connection.actor.subject, session_id=ref.session_id, request_id=request_id))
 
-    def admit_claim():
+    def admit_claim() -> bool:
+        """Return whether the claim has closed and only an exact replay is permitted."""
         # The Kanban DB is the cross-profile dispatch bus (busy_timeout up to 120 s): the claim
         # check and its marker share one write transaction, off the owner loop.
         with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
@@ -348,10 +347,11 @@ async def run_task(connection, params):
                                   (params['task_id'], params['run_id'])).fetchone()
             if marker and json.loads(marker[0])['session_id'] != ref.session_id:
                 raise AuthorityRefusal('stale_kanban_claim')
-            if not marker or committed is None:
-                task = kb.get_task(conn, params['task_id'])
-                if not (task and task.status == 'running' and task.current_run_id == params['run_id'] and task.claim_lock == params['claim_lock']):
-                    raise AuthorityRefusal('stale_kanban_claim')
+            task = kb.get_task(conn, params['task_id'])
+            if not (task and task.status == 'running' and task.current_run_id == params['run_id'] and task.claim_lock == params['claim_lock']):
+                if marker:
+                    return True
+                raise AuthorityRefusal('stale_kanban_claim')
             if not marker:
                 kb._append_event(conn, params['task_id'], 'owner_admitted',
                     {'db': owner_db, 'session_id': ref.session_id,
@@ -360,7 +360,16 @@ async def run_task(connection, params):
             # The run row exists from claim time, before any session does; the admitted
             # session is the one the worker executes under, so the run names it from here.
             bind_run_worker_session(conn, params['run_id'], ref.session_id)
-    await tracked_write(authority, admit_claim)
+            return False
+    replay_only = await tracked_write(authority, admit_claim)
+    # Look up the submission after the board check. A concurrent retry may have completed
+    # the card while we waited for the writer. Never hold the board lock across stores.
+    committed = None
+    if saved is not None or replay_only:
+        committed = await tracked_write(authority, lambda: store.admissions.find(
+            principal_id=connection.actor.subject, session_id=ref.session_id, request_id=request_id))
+    if replay_only and committed is None:
+        raise AuthorityRefusal('stale_kanban_claim')
     await connection.resume(ref, {})
     # Finite like the `chat -q` worker it replaced: nobody can answer an approval or clarify in a
     # card (approvals.single_query_mode applies). Never unattended: that is `-z`'s auto-approval.

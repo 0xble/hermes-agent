@@ -214,6 +214,48 @@ def test_closed_card_with_owner_marker_but_no_admission_cannot_start(kanban_owne
     asyncio.run(scenario())
 
 
+def test_kanban_duplicate_sees_submission_committed_before_board_check(kanban_owner, monkeypatch):
+    import threading
+    from unittest.mock import AsyncMock
+    from gateway.session_kanban import run_task
+    from hermes_cli import kanban_db as kb, kanban_db_connect as boards
+
+    owner = kanban_owner(_CONFIG)
+    held, release = threading.Event(), threading.Event()
+    connect = boards.connect_closing
+
+    def delayed(*args, **kwargs):
+        held.set()
+        assert release.wait(timeout=15)
+        return connect(*args, **kwargs)
+
+    async def scenario():
+        duplicate = None
+        try:
+            with monkeypatch.context() as interrupted:
+                interrupted.setattr(owner.connection, 'resume', AsyncMock(side_effect=ConnectionError))
+                with pytest.raises(ConnectionError):
+                    await run_task(owner.connection, owner.params)
+            with monkeypatch.context() as waiting:
+                waiting.setattr(boards, 'connect_closing', delayed)
+                duplicate = asyncio.create_task(run_task(owner.connection, owner.params))
+                assert await asyncio.to_thread(held.wait, 10)
+            winner = await run_task(owner.connection, owner.params)
+            with connect(board='owned') as conn:
+                assert kb.complete_task(conn, owner.params['task_id'], expected_run_id=owner.params['run_id'],
+                                        result='Completed before duplicate claim check', fire_lifecycle_hook=False)
+            release.set()
+            assert await duplicate == winner
+            assert len(owner.authority.persistence.admissions.list(session_id=winner['session_id'])) == 1
+        finally:
+            release.set()
+            if duplicate is not None:
+                await asyncio.gather(duplicate, return_exceptions=True)
+            await owner.close()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('mode', ['deny', 'approve'])
 def test_durable_kanban_admission_preserves_headless_policy_in_worker(kanban_owner, mode):
     from gateway.session_authority import admission_row
