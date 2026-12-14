@@ -2167,7 +2167,13 @@ class GatewayInboundMixin(
                     return await self._hm_admit_to_fifo(authority, event, source, _quick_key, busy)
                 finally:
                     settle_busy_arrival(event)  # never admitted, refused or dropped: its fate is known
-                    self._forget_admitted_voice(event)
+                    prefetch = getattr(event, "_gateway_pending_stt_prefetch", None)
+                    if prefetch is not None and not prefetch.done():
+                        # A cancel can settle after this caller stops waiting (row already
+                        # terminal, or detached): keep the entry its fence finds until the echo.
+                        prefetch.add_done_callback(lambda _task: self._forget_admitted_voice(event))
+                    else:
+                        self._forget_admitted_voice(event)
         if (authority is None and not is_internal and not event.get_command()
                 and getattr(self, 'session_authority', None) is not None):
             # Scoped to a home this process does not serve: never fall back to the launch ledger.
