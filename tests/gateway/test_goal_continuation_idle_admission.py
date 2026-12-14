@@ -194,9 +194,16 @@ async def test_handed_off_continuation_executes_as_a_goal_turn(parked, monkeypat
     adapter_calls.assert_not_called()
 
 
+def _remove_and_continue(manager):
+    from hermes_cli.goal_command import dispatch_goal_command
+    result = dispatch_goal_command(manager, 'remove subgoal 1', authorize_gate=lambda: None)
+    assert result.prompt
+    return result.prompt
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", ["capacity", "lease"])
-@pytest.mark.parametrize('control', ['none', 'wait', 'resume', 'remove', 'add', 'edited_before_dispatch'])
+@pytest.mark.parametrize('control', ['none', 'wait', 'dispatched', 'resume', 'remove', 'add', 'subgoal_only', 'edited_before_dispatch'])
 async def test_unexecuted_wake_reclaims_same_row_after_refusal(parked, monkeypatch, boundary, control):
     from types import SimpleNamespace
     from gateway import session_automation_retry as retry
@@ -209,7 +216,7 @@ async def test_unexecuted_wake_reclaims_same_row_after_refusal(parked, monkeypat
     if control == 'edited_before_dispatch':
         prior = goals.GoalManager(sid)
         prior.add_subgoal('temporary criterion')
-        prior.remove_subgoal(1)
+        _remove_and_continue(prior)
     await runner._goal_wakeup_fire_one(sid)
     live = authority.sessions[sid]
     row, _ = await authority._claim_next(ref, live)
@@ -227,27 +234,41 @@ async def test_unexecuted_wake_reclaims_same_row_after_refusal(parked, monkeypat
         runner._running_agents.pop(busy)
     from hermes_cli.session_controls import refresh_goal_continuation
     current = goals.GoalManager(sid)
-    if control == 'wait':
-        current.wait_for_seconds(60, 'new barrier')
+    if control in ('wait', 'dispatched'):
+        # A PID exit, unlike a timer, can dispatch during the old row's backoff.
+        monkeypatch.setattr(goals, '_pid_alive', lambda pid: True)
+        current.wait_on(123, 'new barrier')
+        if control == 'dispatched':
+            monkeypatch.setattr(goals, '_pid_alive', lambda pid: False)
+            await runner._goal_wakeup_fire_one(sid)
+            dispatched = goals.load_goal(sid)
+            assert dispatched is not None and not dispatched.waiting_since
     elif control == 'resume':
         current.pause()
         current.resume()
-    elif control in ('add', 'remove'):
+    elif control in ('add', 'remove', 'subgoal_only'):
         current.add_subgoal('new criterion')
         if control == 'remove':
-            current.remove_subgoal(1)
+            _remove_and_continue(current)
+        elif control == 'subgoal_only':
+            runner._apply_subgoal_command(current, 'remove 1')
+            assert current.state is not None and not current.state.subgoals
     executed = []
 
     async def prepare(event, *args, **kwargs):
         if refresh_goal_continuation(event, sid) is not None:
-            executed.append(event.text)
+            executed.append(event.metadata['goal_continuation_created_at'])
 
     runner._handle_message_with_agent.reset_mock(side_effect=True)
     runner._handle_message_with_agent.side_effect = prepare
     monkeypatch.setattr(runner, '_defer_post_turn_hooks', lambda **kw: asyncio.sleep(0))
     clock.now = retry.retry_state(authority.db, row['admission_id'])['due_at']
     await authority._drain(ref)
-    assert len(executed) == int(control in ('none', 'add', 'edited_before_dispatch'))
+    if control == 'dispatched':
+        assert current.state is not None and executed == [current.state.waiting_since]
+        assert [item['status'] for item in rows()] == ['terminal', 'terminal']
+        return
+    assert len(executed) == int(control in ('none', 'add', 'subgoal_only', 'edited_before_dispatch'))
     settled, = rows()
     assert settled['status'] == 'terminal' and settled['admission_id'] == row['admission_id']
 
@@ -267,7 +288,7 @@ async def test_control_supersedes_delayed_judgment(parked, monkeypatch, refuse, 
         current = goals.GoalManager(sid)
         if control == 'remove':
             current.add_subgoal('superseded criterion')
-            resumed.append(current.remove_subgoal(1))
+            resumed.append(_remove_and_continue(current))
         else:
             current.pause()
             resumed.append(current.resume())
@@ -280,7 +301,7 @@ async def test_control_supersedes_delayed_judgment(parked, monkeypatch, refuse, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('control', ['wait', 'resume', 'evaluation', 'remove'])
+@pytest.mark.parametrize('control', ['wait', 'dispatched', 'resume', 'evaluation', 'remove'])
 @pytest.mark.parametrize('budget', [0, 1])
 async def test_late_failure_cannot_overwrite_new_owner(parked, control, budget):
     runner, _, _, source, sid, _, manager, _, _ = parked
@@ -288,14 +309,20 @@ async def test_late_failure_cannot_overwrite_new_owner(parked, control, budget):
     event = runner._synthetic_prompt_event(source, 'continue', reply_expected=False,
         goal_continuation=True, goal_session_id=sid, goal_state=manager.state)
     event.metadata['gateway_internal_retry_count'] = budget
-    if control == 'wait':
+    if control in ('wait', 'dispatched'):
         manager.wait_for_seconds(60, 'new barrier')
+        if control == 'dispatched':
+            manager.state.waiting_until = 1
+            manager._save()
+            await runner._goal_wakeup_fire_one(sid)
+            dispatched = goals.load_goal(sid)
+            assert dispatched is not None and not dispatched.waiting_since
     elif control == 'resume':
         manager.pause()
         manager.resume()
     elif control == 'remove':
         manager.add_subgoal('superseded criterion')
-        manager.remove_subgoal(1)
+        _remove_and_continue(manager)
     else:
         manager.state.last_turn_at = event.metadata['goal_continuation_created_at'] + 1
         manager._save()
@@ -325,13 +352,19 @@ async def test_replacement_does_not_inherit_retry_budget(parked, actor):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('terminal_goal', [True, False])
-async def test_chain_refusal_never_replays_opener(parked, terminal_goal):
+async def test_chain_refusal_never_replays_opener(parked, terminal_goal, monkeypatch):
+    from unittest.mock import AsyncMock
+    from gateway.turn_context import TurnContext
+    from gateway.session_contract import SessionRef
+    from gateway.session_results import finish_result
     from gateway.platforms.base import MessageEvent
     from gateway.session_automation_retry import held_runtime_refusal
     from gateway.session_results import execution_result
 
-    runner, _, _, source, sid, _, manager, _, _ = parked
-    manager.stop_waiting()
+    runner, adapter, authority, source, sid, key, manager, rows, _ = parked
+    await runner._goal_wakeup_fire_one(sid)
+    ref = SessionRef(authority.profile_id, sid)
+    row, _ = await authority._claim_next(ref, authority.sessions[sid])
     wake = runner._synthetic_prompt_event(source, 'continue', reply_expected=False,
         goal_continuation=True, goal_session_id=sid, goal_state=manager.state)
     human = MessageEvent(text='follow up', source=source)
@@ -341,10 +374,16 @@ async def test_chain_refusal_never_replays_opener(parked, terminal_goal):
     captured: dict = dict(result=raw, automation_claim=not terminal_goal)
     token = execution_result.set(captured)
     try:
-        identity = runner._post_turn_goal_identity(tail, queued=True)
-        merged = dict(raw, queued_terminal_goal_identity=identity)
+        ctx = TurnContext(source=source, session_key=key, session_id=sid, run_generation=1, history=[])
+        monkeypatch.setattr(runner, '_run_agent', AsyncMock(return_value=raw))
+        merged = await runner._run_agent_queued_followup(
+            ctx, adapter, tail.text, tail, '', {'interrupted': True, 'messages': []}, None)
+        identity = merged['queued_terminal_goal_identity']
         assert not held_runtime_refusal(head, merged)
         assert not captured.get('terminal_result', raw).get('pre_execution_runtime_refusal')
+        finish_result(authority.db, epoch=authority.epoch, row=row, response=None, outcome='completed',
+                      result={'result': captured['terminal_result'], 'usage': {}})
+        assert rows()[0]['status'] == 'terminal'
         head._post_turn_goal_identity = identity
         await runner._run_post_turn_hooks(agent_result=merged, source=source, is_internal=False, event=head)
     finally:
@@ -376,7 +415,7 @@ async def test_failure_settles_only_terminal_wake(parked, terminal_goal):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case, budget", [
     ("refused", 1), ("failed", 0), ("policy", 0), ("terminal", 0),
-    ("restart", 0), ("restart", 1), ("executed", 0), ("not_requeued", 0),
+    ("chain_shutdown", 0), ("restart", 0), ("restart", 1), ("executed", 0), ("not_requeued", 0),
 ])
 async def test_recovered_failure_has_one_durable_retry_owner(parked, monkeypatch, case, budget):
     from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART
@@ -399,7 +438,7 @@ async def test_recovered_failure_has_one_durable_retry_owner(parked, monkeypatch
     async def turn(event, *args, **kwargs):
         ran.append(event)
         result = {"failed": True, "completed": False, "failure_retryable": True, "api_calls": int(not refused)}
-        if case in ("restart", "executed", "not_requeued"):
+        if case in ("chain_shutdown", "restart", "executed", "not_requeued"):
             runner._draining = case != "not_requeued"
             result = {"interrupted": True, "api_calls": int(case == "executed"),
                       "interrupt_message": _INTERRUPT_REASON_GATEWAY_RESTART, "interrupt_source": "gateway_shutdown"}
@@ -410,6 +449,11 @@ async def test_recovered_failure_has_one_durable_retry_owner(parked, monkeypatch
         captured = execution_result.get()
         assert captured is not None
         captured["result"] = result
+        if case == "chain_shutdown":
+            result = dict(result, queued_terminal_goal_identity=runner._post_turn_goal_identity(tail, queued=True),
+                          queued_terminal_source=source)
+            assert not held_runtime_refusal(event, result)
+            event._post_turn_goal_identity = result['queued_terminal_goal_identity']
         if refused:
             result["pre_execution_runtime_refusal"] = True
             if held_runtime_refusal(event, result):
@@ -421,7 +465,14 @@ async def test_recovered_failure_has_one_durable_retry_owner(parked, monkeypatch
     monkeypatch.setattr(runner, "_handle_message_with_agent", turn)
     monkeypatch.setattr(runner, "_run_post_turn_hooks", observe)
     monkeypatch.setattr(authority, "_schedule", type(authority)._schedule.__get__(authority))
-    await runner._goal_wakeup_fire_one(sid)
+    if case == "chain_shutdown":
+        from gateway.platforms.base import MessageEvent
+        manager.stop_waiting()
+        tail = runner._synthetic_prompt_event(source, 'continue', reply_expected=False,
+            goal_continuation=True, goal_session_id=sid, goal_state=manager.state)
+        await adapter.handle_message(MessageEvent(text='opener', source=source, message_id='opener'))
+    else:
+        await runner._goal_wakeup_fire_one(sid)
     if refused:
         # A refused claim delivers nothing. Run the deferred fallback without its cosmetic timeout.
         await async_wait_until(lambda: bool(ran) and hasattr(ran[0], "_post_turn_bookkeeping_fallback"),

@@ -31,13 +31,13 @@ def held_runtime_refusal(event, result):
     from gateway.platforms.event import is_goal_continuation_event
     from gateway.session_results import execution_result
     captured = execution_result.get()
-    if (isinstance(result, dict) and result.get('pre_execution_runtime_refusal')
-            and 'queued_terminal_goal_identity' in result):
-        # The opener ran. The executor captured the raw tail before the chain attached
-        # its identity, so replace that capture too. Only the tail may recover its failure.
-        if captured is not None:
-            terminal = dict(result)
-            terminal.pop('pre_execution_runtime_refusal')
+    if isinstance(result, dict) and 'queued_terminal_goal_identity' in result:
+        # The opener ran. Never replay it for a refused or interrupted tail. Only the
+        # executor capture is serializable: display routing holds live source/receipt objects.
+        if captured is not None and isinstance(captured.get('result'), dict) and (
+                result.get('pre_execution_runtime_refusal') or result.get('interrupted')):
+            terminal = dict(captured['result'], queued_followup=True)
+            terminal.pop('pre_execution_runtime_refusal', None)
             captured['terminal_result'] = terminal
         return False
     # Native goal wakes retain non-internal display semantics. Trust the FIFO, not inbound text.

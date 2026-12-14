@@ -63,7 +63,7 @@ def _remove(mgr, arg, render):
     except ValueError:
         return GoalCommandResult("/goal remove: <N> must be an integer.", error=True)
     try:
-        removed = mgr.remove_subgoal(index) if kind == "subgoal" else mgr.remove_contract_item(kind, index)
+        removed = mgr.remove_subgoal(index, reissue=True) if kind == "subgoal" else mgr.remove_contract_item(kind, index)
     except (RuntimeError, ValueError, IndexError) as exc:
         return GoalCommandResult(f"/goal remove {kind}: {exc}", error=True)
     return GoalCommandResult(

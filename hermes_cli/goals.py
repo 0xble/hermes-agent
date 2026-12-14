@@ -1082,7 +1082,7 @@ class GoalState:
     waiting_retry_count: int = 0
     # A late retry spool can arrive after the immutable wake has already been admitted.
     spent_retry_wake_at: float = 0.0
-    last_wake_control_at: float = 0.0  # Resume and removal issue fresh wakes without an evaluation.
+    last_wake_control_at: float = 0.0  # Controls that supersede a wake without evaluating a turn.
     # Spool ids already handed to the watcher (capped): fences a spool whose unlink failed.
     handed_off_wakes: list[str] = field(default_factory=list)
     contract: GoalContract = field(default_factory=GoalContract)
@@ -3036,7 +3036,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
             if state.waiting_on_session is not None:
                 state.waiting_on_session_live_at_park = _session_waiting(state.waiting_on_session)
             state.waiting_reason = (reason or "").strip() or None
-            state.waiting_since = time.time()
+            state.waiting_since = state.last_wake_control_at = time.time()
             # A live barrier's first recheck is derived from waiting_since below rather than
             # persisted here.  The three goal surfaces can park the same state in separate
             # calls, so storing a wall-clock value at park time makes their state snapshots
