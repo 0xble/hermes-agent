@@ -3313,8 +3313,8 @@ class GatewayRunner(
         return state is not None and state.turn.agent is not None
 
     def _running_agent_items(self) -> list[tuple]:
-        """(session_key, agent) pairs for sessions with a running turn (incl. pending sentinels)."""
-        return [(key, state.turn.agent) for key, state in self._sessions_map().items()
+        """(session_key, agent) pairs for running turns (incl. pending sentinels), from a map snapshot: callers count while sessions are created (#8065)."""
+        return [(key, state.turn.agent) for key, state in list(self._sessions_map().items())
                 if state.turn.agent is not None]
     # Loop-liveness / watchdog handles; class-level defaults so partially constructed test runners work.
     # Class-level defaults so partial construction in tests doesn't blow up on access; the real values are
