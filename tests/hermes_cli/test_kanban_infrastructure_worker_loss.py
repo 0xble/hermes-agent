@@ -152,6 +152,49 @@ def test_one_card_lost_to_ambiguous_eof_is_charged(board):
     assert not json.loads(run["metadata"]).get("infrastructure")
 
 
+@pytest.mark.parametrize("fault", ["storage", "expired", "prose", "refusal", "wrong_claim", "wrong_pid"])
+def test_terminal_storage_loss_parks_only_the_bound_attempt(board, monkeypatch, fault):
+    import os
+    from types import SimpleNamespace
+    from agent.runtime_session_store import WorkerPersistenceError
+    from gateway import session_kanban as worker
+
+    tid = "t_persist"
+    run = board.running(tid, admission=("terminal", "failed"), claim_expires_in=-60 if fault == "expired" else 900)
+    claim = board.state(tid)["claim_lock"]
+    context = dict(task_id=tid, run_id=run, claim_lock=claim, db=board.conn.execute(
+        "PRAGMA database_list").fetchone()[2])
+    binding = dict(pid=os.getpid(), claim_lock=claim)
+    board.event(tid, run, "worker_bound", binding, 1)
+    board.conn.commit()
+
+    def fail(*args):
+        if fault == "prose":
+            raise RuntimeError("storage_unavailable")
+        raise WorkerPersistenceError("permission_denied" if fault == "refusal" else "storage_unavailable")
+
+    monkeypatch.setattr(worker, "_run_task_turns", fail)
+    with pytest.raises(RuntimeError, match="storage_unavailable|permission_denied"):
+        worker._run_worker_turns(SimpleNamespace(), {"policy": {"kanban_json": json.dumps(context)}}, [])
+    if fault in ("wrong_claim", "wrong_pid"):
+        replacement = dict(binding, claim_lock="other") if fault == "wrong_claim" else dict(binding, pid=os.getpid() + 1)
+        board.event(tid, run, "worker_bound", replacement, 2)
+    if fault != "expired":  # the owner loss note is best effort
+        board.event(tid, run, "worker_lost", dict(binding, reason="managed_worker_exception", bound=True), 3)
+    board.conn.commit()
+    board.tick()
+    row = board.state(tid)
+    meta = json.loads(board.run(run)["metadata"] or "{}")
+    if fault in ("storage", "expired"):
+        assert (row["status"], row["consecutive_failures"]) == ("blocked", 0)
+        assert meta["infrastructure"] and meta["terminal_storage_failure"]
+        assert _gave_up(board, tid) is None
+        board.tick()
+        assert board.state(tid)["status"] == "blocked"
+    else:
+        assert row["consecutive_failures"] == 1 and not meta.get("infrastructure")
+
+
 def test_card_side_worker_exception_is_not_mistaken_for_a_channel_loss(board):
     """The worker's broad exception frame is deliberately not infrastructure."""
     run_id = board.running("t_card_exception", claim_expires_in=900, heartbeat_age=30,

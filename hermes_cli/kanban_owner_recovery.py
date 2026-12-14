@@ -394,6 +394,9 @@ def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False) -> bool:
     the shape that used to be unreclaimable forever, because ``bound_interpreter_gone`` was the
     only override and it needs the ``worker_bound`` event that run never wrote.
     """
+    # Only the crash sweep parks a failed save for reconciliation, even on an expired lease.
+    if not crash_sweep and terminal_storage_failure(conn, task_id):
+        return True
     if not owner_reclaim_paused(conn, task_id):
         return False
     if crash_sweep and bound_interpreter_gone(conn, task_id):
@@ -411,7 +414,23 @@ def owner_reclaim_blocked_after_kill(conn, task_id, *, signalled: bool) -> bool:
     keeps the claim. Without a local signal (a foreign-host claim) the bound interpreter's pid
     means nothing here, so a "dead" reading is no proof and the plain gate applies.
     """
+    if signalled and terminal_storage_failure(conn, task_id):
+        return True  # a result landed between the first check and termination
     return owner_reclaim_blocked(conn, task_id, crash_sweep=signalled)
+
+
+def terminal_storage_failure(conn, task_id):
+    """Only the bound turn's typed failure, never a cleanup error, log tail or missing reply."""
+    result = _latest_run_event(conn, task_id, 'worker_result')
+    if (result.get('terminal_storage_failure') is not True
+            or type(result.get('exit_code')) is not int or result['exit_code'] != 1):
+        return False
+    bound = _latest_run_event(conn, task_id, 'worker_bound')
+    task = conn.execute('SELECT claim_lock FROM tasks WHERE id=?', (task_id,)).fetchone()
+    return (type(result.get('pid')) is int and result['pid'] > 0
+            and type(bound.get('pid')) is int and bound['pid'] == result['pid']
+            and task is not None and _host_local_lock(task['claim_lock'])
+            and bound.get('claim_lock') == result.get('claim_lock') == task['claim_lock'])
 
 
 def managed_run_exit_code(conn, task_id, worker_pid, claim_lock):

@@ -1259,7 +1259,8 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = _kb._host_prefix()
-        from hermes_cli.kanban_owner_recovery import apply_attempt_note, managed_run_exit_code, owner_reclaim_blocked
+        from hermes_cli.kanban_owner_recovery import (apply_attempt_note, managed_run_exit_code,
+                                                     owner_reclaim_blocked, terminal_storage_failure)
         for row in rows:
             lock = row["claim_lock"] or ""
             if not lock.startswith(host_prefix):
@@ -1281,8 +1282,17 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
             dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
             apply_attempt_note(conn, row["id"], pid, dead, exit_code=exit_code)
-            _mark_storage_transient(conn, row["id"], dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
+            # Losing persistence proves the host failed, not that the turn had no effects.
+            # Park atomically with release so no dispatcher can claim it in between.
+            if exit_code == 1 and terminal_storage_failure(conn, row["id"]):
+                dead.infrastructure = True
+                dead.error_text = "Worker storage unavailable. Reconcile possible tool effects before retrying."
+                dead.event_payload.update(infrastructure=True, terminal_storage_failure=True)
+                dead.event_payload["source_status"] = retry_status
+                retry_status = "blocked"
+            else:
+                _mark_storage_transient(conn, row["id"], dead)
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
@@ -1300,6 +1310,9 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 metadata=dict(dead.event_payload),
             )
             _kb._append_event(conn, row["id"], dead.event_kind, dead.event_payload, run_id=run_id)
+            if retry_status == "blocked":
+                _kb._append_event(conn, row["id"], "blocked", {
+                    "reason": dead.error_text, "source_status": dead.event_payload["source_status"]}, run_id=run_id)
             sweep.exited_hook_payloads.append({
                 "task_id": row["id"],
                 "assignee": row["assignee"],

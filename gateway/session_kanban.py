@@ -473,6 +473,7 @@ def _run_worker_turns(agent, frame, history, owner_stopped=lambda: False):
     from gateway.session_context import turn_origin_scope
     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
     code, last_output = 1, ''
+    storage_failure = False
     try:
         # Do not change proxy pacing until the operator opts in. Only a dispatcher admission is
         # the card's work; it supplies the origin for the whole run, including continuations.
@@ -495,10 +496,13 @@ def _run_worker_turns(agent, frame, history, owner_stopped=lambda: False):
                 _record_checkpoint(context, agent, result, code)
         return result
     except Exception as exc:
+        from agent.runtime_session_store import WorkerPersistenceError
+        # Capture the turn's exception before store.close() can mask a card failure.
+        storage_failure = type(exc) is WorkerPersistenceError and exc.args == ('storage_unavailable',)
         code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
         raise
     finally:
-        _record_worker_result(context, code, last_output)
+        _record_worker_result(context, code, last_output, storage_failure=storage_failure)
 
 
 def _record_checkpoint(context, agent, result, code):
@@ -538,7 +542,7 @@ def record_start_failure(frame, exc):
     _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc)), '')
 
 
-def _record_worker_result(context, code, last_output):
+def _record_worker_result(context, code, last_output, *, storage_failure=False):
     _TURNS_DONE.set()
     import os
     from hermes_cli.kanban_db_connect import connect_closing
@@ -549,7 +553,8 @@ def _record_worker_result(context, code, last_output):
             # result in the immutable attempt event stream instead.
             kb._append_event(conn, context['task_id'], 'worker_result',
                 {'pid': os.getpid(), 'claim_lock': context['claim_lock'], 'exit_code': code,
-                 'last_output': last_output}, run_id=context['run_id'])
+                 'last_output': last_output, **({'terminal_storage_failure': True} if storage_failure else {})},
+                run_id=context['run_id'])
 
 
 def record_worker_loss(policy, reason, *, pid=None, bound=False, restart=False, drain_stop=False):
