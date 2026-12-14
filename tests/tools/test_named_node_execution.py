@@ -481,13 +481,16 @@ def test_profiles_and_sessions_concurrently_keep_independent_state(peers):
                 own = {handle for owner, handle in handles if owner == profile}
                 listed = call("process", {"action": "list", "node": "macstudio"})
                 assert {row["session_id"] for row in listed["processes"]} == own
+                # Check survival from the owning profile, including after the other profile's cleanup.
+                assert all(not registry._lookup_session(handle).exited for handle in own)
                 foreign = next(handle for owner, handle in handles if owner != profile)
                 before = len(transports)
                 denied = call("process", {"action": "kill", "session_id": foreign})
-                assert "different profile" in denied["error"] and len(transports) == before
+                assert denied == pr._not_found(foreign)
+                assert registry._lookup_session(foreign) is None
+                assert len(transports) == before
                 assert registry.kill_all("raw-owner", source="process.kill") == 2
                 if i == 0:
-                    assert all(not registry._lookup_session(h).exited for owner, h in handles if owner != profile)
                     assert "macstudio" in call("read_file", {"path": str(roots["macstudio"] / "same.txt")}, session="session-0")["content"]
                 else:
                     refused = call("write_file", {"path": str(roots["macstudio"] / "same.txt"), "content": "cross-profile"}, session="session-0")
