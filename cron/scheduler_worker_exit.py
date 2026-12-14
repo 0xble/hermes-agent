@@ -99,12 +99,11 @@ def _terminal_timeout_step(
 
 def _terminal_execution_result(
     scheduler,
-    execution_id: str,
+    current: Optional[dict],
     returncode: int,
     *,
     wait_for_process_exit: bool,
 ) -> bool:
-    current = scheduler.get_execution(execution_id)
     if not current or current.get("status") not in scheduler.FIRER_FINISHED_STATES:
         return False
     if returncode is not None and returncode < 0 and wait_for_process_exit:
@@ -119,20 +118,23 @@ def _terminal_execution_result(
     return True
 
 
-def _recover_dead_worker(scheduler, execution_id: str, returncode: int, stderr_path: Optional[Path]) -> bool:
+def _recover_dead_worker(
+    scheduler, execution_id: str, current: Optional[dict], returncode: int, stderr_path: Optional[Path],
+) -> bool:
+    from cron.scheduler_adoption import raise_if_never_adopted
+    from cron.scheduler_diagnostics import external_worker_stderr_tail
     from cron.scheduler_worker_failure import external_worker_exited_reason
 
+    stderr_tail = external_worker_stderr_tail(stderr_path) if stderr_path is not None else ""
+    # A worker can outlive the acknowledgement deadline without ever owning the run.
+    # Check the pending handoff before dead-owner recovery changes the ledger.
+    raise_if_never_adopted(current, returncode, stderr_tail)
     reason = external_worker_exited_reason(returncode)
     if not scheduler.terminalize_dead_owner(execution_id, reason=reason):
         scheduler.recover_interrupted_executions()
         current = scheduler.get_execution(execution_id)
         if current and current.get("status") in scheduler.FIRER_FINISHED_STATES:
             return True
-    stderr_tail = ""
-    if stderr_path is not None:
-        from cron.scheduler_diagnostics import external_worker_stderr_tail
-
-        stderr_tail = external_worker_stderr_tail(stderr_path)
     raise RuntimeError(f"{reason}{stderr_tail}")
 
 
@@ -172,7 +174,8 @@ def wait_external_worker_body(
                 return True
             continue
 
-        if _terminal_execution_result(scheduler, execution_id, returncode, wait_for_process_exit=wait_for_process_exit):
+        current = scheduler.get_execution(execution_id)
+        if _terminal_execution_result(scheduler, current, returncode, wait_for_process_exit=wait_for_process_exit):
             return True
-        if _recover_dead_worker(scheduler, execution_id, returncode, stderr_path):
+        if _recover_dead_worker(scheduler, execution_id, current, returncode, stderr_path):
             return True
