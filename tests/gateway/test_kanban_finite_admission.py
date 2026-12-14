@@ -185,6 +185,35 @@ def test_kanban_retry_committed_during_policy_build_uses_saved_claim(kanban_owne
     asyncio.run(scenario())
 
 
+def test_closed_card_with_owner_marker_but_no_admission_cannot_start(kanban_owner, monkeypatch):
+    from unittest.mock import AsyncMock
+    from gateway.session_kanban import run_task
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+    from persistence.core.errors import AuthorityRefusal
+
+    owner = kanban_owner(_CONFIG)
+
+    async def scenario():
+        submit = AsyncMock(wraps=owner.authority.submit)
+        monkeypatch.setattr(owner.authority, 'submit', submit)
+        try:
+            with monkeypatch.context() as interrupted:
+                interrupted.setattr(owner.connection, 'resume', AsyncMock(side_effect=ConnectionError))
+                with pytest.raises(ConnectionError):
+                    await run_task(owner.connection, owner.params)
+            with closing(connect(board='owned')) as conn:
+                assert kb.complete_task(conn, owner.params['task_id'], expected_run_id=owner.params['run_id'],
+                                        result='Closed after marking, before submission', fire_lifecycle_hook=False)
+            with pytest.raises(AuthorityRefusal, match='stale_kanban_claim'):
+                await run_task(owner.connection, owner.params)
+            submit.assert_not_awaited()
+        finally:
+            await owner.close()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('mode', ['deny', 'approve'])
 def test_durable_kanban_admission_preserves_headless_policy_in_worker(kanban_owner, mode):
     from gateway.session_authority import admission_row
