@@ -208,6 +208,7 @@ def _ensure_durable_owner(data, *, hand_off_slot_wake=False):
         parked = (state.waiting_on_pid is not None or state.waiting_on_session is not None
                   or state.waiting_on_user_message or state.waiting_until)
         pending = None if parked else _pending_successor(conn, state, same)
+        lifecycle_change = True
         if not parked and pending is None:
             # Persist the poller's ownership of the wake before removing the spool.
             now = time.time()
@@ -220,7 +221,13 @@ def _ensure_durable_owner(data, *, hand_off_slot_wake=False):
             # dispatching. The successor never ran, so the floor would hold this owner for a
             # whole min_continuation_gap_seconds after the restart instead of resuming now.
             state.last_automatic_continuation_at = 0.0
-        elif not superseded and state.waiting_until and state.waiting_reason in {_SUPERSEDED_WAKE, _SLOT_WAKE}:
+        elif (not superseded and state.waiting_until and state.waiting_failed_wake_at
+              and state.waiting_failed_wake_at >= max(state.last_turn_at, state.last_wake_control_at)
+              and _retry_count(state, data)):
+            from hermes_cli.goals_revisions import pause_continuation_failure
+            pause_continuation_failure(state, "synthetic turn retry exhausted")
+        elif (not superseded and state.waiting_until and not state.waiting_explicit
+              and state.waiting_reason in {_SUPERSEDED_WAKE, _SLOT_WAKE, "Shutdown before continuation started"}):
             # Slot and overflow files may arrive in either order. Only merge into a recovery wait.
             state.waiting_retry_count = max(state.waiting_retry_count, _retry_count(state, data))
         elif pending and not superseded and _retry_count(state, data):
@@ -230,11 +237,15 @@ def _ensure_durable_owner(data, *, hand_off_slot_wake=False):
             if not stamp:
                 return False
             state.spent_retry_wake_at = stamp
+            lifecycle_change = False
         elif spool_id is None:
             return True  # an existing wait already owns the wake and there is nothing to fence
+        else:
+            lifecycle_change = False
         if spool_id is not None:
             state.handed_off_wakes = [*state.handed_off_wakes, spool_id][-_HANDED_OFF_WAKES_KEPT:]
-        state.mutation_id = uuid.uuid4().hex
+        if lifecycle_change:
+            state.mutation_id = uuid.uuid4().hex
         conn.execute("UPDATE state_meta SET value = ? WHERE key = ?", (state.to_json(), target_key))
         return True
 

@@ -18,6 +18,15 @@ CONTINUATION_RETRY_SECONDS = 60
 CONTINUATION_MAX_EMPTY = 3
 
 
+def pause_continuation_failure(state, reason: str) -> None:
+    state.clear_wait()
+    state.status = "paused"
+    state.paused_reason = reason
+    state.paused_by = "system"
+    state.consecutive_no_progress = 0
+    state.backoff_level = 0
+
+
 def _transfer_wake(state, retry_count: int, reason: str) -> None:
     """This turn never ran. Transfer ownership without charging a failure or pacing a new turn."""
     state.clear_wait(preserve_notice_key=True)
@@ -30,7 +39,7 @@ def _transfer_wake(state, retry_count: int, reason: str) -> None:
 def replace_instance(state) -> None:
     state.created_at = max(time.time(), float(state.created_at or 0.0) + 1e-6)
     state.waiting_retry_count = 0
-    state.spent_retry_wake_at = 0.0
+    state.spent_retry_wake_at = state.waiting_failed_wake_at = 0.0
     state.consecutive_continuation_failures = 0
 
 
@@ -402,13 +411,8 @@ class GoalRevisionsMixin:
             failures = state.consecutive_continuation_failures + 1
             if spent or failures >= max_empty:
                 state.consecutive_continuation_failures = failures
-                state.clear_wait()
-                state.status = "paused"
-                state.paused_reason = ("synthetic turn retry exhausted" if spent else
-                                       f"continuation turn produced no response {failures} times in a row")
-                state.paused_by = "system"
-                state.consecutive_no_progress = 0
-                state.backoff_level = 0
+                pause_continuation_failure(state, "synthetic turn retry exhausted" if spent else
+                                           f"continuation turn produced no response {failures} times in a row")
                 return "paused"
             state.consecutive_continuation_failures = failures
             state.clear_wait(preserve_notice_key=True)
@@ -422,6 +426,7 @@ class GoalRevisionsMixin:
             state.waiting_reason = "continuation turn produced no response"
             state.waiting_since = now
             state.waiting_retry_count = int(spend_retry)
+            state.waiting_failed_wake_at = turn_started_at or 0.0
             return "rearmed"
         return self._mutate_current(_apply)
 

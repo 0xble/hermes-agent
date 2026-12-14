@@ -1080,6 +1080,7 @@ class GoalState:
     waiting_explicit: bool = False
     # Failed-turn retries already spent by a shutdown-flushed wake handed to the idle watcher.
     waiting_retry_count: int = 0
+    waiting_failed_wake_at: float = 0.0  # Only a failed turn can exhaust a late retry spool.
     # A late retry spool can arrive after the immutable wake has already been admitted.
     spent_retry_wake_at: float = 0.0
     last_wake_control_at: float = 0.0  # Controls that supersede a wake without evaluating a turn.
@@ -1088,7 +1089,7 @@ class GoalState:
     contract: GoalContract = field(default_factory=GoalContract)
     # /goal gate add <cmd>: ALL must pass before the judge may declare done.
     gates: list[GoalGate] = field(default_factory=list)
-    # Every durable mutation gets a new token, including pause/resume with equal values.
+    # Every lifecycle mutation gets a new token, including pause/resume with equal values.
     mutation_id: str = ""
     # Contract edits and completion events are an audit trail. Recorded hard-limit breaches
     # remain binding under autonomy, even after a replacement.
@@ -1120,7 +1121,7 @@ class GoalState:
             "waiting_on_delegations", "waiting_seconds", "consecutive_no_progress", "backoff_level",
             "consecutive_continuation_failures", "waiting_retry_count")}
         floats = {k: float(data.get(k) or 0.0) for k in (
-            "created_at", "last_turn_at", "waiting_until", "waiting_since",
+            "created_at", "last_turn_at", "waiting_until", "waiting_since", "waiting_failed_wake_at",
             "last_automatic_continuation_at", "spent_retry_wake_at", "last_wake_control_at")}
         def opt_str(key: str) -> Optional[str]: return str(data[key]) if data.get(key) else None
         def opt_bool(key: str) -> Optional[bool]: return None if data.get(key) is None else bool(data[key])
@@ -1202,6 +1203,7 @@ class GoalState:
         self.waiting_since = 0.0
         self.waiting_explicit = False
         self.waiting_retry_count = 0
+        self.waiting_failed_wake_at = 0.0
         if not preserve_notice_key:
             self.last_wait_notice_key = None
             self.last_continuation_notice_key = None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import logging
 import time
 import uuid
@@ -64,9 +65,21 @@ def _read_goal(session_id: str, db: SessionDB) -> GoalState | None:
         raise GoalEvaluationPersistenceError from exc
 
 
+def _matches_evaluation(current: GoalState | None, expected: str) -> bool:
+    # A reconnect may record spool receipts while the judge runs. Keep the lifecycle
+    # token in the comparison so even a pause/resume back to equal values still wins.
+    if current is None:
+        return False
+    if current.to_json() == expected:
+        return True
+    original = type(current).from_json(expected)
+    return replace(current, handed_off_wakes=original.handed_off_wakes,
+                   spent_retry_wake_at=original.spent_retry_wake_at).to_json() == expected
+
+
 def assert_goal_snapshot(session_id: str, expected: str, db: SessionDB) -> None:
     current = _read_goal(session_id, db)
-    if current is None or current.to_json() != expected:
+    if not _matches_evaluation(current, expected):
         raise GoalEvaluationConflict
 
 
@@ -80,13 +93,19 @@ def _reload_if_readable(manager: GoalManager, db: SessionDB | None) -> None:
             logger.warning("Could not reload goal %s; retaining in-memory state", manager.session_id)
 
 
-def commit_goal_snapshot(session_id: str, expected: str, state: GoalState, db: SessionDB, *, precondition=None) -> None:
+def commit_goal_snapshot(session_id: str, expected: str, state: GoalState, db: SessionDB, *, precondition=None, evaluation=False) -> None:
     """Validate and commit in the SessionDB writer transaction, including unchanged results."""
     from hermes_cli.goals import GoalState, _meta_key
 
     def commit(cursor):
         row = cursor.execute("SELECT value FROM state_meta WHERE key = ?", (_meta_key(session_id),)).fetchone()
-        if not row or not row[0] or GoalState.from_json(row[0]).to_json() != expected:
+        current = GoalState.from_json(row[0]) if row and row[0] else None
+        if current is None:
+            raise GoalEvaluationConflict
+        if evaluation and _matches_evaluation(current, expected):
+            state.handed_off_wakes = current.handed_off_wakes
+            state.spent_retry_wake_at = current.spent_retry_wake_at
+        elif current.to_json() != expected:
             raise GoalEvaluationConflict
         if precondition is not None:
             precondition(cursor)
@@ -201,7 +220,7 @@ def evaluate_goal_snapshot(manager: GoalManager, last_response: str, **kwargs: A
         result = evaluator.state
 
         published = commit_and_publish_snapshot(
-            manager, result, lambda: commit_goal_snapshot(manager.session_id, expected, result, db),
+            manager, result, lambda: commit_goal_snapshot(manager.session_id, expected, result, db, evaluation=True),
             lambda: _read_goal(manager.session_id, db), preserve_reference=False,
         )
         if not published:

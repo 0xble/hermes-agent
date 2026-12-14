@@ -1035,7 +1035,7 @@ async def test_older_spool_does_not_duplicate_queued_successor(parked):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("late", [False, True, "terminal", "rearming"])
+@pytest.mark.parametrize("late", [False, True, "terminal", "rearming", "rearmed", "judging"])
 async def test_separate_retry_spool_preserves_budget_after_older_handoff(parked, late, monkeypatch):
     import time
     from gateway.run_pending_recovery import recover_pending_shutdown_flush
@@ -1056,7 +1056,34 @@ async def test_separate_retry_spool_preserves_budget_after_older_handoff(parked,
     assert flush_pending_to_file({key: older}) == 1
     recover_pending_shutdown_flush(runner, candidates=[])
     assert goals.load_goal(sid).waiting_since
-    if late in ("terminal", "rearming"):
+    if late == "judging":
+        from gateway.shutdown_goal_wakes import track_goal_settlement
+
+        def callback():
+            pass
+
+        release_registration = track_goal_settlement(callback, retry)
+        manager = goals.GoalManager(sid)
+        manager.stop_waiting()
+        def reconnect(*args, **kwargs):
+            assert flush_overflow_to_file({key: [retry]}) == 1
+            recover_pending_shutdown_flush(runner, candidates=[])
+            return ("continue", "still needs work", False, None, False)
+
+        try:
+            with patch("hermes_cli.goals.judge_goal", side_effect=reconnect), \
+                    patch("hermes_cli.goals._evidence_only_read_only_status", return_value=False):
+                await runner._post_turn_goal_continuation(
+                    session_entry=runner.session_store.lookup_by_session_key(key), source=source,
+                    final_response="partial progress")
+        finally:
+            release_registration()
+        state = goals.load_goal(sid)
+        assert state is not None
+        assert len(_rows()) + int(bool(state.waiting_since)) == 1
+        assert len(state.handed_off_wakes) == 2
+        return
+    if late in ("terminal", "rearming", "rearmed"):
         from gateway.session_results import execution_result
         from tests.waiting import async_wait_until
 
@@ -1080,6 +1107,8 @@ async def test_separate_retry_spool_preserves_budget_after_older_handoff(parked,
                 entered.set()
                 await release.wait()
             await hooks(**kwargs)
+            if late == "rearmed":
+                entered.set()
             done.set()
 
         if late == "rearming":
