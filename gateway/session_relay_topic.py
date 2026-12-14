@@ -266,7 +266,9 @@ async def dispatch(runner, source, content, plugin_home):
         async with _topic_lock(authority, key):
             entry = await runner.async_session_store.lookup_by_session_key(key)
             created = False
-            if entry is None:
+            if entry is None or await run_store_call(
+                runner.session_store._is_session_ended_in_db, entry.session_id, key,
+            ):
                 # Only the store operation that published the route owns it: a route a human opened
                 # meanwhile, joined in flight, or recovered from state.db is never this wake's to take back.
                 entry, created = await runner.async_session_store.open_route(source, touch_activity=False)

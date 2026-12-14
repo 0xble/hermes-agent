@@ -546,7 +546,8 @@ async def test_a_session_recovered_from_state_keeps_its_existing_route(topic_gat
 
 
 @pytest.mark.asyncio
-async def test_ended_topic_wakes_once_without_inheriting_permissions(topic_gateway):
+@pytest.mark.parametrize("cached", [False, True])
+async def test_ended_topic_wakes_once_without_inheriting_permissions(topic_gateway, cached):
     runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
     key = _topic_key(runner, source)
     old = await runner.async_session_store.get_or_create_session(source)
@@ -554,11 +555,13 @@ async def test_ended_topic_wakes_once_without_inheriting_permissions(topic_gatew
     db.append_message(old.session_id, "user", "previous QA turn")
     db.set_session_yolo(old.session_id, True)
     db.end_session(old.session_id, "session_reset")
-    with runner.session_store._lock:
-        runner.session_store._entries.pop(key)
+    if not cached:
+        with runner.session_store._lock:
+            runner.session_store._entries.pop(key)
     ended = db.get_session(old.session_id)
     assert ended["ended_at"] is not None and db.session_yolo_enabled(ended)
-    assert _session_count(authority) == 1 and runner.session_store.lookup_by_session_key(key) is None
+    assert _session_count(authority) == 1
+    assert runner.session_store.peek_session_id(key) == (old.session_id if cached else None)
 
     first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
     assert first.accepted and first.session_key == key and first.session_id != old.session_id
@@ -1061,6 +1064,46 @@ async def test_other_topic_save_during_refused_reclaim_preserves_admitted_note(t
     payload = _rows(authority, authority.logical_owner(entry.session_id))[0]["payload"]
     assert restore_native_source(payload, runner).thread_id == "7"
     assert reloaded.peek_session_id(entry.session_key) == entry.session_id
+
+
+@pytest.mark.asyncio
+async def test_human_joining_a_declined_wake_keeps_the_shared_route(topic_gateway, monkeypatch):
+    import threading
+
+    runner, _, authority, _, _, source, _, _ = topic_gateway
+    store = runner.session_store
+    key = _topic_key(runner, source)
+    ready, joined, resume = threading.Event(), threading.Event(), threading.Event()
+    create = store._get_or_create_session_impl
+
+    def hold_creation(*args, **kwargs):
+        result = create(*args, **kwargs)
+        event = store._inflight_sessions[key].event
+        wait = event.wait
+
+        def delay_joiner():
+            joined.set()
+            assert wait(5) and resume.wait(5)
+
+        monkeypatch.setattr(event, "wait", delay_joiner)
+        ready.set()
+        assert joined.wait(5)
+        return result
+
+    monkeypatch.setattr(store, "_get_or_create_session_impl", hold_creation)
+    wake = asyncio.create_task(asyncio.to_thread(store.open_route, source, touch_activity=False))
+    assert await asyncio.to_thread(ready.wait, 5)
+    human = asyncio.create_task(asyncio.to_thread(store.get_or_create_session, source))
+    try:
+        entry, owned = await wake
+        if owned:
+            await asyncio.to_thread(store.release_untouched_route, key, entry.session_id,
+                                    lambda: authority.db.discard_unused_session(entry.session_id))
+    finally:
+        resume.set()
+    current = await human
+    assert current.session_id == store.peek_session_id(key) == entry.session_id
+    assert authority.db.get_session(current.session_id) is not None
 
 
 @pytest.mark.asyncio

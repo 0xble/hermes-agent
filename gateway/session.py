@@ -922,6 +922,7 @@ class RouteRemovalUnconfirmed(RuntimeError):
 class _SessionFlight:
     def __init__(self) -> None:
         self.event = threading.Event()
+        self.activity_joined = False
         self.result: Optional[tuple[SessionEntry, bool]] = None  # (entry, created by the flight's owner)
         self.error: Optional[BaseException] = None
 
@@ -1155,15 +1156,15 @@ class SessionStore(
     def open_route(
         self, source: SessionSource, force_new: bool = False, touch_activity: bool = True,
     ) -> tuple[SessionEntry, bool]:
-        """:meth:`get_or_create_session` that also reports whether *this call* created the route.
+        """:meth:`get_or_create_session` that also reports exclusive creation ownership.
         Only the flight's owner that published a brand-new route (no recovered row, no reset
-        successor) answers True: a caller that found the route, recovered it from state.db, or
+        successor) without a human joining answers True. A caller that found the route, recovered it, or
         joined another caller's in-flight creation never owns it."""
         if detached_route_of(source):
             from gateway.session_detached import detached_entry
             return detached_entry(self, source), False
         session_key = self._generate_session_key(source)
-        slot, owner = self._route_flight(session_key)
+        slot, owner = self._route_flight(session_key, touch_activity=touch_activity)
         if not owner:
             if slot.error is not None:
                 raise slot.error
@@ -1176,14 +1177,20 @@ class SessionStore(
             slot.result = self._get_or_create_session_impl(
                 source, force_new=force_new, touch_activity=touch_activity,
             )
-            return slot.result
         except BaseException as exc:
             slot.error = exc
             raise
         finally:
             self._finish_flight(session_key, slot)
 
-    def _route_flight(self, key: str, *, removing: bool = False) -> tuple[_SessionFlight, bool]:
+        # The flight is closed to new joiners. A human already waiting owns the route too,
+        # even if the waiter has not resumed to update the activity timestamp yet.
+        entry, created = slot.result
+        return entry, created and not slot.activity_joined
+
+    def _route_flight(
+        self, key: str, *, removing: bool = False, touch_activity: bool = False,
+    ) -> tuple[_SessionFlight, bool]:
         """Openers can share an open, but removal must run alone, including during DB recovery."""
         lock = self._lazy("_inflight_lock", threading.Lock)
         flights = self._lazy("_inflight_sessions", dict)
@@ -1193,6 +1200,8 @@ class SessionStore(
                 if slot is None:
                     flights[key] = slot = _SessionFlight()
                     return slot, True
+                if touch_activity:
+                    slot.activity_joined = True
             slot.event.wait()
             # A removal publishes no result. Recheck the route after it finishes.
             if not removing and (slot.result is not None or slot.error is not None):
