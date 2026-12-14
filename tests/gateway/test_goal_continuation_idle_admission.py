@@ -203,7 +203,7 @@ def _remove_and_continue(manager):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", ["capacity", "lease"])
-@pytest.mark.parametrize('control', ['none', 'wait', 'dispatched', 'resume', 'remove', 'add', 'subgoal_only', 'edited_before_dispatch'])
+@pytest.mark.parametrize('control', ['none', 'wait', 'unwait', 'dispatched', 'resume', 'remove', 'add', 'subgoal_only', 'edited_before_dispatch'])
 async def test_unexecuted_wake_reclaims_same_row_after_refusal(parked, monkeypatch, boundary, control):
     from types import SimpleNamespace
     from gateway import session_automation_retry as retry
@@ -234,12 +234,16 @@ async def test_unexecuted_wake_reclaims_same_row_after_refusal(parked, monkeypat
         runner._running_agents.pop(busy)
     from hermes_cli.session_controls import refresh_goal_continuation
     current = goals.GoalManager(sid)
-    if control in ('wait', 'dispatched'):
+    if control in ('wait', 'unwait', 'dispatched'):
         # A PID exit, unlike a timer, can dispatch during the old row's backoff.
         monkeypatch.setattr(goals, '_pid_alive', lambda pid: True)
-        current.wait_on(123, 'new barrier')
-        if control == 'dispatched':
-            monkeypatch.setattr(goals, '_pid_alive', lambda pid: False)
+        from hermes_cli.goal_command import dispatch_goal_command
+        dispatch_goal_command(current, 'wait 123 new barrier', authorize_gate=lambda: None)
+        if control != 'wait':
+            if control == 'unwait':
+                dispatch_goal_command(current, 'unwait', authorize_gate=lambda: None)
+            else:
+                monkeypatch.setattr(goals, '_pid_alive', lambda pid: False)
             await runner._goal_wakeup_fire_one(sid)
             dispatched = goals.load_goal(sid)
             assert dispatched is not None and not dispatched.waiting_since
@@ -264,7 +268,7 @@ async def test_unexecuted_wake_reclaims_same_row_after_refusal(parked, monkeypat
     monkeypatch.setattr(runner, '_defer_post_turn_hooks', lambda **kw: asyncio.sleep(0))
     clock.now = retry.retry_state(authority.db, row['admission_id'])['due_at']
     await authority._drain(ref)
-    if control == 'dispatched':
+    if control in ('unwait', 'dispatched'):
         assert current.state is not None and executed == [current.state.waiting_since]
         assert [item['status'] for item in rows()] == ['terminal', 'terminal']
         return
@@ -415,7 +419,7 @@ async def test_failure_settles_only_terminal_wake(parked, terminal_goal):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case, budget", [
     ("refused", 1), ("failed", 0), ("policy", 0), ("terminal", 0),
-    ("chain_shutdown", 0), ("restart", 0), ("restart", 1), ("executed", 0), ("not_requeued", 0),
+    ("chain_shutdown", 0), ("chain_shutdown", 1), ("restart", 0), ("restart", 1), ("executed", 0), ("not_requeued", 0),
 ])
 async def test_recovered_failure_has_one_durable_retry_owner(parked, monkeypatch, case, budget):
     from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART
@@ -470,6 +474,7 @@ async def test_recovered_failure_has_one_durable_retry_owner(parked, monkeypatch
         manager.stop_waiting()
         tail = runner._synthetic_prompt_event(source, 'continue', reply_expected=False,
             goal_continuation=True, goal_session_id=sid, goal_state=manager.state)
+        tail.metadata['gateway_internal_retry_count'] = budget
         await adapter.handle_message(MessageEvent(text='opener', source=source, message_id='opener'))
     else:
         await runner._goal_wakeup_fire_one(sid)
@@ -497,7 +502,9 @@ async def test_recovered_failure_has_one_durable_retry_owner(parked, monkeypatch
     if expected == "queued":
         assert not state.waiting_since and not state.consecutive_continuation_failures
     else:
-        assert state.waiting_since and state.waiting_retry_count == int(case == "failed")
+        assert state.waiting_since and state.waiting_retry_count == (budget or int(case == "failed"))
+        if case == "chain_shutdown":
+            assert not state.consecutive_continuation_failures
 
 
 @pytest.mark.asyncio
@@ -610,6 +617,37 @@ async def test_local_chat_goal_wait_is_admitted_by_the_watcher(tmp_path, monkeyp
             if r["principal_id"].startswith("automation:")]
     assert len(rows) == 1, "the local chat's handed-off continuation never ran"
     assert goals.load_goal(ref.session_id).waiting_since == 0
+
+
+@pytest.mark.asyncio
+async def test_local_watcher_retry_interrupted_before_start(tmp_path, monkeypatch):
+    from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART
+    from gateway.session_automation import restore_local_automation
+    from tests.gateway.test_session_end_delegations import _local
+
+    runner, authority, ref, _ = await _local(tmp_path, monkeypatch)
+    monkeypatch.setattr(goals, '_get_session_db', lambda: authority.db)
+    sid = ref.session_id
+    manager = goals.GoalManager(sid)
+    manager.set('finish the local goal')
+    manager.stop_waiting()
+    assert _hand_off(manager, authority)
+    manager = goals.GoalManager(sid)
+    assert manager.state is not None
+    manager.state.waiting_retry_count = 1
+    manager.state.consecutive_continuation_failures = 1
+    manager._save()
+    await runner._goal_wakeup_fire_one(sid)
+    row, _ = await authority._claim_next(ref, authority.sessions[sid])
+    event = restore_local_automation(authority, ref, row)
+    assert event.metadata['gateway_internal_retry_count'] == 1
+    await runner._run_post_turn_hooks(
+        event=event, source=event.source, is_internal=True,
+        agent_result={'interrupted': True, 'api_calls': 0, 'interrupt_source': 'gateway_shutdown',
+                      'interrupt_message': _INTERRUPT_REASON_GATEWAY_RESTART})
+    state = goals.load_goal(sid)
+    assert state is not None and state.status == 'active' and state.waiting_since and state.waiting_retry_count == 1
+    assert state.consecutive_continuation_failures == 1
 
 
 def _hand_off(manager, authority):

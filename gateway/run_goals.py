@@ -65,6 +65,13 @@ def _human_preempted(result):
     return isinstance(result, dict) and result.get("interrupt_source") == "gateway_user_turn_preemption"
 
 
+def _unstarted_goal_retry(event, result):
+    from gateway.run_interrupt_cause import unstarted_shutdown
+    if event is not None and is_goal_continuation_event(event) and isinstance(result, dict) and unstarted_shutdown(result):
+        return (event.metadata or {}).get('gateway_internal_retry_count', 0)
+    return None
+
+
 def _executed_failure(result):
     return (isinstance(result, dict) and not result.get("interrupted")
             and bool(result.get("failed") or result.get("completed") is False))
@@ -1141,6 +1148,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             return mgr.rearm_after_empty_continuation(
                 expected_instance=instance, turn_started_at=turn_started_at,
                 spend_retry=_retryable_failure(agent_result),
+                unstarted_retry_count=_unstarted_goal_retry(event, agent_result),
             )
         return await self._run_in_executor_with_context(_rearm)
 
@@ -1211,6 +1219,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         exhausted_synthetic = (
             not successful and not preempted and not retry_scheduled and event is not None
             and (getattr(event, "internal", False) or is_goal_continuation_event(event))
+            and _unstarted_goal_retry(event, agent_result) is None
             and (non_retryable or (getattr(event, "metadata", None) or {}).get("gateway_internal_retry_count", 0) >= 1)
         )
         try:

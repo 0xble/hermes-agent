@@ -60,11 +60,9 @@ async def requeue_shutdown_unstarted(authority, ref, live, row):
         return False  # the common case: no restart, nothing to decide
     admission_id = row['admission_id']
     result = (authority.pending_results.get(admission_id) or {}).get('result') or {}
-    from gateway.run_interrupt_cause import is_owner_shutdown_interrupt
-    if not ('native_text_v1' in (row.get('payload') or {}) and result.get('interrupted')
-            and not result.get('queued_followup')
-            and type(result.get('api_calls')) is int and result['api_calls'] == 0
-            and is_owner_shutdown_interrupt(result)):
+    from gateway.run_interrupt_cause import unstarted_shutdown
+    if not ('native_text_v1' in (row.get('payload') or {}) and not result.get('queued_followup')
+            and unstarted_shutdown(result)):
         return False
     from gateway.session_ingress import deliver_settled, waiter_replies
     from gateway.session_queued_controls import publish_transfers

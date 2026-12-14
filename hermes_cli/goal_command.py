@@ -97,7 +97,7 @@ def _clear(mgr, arg, render):
 
 
 def _unwait(mgr, arg, render):
-    return GoalCommandResult("▶ Wait barrier cleared — goal loop resumes." if mgr.stop_waiting()
+    return GoalCommandResult("▶ Wait barrier cleared — goal loop resumes." if mgr.stop_waiting(resume=True)
                              else "No wait barrier set.")
 
 

@@ -3086,17 +3086,6 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         )
 
     @snapshot_control
-    def stop_waiting(self) -> bool:
-        """Clear any active wait barrier (pid / session / time). Returns True if one was cleared."""
-        def _apply(s):
-            if s is None or (s.waiting_on_pid is None and s.waiting_on_session is None
-                             and not s.waiting_on_user_message and not s.waiting_until):
-                return False
-            s.clear_wait()
-            return True
-        return self._mutate_current(_apply)
-
-    @snapshot_control
     def mark_automatic_continuation_dispatched(
         self, dispatched_at: Optional[float] = None, *,
         expected_instance: Optional[float] = None,

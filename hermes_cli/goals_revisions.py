@@ -18,6 +18,15 @@ CONTINUATION_RETRY_SECONDS = 60
 CONTINUATION_MAX_EMPTY = 3
 
 
+def _transfer_wake(state, retry_count: int, reason: str) -> None:
+    """This turn never ran. Transfer ownership without charging a failure or pacing a new turn."""
+    state.clear_wait(preserve_notice_key=True)
+    state.waiting_since = state.waiting_until = time.time()
+    state.waiting_retry_count = retry_count
+    state.waiting_reason = reason
+    state.last_automatic_continuation_at = 0.0
+
+
 def replace_instance(state) -> None:
     state.created_at = max(time.time(), float(state.created_at or 0.0) + 1e-6)
     state.waiting_retry_count = 0
@@ -352,10 +361,24 @@ class GoalRevisionsMixin:
             state.turns_used = 0
 
     @snapshot_control
+    def stop_waiting(self, *, resume: bool = False) -> bool:
+        """Release a barrier. A manual unwait transfers its wake instead of discarding it."""
+        def _apply(s):
+            if s is None or (s.waiting_on_pid is None and s.waiting_on_session is None
+                             and not s.waiting_on_user_message and not s.waiting_until):
+                return False
+            if resume and s.status == 'active':
+                _transfer_wake(s, s.waiting_retry_count, 'Wait barrier released')
+            else:
+                s.clear_wait()
+            return True
+        return self._mutate_current(_apply)
+
+    @snapshot_control
     def rearm_after_empty_continuation(
         self, *, expected_instance: Optional[float] = None, turn_started_at: Optional[float] = None,
         retry_seconds: int = CONTINUATION_RETRY_SECONDS, max_empty: int = CONTINUATION_MAX_EMPTY,
-        spend_retry: bool = False,
+        spend_retry: bool = False, unstarted_retry_count: Optional[int] = None,
     ) -> Optional[str]:
         """A continuation turn ended with no usable response, so no post-turn judge will queue the
         next one. Park the goal on a short timed wait so the idle watcher retries it once.
@@ -371,6 +394,9 @@ class GoalRevisionsMixin:
                 return None
             if turn_started_at is not None and max(state.last_turn_at, state.last_wake_control_at) > turn_started_at:
                 return None  # a newer turn was already judged; nothing is stranded
+            if unstarted_retry_count is not None:
+                _transfer_wake(state, unstarted_retry_count, 'Shutdown before continuation started')
+                return 'rearmed'
             failures = state.consecutive_continuation_failures + 1
             if failures >= max_empty:
                 state.consecutive_continuation_failures = failures
