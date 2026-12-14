@@ -1033,12 +1033,21 @@ def _fit_spare_history(history: list[dict], budget: int) -> list[dict]:
 def prepare_review_fallback(
     agent: Any, messages: list[dict], user_idx: int | None, active_system_prompt: str | None,
 ) -> None:
-    if not agent._fallback_activated or agent._turn_received_provider_response:
+    if not agent._fallback_activated:
         return
+    # A refusal or tool round on an earlier route counts as a response, but
+    # doesn't warm this spare. Fit once per route, not once per turn.
+    route = (agent._fallback_index, agent.provider, agent.model)
+    if getattr(agent, "_review_prepared_route", None) == route:
+        return
+    agent._review_input_token_budget = _review_input_token_budget(
+        {"max_input_tokens": agent._review_max_input_tokens}, agent,
+    )
     # A spare cannot reuse the parent's prefix. Let preflight enforce its context
     # window even before the first response, without enabling a failed compressor.
     agent._review_defer_compaction_before_first_response = False
     if user_idx is None or user_idx <= 0:
+        agent._review_prepared_route = route
         return
     history = messages[:user_idx]
     if getattr(agent, "_review_full_snapshot", False):
@@ -1054,6 +1063,7 @@ def prepare_review_fallback(
     )
     available = _context_derived_review_input_budget(agent) - fixed
     messages[:user_idx] = _fit_spare_history(history, available)
+    agent._review_prepared_route = route
 
 
 def _routed_reasoning_config(task_cfg: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -1209,6 +1219,8 @@ def build_cache_parity_fork(
     _detach_fork_compression(review_agent, full_snapshot=not _routed and write_origin == "background_review")
     # Compaction bounds a single request; this bounds the WHOLE review (checked in
     # conversation_loop via _review_input_budget_exhausted).
+    task_cfg = _background_review_task_config(task_cfg)
+    review_agent._review_max_input_tokens = task_cfg.get("max_input_tokens")
     review_agent._review_input_token_budget = _review_input_token_budget(task_cfg, review_agent)
     return review_agent, _rt, _routed
 
