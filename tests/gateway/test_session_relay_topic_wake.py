@@ -1344,6 +1344,16 @@ def _change_route(store, key, transition, departed):
         store.reset_session(key)
 
 
+async def _quiesce(authority):
+    """Until every session worker and runtime mutation the gateway started has finished, so a late
+    or duplicate turn would already be recorded."""
+    from gateway.session_runtime_workers import mutation_tasks
+
+    while pending := [live.task for live in authority.sessions.values() if live.task and not live.task.done()] \
+            + list(mutation_tasks(authority)):
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
 def _route_change_at_commit(monkeypatch, runner, authority, key, change, order):
     """Run *change* once, right after this note's admission is prepared: ``before`` the guarded
     write, or ``during`` it (started once the write holds the route's flight, so it must wait)."""
@@ -1436,7 +1446,9 @@ async def test_route_change_around_note_commit_never_loses_it(topic_gateway, mon
         return [row for row in _rows(authority, owner) if row["status"] == "terminal"
                 and row["outcome"] != "cancelled"]
     await async_wait_until(lambda: settled(), timeout=15, what="the note's settlement")
-    await asyncio.sleep(0.2)
+    await _quiesce(authority)
+    for session_id in {pin, owner}:
+        assert not list_session_admissions(db, session_id=session_id), session_id
     assert len(turns) == 1 and turns[0].internal
     ran = [row for row in _rows(authority, owner) if row["status"] != "queued"]
     assert [row["outcome"] for row in ran if row["outcome"] != "cancelled"] == ["completed"], ran
