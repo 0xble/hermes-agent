@@ -184,6 +184,31 @@ def test_live_unbound_launcher_is_not_progress_and_old_heartbeat_cannot_kill_it(
     assert not owner_reclaim_paused(board.conn, 't_ghost')
 
 
+@pytest.mark.parametrize('kind', ['spawned', 'worker_registered'])
+def test_live_launcher_before_marker_is_reported_once(board, kind):
+    pid = os.getpid()
+    run = board.dead_attempt(worker_pid=pid, worker_fingerprint=kbd._process_fingerprint(pid), admission=None)
+    board.conn.execute("DELETE FROM task_events WHERE kind='owner_admitted'")
+    board.conn.execute("UPDATE task_events SET kind=? WHERE kind='spawned'", (kind,))
+    board.conn.commit()
+    for _ in range(2):
+        kbd.dispatch_once(board.conn, max_spawn=0)
+    assert board.state('t_ghost')['current_run_id'] == run
+    assert [e['kind'] for e in board.events('t_ghost')].count('admission_stalled') == 1
+
+
+@pytest.mark.parametrize('early_tick', [True, False])
+def test_late_binding_without_settlement_never_replays(board, early_tick):
+    run = board.dead_attempt(admission=('unknown', None))
+    if early_tick:
+        kbd.dispatch_once(board.conn, max_spawn=0)
+    board.event('t_ghost', run, 'worker_bound', {'pid': _absent_pid(), 'started_at': FINGERPRINT}, NOW)
+    board.conn.commit()
+    kbd.dispatch_once(board.conn, max_spawn=0)
+    assert board.state('t_ghost')['current_run_id'] == run
+    assert [e['kind'] for e in board.events('t_ghost')].count('admission_stalled') == 1
+
+
 def test_new_claim_resets_only_the_previous_attempt_heartbeat(board):
     board.ready('t_fresh')
     board.conn.execute('UPDATE tasks SET last_heartbeat_at=1')

@@ -162,19 +162,25 @@ def report_unbound_attempts(conn):
         "SELECT t.id, r.id AS run_id FROM tasks t JOIN task_runs r ON r.id=t.current_run_id "
         "WHERE t.status='running' AND r.status='running' AND r.task_id=t.id AND r.started_at<=? "
         "AND EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=t.id AND e.run_id=r.id "
-        "AND e.kind='owner_admitted' AND e.created_at<=?) "
+        "AND e.kind IN ('spawned','worker_registered','owner_admitted') AND e.created_at<=?) "
         "AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=t.id AND e.run_id=r.id "
-        "AND e.kind IN ('worker_bound','admission_stalled','worker_result'))", (cutoff, cutoff)).fetchall()
+        "AND (e.kind IN ('admission_stalled','worker_result') OR "
+        "(e.kind='worker_bound' AND r.last_heartbeat_at IS NOT NULL)))", (cutoff, cutoff)).fetchall()
     for task_id, run_id in candidates:
         # Do not hold the board writer across a read of another profile's state.db.
         row = _admission_row(_owner_receipt(conn, task_id))
         status = row[0] if row else 'unverified'
         with kb.write_txn(conn):
             if (kb._current_run_id(conn, task_id) != run_id
-                    or _has_execution_event(conn, task_id, ('worker_bound', 'admission_stalled', 'worker_result'))):
+                    or _has_execution_event(conn, task_id, ('admission_stalled', 'worker_result'))):
+                continue
+            if _has_execution_event(conn, task_id, ('worker_bound',)) and not (
+                    _host_local_lock(kb.get_task(conn, task_id).claim_lock)
+                    and bound_interpreter_gone(conn, task_id)
+                    and owner_reclaim_blocked(conn, task_id, crash_sweep=True)):
                 continue
             kb._append_event(conn, task_id, 'admission_stalled', {'admission': status}, run_id=run_id)
-        logging.getLogger(__name__).error('Kanban %s run %s not bound after 5 minutes, admission %s',
+        logging.getLogger(__name__).error('Kanban %s run %s stalled at startup after 5 minutes, admission %s',
                                           task_id, run_id, status)
 
 
@@ -401,6 +407,16 @@ def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False) -> bool:
     if not owner_reclaim_paused(conn, task_id):
         return False
     if crash_sweep and bound_interpreter_gone(conn, task_id):
+        # A late bind is not a result. Before the first worker heartbeat, keep
+        # the admission fence until the owner settles or records an exact exit.
+        run = conn.execute(
+            "SELECT r.last_heartbeat_at, t.worker_pid, t.claim_lock FROM tasks t "
+            "JOIN task_runs r ON r.id=t.current_run_id WHERE t.id=? AND r.task_id=t.id",
+            (task_id,)).fetchone()
+        if run and run['last_heartbeat_at'] is None:
+            admission = _admission_row(_owner_receipt(conn, task_id))
+            if not admission or admission[0] != 'terminal':
+                return managed_run_exit_code(conn, task_id, run['worker_pid'], run['claim_lock']) is None
         return False
     return not owner_attempt_provably_over(conn, task_id)
 
@@ -415,7 +431,9 @@ def owner_reclaim_blocked_after_kill(conn, task_id, *, signalled: bool) -> bool:
     keeps the claim. Without a local signal (a foreign-host claim) the bound interpreter's pid
     means nothing here, so a "dead" reading is no proof and the plain gate applies.
     """
-    return owner_reclaim_blocked(conn, task_id, crash_sweep=signalled)
+    if signalled and bound_interpreter_gone(conn, task_id):
+        return False
+    return owner_reclaim_blocked(conn, task_id)
 
 
 def managed_run_exit_code(conn, task_id, worker_pid, claim_lock):

@@ -30,7 +30,7 @@ def test_concurrent_local_restore_does_not_kill_authorization():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('state', ['queued', 'expired', 'run_expired', 'task_expired', 'retry', 'draining', 'draining_crash', 'draining_ttl', 'psutil', 'transient', 'reclaimed', 'slow', 'lost', 'persistent', 'wrong_owner', 'unknown', 'missing'])
+@pytest.mark.parametrize('state', ['queued', 'bad_lease', 'expired', 'run_expired', 'task_expired', 'retry', 'draining', 'draining_crash', 'draining_ttl', 'psutil', 'transient', 'reclaimed', 'slow', 'lost', 'persistent', 'wrong_owner', 'unknown', 'missing'])
 async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
     from gateway import run, session_local_recovery
     from gateway.config import GatewayConfig
@@ -93,6 +93,7 @@ async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
                 'reclaimed': ("UPDATE tasks SET status='ready', current_run_id=NULL",),
                 'expired': ('UPDATE tasks SET claim_expires=1, last_heartbeat_at=1',
                             'UPDATE task_runs SET claim_expires=1'),
+                'bad_lease': ("UPDATE task_runs SET claim_expires='invalid'",),
                 'run_expired': ('UPDATE task_runs SET claim_expires=1',),
                 'task_expired': ('UPDATE tasks SET claim_expires=1',),
                 'wrong_owner': ("UPDATE task_events SET payload=json_set(payload,'$.birth',0) "
@@ -137,7 +138,7 @@ async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
                     await second
                 await client.receipt(ref, {'admission_id': aid})
                 assert live.task is second
-            elif state in ('expired', 'task_expired', 'run_expired', 'reclaimed', 'lost', 'wrong_owner', 'unknown'):
+            elif state in ('bad_lease', 'expired', 'task_expired', 'run_expired', 'reclaimed', 'lost', 'wrong_owner', 'unknown'):
                 assert live.task is first
             else:
                 await live.task

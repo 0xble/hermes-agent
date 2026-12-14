@@ -275,13 +275,15 @@ async def run_task(connection, params):
 
 
 def _live_claim(conn, context):
+    import time
     return conn.execute(
         "SELECT t.worker_pid, t.worker_started_at, r.last_heartbeat_at, r.worker_pid AS run_pid, "
         "r.worker_started_at AS run_birth FROM tasks t JOIN task_runs r ON r.id=t.current_run_id "
         "WHERE t.id=? AND r.task_id=t.id AND r.id=? AND t.status='running' AND r.status='running' "
         "AND t.claim_lock=? AND r.claim_lock=t.claim_lock "
-        "AND t.claim_expires>unixepoch() AND r.claim_expires>unixepoch()",
-        (context['task_id'], context['run_id'], context['claim_lock'])).fetchone()
+        "AND typeof(t.claim_expires)='integer' AND typeof(r.claim_expires)='integer' "
+        "AND t.claim_expires>?4 AND r.claim_expires>?4",
+        (context['task_id'], context['run_id'], context['claim_lock'], int(time.time()))).fetchone()
 
 
 async def _run_attempt(connection, params, request_id):
