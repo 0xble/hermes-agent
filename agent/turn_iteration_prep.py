@@ -144,6 +144,7 @@ def _neutralise_replay_echo_ghosts(seq: list[dict[str, Any]]) -> tuple[list[dict
 
 def prepare_iteration(
     agent: Any, *, messages: Any, api_call_count: Any, user_message: Any = None, current_turn_user_idx: Any = None,
+    active_system_prompt: str | None = None,
 ) -> IterationPrep:
     """Prepare ``messages`` for this iteration in the original order. Every mutation here is
     cache-safe by construction: steer text is appended as a new (not yet persisted) user row, the ghost-row
@@ -161,7 +162,7 @@ def prepare_iteration(
     if getattr(agent, "_turn_origin", None) == "background_review":
         from agent.background_review import prepare_review_fallback
 
-        prepare_review_fallback(agent, messages, current_turn_user_idx)
+        prepare_review_fallback(agent, messages, current_turn_user_idx, active_system_prompt)
 
     # Fire step_callback for gateway hooks (agent:step event).
     if agent.step_callback is not None:
