@@ -60,6 +60,7 @@ class _GoalAdapter:
     def __init__(self) -> None:
         self._pending_messages: dict = {}
         self._active_sessions: dict = {}
+        self._session_tasks: dict = {}
         self._message_handler = object()
         self.sends: list[str] = []
         self.handled: list = []
@@ -127,7 +128,13 @@ def _queued_continuations(adapter) -> int:
     return sum(1 for e in adapter._pending_messages.values() if e.text.startswith("[Continuing toward your standing goal]"))
 
 
+def _inside_drain(runner, adapter, src):
+    """Post-turn hooks run inside the adapter's live session drain, which owns its FIFO slot."""
+    adapter._session_tasks[runner._session_key_for_source(src)] = asyncio.current_task()
+
+
 async def _after_turn(runner, src, text, **event_kwargs):
+    _inside_drain(runner, runner.adapters[Platform.TELEGRAM], src)
     await runner._run_post_turn_hooks(
         agent_result={"final_response": "did some work"}, source=src,
         is_internal=event_kwargs.get("internal", False), event=_turn_event(src, text, **event_kwargs),
