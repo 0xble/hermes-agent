@@ -7,6 +7,7 @@ from functools import partial
 from gateway.session_contract import CANONICAL_GATEWAY_PROTOCOL
 from gateway.session_events import READ_THEN_LOCK_READS
 import asyncio
+import sqlite3
 import threading
 
 
@@ -71,6 +72,68 @@ class SessionAuthorityDrainMixin:
                 if live is None:
                     self._publish_pending(ref)
             return row
+
+    def media_waiting(self, key):
+        return any(route == key for route, _ in self.queued_preemptions.values())
+
+    def _start_queued_work(self, admission_id, event, *, refresh=False):
+        # One ownership token per admission. Cancellation or claim invalidates even a
+        # database read already in flight. A delayed receipt cannot inherit a new token.
+        if admission_id in self.queued_preemptions or admission_id in self.cancel_obligations:
+            return
+        launch = getattr(event, '_preempt_on_admission', None)
+        prefetch = getattr(self.runner, '_prefetch_admitted_voice', None)
+        if not launch and not prefetch:
+            return
+        route = (self.runner._session_key_for_source(event.source)
+                 if launch and self.runner._is_preempting_media(event) else None)
+        token = (route, object())
+        self.queued_preemptions[admission_id] = token
+
+        def queued():
+            return (self.queued_preemptions.get(admission_id) is token
+                    and admission_id not in self.cancel_obligations)
+
+        def start():
+            if not queued():
+                return
+            if prefetch:
+                event._voice_admission = (id(self), admission_id)
+                prefetch(event)
+            if launch:
+                launch(queued)
+            else:
+                self.queued_preemptions.pop(admission_id, None)
+
+        if refresh:
+            task = asyncio.create_task(self._refresh_queued(admission_id, queued, start))
+            self.runner._retain_background_task(task)
+        else:
+            start()
+
+    async def _refresh_queued(self, admission_id, queued, start):
+        from gateway.session_authority import _CLAIM_RETRY_MAX_S, _CLAIM_RETRY_MIN_S, _writer_held, admission_row
+        from gateway.session_persistence import authority_persistence
+        from persistence.core.errors import StoreContention
+        # Viewer publication failed after commit. Retry only the ownership read, never the write.
+        delay = _CLAIM_RETRY_MIN_S
+        while queued() and not self.runner._draining:
+            await asyncio.sleep(delay)
+            if not queued() or self.runner._draining:
+                return
+            try:
+                store = authority_persistence(self)
+                row = admission_row(await asyncio.to_thread(store.admissions.get, admission_id=admission_id))
+            except (StoreContention, sqlite3.OperationalError) as exc:
+                if not _writer_held(exc):
+                    raise
+                delay = min(2 * delay, _CLAIM_RETRY_MAX_S)
+                continue
+            if row and row['status'] == 'queued':
+                start()
+            elif queued():
+                self.queued_preemptions.pop(admission_id, None)
+            return
 
     def _publish_pending(self, ref):
         from gateway.session_retirement import restore_retired
