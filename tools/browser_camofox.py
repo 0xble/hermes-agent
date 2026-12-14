@@ -102,8 +102,10 @@ def _clear_stale_tab(session: dict[str, Any], exc: BaseException, *, endpoint: s
                         _owned_tabs.pop(key, None)
                 _protected_tab_owners.pop(tab_id, None)
                 _release_unused_tab_lease(tab_id, session["user_id"])
-    from agent.redact import clear_vault_date_components
-    clear_vault_date_components(session.get("task_id", "default"))
+    # A captured tab can go stale after the task has protected a different tab.
+    if not session.get("tab_only_snapshot"):
+        from agent.redact import clear_vault_date_components
+        clear_vault_date_components(session.get("task_id", "default"))
     return True
 
 
@@ -1357,7 +1359,7 @@ def camofox_heading(task_id: Optional[str], heading: Optional[dict] = None, *, r
                 return tool_error("Stale heading ref", success=False)
             path = _tab_path(session, "heading")
             payload = {"userId": session["user_id"], "sessionKey": group}
-            snapshot = dict(session, tab_ids=set(session.get("tab_ids", ())))
+            snapshot = dict(task_id=task, tab_id=tab, user_id=user, tab_only_snapshot=True)
         current = _get_session(task_id)  # validate account without adopting a tab
         with _sessions_lock:
             if current is not session:

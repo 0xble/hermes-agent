@@ -69,7 +69,11 @@ def test_heading_rechecks_eligibility_after_probe(monkeypatch, change):
 @pytest.mark.parametrize("rebound", [False, True])
 @pytest.mark.parametrize("probe", [False, True])
 def test_heading_stale_response_releases_only_original_tab(monkeypatch, rebound, probe):
+    from agent import redact_vault_values as marks
     from tools import browser_camofox_leases as leases, browser_tool_eval_policy as policy
+
+    monkeypatch.setattr(marks, "_VAULT_DATE_PARTS", {})
+    monkeypatch.setattr(marks, "_VAULT_CARD_PARTS", {})
 
     bind(monkeypatch, "http://127.0.0.1:1")
     monkeypatch.setattr(fox, "_stale_tab_ids", {})
@@ -85,6 +89,7 @@ def test_heading_stale_response_releases_only_original_tab(monkeypatch, rebound,
             session.update(tab_id="new")
             session["tab_ids"].add("new")
             fox._record_owned_tab(session, "new")
+            marks.mark_vault_protected_tab("owner", "https://fixture.invalid")
         response = fox.requests.Response()
         response.status_code = 410
         raise fox.requests.HTTPError(response=response)
@@ -94,6 +99,7 @@ def test_heading_stale_response_releases_only_original_tab(monkeypatch, rebound,
     assert session["tab_id"] == ("new" if rebound else None)
     assert session["tab_ids"] == ({"new"} if rebound else set())
     assert released == ["tab"]
+    assert marks.has_vault_scoped_components("owner") is rebound
     assert {key[-1] for key in fox._owned_tabs} == session["tab_ids"]
 
 
