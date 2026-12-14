@@ -334,6 +334,49 @@ def test_final_scheduler_readiness_applies_across_cron_receipts(monkeypatch, act
         assert _gate(_agent(), _turn(earlier), IO_DEC3_PROMISE).continue_turn
 
 
+@pytest.mark.parametrize("provider", ["builtin", "external"])
+def test_saved_job_does_not_prove_registration(monkeypatch, provider):
+    from cron import jobs
+    from cron.scheduler import CronSchedulerRegistrationError
+    from hermes_cli import cron
+
+    monkeypatch.setattr(cron, "_active_cron_provider_name", lambda: provider)
+    monkeypatch.setattr(jobs, "load_jobs", lambda: [_scheduled_check("saved"), _scheduled_check("backup")])
+    failure = CronSchedulerRegistrationError(_scheduled_check("saved"), RuntimeError()).to_dict()
+    failed = ("cronjob_manage", {"action": "create"}, {"success": False, **failure})
+    ref = {"job_id": "saved"}
+    listed = ("cronjob_manage", {"action": "list", **ref}, {"success": True, "jobs": [ref], "gateway_running": True})
+    backup = ("cronjob_manage", {"action": "create"},
+              {"success": True, "job_id": "backup", "job": {"job_id": "backup", "enabled": True}})
+    assert _gate(_agent(), _turn(failed, listed), IO_DEC3_PROMISE).continue_turn
+    for rounds in [(backup, failed, listed), (failed, listed, backup)]:
+        assert not _gate(_agent(), _turn(*rounds), IO_DEC3_PROMISE).continue_turn
+    # A successful local edit only sends a best-effort notification to the provider.
+    edit = ("cronjob_manage", {"action": "update", **ref}, {"success": True, "job": ref})
+    assert _gate(_agent(), _turn(failed, edit, listed), IO_DEC3_PROMISE).continue_turn
+    confirmed = ("cronjob_manage", edit[1], {**edit[2], "scheduler_registered": True})
+    assert not _gate(_agent(), _turn(failed, confirmed, listed), IO_DEC3_PROMISE).continue_turn
+    assert _gate(_agent(), _turn(confirmed, failed, listed), IO_DEC3_PROMISE).continue_turn
+
+
+@pytest.mark.parametrize("action", ["list", "resume", "update"])
+def test_external_trigger_requires_positive_evidence_for_current_schedule(monkeypatch, action):
+    from cron import jobs
+    from hermes_cli import cron
+
+    monkeypatch.setattr(cron, "_active_cron_provider_name", lambda: "external")
+    monkeypatch.setattr(jobs, "load_jobs", lambda: [_scheduled_check("check")])
+    ref = {"job_id": "check"}
+    view = {"jobs": [ref]} if action == "list" else {"job": ref}
+    local = ("cronjob_manage", {"action": action, **ref}, {"success": True, **view})
+    created = ("cronjob_manage", {"action": "create"}, {"success": True, **ref, "job": {**ref, "enabled": True}})
+    paused = ("cronjob_manage", {"action": "create", "paused": True},
+              {"success": True, **ref, "job": {**ref, "enabled": False}})
+    assert _gate(_agent(), _turn(local), IO_DEC3_PROMISE).continue_turn
+    assert _gate(_agent(), _turn(paused, local), IO_DEC3_PROMISE).continue_turn
+    assert _gate(_agent(), _turn(created, local), IO_DEC3_PROMISE).continue_turn is (action != "list")
+
+
 def test_local_controls_supersede_earlier_calls_in_the_same_batch():
     from agent.promise_stop import turn_has_wake_handle
 

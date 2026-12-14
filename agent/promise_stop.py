@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from dataclasses import dataclass, field
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -101,14 +102,68 @@ def _cron_job_delivers_here(job_id: str) -> bool:
     )
 
 
-def _is_handle(name: str, arguments: dict, result: dict, seen: dict[str, bool]) -> bool:
+@dataclass
+class _WakeEvidence:
+    controls: set[str] = field(default_factory=set)
+    cron: list[tuple[dict, dict]] = field(default_factory=list)
+
+
+def _has_pending_cron(receipts: list[tuple[dict, dict]]) -> bool:
+    # Replay oldest first. A local listing can identify a candidate but cannot
+    # confirm that the provider registered it or undo a registration failure.
+    registered: dict[str, bool | None] = {}
+    reported = None
+    for arguments, result in reversed(receipts):
+        action = str(arguments.get("action") or result.get("action") or "").strip().lower()
+        job = _object(result.get("job"))
+        job_id = job.get("job_id") or result.get("job_id")
+        if result.get("scheduler_registered") is False and isinstance(job_id, str) and job_id:
+            registered[job_id] = False
+            continue
+        if result.get("success") is not True or result.get("error"):
+            continue
+        if isinstance(result.get("gateway_running"), bool):
+            reported = result["gateway_running"]
+        if action == "list":
+            job_id = arguments.get("job_id")
+            jobs = result.get("jobs")
+            if (isinstance(job_id, str) and job_id and isinstance(jobs, list)
+                    and any(isinstance(j, dict) and j.get("job_id") == job_id for j in jobs)):
+                registered.setdefault(job_id, None)
+        elif action in ("create", "update", "resume") and isinstance(job_id, str) and job_id:
+            # Only enabled creates wait for register_job. Other edits merely
+            # notify the provider best-effort and may change the occurrence.
+            if result.get("scheduler_registered") is True or (action == "create" and job.get("enabled") is True):
+                registered[job_id] = True
+            elif registered.get(job_id) is not False:
+                registered[job_id] = None
+
+    if not registered:
+        return False
+    from hermes_cli.cron import _active_cron_provider_name, _builtin_gateway_liveness
+
+    builtin = _active_cron_provider_name() == "builtin"
+    if not any(_cron_job_delivers_here(job_id) for job_id, confirmed in registered.items()
+               if confirmed is True or (confirmed is None and builtin)):
+        return False
+    if not builtin:
+        return True
+    # An inconclusive probe does not clear a known outage.
+    ready = _builtin_gateway_liveness()
+    return reported is not False if ready is None else ready
+
+
+def _is_handle(name: str, arguments: dict, result: dict, seen: _WakeEvidence) -> bool:
+    if name in ("cronjob", "cronjob_manage"):
+        seen.cron.append((arguments, result))
+        return False
     if result.get("success") is not True or result.get("error"):
         return False
     action = str(arguments.get("action") or result.get("action") or "").strip().lower()
     if name in ("goal_set", "loop_set"):
         # Scan newest first. A committed control can end this lifecycle without
         # returning a state (pause/finish), but must not cancel other wakes.
-        if (name in seen or action in {"status", "subgoal_add"}
+        if (name in seen.controls or action in {"status", "subgoal_add"}
                 or result.get("action", action) != action):
             return False
         if result.get("persisted") is not True and result.get("status") != "applied":
@@ -130,41 +185,17 @@ def _is_handle(name: str, arguments: dict, result: dict, seen: dict[str, bool]) 
                     target = target.partition("/")[2]
             if not requester or target != requester:
                 return False
-        seen[name] = True
+        seen.controls.add(name)
         return (
             action in _GOAL_LOOP_WAKE_ACTIONS
             and result.get("persisted") is True
             and _object(result.get("state")).get("status") == "active"
             and result.get("loop_status", "active") == "active"
         )
-    if name not in ("cronjob", "cronjob_manage"):
-        return False
-    # Readiness belongs to the profile, not one job. Keep the newest known
-    # answer even when a later update/resume carries no liveness field.
-    reported = result.get("gateway_running")
-    if isinstance(reported, bool):
-        seen.setdefault("gateway_running", reported)
-    if "cron_candidate" in seen:
-        return False
-    if action == "list":
-        # A general listing is not evidence for a particular promise.
-        job_id = arguments.get("job_id")
-        jobs = result.get("jobs")
-        if not isinstance(jobs, list) or not any(isinstance(j, dict) and j.get("job_id") == job_id for j in jobs):
-            return False
-    elif action == "create":
-        job_id = result.get("job_id")
-    elif action in ("update", "resume"):
-        job_id = _object(result.get("job")).get("job_id")
-    else:
-        return False
-    if isinstance(job_id, str) and job_id and _cron_job_delivers_here(job_id):
-        # Keep scanning for readiness evidence and independent local wakes.
-        seen["cron_candidate"] = True
     return False
 
 
-def _call_has_handle(call: dict, result: dict, seen: dict[str, bool]) -> bool:
+def _call_has_handle(call: dict, result: dict, seen: _WakeEvidence) -> bool:
     fn = call.get("function") or {}
     name = fn.get("name")
     if name in _WAKE_TOOLS:
@@ -206,7 +237,7 @@ def turn_has_wake_handle(messages: list[dict], turn_user_idx: int | None = None)
     if (isinstance(turn_user_idx, int) and 0 <= turn_user_idx < len(messages)
             and messages[turn_user_idx].get("role") == "user"):
         anchored, messages = True, messages[turn_user_idx + 1:]
-    seen: dict[str, bool] = {}
+    seen = _WakeEvidence()
     results: dict[str, Any] = {}
     for row in reversed(messages):
         role = row.get("role")
@@ -218,14 +249,7 @@ def turn_has_wake_handle(messages: list[dict], turn_user_idx: int | None = None)
             for call in reversed(row.get("tool_calls") or ()):
                 if (call_id := call.get("id")) in results and _call_has_handle(call, _object(results.pop(call_id)), seen):
                     return True
-    if "cron_candidate" not in seen:
-        return False
-    from hermes_cli.cron import _builtin_gateway_liveness
-
-    # A live probe supersedes receipts. Unknown is neutral, not a recovery
-    # from a known outage or a reason to reject a healthy stored check.
-    ready = _builtin_gateway_liveness()
-    return seen.get("gateway_running", True) if ready is None else ready
+    return _has_pending_cron(seen.cron)
 
 
 def promise_guard_applies(agent: Any) -> bool:

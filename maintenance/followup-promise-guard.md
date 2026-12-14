@@ -31,7 +31,13 @@ not invalidate an independent local goal or loop.
 To verify an existing one-shot without editing it, pass its exact `job_id`
 with `action=list`. Only the matching ID is formatted, so an unrelated job
 cannot crowd the receipt out of context. The guard checks the returned ID,
-then verifies eligibility and delivery against the stored job.
+then verifies eligibility and delivery against the stored job. For an external
+scheduler, a local listing does not prove registration. Require a successful
+enabled create or explicit registration confirmation for that job in this
+turn. An edit or resume only notifies the provider on a best-effort basis.
+Neither clears a reported registration failure or proves the new trigger.
+An independent registered check can still cover the promise.
+
 A later local pause, finish, clear or completion supersedes an earlier
 active receipt for that lifecycle, not an independent wake. Compare the
 resolved target and requester on an applied control. An explicit address
