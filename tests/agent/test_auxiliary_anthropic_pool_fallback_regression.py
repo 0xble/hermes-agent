@@ -24,9 +24,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 
+@pytest.mark.parametrize("cached", [False, True])
 @pytest.mark.parametrize("configured", [False, True])
 @pytest.mark.parametrize("selection", ["matching", "wrong", "empty", "standalone"])
-def test_auxiliary_pool_respects_the_selected_endpoint(monkeypatch, configured, selection):
+def test_auxiliary_pool_respects_the_selected_endpoint(monkeypatch, configured, selection, cached):
     from agent import auxiliary_client as aux
 
     proxy = "http://127.0.0.1:8787"
@@ -36,6 +37,8 @@ def test_auxiliary_pool_respects_the_selected_endpoint(monkeypatch, configured, 
     pool.entries.return_value = [direct, local] if selection == "matching" else [direct]
     pool.token_account_reset.return_value = None
     pool.select.return_value = {"matching": local, "wrong": direct}.get(selection)
+    pool.peek.return_value = direct
+    monkeypatch.setattr(aux, "_client_cache", {})
     monkeypatch.setattr(aux, "load_pool", lambda provider: pool)
     cfg = {"model": {"provider": "anthropic", "base_url": proxy}} if configured else {}
     monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: cfg)
@@ -44,7 +47,14 @@ def test_auxiliary_pool_respects_the_selected_endpoint(monkeypatch, configured, 
         patch("agent.anthropic_credentials.resolve_anthropic_token", return_value=legacy),
         patch("agent.anthropic_adapter.build_anthropic_client") as build,
     ):
-        result = aux._try_anthropic(explicit_base_url=None if configured else proxy)
+        endpoint = None if configured else proxy
+        if cached:
+            result = aux._get_cached_client("anthropic", base_url=endpoint)
+            if result[0] is not None:
+                assert aux._get_cached_client("anthropic", base_url=endpoint)[0] is result[0]
+                build.assert_called_once()
+        else:
+            result = aux._try_anthropic(explicit_base_url=endpoint)
     if selection in ("wrong", "empty"):
         assert result == (None, None)
         build.assert_not_called()
@@ -54,16 +64,22 @@ def test_auxiliary_pool_respects_the_selected_endpoint(monkeypatch, configured, 
     assert pool.select.call_args.kwargs["endpoint_url"] == proxy
 
 
-def test_unpinned_auxiliary_route_follows_the_selected_row():
+@pytest.mark.parametrize("cached", [False, True])
+def test_unpinned_auxiliary_route_follows_the_selected_row(monkeypatch, cached):
     from agent import auxiliary_client as aux
 
     row = SimpleNamespace(base_url="http://127.0.0.1:8787", access_token="local")
+    monkeypatch.setattr(aux, "_client_cache", {})
     with (
         patch("hermes_cli.config.load_config_readonly", return_value={}),
+        patch.object(aux, "_load_pool_with_credentials", return_value=None),
         patch.object(aux, "_select_pool_entry", return_value=(True, row)),
         patch("agent.anthropic_adapter.build_anthropic_client") as build,
     ):
-        aux._try_anthropic()
+        if cached:
+            aux._get_cached_client("anthropic")
+        else:
+            aux._try_anthropic()
     assert build.call_args.args == ("local", row.base_url)
 
 
