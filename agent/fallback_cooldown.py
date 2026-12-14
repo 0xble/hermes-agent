@@ -344,11 +344,21 @@ def _provider_reset_delay(reset_at) -> float | None:
     return None
 
 
+def upgrades_transient_backoff(reason, reset_at) -> bool:
+    """Deduplicate backoff attempts, not new provider evidence."""
+    return isinstance(reset_at, MonthlyQuota) or (
+        reason == FailoverReason.overloaded and _provider_reset_delay(reset_at) is not None
+    )
+
+
 def switch_deferred_by_reset(agent, reason: FailoverReason | None, reset_at) -> bool:
     """Opt-in ``fallback.min_switch_reset_seconds`` (default 0 = off, #117484): when the primary's
     rate limit reopens sooner than N seconds, switching model mid-task costs more than waiting, so
     the fallback walk is skipped and the retry loop's own backoff rides out the window. Only for
     rate-limit failovers leaving the primary with a valid future ``reset_at``."""
+    # Monthly exhaustion spends the route. A Retry-After minimum cannot authorize a retry.
+    if isinstance(reset_at, MonthlyQuota):
+        return False
     if reason not in _RATE_LIMIT_FAILOVER_REASONS or getattr(agent, "_fallback_activated", False):
         return False
     try:
@@ -410,6 +420,7 @@ def _arm_rate_limit_cooldown(
     failed_outage_id = str(getattr(agent, "_shared_primary_probe_failed_outage_id", "") or "")
     record = getattr(agent, "_shared_primary_cooldown_record", None)
     if (failed_outage_id and isinstance(record, dict)
+            and not upgrades_transient_backoff(reason, reset_at)
             and str(record.get("outage_id") or "") == failed_outage_id
             and not getattr(agent, "_fallback_activated", False)):
         # A failed half-open probe already re-armed this outage.  Preserve the

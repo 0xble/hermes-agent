@@ -626,7 +626,9 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
             base_url=_base, model=_model, delivered=_delivered, current_turn_user_idx=current_turn_user_idx,
         ))
 
-    restart_budget = max_retries
+    # Same-route hold extensions never grant additional fallback switches.
+    base_budget = getattr(_retry, "noninteractive_hold_base_retries", None)
+    restart_budget = max_retries if base_budget is None else base_budget
     over_wait_cap = cycle_spent or exceeds_retry_wait_cap(agent, api_error)
     if not over_wait_cap and quota_reset_outlasts_retry_wait(api_error, classified):
         logger.info("%sQuota wall resets past the retry wait cap: not waiting on this route", agent.log_prefix)
