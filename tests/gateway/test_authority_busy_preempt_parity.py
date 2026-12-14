@@ -876,6 +876,21 @@ async def test_input_during_machine_settlement(tmp_path, monkeypatch, path, arri
             else:
                 assert await runner._handle_active_session_busy_message(second, key)
             assert adapter._pending_messages[key] is first and runner._overflow_queue(key) == [second]
+            if arrival == 'text_after_clear':
+                third = MessageEvent(text='last', source=source, message_id='last')
+
+                async def during_drain(event, *args, **kwargs):
+                    assert event is first and adapter._pending_messages[key] is second
+                    if path == 'priority':
+                        await runner._hm_handle_running_session_message(third, source, key)
+                    else:
+                        assert await runner._handle_active_session_busy_message(third, key)
+                    return 'speech', ['speech']
+
+                monkeypatch.setattr(runner, '_transcribe_and_echo_pending_voice', during_drain)
+                assert await runner._run_agent_drain_pending(
+                    {'interrupted': True}, adapter, source, key) == (first, 'speech')
+                assert adapter._pending_messages[key] is second and runner._overflow_queue(key) == [third]
         assert not agent._drain_leftover_steer()
     finally:
         authority.db.close()

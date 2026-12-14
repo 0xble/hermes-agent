@@ -26,6 +26,8 @@ classification.
   buffer cannot recover the recording, sender and caption on shutdown.
   Let an active tool batch finish and recheck the turn after compression probes. Do not interrupt
   delegation, a successor or a turn that a person has taken over.
+  Once the machine turn yields, keep ordinary follow-ups in FIFO order until the
+  next turn takes over, even during transcription after dequeue.
   Explicit steering during a human turn still accepts complete voice transcripts.
 - The running turn answers incorporated typed input. Its reply expectation moves
   only when a steer is inserted into model history. Input buffered after the last

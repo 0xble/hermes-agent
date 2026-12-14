@@ -1151,8 +1151,8 @@ class GatewayInboundMixin(
 
     @staticmethod
     def _machine_yielding(state) -> bool:
-        # System interruption also sets _turn_user_intervened. The stamp distinguishes
-        # settlement from a human takeover even after the finalizer clears the interrupt.
+        # A stamped turn is closed to ordinary steering until adoption. The finalizer
+        # clears the interrupt and the drain removes media before awaiting transcription.
         return state is not None and getattr(state.turn.agent, '_gateway_preempt_ctx', _UNSET) is state.turn.ctx
 
     def _human_media_waiting(self, key, adapter) -> bool:
@@ -1256,7 +1256,9 @@ class GatewayInboundMixin(
                 )
 
         preemptible_input = event.message_type == MessageType.TEXT or event.message_type in _PREEMPTING_MEDIA_TYPES
-        if (human_preempts or self._machine_yielding(state)) and mode == "steer" and event.message_type == MessageType.TEXT:
+        if mode in ("queue", "steer") and self._machine_yielding(state):
+            return False
+        if human_preempts and mode == "steer" and event.message_type == MessageType.TEXT:
             from gateway.session_authorities import active_authority
             owner = active_authority(self)
             if owner is not None and owner.media_waiting(_quick_key):
@@ -1330,13 +1332,15 @@ class GatewayInboundMixin(
             effective_busy_input_mode = "queue"
         adapter = self._delivery_adapter_for(source)
         media = self._is_preempting_media(event)
+        state = self._peek_session_state(_quick_key)
+        if effective_busy_input_mode in ("queue", "steer") and self._machine_yielding(state):
+            return self._queue_busy_followup(event, _quick_key)
         waiting = self._human_media_waiting(_quick_key, adapter)
         if effective_busy_input_mode in ("queue", "steer") and (media or waiting or self._overflow_queue(_quick_key)):
-            state = self._peek_session_state(_quick_key)
             grace = self._hm_in_telegram_grace(event, source, _quick_key)
             setup = state and state.turn.agent is _AGENT_PENDING_SENTINEL
             machine = self._human_busy_input(event) and self._human_preempts_autonomous_turn(event, state)
-            if grace or setup or (machine and media) or (waiting and (machine or self._machine_yielding(state))) or self._pending_event_audio_paths(event):
+            if grace or setup or (machine and (media or waiting)) or self._pending_event_audio_paths(event):
                 yield_turn = machine and media and not grace
                 refusal = self._queue_busy_followup(event, _quick_key, state if yield_turn else None)
                 if not grace and setup and event._gateway_accepted:
