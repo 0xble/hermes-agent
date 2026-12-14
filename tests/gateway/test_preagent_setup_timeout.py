@@ -237,3 +237,77 @@ async def test_setup_timeout_of_a_resumed_person_turn_asks_to_resend(monkeypatch
     resumed._resume_human = True
     reply, _ = await _timed_out_setup(monkeypatch, resumed)
     assert "Please resend" in reply
+
+
+@pytest.mark.asyncio
+async def test_setup_timeout_of_a_header_first_relay_on_the_owner_account_asks_nobody(monkeypatch):
+    """A relay sent through the owner's own account with its header first (the idle /queue and
+    /steer payload shape) is a relay note, not the owner's message."""
+    note = _event(f"{_RELAY_FOOTER}\nstatus update for the topic")
+    reply, captured = await _timed_out_setup(monkeypatch, note)
+    assert reply is None
+    assert captured["result"]["failed"] is True
+
+
+def _connector_source() -> SessionSource:
+    return SessionSource(platform=Platform.SLACK, chat_id="C1", chat_type="channel", user_id="U1",
+                         user_name="person", delivered_via_upstream_relay=True)
+
+
+@pytest.mark.asyncio
+async def test_setup_timeout_of_a_person_message_over_the_upstream_connector_asks_to_resend(monkeypatch):
+    """The upstream connector carries a person's ordinary Slack or Discord message too."""
+    src = _connector_source()
+    event = MessageEvent(text="can you check the deploy?", message_type=MessageType.TEXT, source=src,
+                         message_id="m2")
+    reply, _ = await _timed_out_setup(monkeypatch, event, src)
+    assert "Please resend" in reply
+
+
+@pytest.mark.asyncio
+async def test_setup_timeout_of_a_relay_note_over_the_upstream_connector_asks_nobody(monkeypatch):
+    src = _connector_source()
+    event = MessageEvent(text=f"status\n{_RELAY_FOOTER}", message_type=MessageType.TEXT, source=src,
+                         message_id="m3")
+    reply, _ = await _timed_out_setup(monkeypatch, event, src)
+    assert reply is None
+
+
+@pytest.mark.asyncio
+async def test_setup_timeout_of_a_loop_tick_a_person_steered_during_setup_asks_to_resend(tmp_path, monkeypatch):
+    """A person's session.steer accepted while the claimed loop tick was still in setup is latched
+    for an agent the turn never adopts and discarded at settlement, so it is lost with the turn."""
+    from gateway import session_finite
+    from gateway.session_busy_controls import correct
+    from tests.gateway.test_session_authority_cancel_settlement import ACTOR, REF, _authority, _submit
+
+    db, authority = _authority(tmp_path, monkeypatch)
+    monkeypatch.setenv("HERMES_AGENT_TIMEOUT", "0.05")
+    runner = _bare_runner()
+    monkeypatch.setattr(runner, "session_authority", authority, raising=False)  # active_authority's legacy slot
+
+    async def _hang(*_args, **_kwargs):
+        await asyncio.Event().wait()
+
+    runner._hmwa_resolve_session = _hang
+    replies = {}
+
+    async def execute(authority, ref, row):
+        generation = authority._handle(REF).execution_generation
+        if row["request_id"] == "steered":
+            steered = await correct(SimpleNamespace(authority=authority, actor=ACTOR), REF,
+                                    {"session_id": "s", "text": "actually stop and check prod",
+                                     "execution_generation": generation}, verb="steer")
+            assert steered["status"] == "queued"
+        tick = _loop_tick()
+        replies[row["request_id"]] = await GatewayRunner._handle_message_with_agent(
+            runner, tick, tick.source, "route", 1)
+        return "done"
+    monkeypatch.setattr(session_finite, "execute_finite_admission", execute)
+
+    with db:
+        for request_id in ("steered", "unsteered"):
+            await _submit(authority, request_id)
+            await asyncio.wait_for(authority.sessions["s"].task, 5)
+    assert "Please resend" in replies["steered"]
+    assert replies["unsteered"] is None, "the latch belonged to the earlier generation only"

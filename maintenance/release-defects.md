@@ -1619,12 +1619,17 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
   note and a loop tick queued behind a held session lease in the same Telegram topic each timed
   out and told the owner to resend a message he never sent.
 - `_resend_notice_owed` sends the notice only for a turn carrying a person's input:
-  `turn_origin_for_event(event) == "user"` (merged follow-ups included) or the restart resume of
-  a person's turn (`_resume_human`). The bot-peer rule still applies first. Automated turns keep
-  the error log, stack dump and failed admission result; /stop and /new are unchanged.
-- Guards: `tests/gateway/test_preagent_setup_timeout.py`, including
-  `test_setup_timeout_of_an_automated_turn_asks_nobody_to_resend` (relay note and loop tick),
-  `test_setup_timeout_of_an_automated_turn_carrying_a_person_message_asks_to_resend` and
-  `test_setup_timeout_of_a_resumed_person_turn_asks_to_resend`.
+  `gateway/platforms/event.py::carries_person_input` (merged follow-ups included), the restart
+  resume of a person's turn (`_resume_human`), or a person's `session.steer` latched for this
+  claim before it adopted an agent (`_person_steer_latched`, lost at settlement otherwise). The
+  bot-peer rule still applies first. Automated turns keep the error log, stack dump and failed
+  admission result; /stop and /new are unchanged.
+- `carries_person_input` treats a relay header on the first or last line as a relay note
+  (`is_agent_origin_text`), and treats the upstream connector's `delivered_via_upstream_relay` as
+  a transport, since it also carries a person's Slack or Discord message. `turn_origin_for_event`
+  is unchanged.
+- Guards: `tests/gateway/test_preagent_setup_timeout.py`, including the relay-note and loop-tick
+  incidents, a header-first relay on the owner's account, connector-delivered person and relay
+  messages, merged and resumed person turns, and a loop tick steered by a person during setup.
 - Upstream-origin: upstream `run_turn_setup_guard.py` (PR #153667) has the same bot-only check
   at `9a8f5e4f4c97`. Retire when upstream gates the notice on human origin.

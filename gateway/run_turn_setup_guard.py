@@ -175,21 +175,42 @@ async def run_preagent_setup(runner, event, source, quick_key: str, run_generati
             # The turn never ran: a failed result, so /goal never grades the resend notice as an
             # answer (``_turn_failed``) and the admission does not settle "completed".
             record_unexecuted_failure(t("gateway.busy.setup_timeout"))
-        timed_out = isinstance(ended, PreagentSetupTimeout) and _resend_notice_owed(event, source)
+        timed_out = (isinstance(ended, PreagentSetupTimeout)
+                     and _resend_notice_owed(runner, event, source, quick_key))
         return None, (t("gateway.busy.setup_timeout") if timed_out else None)
     return (source, session_entry, session_key, prepared, env_tokens, hook_ctx, channel), None
 
 
-def _resend_notice_owed(event, source) -> bool:
+def _resend_notice_owed(runner, event, source, session_key: str) -> bool:
     """Only a person can resend, so only a turn carrying a person's input gets the notice: one they
-    sent (merged follow-ups included, ``turn_origin_for_event``) or the restart resume of one they
-    started (``_resume_human``). A relay note, loop tick, wake or other automation has nobody to
-    resend it; its failure stays in the log and on its admission's failed result for its owner."""
+    sent (merged follow-ups included, ``carries_person_input``), the restart resume of one they
+    started (``_resume_human``), or a steer they sent into this claim before it built its agent. A
+    relay note, loop tick, wake or other automation has nobody to resend it; its failure stays in
+    the log and on its admission's failed result for its owner."""
     from gateway.bot_peer_notices import automatic_notices_allowed
-    from gateway.platforms.event import turn_origin_for_event
+    from gateway.platforms.event import carries_person_input
     if not automatic_notices_allowed(source):
         return False
-    return getattr(event, "_resume_human", False) is True or turn_origin_for_event(event) == "user"
+    return (getattr(event, "_resume_human", False) is True or carries_person_input(event)
+            or _person_steer_latched(runner, session_key))
+
+
+def _person_steer_latched(runner, session_key: str) -> bool:
+    """A person's ``session.steer`` accepted for the claim running on *session_key* while it was
+    still in setup: ``steer_agent`` latched it for the agent this generation never adopts, and the
+    claim's settlement discards it, so it is lost with the turn."""
+    from gateway.session_authorities import active_authority
+    from gateway.session_detached import running_key
+    authority = active_authority(runner)
+    if authority is None:
+        return False
+    for session_id, (generation, steers) in list(authority.pending_steers.items()):
+        live = authority.sessions.get(session_id)
+        if (steers and live is not None and authority.executing.get(session_id) == generation
+                and authority.pending_steer_human.get(session_id, True)
+                and running_key(runner, live.route, session_id) == session_key):
+            return True
+    return False
 
 
 def pending_setup_busy_notice(runner, session_key: str, source) -> Optional[str]:

@@ -62,20 +62,21 @@ def _has_relay_footer(event: Any) -> bool:
     return bool(lines) and _RELAY_FOOTER_RE.fullmatch(lines[-1]) is not None
 
 
-def _is_relay_event(event: Any) -> bool:
-    return (bool(getattr(getattr(event, "source", None), "delivered_via_upstream_relay", False))
+def _is_relay_event(event: Any, *, transport: bool = True) -> bool:
+    return ((transport and bool(getattr(getattr(event, "source", None), "delivered_via_upstream_relay", False)))
             or (getattr(event, "metadata", None) or {}).get("notification_origin") == "relay_delivery"
             or _has_relay_footer(event))
 
 
-def _is_human_event(event: Any) -> bool:
-    """Recognize positively identified human ingress, default-deny."""
+def _is_human_event(event: Any, *, relay_transport: bool = True) -> bool:
+    """Recognize positively identified human ingress, default-deny. ``relay_transport=False`` reads
+    the upstream connector (``delivered_via_upstream_relay``) as a transport, not as authorship."""
     if event is None or getattr(event, "internal", False):
         return False
     source = getattr(event, "source", None)
     if source is None:
         return False
-    if _is_relay_event(event):
+    if _is_relay_event(event, transport=relay_transport):
         return False
     if _is_machine_ingress(source):
         return False
@@ -121,6 +122,22 @@ def turn_origin_for_event(event: Any) -> str:
     } for candidate in events):
         return "process"
     return "unknown"
+
+
+def carries_person_input(event: Any) -> bool:
+    """A person wrote some of this turn's input (merged follow-ups included), so a person can resend
+    it. Stricter about envelopes and looser about transport than ``turn_origin_for_event``: a relay
+    header on the first or last line marks a relay note, and the upstream connector, which carries a
+    person's Slack or Discord message too, does not by itself make one."""
+    from gateway.response_filters import is_agent_origin_text
+    from gateway.session_cli_turn import cli_turn
+
+    for candidate in _event_chain(event):
+        origin = cli_turn(getattr(candidate, "message_id", None)).get("turn_origin")
+        if origin == "user" or (origin is None and _is_human_event(candidate, relay_transport=False)
+                                and not is_agent_origin_text(getattr(candidate, "text", ""))):
+            return True
+    return False
 
 
 def is_goal_continuation_event(event_or_text: Any) -> bool:
