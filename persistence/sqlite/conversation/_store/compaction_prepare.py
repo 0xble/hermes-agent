@@ -41,7 +41,7 @@ def _session_freshness(conn: sqlite3.Connection, session_id: str) -> tuple:
                                       *(c for c in _OWNED_COLUMNS if c not in revision_columns))))
     digest = hashlib.blake2b(digest_size=16)
     for row in conn.execute(
-            f'SELECT {columns} FROM messages WHERE session_id = ? AND active = 1 ORDER BY id', (session_id,)):
+            f'SELECT {columns} FROM messages WHERE session_id = ? AND active = 1 ORDER BY +id', (session_id,)):
         digest.update(repr(tuple(row)).encode('utf-8', 'surrogatepass'))
     return (tuple(session) if session is not None else None, digest.digest())
 
