@@ -427,3 +427,63 @@ def test_a_short_closing_reply_with_oversized_reasoning_sidecars_stays_under_the
     history = APIServerAdapter._build_response_conversation_history([], 'q', decoded['result'], REPLY)
     assert history[-1] == {'role': 'assistant', 'content': REPLY}
     assert any(m.get('content') == 'SUMMARY-OF-REWRITTEN-PREFIX' for m in history)
+
+
+def test_a_compressed_row_over_the_cap_keeps_the_current_user_row_as_the_turn_boundary():
+    from gateway.platforms.api_server import APIServerAdapter
+    from gateway.platforms.api_server_turn_boundary import response_turn_start_index
+    summary = {'role': 'assistant', 'content': 'SUMMARY', '_compressed_summary': True,
+               'tool_calls': [{'id': 'old', 'type': 'function', 'function': {'name': 'old_tool', 'arguments': '{}'}}]}
+    image = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + 'A' * 400_000}}
+    snapshot = [{'role': 'user', 'content': 'first'}, summary,
+                {'role': 'tool', 'tool_call_id': 'old', 'content': 'old output'},
+                {'role': 'user', 'content': [{'type': 'text', 'text': 'current ask'}, image]},
+                {'role': 'assistant', 'content': REPLY}]
+    value = stored_result(_result(snapshot, _compressed=True), user_message='current ask', stored_at=100.0)
+    assert _row_size(value) <= RESULT_ROW_CAP
+    result = load_result(json.dumps(value))['result']
+    assert any(m.get('role') == 'user' and 'current ask' in str(m.get('content')) for m in result['messages'])
+    start = response_turn_start_index([], 'current ask', result)
+    items = APIServerAdapter._extract_output_items(result, start)
+    assert [i['type'] for i in items] == ['message']
+    history = APIServerAdapter._build_response_conversation_history([], 'current ask', result, REPLY)
+    assert any(m.get('role') == 'user' and 'current ask' in str(m.get('content')) for m in history)
+    assert history[-1] == {'role': 'assistant', 'content': REPLY}
+
+
+@pytest.mark.parametrize('role', ['user', 'assistant'])
+def test_list_text_parts_are_capped_even_when_the_row_fits(role):
+    messages = [{'role': 'user', 'content': 'q'},
+                {'role': role, 'content': [{'type': 'text', 'text': 'x' * 100_000}]},
+                {'role': 'assistant', 'content': REPLY}]
+    value = stored_result(_result(messages, _messages_are_turn_suffix=True), user_message='q', stored_at=100.0)
+    text = value['result']['messages'][1]['content'][0]['text']
+    assert len(text.encode('utf-8')) <= MESSAGE_CONTENT_CAP
+    assert text.endswith('truncated]')
+
+
+def test_list_capping_keeps_the_merged_handoff_text():
+    from agent.context_compressor import _MERGED_SUMMARY_DELIMITER
+    carrier = {'role': 'assistant', '_compressed_summary': True,
+               'content': [{'type': 'text', 'text': 'p' * 100_000},
+                           {'type': 'text', 'text': _MERGED_SUMMARY_DELIMITER + '\n\nLIST-HANDOFF'}]}
+    messages = [{'role': 'user', 'content': 'q'}, carrier, {'role': 'assistant', 'content': REPLY}]
+    value = stored_result(_result(messages, _compressed=True), user_message='q', stored_at=100.0)
+    parts = value['result']['messages'][1]['content']
+    assert sum(len(p['text'].encode('utf-8')) for p in parts) <= MESSAGE_CONTENT_CAP
+    assert 'LIST-HANDOFF' in parts[1]['text']
+
+
+def test_the_last_resort_shrinks_handoff_rows_to_fit_beside_a_long_answer():
+    long_reply = 'z' * 256_000
+    summary = {'role': 'assistant', 'content': 'S' * 30_000, '_compressed_summary': True}
+    snapshot = [{'role': 'user', 'content': 'u' * 30_000}, summary] + _tool_messages(20, 100_000)[1:-1]
+    snapshot.append({'role': 'assistant', 'content': long_reply})
+    row = {'result': {'final_response': long_reply, 'messages': snapshot, '_compressed': True},
+           'usage': {'tokens_in': 1}}
+    value = stored_result(row, user_message='q', stored_at=100.0)
+    assert _row_size(value) <= RESULT_ROW_CAP
+    decoded = load_result(json.dumps(value))['result']
+    assert decoded['final_response'] == long_reply
+    assert decoded['messages'][-1] == {'role': 'assistant', 'content': long_reply}
+    assert any(str(m.get('content', '')).startswith('S') for m in decoded['messages'][:-1])

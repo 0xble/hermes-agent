@@ -51,8 +51,35 @@ def _cut_content(message, keep):
     return _cut(content[:at], keep - len(tail.encode('utf-8', errors='replace'))) + tail
 
 
+def _cut_parts(message, keep):
+    """Shorten the text parts of one message's list content to a shared *keep*-byte budget.
+    Media parts are left to the row cap. A compaction summary's handoff part is budgeted first,
+    so the handoff survives a long live ask or prior content in sibling parts."""
+    from agent.context_compressor import (_MERGED_SUMMARY_DELIMITER, _SUMMARY_END_MARKER, _part_text,
+                                          _with_part_text, is_compaction_summary_message)
+    content = message['content']
+    texts = [(i, t) for i, p in enumerate(content) if isinstance(t := _part_text(p), str)]
+    if sum(len(t.encode('utf-8', errors='replace')) for _, t in texts) <= keep:
+        return content
+    summary = is_compaction_summary_message(message)
+    def handoff(text):
+        return summary and (_MERGED_SUMMARY_DELIMITER in text or _SUMMARY_END_MARKER in text)
+    parts, budget = list(content), keep
+    for i, text in sorted(texts, key=lambda it: not handoff(it[1])):
+        if budget <= len(_TRUNCATED):
+            short = _TRUNCATED if text else text
+        elif handoff(text):
+            short = _cut_content({**message, 'content': text}, budget)
+        else:
+            short = _cut(text, budget)
+        parts[i] = _with_part_text(parts[i], short)
+        budget -= len(short.encode('utf-8'))
+    return parts
+
+
 def cap_result(result, *, content_cap=MESSAGE_CONTENT_CAP, roles=None, reasoning_cap=MESSAGE_CONTENT_CAP):
-    """Shorten every over-long message ``content`` (only roles in *roles* when given) and the
+    """Shorten every over-long message ``content``, string or the text parts of a list (only roles
+    in *roles* when given), and the
     ``last_reasoning`` string of a ``{'result': ..., 'usage': ...}`` row, including results already
     marked as a turn suffix. No message is removed, so every tool call keeps its result. The
     closing assistant message that carries ``final_response`` is never shortened: encode_result
@@ -74,8 +101,15 @@ def cap_result(result, *, content_cap=MESSAGE_CONTENT_CAP, roles=None, reasoning
         capped, changed = [], False
         for index, message in enumerate(messages):
             content = message.get('content') if isinstance(message, dict) else None
-            if (index != reply and isinstance(content, str) and (roles is None or message.get('role') in roles)
-                    and (short := _cut_content(message, content_cap)) != content):
+            if index == reply or not (roles is None or message.get('role') in roles):
+                short = content
+            elif isinstance(content, str):
+                short = _cut_content(message, content_cap)
+            elif isinstance(content, list):
+                short = _cut_parts(message, content_cap)
+            else:
+                short = content
+            if short is not content and short != content:
                 message = dict(message, content=short)
                 changed = True
             capped.append(message)
@@ -113,7 +147,7 @@ def stored_result(result, *, user_message, stored_at):
     value = encode_result(compact)
     if _row_bytes(value, stored_at) <= RESULT_ROW_CAP or not isinstance(compact.get('result'), dict):
         return {**value, 'stored_at': stored_at}
-    return _bound_transcript(compact, stored_at)
+    return _bound_transcript(compact, stored_at, user_message)
 
 
 def _role(message):
@@ -151,7 +185,7 @@ def _summary_rows(messages):
     return pinned
 
 
-def _bound_transcript(compact, stored_at):
+def _bound_transcript(compact, stored_at, user_message=None):
     inner = compact['result']
     # The Responses chain can rebuild the user message from the request. Shed its optional
     # decorated copy before dropping tool-call groups. Keep the summary for compressed turns.
@@ -159,6 +193,12 @@ def _bound_transcript(compact, stored_at):
     inner.pop('_turn_user_row', None)
     messages = list(inner.get('messages') or [])
     pinned = _summary_rows(messages) if inner.get('_compressed') else set()
+    if not inner.get('_messages_are_turn_suffix'):
+        # A whole transcript keeps this turn's user row: the API reanchors the turn boundary on it,
+        # and without it a pinned historical call group would read as this turn's output.
+        from agent.turn_context import reanchor_current_turn_user_idx
+        if (anchor := reanchor_current_turn_user_idx(messages, user_message)) >= 0:
+            pinned = pinned | {anchor}
     # The closing reply row stores its text by reference (content null), so keeping it is free and a
     # chained Responses turn still replays the answer the user received.
     reply = _reply_index(inner)
@@ -177,12 +217,23 @@ def _bound_transcript(compact, stored_at):
         inner = dict(inner, messages=[m for i, m in enumerate(messages) if i in keep], _messages_dropped=dropped)
         value = encode_result(dict(compact, result=inner))
     if _row_bytes(value, stored_at) > RESULT_ROW_CAP:
-        value = encode_result(_retry_outcome(compact, inner, [messages[i] for i in sorted(pinned - {reply})],
-                                             messages[reply] if reply is not None else None, len(messages)))
+        kept = [messages[i] for i in sorted(pinned - {reply})]
+        reply_row = messages[reply] if reply is not None else None
+        # Shrink the optional transcript rows together until the row fits. When the recovery fields
+        # and reply alone exceed the cap, shedding the handoff gains nothing, so it keeps its bound.
+        bare = encode_result(_retry_outcome(compact, inner, [], reply_row, len(messages)))
+        text_cap = TOOL_CONTENT_FLOOR
+        while True:
+            value = encode_result(_retry_outcome(compact, inner, kept, reply_row, len(messages), text_cap))
+            if not kept or _row_bytes(bare, stored_at) > RESULT_ROW_CAP or _row_bytes(value, stored_at) <= RESULT_ROW_CAP:
+                break
+            text_cap //= 2
+            if text_cap < 64:
+                kept = []
     return {**value, 'stored_at': stored_at}
 
 
-def _bounded_text(message):
+def _bounded_text(message, keep=TOOL_CONTENT_FLOOR):
     """Text-only, bounded content of a pinned row. A multimodal carrier sheds its media: a
     compaction summary keeps just its handoff text, any other row its visible text."""
     from agent.context_compressor import _handoff_only_content, is_compaction_summary_message
@@ -191,11 +242,11 @@ def _bounded_text(message):
     if isinstance(content, list):
         if is_compaction_summary_message(message):
             content = _handoff_only_content(content)
-        return _cut(flatten_message_text(content).strip(), TOOL_CONTENT_FLOOR)
-    return _cut_content(message, TOOL_CONTENT_FLOOR) if isinstance(content, str) else None
+        return _cut(flatten_message_text(content).strip(), keep)
+    return _cut_content(message, keep) if isinstance(content, str) else None
 
 
-def _retry_outcome(compact, inner, summary_rows, reply_row, total):
+def _retry_outcome(compact, inner, summary_rows, reply_row, total, text_cap=TOOL_CONTENT_FLOOR):
     """Last resort: every field except the transcript, which recovery and unknown-resolution read
     (cron_result, interrupt_message, error...), plus each compaction summary shortened."""
     from agent.context_compressor import is_compaction_summary_message
@@ -205,7 +256,7 @@ def _retry_outcome(compact, inner, summary_rows, reply_row, total):
                for m in summary_rows if isinstance(m, dict)
                and (m.get('role') in ('user', 'assistant', 'system')
                     or (m.get('role') == 'tool' and is_compaction_summary_message(m)))
-               and (text := _bounded_text(m))]
+               and (text := _bounded_text(m, text_cap))]
     minimal = {k: v for k, v in inner.items() if k != 'messages'}
     minimal['_messages_dropped'] = total - len(summary) - (reply_row is not None)
     # The closing reply keeps only role and content: encode_result stores that content by
