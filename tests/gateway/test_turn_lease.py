@@ -684,20 +684,37 @@ async def test_raising_turn_cleanup_still_frees_its_generation_lease(monkeypatch
     assert runs == [1, 2]
 
 
-def test_released_generation_never_frees_a_live_successor_lease():
-    """The generation-scoped release on an exception path pops only its own token."""
-    from gateway.run import GatewayRunner
+@pytest.mark.asyncio
+async def test_displaced_finalizer_with_raising_cleanup_keeps_the_successor_lease(monkeypatch, tmp_path):
+    """A turn displaced by /stop unwinds after its successor took the lease. Its finalizer, even when a
+    cleanup step raises, frees only its own generation: the successor keeps the lease and running slot."""
+    runner, runs, event = _finished_turn_runner(monkeypatch, tmp_path)
+    key = runner._session_key_for_source(event().source)
+    first_turn = runner._handle_message_with_agent
+    successor = {}
 
-    async def scenario():
-        runner = object.__new__(GatewayRunner)
-        runner._turn_leases = SessionTurnLeaseRegistry()
-        first = await runner._turn_leases.acquire("s", owner_key="k", generation=1, timeout=1)
-        runner._session_state("k").turn.lease_tokens[1] = first
-        assert runner._release_turn_lease("k", 1) is True
-        successor = await runner._turn_leases.acquire("s", owner_key="k", generation=2, timeout=1)
-        runner._session_state("k").turn.lease_tokens[2] = successor
-        assert runner._release_turn_lease("k", 1) is False
-        assert runner._turn_leases._leases["s"].holder is successor
-        assert runner._turn_leases.release(successor)
+    async def displaced_turn(ev, source, session_key, generation):
+        reply = await first_turn(ev, source, session_key, generation)
+        # /stop: bump the generation, sweep the displaced token, admit the successor.
+        tokens = runner._session_state(session_key).turn.lease_tokens
+        runner._turn_leases.release(tokens.pop(generation))
+        next_gen = runner._begin_session_run_generation(session_key)
+        successor["token"] = await runner._turn_leases.acquire(
+            "sess-dedup", owner_key=session_key, generation=next_gen, timeout=1)
+        tokens[next_gen] = successor["token"]
+        runner._session_state(session_key).turn.agent = "successor-agent"
+        return reply
 
-    _run(scenario())
+    def broken_restore(*_args, **_kwargs):
+        raise RuntimeError("cleanup failed")
+
+    runner._handle_message_with_agent = displaced_turn
+    monkeypatch.setattr(runner, "_restore_pending_one_turn_model_override", broken_restore)
+    with pytest.raises(RuntimeError, match="cleanup failed"):
+        await runner._handle_message(event())
+
+    state = runner._session_state(key)
+    assert runner._turn_leases._leases["sess-dedup"].holder is successor["token"]
+    assert list(state.turn.lease_tokens) == [2]
+    assert state.turn.agent == "successor-agent"
+    assert runs == [1]
