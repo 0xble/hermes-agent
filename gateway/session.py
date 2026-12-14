@@ -1844,6 +1844,22 @@ class SessionStore(
         with self._lock:
             return self._entry_locked(session_key)
 
+    def settled_live_route(self, session_key: str) -> Optional[SessionEntry]:
+        """Wait for a published route's SQLite half before admitting against its row.
+
+        Unlike opening the route, this never rotates a live but idle conversation.
+        """
+        while True:
+            entry = self.lookup_by_session_key(session_key)
+            with self._inflight_lock:
+                slot = self._inflight_sessions.get(session_key)
+            if slot is None:
+                break
+            slot.event.wait()
+        if entry is None or self._is_session_ended_in_db(entry.session_id, session_key):
+            return None
+        return entry
+
     def peek_session_id(self, session_key: str) -> Optional[str]:
         """Lock-held accessor for the key -> session_id mapping (None if unknown)."""
         if not session_key:

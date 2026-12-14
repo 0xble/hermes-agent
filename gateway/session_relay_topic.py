@@ -246,32 +246,54 @@ def _authorized(runner, source, adapter):
             and runner._plugin_injection_authorized(source, plugin_id=PRODUCER, target='Telegram DM topic'))
 
 
-async def dispatch(runner, source, content, plugin_home):
+async def recover_keyed(runner, source, key, content, plugin_home, pinned):
+    """A cached key may outlive the conversation. Only an unpinned note follows the topic."""
     from hermes_cli.plugin_injection import active_delivery
+
+    delivery = active_delivery()
+    if pinned or runner._session_key_for_source(source) != key:
+        if delivery is not None:
+            delivery.finish(False, 'session_mismatch')
+        return False
+    if delivery is not None and not correlation_valid(delivery.producer_correlation_id):
+        delivery.finish(False, 'invalid_correlation')
+        return False
+    return await dispatch(runner, source, content, plugin_home, scheduled=delivery is None)
+
+
+async def dispatch(runner, source, content, plugin_home, *, scheduled=False):
+    from hermes_cli.plugin_injection import active_delivery
+
     from gateway.session_store_async import run_store_call
 
     delivery = active_delivery()
-    if delivery is None:
+    if delivery is None and not scheduled:
         return False
     if not runner._plugin_injection_accepting():
-        delivery.finish(False, 'gateway_draining')
+        if delivery is not None:
+            delivery.finish(False, 'gateway_draining')
         return False
     async with runner._plugin_injection_scope(source, home=plugin_home):
         authority = active_authority(runner)
         adapter = runner._delivery_adapter_for(source)
         if authority is None or not _authorized(runner, source, adapter):
-            delivery.finish(False, 'not_authorized')
+            if delivery is not None:
+                delivery.finish(False, 'not_authorized')
             return False
         key = runner._session_key_for_source(source)
         async with _topic_lock(authority, key):
-            entry = await runner.async_session_store.lookup_by_session_key(key)
+            entry = await run_store_call(runner.session_store.settled_live_route, key)
             created = False
-            if entry is None or await run_store_call(
-                runner.session_store._is_session_ended_in_db, entry.session_id, key,
-            ):
+            if entry is None:
                 # Only the store operation that published the route owns it: a route a human opened
                 # meanwhile, joined in flight, or recovered from state.db is never this wake's to take back.
                 entry, created = await runner.async_session_store.open_route(source, touch_activity=False)
+            if delivery is None:
+                # The mailbox schedules without a receipt and owns retries on the keyed lane.
+                accepted = await _keyed_lane(runner, key, content, plugin_home, entry)
+                if created and not accepted:
+                    await reclaim(runner, authority, key, entry.session_id)
+                return accepted
             if not created:
                 if (settled := await settle_held(authority, delivery, key, entry.session_id, content)) is not None:
                     return settled

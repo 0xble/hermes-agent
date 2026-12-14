@@ -546,8 +546,9 @@ async def test_a_session_recovered_from_state_keeps_its_existing_route(topic_gat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cached", [False, True])
-async def test_ended_topic_wakes_once_without_inheriting_permissions(topic_gateway, cached):
+@pytest.mark.parametrize("path", ["uncached", "cached", "keyed", "scheduled", "pinned"])
+async def test_ended_topic_wakes_once_without_inheriting_permissions(topic_gateway, path):
+    cached = path != "uncached"
     runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
     key = _topic_key(runner, source)
     old = await runner.async_session_store.get_or_create_session(source)
@@ -563,18 +564,32 @@ async def test_ended_topic_wakes_once_without_inheriting_permissions(topic_gatew
     assert _session_count(authority) == 1
     assert runner.session_store.peek_session_id(key) == (old.session_id if cached else None)
 
-    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
-    assert first.accepted and first.session_key == key and first.session_id != old.session_id
+    if path == "pinned":
+        def pinned():
+            return relay.inject_message("note", session_key=key, expected_session_id=old.session_id,
+                                        await_dispatch=True, correlation_id=CORR1).result(timeout=20)
+        result = await asyncio.to_thread(pinned)
+        assert not result.accepted and result.settled and result.reason == "session_mismatch"
+        assert turns == sent == [] and _session_count(authority) == 1
+        return
+    if path == "scheduled":
+        assert await asyncio.to_thread(relay.inject_message, "note", session_key=key)
+    else:
+        first = (await asyncio.to_thread(_keyed, relay, key, "note", CORR1) if path == "keyed"
+                 else await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1))
+        assert first.accepted and first.session_key == key and first.session_id != old.session_id
+        retry = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+        assert retry.accepted and retry.admission_id == first.admission_id and first.admission_id
+        assert retry.session_id == first.session_id == runner.session_store.lookup_by_session_key(key).session_id
     await async_wait_until(lambda: len(turns) == 1, timeout=20, what="the new session's note")
-    retry = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
-    assert retry.accepted and retry.admission_id == first.admission_id and first.admission_id
-    assert retry.session_id == first.session_id == runner.session_store.lookup_by_session_key(key).session_id
+    current = runner.session_store.peek_session_id(key)
+    assert current != old.session_id
     assert _session_count(authority) == 2 and db.get_session(old.session_id)["ended_at"] == ended["ended_at"]
-    fresh = db.get_session(first.session_id)
+    fresh = db.get_session(current)
     assert fresh["ended_at"] is None and not db.session_yolo_enabled(fresh)
     event, = turns
     assert event.internal and not event.allow_gateway_control and _topic_key(runner, event.source) == key
-    row, = _rows(authority, authority.logical_owner(first.session_id))
+    row, = _rows(authority, authority.logical_owner(current))
     envelope = row["payload"]["native_text_v1"]
     assert envelope["automation"]["relay_topic"] and "provenance" not in envelope
     assert not [item for item in sent if item[3] == 0]  # Only the bot's reply may reach the topic.
@@ -1064,6 +1079,45 @@ async def test_other_topic_save_during_refused_reclaim_preserves_admitted_note(t
     payload = _rows(authority, authority.logical_owner(entry.session_id))[0]["payload"]
     assert restore_native_source(payload, runner).thread_id == "7"
     assert reloaded.peek_session_id(entry.session_key) == entry.session_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["origin", "keyed"])
+async def test_note_joins_human_before_the_session_row_lands(topic_gateway, monkeypatch, path):
+    import threading
+    from gateway.platforms.event import MessageEvent
+
+    runner, adapter, authority, relay, _, source, _, turns = topic_gateway
+    store = runner.session_store
+    key = _topic_key(runner, source)
+    published, resume = threading.Event(), threading.Event()
+    finish = store._finish_route_transition
+
+    def delayed(*args, **kwargs):
+        published.set()
+        assert resume.wait(10)
+        return finish(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_finish_route_transition", delayed)
+    human = asyncio.create_task(adapter.handle_message(MessageEvent(text="human", source=source, message_id="h1")))
+    assert await asyncio.to_thread(published.wait, 5)
+    flight = store._inflight_sessions[key]
+    wait = flight.event.wait
+
+    def joined():
+        resume.set()
+        return wait(5)
+
+    monkeypatch.setattr(flight.event, "wait", joined)
+    try:
+        result = (await asyncio.to_thread(_keyed, relay, key, "note", CORR1) if path == "keyed"
+                  else await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1))
+    finally:
+        resume.set()
+        await human
+    assert result.accepted and result.session_id == store.peek_session_id(key)
+    await async_wait_until(lambda: len(turns) == 2, timeout=10, what="both turns")
+    assert sorted(event.text for event in turns) == ["human", "note"] and _session_count(authority) == 1
 
 
 @pytest.mark.asyncio

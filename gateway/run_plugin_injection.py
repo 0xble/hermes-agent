@@ -651,6 +651,14 @@ class GatewayPluginInjectionMixin:
         if adapter is None:
             return False
 
+        from gateway import session_relay_topic
+        if plugin_id == session_relay_topic.PRODUCER and session_relay_topic._topic(source) is not None:
+            from gateway.session_store_async import run_store_call
+            live = await run_store_call(self.session_store.settled_live_route, session_key)
+            if live is None or live.session_id != entry.session_id:
+                return await session_relay_topic.recover_keyed(
+                    self, source, session_key, content, plugin_home, expected_session_id is not None)
+
         event = MessageEvent(
             text=content, message_type=MessageType.TEXT, source=source, internal=True,
             allow_gateway_control=False,
