@@ -234,8 +234,14 @@ async def replace_queued(connection, ref, params):
         {key: value for key, value in params.items() if key != 'admission_id'},
         use_staged_images=False,
     )
-    async with authority.cancel_locks.setdefault(old_id, asyncio.Lock()):
-        return await _replace_locked(connection, ref, request, old_id)
+    from gateway.session_runtime_workers import track_mutation
+    # submit shields the ledger write. A disconnect must not release the old row's
+    # lock or settle its observers before that write returns.
+    async def replace():
+        async with authority.cancel_locks.setdefault(old_id, asyncio.Lock()):
+            return await _replace_locked(connection, ref, request, old_id)
+
+    return await asyncio.shield(track_mutation(authority, replace()))
 
 
 async def _replace_locked(connection, ref, request, old_id):

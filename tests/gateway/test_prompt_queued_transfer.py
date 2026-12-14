@@ -533,3 +533,99 @@ def test_only_interactive_local_sessions_are_offered_queued_controls(tmp_path, m
             interactive(authority.persistence, source=source)
             controls = session_queued_controls.queued_controls(authority, row)
             assert controls == (['steer', 'replace'] if offered else []), (source, controls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('steering', [False, True])
+async def test_cancel_after_claim_returns_settles_once(tmp_path, monkeypatch, steering):
+    db, authority = _authority(tmp_path, monkeypatch)
+    monkeypatch.setattr(authority, '_schedule', lambda ref: None)
+    admissions = authority.persistence.admissions
+    cancel = admissions.cancel
+    frames = []
+    with db:
+        if steering:
+            await _submit(authority, 'running')
+        key = (await _submit(authority, 'returning')).admission_id
+        waiter = authority.waiters[key] = asyncio.get_running_loop().create_future()
+        authority.sessions['s'].event_stream.observers.add(frames.append)
+        claim = admissions.claim(epoch=authority.epoch, session_id='s')
+        if steering:
+            admissions.steer(epoch=authority.epoch, admission_id=key, generation=claim.generation)
+
+        def return_then_cancel(**kwargs):
+            monkeypatch.setattr(admissions, 'cancel', cancel)
+            if steering:
+                assert admissions.revert_steer(epoch=authority.epoch, admission_id=key, generation=claim.generation)
+            else:
+                admissions.return_claim(epoch=authority.epoch, admission_id=key, generation=claim.generation,
+                                        queued_owner_epoch=claim.queued_owner_epoch)
+            return cancel(**kwargs)
+
+        monkeypatch.setattr(admissions, 'cancel', return_then_cancel)
+        for _ in range(2):
+            result = await authority.cancel_queued(ACTOR, REF, key)
+            assert (result.status, result.outcome) == ('terminal', 'cancelled')
+        assert waiter.done() and waiter.result() is None
+        assert _completions(frames) == [(key, 'cancelled')]
+
+
+@pytest.mark.asyncio
+async def test_disconnected_edit_settles_before_competing_cancel(tmp_path, monkeypatch):
+    db, authority = _authority(tmp_path, monkeypatch)
+    interactive(authority.persistence)
+    turn, frames = Turn(monkeypatch), []
+    authority.sessions['s'].event_stream.observers.add(frames.append)
+    admissions = authority.persistence.admissions
+    admit, commit = admissions.admit, authority._commit_cancel
+    writing, release, competing = threading.Event(), threading.Event(), asyncio.Event()
+
+    committed, get = threading.Event(), admissions.get
+    owner = threading.get_ident()
+
+    def after_edit(**kwargs):
+        # Only the competing worker read is delayed, not loop-side publication.
+        if competing.is_set() and threading.get_ident() != owner:
+            assert committed.wait(30)
+        return get(**kwargs)
+
+    def delayed(**kwargs):
+        writing.set()
+        assert release.wait(30)
+        row = admit(**kwargs)
+        committed.set()
+        return row
+
+    async def cancel(*args, **kwargs):
+        competing.set()
+        return await commit(*args, **kwargs)
+
+    with db:
+        await _submit(authority, 'running')
+        await asyncio.wait_for(turn.claimed.wait(), 30)
+        key = (await _submit(authority, 'old')).admission_id
+        waiter = authority.waiters[key] = asyncio.get_running_loop().create_future()
+        monkeypatch.setattr(admissions, 'admit', delayed)
+        monkeypatch.setattr(admissions, 'get', after_edit)
+        monkeypatch.setattr(authority, '_commit_cancel', cancel)
+        edit = asyncio.create_task(_call(_connection(authority), 'prompt.replace_queued',
+                                         admission_id=key, submission_id='edit', text='edited'))
+        try:
+            assert await asyncio.to_thread(writing.wait, 30)
+            other = asyncio.create_task(authority.cancel_queued(ACTOR, REF, key))
+            await asyncio.wait_for(competing.wait(), 30)
+            edit.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await edit
+        finally:
+            release.set()
+        await asyncio.wait_for(other, 30)
+        await authority.cancel_queued(ACTOR, REF, key)
+        turn.release.set()
+        await _drained(authority)
+        assert waiter.done() and waiter.result() is None
+        assert _completions(frames).count((key, 'cancelled')) == 1
+        assert turn.ran == ['running', 'edited']
+        assert _ledger(authority.persistence) == [('running', 'terminal', 'completed'),
+                                                   ('old', 'terminal', 'cancelled'),
+                                                   ('edit', 'terminal', 'completed')]
