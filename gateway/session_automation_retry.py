@@ -213,8 +213,11 @@ async def claimable_head(authority, queued, *, passed_head=('', 0)):
 
 
 async def priority_changed(authority, store, ref, live, first):
-    """Only a yielding head can lose its place to newly appended input."""
-    if not _yields_to_person(first):
+    """Native input can commit during route preflight without taking mutation_lock.
+
+    Revalidate priority, not just the FIFO head: more automation must not starve it.
+    """
+    if not live.rescan or not _yields_to_person(first):
         return False
     from gateway.session_authority import admission_row
     pending = await asyncio.to_thread(store.admissions.list, session_id=ref.session_id)

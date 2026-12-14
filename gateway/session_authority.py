@@ -1513,6 +1513,18 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         if self.sessions.get(ref.session_id) is not live or (live is not None and live.route != route):
             raise AuthorityRefusal('admission_conflict')
 
+    async def _claim_readiness(self, store, ref, live, first):
+        from gateway.session_automation_retry import priority_changed, retry_ready
+        # Claiming while a classic turn owns the route would settle this row unrun.
+        # Leave it queued so /stop and /new can still cancel it.
+        if await self._classic_turn_holds(live.route):
+            return 'classic_busy'
+        if not await retry_ready(self, first):
+            return 'automation_wait'
+        if await priority_changed(self, store, ref, live, first):
+            return False
+        return True
+
     async def _claim_next(self, ref, live):
         # False asks the pump to re-read after a queued head changed during preflight.
         async with live.claim_gate, live.mutation_lock:
@@ -1602,23 +1614,12 @@ class SessionAuthority(SessionAuthorityDrainMixin):
                 from gateway.session_completion_notes import noted_completion, reopen_for_turn
                 if not noted_completion(first):
                     await reopen_for_turn(self, ref)
-            if first is not None and await self._classic_turn_holds(live.route):
-                # A classic turn (fallback wake, CLI handoff, legacy resume) holds the route's slot:
-                # a claim now would hand this row to its busy path and settle it unrun. The head
-                # waits queued, as main's pending slot did; /stop and /new still cancel it.
-                return 'classic_busy', first
             if first is not None:
-                from gateway.session_automation_retry import retry_ready
-                if not await retry_ready(self, first):
-                    return 'automation_wait', first
+                readiness = await self._claim_readiness(store, ref, live, first)
+                if readiness is not True:
+                    return readiness, first
             self._require_admission_open(owned_work=True)
             from gateway.session_runtime_workers import tracked_write
-            if live.rescan and first is not None:
-                # A native admission can commit during route preflight without taking mutation_lock.
-                # Revalidate priority, not just the FIFO head: more automation must not starve it.
-                from gateway.session_automation_retry import priority_changed
-                if await priority_changed(self, store, ref, live, first):
-                    return False, first
             # The row these checks validated, never whichever is first when the write runs: a
             # cancellation commits from a worker thread and can advance the FIFO at any point.
             head = first['admission_id'] if first is not None else None
