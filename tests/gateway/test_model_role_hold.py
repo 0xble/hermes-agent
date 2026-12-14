@@ -223,7 +223,7 @@ async def test_reserved_reset_beats_configured_alias(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("pause_at", ["listing", "hydration"])
+@pytest.mark.parametrize("pause_at", ["listing", "hydration", "confirmation"])
 async def test_topic_role_edit_survives_deferred_reset(tmp_path, monkeypatch, pause_at):
     from gateway.telegram_topic_sessions import _apply_session_settings
 
@@ -242,6 +242,15 @@ async def test_topic_role_edit_survives_deferred_reset(tmp_path, monkeypatch, pa
     runner._delivery_adapter_for = lambda source: adapter
     assert await runner._busy_model_reset(reset, key, source) is None
     reset._deferred_session_key = key
+    if pause_at == "confirmation":
+        runner._model_selection_warning = AsyncMock(return_value=SimpleNamespace(title="Guard", message="Confirm"))
+        runner._request_slash_confirm = AsyncMock(return_value="confirm")
+        runner._perform_model_switch = AsyncMock(return_value=(SimpleNamespace(), None))
+        guarded = _event("/model fast")
+        guarded._deferred_session_key = key
+        assert await runner._handle_model_command(guarded) == "confirm"
+        assert runner._request_slash_confirm.await_args is not None
+        confirm = runner._request_slash_confirm.await_args.kwargs["handler"]
     started, release = asyncio.Event(), asyncio.Event()
 
     async def pause(*args):
@@ -266,7 +275,8 @@ async def test_topic_role_edit_survives_deferred_reset(tmp_path, monkeypatch, pa
         return lock
 
     runner._model_switch_lock = switch_lock
-    edit = asyncio.create_task(_apply_session_settings(runner, source, entry, ("role", "fast"), None))
+    edit = asyncio.create_task(confirm("once") if pause_at == "confirmation" else
+                               _apply_session_settings(runner, source, entry, ("role", "fast"), None))
     waiting = asyncio.create_task(attempted.wait())
     try:
         await asyncio.wait({edit, waiting}, return_when=asyncio.FIRST_COMPLETED, timeout=2)
@@ -311,7 +321,7 @@ def test_busy_reset_retries_original_request_on_default(tmp_path, monkeypatch, p
     turn = TurnRunner.__new__(TurnRunner)
     turn._runner = runner
     turn._ctx = SimpleNamespace(session_key=key, source=source, user_config={})
-    turn._model_assignment = {"model_role": role, "override": pick, "reasoning_override": "high"}
+    turn._model_assignment = {"model_role": role, "override": pick, "reasoning_override": {"effort": "high"}}
     agent._gateway_before_api_call = lambda s: turn._apply_attended_before_api_call(agent, s, commit=False)
     monkeypatch.setattr("gateway.run._load_gateway_config", lambda: {"model": {"default": "default-model"}})
     runner._attended_resolution_for_session = MagicMock(return_value=None)
@@ -376,10 +386,21 @@ def test_busy_reset_retries_original_request_on_default(tmp_path, monkeypatch, p
     runner._persist_session_model_override_locked.assert_awaited_with(key, None)
     assert store.get_model_role(key) is None
     assert turn._model_assignment["model_role"] is None and turn._model_assignment["override"] is None
-    assert turn._model_assignment["reasoning_override"] == "high"
+    _assert_reasoning_survives_fallback(agent)
     assert len(slices) == 1 and calls[-1][0][1] == "default-model"
     assert result["final_response"] == "answered"
     assert [m["content"] for m in result["messages"] if m["role"] == "user"] == ["hello"]
+
+
+def _assert_reasoning_survives_fallback(agent):
+    from agent.chat_completion_helpers import _reresolve_fallback_reasoning_config
+    from agent.route_binding import reinstall_primary_runtime
+
+    _reresolve_fallback_reasoning_config(agent, {"reasoning_effort": "low"})
+    assert agent.reasoning_config["effort"] == "low"
+    reinstall_primary_runtime(agent, agent._primary_runtime, agent.provider, agent.model,
+                              lambda pool: False, lambda: None)
+    assert agent.reasoning_override == agent.reasoning_config == {"effort": "high"}
 
 
 def test_role_alias_reasoning_applies_when_attended_is_unconfigured(tmp_path, monkeypatch):

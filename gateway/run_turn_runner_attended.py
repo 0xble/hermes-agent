@@ -37,6 +37,8 @@ def apply_wait_reset(turn, agent):
     agent._pinned_fallback_model = model if runtime.get("model_pinned") else None
     runner._apply_fallback_chain_to_agent(agent, get_fallback_chain(config))
     agent.reasoning_config = effort
+    agent.reasoning_override = assignment.get("reasoning_override")
+    agent._pre_fallback_reasoning_override = None
     agent._gateway_attended_decision_key = None
     turn._model_assignment = assignment
     agent._attended_model_reset_applied = True

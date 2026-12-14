@@ -765,7 +765,8 @@ class GatewayModelCommandsMixin:
                 return t("gateway.model.switch_cancelled", model=ctx.current_model or t("gateway.shared.unknown_value"))
             # "once" and "always" both proceed — selection guards have no persistent opt-out.
             if commit is not None:
-                return await commit()
+                async with self._model_switch_lock():
+                    return await commit()
             return await self._commit_model_switch(result, ctx, source=ctx.source)
 
         _p = self._typed_command_prefix_for(event.source.platform)
