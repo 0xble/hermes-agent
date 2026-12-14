@@ -569,12 +569,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         return True
 
     async def _prepare_busy_steer_text(self, event: MessageEvent) -> str:
-        """Steerable text for a busy follow-up, transcribing voice-message media first.
-
-        Steer bypasses the inbound STT queue, so a media-only voice follow-up would otherwise
-        silently degrade to queue mode. Uses the single out-of-band STT choke point, so STT runs at
-        most once per message. A partial transcript must not consume the whole attachment.
-        """
+        """Steer bypasses inbound STT. Keep incomplete voice messages in the FIFO."""
         text = (event.text or "").strip()
         paths = self._pending_event_audio_paths(event)
         if not paths:
@@ -586,14 +581,11 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         )
         if not successful_transcripts:
             return ""
-        if len(successful_transcripts) != len(paths):
-            # Telegram can attach the same recording directly and through a reply.
-            distinct = await asyncio.to_thread(_dedupe_audio_paths, paths)
-            if len(successful_transcripts) != len(distinct):
-                return ""
-        if paths != event.media_urls:
-            return ""  # Media merged during transcription belongs in the FIFO.
-        return (enriched_text or "").strip()
+        # Telegram can attach the same recording directly and through a reply.
+        count = len(successful_transcripts)
+        if count != len(paths) and count != len(await asyncio.to_thread(_dedupe_audio_paths, paths)):
+            return ""
+        return (enriched_text or "").strip() if paths == event.media_urls else ""
 
     def _steer_text_with_origin(self, text: str, event: MessageEvent) -> str:
         """Keep event origin in this injection, never in the cached system prompt. In a shared
