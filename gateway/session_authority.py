@@ -199,7 +199,7 @@ class SessionAuthority:
         self.waiters = {}
         self.events = {}
         self.native_waiters = set()
-        self.queued_preemptions = set()
+        self.queued_preemptions = {}
         self.pending_results = {}
         # (epoch, execution, generation, sequence, operation) -> (the worker persist write in flight,
         # its (session, payload)). An identical resend joins it instead of queueing another
@@ -782,16 +782,63 @@ class SessionAuthority:
         current = self.logical_owner(entry.session_id) if entry is not None else session_id
         return current if current in self.sessions else session_id
 
-    def _preempt_while_queued(self, admission_id, launch):
-        # A redelivery can replay its queued receipt. Keep one waiter until cancellation or yield.
-        if admission_id in self.queued_preemptions:
+    def media_waiting(self, key):
+        return any(route == key for route, _ in self.queued_preemptions.values())
+
+    def _start_queued_work(self, admission_id, event, *, refresh=False):
+        # One ownership token per admission. Cancellation or claim invalidates even a
+        # database read already in flight. A delayed receipt cannot inherit a new token.
+        if admission_id in self.queued_preemptions or admission_id in self.cancel_obligations:
             return
-        self.queued_preemptions.add(admission_id)
+        launch = getattr(event, '_preempt_on_admission', None)
+        prefetch = getattr(self.runner, '_prefetch_admitted_voice', None)
+        if not launch and not prefetch:
+            return
+        route = (self.runner._session_key_for_source(event.source)
+                 if launch and self.runner._is_preempting_media(event) else None)
+        token = (route, object())
+        self.queued_preemptions[admission_id] = token
 
         def queued():
-            return admission_id in self.queued_preemptions and admission_id not in self.cancel_obligations
+            return (self.queued_preemptions.get(admission_id) is token
+                    and admission_id not in self.cancel_obligations)
 
-        launch(queued).add_done_callback(lambda _: self.queued_preemptions.discard(admission_id))
+        def start():
+            if not queued():
+                return
+            if prefetch:
+                event._voice_admission = (id(self), admission_id)
+                prefetch(event)
+            if launch:
+                launch(queued)
+            else:
+                self.queued_preemptions.pop(admission_id, None)
+
+        if refresh:
+            task = asyncio.create_task(self._refresh_queued(admission_id, queued, start))
+            self.runner._retain_background_task(task)
+        else:
+            start()
+
+    async def _refresh_queued(self, admission_id, queued, start):
+        # Viewer publication failed after commit. Retry only the ownership read, never the write.
+        delay = _CLAIM_RETRY_MIN_S
+        while queued() and not self.runner._draining:
+            await asyncio.sleep(delay)
+            if not queued() or self.runner._draining:
+                return
+            try:
+                row = await asyncio.to_thread(get_session_admission, self.db, admission_id=admission_id)
+            except sqlite3.OperationalError as exc:
+                if not is_sqlite_lock_error(exc):
+                    raise
+                delay = min(2 * delay, _CLAIM_RETRY_MAX_S)
+                continue
+            if row and row['status'] == 'queued':
+                start()
+            elif queued():
+                self.queued_preemptions.pop(admission_id, None)
+            return
 
     def _admitted(self, ref, event, row):
         if event is not None:
@@ -799,25 +846,21 @@ class SessionAuthority:
             if row['status'] == 'queued' and (committed := getattr(event, '_on_commit', None)):
                 committed()  # a queued slash command's ack follows its commit
             mark_producer_admission(self, event, row)
-        pending = ()
+        pending = None
         try:
             pending = self._publish_pending(ref)
         except sqlite3.OperationalError as exc:
             if not is_sqlite_lock_error(exc):
                 raise
-            # The drain still gets scheduled. Skip speculative work without a fresh snapshot (#6594).
+            # The drain still gets scheduled. Recover the ownership read separately (#6594).
             logging.getLogger(__name__).warning('Admitted input %s not published to viewers: %s',
                                                 row['admission_id'], exc)
         # A worker may have read a queued receipt before cancellation or claim settled.
         # Reuse the current queue snapshot rather than reviving a stale delivery.
-        if event is not None and row['status'] == 'queued' and any(
+        if event is not None and row['status'] == 'queued' and (pending is None or any(
             item['admission_id'] == row['admission_id'] and item['status'] == 'queued' for item in pending
-        ):
-            if prefetch := getattr(self.runner, '_prefetch_admitted_voice', None):
-                event._voice_admission = (id(self), row['admission_id'])
-                prefetch(event)
-            if launch := getattr(event, '_preempt_on_admission', None):
-                self._preempt_while_queued(row['admission_id'], launch)
+        )):
+            self._start_queued_work(row['admission_id'], event, refresh=pending is None)
         return self._receipt(row)
 
     def _schedule_admitted(self, ref, _receipt=None):
@@ -1042,7 +1085,7 @@ class SessionAuthority:
         # The only place a queued row becomes terminal: every observer kind that waits on
         # the admission (native delivery, API/webhook/hosted waiters, ACP and viewer streams)
         # settles here, or a cancelled row that never reaches _drain blocks them forever.
-        self.queued_preemptions.discard(admission_id)
+        self.queued_preemptions.pop(admission_id, None)
         if cancel := getattr(self.runner, '_cancel_admitted_voice', None):
             cancel(self, admission_id)
         live = self.sessions[ref.session_id]
@@ -1404,6 +1447,7 @@ class SessionAuthority:
         """The claim's execution stamp, in the same tracked task as its commit: no observer (or
         retirement's join) ever sees a committed claim that no execution stamp names."""
         if row:  # None or False (the head changed under the write) claimed nothing
+            self.queued_preemptions.pop(row['admission_id'], None)
             with live.event_stream.lock:
                 live.event_stream.execution = {
                     'authority_epoch': self.epoch, 'execution_generation': row['generation'],

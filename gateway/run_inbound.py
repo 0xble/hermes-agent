@@ -1003,8 +1003,7 @@ class GatewayInboundMixin(
         # photo-only follow-up; adapter-level batching absorbs them.
         if event.message_type == MessageType.PHOTO:
             logger.debug("PRIORITY photo follow-up for session %s — queueing without interrupt", _quick_key)
-            self._hm_merge_pending_for_source(source, _quick_key, event)
-            return True, None
+            return True, self._queue_busy_followup(event, _quick_key)
         return False, None
 
     def _hm_drop_held_input(self, event: MessageEvent) -> None:
@@ -1248,7 +1247,12 @@ class GatewayInboundMixin(
                 )
 
         preemptible_input = event.message_type == MessageType.TEXT or event.message_type in _PREEMPTING_MEDIA_TYPES
-        if (running_agent is _AGENT_PENDING_SENTINEL or media_preempts or text_busy):
+        if human_preempts and mode == "steer" and event.message_type == MessageType.TEXT:
+            from gateway.session_authorities import active_authority
+            owner = active_authority(self)
+            if owner is not None and owner.media_waiting(_quick_key):
+                text_busy = True
+        if running_agent is _AGENT_PENDING_SENTINEL or media_preempts or text_busy:
             if human_preempts:
                 if ((mode == "queue" and (event.message_type == MessageType.TEXT or media_preempts))
                         or (mode == "steer" and preemptible_input)):
@@ -1315,13 +1319,18 @@ class GatewayInboundMixin(
             event, source, enabled=bool(self._relay_fyi_passive_enabled(source)),
         ):
             effective_busy_input_mode = "queue"
-        if effective_busy_input_mode in ("queue", "steer") and self._is_preempting_media(event):
+        adapter = self._delivery_adapter_for(source)
+        media = self._is_preempting_media(event)
+        waiting = self._human_media_waiting(_quick_key, adapter)
+        if effective_busy_input_mode in ("queue", "steer") and (media or waiting or self._overflow_queue(_quick_key)):
             state = self._peek_session_state(_quick_key)
             grace = self._hm_in_telegram_grace(event, source, _quick_key)
-            preempt = not grace and self._human_busy_input(event) and self._human_preempts_autonomous_turn(event, state)
-            if preempt or self._pending_event_audio_paths(event):
-                refusal = self._queue_busy_followup(event, _quick_key, state if preempt else None)
-                if not grace and state and state.turn.agent is _AGENT_PENDING_SENTINEL and event._gateway_accepted:
+            setup = state and state.turn.agent is _AGENT_PENDING_SENTINEL
+            machine = self._human_busy_input(event) and self._human_preempts_autonomous_turn(event, state)
+            if grace or setup or (machine and (waiting or media)) or self._pending_event_audio_paths(event):
+                yield_turn = machine and media and not grace
+                refusal = self._queue_busy_followup(event, _quick_key, state if yield_turn else None)
+                if not grace and setup and event._gateway_accepted:
                     return pending_setup_busy_notice(self, _quick_key, source)
                 return refusal
         if self._hm_busy_telegram_grace_queue(event, source, _quick_key, effective_busy_input_mode):

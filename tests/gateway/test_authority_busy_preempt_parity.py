@@ -56,6 +56,18 @@ async def _setup(tmp_path, monkeypatch, mode, *, run_drain=False):
     return runner, authority, source, agent, sent, turn
 
 
+async def _commit_busy(runner, authority, event, source, key):
+    from tests.waiting import async_wait_until
+    task = asyncio.create_task(runner._hm_admit_to_fifo(authority, event, source, key, True))
+    try:
+        await async_wait_until(lambda: event._gateway_accepted or task.done(), timeout=5, what='busy routing')
+        if task.done():
+            await task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 def _admitted(authority):
     return [row for sid in authority.sessions
             for row in list_session_admissions(authority.db, session_id=sid, pending_only=False)]
@@ -856,8 +868,10 @@ async def test_recording_after_machine_settlement(tmp_path, monkeypatch, path):
 
 
 @pytest.mark.asyncio
-async def test_classic_queue_text_waits_behind_machine_media(tmp_path, monkeypatch):
-    runner, authority, source, _, _, turn = await _setup(tmp_path, monkeypatch, 'queue')
+@pytest.mark.parametrize('mode', ['queue', 'steer'])
+@pytest.mark.parametrize('path', ['adapter', 'priority', 'authority'])
+async def test_text_waits_behind_machine_media(tmp_path, monkeypatch, mode, path):
+    runner, authority, source, _, _, turn = await _setup(tmp_path, monkeypatch, mode)
     agent = _RedirectableAgent()
     agent._executing_tools = True
     _goal_turn(runner, source, turn, agent)
@@ -869,11 +883,24 @@ async def test_classic_queue_text_waits_behind_machine_media(tmp_path, monkeypat
     tasks = []
     monkeypatch.setattr(runner, '_retain_background_task', tasks.append)
     try:
-        assert await runner._handle_active_session_busy_message(first, key)
-        await asyncio.sleep(0)
-        assert await runner._handle_active_session_busy_message(second, key)
+        clip = tmp_path / 'a.ogg'
+        clip.write_bytes(b'OggS')
+        first.media_urls = [str(clip)]
+        monkeypatch.setattr(runner, '_prefetch_admitted_voice', lambda *args: None)
+        for event, mid in ((first, 'recording'), (second, 'next')):
+            event.message_id = mid
+            if path == 'authority':
+                await _commit_busy(runner, authority, event, source, key)
+            elif path == 'priority':
+                await runner._hm_handle_running_session_message(event, source, key)
+            else:
+                assert await runner._handle_active_session_busy_message(event, key)
+            await asyncio.sleep(0)
         assert not agent.steers and not agent.redirects and not agent.interrupts
-        assert runner._overflow_queue(key) == [second]
+        if path == 'authority':
+            assert [row['request_id'] for row in _admitted(authority)] == ['recording', 'next']
+        else:
+            assert runner._overflow_queue(key) == [second]
     finally:
         agent._executing_tools = False
         await asyncio.gather(*tasks)
@@ -1009,6 +1036,69 @@ async def test_cancelled_recording_does_not_end_machine_work(tmp_path, monkeypat
     finally:
         agent._executing_tools = False
         await asyncio.gather(*tasks)
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('full', [False, True])
+@pytest.mark.parametrize('setup', [False, True])
+async def test_priority_burst_boundary(tmp_path, monkeypatch, full, setup):
+    from gateway.run import _AGENT_PENDING_SENTINEL
+    from gateway.session_ingress import QUEUE_FULL_REPLY
+    runner, authority, source, _, _, turn = await _setup(tmp_path, monkeypatch, 'queue')
+    turn.event.reply_expected = True
+    if setup:
+        turn.agent = _AGENT_PENDING_SENTINEL
+    key = runner._session_key_for_source(source)
+    monkeypatch.setattr(runner, '_prefetch_queued_voice_transcript', lambda *args: None)
+    monkeypatch.setattr(runner, '_BUSY_QUEUE_MAX_PENDING', 2 if full else 3)
+    photo = MessageEvent(text='photo', source=source, message_type=MessageType.PHOTO,
+                         media_urls=['a.jpg'], media_types=['image/jpeg'])
+    voice = MessageEvent(text='', source=source, message_type=MessageType.VOICE,
+                         media_urls=['b.ogg'], media_types=['audio/ogg'])
+    last = MessageEvent(text='after', source=source, reply_expected=True)
+    if not setup:
+        last.message_type, last.media_urls, last.media_types = MessageType.PHOTO, ['c.jpg'], ['image/jpeg']
+    try:
+        for event in (photo, voice, last):
+            reply = await runner._hm_handle_running_session_message(event, source, key)
+        assert (reply == QUEUE_FULL_REPLY) == full
+        assert photo.text == 'photo' and photo.media_urls == ['a.jpg']
+        assert runner._overflow_queue(key) == ([voice] if full else [voice, last])
+    finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cancel', [False, True])
+async def test_locked_viewer_still_yields(tmp_path, monkeypatch, cancel):
+    import sqlite3
+    from gateway.session_contract import SessionActor, SessionRef
+    runner, authority, source, agent, _, turn = await _setup(tmp_path, monkeypatch, 'queue')
+    _goal_turn(runner, source, turn, agent)
+    key = runner._session_key_for_source(source)
+    tasks = []
+    monkeypatch.setattr(runner, '_retain_background_task', tasks.append)
+    publish = authority._publish_pending
+
+    def locked(ref):
+        monkeypatch.setattr(authority, '_publish_pending', publish)
+        raise sqlite3.OperationalError('database is locked')
+
+    monkeypatch.setattr(authority, '_publish_pending', locked)
+    monkeypatch.setattr(runner, '_effective_busy_text_mode', lambda _: 'queue')
+    try:
+        event = MessageEvent(text='hello', source=source, message_id='lock', reply_expected=True)
+        await _commit_busy(runner, authority, event, source, key)
+        row, = _admitted(authority)
+        if cancel:
+            actor = SessionActor('human', 'default', frozenset({'session:submit', 'session:control'}), 'cli')
+            ref = SessionRef('default', next(iter(authority.sessions)))
+            await authority.cancel_queued(actor, ref, row['admission_id'])
+        while tasks:
+            await asyncio.wait_for(tasks.pop(0), 5)
+        assert len(agent.interrupts) == int(not cancel)
+    finally:
         authority.db.close()
 
 
@@ -1262,7 +1352,8 @@ async def test_voice_admission_precedes_stt_and_rechecks_children(tmp_path, monk
         assert not await runner._hm_busy_preempt(event, source, key)
         assert not agent.redirects and not agent.steers and not agent.interrupts
         assert event.media_urls == ['note.ogg'] and event.text == 'caption'
-        authority._preempt_while_queued(1, getattr(event, '_preempt_on_admission'))
+        monkeypatch.setattr(runner, '_prefetch_admitted_voice', lambda *args: None)
+        authority._start_queued_work(1, event)
         if race in ('tools', 'takeover'):
             await asyncio.wait_for(probing.wait(), 3)
             try:
