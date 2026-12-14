@@ -27,7 +27,16 @@ the outage. No single job's recovery resolves the shared row, so an open one tha
 failure for `DEPENDENCY_OUTAGE_GAP_SECONDS` re-opens as `detected` on the next failure and pages
 again as a new outage.
 
+A recurring job whose agent reported such a 503 from its own model route, in a turn whose tool
+tally shows no dispatched tool, is re-run on the bounded model-unreachable ladder (5, 15, 30
+minutes) in `cron/unreachable_retry.py`, and its failure notice waits for the ladder. A 503 that
+wraps an upstream credit or billing wall, a turn that ran any tool, and jobs the ladder already
+excludes (pre-run script, monitor source, scoped manual run, run-now) keep the immediate alert.
+Before this, one overloaded minute on the shared proxy failed a daily payroll check until the
+next day (2026-12-07 to 12-09).
+
 Source surfaces: `cron/dependency_timeout.py`, `cron/incidents.py`, `cron/scheduler.py`,
+`cron/unreachable_retry.py`,
 `cron/scheduler_authority.py`, `hermes_cli/gateway_client.py`,
 `hermes_cli/gateway_runtime_discovery.py`. Landed from
 https://github.com/0xble/hermes-agent/pull/1271.
@@ -37,4 +46,6 @@ https://github.com/0xble/hermes-agent/pull/1271.
 Retire when upstream names the stalled dependency in detached cron failures and deduplicates a
 shared dependency outage into one incident. Roll back by reverting this logical patch.
 
-Contract tests: `tests/cron/test_dependency_timeout.py`.
+Contract tests: `tests/cron/test_dependency_timeout.py`,
+`tests/cron/test_unreachable_retry.py::test_agent_reported_model_route_503_is_rerun_only_before_any_tool`,
+`tests/cron/test_unreachable_retry.py::test_a_503_not_reported_by_the_agent_route_is_not_rerun`.

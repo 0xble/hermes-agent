@@ -196,3 +196,33 @@ def test_ladder_reruns_do_not_spend_extra_repeat_budget(tmp_cron_home, monkeypat
     assert held == [True, True, True, False]
     # But a rung whose limit was edited down to the count does retire the job: send its notice.
     assert not ur.will_retry(dict(runs[1], repeat={"times": 1, "completed": 1}))
+
+
+@pytest.mark.parametrize(("message", "result", "flagged"), [
+    # The model route answered 503 before any tool ran: re-run on the ladder.
+    ("HTTP 503: Our servers are currently overloaded. Please try again later.", {}, True),
+    ("HTTP 503: auth_unavailable: no auth available (providers=codex; last upstream error: "
+     "server_is_overloaded: Our servers are currently overloaded.)", {}, True),
+    # A tool already ran in this turn: a re-run could repeat its side effect.
+    ("HTTP 503: servers overloaded", {"tool_calls_attempted": 2, "tool_calls_refused": 0}, False),
+    # A credit wall behind the 503 is not transient; it alerts at once.
+    ("HTTP 503: auth_unavailable: no auth available (last upstream error: Your credit balance "
+     "is too low to access the Anthropic API.)", {}, False),
+    # Any other agent-reported failure keeps its normal alert.
+    ("HTTP 400: invalid_request_error", {}, False),
+])
+def test_agent_reported_model_route_503_is_rerun_only_before_any_tool(message, result, flagged):
+    from cron.dependency_timeout import agent_reported_failure
+
+    job = {"id": "payroll-check", "schedule": {"kind": "cron", "expr": "0 8 * * *"}}
+    cause = ur.flag_transient_retry_failure(job, agent_reported_failure(message), None,
+                                            {"failed": True, **result})
+    assert (cause == ur.MODEL_UNREACHABLE_CAUSE) is flagged
+    assert bool(job.get("_model_unreachable")) is flagged
+
+
+def test_a_503_not_reported_by_the_agent_route_is_not_rerun():
+    """A bare 503 from a tool or the job's own code carries no model-route provenance."""
+    job = {"id": "payroll-check", "schedule": {"kind": "cron", "expr": "0 8 * * *"}}
+    assert ur.flag_transient_retry_failure(
+        job, RuntimeError("HTTP 503: servers overloaded"), None, {"failed": True}) is None
