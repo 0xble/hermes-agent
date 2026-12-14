@@ -630,21 +630,27 @@ async def test_unstamped_turn_does_not_settle_a_tick_this_gateway_claimed(loop_e
 
 
 @pytest.mark.asyncio
-async def test_unstamped_turn_releases_a_tick_claimed_before_this_gateway_started(loop_env):
+async def test_unstamped_turn_releases_a_legacy_tick_claimed_before_this_gateway_started(loop_env):
     runner = _make_runner()
     await GatewayRunner._handle_loop_command(runner, _make_event("/loop 5m poll CI"))
     mgr = loops.LoopManager(session_id="sid-gateway-loop")
     assert mgr.state is not None
     mgr.state.next_due_at = time.time() - 1
     loops.save_loop("sid-gateway-loop", mgr.state)
-    assert loops.LoopManager(session_id="sid-gateway-loop").fire_tick() is not None
-    runner._gateway_started_at = time.time() + 1
+    assert mgr.fire_tick() is not None
+    # Legacy claims had no named admission that could still answer after recovery.
+    assert mgr.state.queued_turn
+    mgr.state.queued_turn = ""
+    loops.save_loop("sid-gateway-loop", mgr.state)
+    runner._gateway_started_at = mgr.state.last_fired_at + 1
 
     await GatewayRunner._post_turn_loop_completion(
         runner, session_entry=_FakeSessionEntry(), source=None,
         final_response="still polling", loop_tick=None,
     )
-    assert loops.load_loop("sid-gateway-loop").awaiting_response is False
+    recovered = loops.load_loop("sid-gateway-loop")
+    assert recovered.awaiting_response is False
+    assert recovered.status == "active" and recovered.ticks_fired == 1
 
 
 def test_slash_command_wake_is_fenced_after_its_tick_completes_but_not_after_a_pause(loop_env):
