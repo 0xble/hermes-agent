@@ -284,18 +284,28 @@ async def run_task(connection, params):
     from persistence.authority.bindings import local_session_id
     from gateway.session_persistence import authority_persistence
     from gateway.session_policy import restore_policy
+    from gateway.session_runtime_workers import tracked_write
     from persistence_assembly import store_location
     authority = connection.authority
     store = authority_persistence(authority)
-    # Resolved off-loop up front: no await separates the saved-claim check from session
-    # creation. The Kanban claim check and its marker share one off-loop transaction; a
-    # concurrent retry of the same attempt meets that marker (same session) or a stale claim.
-    owner_db = str(await asyncio.to_thread((store_location(store.scope) or store.scope.profile_dir).resolve))
     # The dispatcher attempt is the durable request identity, including after the
     # task closes. Retry checks the saved claim, never reinterprets updated cards.
     request_id = 'kanban:' + json.dumps([params.get('board'), params.get('task_id'), params.get('run_id')], separators=(',', ':'))
     sid = local_session_id(authority.profile_id, connection.actor.subject, request_id)
-    saved = store.bindings.receipt(sid) if store.sessions.get(sid) is not None else None
+
+    def saved_claim():
+        return store.bindings.receipt(sid) if store.sessions.get(sid) is not None else None
+
+    def lookup():
+        return str((store_location(store.scope) or store.scope.profile_dir).resolve()), saved_claim()
+
+    owner_db, saved = await asyncio.to_thread(lookup)
+    if saved is None:
+        # Building context reads board history and can persist a quota decision. Keep that work
+        # tracked off the loop. A retry may have committed a frozen policy while we waited.
+        policy, private = await tracked_write(
+            authority, lambda: build_kanban_policy(connection, params, _load_gateway_config()))
+        saved = saved_claim()
     if saved is not None:
         policy = restore_policy(saved.policy)
         context = json.loads(policy.kanban_json or '{}')
@@ -305,7 +315,6 @@ async def run_task(connection, params):
         from gateway.session_local_recovery import restore_local_session_settled
         ref = await restore_local_session_settled(authority, sid)  # store lock: off the loop
     else:
-        policy, private = build_kanban_policy(connection, params, _load_gateway_config())
         # The creation commit (state.db writer) and the store restore run off the loop.
         ref = await create_local_session_async(authority, connection.actor, {'request_id': request_id},
                                                trusted_policy=policy, trusted_secrets=private)
@@ -342,7 +351,6 @@ async def run_task(connection, params):
             # The run row exists from claim time, before any session does; the admitted
             # session is the one the worker executes under, so the run names it from here.
             bind_run_worker_session(conn, params['run_id'], ref.session_id)
-    from gateway.session_runtime_workers import tracked_write
     await tracked_write(authority, admit_claim)
     await connection.resume(ref, {})
     # Finite like the `chat -q` worker it replaced: nobody can answer an approval or clarify in a

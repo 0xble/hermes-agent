@@ -113,6 +113,72 @@ def kanban_owner(tmp_path, monkeypatch):
 _CONFIG = {'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': ['terminal']}}
 
 
+def test_kanban_history_read_leaves_owner_loop_free(kanban_owner, monkeypatch):
+    import threading
+    from gateway.session_kanban import run_task
+    from hermes_cli import kanban_db as kb
+
+    owner = kanban_owner(_CONFIG)
+    original = kb.build_worker_context
+    observed = []
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        resumed = threading.Event()
+
+        def slow_history(*args, **kwargs):
+            loop.call_soon_threadsafe(resumed.set)
+            observed.append(resumed.wait(timeout=2))
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(kb, 'build_worker_context', slow_history)
+        try:
+            first = await run_task(owner.connection, owner.params)
+            assert await run_task(owner.connection, owner.params) == first
+            assert observed == [True], 'the owner loop must tick during history reads and skip them on retry'
+        finally:
+            await owner.close()
+
+    asyncio.run(scenario())
+
+
+def test_kanban_retry_committed_during_policy_build_uses_saved_claim(kanban_owner, monkeypatch):
+    import threading
+    from gateway import session_kanban, session_local
+
+    owner = kanban_owner(_CONFIG)
+    build = session_kanban.build_kanban_policy
+    held, release = threading.Event(), threading.Event()
+
+    def delayed(*args):
+        result = build(*args)
+        held.set()
+        assert release.wait(timeout=15)
+        return result
+
+    async def scenario():
+        monkeypatch.setattr(session_kanban, 'build_kanban_policy', delayed)
+        first = asyncio.create_task(session_kanban.run_task(owner.connection, owner.params))
+        try:
+            assert await asyncio.to_thread(held.wait, 10)
+            monkeypatch.setattr(session_kanban, 'build_kanban_policy', build)
+            winner = await session_kanban.run_task(owner.connection, owner.params)
+
+            async def unexpected_create(*args, **kwargs):
+                pytest.fail('the retry already committed a policy for this attempt')
+
+            monkeypatch.setattr(session_local, 'create_local_session_async', unexpected_create)
+            release.set()
+            assert await first == winner
+            assert len(owner.authority.persistence.admissions.list(session_id=winner['session_id'])) == 1
+        finally:
+            release.set()
+            await asyncio.gather(first, return_exceptions=True)
+            await owner.close()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize('mode', ['deny', 'approve'])
 def test_durable_kanban_admission_preserves_headless_policy_in_worker(kanban_owner, mode):
     from gateway.session_authority import admission_row
