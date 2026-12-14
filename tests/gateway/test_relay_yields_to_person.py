@@ -50,11 +50,11 @@ async def test_queued_relay_notes_yield_to_the_person_behind_them(_no_retry_cloc
     relay_a = _plugin_row('relay-a', 'session-relay', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
     relay_b = _plugin_row('relay-b', 'session-relay', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
     photo = _person_row('photo', 'm-photo', media=['image/jpg'])
-    row, passing = await retry.claimable_head(object(), [relay_a, relay_b, photo])
+    row, passing, _ = await retry.claimable_head(object(), [relay_a, relay_b, photo])
     assert row is photo
     assert passing == ('relay-a', 'relay-b')
     # The relay notes run, in order, once the person's input is gone.
-    row, passing = await retry.claimable_head(object(), [relay_a, relay_b])
+    row, passing, _ = await retry.claimable_head(object(), [relay_a, relay_b])
     assert row is relay_a and passing == ()
 
 
@@ -63,7 +63,7 @@ async def test_people_keep_their_own_order_ahead_of_a_relay(_no_retry_clock):
     relay = _plugin_row('1', 'session-relay', 'a')
     photo = _person_row('2', 'm1', media=['image/jpg'])
     text = _person_row('3', 'm2')
-    row, passing = await retry.claimable_head(object(), [relay, photo, text])
+    row, passing, _ = await retry.claimable_head(object(), [relay, photo, text])
     assert row is photo and passing == ('1',)
 
 
@@ -73,11 +73,11 @@ async def test_unproven_input_does_not_pass_a_relay(_no_retry_clock):
     unknown = _person_row('2', 'm1')
     del unknown['payload']['native_text_v1']['attended_activity']
     person = _person_row('3', 'm2')
-    assert await retry.claimable_head(object(), [relay, unknown, person]) == (relay, ())
+    assert await retry.claimable_head(object(), [relay, unknown, person]) == (relay, (), None)
     identity = '["completion","job",123]'
     note = {'admission_id': '4', 'status': 'queued', 'principal_id': 'automation:local',
             'request_id': identity, 'payload': {'local_automation_v1': {'identity': identity}}}
-    assert await retry.claimable_head(object(), [relay, note, person]) == (relay, ())
+    assert await retry.claimable_head(object(), [relay, note, person]) == (relay, (), None)
 
 
 @pytest.mark.asyncio
@@ -85,25 +85,25 @@ async def test_deferred_relay_still_allows_desktop_submission(_no_retry_clock, m
     relay = _plugin_row('1', 'session-relay', 'a')
     local = {'admission_id': '2', 'principal_id': 'desktop', 'request_id': 'submit',
              'status': 'queued', 'payload': {'text': 'help'}}
-    assert await retry.claimable_head(object(), [relay, local]) == (relay, ())
+    assert await retry.claimable_head(object(), [relay, local]) == (relay, (), None)
     monkeypatch.setattr(retry, 'retry_state', lambda store, admission_id: {'due_at': float('inf')})
-    assert await retry.claimable_head(object(), [relay, local]) == (local, ('1',))
+    assert await retry.claimable_head(object(), [relay, local]) == (local, ('1',), float('inf'))
 
 
 @pytest.mark.asyncio
 async def test_other_plugin_turns_keep_their_fifo_place(_no_retry_clock):
     other = _plugin_row('1', 'desk', 'a')
     person = _person_row('2', 'm1')
-    row, passing = await retry.claimable_head(object(), [other, person])
+    row, passing, _ = await retry.claimable_head(object(), [other, person])
     assert row is other and passing == ()
     # A relay behind a non-yielding plugin turn never lets a person jump that turn.
     relay = _plugin_row('3', 'session-relay', 'b')
-    row, passing = await retry.claimable_head(object(), [relay, other, person])
+    row, passing, _ = await retry.claimable_head(object(), [relay, other, person])
     assert row is relay and passing == ()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('deferred_until', [0, 5, 'cancel_head'])
+@pytest.mark.parametrize('deferred_until', [0, 5, 'cancel_head', 'expiry_at_write', 'conflicts'])
 async def test_relay_gets_a_turn_even_under_continuous_native_input(tmp_path, monkeypatch, deferred_until):
     from gateway.reply_latency import stamp_received
     from gateway.session_contract import SessionRef
@@ -140,24 +140,80 @@ async def test_relay_gets_a_turn_even_under_continuous_native_input(tmp_path, mo
 
             monkeypatch.setattr(admissions, 'claim', cancel_first)
             deferred_until = 0
-        if deferred_until:
+        if deferred_until == 'expiry_at_write':
+            from types import SimpleNamespace
+
+            now = 1
+            monkeypatch.setattr(retry, 'time', SimpleNamespace(time=lambda: now))
+            monkeypatch.setattr(retry, 'retry_state', lambda store, admission_id: {'due_at': 2})
+            admissions = authority.persistence.admissions
+            claim = admissions.claim
+
+            def expire(**kwargs):
+                nonlocal now
+                if len(seen) == 4:
+                    now = 2
+                return claim(**kwargs)
+
+            monkeypatch.setattr(admissions, 'claim', expire)
+        elif isinstance(deferred_until, int) and deferred_until:
             monkeypatch.setattr(retry, 'retry_state', lambda store, admission_id: {
                 'due_at': float('inf') if len(seen) < deferred_until else 0})
         assert await runner._admit_plugin_injection(
             adapter, source, session_key=metadata['gateway_session_key'], session_id=ref.session_id,
             content='relay', plugin_id='session-relay')
-        for i in range(6):
+
+        async def person(i):
             event = MessageEvent(text=str(i), source=adapter.build_source(**_SOURCE, message_id=str(i)),
                                  message_id=str(i))
             assert stamp_received(event) is not None
             with native_callback(runner, event, tmp_path):
                 await authority.admit_native(event)
+        if deferred_until == 'conflicts':
+            await person(0)
+            conflicts = _cancel_conflicting_people(monkeypatch, authority, ref, person)
+            expected = ['relay']
+        else:
+            for i in range(6):
+                await person(i)
+            expected = list('012345')
+            expected.insert(5 if deferred_until == 5 else 4, 'relay')
         await authority._drain(ref)
-        expected = list('012345')
-        expected.insert(max(4, deferred_until), 'relay')
+        if deferred_until == 'conflicts':
+            assert conflicts == ['0', '1']
         assert seen == expected
     finally:
         runner.session_store.close_all_db_handles()
+
+
+def _cancel_conflicting_people(monkeypatch, authority, ref, person):
+    from gateway import session_envelope
+    from persistence.core.errors import AuthorityRefusal
+
+    check = session_envelope.check_native_route
+    loop = asyncio.get_running_loop()
+    conflicts = []
+
+    def queue_second_after_snapshot(store, admission_id):
+        monkeypatch.setattr(retry, 'retry_state', original)
+        asyncio.run_coroutine_threadsafe(person(1), loop).result(timeout=5)
+        return original(store, admission_id)
+
+    original = retry.retry_state
+
+    async def conflict(runner, payload, *args):
+        if payload['text'] not in ('0', '1'):
+            return await check(runner, payload, *args)
+        row = next(item for item in authority._pending_rows(ref) if item['payload']['text'] == payload['text'])
+        authority.persistence.admissions.cancel(epoch=authority.epoch, admission_id=row['admission_id'])
+        conflicts.append(payload['text'])
+        if len(conflicts) == 1:
+            # Both recovery snapshots see only the innocent relay. The next selection sees new input.
+            monkeypatch.setattr(retry, 'retry_state', queue_second_after_snapshot)
+        raise AuthorityRefusal('admission_conflict')
+
+    monkeypatch.setattr(session_envelope, 'check_native_route', conflict)
+    return conflicts
 
 
 @pytest.mark.asyncio
@@ -225,19 +281,19 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
 
                 monkeypatch.setattr(admissions, 'claim', admit_before_write)
             if stop == 'cancel_held':
-                ready = retry.retry_ready
+                ready = retry.retry_deadline
                 authority.sessions[ref.session_id].task = asyncio.current_task()
                 monkeypatch.setattr(authority, '_schedule', schedule.__get__(authority))
 
                 async def cancel_held(owner, row):
-                    monkeypatch.setattr(retry, 'retry_ready', ready)
+                    monkeypatch.setattr(retry, 'retry_deadline', ready)
                     for item in authority._pending_rows(ref):
                         if item['request_id'] in authority.sessions[ref.session_id].held_requests:
                             before = authority.persistence.admissions.get(admission_id=item['admission_id'])
                             await authority._commit_cancel(ref, item['admission_id'], before)
                     return await ready(owner, row)
 
-                monkeypatch.setattr(retry, 'retry_ready', cancel_held)
+                monkeypatch.setattr(retry, 'retry_deadline', cancel_held)
             if stop in ('during_claim', 'late_photo'):
                 original = authority._classic_turn_holds
 

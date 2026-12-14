@@ -177,7 +177,7 @@ _RELAY_PASS_LIMIT = 4
 
 
 async def claimable_head(authority, queued, *, passed_head=('', 0)):
-    """``(row, passing)``: the queued row the next claim validates and the ids it may pass.
+    """``(row, passing, expires)``: selected input, skipped ids and expiry of a backoff pass.
 
     Normally the FIFO head. A queued unattended turn (goal continuation, Kanban wake, relay,
     cron or process notice) yields to the first person's input queued behind it: a synthetic
@@ -194,12 +194,14 @@ async def claimable_head(authority, queued, *, passed_head=('', 0)):
     person's turn depends on a note from another session landing first.
     """
     if not queued:
-        return None, ()
+        return None, (), None
     head = queued[0]
-    ready = await retry_ready(authority, head)
+    deadline = await retry_deadline(authority, head)
+    ready = deadline <= time.time()
     if ready and not _can_yield(head, passed_head):
-        return head, ()
-    return _select(head, queued[1:], ready=ready)
+        return head, (), None
+    selected, passing = _select(head, queued[1:], ready=ready)
+    return selected, passing, deadline if passing and not ready else None
 
 
 def _can_yield(head, passed_head):
@@ -224,8 +226,11 @@ def _select(head, tail, *, ready):
     return head, ()
 
 
-def claim_guard(first, passed_head):
+def claim_guard(first, passed_head, expires):
     """Recheck priority under the writer lock, without consulting mutable owner state."""
+    if expires is not None:
+        # A blocked head may have exhausted its passes or require stronger proof once ready.
+        return lambda records: time.time() < expires
     if first is None or not _can_yield(first, passed_head):
         return None
 
@@ -261,6 +266,10 @@ def _yields_to_person(row):
 
 
 async def retry_ready(authority, row):
+    return await retry_deadline(authority, row) <= time.time()
+
+
+async def retry_deadline(authority, row):
     """Honor a proven refusal's deadline without probing the executor's model or credentials.
 
     Initial admissions, notes and managed-worker handoffs must reach their own executor.
@@ -269,6 +278,6 @@ async def retry_ready(authority, row):
     still run before every eventual claim.
     """
     if not is_automation(row):
-        return True
+        return 0
     state = await asyncio.to_thread(retry_state, authority_persistence(authority), row['admission_id'])
-    return state.get('due_at', 0) <= time.time()
+    return state.get('due_at', 0)
