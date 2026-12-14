@@ -171,7 +171,11 @@ def _clear_refusal(authority, row):
                                                                   admission_id=row['admission_id'])
 
 
-async def claimable_head(authority, queued):
+# Give a burst of human messages priority without starving a runnable relay in a busy chat.
+_RELAY_PASS_LIMIT = 4
+
+
+async def claimable_head(authority, queued, *, passed_head=('', 0)):
     """``(row, passing)``: the queued row the next claim validates and the ids it may pass.
 
     Normally the FIFO head. A queued unattended turn (goal continuation, Kanban wake, relay,
@@ -191,14 +195,29 @@ async def claimable_head(authority, queued):
     if not queued:
         return None, ()
     head = queued[0]
-    if await retry_ready(authority, head) and not _yields_to_person(head):
-        return head, ()
+    from gateway.run_plugin_injection import relay_admission
+    if await retry_ready(authority, head):
+        if not _yields_to_person(head):
+            return head, ()
+        if passed_head[0] == head['admission_id'] and passed_head[1] >= _RELAY_PASS_LIMIT and relay_admission(head):
+            return head, ()
     for index, row in enumerate(queued[1:], 1):
         if not _yields_to_person(row):
             if _person_input(row):
+                if any(map(relay_admission, queued[:index])) and not _native_person(row):
+                    break
                 return row, tuple(item['admission_id'] for item in queued[:index])
             break
     return head, ()
+
+
+def _native_person(row):
+    # Relay turns borrow the person's source. Only native ingress stamps a human receipt.
+    native = (row.get('payload') or {}).get('native_text_v1') or {}
+    return (str(row.get('principal_id')).startswith('messaging:')
+            and (native.get('attended_activity') or {}).get('received_at') is not None
+            and not (native.get('source') or {}).get('is_bot')
+            and 'automation' not in native and 'webhook_delivery' not in native)
 
 
 def _person_input(row):

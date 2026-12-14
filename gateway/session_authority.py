@@ -131,6 +131,8 @@ class LiveSession:
     pause_notified: bool = False
     # Failed-delegation wakes run in a row with no viewer (session_completion_notes.UNATTENDED_WAKE_LIMIT).
     unattended_wakes: int = 0
+    # Count committed overtakes of the same queue head, never preflight reads or stopped claims.
+    passed_head: tuple[str, int] = ('', 0)
     mutation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Held by the FIFO claim and by compress across its summarization (LOCAL compress runs outside
     # ``mutation_lock`` so admissions are not parked behind an LLM call; messaging /compress holds
@@ -1521,7 +1523,8 @@ class SessionAuthority(SessionAuthorityDrainMixin):
             if any(row['status'] == 'unknown' for row in pending):
                 raise AuthorityRefusal('unknown_execution')
             from gateway.session_automation_retry import claimable_head
-            first, passing = await claimable_head(self, [row for row in pending if row['status'] == 'queued'])
+            first, passing = await claimable_head(self, [row for row in pending if row['status'] == 'queued'],
+                                                  passed_head=live.passed_head)
             from gateway.session_queue_hold import holds_head
             if holds_head(live, pending, first):
                 return 'held', first
@@ -1628,6 +1631,8 @@ class SessionAuthority(SessionAuthorityDrainMixin):
                         # The Stop's hold may have published this row as started: show it queued (held).
                         self._publish_pending(ref)
                         return 'held'
+                    previous, count = live.passed_head
+                    live.passed_head = (passing[0], count + 1 if previous == passing[0] else 1) if passing else ('', 0)
                 return self._stamp_claim(ref, live, admission_row(claimed) if claimed else claimed)
             row = await tracked_write(self, lambda: store.admissions.claim(
                 epoch=self.epoch, session_id=ref.session_id, gate=self.gate_refusal(owned_work=True), head=head,
@@ -1734,7 +1739,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
                         queued = [admission_row(row) for row in await asyncio.to_thread(
                             authority_persistence(self).admissions.list, session_id=ref.session_id)
                             if row.status == 'queued']
-                        head, _passing = await claimable_head(self, queued)
+                        head, _passing = await claimable_head(self, queued, passed_head=live.passed_head)
                         head = head['admission_id'] if head is not None else None
                         if head is not None and head != conflicted:
                             conflicted = head

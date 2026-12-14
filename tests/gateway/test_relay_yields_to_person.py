@@ -38,14 +38,14 @@ def _person_row(admission_id, message_id, media=()):
     }
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def _no_retry_clock(monkeypatch):
     monkeypatch.setattr(retry, 'retry_state', lambda store, admission_id: {})
     monkeypatch.setattr(retry, 'authority_persistence', lambda authority: None)
 
 
 @pytest.mark.asyncio
-async def test_queued_relay_notes_yield_to_the_person_behind_them():
+async def test_queued_relay_notes_yield_to_the_person_behind_them(_no_retry_clock):
     relay_a = _plugin_row('relay-a', 'session-relay', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
     relay_b = _plugin_row('relay-b', 'session-relay', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
     photo = _person_row('photo', 'm-photo', media=['image/jpg'])
@@ -58,7 +58,7 @@ async def test_queued_relay_notes_yield_to_the_person_behind_them():
 
 
 @pytest.mark.asyncio
-async def test_people_keep_their_own_order_ahead_of_a_relay():
+async def test_people_keep_their_own_order_ahead_of_a_relay(_no_retry_clock):
     relay = _plugin_row('1', 'session-relay', 'a')
     photo = _person_row('2', 'm1', media=['image/jpg'])
     text = _person_row('3', 'm2')
@@ -67,7 +67,19 @@ async def test_people_keep_their_own_order_ahead_of_a_relay():
 
 
 @pytest.mark.asyncio
-async def test_other_plugin_turns_keep_their_fifo_place():
+async def test_unproven_input_does_not_pass_a_relay(_no_retry_clock):
+    relay = _plugin_row('1', 'session-relay', 'a')
+    unknown = _person_row('2', 'm1')
+    del unknown['payload']['native_text_v1']['attended_activity']
+    person = _person_row('3', 'm2')
+    assert await retry.claimable_head(object(), [relay, unknown, person]) == (relay, ())
+    note = _plugin_row('4', 'desk', 'b')
+    note['payload'] = {'local_automation_v1': {'identity': '["completion","job"]'}}
+    assert await retry.claimable_head(object(), [relay, note, person]) == (relay, ())
+
+
+@pytest.mark.asyncio
+async def test_other_plugin_turns_keep_their_fifo_place(_no_retry_clock):
     other = _plugin_row('1', 'desk', 'a')
     person = _person_row('2', 'm1')
     row, passing = await retry.claimable_head(object(), [other, person])
@@ -76,3 +88,39 @@ async def test_other_plugin_turns_keep_their_fifo_place():
     relay = _plugin_row('3', 'session-relay', 'b')
     row, passing = await retry.claimable_head(object(), [relay, other, person])
     assert row is relay and passing == ()
+
+@pytest.mark.asyncio
+async def test_relay_gets_a_turn_even_under_continuous_native_input(tmp_path, monkeypatch):
+    from gateway.session_contract import SessionRef
+    from gateway.platforms.event import MessageEvent
+    from gateway.session_ingress_context import native_callback
+    from gateway.session_results import execution_result
+    from tests.gateway.test_automation_notification_category import _SOURCE, _native_owner
+
+    runner, authority, adapter, source, metadata = await _native_owner(tmp_path, monkeypatch, 'seed')
+    ref = SessionRef(authority.profile_id, metadata['gateway_session_id'])
+    seen = []
+
+    async def execute(event):
+        seen.append(event.text)
+        result = execution_result.get()
+        assert result is not None
+        result['result'] = {'final_response': '', 'messages': [], 'api_calls': 1}
+
+    monkeypatch.setattr(runner, '_handle_message', execute)
+    try:
+        await authority._drain(ref)
+        seen.clear()
+        assert await runner._admit_plugin_injection(
+            adapter, source, session_key=metadata['gateway_session_key'], session_id=ref.session_id,
+            content='relay', plugin_id='session-relay')
+        for i in range(6):
+            event = MessageEvent(text=str(i), source=adapter.build_source(**_SOURCE, message_id=str(i)),
+                                 message_id=str(i))
+            vars(event)['_attended_activity_received_at'] = 1000.0 + i
+            with native_callback(runner, event, tmp_path):
+                await authority.admit_native(event)
+        await authority._drain(ref)
+        assert seen == ['0', '1', '2', '3', 'relay', '4', '5']
+    finally:
+        runner.session_store.close_all_db_handles()
