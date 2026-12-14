@@ -535,10 +535,15 @@ _FORMAT_JOB_OPTIONAL_KEYS = (
     "monitor_state", "no_agent", "enabled_toolsets", "workdir", "interpreter", "timezone")
 
 
-def _format_job(job: dict[str, Any]) -> dict[str, Any]:
+def _format_job(job: dict[str, Any], *, listed: bool = False) -> dict[str, Any]:
     from agent.redact import redact_sensitive_text
 
-    run_state = job_running_state(job)
+    # Only list_jobs supplies a fresh batch snapshot. Mutations need a new lookup.
+    if listed and "running" in job:
+        running, running_since = job["running"], job.get("running_since")
+    else:
+        run_state = job_running_state(job)
+        running, running_since = run_state["was_running"], run_state["run_started_at"]
     prompt = str(job.get("prompt") or "")
     skills = _canonical_skills(job.get("skill"), job.get("skills"))
     job_id = str(job.get("id") or "unknown")
@@ -572,8 +577,8 @@ def _format_job(job: dict[str, Any]) -> dict[str, Any]:
         "enabled": job.get("enabled", True),
         # Derive from enabled so half-paused records never render as paused.
         "state": effective_job_state(job),
-        "running": run_state["was_running"],
-        "running_since": run_state["run_started_at"],
+        "running": running,
+        "running_since": running_since,
         "paused_at": job.get("paused_at"),
         "paused_reason": job.get("paused_reason"),
     }

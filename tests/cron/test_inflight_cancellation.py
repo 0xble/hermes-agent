@@ -299,6 +299,13 @@ def test_list_jobs_reads_live_detached_rows_in_one_query(isolated_store, monkeyp
     assert all(not listed[job["id"]]["running"] for job in created[1:])
     assert len(calls) <= 2  # latest_executions + live_executions, independent of job count
 
+    calls.clear()
+    rendered = {job["job_id"]: job for job in dispatch("list")["jobs"]}
+    for job_id, row in listed.items():
+        assert rendered[job_id]["running"] is row["running"]
+        assert rendered[job_id]["running_since"] == row["running_since"]
+    assert len(calls) <= 2  # Formatting the tool response must not query each job again.
+
 
 def test_remove_survives_unreadable_execution_ledger(isolated_store, monkeypatch):
     """A ledger read error after the removal saved must not skip the rest of removal."""
