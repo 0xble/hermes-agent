@@ -14,6 +14,7 @@ from gateway.platforms.event import MessageEvent, MessageType
 from gateway.response_filters import is_fyi_relay_text
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
+from gateway.session_state import SessionState, TurnState
 from plugins.platforms.telegram.adapter import TelegramAdapter
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
 
@@ -353,9 +354,7 @@ async def test_running_session_path_queues_fyi_instead_of_interrupting(monkeypat
     runner._effective_busy_input_mode = lambda _source: "interrupt"
     runner._relay_fyi_passive_enabled = lambda _source=None: True
     runner._hm_busy_interrupt = AsyncMock(side_effect=AssertionError("an FYI must not interrupt"))
-    runner._peek_session_state = lambda _key: SimpleNamespace(
-        turn=SimpleNamespace(agent=object()), conversation=SimpleNamespace(queued_events=[]),
-    )
+    runner._peek_session_state = lambda session_key: SessionState(turn=TurnState(agent=object()))
     event = MessageEvent(text=FYI, source=source, user_id="u1", message_type=MessageType.TEXT)
 
     assert await runner._hm_handle_running_session_message(event, source, key) is None

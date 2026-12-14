@@ -17,6 +17,7 @@ from gateway.config import Platform
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner, _AGENT_PENDING_SENTINEL
 from gateway.session import SessionSource
+from gateway.session_state import SessionState, TurnState
 
 
 KEY = "agent:main:telegram:dm:138358-preagent"
@@ -95,8 +96,8 @@ async def test_pending_followup_acks_after_stall_timeout(monkeypatch):
     runner._effective_busy_input_mode = lambda _source: "interrupt"
     runner._hm_busy_telegram_grace_queue = lambda *_args, **_kwargs: False
     runner._hm_merge_pending_for_source = lambda *_args, **_kwargs: None
-    runner._peek_session_state = lambda _key: SimpleNamespace(
-        turn=SimpleNamespace(
+    runner._peek_session_state = lambda session_key: SessionState(
+        turn=TurnState(
             agent=_AGENT_PENDING_SENTINEL,
             started_ts=time.time() - 400,
             busy_ack_ts=0.0,
@@ -125,8 +126,8 @@ async def test_fresh_pending_followup_stays_silent(monkeypatch):
     runner._hm_busy_telegram_grace_queue = lambda *_args, **_kwargs: False
     merged = []
     runner._hm_merge_pending_for_source = lambda *_args, **_kwargs: merged.append(True)
-    runner._peek_session_state = lambda _key: SimpleNamespace(
-        turn=SimpleNamespace(
+    runner._peek_session_state = lambda session_key: SessionState(
+        turn=TurnState(
             agent=_AGENT_PENDING_SENTINEL,
             started_ts=time.time() - 5,
             busy_ack_ts=0.0,
