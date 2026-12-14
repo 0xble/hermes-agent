@@ -62,20 +62,21 @@ def _has_relay_footer(event: Any) -> bool:
     return bool(lines) and _RELAY_FOOTER_RE.fullmatch(lines[-1]) is not None
 
 
-def _is_relay_event(event: Any) -> bool:
-    return (bool(getattr(getattr(event, "source", None), "delivered_via_upstream_relay", False))
+def _is_relay_event(event: Any, *, transport: bool = True) -> bool:
+    return ((transport and bool(getattr(getattr(event, "source", None), "delivered_via_upstream_relay", False)))
             or (getattr(event, "metadata", None) or {}).get("notification_origin") == "relay_delivery"
             or _has_relay_footer(event))
 
 
-def _is_human_event(event: Any) -> bool:
-    """Recognize positively identified human ingress, default-deny."""
+def _is_human_event(event: Any, *, relay_transport: bool = True) -> bool:
+    """Recognize positively identified human ingress, default-deny. ``relay_transport=False`` reads
+    the upstream connector (``delivered_via_upstream_relay``) as a transport, not as authorship."""
     if event is None or getattr(event, "internal", False):
         return False
     source = getattr(event, "source", None)
     if source is None:
         return False
-    if _is_relay_event(event):
+    if _is_relay_event(event, transport=relay_transport):
         return False
     if _is_machine_ingress(source):
         return False
@@ -121,6 +122,28 @@ def turn_origin_for_event(event: Any) -> str:
     } for candidate in events):
         return "process"
     return "unknown"
+
+
+def carries_person_input(event: Any) -> bool:
+    """A person wrote some of this turn's input (merged follow-ups included), so a person can resend
+    it. Stricter about envelopes and looser about transport than ``turn_origin_for_event``: a relay
+    header on the first or last line marks a relay note, and the upstream connector, which carries a
+    person's Slack or Discord message too, does not by itself make one."""
+    for candidate in _event_chain(event):
+        merged = getattr(candidate, "_merged_person_input", None)
+        if merged is True or (merged is None and person_authored_event(candidate)):
+            return True
+    return False
+
+
+def person_authored_event(event: Any) -> bool:
+    """Classify a single event from the fields available after native restoration."""
+    from gateway.response_filters import is_agent_origin_text
+    from gateway.session_cli_turn import cli_turn
+
+    origin = cli_turn(getattr(event, "message_id", None)).get("turn_origin")
+    return origin == "user" or (origin is None and _is_human_event(event, relay_transport=False)
+                                and not is_agent_origin_text(getattr(event, "text", "")))
 
 
 def is_goal_continuation_event(event_or_text: Any) -> bool:
@@ -429,8 +452,13 @@ class MessageEvent:
         (self.reply_to_message_id, self.reply_to_text, self.reply_to_author_id,
          self.reply_to_author_name, self.reply_to_is_own_message) = other.reply_context()
 
+    def remember_merged_authorship(self, other: "MessageEvent") -> None:
+        """Capture authorship before joining text moves relay headers onto or off the edges."""
+        self._merged_person_input = carries_person_input(self) or carries_person_input(other)
+
     def absorb_debounced_text(self, other: "MessageEvent") -> None:
         """This held (debounced) turn now carries *other*'s text as well."""
+        self.remember_merged_authorship(other)
         if other.text:
             self.text = f"{self.text}\n{other.text}" if self.text else other.text
         self.allow_gateway_control = self.allow_gateway_control and other.allow_gateway_control

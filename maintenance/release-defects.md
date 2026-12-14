@@ -1644,3 +1644,26 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
 - Retire when upstream lets workers save prepared summaries and keeps refused
   best-effort sidecars non-fatal. Guard:
   `tests/persistence_sqlite/workers/test_runtime_worker_prepared_summary.py`.
+
+## Setup-timeout resend notice on automated turns
+
+- Fork patch identity: `release-defects`.
+- `gateway/run_turn_setup_guard.py::run_preagent_setup` answered every pre-agent setup
+  timeout with "Please resend your message" unless the sender was a known bot. A session-relay
+  note and a loop tick queued behind a held session lease in the same Telegram topic each timed
+  out and told the owner to resend a message he never sent.
+- `_resend_notice_owed` sends the notice only for a turn carrying a person's input:
+  `gateway/platforms/event.py::carries_person_input` (merged follow-ups included), the restart
+  resume of a person's turn (`_resume_human`), or a person's `session.steer` latched for this
+  claim before it adopted an agent (`_person_steer_latched`, lost at settlement otherwise). The
+  bot-peer rule still applies first. Automated turns keep the error log, stack dump and failed
+  admission result; /stop and /new are unchanged.
+- `carries_person_input` treats a relay header on the first or last line as a relay note
+  (`is_agent_origin_text`), and treats the upstream connector's `delivered_via_upstream_relay` as
+  a transport, since it also carries a person's Slack or Discord message. `turn_origin_for_event`
+  is unchanged.
+- Guards: `tests/gateway/test_preagent_setup_timeout.py`, including the relay-note and loop-tick
+  incidents, a header-first relay on the owner's account, connector-delivered person and relay
+  messages, merged and resumed person turns, and a loop tick steered by a person during setup.
+- Upstream-origin: upstream `run_turn_setup_guard.py` (PR #153667) has the same bot-only check
+  at `9a8f5e4f4c97`. Retire when upstream gates the notice on human origin.

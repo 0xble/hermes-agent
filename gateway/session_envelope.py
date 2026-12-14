@@ -150,6 +150,8 @@ def _adapter_event(event, **changes):
             projected = copy(event)
         projected._native_absorbed_synthetic = _absorbed_synthetic(event)
     projected = _drop_remote_media(projected)
+    if (merged := getattr(event, '_merged_person_input', None)) is not None:
+        projected._merged_person_input = merged
     if recovery_id := getattr(event, '_hermes_recovery_id', None):
         projected._hermes_recovery_id = recovery_id
     return projected
@@ -373,6 +375,11 @@ def _native_payload(runner, event, provenance, fresh_roles=False, encoded_source
                 'route': runner.session_store._generate_session_key(event.source),
                 'event': deepcopy({name: getattr(event, name) for name in _EVENT_FIELDS}),
                 'timestamp': event.timestamp.isoformat()}
+    if (merged := getattr(event, '_merged_person_input', None)) is not None:
+        from gateway.platforms.event import person_authored_event
+        # Preserve existing fingerprints when the restored text alone tells the same story.
+        if person_authored_event(event) != merged:
+            envelope['merged_person_input'] = merged
     if (received_at := getattr(event, '_attended_activity_received_at', None)) is not None:
         # Arrival survives FIFO restoration, including a restart.
         envelope['attended_activity'] = {
@@ -512,6 +519,8 @@ def restore_native(payload, runner=None):
                         message_type=MessageType(envelope.get('message_type', 'text')),
                         media_urls=restore_native_media(envelope.get('media', [])),
                         **deepcopy(envelope['event']))
+    if type(envelope.get('merged_person_input')) is bool:
+        event._merged_person_input = envelope['merged_person_input']
     if activity := envelope.get('attended_activity'):
         event._attended_activity_received_at = activity['received_at']
         event._attended_activity_marked = activity['marked']
