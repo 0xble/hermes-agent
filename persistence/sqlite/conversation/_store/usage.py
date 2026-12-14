@@ -196,7 +196,7 @@ def get_prompt_cache_clock(holder: StoreHolder, session_id: str) -> dict[str, An
     "generation": prompt_cache_generation}``. ``last_assistant_at`` is the resume fallback for
     sessions stored before the clock existed, and only for sessions whose counters show the cache
     was ever read or written."""
-    holder.flush_for_read()
+    holder.flush_for_read(session_id)
     row = holder._read_one(
         "SELECT s.prompt_cache_clock, CASE WHEN COALESCE(s.cache_read_tokens, 0) + COALESCE(s.cache_write_tokens, 0) > 0"
         " THEN (SELECT MAX(m.timestamp) FROM messages m WHERE m.session_id = s.id AND m.role = 'assistant'"

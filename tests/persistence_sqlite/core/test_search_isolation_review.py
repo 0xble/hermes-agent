@@ -144,12 +144,12 @@ def test_get_session_keeps_exact_totals_outside_search(db, monkeypatch):
     from persistence.sqlite.conversation._store.search_runtime import search_operation
 
     flushes = []
-    monkeypatch.setattr(db, "flush_token_counts", lambda: flushes.append(True))
+    monkeypatch.setattr(db, "flush_token_counts", lambda *, session_id: flushes.append(session_id))
     with search_operation(db):
         assert get_session(db, "tip")["id"] == "tip"
     assert flushes == []
     assert get_session(db, "tip")["id"] == "tip"
-    assert flushes == [True]
+    assert flushes == ["tip"]
 
 
 def test_priority_rechecks_after_slow_checkout(db, monkeypatch):

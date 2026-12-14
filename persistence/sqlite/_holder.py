@@ -145,7 +145,7 @@ class ReadHolder(Protocol):
     def _read_one(self, sql: str, params: Any = ()) -> Optional[sqlite3.Row]: ...
     def _read_all(self, sql: str, params: Any = ()) -> list[sqlite3.Row]: ...
     def flush_token_counts(self) -> bool: ...
-    def flush_for_read(self) -> bool: ...
+    def flush_for_read(self, session_id: Optional[str] = None) -> bool: ...
 
 
 class StoreHolder:
@@ -306,6 +306,7 @@ class StoreHolder:
         self._token_queue_cond = threading.Condition(threading.Lock())
         self._token_writer_thread: Optional[threading.Thread] = None
         self._token_writer_stop = self._token_writer_busy = False
+        self._token_batch_sessions: set[str] = set()
         self._token_atexit_hook: Optional[Callable[[], None]] = None
         # Opened via persistence.sqlite._registry.acquire(): close() releases a refcount instead.
         # Set True when this instance is opened via persistence.sqlite._registry.acquire(). Makes close() a no-op so the
@@ -1783,6 +1784,14 @@ class StoreHolder:
             # close() ran: enqueueing would drop the delta silently, so apply inline.
             _apply_token_delta(self, session_id, kwargs)
 
+    def _claim_token_batch_locked(self) -> list[tuple[str, dict[str, Any]]]:
+        """Claim a nonempty queue under the condition. Publish busy before emptying the queue."""
+        batch = list(self._token_queue)
+        self._token_batch_sessions = {sid for sid, _ in batch}
+        self._token_writer_busy = True
+        self._token_queue.clear()
+        return batch
+
     def _apply_claimed_batch(self, batch) -> bool:
         """Apply a batch whose ``busy`` flag the caller already claimed, then release. False when part
         of it was requeued (see ``_apply_token_batch``)."""
@@ -1790,12 +1799,12 @@ class StoreHolder:
             return self._apply_token_batch(batch)
         finally:
             with self._token_queue_cond:
+                self._token_batch_sessions.clear()
                 self._token_writer_busy = False
                 self._token_queue_cond.notify_all()
 
-    def flush_token_counts(self, timeout: float = 5.0) -> bool:
-        """Block until every queued token delta has been applied. False on timeout (callers
-        then read totals stale by the queued deltas). Never raises."""
+    def flush_token_counts(self, timeout: float = 5.0, *, session_id: Optional[str] = None) -> bool:
+        """Wait for queued usage, optionally for a single session. False on timeout."""
         # Lock-free fast path: reads queue-then-busy (see ordering notes below).
         if not self._token_queue and not self._token_writer_busy:
             return True
@@ -1803,15 +1812,18 @@ class StoreHolder:
         with self._token_queue_cond:
             deadline = time.monotonic() + timeout
             while self._token_queue or self._token_writer_busy:
+                # A single-row read needs only its own deltas. Check both sides of the
+                # handoff under the same lock, including after a refused batch is requeued.
+                if (session_id is not None and session_id not in self._token_batch_sessions
+                        and all(sid != session_id for sid, _ in self._token_queue)):
+                    return True
                 # A live writer is authoritative even when stop-flagged: draining here would
                 # race its in-flight batch and reorder deltas (breaking last-non-None-wins /
                 # first-accounted-route / COALESCE-backfill fields). Only a dead writer lets
                 # the caller take leftovers; a claimed busy means "wait".
                 thread = self._token_writer_thread
                 if (thread is None or not thread.is_alive()) and not self._token_writer_busy:
-                    self._token_writer_busy = True
-                    batch = list(self._token_queue)
-                    self._token_queue.clear()
+                    batch = self._claim_token_batch_locked()
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -1821,7 +1833,7 @@ class StoreHolder:
             return self._apply_claimed_batch(batch)
         return True
 
-    def flush_for_read(self) -> bool:
+    def flush_for_read(self, session_id: Optional[str] = None) -> bool:
         """Read-side token barrier. On a thread running an asyncio loop it never waits: the writer can sit
         behind another connection's write lock, and a gateway handler reading a session there would freeze
         every socket for up to the 5 s flush budget. That read sees totals stale by the queued deltas,
@@ -1834,7 +1846,7 @@ class StoreHolder:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            return self.flush_token_counts()
+            return self.flush_token_counts(session_id=session_id)
         return self.flush_token_counts(timeout=0.0)
 
     def _token_writer_loop(self) -> None:
@@ -1852,11 +1864,7 @@ class StoreHolder:
                 if not self._token_queue:
                     self._token_writer_thread = None
                     return  # stop requested and fully drained
-                # busy BEFORE clearing the queue: flush's lock-free fast path must never see
-                # "empty and idle" while a popped batch is unapplied.
-                self._token_writer_busy = True
-                batch = list(self._token_queue)
-                self._token_queue.clear()
+                batch = self._claim_token_batch_locked()
             self._apply_claimed_batch(batch)
 
     def _apply_token_batch(self, batch: list[tuple[str, dict[str, Any]]]) -> bool:
@@ -1941,11 +1949,7 @@ class StoreHolder:
                         join_timeout, len(self._token_queue))
                     return
                 self._token_queue_cond.wait(remaining)
-            # busy BEFORE clearing the queue (same ordering as the writer loop).
-            batch = list(self._token_queue)
-            if batch:
-                self._token_writer_busy = True
-                self._token_queue.clear()
+            batch = self._claim_token_batch_locked() if self._token_queue else []
         if batch:
             # A requeue here means the writer mutex stayed busy past the write patience; close()
             # takes that same mutex next without a bound, so retrying keeps the old wait-it-out
@@ -1954,9 +1958,7 @@ class StoreHolder:
                 with self._token_queue_cond:
                     if self._token_writer_busy or not self._token_queue:
                         return
-                    self._token_writer_busy = True
-                    batch = list(self._token_queue)
-                    self._token_queue.clear()
+                    batch = self._claim_token_batch_locked()
 
     def _drain_token_queue_at_exit(self) -> None:
         with contextlib.suppress(Exception):  # never fatal at interpreter shutdown

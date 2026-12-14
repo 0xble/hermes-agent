@@ -210,6 +210,57 @@ class TestCoalescing:
 
 
 class TestReaderFlush:
+    def test_single_session_reads_ignore_only_unrelated_usage(self, db, monkeypatch):
+        from concurrent.futures import ThreadPoolExecutor
+        from persistence.sqlite.conversation._store.sessions import get_recent_session_model_route
+        from persistence.sqlite.conversation._store.usage import get_prompt_cache_clock
+
+        for sid in ("busy", "queued", "interactive"):
+            create_session(db, sid, "test")
+        entered, release = threading.Event(), threading.Event()
+        original = sqlite_usage.update_token_counts
+
+        def gated(holder, session_id, **kwargs):
+            if session_id == "busy":
+                entered.set()
+                assert release.wait(15)
+            return original(holder, session_id, **kwargs)
+
+        monkeypatch.setattr(sqlite_usage, "update_token_counts", gated)
+        waiting = {sid: threading.Event() for sid in ("busy", "queued")}
+        wait = db._token_queue_cond.wait
+        reader = threading.local()
+
+        def observe_wait(timeout=None):
+            if (sid := getattr(reader, "sid", None)) in waiting:
+                waiting[sid].set()
+            return wait(timeout)
+
+        def read(sid):
+            reader.sid = sid
+            return get_session(db, sid)
+
+        def unrelated():
+            get_recent_session_model_route(db, "interactive")
+            get_prompt_cache_clock(db, "interactive")
+            return read("interactive")
+
+        monkeypatch.setattr(db._token_queue_cond, "wait", observe_wait)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            try:
+                db.queue_token_counts("busy", input_tokens=3)
+                assert entered.wait(5)
+                db.queue_token_counts("queued", input_tokens=7)
+                readers = [pool.submit(read, sid) for sid in waiting]
+                assert all(event.wait(3) for event in waiting.values())
+                assert pool.submit(unrelated).result(timeout=2)["input_tokens"] == 0
+                assert not any(f.done() for f in readers)
+                assert not db.flush_token_counts(timeout=0)
+            finally:
+                release.set()
+            assert [f.result()["input_tokens"] for f in readers] == [3, 7]
+        assert db.flush_token_counts()
+
     def test_get_session_sees_queued_deltas(self, db):
         """get_session drains the queue first, so readers observe exact
         totals even while the writer is mid-backlog."""

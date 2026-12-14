@@ -1596,3 +1596,17 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
 - Retire when upstream bounds both lookups and preserves the retry horizon.
   See `tests/persistence_sqlite/core/test_lock_hold_indexes.py` and
   `tests/persistence_sqlite/housekeeping/test_settled_result_compaction.py`.
+
+## Session accounting during turn startup
+
+- Fork patch identity: `release-defects`.
+- In `persistence/sqlite/_holder.py`, keep the sessions in the active batch
+  visible under the same lock as queued deltas. Reads of a single session,
+  model route or prompt cache clock wait only for usage queued or being
+  written for that session. Global totals, explicit flushes and shutdown
+  still drain all sessions.
+  Preserve the nonblocking event loop and recall behavior.
+- Retire when upstream provides equivalent isolation and passes
+  `tests/agent/test_async_token_accounting.py` and
+  `tests/gateway/test_loop_lock_waits.py`. Reverting restores global read
+  waits without changing stored usage or schema.

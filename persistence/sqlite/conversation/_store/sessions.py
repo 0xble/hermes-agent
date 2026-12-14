@@ -846,9 +846,9 @@ def session_yolo_enabled(session_meta: Optional[dict[str, Any]]) -> bool:
 
 
 def get_session(holder: ReadHolder, session_id: str) -> Optional[dict[str, Any]]:
-    """Get a session by ID (drains queued token deltas first so cost readers see exact totals). A retired
+    """Get a session by ID (drains its own token deltas first so cost readers see exact totals). A retired
     session awaiting its paged reclaim reads as gone."""
-    holder.flush_for_read()
+    holder.flush_for_read(session_id)
     row = holder._read_one(
         "SELECT s.*, COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved, "
         "COALESCE(tp.prompt, s.tool_names) AS _tool_names_resolved "
@@ -876,7 +876,7 @@ def get_recent_session_model_route(holder: StoreHolder, session_id: str) -> Opti
     highest ``api_call_count`` forever, and /status and /usage would keep calling it current.
     ``rowid DESC`` breaks same-timestamp ties toward the route that first appeared later; without
     it SQLite's temp-sort order is unspecified and the retired route can win."""
-    holder.flush_for_read()
+    holder.flush_for_read(session_id)
     row = holder._read_one(
         """SELECT model, billing_provider, billing_base_url, billing_mode,
                       api_call_count
