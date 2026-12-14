@@ -3108,6 +3108,7 @@ def edit_task(
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
+    question: Optional[str] = None,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent parks
@@ -3116,7 +3117,8 @@ def block_task(
     promote it into a context-free respawn and it never reads as waiting on a
     human; after 24 h of continuous waiting it routes to ``triage`` as ``needs_input``. ``transient`` still counts
     toward the loop breaker so a forever-flaky task escalates. True on any
-    transition.
+    transition. *question* (the decision a human must make) rides on the
+    event payload so a notifier can deliver it.
 
     An already-``blocked`` card that the failure breaker parked UNTYPED
     (``block_kind IS NULL``, no live run) is classified in place when *kind*
@@ -3151,9 +3153,10 @@ def block_task(
             ).rowcount
             if classified != 1:
                 return False
-            _append_event(conn, task_id, "blocked", {
-                "kind": kind, "reason": reason, "classified_in_place": True,
-            })
+            classified_payload = {"kind": kind, "reason": reason, "classified_in_place": True}
+            if question:
+                classified_payload["question"] = question
+            _append_event(conn, task_id, "blocked", classified_payload)
             return True
         source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
         requested_kind = kind
@@ -3200,6 +3203,8 @@ def block_task(
         if rekind_reason:
             payload["requested_kind"] = requested_kind
             payload["rekind_reason"] = rekind_reason
+        if question:
+            payload["question"] = question
         sql = f"""
                 UPDATE tasks
                    SET status        = '{new_status}',
