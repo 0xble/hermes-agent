@@ -1,4 +1,4 @@
-"""Read-only canonical admission fences for dispatcher reclaim paths."""
+"""Canonical admission fences and unbound-run diagnostics for dispatcher reclaim paths."""
 from contextlib import closing
 import json
 from pathlib import Path
@@ -53,7 +53,8 @@ def owner_reclaim_paused(conn, task_id):
             # Interrupted still pauses the generic reclaim paths; owner_attempt_provably_over decides
             # when nothing can still be running it.
             return row[1] == 'interrupted'
-        if row is None or row[0] in {'queued', 'unknown'}:
+        if (row is None or row[0] in {'queued', 'unknown'}
+                or not _has_execution_event(conn, task_id, ('worker_bound',))):
             return True
         from hermes_cli.process_identity import worker_birth
         return worker_birth(psutil.Process(receipt['pid'])) != receipt['birth']
@@ -93,32 +94,6 @@ def bound_interpreter_gone(conn, task_id):
     return not _worker_alive(bound.get('pid'), bound.get('started_at'))
 
 
-def _owner_process_gone(receipt) -> bool:
-    """True when the receipt's own pid is gone, or its number now belongs to another process.
-
-    The identity rule ``owner_reclaim_paused`` already applies: a live pid whose ``birth``
-    differs is a recycled number, not the owner. A zombie keeps its birth until reaped but has
-    already exited, so liveness goes through the dispatcher's zombie-aware ``_pid_alive``. A live pid we cannot compare (no ``birth``
-    recorded) and an unreadable one are never proof of death.
-    """
-    try:
-        pid = int(receipt['pid'])
-    except (KeyError, TypeError, ValueError):
-        return False
-    from hermes_cli import kanban_db as kb
-    if not kb._pid_alive(pid):
-        return True  # absent, or an exited zombie still waiting to be reaped
-    try:
-        from hermes_cli.process_identity import worker_birth
-        current = worker_birth(psutil.Process(pid))
-    except psutil.NoSuchProcess:
-        return True
-    except psutil.Error:
-        return False
-    birth = receipt.get('birth')
-    return birth is not None and current != birth
-
-
 def _run_worker_pids(conn, task_row, task_id):
     """Every worker pid recorded for the task's current run, with its spawn fingerprint."""
     recorded = [(task_row['worker_pid'], task_row['worker_started_at'])]
@@ -129,34 +104,12 @@ def _run_worker_pids(conn, task_row, task_id):
 
 
 def owner_attempt_provably_over(conn, task_id) -> bool:
-    """True when an unresolved owner receipt cannot still be executing this attempt.
-
-    ``owner_reclaim_paused`` is about effects: an admission that may still be in flight is
-    never repeated. It must not also mean the run keeps its claim forever. A paused run whose
-    owner died, or whose owner settled the admission after losing its worker, may never have
-    written a ``worker_bound`` event, so ``bound_interpreter_gone`` cannot speak for it. This
-    asks the question that matters — can anything still be executing this attempt? — from
-    evidence the board already keeps:
-
-      * the run never bound an interpreter (a bound run is the crash sweep's to book);
-      * every worker pid recorded for the run (``tasks.worker_pid``, its ``spawned`` and
-        ``worker_bound`` events) is dead or recycled;
-      * and the owner's own admission is SETTLED (``status='terminal'``) with at least one
-        recorded pid, or the host-local claim has EXPIRED with no heartbeat inside
-        ``DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS`` and the admission is settled or (pids
-        recorded) the owner's process is gone.
-
-    A settled admission outranks the owner's liveness: the owner is usually the long-lived
-    gateway, alive by design, and it settles a lost managed worker's admission without
-    extending the claim.
-
-    Missing evidence is never proof: no receipt, a live pid whose identity cannot be
-    compared, no recorded pid inside the claim's TTL, or an unreadable clock all return False
-    and the pause holds.
+    """Require terminal settlement and no live launcher. Without recorded pids also require
+    expiry and no fresh heartbeat. An unresolved admission is escalated, not retried.
     """
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_dispatch import _worker_alive
-    if _latest_run_event(conn, task_id, 'worker_bound'):
+    if _has_execution_event(conn, task_id, ('worker_bound',)):
         return False  # a bound run is the crash sweep's to book (bound_interpreter_gone)
     receipt = _owner_receipt(conn, task_id)
     if receipt is None:
@@ -171,7 +124,11 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
         return False
     admission = _admission_row(receipt)
     settled = admission is not None and admission[0] == 'terminal'
-    if settled and pids:
+    # A dead gateway is not a verdict on an admission. Only settlement can release
+    # an unbound claim. A still-queued turn can be picked up by its successor.
+    if not settled:
+        return False
+    if pids:
         return True
     now = int(time.time())
     expires = kb._to_epoch(row['claim_expires'])
@@ -180,8 +137,32 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
     heartbeat = kb._to_epoch(row['last_heartbeat_at'])
     if heartbeat is not None and now - heartbeat <= kb.DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS:
         return False
-    # A lapsed claim: a settled admission is proof; an unsettled one needs recorded pids and a dead owner.
-    return settled or (bool(pids) and _owner_process_gone(receipt))
+    return True
+
+
+def report_unbound_attempts(conn):
+    """Wake the owning topic once per run, even when the submitter still answers polls."""
+    import logging
+    from hermes_cli import kanban_db as kb
+    cutoff = int(time.time()) - 300
+    candidates = conn.execute(
+        "SELECT t.id, r.id AS run_id FROM tasks t JOIN task_runs r ON r.id=t.current_run_id "
+        "WHERE t.status='running' AND r.status='running' AND r.task_id=t.id AND r.started_at<=? "
+        "AND EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=t.id AND e.run_id=r.id "
+        "AND e.kind='owner_admitted' AND e.created_at<=?) "
+        "AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=t.id AND e.run_id=r.id "
+        "AND e.kind IN ('worker_bound','admission_stalled','worker_result'))", (cutoff, cutoff)).fetchall()
+    for task_id, run_id in candidates:
+        # Do not hold the board writer across a read of another profile's state.db.
+        row = _admission_row(_owner_receipt(conn, task_id))
+        status = row[0] if row else 'unverified'
+        with kb.write_txn(conn):
+            if (kb._current_run_id(conn, task_id) != run_id
+                    or _has_execution_event(conn, task_id, ('worker_bound', 'admission_stalled', 'worker_result'))):
+                continue
+            kb._append_event(conn, task_id, 'admission_stalled', {'admission': status}, run_id=run_id)
+        logging.getLogger(__name__).error('Kanban %s run %s not bound after 5 minutes, admission %s',
+                                          task_id, run_id, status)
 
 
 def owner_attempt_note(conn, task_id, lost=None) -> str:

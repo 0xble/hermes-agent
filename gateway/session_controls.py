@@ -920,6 +920,9 @@ class AuthorityConnection:
 
     async def receipt(self, ref, params):
         receipt = await self.authority.receipt(self.actor, ref, params.get('admission_id'))
+        if self.native_owner and receipt.status == 'queued' and receipt.execution_generation is None:
+            from gateway.session_kanban import wake_stranded_card
+            await wake_stranded_card(self, ref, receipt)
         out = asdict(receipt)
         if params.get('include_result') is True and receipt.status == 'terminal':
             # The exact structured result the turn committed with settlement (`finish_result`):

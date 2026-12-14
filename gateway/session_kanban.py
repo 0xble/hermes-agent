@@ -311,6 +311,9 @@ async def run_task(connection, params):
             if marker:
                 if json.loads(marker[0])['session_id'] != ref.session_id:
                     raise RuntimeStoreError('stale_kanban_claim')
+                # Existing markers only authorize a lookup. The original request may still
+                # be between resume and submit, or the claim may already have closed.
+                return False
             else:
                 task = kb.get_task(conn, params['task_id'])
                 if not (task and task.status == 'running' and task.current_run_id == params['run_id'] and task.claim_lock == params['claim_lock']):
@@ -322,28 +325,104 @@ async def run_task(connection, params):
             # The run row exists from claim time, before any session does; the admitted
             # session is the one the worker executes under, so the run names it from here.
             bind_run_worker_session(conn, params['run_id'], ref.session_id)
+            return True
     from gateway.session_runtime_workers import tracked_write
-    await tracked_write(authority, admit_claim)
+    first_request = await tracked_write(authority, admit_claim)
     await connection.resume(ref, {})
     # Finite like the `chat -q` worker it replaced: nobody can answer an approval or clarify in a
     # card (approvals.single_query_mode applies). Never unattended: that is `-z`'s auto-approval.
-    # A retry of an attempt admitted before cards were finite resubmits its committed payload,
-    # so the store returns the original receipt instead of admission_conflict.
+    # Read the original receipt, including cards admitted before the finite marker.
     from hermes_state_runtime import find_session_admission
-    committed = None if not saved else await asyncio.to_thread(find_session_admission, authority.db,
+    committed = None if first_request else await asyncio.to_thread(find_session_admission, authority.db,
         principal_id=connection.actor.subject, session_id=ref.session_id, request_id=request_id)
+    if committed is not None:
+        receipt = await authority.receipt(connection.actor, ref, committed['admission_id'])
+        if receipt.status == 'queued' and receipt.execution_generation is None:
+            await wake_stranded_card(connection, ref, receipt)
+        return {'session_id': ref.session_id, 'receipt': asdict(receipt)}
+
+    def lookup_only(_conn):
+        # A terminal tombstone or a concurrent original commit is still readable, but
+        # absence behind a marker is never authority to create a fresh admission.
+        raise RuntimeStoreError('stale_kanban_claim')
+
     payload: dict = {'text': f'work kanban task {params["task_id"]}'}
-    if committed is None or 'finite' in committed['payload']:
-        payload['finite'] = True
-    # The dispatcher's trusted producer marker (#134889 KB-8): nobody waits on a card attempt, so one
-    # lost across an owner restart settles interrupted instead of pausing the card session. An
-    # attempt main committed without it resubmits unmarked (same digest, original receipt).
-    card = None
-    if committed is None or 'kanban_card_v1' in committed['payload']:
-        card = {'board': context.get('board'), 'task_id': params['task_id'], 'run_id': params['run_id']}
+    payload['finite'] = True
+    # Trusted producer marker: the owner can settle a card lost across restart.
+    card = {'board': context.get('board'), 'task_id': params['task_id'], 'run_id': params['run_id']}
     receipt = await authority.submit(connection.actor, Submission(request_id, ref, payload, 'queue'),
-                                     _kanban_card=card)
+                                     _kanban_card=card, _authorize_write=None if first_request else lookup_only)
     return {'session_id': ref.session_id, 'receipt': asdict(receipt)}
+
+
+def _wakeable_card(authority, sid, admission_id, subject):
+    """Check the exact queued attempt, never create a missing admission or revive a new owner."""
+    import os
+    import psutil
+    from gateway.session_policy import restore_policy
+    from hermes_cli.kanban_db_dispatch import _worker_alive, UNVERIFIED_WORKER_FINGERPRINT
+    from hermes_cli.kanban_owner_recovery import _host_local_lock, _owner_receipt, _has_execution_event
+    from hermes_cli.process_identity import worker_birth
+    from hermes_state_local import local_receipt
+    from hermes_state_runtime import list_session_admissions
+
+    pending = list_session_admissions(authority.db, session_id=sid)
+    if len(pending) != 1:
+        return False
+    row = pending[0]
+    card = row['payload'].get('kanban_card_v1')
+    if (not card or row['admission_id'] != admission_id or row['status'] != 'queued'
+            or row['generation'] is not None or row['owner_epoch'] != authority.epoch
+            or row['principal_id'] != subject):
+        return False
+    policy = restore_policy(local_receipt(authority.db, sid)['policy'])
+    context = json.loads(policy.kanban_json or '{}')
+    if policy.source != 'kanban' or card != {k: context[k] for k in ('board', 'task_id', 'run_id')}:
+        return False
+    tid, run = card['task_id'], card['run_id']
+    request = 'kanban:' + json.dumps([card['board'], tid, run], separators=(',', ':'))
+    if row['request_id'] != request or not _host_local_lock(context['claim_lock']):
+        return False
+    with closing(sqlite3.connect(Path(context['db']).as_uri() + '?mode=ro', uri=True)) as board:
+        board.row_factory = sqlite3.Row
+        board.execute('BEGIN')
+        claim = board.execute(
+            "SELECT t.worker_pid, t.worker_started_at FROM tasks t JOIN task_runs r ON r.id=t.current_run_id "
+            "WHERE t.id=? AND r.task_id=t.id AND r.id=? AND t.status='running' AND r.status='running' "
+            "AND t.claim_lock=? AND r.claim_lock=t.claim_lock AND r.last_heartbeat_at IS NULL "
+            "AND t.worker_pid=r.worker_pid AND t.worker_started_at=r.worker_started_at",
+            (tid, run, context['claim_lock'])).fetchone()
+        marker = _owner_receipt(board, tid) or {}
+        return bool(claim and claim['worker_started_at'] and marker.get('session_id') == sid
+                    and marker.get('request_id') == request and marker.get('pid') == os.getpid()
+                    and marker.get('birth') == worker_birth(psutil.Process())
+                    and marker.get('db') == str(Path(authority.db.db_path).resolve())
+                    and not _has_execution_event(board, tid, ('worker_bound', 'worker_result', 'worker_lost'))
+                    and claim['worker_started_at'] != UNVERIFIED_WORKER_FINGERPRINT
+                    and _worker_alive(claim['worker_pid'], claim['worker_started_at']))
+
+
+async def wake_stranded_card(connection, ref, receipt):
+    """A poll can wake a failed pump once. Only the normal FIFO can lease the turn."""
+    import logging
+    authority = connection.authority
+    live = authority.sessions.get(ref.session_id)
+    if live is None or live.task is None or not live.task.done() or live.kanban_recovery == receipt.admission_id:
+        return
+    failed = live.task
+    if failed.cancelled() or failed.exception() is None or 'session:create' not in connection.actor.capabilities:
+        return
+    live.kanban_recovery = receipt.admission_id
+    try:
+        eligible = await asyncio.to_thread(_wakeable_card, authority, ref.session_id,
+                                           receipt.admission_id, connection.actor.subject)
+    except (OSError, sqlite3.Error, KeyError, TypeError, ValueError):
+        logging.getLogger(__name__).exception('Cannot verify stranded card %s', ref.session_id)
+        return
+    if (eligible and authority.sessions.get(ref.session_id) is live and live.task is failed
+            and not authority.retiring and not authority.runner._draining):
+        logging.getLogger(__name__).warning('Waking failed Kanban drain for admission %s', receipt.admission_id)
+        authority._schedule(ref)
 
 
 def bind_worker_context(frame):

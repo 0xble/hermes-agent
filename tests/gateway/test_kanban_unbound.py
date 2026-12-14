@@ -1,0 +1,132 @@
+"""Exercise a lost Kanban drain with the real owner FIFO, board and receipt poll."""
+import asyncio
+import os
+from contextlib import closing
+from types import SimpleNamespace
+
+import pytest
+
+from tests.gateway.test_session_kanban import _claimed_card
+
+
+def test_concurrent_local_restore_does_not_kill_authorization():
+    from gateway.session_local import LocalSessionAdapter
+    from gateway.session_local_recovery import local_source
+    authority = SimpleNamespace(sessions={}, runner=SimpleNamespace())
+    adapter = LocalSessionAdapter(authority)
+    source = local_source(authority, 'session', 'owner')
+    adapter.register_source(source)
+
+    class ConcurrentRestore:
+        @property
+        def source(self):
+            authority.sessions['new'] = SimpleNamespace(source=None)
+            return None
+
+    authority.sessions.update(other=ConcurrentRestore(), session=SimpleNamespace(source=source))
+    assert adapter.authorize_source(source)
+    del authority.sessions['session']
+    assert not adapter.authorize_source(source)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', ['queued', 'expired', 'reclaimed', 'slow', 'lost', 'persistent', 'wrong_owner', 'unknown', 'missing'])
+async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
+    from gateway import run, session_local_recovery
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
+    from gateway.session_controls import AuthorityConnection
+    from gateway.session_kanban import run_task
+    from hermes_cli.kanban_db_connect import connect
+    from hermes_cli.kanban_db_dispatch import _set_worker_pid
+    from hermes_state_runtime import list_session_admissions
+    from tests.fakes.runtime_owner import initialize_session_authority
+
+    task, _, _, params = _claimed_card(tmp_path, monkeypatch)
+    monkeypatch.setattr(run, '_load_gateway_config', lambda: {
+        'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': []}})
+    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+    runner = SimpleNamespace(session_store=store, _session_db=store._db, adapters={}, _draining=False,
+                             _cached_agent_for=lambda route: None, _adapter_for_source=lambda source: None)
+    owner = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='fixture')
+    client = AuthorityConnection(owner, object(), {'user_id': 'owner', 'native_bootstrap': True})
+    observed = []
+    restore = session_local_recovery.restore_local_session
+    entered, release = asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def preflight(*args):
+        if (not entered.is_set() or state == 'persistent') and list_session_admissions(owner.db, session_id=args[1]):
+            loop.call_soon_threadsafe(entered.set)
+            if state == 'slow':
+                asyncio.run_coroutine_threadsafe(release.wait(), loop).result(10)
+            else:
+                raise RuntimeError('preclaim failure')
+        return restore(*args)
+
+    async def execute(authority, ref, row):
+        observed.append((row['admission_id'], row['generation']))
+        return 'ok'
+
+    monkeypatch.setattr('gateway.session_finite.execute_finite_admission', execute)
+    try:
+        with closing(connect(board='owned')) as board:
+            _set_worker_pid(board, task.id, os.getpid())
+            monkeypatch.setattr(session_local_recovery, 'restore_local_session', preflight)
+            accepted = await run_task(client, params)
+            sid = accepted['session_id']
+            from gateway.session_contract import SessionRef
+            ref = SessionRef(owner.profile_id, sid)
+            live = owner.sessions[sid]
+            await asyncio.wait_for(entered.wait(), 5)
+            first = live.task
+            if state != 'slow':
+                with pytest.raises(RuntimeError, match='preclaim failure'):
+                    await first
+            if state == 'reclaimed':
+                board.execute("UPDATE tasks SET status='ready', current_run_id=NULL")
+            elif state == 'expired':
+                board.execute('UPDATE tasks SET claim_expires=1, last_heartbeat_at=1')
+                board.execute('UPDATE task_runs SET claim_expires=1')
+            elif state == 'missing':
+                from hermes_state_runtime import RuntimeStoreError
+                owner.db._execute_write(lambda c: c.execute('DELETE FROM session_admissions'))
+                with pytest.raises(RuntimeStoreError, match='stale_kanban_claim'):
+                    await run_task(client, params)
+                assert not list_session_admissions(owner.db, session_id=sid, pending_only=False)
+                assert not observed
+                return
+            elif state == 'wrong_owner':
+                board.execute("UPDATE task_events SET payload=json_set(payload,'$.birth',0) WHERE kind='owner_admitted'")
+            elif state == 'unknown':
+                owner.db._execute_write(lambda c: c.execute("UPDATE session_admissions SET status='unknown'"))
+            elif state == 'lost':
+                board.execute("UPDATE tasks SET worker_started_at='recycled|1'")
+            board.commit()
+            aid = accepted['receipt']['admission_id']
+            assert not observed
+            await asyncio.gather(*(client.receipt(ref, {'admission_id': aid}) for _ in range(3)))
+            if state == 'reclaimed':
+                assert (await run_task(client, params))['receipt']['admission_id'] == aid
+            if state == 'slow':
+                assert live.task is first
+                release.set()
+            if state == 'persistent':
+                second = live.task
+                assert second is not first
+                with pytest.raises(RuntimeError, match='preclaim failure'):
+                    await second
+                await client.receipt(ref, {'admission_id': aid})
+                assert live.task is second
+            elif state in ('reclaimed', 'lost', 'wrong_owner', 'unknown'):
+                assert live.task is first
+            else:
+                await live.task
+                assert observed == [(aid, 1)]
+            rows = list_session_admissions(owner.db, session_id=sid, pending_only=False)
+            expected = 'terminal' if observed else 'unknown' if state == 'unknown' else 'queued'
+            assert [(r['admission_id'], r['status']) for r in rows] == [(aid, expected)]
+    finally:
+        release.set()
+        await client.close()
+        owner.db.close()

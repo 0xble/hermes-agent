@@ -43,7 +43,10 @@ class LocalSessionAdapter(BasePlatformAdapter):
             return False
         original, identity = saved
         return (source is original and self._identity(source) == identity
-                and any(live.source is source for live in self.authority.sessions.values()))
+                # Local restore runs off-loop while other routes register and retire.
+                # Snapshot keys, not grants: a removed source must no longer authorize.
+                and any(getattr(self.authority.sessions.get(sid), 'source', None) is source
+                        for sid in tuple(self.authority.sessions)))
 
     @staticmethod
     def _identity(source):

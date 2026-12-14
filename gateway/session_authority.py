@@ -68,6 +68,7 @@ class LiveSession:
     # The messaging ingress tells the platform user once per pause episode (unknown head,
     # preflight refusal), not per message; the drain clears it when the FIFO moves again.
     pause_notified: bool = False
+    kanban_recovery: str | None = None  # one lost-drain wake per card admission
     # Failed-delegation wakes run in a row with no viewer (session_completion_notes.UNATTENDED_WAKE_LIMIT).
     unattended_wakes: int = 0
     mutation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -166,7 +167,7 @@ def _log_drain_failure(task):
     if task.cancelled() or task.exception() is None:
         return
     import logging
-    logging.getLogger(__name__).error('Session drain task died: %r', task.exception())
+    logging.getLogger(__name__).error('Session drain task died', exc_info=task.exception())
 
 
 

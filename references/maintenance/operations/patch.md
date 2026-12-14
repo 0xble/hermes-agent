@@ -26,6 +26,18 @@ rollback and retirement.
 See [FTS writer-side automatic merge](../../../maintenance/fts-writer-automerge.md)
 for the live evidence, contract, verification, rollback and retirement condition.
 
+## Unbound Kanban admissions
+
+A local restore can race session registration before the FIFO claims its head.
+Snapshot the registry keys, recheck live membership and let the original owner's
+receipt poll wake a failed drain once. Only the FIFO claims execution. Unresolved
+attempts raise `admission_stalled` after 5 minutes without authorizing a replay.
+Verify with `tests/gateway/test_kanban_unbound.py` and
+`tests/hermes_cli/test_kanban_owner_receipt_reclaim.py`. After activation compare
+owner markers, admission generations, bindings and run heartbeats on new attempts.
+Roll back by reverting this patch, not by replaying cards. Retire when upstream
+covers the same fencing, single execution and notification tests.
+
 ## kanban-submit-registration (candidate; activation held)
 
 Harden the existing submitter registration before owner admission: resolve

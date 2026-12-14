@@ -157,6 +157,41 @@ def board(tmp_path, monkeypatch):
     scratch.close()
 
 
+@pytest.mark.parametrize('status', ['queued', 'started', 'unknown', None])
+def test_unbound_attempt_is_reported_once_and_never_replayed(board, status):
+    from gateway import kanban_watchers_notifier as notifier
+    run = board.dead_attempt(admission=(status, None) if status else None, heartbeat_age=100000)
+    for _ in range(2):
+        kbd.dispatch_once(board.conn, max_spawn=0)
+    assert board.state('t_ghost')['current_run_id'] == run
+    events = [e for e in board.events('t_ghost') if e['kind'] == 'admission_stalled']
+    assert len(events) == 1
+    assert json.loads(events[0]['payload'])['admission'] == (status or 'unverified')
+    assert 'admission_stalled' in notifier.TERMINAL_KINDS and 'admission_stalled' in notifier._WAKE_KINDS
+
+
+def test_live_unbound_launcher_is_not_progress_and_old_heartbeat_cannot_kill_it(board):
+    pid = os.getpid()
+    run = board.dead_attempt(worker_pid=pid, worker_fingerprint=kbd._process_fingerprint(pid),
+                             owner_pid=pid, owner_birth=worker_birth(psutil.Process()),
+                             admission=('started', None), heartbeat_age=100000)
+    assert kb.release_stale_claims(board.conn, signal_fn=lambda *_: pytest.fail('signalled')) == 0
+    from hermes_cli.kanban_owner_recovery import report_unbound_attempts
+    report_unbound_attempts(board.conn)
+    assert [e['kind'] for e in board.events('t_ghost')].count('admission_stalled') == 1
+    board.event('t_ghost', run, 'worker_bound', {'pid': pid}, NOW)
+    board.conn.commit()
+    assert not owner_reclaim_paused(board.conn, 't_ghost')
+
+
+def test_new_claim_resets_only_the_previous_attempt_heartbeat(board):
+    board.ready('t_fresh')
+    board.conn.execute('UPDATE tasks SET last_heartbeat_at=1')
+    board.conn.commit()
+    task = kb.claim_task(board.conn, 't_fresh')
+    assert task is not None and task.last_heartbeat_at is None
+
+
 # --- the incident shape is named by diagnostics and reclaimed by the platform's own paths --
 
 def test_dead_attempt_behind_an_unresolved_receipt_is_named_and_reclaimed(board):
