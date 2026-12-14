@@ -496,13 +496,17 @@ def _run_worker_turns(agent, frame, history, owner_stopped=lambda: False):
                 _record_checkpoint(context, agent, result, code)
         return result
     except Exception as exc:
-        from agent.runtime_session_store import WorkerPersistenceError
         # Capture the turn's exception before store.close() can mask a card failure.
-        storage_failure = type(exc) is WorkerPersistenceError and exc.args == ('storage_unavailable',)
+        storage_failure = _is_terminal_storage_failure(exc)
         code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
         raise
     finally:
         _record_worker_result(context, code, last_output, storage_failure=storage_failure)
+
+
+def _is_terminal_storage_failure(exc):
+    from agent.runtime_session_store import WorkerPersistenceError
+    return type(exc) is WorkerPersistenceError and exc.args == ('storage_unavailable',)
 
 
 def _record_checkpoint(context, agent, result, code):
@@ -713,13 +717,24 @@ def _run_task_turns(agent, frame, history, context):
     def block(reason):
         with connect_closing() as conn:
             kb.block_task(conn, context['task_id'], reason=reason, expected_run_id=context['run_id'])
+    storage_failures = []
+
     def turn(prompt):
         nonlocal result
-        result = agent.run_conversation(prompt, conversation_history=agent._session_db.get_messages_as_conversation(agent.session_id),
-                                        turn_author=KANBAN_TURN_AUTHOR)
+        try:
+            result = agent.run_conversation(prompt, conversation_history=agent._session_db.get_messages_as_conversation(agent.session_id),
+                                            turn_author=KANBAN_TURN_AUTHOR)
+        except Exception as exc:
+            if _is_terminal_storage_failure(exc):
+                storage_failures.append(exc)
+            raise
         return result.get('final_response', '')
     from hermes_cli.turn_exit import apply_goal_loop_outcome
     goal_result = run_kanban_goal_loop(task_id=context['task_id'], goal_text=context['goal_text'], run_turn=turn,
         task_status_fn=status, block_fn=block, max_turns=context['goal_max_turns'] or DEFAULT_MAX_TURNS,
         first_response=result.get('final_response', ''))
+    if storage_failures:
+        # The goal loop stops on any continuation error. A failed save after tool effects is
+        # this attempt's terminal outcome, never the earlier turn's clean exit.
+        raise storage_failures[0]
     return apply_goal_loop_outcome(result, goal_result)

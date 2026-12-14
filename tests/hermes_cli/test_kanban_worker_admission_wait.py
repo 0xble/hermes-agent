@@ -90,3 +90,27 @@ async def test_an_owner_that_stalls_after_admitting_fails_the_wait_within_the_lo
             # The outer 5 s guard only stops an unbounded wait from hanging the test.
             await real_wait_for(kanban_worker_client._await_receipt(client, params, str(tmp_path / 'kanban.db'), kanban_worker_client._Claim(answered=0.0)), 5)
     assert budgets == [budget] and [r['method'] for r in owner.sent] == ['kanban.run']
+
+
+class _OpenReceiptOwner(_Owner):
+    """Admits, then answers every receipt poll ``started``: the storage outage kept it from settling."""
+
+    async def send(self, raw):
+        req = json.loads(raw)
+        self.sent.append(req)
+        receipt = {'status': 'started', 'admission_id': 'a1'}
+        result = {'session_id': 's1', 'receipt': receipt} if req['method'] == 'kanban.run' else receipt
+        await self.inbox.put(json.dumps({'id': req['id'], 'result': result}))
+
+
+@pytest.mark.asyncio
+async def test_an_unsettled_receipt_ends_on_the_bound_turns_storage_failure(monkeypatch, tmp_path):
+    monkeypatch.setattr(kanban_worker_client, 'RECEIPT_POLL_S', 0)
+    monkeypatch.setattr(kanban_worker_client, 'STORAGE_RESULT_CHECK_S', 0, raising=False)
+    results = iter([{}, {'exit_code': 1, 'last_output': '', 'terminal_storage_failure': True}])
+    monkeypatch.setattr(kanban_worker_client, '_bound_result', lambda params, db: next(results))
+    params = {'board': 'b', 'task_id': 't1', 'run_id': 1, 'claim_lock': 'lock'}
+    async with GatewayClient(_OpenReceiptOwner()) as client:
+        receipt = await asyncio.wait_for(kanban_worker_client._await_receipt(
+            client, params, str(tmp_path / 'kanban.db'), kanban_worker_client._Claim(answered=0.0)), 5)
+    assert receipt['status'] == 'unknown'

@@ -695,9 +695,10 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         "  AND COALESCE(r.started_at, t.started_at) IS NOT NULL "
         "  AND t.worker_pid IS NOT NULL"
     ).fetchall()
-    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill, owner_restart_metadata
+    from hermes_cli.kanban_owner_recovery import (owner_reclaim_blocked, owner_reclaim_blocked_after_kill,
+                                                 owner_restart_metadata, wait_for_bound_result)
     for row in rows:
-        if owner_reclaim_blocked(conn, row["id"]):
+        if owner_reclaim_blocked(conn, row["id"], terminating=True):
             continue
         lock = row["claim_lock"] or ""
         if not lock.startswith(host_prefix):
@@ -730,6 +731,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
             _poll_worker_exit(pid, started_at)
             if _worker_alive(pid, started_at):
                 killed = _sigkill(kill, pid)
+        wait_for_bound_result(conn, tid)
 
         error = f"elapsed {int(elapsed)}s > limit {limit}s"
         with _kb.write_txn(conn):
@@ -813,9 +815,10 @@ def detect_stale_running(
         "WHERE t.status = 'running'"
     ).fetchall()
 
-    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill
+    from hermes_cli.kanban_owner_recovery import (owner_reclaim_blocked, owner_reclaim_blocked_after_kill,
+                                                 wait_for_bound_result)
     for row in rows:
-        if owner_reclaim_blocked(conn, row["id"]):
+        if owner_reclaim_blocked(conn, row["id"], terminating=True):
             continue
         if row["active_started_at"] is None:
             continue
@@ -843,6 +846,7 @@ def detect_stale_running(
                 reason="heartbeat_stale_worker_alive",
             )
             continue
+        wait_for_bound_result(conn, tid)
 
         with _kb.write_txn(conn):
             # Again under the write lock, after the termination wait (see enforce_max_runtime).

@@ -144,3 +144,28 @@ def test_unprovable_claim_denies_retry_and_goal_continuation(tmp_path, monkeypat
     assert result["failed"] and len(agent.calls) == 1 and goal_calls == []
     assert agent.classes == ["interactive"]
     assert session_kanban.worker_exit_code(path, context) == kb.KANBAN_RATE_LIMIT_EXIT_CODE
+
+
+def test_a_goal_continuation_that_fails_to_save_records_the_storage_failure(tmp_path, monkeypatch):
+    """The goal loop swallows a continuation's exception; a failed save after the first turn's
+    effects must still reach the attempt's result, not the first turn's clean exit."""
+    import pytest
+    from agent.runtime_session_store import WorkerPersistenceError
+    from hermes_cli import goals
+
+    path, context, frame = _claimed_frame(tmp_path, monkeypatch, goal_mode=True)
+    monkeypatch.setattr(goals, "judge_goal", lambda *a, **k: ("continue", "more", False, False, False))
+    agent = _Agent([{"completed": True, "final_response": "first"}])
+    first = agent.run_conversation
+
+    def run_conversation(message, conversation_history=None, turn_author=None):
+        if agent.calls:
+            raise WorkerPersistenceError("storage_unavailable")
+        return first(message, conversation_history, turn_author)
+    agent.run_conversation = run_conversation
+
+    with _proxy_config(), pytest.raises(WorkerPersistenceError):
+        session_kanban.run_worker_turns(agent, frame, [])
+
+    result = session_kanban.worker_result(path, context)
+    assert result["exit_code"] == 1 and result["terminal_storage_failure"] is True

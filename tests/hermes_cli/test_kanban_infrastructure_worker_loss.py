@@ -195,6 +195,75 @@ def test_terminal_storage_loss_parks_only_the_bound_attempt(board, monkeypatch, 
         assert row["consecutive_failures"] == 1 and not meta.get("infrastructure")
 
 
+def _storage_result(board, tid, *, pid, foreign=False, expired=False, admission=("terminal", "failed")):
+    """A bound attempt whose turn recorded a typed terminal storage failure."""
+    run = board.running(tid, admission=admission, claim_expires_in=-60 if expired else 900, heartbeat_age=30)
+    lock = board.state(tid)["claim_lock"]
+    if foreign:
+        lock = "foreign-host:" + lock.split(":", 1)[1]
+        board.conn.execute("UPDATE tasks SET claim_lock = ? WHERE id = ?", (lock, tid))
+    binding = dict(pid=pid, claim_lock=lock)
+    board.event(tid, run, "worker_bound", binding, 1)
+    board.event(tid, run, "worker_result", dict(binding, exit_code=1, last_output="",
+                                                 terminal_storage_failure=True), 2)
+    board.conn.commit()
+    return run
+
+
+def test_a_foreign_hosts_storage_result_is_never_requeued_by_ttl_reclaim(board):
+    """Host locality judges pids, not durable evidence: a foreign sweeper must not replay it."""
+    import psutil
+    pid = 3_970_000
+    while psutil.pid_exists(pid):
+        pid += 1
+    _storage_result(board, "t_foreign", pid=pid, foreign=True, expired=True)
+    board.tick()
+    row = board.state("t_foreign")
+    assert (row["status"], row["consecutive_failures"]) == ("running", 0)
+
+
+def test_a_live_submitter_on_an_unsettled_storage_failure_is_timed_out_and_parked(board):
+    """The owner could not settle the admission, so the receipt stays open: max-runtime still
+    ends the submitter, and the run is parked uncharged rather than released for replay."""
+    import psutil
+    pid = 3_975_000
+    while psutil.pid_exists(pid):
+        pid += 1
+    tid = "t_stuck"
+    run = _storage_result(board, tid, pid=pid, admission=("started", None))
+    board.conn.execute("UPDATE tasks SET max_runtime_seconds = 1 WHERE id = ?", (tid,))
+    board.conn.commit()
+    signals = []
+    assert kbd.enforce_max_runtime(board.conn, signal_fn=lambda p, s: signals.append(p)) == []
+    assert signals == [board.state(tid)["worker_pid"]]
+    assert board.state(tid)["status"] == "running"
+    board.tick()
+    row = board.state(tid)
+    meta = json.loads(board.run(run)["metadata"] or "{}")
+    assert (row["status"], row["consecutive_failures"]) == ("blocked", 0)
+    assert meta["terminal_storage_failure"] is True
+
+
+def test_a_live_bound_interpreter_still_writing_its_result_keeps_the_claim(board, monkeypatch):
+    """The submitter died (timeout kill) but the bound interpreter has not recorded its verdict:
+    neither the timeout nor the crash sweep may release a run whose effects are still landing."""
+    import os
+    tid = "t_racing"
+    run = board.running(tid, admission=("started", None), claim_expires_in=900, heartbeat_age=30)
+    lock = board.state(tid)["claim_lock"]
+    board.event(tid, run, "worker_bound", dict(pid=os.getpid(), claim_lock=lock,
+                                               started_at=kbd._process_fingerprint(os.getpid())), 1)
+    board.conn.execute("UPDATE tasks SET max_runtime_seconds = 1 WHERE id = ?", (tid,))
+    board.conn.commit()
+    from hermes_cli import kanban_owner_recovery
+    # The interpreter outlives the wait (it is this test process): the fence must still hold.
+    monkeypatch.setattr(kanban_owner_recovery, "wait_for_bound_result", lambda conn, task_id: None, raising=False)
+    kbd.enforce_max_runtime(board.conn, signal_fn=lambda p, s: None)
+    board.tick()
+    row = board.state(tid)
+    assert (row["status"], row["claim_lock"], row["consecutive_failures"]) == ("running", lock, 0)
+
+
 def test_card_side_worker_exception_is_not_mistaken_for_a_channel_loss(board):
     """The worker's broad exception frame is deliberately not infrastructure."""
     run_id = board.running("t_card_exception", claim_expires_in=900, heartbeat_age=30,

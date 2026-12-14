@@ -125,6 +125,8 @@ async def _discard(events):
 
 # Every poll is an RPC the owner serves on its loop: N workers at 5/s is the load that stalls a busy host.
 RECEIPT_POLL_S = 1.0
+# How often a still-open receipt is checked against the bound turn's own result (a board read).
+STORAGE_RESULT_CHECK_S = 10.0
 
 
 async def _await_receipt(client, params, board_db, claim):
@@ -145,9 +147,15 @@ async def _await_receipt(client, params, board_db, claim):
         print(f'Session: {claim.session_id}', file=sys.stderr)
     else:
         receipt = await _receipt(client, claim)
-    claim.answered = time.monotonic()
+    claim.answered = checked = time.monotonic()
     while receipt['status'] not in {'terminal', 'unknown'}:
         await asyncio.sleep(RECEIPT_POLL_S)
+        if time.monotonic() - checked >= STORAGE_RESULT_CHECK_S:
+            checked = time.monotonic()
+            # The storage outage that failed the turn's save can keep the owner from settling it,
+            # so the receipt stays open forever. The bound turn's own typed result ends the wait.
+            if (await asyncio.to_thread(_bound_result, params, board_db)).get('terminal_storage_failure') is True:
+                return {**receipt, 'status': 'unknown'}
         receipt = await _receipt(client, claim)
         claim.answered = time.monotonic()
     return receipt
