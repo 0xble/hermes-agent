@@ -16,6 +16,7 @@ import sqlite3
 import threading
 from types import SimpleNamespace
 import uuid
+import weakref
 
 from gateway.session_contract import (
     SUBSCRIPTION_REQUIRED, AdmissionReceipt, PendingAdmission, SessionActor, SessionHandle,
@@ -308,9 +309,8 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         # it, a Stop goes to this agent, never through a cache that may have evicted it.
         self.adopted = {}
         # Queued admissions whose cancellation may have committed before its observers settled.
-        self.cancel_obligations = set()
-        # A rejected conditional cancellation must not clear a concurrent operator's settlement.
-        self.refusal_obligations = set()
+        self.cancel_obligations = {}  # admission ID -> original refusal reason or None for operator
+        self.cancel_locks = weakref.WeakValueDictionary()
         # Set by profile retirement (unserve): the drain claims no successor after its running turn.
         self.retiring = False
         self.retired = False
@@ -1170,17 +1170,17 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         return self._receipt(row)
 
     async def cancel_queued(self, actor, ref, admission_id):
-        before = await self.receipt(actor, ref, admission_id)
+        await self.receipt(actor, ref, admission_id)
         from gateway.session_runtime_workers import track_mutation
         # Write off the shared loop; commit and observer settlement are one tracked task the
         # caller cannot cancel between (an exact retry still pays a left-over obligation).
-        row = await asyncio.shield(track_mutation(self, self._commit_cancel(ref, admission_id, before)))
+        row = await asyncio.shield(track_mutation(self, self._commit_cancel(ref, admission_id)))
         # Media collection is its own write txn after the committed, settled cancellation, queued
         # rather than awaited: /stop and /new cancel every queued row and must not wait one
         # transcript scan per row. An exact retry queues it again without re-settling.
         from gateway.session_ingress_media import release_admission_media_later
         release_admission_media_later(self, admission_id)
-        return self._receipt(row)
+        return self._receipt(admission_row(row))
 
     async def cancel_or_claimed(self, actor, ref, admission_id):
         """Cancel a row the caller read ``queued``: None once cancelled, else the started row the
@@ -1196,26 +1196,6 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         row = admission_row(await asyncio.to_thread(store.admissions.get, admission_id=admission_id))
         if row is None or row['status'] != 'started':
             raise AuthorityRefusal('stale_generation')
-        return row
-
-    async def _commit_cancel(self, ref, admission_id, before):
-        if before.status == 'queued':
-            # Owed from before the write: a commit that reports failure, or anything raising
-            # between the commit and observer settlement, leaves it for an exact retry to pay.
-            self.cancel_obligations.add(admission_id)
-        try:
-            row = admission_row(await asyncio.to_thread(authority_persistence(self).admissions.cancel, epoch=self.epoch,
-                                                        admission_id=admission_id))
-        except AuthorityRefusal:
-            self.cancel_obligations.discard(admission_id)  # a definite refusal: nothing committed
-            raise
-        if (row['status'], row['outcome']) == ('terminal', 'cancelled') and (
-                admission_id in self.cancel_obligations or admission_id in self.refusal_obligations):
-            self._settle_cancelled(ref, admission_id)
-        else:
-            if row['status'] != 'queued':
-                self.cancel_obligations.discard(admission_id)
-            self._publish_pending(ref)
         return row
 
     def _settle_cancelled(self, ref, admission_id, outcome='cancelled'):
@@ -1237,14 +1217,16 @@ class SessionAuthority(SessionAuthorityDrainMixin):
             finally:
                 live.event_stream.execution = running
         # Published once: a later exact retry re-collects media but never repeats the completion.
-        self.cancel_obligations.discard(admission_id)
-        self.refusal_obligations.discard(admission_id)
+        reason = self.cancel_obligations.pop(admission_id, None)
         self.native_waiters.discard(admission_id)
         self.take_admission_raw(admission_id)
         drop_producer_turn(self, admission_id)
         waiter = self.waiters.pop(admission_id, None)
         if waiter is not None and not waiter.done():
-            waiter.set_result(None)
+            if reason is not None:
+                waiter.set_exception(AuthorityRefusal(reason))
+            else:
+                waiter.set_result(None)
         # A paused drain (preclaim refusal on this head) ended its task; the successors
         # need a fresh drain that revalidates them on their own merits.
         self._schedule(ref)

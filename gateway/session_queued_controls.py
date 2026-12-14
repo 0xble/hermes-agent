@@ -227,13 +227,19 @@ async def replace_queued(connection, ref, params):
     write. The replacement is bound to the admission it retired: an exact retry (same old admission,
     same new ``submission_id``) answers the same new admission; any other old admission under that
     ``submission_id`` is ``admission_conflict``, decided inside the admission's own transaction."""
-    authority, actor, old_id = connection.authority, connection.actor, params['admission_id']
+    authority, old_id = connection.authority, params['admission_id']
     # Editing a text-only queued prompt must not sweep in or consume unrelated composer-staged images.
     request = connection.submission(
         ref,
         {key: value for key, value in params.items() if key != 'admission_id'},
         use_staged_images=False,
     )
+    async with authority.cancel_locks.setdefault(old_id, asyncio.Lock()):
+        return await _replace_locked(connection, ref, request, old_id)
+
+
+async def _replace_locked(connection, ref, request, old_id):
+    authority, actor = connection.authority, connection.actor
     receipt, row = await _queued(connection, ref, old_id)
     store = authority_persistence(authority)
     replacement = await asyncio.to_thread(store.admissions.find, principal_id=actor.subject,
@@ -243,7 +249,7 @@ async def replace_queued(connection, ref, params):
             raise AuthorityRefusal('admission_started')
         if 'replace' not in queued_controls(authority, row):
             raise AuthorityRefusal('unsupported_control')
-        authority.cancel_obligations.add(old_id)  # owed from before the write, like prompt.cancel
+        authority.cancel_obligations[old_id] = None  # owed from before the write, like prompt.cancel
         from gateway.session_queue_hold import inherit
         inherit(authority, ref, row['request_id'], request.request_id)  # an edit of a held row stays held
     elif (receipt.status, receipt.outcome) != ('terminal', 'cancelled'):
@@ -256,7 +262,7 @@ async def replace_queued(connection, ref, params):
         if old_id in authority.cancel_obligations and (old.status, old.outcome) == ('terminal', 'cancelled'):
             authority._settle_cancelled(ref, old_id)
         elif old.status == 'queued':
-            authority.cancel_obligations.discard(old_id)  # refused: nothing committed
+            authority.cancel_obligations.pop(old_id, None)  # refused: nothing committed
     from gateway.session_ingress_media import release_admission_media_later
     release_admission_media_later(authority, old_id)  # queued: the edit never waits on its scan
     return asdict(admitted)

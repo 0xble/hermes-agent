@@ -13,47 +13,61 @@ import threading
 class SessionAuthorityDrainMixin:
     async def _refuse_head(self, ref, live, admission_id, reason):
         """Cancel only the refused input. Its successors revalidate independently."""
+        from gateway.session_runtime_workers import track_mutation
+        operation = self._commit_cancel(ref, admission_id, live=live, reason=reason)
+        row = await asyncio.shield(track_mutation(self, operation))
+        if row and (row.status, row.outcome) == ('terminal', 'cancelled'):
+            from gateway.session_ingress_media import release_admission_media_later
+            release_admission_media_later(self, admission_id)
+
+    async def _commit_cancel(self, ref, admission_id, *, live=None, reason=None):
         from gateway.session_persistence import authority_persistence
-        from gateway.session_runtime_workers import tracked_write
         from persistence.core.errors import AuthorityRefusal
-        store = authority_persistence(self)
-        before = store.admissions.get(admission_id=admission_id)
-        if before is None or before.target_session_id != ref.session_id:
-            self.refusal_obligations.discard(admission_id)
-            return
-        if before.status == 'queued':
-            # Owed from before the write, as in _commit_cancel: storage failing after the commit leaves
-            # it for the drain's retry of this exact refusal (or an explicit cancel) to pay.
-            self.refusal_obligations.add(admission_id)
 
-        def accept(target, request):
-            # Check under the writer lock on every retry. Never cancel another session's input.
-            if target != ref.session_id:
-                return False
-            if before.status == 'queued':
-                self._require_admission_open(owned_work=True)
-                if self.sessions.get(target) is not live:
-                    raise AuthorityRefusal('runtime_draining')
-                return request not in live.held_requests
-            return True
+        admissions = authority_persistence(self).admissions
+        # A receipt can predate another cancellation or a move. Serialize only competing
+        # operations on this admission, from the fresh observation through publication.
+        async with self.cancel_locks.setdefault(admission_id, asyncio.Lock()):
+            before = await asyncio.to_thread(admissions.get, admission_id=admission_id)
+            if before is None or before.target_session_id != ref.session_id:
+                if live is not None:
+                    return None
+                raise AuthorityRefusal('not_found')
+            queued = before.status == 'queued'
+            if queued:
+                # A terminal retry must pay the original debt, including its waiter result,
+                # even when the write committed but storage lost the response.
+                self.cancel_obligations[admission_id] = reason
 
-        try:
-            row = await tracked_write(self, partial(store.admissions.cancel, epoch=self.epoch,
-                                                    admission_id=admission_id, accept=accept))
-        except AuthorityRefusal:
-            self.refusal_obligations.discard(admission_id)
-            raise
-        if row.target_session_id != ref.session_id or (row.status, row.outcome) != ('terminal', 'cancelled'):
-            self.refusal_obligations.discard(admission_id)
-            return
-        if admission_id in self.refusal_obligations:
-            if admission_id not in self.cancel_obligations:
-                waiter = self.waiters.pop(admission_id, None)
-                if waiter is not None and not waiter.done():
-                    waiter.set_exception(AuthorityRefusal(reason))
-            self._settle_cancelled(ref, admission_id)
-        from gateway.session_ingress_media import release_admission_media_later
-        release_admission_media_later(self, admission_id)
+            def accept(target, request):
+                if target != ref.session_id:
+                    return False
+                if live is not None and queued:
+                    self._require_admission_open(owned_work=True)
+                    if self.sessions.get(target) is not live:
+                        raise AuthorityRefusal('runtime_draining')
+                    return request not in live.held_requests
+                return True
+
+            try:
+                row = await asyncio.to_thread(admissions.cancel, epoch=self.epoch,
+                                              admission_id=admission_id, accept=accept)
+            except AuthorityRefusal:
+                if queued:
+                    self.cancel_obligations.pop(admission_id, None)
+                raise
+            if row.target_session_id != ref.session_id:
+                self.cancel_obligations.pop(admission_id, None)
+                if live is not None:
+                    return None
+                raise AuthorityRefusal('not_found')
+            if (row.status, row.outcome) == ('terminal', 'cancelled') and admission_id in self.cancel_obligations:
+                self._settle_cancelled(ref, admission_id)
+            else:
+                self.cancel_obligations.pop(admission_id, None)
+                if live is None:
+                    self._publish_pending(ref)
+            return row
 
     def _publish_pending(self, ref):
         from gateway.session_retirement import restore_retired

@@ -126,7 +126,9 @@ async def test_relay_gets_a_turn_even_under_continuous_native_input(tmp_path, mo
     try:
         await authority._drain(ref)
         seen.clear()
+        cancelled = []
         if deferred_until == 'cancel_head':
+            cancelled.append('cancelled')
             assert await runner._admit_plugin_injection(
                 adapter, source, session_key=metadata['gateway_session_key'], session_id=ref.session_id,
                 content='cancelled', plugin_id='session-relay')
@@ -187,6 +189,7 @@ async def test_relay_gets_a_turn_even_under_continuous_native_input(tmp_path, mo
             await person(0)
             conflicts = _cancel_conflicting_people(monkeypatch, authority, ref, person)
             expected = ['relay']
+            cancelled.extend(['0', '1'])
         else:
             for i in range(6):
                 await person(i)
@@ -196,8 +199,17 @@ async def test_relay_gets_a_turn_even_under_continuous_native_input(tmp_path, mo
         if deferred_until == 'conflicts':
             assert conflicts == ['0', '1']
         assert seen == expected
+        _outcomes(authority, ref, ['human', *expected], cancelled)
     finally:
         runner.session_store.close_all_db_handles()
+
+
+def _outcomes(authority, ref, completed, cancelled=(), queued=()):
+    rows = authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False)
+    expected = [(text, 'terminal', 'completed') for text in completed]
+    expected.extend((text, 'terminal', 'cancelled') for text in cancelled)
+    expected.extend((text, 'queued', None) for text in queued)
+    assert sorted((row.payload['text'], row.status, row.outcome) for row in rows) == sorted(expected)
 
 
 def _cancel_conflicting_people(monkeypatch, authority, ref, person):
@@ -222,7 +234,7 @@ def _cancel_conflicting_people(monkeypatch, authority, ref, person):
         authority.persistence.admissions.cancel(epoch=authority.epoch, admission_id=row['admission_id'])
         conflicts.append(payload['text'])
         if len(conflicts) == 1:
-            # Both recovery snapshots see only the innocent relay. The next selection sees new input.
+            # Discard the stale verdict, then admit another person during relay selection.
             monkeypatch.setattr(retry, 'retry_state', queue_second_after_snapshot)
         raise AuthorityRefusal('admission_conflict')
 
@@ -232,7 +244,7 @@ def _cancel_conflicting_people(monkeypatch, authority, ref, person):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('stop', ['none', 'before_photo', 'during_claim', 'late_photo', 'at_write', 'cancel_held',
-                                  'cancel_denied', 'snapshot_denied', 'still_denied', 'deny_relay'])
+                                  'cancel_denied', 'snapshot_denied', 'still_denied', 'deny_relay', 'repeat_conflict'])
 async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypatch, stop):
     from pathlib import Path
 
@@ -261,6 +273,7 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
     data = b'\x89PNG\r\n\x1a\nphoto'
     image.write_bytes(data)
     seen, photos, generations = [], [], []
+    conflicts, frames = [], []
     from unittest.mock import AsyncMock
     interrupt = AsyncMock(wraps=authority.interrupt)
     monkeypatch.setattr(authority, 'interrupt', interrupt)
@@ -272,6 +285,9 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
 
         if payload['text'] != 'look':
             return await check(owner, payload, *args)
+        if stop == 'repeat_conflict':
+            conflicts.append(authority.sessions[ref.session_id].passed_head)
+            raise AuthorityRefusal('admission_conflict')
         if stop == 'snapshot_denied':
             admissions = authority.persistence.admissions
             get = admissions.get
@@ -281,14 +297,14 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
                 row = get(**kwargs)
                 monkeypatch.setattr(admissions, 'get', get)
                 asyncio.run_coroutine_threadsafe(
-                    authority._commit_cancel(ref, row.admission_id, row), loop).result(timeout=5)
+                    authority._commit_cancel(ref, row.admission_id), loop).result(timeout=5)
                 return row
 
             monkeypatch.setattr(admissions, 'get', cancel_after_read)
         if stop == 'cancel_denied':
             admissions = authority.persistence.admissions
             photo_row = next(r for r in admissions.list(session_id=ref.session_id) if r.payload['text'] == 'look')
-            await authority._commit_cancel(ref, photo_row.admission_id, photo_row)
+            await authority._commit_cancel(ref, photo_row.admission_id)
         raise AuthorityRefusal('permission_denied')
 
     async def admit(event):
@@ -325,6 +341,9 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
                 monkeypatch.setattr(session_envelope, 'check_native_route', deny_relay)
             elif stop not in ('late_photo', 'at_write'):
                 await photo()
+            if stop == 'repeat_conflict':
+                authority.sessions[ref.session_id].event_stream.observers.add(frames.append)
+                monkeypatch.setattr(session_envelope, 'check_native_route', deny_photo)
             if stop in ('cancel_denied', 'snapshot_denied', 'still_denied'):
                 first = next(r for r in authority._pending_rows(ref) if r['payload']['text'] == 'first')
                 authority.waiters[first['admission_id']] = relay_waiter
@@ -349,8 +368,7 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
                     monkeypatch.setattr(retry, 'retry_deadline', ready)
                     for item in authority._pending_rows(ref):
                         if item['request_id'] in authority.sessions[ref.session_id].held_requests:
-                            before = authority.persistence.admissions.get(admission_id=item['admission_id'])
-                            await authority._commit_cancel(ref, item['admission_id'], before)
+                            await authority._commit_cancel(ref, item['admission_id'])
                     return await ready(owner, row)
 
                 monkeypatch.setattr(retry, 'retry_deadline', cancel_held)
@@ -391,9 +409,18 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
             with pytest.raises(AuthorityRefusal, match='permission_denied'):
                 relay_waiter.result()
             assert seen == ['seed']
+            _outcomes(authority, ref, seen, queued=['first', 'second', 'look'])
             return
-        if stop in ('cancel_denied', 'snapshot_denied'):
-            assert relay_waiter.exception() is None
+        if stop in ('cancel_denied', 'snapshot_denied', 'repeat_conflict'):
+            if stop == 'repeat_conflict':
+                assert conflicts == [('', 0), ('', 0)]
+                rows = authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False)
+                key = next(row.admission_id for row in rows if row.payload['text'] == 'look')
+                assert len([f for f in frames if f['params']['type'] == 'message.complete'
+                            and f['params']['admission_id'] == key]) == 1
+            else:
+                assert relay_waiter.exception() is None
+            _outcomes(authority, ref, seen, ['look'])
             assert seen == ['seed', 'first', 'second']
             assert not photos
             return
@@ -404,7 +431,6 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
             await authority._drain(ref)
         assert seen == (['seed', 'look'] if stop == 'cancel_held' else ['seed', 'look', 'first', 'second'])
         assert photos == [('43', route, ['image/png'], data)]
-        rows = authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False)
-        assert sorted(row.payload['text'] for row in rows if (row.status, row.outcome) == ('terminal', 'completed')) == sorted(seen)
+        _outcomes(authority, ref, seen, ['first', 'second'] if stop == 'cancel_held' else [])
     finally:
         runner.session_store.close_all_db_handles()
