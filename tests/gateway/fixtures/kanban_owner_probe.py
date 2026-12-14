@@ -153,7 +153,12 @@ def main():
                     elif peer.mode == 'crash':
                         import signal
                         # Windows has no SIGKILL; os.kill there is TerminateProcess for any signal.
+                        bound = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='worker_bound' "
+                                             "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
                         os.kill(active.worker_pid, getattr(signal, 'SIGKILL', signal.SIGTERM))
+                        # Hold the model until the bound interpreter's submitter watcher ends it. A turn
+                        # released first can finish and record its own result, which the sweep keeps.
+                        wait_for(lambda: not kb._pid_alive(json.loads(bound[0])['pid']))
                     peer.release.set()
                     if peer.mode != 'timeout':
                         wait_for(lambda: not kb._pid_alive(active.worker_pid))
