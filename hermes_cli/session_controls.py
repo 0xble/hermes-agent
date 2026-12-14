@@ -745,6 +745,13 @@ def _goal_continuation_matches(metadata: Any, session_id: str, definition: Any, 
     sid = metadata.get("goal_continuation_session_id")
     fingerprint = metadata.get("goal_continuation_fingerprint")
     instance = metadata.get("goal_continuation_instance")
+    if metadata.get("goal_claimed"):
+        # A human may pass an automatic FIFO row during runtime backoff. Recheck
+        # ownership both at preparation and immediately before model execution.
+        stamp = metadata.get("goal_continuation_created_at")
+        if (type(stamp) not in (int, float) or definition.get("waiting_since")
+                or max(definition.get("last_turn_at", 0), definition.get("last_wake_control_at", 0)) > stamp):
+            return False
     return bool(
         isinstance(sid, str) and sid and _wake_session_matches(sid, session_id, cursor=cursor)
         and isinstance(fingerprint, str) and fingerprint.startswith("v2:")

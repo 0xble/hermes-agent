@@ -13,6 +13,11 @@ def is_owner_shutdown_interrupt(agent_result: dict) -> bool:
     return agent_result.get("interrupt_message") in (_INTERRUPT_REASON_GATEWAY_RESTART, _INTERRUPT_REASON_GATEWAY_SHUTDOWN)
 
 
+def unstarted_shutdown(result: dict) -> bool:
+    return (bool(result.get('interrupted')) and type(result.get('api_calls')) is int
+            and result['api_calls'] == 0 and is_owner_shutdown_interrupt(result))
+
+
 def interrupted_before_start_key(agent_result: dict) -> str:
     """The catalog key naming the cause. The messaging Stop is a bare hard interrupt (no message) or
     the classic "Stop requested"; a restart, a watchdog, an eviction or a follow-up message is not one."""

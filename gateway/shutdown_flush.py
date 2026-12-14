@@ -582,6 +582,22 @@ def _drop_drain_deferred(path: Path, text: str, data: dict[str, Any], *, keep_ex
     return False
 
 
+def _pending_wake_disposition(path, session_key, text, data, *, keep_expired):
+    from gateway.shutdown_goal_wakes import retire_regenerable_goal_continuation
+
+    # A proven synthetic slot flush has no follow-up admission owner. Transfer it to the
+    # durable goal watcher instead of appending an unexecuted goal prompt to history.
+    drain_deferred = data.get("drain_deferred") is True
+    hand_off_slot_wake = not drain_deferred and data.get("goal_continuation_only") is True
+    if retire_regenerable_goal_continuation(session_key, data, hand_off_slot_wake=hand_off_slot_wake):
+        return DROP_PENDING
+    if hand_off_slot_wake:
+        return False  # no durable owner yet: retain the spool rather than appending it
+    if drain_deferred and _drop_drain_deferred(path, text, data, keep_expired=keep_expired):
+        return DROP_PENDING
+    return None
+
+
 def _recover_one_payload(session_db, path: Path, payload: dict[str, Any], *,
                          session_resolver=None, deferred_followup=None,
                          blocked_sessions: dict[str, int]) -> bool | object:
@@ -617,12 +633,12 @@ def _recover_one_payload(session_db, path: Path, payload: dict[str, Any], *,
     data = _upgrade_shutdown_follow_up(payload, data)
     data = {**data, "_recovery_spool_ts": payload.get("ts")}
     text = data.get("text", "")
-    from gateway.shutdown_goal_wakes import retire_regenerable_goal_continuation
-    if retire_regenerable_goal_continuation(session_key, data) or (
-            data.get("drain_deferred") is True and _drop_drain_deferred(
-                path, text, data,
-                keep_expired=data.get("shutdown_follow_up") is True and deferred_followup is not None)):
-        return DROP_PENDING
+    disposition = _pending_wake_disposition(
+        path, session_key, text, data,
+        keep_expired=data.get("shutdown_follow_up") is True and deferred_followup is not None,
+    )
+    if disposition is not None:
+        return disposition
     if not session_key or not has_user_content(data):
         logger.warning("Cannot recover structurally invalid pending message from %s; "
                        "the flush file has been preserved", path)
