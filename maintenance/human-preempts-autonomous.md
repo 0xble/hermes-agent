@@ -22,8 +22,11 @@ classification.
   killed. When redirect declines (between a model response and its tool batch)
   the message is steered instead, so it reaches the model at the next tool
   boundary. A complete voice transcript can redirect the same machine turn after
-  a generation check. Partial transcription keeps the media and caption together
-  for admission. Photos and documents still queue.
+  a generation and running-event check. A queue-mode promotion expires if a
+  person has taken over or older input is waiting. Explicit steering remains
+  available on a human turn. Partial transcription keeps the media and caption
+  together for admission, with audio markers pointing at the durable copy.
+  Photos and documents still queue.
 - The running turn answers incorporated typed input. Its reply expectation moves
   only when a steer is inserted into model history. Input buffered after the last
   boundary becomes a human successor without changing the predecessor's silence

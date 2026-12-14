@@ -1208,7 +1208,8 @@ class GatewayInboundMixin(
         def yield_machine_to_durable_input():
             from gateway.run_turn_pending_preemption import schedule_authority_machine_preemption
             # In-band follow-ups reuse both the published agent and its generation.
-            if state.turn.running_event() is not running_event:
+            if (self._draining or state.turn.running_event() is not running_event
+                    or getattr(running_agent, "_interrupt_requested", False) is True):
                 return
             if not getattr(event, "_gateway_machine_preemption_scheduled", False):
                 event._gateway_machine_preemption_scheduled = True
@@ -1234,7 +1235,7 @@ class GatewayInboundMixin(
             return False
         # A person's text redirects a live machine turn: steer alone waits for its next tool result.
         outcome = await self._resolve_busy_steer_or_redirect(
-            event, _quick_key, mode, running_agent, preempt=human_preempts)
+            event, _quick_key, mode, running_agent, preempt=mode == "steer" and human_preempts)
         note_busy_outcome(event, outcome)
         if (human_preempts and mode == "steer" and preemptible_input
                 and not (outcome.steered or outcome.redirected)):
@@ -3105,6 +3106,23 @@ class GatewayInboundMixin(
         if key is not None and registry and registry.get(key) is event:
             del registry[key]
 
+    def _restore_voice_markers(self, enriched: str, live_paths: list[str], restored_paths: list[str]) -> str:
+        for old, new in zip(live_paths, restored_paths):
+            if old != new:
+                enriched = enriched.replace(
+                    self._untranscribed_audio_note(old), self._untranscribed_audio_note(new),
+                ).replace(
+                    f"[The user sent a voice message: {os.path.abspath(old)}]",
+                    f"[The user sent a voice message: {os.path.abspath(new)}]",
+                ).replace(
+                    f"[The user sent a voice message: {os.path.abspath(old)} (duration: ",
+                    f"[The user sent a voice message: {os.path.abspath(new)} (duration: ",
+                ).replace(
+                    f"\n[User sent audio: {self._agent_audio_path(old)}]",
+                    f"\n[User sent audio: {self._agent_audio_path(new)}]",
+                )
+        return enriched
+
     async def _adopt_admitted_voice(self, event) -> None:
         """Give a claimed turn the STT result (and echo ledger) its queued live event already started."""
         registry = self.__dict__.get("_admitted_voice_prefetches")
@@ -3131,14 +3149,9 @@ class GatewayInboundMixin(
             return  # STT failed or was cancelled: the turn transcribes as before
         # Preserve the prefetched words, but point the attachment marker at the durable copy
         # owned by the claimed turn, not the adapter's temporary recording.
-        enriched = live._gateway_pending_stt_text
-        for old, new in zip(live_paths, restored_paths):
-            if old != new:
-                enriched = enriched.replace(
-                    f"\n[User sent audio: {self._agent_audio_path(old)}]",
-                    f"\n[User sent audio: {self._agent_audio_path(new)}]",
-                )
-        event._gateway_pending_stt_text = enriched
+        event._gateway_pending_stt_text = await asyncio.to_thread(
+            self._restore_voice_markers, live._gateway_pending_stt_text, live_paths, restored_paths,
+        )
         transcripts = event._gateway_pending_stt_transcripts = list(
             getattr(live, "_gateway_pending_stt_transcripts", []) or [])
         event._gateway_pending_stt_echoed = int(getattr(live, "_gateway_pending_stt_echoed", 0) or 0)
