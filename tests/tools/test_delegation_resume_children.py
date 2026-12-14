@@ -317,6 +317,8 @@ def test_retry_notice_states_the_wait_since_first_dispatch_and_asks_for_a_silent
     notice = dr.build_retry_notice(dr.retry_status(did))
     assert "first dispatched 86 min ago" in notice
     assert "keep its silent check scheduled" in notice and "do not tell the user a time" in notice
+    assert "response timing rules" in notice and "If no timing rule applies" in notice
+    assert "15 minutes" in notice and "double the interval" in notice
 
 
 _ROUTING = {"1": {"option": "frontier", "reasoning_effort": "high"}, "2": {"model": "glm"}}

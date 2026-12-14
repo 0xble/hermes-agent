@@ -10,6 +10,7 @@ import time
 
 import pytest
 
+from agent.promise_stop import PROMISE_STOP_NUDGE
 from tools.delegate_tool_dispatch import _Batch, _dispatched_payload
 
 
@@ -23,6 +24,10 @@ def test_background_payload_tells_parent_to_arm_a_check_in_for_a_waiting_user(co
         origin_owner_session_record=None, origin_session_history_delivery=False, overall_start=time.monotonic(),
     )
     note = _dispatched_payload(batch, [(batch, "call-id")])["note"]
-    assert "Nothing wakes you before the work ends" in note
-    assert "silent one-shot check about 15 min out" in note and "cron job" in note
+    assert "completion notice cannot detect a stall" in note
+    assert "silent one-shot check" in note and "this chat and thread" in note
+    assert "follow the response timing rules" in note
+    for guidance in (note, PROMISE_STOP_NUDGE):
+        assert "If no timing rule applies" in guidance
+        assert "15 minutes" in guidance and "double the interval" in guidance
     assert "Do not tell the user a check-in time" in note and "give a check-in time" not in note
