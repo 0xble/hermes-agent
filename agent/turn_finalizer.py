@@ -731,8 +731,6 @@ def finalize_turn(
     _exit_failure = None if interrupted else exit_reason_failure(_turn_exit_reason)
     if _exit_failure is not None and _exit_failure.fails_turn:
         failed = True
-        if _turn_exit_reason == "monthly_quota_exhausted":
-            final_response = "The fallback model reached its monthly quota and no other route is available. Try another model with /model."
 
     # Sibling producers (``turn_recovery``, ``codex_runtime``) return ``completed=False`` for an
     # interrupted turn; the gateway stream gate and the API run status rely on that contract.

@@ -341,12 +341,14 @@ class IterationStart:
     interrupted: Any
     _turn_exit_reason: Any
     active_system_prompt: Any = None
+    final_response: Any = None
 
 
 def begin_iteration(
     agent: Any, *, messages: Any, conversation_history: Any, original_user_message: Any,
     api_call_count: Any, interrupted: Any, _turn_exit_reason: Any,
     active_system_prompt: Any = None, restart_count: Any = 0,
+    final_response: Any = None,
 ) -> IterationStart:
     """Iteration entry in the original order: apply a pending redirect, reset the checkpoint
     dedup, then the interrupt / review-budget / iteration-budget exits. ``api_call_count`` is
@@ -368,6 +370,7 @@ def begin_iteration(
             action=action, original_user_message=original_user_message,
             api_call_count=api_call_count, interrupted=interrupted,
             _turn_exit_reason=_turn_exit_reason, active_system_prompt=active_system_prompt,
+            final_response=final_response,
         )
 
     _redirect_text = agent._drain_pending_redirect()
@@ -406,6 +409,10 @@ def begin_iteration(
     previous_prompt = getattr(agent, "_cached_system_prompt", None)
     if not admit_cached_fallback(agent):
         _turn_exit_reason = "monthly_quota_exhausted"
+        final_response = (
+            "The fallback model reached its monthly quota and no other route is available. "
+            "Try another model with /model."
+        )
         return _verdict("break")
     if getattr(agent, "_cached_system_prompt", None) is not previous_prompt:
         active_system_prompt = agent._cached_system_prompt

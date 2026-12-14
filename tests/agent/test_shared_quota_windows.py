@@ -163,6 +163,39 @@ def test_fallback_probe_exit(reason, monkeypatch):
     assert record["reset_at"] == (NOW + DAY if reason == "cancel" else time.time() + DAY)
 
 
+def test_monthly_hold_during_tool_round_preserves_rate_limit(monkeypatch):
+    from tests.agent.test_quota_429_advances_chain import _chain_agent, KIMI, h
+
+    cached, other = _chain_agent("cron"), _chain_agent("cron")
+    store.arm_cooldown(store.route_from_agent(cached), reason="rate_limit", reset_at=NOW + 2 * DAY)
+    for agent in (cached, other):
+        h._drive(agent, h._primary_down_fallback_up(h._billing))
+        assert (agent.provider, agent.model) == KIMI
+    cached._fallback_chain = cached._fallback_chain[:1]
+
+    cached.valid_tool_names = {"web_search"}
+    cached.tools = [{"type": "function", "function": {"name": "web_search", "parameters": {"type": "object"}}}]
+
+    def request(route, now):
+        response = h._ok("")
+        response.choices[0].finish_reason = "tool_calls"
+        response.choices[0].message.tool_calls = [SimpleNamespace(
+            id="lookup", type="function", function=SimpleNamespace(name="web_search", arguments="{}"),
+        )]
+        return response
+
+    def tool(*args, **kwargs):
+        cooldown._arm_rate_limit_cooldown(other, FailoverReason.rate_limit, monthly())
+        return "lookup complete"
+
+    monkeypatch.setattr("model_tools.handle_function_call", tool)
+    result, calls, _ = h._drive(cached, request)
+    assert [route for route, _ in calls] == [KIMI]
+    assert any(m.get("tool_call_id") == "lookup" for m in result["messages"])
+    assert result["failed"] and result["failure_reason"] == "rate_limit"
+    assert "quota" in result["final_response"].lower()
+
+
 @pytest.mark.parametrize("mode", ["advance", "exhausted", "preflight"])
 def test_cached_fallback_obeys_another_agents_monthly_hold(mode, monkeypatch):
     from functools import wraps
