@@ -571,6 +571,27 @@ def _parent(db):
     return SimpleNamespace(session_id="parent", _session_db=db, _quota_owner_key=("board", "t_1", "1"))
 
 
+def test_quota_resume_requires_reconstructible_review_policy(db, serve, monkeypatch):
+    from dataclasses import replace
+    from tools.delegate_tool_continue import _durable_spec
+    from tools.delegate_tool_resumable import _spec
+    from tools.delegate_tool_routes import with_route_policy
+
+    admit_child, _ = _delegation(monkeypatch)
+    serve(pool("sol", 90), pool("claude", 10))
+    parent = _parent(db)
+    ordinary = replace(_task_route(), request={})
+    review = with_route_policy(ordinary, {"reasoning_effort": "none", "fallback_providers": []})
+    route, kwargs = admit_child(parent, {"goal": "review"}, 0, review, "deleg_review")
+    build = {"route": route, "quota_admission": qr.pin_payload(kwargs["quota_admission"])}
+    record = _spec(SimpleNamespace(_delegate_resume=build, session_id=kwargs["session_id"]))
+    assert record is not None and record["quota_admission"] is not None
+    spec, err = _durable_spec("review", record, parent)
+    assert spec is None and err and "cannot be rebuilt" in err
+    spec, err = _durable_spec("ordinary", dict(record, route_request={}), parent)
+    assert not err and spec is not None and spec["route"].request == {}
+
+
 def test_each_delegation_child_is_its_own_admission_and_pins_are_untouched(db, serve, monkeypatch):
     admit_child, resolved = _delegation(monkeypatch)
     costs(claude=(1.0, 40))

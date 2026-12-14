@@ -127,10 +127,13 @@ def resume_pin(spec: Mapping[str, Any], parent_agent: Any, route: Any = None) ->
     if pin is None or pin.route is None or not qr.Fence(pin.route, pin.config).allows(pin.route.provider, pin.route.model):
         raise qr.RouteRefused("The delegated session's admitted route is no longer available")
     resolved = resolve_pin(route, pin.route, parent_agent)
-    request = spec.get("route_request") or resolved.request or {}
+    # Preserve even the default {} request for a subsequent durable continue.
+    if isinstance(spec.get("route_request"), dict):
+        resolved = replace(resolved, request=spec["route_request"])
+    request = resolved.request or {}
     if name := request.get("option"):
         chain = qr.chain_for_mapping(name, pin.config, pin.route.provider)
-        resolved = replace(resolved, request=request, routing_cfg={**resolved.routing_cfg,
+        resolved = replace(resolved, routing_cfg={**resolved.routing_cfg,
                            "fallback_providers": chain.fallbacks(pin.route)})
     return pin, resolved
 

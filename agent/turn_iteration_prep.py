@@ -400,6 +400,13 @@ def begin_iteration(
 
     # Aggregate input budget for detached auxiliary forks bounds the whole review, not
     # each request; checked between iterations so the crossing request's writes landed.
+    if getattr(agent, "_turn_origin", None) == "background_review" and hasattr(agent, "_review_max_input_tokens"):
+        from agent.background_review import _review_input_token_budget
+
+        # A tool round may have spent more than the newly selected spare allows.
+        agent._review_input_token_budget = _review_input_token_budget(
+            {"max_input_tokens": agent._review_max_input_tokens}, agent,
+        )
     if _review_input_budget_exhausted(agent):
         _turn_exit_reason = "review_input_budget_exhausted"
         if not agent.quiet_mode:

@@ -1040,9 +1040,6 @@ def prepare_review_fallback(
     route = (agent._fallback_index, agent.provider, agent.model)
     if getattr(agent, "_review_prepared_route", None) == route:
         return
-    agent._review_input_token_budget = _review_input_token_budget(
-        {"max_input_tokens": agent._review_max_input_tokens}, agent,
-    )
     # A spare cannot reuse the parent's prefix. Let preflight enforce its context
     # window even before the first response, without enabling a failed compressor.
     agent._review_defer_compaction_before_first_response = False
