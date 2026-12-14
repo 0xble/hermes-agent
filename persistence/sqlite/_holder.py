@@ -72,7 +72,7 @@ from ._schema import (
     _enter_fts_fail_open, _fts_table_probe, _init_schema, _is_fts_write_corruption_error,
     _try_incremental_merge_fts, declared_schema_drift,
 )
-from persistence.sqlite._holder_files import (_DIRECT_WARNINGS, _close_time_checkpoint_configurable, _ensure_test_isolation, _secure_state_db_files)
+from persistence.sqlite._holder_files import (_close_time_checkpoint_configurable, _ensure_test_isolation, _secure_state_db_files)
 
 # Pre-split logger identity so log filtering/capture is unchanged.
 logger = logging.getLogger("hermes_state")
@@ -907,25 +907,19 @@ class StoreHolder:
         ``session_id`` / ``session_ids`` name the sessions the write touches: an incognito one
         (or an incognito turn scope) skips the write before SQLite sees any content and returns
         ``skip_result``. ``session_id`` and ``input_rows`` also label a long writer-lock hold."""
-        from hermes_state_write_stalls import current_observation
-        # The long-hold warning reports through the active write observation; without the retired
-        # stall sampler none is active, so log it directly.
+        from hermes_state_write_stalls import observe_write
         from persistence.sqlite.admin.prune_budget import run_prune_write
-        token = current_observation.set(_DIRECT_WARNINGS)
-        try:
-            from persistence.sqlite.admin.publication import measure_write
-            with storage_write_in_progress(), measure_write():
-                # Inside a retention pass every write is a bounded unit: a contended, interrupted or
-                # over-budget attempt rolls back and is retried, shrunk or deferred (no-op otherwise).
-                return run_prune_write(
-                    lambda: self._execute_write_unmarked(fn, patience_s, session_id=session_id,
-                                                         input_rows=input_rows, session_ids=session_ids,
-                                                         skip_result=skip_result, write_deadline=write_deadline,
-                                                         retry_callback=retry_callback,
-                                                         prepare_admission=prepare_admission),
-                    label=getattr(fn, "__qualname__", "maintenance"), skip_result=skip_result)
-        finally:
-            current_observation.reset(token)
+        from persistence.sqlite.admin.publication import measure_write
+        with observe_write(self.db_path, fn), storage_write_in_progress(), measure_write():
+            # Inside a retention pass every write is a bounded unit: a contended, interrupted or
+            # over-budget attempt rolls back and is retried, shrunk or deferred (no-op otherwise).
+            return run_prune_write(
+                lambda: self._execute_write_unmarked(fn, patience_s, session_id=session_id,
+                                                     input_rows=input_rows, session_ids=session_ids,
+                                                     skip_result=skip_result, write_deadline=write_deadline,
+                                                     retry_callback=retry_callback,
+                                                     prepare_admission=prepare_admission),
+                label=getattr(fn, "__qualname__", "maintenance"), skip_result=skip_result)
 
     def _execute_write_unmarked(  # health: allow CC -- lock retry, rollback and repair share one deadline
         self, fn: Callable[[sqlite3.Connection], T], patience_s: Optional[float] = None,
@@ -960,6 +954,7 @@ class StoreHolder:
         # pass the singular form, while batches pass session_ids.
         from hermes_state_incognito import private_write, write_admission
         from hermes_state_transactions import settle_write_transaction, stamped_admission
+        from hermes_state_write_stalls import write_attempt
         session_ids = (session_ids, session_id)
         while True:
             if private_write(session_ids):
@@ -988,8 +983,10 @@ class StoreHolder:
                 # only its own patience for it; any other writer waits its write patience (``state_lock``).
                 mutex = state_lock(self._lock, db_path=self.db_path, deadline=deadline, db=self,
                                    site=write_site(fn), patience_s=patience_s, strict=write_deadline is not None)
-                with mutex, stamped_admission(stamps, write_admission(session_ids), time,
-                                              prepare=prepare_admission) as admitted:
+                # Flush diagnostics after releasing the writer, before checkpoint or retry.
+                with write_attempt(), mutex, stamped_admission(
+                    stamps, write_admission(session_ids), time, prepare=prepare_admission,
+                ) as admitted:
                     if not admitted:
                         return cast(T, skip_result)
                     if generation_clean:

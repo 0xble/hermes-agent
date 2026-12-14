@@ -1,4 +1,4 @@
-"""State-file guards the holder applies before it opens a connection: the pytest live-database isolation check, 0600 tightening of the database and its sidecars, the close-time checkpoint capability probe and the direct-write warning observation. Split out of _holder, which re-imports every name."""
+"""State-file guards the holder applies before it opens a connection: the pytest live-database isolation check, 0600 tightening of the database and its sidecars, and the close-time checkpoint capability probe. Split out of _holder, which re-imports every name."""
 
 from __future__ import annotations
 
@@ -125,21 +125,3 @@ def _close_time_checkpoint_configurable() -> bool:
     """Whether this runtime can switch off SQLite's close-time checkpoint (Python 3.12+ ``setconfig``)."""
     return (getattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE", None) is not None
             and hasattr(sqlite3.Connection, "setconfig"))
-
-
-class _DirectWarningObservation:
-    """A write observation that only logs ``settle_write_transaction``'s long-hold warning as it is raised."""
-
-    operation = "unknown"
-
-    def phase(self, phase):
-        pass
-
-    def end(self):
-        pass
-
-    def warn(self, warning_logger, message, args):
-        warning_logger.warning(message, *args)
-
-
-_DIRECT_WARNINGS = _DirectWarningObservation()

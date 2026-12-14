@@ -1,81 +1,56 @@
-"""A slow commit's warning separates wall time from thread CPU and names the writer."""
+"""Commit envelopes distinguish thread CPU and keep the caller's operation identity."""
 
-import logging
 import os
-import sqlite3
 import threading
-import types
-from typing import Any, cast
 
-from hermes_state_transactions import settle_write_transaction
-from hermes_state_write_stalls import current_observation
-from persistence.sqlite._holder import _DIRECT_WARNINGS
+import pytest
 
-
-class _Clock:
-    def __init__(self):
-        self.wall = 0.0
-        self.cpu = 0.0
-
-    def monotonic(self):
-        return self.wall
-
-    def thread_time(self):
-        return self.cpu
+from persistence.sqlite import _holder
+from persistence_assembly import open_persistence, profile_scope
+from tests.fakes.runtime_owner import begin_runtime_epoch
+from tests.fixtures.storage_holder import raw_holder
+from tests.persistence_sqlite.core.test_transcript_write_diagnostics import _Clock, _Connection, _warnings
+from tests.persistence_sqlite.core.test_worker_receipt_group_commit import _activity, _last_activity, _receipt, _worker
 
 
-class _SlowCommit:
-    """A real connection whose commit advances the deterministic clocks."""
+@pytest.mark.parametrize("delay", [0.0, 12.0])
+def test_receipt_commit_attribution_outside_writer(tmp_path, monkeypatch, caplog, delay):
+    with open_persistence(profile_scope(home=tmp_path)) as store:
+        db = raw_holder(store)
+        scope = _worker(db, begin_runtime_epoch(db, instance_id="boot"), "s")
+        clock = _Clock()
+        conn = _Connection(db._conn, clock, commit=delay)
+        original_commit = conn.commit
 
-    def __init__(self, conn, clock):
-        self.conn = conn
-        self.clock = clock
+        def commit():
+            original_commit()
+            clock.cpu += 0.25
 
-    def __getattr__(self, name):
-        return getattr(self.conn, name)
+        monkeypatch.setattr(conn, "commit", commit)
+        monkeypatch.setattr(db, "_conn", conn)
+        monkeypatch.setattr(_holder, "time", clock)
+        warning_locks = []
+        original_warning = _holder.logger.warning
 
-    def commit(self):
-        self.clock.wall += 12.0
-        self.clock.cpu += 0.25
-        return self.conn.commit()
+        def emit_warning(message, *args, **kwargs):
+            if message.startswith("state.db write transaction"):
+                warning_locks.append(db._lock.locked())
+            return original_warning(message, *args, **kwargs)
 
-
-def _settle(tmp_path, caplog, *, warn_s):
-    conn = sqlite3.connect(tmp_path / "state.db", isolation_level=None)
-    conn.execute("CREATE TABLE t (v TEXT)")
-    conn.execute("BEGIN IMMEDIATE")
-    clock = _Clock()
-
-    def append(c):
-        c.execute("INSERT INTO t VALUES ('secret payload')")
-
-    token = current_observation.set(_DIRECT_WARNINGS)
-    try:
-        with caplog.at_level(logging.WARNING, logger="hermes_state"):
-            settle_write_transaction(
-                cast(Any, _SlowCommit(conn, clock)), append, clock=cast(Any, types.SimpleNamespace(
-                    monotonic=clock.monotonic, thread_time=clock.thread_time)),
-                logger=logging.getLogger("hermes_state"), warn_s=warn_s, acquire_s=0.0,
-                session_id="s", input_rows=1)
-    finally:
-        current_observation.reset(token)
-    rows = conn.execute("SELECT v FROM t").fetchall()
-    conn.close()
-    return [r.getMessage() for r in caplog.records
-            if r.getMessage().startswith("state.db write transaction held the write lock")], rows
-
-
-def test_slow_commit_reports_cpu_tid_and_operation_without_payload(tmp_path, caplog):
-    warnings, rows = _settle(tmp_path, caplog, warn_s=1.0)
-    warning, = warnings
-    for field in ("commit_s=12.000", "commit_cpu_s=0.250", f"native_tid={threading.get_native_id()}",
-                  f"pid={os.getpid()}", "operation=", "outcome=committed"):
-        assert field in warning
-    assert "secret payload" not in warning
-    assert rows == [("secret payload",)]
-
-
-def test_fast_commit_stays_quiet(tmp_path, caplog):
-    warnings, rows = _settle(tmp_path, caplog, warn_s=60.0)
-    assert warnings == []
-    assert rows == [("secret payload",)]
+        monkeypatch.setattr(_holder.logger, "warning", emit_warning)
+        with caplog.at_level("WARNING", logger="hermes_state"):
+            payload = dict(_activity(1000), description="secret payload")
+            assert _receipt(db, scope, 1, payload)() == {"value": None}
+        assert _last_activity(db, "s") == 1000
+        assert conn.commits == 1
+        if not delay:
+            assert _warnings(caplog) == []
+            return
+        warning, = _warnings(caplog)
+        assert warning_locks == [False]
+        wal = tmp_path / "state.db-wal"
+        for field in ("commit_s=12.000", "commit_cpu_s=0.250", f"native_tid={threading.get_native_id()}",
+                      f"pid={os.getpid()}", "operation=session.activity", "outcome=committed",
+                      f"wal_bytes={wal.stat().st_size if wal.exists() else 0}"):
+            assert field in warning
+        assert "secret payload" not in warning

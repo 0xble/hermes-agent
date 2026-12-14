@@ -52,8 +52,7 @@ def test_write_after_watchdog_close_commits(watched_db, monkeypatch, failure):
 
 
 @pytest.mark.platforms("macos")
-# "flush" and "finish" cut: upstream retired the stall sampler, so its observation has no such steps (lead decision).
-@pytest.mark.parametrize("failure", ["close", "phase", "end"])
+@pytest.mark.parametrize("failure", ["close", "phase", "end", "flush", "finish"])
 def test_watchdog_close_during_write_does_not_roll_back(watched_db, monkeypatch, failure):
     db, watcher = watched_db
 
