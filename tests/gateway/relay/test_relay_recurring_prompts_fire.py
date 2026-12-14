@@ -93,6 +93,19 @@ async def _relay_only_gateway(tmp_path, monkeypatch, turns, served, instance_id=
         authority.persistence.close()
 
 
+async def _wait_for_relay_idle(runner):
+    # Seeing an outbound frame precedes its acknowledgement and the release of
+    # the adapter slot. A single manual wake during that gap correctly defers.
+    from gateway.run_goals import post_turn_bookkeeping_pending
+
+    key = next(iter(runner.session_store._entries))
+    adapter = runner.adapters[Platform.RELAY]
+    await async_wait_until(lambda: not runner._is_session_running(key)
+                           and key not in adapter._active_sessions
+                           and not post_turn_bookkeeping_pending(runner, key),
+                           timeout=20, what='the relay turn and adapter delivery settled')
+
+
 @pytest.mark.asyncio
 async def test_loop_wakeup_fires_through_the_relay_fronting_the_routes_platform(tmp_path, monkeypatch):
     from hermes_cli.loops import list_active_loops
@@ -103,11 +116,11 @@ async def test_loop_wakeup_fires_through_the_relay_fronting_the_routes_platform(
         await send('m-1', 'hello over relay')
         await async_wait_until(lambda: any(r.get('content') == 'reply' for r in connector.replies('relay-chat')),
                                timeout=20, what='first turn answered')
-        await async_wait_until(lambda: not runner._is_session_running(
-            next(iter(runner.session_store._entries))), timeout=20, what='first turn settled')
+        await _wait_for_relay_idle(runner)
         await send('m-2', '/loop 30s LOOP_OVER_RELAY')
         await async_wait_until(lambda: any('Loop set' in str(r) for r in connector.replies('relay-chat')),
                                timeout=20, what='/loop answered')
+        await _wait_for_relay_idle(runner)
         loops = list_active_loops()
         assert [state.route.get('platform') for _sid, state in loops] == ['telegram']
         for sid, state in loops:
@@ -128,6 +141,7 @@ async def test_heartbeat_set_before_any_message_fires_once_due(tmp_path, monkeyp
         await async_wait_until(lambda: any('Loop set' in str(r)
                                            for r in connector.replies('relay-chat')),
                                timeout=20, what='/loop answered')
+        await _wait_for_relay_idle(runner)
         assert turns == []  # only a command so far: nothing committed on the route
         [(sid, state)] = list_active_loops()
         state.next_due_at = time.time() - 1  # one interval has elapsed
@@ -153,6 +167,7 @@ async def test_loop_wakeup_after_a_restart_replies_with_the_chats_relay_routing(
             await send('m-2', '/loop 30s LOOP_AFTER_RESTART')
             await async_wait_until(lambda: any('Loop set' in str(r) for r in connector.replies('relay-chat')),
                                    timeout=20, what='/loop answered')
+            await _wait_for_relay_idle(_r)
         turns.clear()
         connector.outgoing.clear()
         async with _relay_only_gateway(tmp_path, monkeypatch, turns, served, 'boot-2') as (runner, connector, _send):
@@ -181,6 +196,7 @@ async def test_saved_prompts_stop_firing_once_their_sender_leaves_the_allowlist(
         await send('m-2', '/loop 30s LOOP_AFTER_REMOVAL')
         await async_wait_until(lambda: any('Loop set' in str(r) for r in connector.replies('relay-chat')),
                                timeout=20, what='/loop answered')
+        await _wait_for_relay_idle(runner)
         entry = next(e for e in runner.session_store.list_sessions() if e.origin and e.origin.chat_id == 'relay-chat')
         # A heartbeat saved before /heartbeat retired (its row as that command wrote it) keeps its engine.
         save_heartbeat(entry.session_id, HeartbeatState(prompt='HEARTBEAT_AFTER_REMOVAL', interval_seconds=60))
@@ -208,10 +224,7 @@ async def test_saved_prompts_stop_firing_once_their_sender_leaves_the_allowlist(
         await tick()  # the heartbeat runs; the loop waits behind it
         await async_wait_until(lambda: any('HEARTBEAT_AFTER_REMOVAL' in t for t in turns), timeout=20,
                                what="the allowed sender's heartbeat ran")
-        adapter = runner.adapters[Platform.RELAY]
-        await async_wait_until(lambda: not runner._is_session_running(entry.session_key)
-                               and entry.session_key not in adapter._active_sessions, timeout=20,
-                               what='the heartbeat turn and adapter delivery settled')
+        await _wait_for_relay_idle(runner)
         await fire_loop()
         await async_wait_until(lambda: any('LOOP_AFTER_REMOVAL' in t for t in turns), timeout=20,
                                what="the allowed sender's loop ran")
