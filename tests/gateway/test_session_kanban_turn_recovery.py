@@ -129,3 +129,56 @@ def test_unprovable_claim_denies_retry_and_goal_continuation(tmp_path, monkeypat
     assert result["failed"] and len(agent.calls) == 1 and goal_calls == []
     assert agent.classes == ["interactive"]
     assert session_kanban.worker_exit_code(path, context) == kb.KANBAN_RATE_LIMIT_EXIT_CODE
+
+
+def test_a_goal_continuation_that_fails_to_save_records_the_storage_failure(tmp_path, monkeypatch):
+    """The goal loop swallows a continuation's exception; a failed save after the first turn's
+    effects must still reach the attempt's result, not the first turn's clean exit."""
+    import pytest
+    from agent.runtime_session_store import WorkerPersistenceError
+    from hermes_cli.goals import kanban_loop
+
+    path, context, frame = _claimed_frame(tmp_path, monkeypatch, goal_mode=True)
+    monkeypatch.setattr(kanban_loop, "judge_goal", lambda *a, **k: ("continue", "more", False, False, False))
+    agent = _Agent([{"completed": True, "final_response": "first"}])
+    first = agent.run_conversation
+
+    def run_conversation(message, conversation_history=None, turn_author=None):
+        if agent.calls:
+            raise WorkerPersistenceError("storage_unavailable")
+        return first(message, conversation_history, turn_author)
+    agent.run_conversation = run_conversation
+
+    with _proxy_config(), pytest.raises(WorkerPersistenceError):
+        session_kanban.run_worker_turns(agent, frame, [])
+
+    result = session_kanban.worker_result(path, context)
+    assert result["exit_code"] == 1 and result["terminal_storage_failure"] is True
+
+
+def test_a_watcher_already_past_its_wait_never_ends_an_interpreter_writing_its_result(tmp_path, monkeypatch):
+    """The submitter dies while the watcher is mid-check and the turn starts recording its result:
+    the watcher must not exit the interpreter, or the result never lands and the run is replayed."""
+    import threading
+    from pathlib import Path
+    from hermes_cli import kanban_db_dispatch
+
+    path, context, _frame = _claimed_frame(tmp_path, monkeypatch)
+    with connect_closing(path) as conn, kb.write_txn(conn):
+        conn.execute("UPDATE task_runs SET worker_pid = ? WHERE id = ?", (os.getpid() + 999_999, context["run_id"]))
+    checking, resume, exits = threading.Event(), threading.Event(), []
+
+    def paused_probe(pid, started_at=None):
+        checking.set()
+        resume.wait(5)
+        return False
+    monkeypatch.setattr(kanban_db_dispatch, "_worker_alive", paused_probe)
+    monkeypatch.setattr(session_kanban, "_TURNS_DONE", threading.Event())
+    monkeypatch.setattr(os, "_exit", exits.append)
+    session_kanban._watch_submitter(Path(path), context["run_id"])
+    assert checking.wait(5)
+    watcher = next(t for t in threading.enumerate() if t.name == "kanban-submitter-watch")
+    session_kanban._record_worker_result(context, 1, "", storage_failure=True)
+    resume.set()
+    watcher.join(5)
+    assert not watcher.is_alive() and exits == [] and session_kanban.worker_result(path, context)["terminal_storage_failure"] is True
