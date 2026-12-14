@@ -216,7 +216,12 @@ def handle_api_error(
 
     if getattr(agent, "_turn_independent_attempt_active", False) is True:
         from agent.fallback_endpoint_domain import note_endpoint_failure
+        from agent.fallback_cooldown import _arm_rate_limit_cooldown, route_reset_hint
+        from agent.shared_primary_cooldown import settle_primary_probe_on_exit
         note_endpoint_failure(agent, classified)
+        reset = route_reset_hint(classified, error_context, api_error)
+        _arm_rate_limit_cooldown(agent, classified.reason, reset_at=reset)
+        settle_primary_probe_on_exit(agent, reason=classified.reason, reset_at=reset)
         _delivered = settle_delivered_partial(agent, messages, current_turn_user_idx)
         return _verdict("return", max_retries_exhausted_result(
             agent, api_error, classified, attempts=1,
@@ -276,6 +281,8 @@ def handle_api_error(
     from agent.turn_recovery_autorecover import record_transient_outage_attempt
     record_transient_outage_attempt(agent, classified)
 
+    from agent.shared_primary_cooldown import monthly_probe_failed
+    failed_cycle_probe = monthly_probe_failed(agent, classified.reason)
     _ce = route_classified_error(
         agent, api_error, classified, _retry, error_msg=error_msg, error_context=error_context,
         recovered_with_pool=recovered_with_pool, base_url=_base, model=_model, messages=messages,
@@ -332,6 +339,7 @@ def handle_api_error(
         retry_count=retry_count, max_retries=max_retries, compression_attempts=compression_attempts,
         api_call_count=api_call_count, current_turn_user_idx=current_turn_user_idx,
         hold_noninteractive_transient=hold_noninteractive_transient, outage_recorded=True,
+        failed_cycle_probe=failed_cycle_probe,
     )
     active_system_prompt = _ue.active_system_prompt
     retry_count = _ue.retry_count
@@ -473,7 +481,7 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
     active_system_prompt: Any, conversation_history: Any, approx_tokens: Any, retry_count: Any,
     max_retries: Any, compression_attempts: Any, api_call_count: Any, error_context: Any = None,
     current_turn_user_idx: Any = None, hold_noninteractive_transient: Optional[bool] = None,
-    outage_recorded: bool = False,
+    outage_recorded: bool = False, failed_cycle_probe: bool = False,
 ) -> UnrecoveredErrorVerdict:
     """Decide the fate of an API error that every recovery chain declined: local validation /
     non-retryable client errors (provider stale-credential self-heal first, then fallback, then a
@@ -505,8 +513,12 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
                 reset_at=route_reset_hint(classified, error_context, api_error),
             )
 
+    cycle_spent = failed_cycle_probe or bool((getattr(classified, "error_context", None) or {}).get("monthly_quota"))
+
     def _wait_out() -> Optional[UnrecoveredErrorVerdict]:
         nonlocal active_system_prompt, retry_count, compression_attempts
+        if cycle_spent:
+            return None  # A short Retry-After cannot reopen a monthly hold.
         w = wait_out_short_reset(
             agent, api_error, classified, _retry, error_context=error_context, messages=messages,
             conversation_history=conversation_history, api_call_count=api_call_count,
@@ -614,7 +626,7 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
             base_url=_base, model=_model, delivered=_delivered, current_turn_user_idx=current_turn_user_idx,
         ))
 
-    over_wait_cap = exceeds_retry_wait_cap(agent, api_error)
+    over_wait_cap = cycle_spent or exceeds_retry_wait_cap(agent, api_error)
     if not over_wait_cap and quota_reset_outlasts_retry_wait(api_error, classified):
         logger.info("%sQuota wall resets past the retry wait cap: not waiting on this route", agent.log_prefix)
         over_wait_cap = True

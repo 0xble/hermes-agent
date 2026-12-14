@@ -405,6 +405,9 @@ def _merge_duplicate_routes(state: dict[str, Any]) -> bool:
         route = route_from_record(raw_entry)
         key = route_key(provider=route[0], base_url=route[1], model=route[2])
         entry = dict(raw_entry)
+        if _record_reset(entry, time.time()) is None:
+            changed = True
+            continue
         if _cap_backoff_window(entry):
             changed = True
         fields = _route_fields(route)
@@ -918,6 +921,18 @@ _PROBE_ONLY_OUTAGE_REASONS = frozenset({"server_error", "timeout"})
 _PROBE_OUTAGE_REASONS = frozenset(
     getattr(reason, "value", reason) for reason in _SHARED_COOLDOWN_REASONS
 ) | _PROBE_ONLY_OUTAGE_REASONS
+
+
+def monthly_probe_failed(agent, reason) -> bool:
+    """Capture the cycle lease before fallback routing can consume it."""
+    if getattr(reason, "value", reason) not in _PROBE_OUTAGE_REASONS:
+        return False
+    for attr in ("_shared_fallback_cooldown_record", "_shared_primary_cooldown_record"):
+        record = getattr(agent, attr, None)
+        if (isinstance(record, dict) and record.get("monthly_quota") and record.get("probe_owner")
+                and route_from_record(record) == live_route_from_agent(agent)):
+            return True
+    return False
 
 
 def settle_fallback_probe(agent, *, reason, reset_at=None) -> bool:

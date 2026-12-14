@@ -305,3 +305,53 @@ def test_cached_fallback_obeys_another_agents_monthly_hold(mode, monkeypatch):
         assert result["final_response"] == "served by fallback"
         assert [route for route, _ in calls] == [MINIMAX]
         assert MINIMAX[1] in prompts[0]
+
+
+def test_invalid_legacy_overload_is_not_repaired_into_a_hold():
+    store.arm_cooldown(ROUTE, reason="overloaded", reset_at=NOW + 100)
+    with store._locked_state() as (path, state):
+        next(iter(state["routes"].values()))["reset_at"] = 1e20
+        store._write_state(path, state)
+    assert not store.list_cooldowns(strict=True)
+
+
+def test_attended_monthly_limit_does_not_restart_on_short_header(monkeypatch):
+    from tests.agent.test_quota_429_advances_chain import h
+    monkeypatch.setattr("agent.attended_reset_wait.applies_to_turn", lambda agent: True)
+    agent = h._agent("telegram", with_fallback=False)
+    monkeypatch.setattr(agent, "_attended_reset_wait_s", 60, raising=False)
+
+    def request(*args):
+        if getattr(agent, "_attended_wait_cycles", 0):
+            return h._ok("unexpected retry")
+        raise h._ProviderError(429, "You've reached your monthly usage limit for this billing cycle.", "30")
+
+    result, calls, sleeps = h._drive(agent, request)
+    assert len(calls) == 1 and not sleeps and result["failed"]
+
+
+@pytest.mark.parametrize("independent", [False, True])
+def test_failed_monthly_fallback_probe_spends_route(monkeypatch, independent):
+    from tests.agent.test_quota_429_advances_chain import h
+    agent = h._agent("cron")
+    h._drive(agent, h._primary_down_fallback_up(h._billing))
+    route = store.live_route_from_agent(agent)
+    assert route[2] == h.FALLBACK[1]
+    store.arm_cooldown(store.route_from_agent(agent), reason="rate_limit", reset_at=NOW + 2 * DAY)
+    store.arm_cooldown(route, reason="rate_limit", reset_at=monthly())
+    monkeypatch.setattr(time, "time", lambda: NOW + DAY + 1)
+    attempts = []
+
+    def request(current, _now):
+        attempts.append(current)
+        if len(attempts) > 1:
+            return h._ok("unexpected retry")
+        if independent:
+            monkeypatch.setattr(agent, "_turn_independent_attempt_active", True, raising=False)
+            raise h._ProviderError(429, "You've reached your monthly usage limit for this billing cycle.")
+        raise h._ProviderError(529, "overloaded")
+
+    result, _, _ = h._drive(agent, request)
+    assert attempts == [h.FALLBACK] and result["failed"]
+    record = store.active_cooldown(route)
+    assert record and not record.get("probe_owner") and record["reset_at"] == time.time() + DAY
