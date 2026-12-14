@@ -137,6 +137,7 @@ async def test_storage_error_after_the_refusal_commits_still_publishes_its_compl
         assert len(completions) == 1, frames
         assert completions[0]['payload']['outcome'] == 'cancelled'
         assert head.admission_id not in authority.cancel_obligations
+        assert head.admission_id not in authority.refusal_obligations
 
 
 @pytest.mark.asyncio
@@ -184,6 +185,7 @@ async def test_refusal_preserves_stopped_or_retiring_input(tmp_path, monkeypatch
         assert checks == ['stale', 'stale']
         assert authority.persistence.admissions.get(admission_id=head.admission_id).status == 'queued'
         assert head.admission_id not in authority.cancel_obligations
+        assert head.admission_id not in authority.refusal_obligations
 
 
 @pytest.mark.asyncio
@@ -213,3 +215,60 @@ async def test_conflict_cancellation_stops_on_lost_ownership(tmp_path, monkeypat
         assert waiter.exception().reason == 'stale_epoch'
         assert authority.persistence.admissions.get(admission_id=head.admission_id).status == 'queued'
         assert head.admission_id not in authority.cancel_obligations
+        assert head.admission_id not in authority.refusal_obligations
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('explicit_first', [False, True])
+async def test_rejected_refusal_does_not_consume_concurrent_cancel(tmp_path, monkeypatch, explicit_first):
+    import threading
+    from gateway import session_finite, session_queue_hold
+
+    db, authority = _authority(tmp_path, monkeypatch)
+    cancel = authority.persistence.admissions.cancel
+    rejected, started = asyncio.Event(), asyncio.Event()
+    finish = threading.Event()
+    loop = asyncio.get_running_loop()
+    frames, executed = [], []
+
+    def race(**kwargs):
+        if kwargs.get('accept'):
+            row = None if explicit_first else cancel(**kwargs)
+            loop.call_soon_threadsafe(rejected.set)
+            asyncio.run_coroutine_threadsafe(started.wait(), loop).result(timeout=5)
+            return cancel(**kwargs) if explicit_first else row
+        row = cancel(**kwargs) if explicit_first else None
+        loop.call_soon_threadsafe(started.set)
+        assert finish.wait(5)
+        return row if explicit_first else cancel(**kwargs)
+
+    async def execute(owner, ref, row):
+        executed.append(row['payload']['text'])
+        return 'done'
+
+    monkeypatch.setattr(authority.persistence.admissions, 'cancel', race)
+    monkeypatch.setattr(session_finite, 'execute_finite_admission', execute)
+    with db:
+        authority._schedule = lambda ref: None
+        head = await _submit(authority, 'stale')
+        live = authority.sessions['s']
+        live.event_stream.observers.add(frames.append)
+        waiter = authority.waiters.setdefault(head.admission_id, loop.create_future())
+        if not explicit_first:
+            assert session_queue_hold.hold(authority, REF, 0)
+        refusal = asyncio.create_task(authority._refuse_head(REF, live, head.admission_id, 'admission_conflict'))
+        await asyncio.wait_for(rejected.wait(), 5)
+        await _submit(authority, 'follower')
+        del authority._schedule
+        explicit = asyncio.create_task(authority._commit_cancel(REF, head.admission_id, head))
+        try:
+            await asyncio.wait_for(refusal, 5)
+        finally:
+            finish.set()
+        row = await asyncio.wait_for(explicit, 5)
+        assert (row['status'], row['outcome']) == ('terminal', 'cancelled')
+        assert waiter.done() and waiter.result() is None
+        await asyncio.wait_for(live.task, 5)
+        assert executed == ['follower']
+        assert len([f for f in frames if f['params']['type'] == 'message.complete'
+                    and f['params']['admission_id'] == head.admission_id]) == 1

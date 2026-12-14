@@ -177,7 +177,7 @@ _RELAY_PASS_LIMIT = 4
 
 
 async def claimable_head(authority, queued, *, passed_head=('', 0)):
-    """``(row, passing, expires)``: selected input, skipped ids and expiry of a backoff pass.
+    """``(row, passing, expires)``: selected input, skipped ids and pending head retry deadline.
 
     Normally the FIFO head. A queued unattended turn (goal continuation, Kanban wake, relay,
     cron or process notice) yields to the first person's input queued behind it: a synthetic
@@ -197,11 +197,17 @@ async def claimable_head(authority, queued, *, passed_head=('', 0)):
         return None, (), None
     head = queued[0]
     deadline = await retry_deadline(authority, head)
+    return select_head(queued, passed_head, deadline)
+
+
+def select_head(queued, passed_head, deadline):
+    """Apply the same priority rule to the claim and the final refusal snapshot."""
+    head = queued[0]
     ready = deadline <= time.time()
     if ready and not _can_yield(head, passed_head):
         return head, (), None
     selected, passing = _select(head, queued[1:], ready=ready)
-    return selected, passing, deadline if passing and not ready else None
+    return selected, passing, None if ready else deadline
 
 
 def _can_yield(head, passed_head):

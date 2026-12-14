@@ -103,7 +103,7 @@ async def test_other_plugin_turns_keep_their_fifo_place(_no_retry_clock):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('deferred_until', [0, 5, 'cancel_head', 'expiry_at_write', 'conflicts'])
+@pytest.mark.parametrize('deferred_until', [0, 5, 'cancel_head', 'expiry_at_write', 'expiry_at_denial', 'conflicts'])
 async def test_relay_gets_a_turn_even_under_continuous_native_input(tmp_path, monkeypatch, deferred_until):
     from gateway.reply_latency import stamp_received
     from gateway.session_contract import SessionRef
@@ -140,7 +140,7 @@ async def test_relay_gets_a_turn_even_under_continuous_native_input(tmp_path, mo
 
             monkeypatch.setattr(admissions, 'claim', cancel_first)
             deferred_until = 0
-        if deferred_until == 'expiry_at_write':
+        if deferred_until in ('expiry_at_write', 'expiry_at_denial'):
             from types import SimpleNamespace
 
             now = 1
@@ -155,7 +155,21 @@ async def test_relay_gets_a_turn_even_under_continuous_native_input(tmp_path, mo
                     now = 2
                 return claim(**kwargs)
 
-            monkeypatch.setattr(admissions, 'claim', expire)
+            if deferred_until == 'expiry_at_write':
+                monkeypatch.setattr(admissions, 'claim', expire)
+            else:
+                from gateway import session_envelope
+                from persistence.core.errors import AuthorityRefusal
+                check = session_envelope.check_native_route
+
+                async def deny_once(owner, payload, *args):
+                    nonlocal now
+                    if payload['text'] == '4' and now == 1:
+                        now = 2
+                        raise AuthorityRefusal('permission_denied')
+                    return await check(owner, payload, *args)
+
+                monkeypatch.setattr(session_envelope, 'check_native_route', deny_once)
         elif isinstance(deferred_until, int) and deferred_until:
             monkeypatch.setattr(retry, 'retry_state', lambda store, admission_id: {
                 'due_at': float('inf') if len(seen) < deferred_until else 0})
@@ -218,7 +232,7 @@ def _cancel_conflicting_people(monkeypatch, authority, ref, person):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('stop', ['none', 'before_photo', 'during_claim', 'late_photo', 'at_write', 'cancel_held',
-                                  'cancel_denied', 'snapshot_denied', 'still_denied'])
+                                  'cancel_denied', 'snapshot_denied', 'still_denied', 'deny_relay'])
 async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypatch, stop):
     from pathlib import Path
 
@@ -246,7 +260,7 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
     image = tmp_path / 'photo.png'
     data = b'\x89PNG\r\n\x1a\nphoto'
     image.write_bytes(data)
-    seen, photos = [], []
+    seen, photos, generations = [], [], []
     from unittest.mock import AsyncMock
     interrupt = AsyncMock(wraps=authority.interrupt)
     monkeypatch.setattr(authority, 'interrupt', interrupt)
@@ -296,11 +310,20 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
                 await admit(MessageEvent(text='look', source=sender, message_id='2', message_type=MessageType.PHOTO,
                                          media_urls=[str(image)], media_types=['image/png']))
                 image.unlink()
-                interrupt.assert_not_called()
-                if stop == 'none':
-                    assert authority._handle(ref).execution_generation == generation
+                generations.append((generation, authority._handle(ref).execution_generation))
 
-            if stop not in ('late_photo', 'at_write'):
+            if stop == 'deny_relay':
+                async def deny_relay(owner, payload, *args):
+                    from persistence.core.errors import AuthorityRefusal
+                    if payload['text'] == 'first' and not generations:
+                        await photo()
+                        row = next(r for r in authority._pending_rows(ref) if r['payload']['text'] == 'look')
+                        authority.waiters[row['admission_id']] = relay_waiter
+                        raise AuthorityRefusal('permission_denied')
+                    return await check(owner, payload, *args)
+
+                monkeypatch.setattr(session_envelope, 'check_native_route', deny_relay)
+            elif stop not in ('late_photo', 'at_write'):
                 await photo()
             if stop in ('cancel_denied', 'snapshot_denied', 'still_denied'):
                 first = next(r for r in authority._pending_rows(ref) if r['payload']['text'] == 'first')
@@ -357,6 +380,12 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
     try:
         ref = (await admit(MessageEvent(text='seed', source=source, message_id='1'))).ref
         await authority._drain(ref)
+        interrupt.assert_not_called()
+        assert len(generations) == 1
+        if stop == 'none':
+            assert generations[0][0] == generations[0][1]
+        if stop == 'deny_relay':
+            assert relay_waiter.exception() is None
         if stop == 'still_denied':
             from persistence.core.errors import AuthorityRefusal
             with pytest.raises(AuthorityRefusal, match='permission_denied'):
@@ -375,5 +404,7 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
             await authority._drain(ref)
         assert seen == (['seed', 'look'] if stop == 'cancel_held' else ['seed', 'look', 'first', 'second'])
         assert photos == [('43', route, ['image/png'], data)]
+        rows = authority.persistence.admissions.list(session_id=ref.session_id, pending_only=False)
+        assert sorted(row.payload['text'] for row in rows if (row.status, row.outcome) == ('terminal', 'completed')) == sorted(seen)
     finally:
         runner.session_store.close_all_db_handles()

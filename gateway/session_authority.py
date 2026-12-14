@@ -60,9 +60,20 @@ messaging_admission = ContextVar('messaging_admission', default=None)
 
 
 class _PreflightRefusal(AuthorityRefusal):
-    def __init__(self, admission_id, refusal):
+    def __init__(self, admission_id, refusal, head_id, deadline):
         super().__init__(refusal.reason, field=refusal.field, detail=refusal.detail)
         self.admission_id = admission_id
+        self.head_id = head_id
+        self.deadline = deadline
+
+    def current(self, live, pending):
+        from gateway.session_automation_retry import select_head
+        from gateway.session_queue_hold import held_through
+        queued = [admission_row(row) for row in pending if row.status == 'queued']
+        if not queued or queued[0]['admission_id'] != self.head_id or any(row.status == 'unknown' for row in pending):
+            return False
+        first, _, _ = select_head(queued, live.passed_head, self.deadline or 0)
+        return first['admission_id'] == self.admission_id and held_through(live, queued, first) is None
 
 
 class AdmissionStorageBusy(RuntimeError):
@@ -298,6 +309,8 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         self.adopted = {}
         # Queued admissions whose cancellation may have committed before its observers settled.
         self.cancel_obligations = set()
+        # A rejected conditional cancellation must not clear a concurrent operator's settlement.
+        self.refusal_obligations = set()
         # Set by profile retirement (unserve): the drain claims no successor after its running turn.
         self.retiring = False
         self.retired = False
@@ -634,8 +647,6 @@ class SessionAuthority(SessionAuthorityDrainMixin):
                                 client=(payload.get('surface_v1') or {}).get('client'), automation=automation,
                                 display_kind=(payload.get('display_v1') or {}).get('kind'))
 
-
-
     def _schedule(self, ref):
         from gateway.session_retirement import restore_retired
         restore_retired(self, ref.session_id)
@@ -670,8 +681,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         waiting for the answer instead of reporting accepted work as a conflict."""
         pending = authority_persistence(self).admissions.list(session_id=ref.session_id)
         # Validate and release from one snapshot: an earlier worker read may predate cancellation.
-        if candidate is not None and not any(
-                row.admission_id == candidate and row.status == 'queued' for row in pending):
+        if candidate is not None and not candidate.current(self.sessions[ref.session_id], pending):
             return False
         for row in pending:
             admission_id = row.admission_id
@@ -1199,7 +1209,8 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         except AuthorityRefusal:
             self.cancel_obligations.discard(admission_id)  # a definite refusal: nothing committed
             raise
-        if (row['status'], row['outcome']) == ('terminal', 'cancelled') and admission_id in self.cancel_obligations:
+        if (row['status'], row['outcome']) == ('terminal', 'cancelled') and (
+                admission_id in self.cancel_obligations or admission_id in self.refusal_obligations):
             self._settle_cancelled(ref, admission_id)
         else:
             if row['status'] != 'queued':
@@ -1227,6 +1238,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
                 live.event_stream.execution = running
         # Published once: a later exact retry re-collects media but never repeats the completion.
         self.cancel_obligations.discard(admission_id)
+        self.refusal_obligations.discard(admission_id)
         self.native_waiters.discard(admission_id)
         self.take_admission_raw(admission_id)
         drop_producer_turn(self, admission_id)
@@ -1557,7 +1569,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
             except AuthorityRefusal as exc:
                 if first is None or exc.reason not in ('admission_conflict', 'permission_denied', 'not_found', 'invalid_params'):
                     raise
-                raise _PreflightRefusal(first['admission_id'], exc) from exc
+                raise _PreflightRefusal(first['admission_id'], exc, queued[0]['admission_id'], expires) from exc
             if first is not None:
                 readiness = await self._claim_readiness(live, first)
                 if readiness is not True:
@@ -1585,7 +1597,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
                     previous, count = live.passed_head
                     live.passed_head = (passing[0], count + 1 if previous == passing[0] else 1) if passing else ('', 0)
                 return self._stamp_claim(ref, live, admission_row(claimed) if claimed else claimed)
-            accept_tail = claim_guard(first, live.passed_head, expires)
+            accept_tail = claim_guard(first, live.passed_head, expires if passing else None)
             row = await tracked_write(self, lambda: store.admissions.claim(
                 epoch=self.epoch, session_id=ref.session_id, gate=self.gate_refusal(owned_work=True), head=head,
                 passing=passing, accept_tail=accept_tail), then=stamp)
@@ -1725,7 +1737,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         import logging
         from gateway.session_local_recovery import _refused_check
         if isinstance(exc, _PreflightRefusal):
-            if not self._pause(ref, exc.reason, candidate=exc.admission_id):
+            if not self._pause(ref, exc.reason, candidate=exc):
                 return False
         else:
             self._pause(ref, exc.reason)

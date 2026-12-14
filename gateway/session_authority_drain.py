@@ -19,12 +19,12 @@ class SessionAuthorityDrainMixin:
         store = authority_persistence(self)
         before = store.admissions.get(admission_id=admission_id)
         if before is None or before.target_session_id != ref.session_id:
-            self.cancel_obligations.discard(admission_id)
+            self.refusal_obligations.discard(admission_id)
             return
         if before.status == 'queued':
             # Owed from before the write, as in _commit_cancel: storage failing after the commit leaves
             # it for the drain's retry of this exact refusal (or an explicit cancel) to pay.
-            self.cancel_obligations.add(admission_id)
+            self.refusal_obligations.add(admission_id)
 
         def accept(target, request):
             # Check under the writer lock on every retry. Never cancel another session's input.
@@ -41,15 +41,16 @@ class SessionAuthorityDrainMixin:
             row = await tracked_write(self, partial(store.admissions.cancel, epoch=self.epoch,
                                                     admission_id=admission_id, accept=accept))
         except AuthorityRefusal:
-            self.cancel_obligations.discard(admission_id)
+            self.refusal_obligations.discard(admission_id)
             raise
         if row.target_session_id != ref.session_id or (row.status, row.outcome) != ('terminal', 'cancelled'):
-            self.cancel_obligations.discard(admission_id)
+            self.refusal_obligations.discard(admission_id)
             return
-        if admission_id in self.cancel_obligations:
-            waiter = self.waiters.pop(admission_id, None)
-            if waiter is not None and not waiter.done():
-                waiter.set_exception(AuthorityRefusal(reason))
+        if admission_id in self.refusal_obligations:
+            if admission_id not in self.cancel_obligations:
+                waiter = self.waiters.pop(admission_id, None)
+                if waiter is not None and not waiter.done():
+                    waiter.set_exception(AuthorityRefusal(reason))
             self._settle_cancelled(ref, admission_id)
         from gateway.session_ingress_media import release_admission_media_later
         release_admission_media_later(self, admission_id)
