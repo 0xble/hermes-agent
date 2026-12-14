@@ -115,6 +115,9 @@ def _stop_after_sleeps(monkeypatch, runner, count, *, minutes_apart=False):
             if delivery is not None and delivery is not asyncio.current_task():
                 await asyncio.wait_for(asyncio.shield(delivery), timeout=5)
             clock.now += 60
+        # These ticks count delivery opportunities. A concurrent orphan sweep can
+        # requeue a batch without an attempt. Separate tests exercise that overlap.
+        runner._orphan_sweep_finished_at = run_notifications.time.monotonic()
         if sleep_calls >= count:
             runner._running = False
 
