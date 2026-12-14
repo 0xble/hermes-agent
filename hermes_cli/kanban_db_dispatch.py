@@ -1026,19 +1026,17 @@ def _storage_transient_streak(conn: sqlite3.Connection, task_id: str) -> int:
 
 def _mark_storage_transient(conn: sqlite3.Connection, task_id: str, dead: _DeadWorker,
                             *, provider_wall: bool = False, unstarted: bool = False,
-                            owner_deadline: bool = False, evidence: Optional[str] = None) -> None:
+                            owner_deadline: bool = False) -> None:
     """Book a transient state.db, pre-admission owner, or exhausted provider-route failure as
     infrastructure while the card's streak is under :data:`STORAGE_TRANSIENT_RETRY_LIMIT`; past it
     the crash is charged. An admitted attempt the owner lost stays an ordinary crash unless its last
     output proves a provider wall (``provider_wall``) or the board proves the turn never started
     (``unstarted``), or the worker reports the gateway never answered within the retry deadline
-    (``owner_deadline``), which bounds the retry the same way. ``evidence`` replaces the error text
-    as the text matched, for a run whose exact result carries its own output."""
+    (``owner_deadline``), which bounds the retry the same way."""
     if dead.event_kind != "crashed" or dead.rate_limited or dead.terminal_provider or dead.owner_restart:
         return
-    text = dead.error_text if evidence is None else evidence
-    if not (provider_wall or unstarted or owner_deadline) and not (_is_storage_transient(text) or (
-            _OWNER_UNAVAILABLE_RE.search(text or "") and _owner_never_admitted(conn, task_id))):
+    if not (provider_wall or unstarted or owner_deadline) and not (_is_storage_transient(dead.error_text) or (
+            _OWNER_UNAVAILABLE_RE.search(dead.error_text or "") and _owner_never_admitted(conn, task_id))):
         return
     dead.storage_transient = True
     dead.event_payload["storage_transient"] = True
@@ -1146,16 +1144,19 @@ class _DeadWorker:
 
 def _classify_dead_worker(
     pid: int, claimer: Optional[str], exit_code=None, *, task_id: Optional[str] = None, board: Optional[str] = None,
+    exact_output: Optional[str] = None,
 ) -> _DeadWorker:
     """Map a dead worker's reaped exit status to its reclaim bookkeeping.
 
     A clean exit or a crash carries the worker's own last output (``worker_output``
     in the event payload, appended to the error text) so the board and the retry
     worker see WHY instead of a bare label; a rate-limited requeue does not need it.
+    ``exact_output`` is a managed run's own recorded output. The per-task log is append-only
+    across attempts, so its tail is read only when the run has no exact result.
     """
     dead = _classify_dead_worker_exit(pid, claimer, exit_code, task_id=task_id, board=board)
     if task_id and not dead.rate_limited:
-        worker_output = _worker_final_output(task_id, board=board)
+        worker_output = _worker_final_output(task_id, board=board) if exact_output is None else exact_output
         if worker_output:
             dead.error_text += f"{WORKER_OUTPUT_SEP}{worker_output!r}"
             dead.event_payload["worker_output"] = worker_output
@@ -1286,7 +1287,11 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             pid = int(row["worker_pid"])
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
-            dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
+            # Every classifier below matches the worker output in ``dead.error_text``, so an exact
+            # managed result supplies its own output, never an earlier attempt's log tail.
+            exact_output = None if exit_code is None else str(managed_run_result(conn, row["id"]).get("last_output") or "")
+            dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board,
+                                         exact_output=exact_output)
             apply_attempt_note(conn, row["id"], pid, dead, exit_code=exit_code)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             # Losing persistence proves the host failed, not that the turn had no effects.
@@ -1298,10 +1303,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 dead.event_payload["source_status"] = retry_status
                 retry_status = "blocked"
             else:
-                # The per-task log is append-only across attempts, so its tail can carry an earlier
-                # attempt's save failure. An exact managed result is judged by its own output.
-                _mark_storage_transient(conn, row["id"], dead, evidence=None if exit_code is None else (
-                    managed_run_result(conn, row["id"]).get("last_output") or ""))
+                _mark_storage_transient(conn, row["id"], dead)
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "

@@ -192,8 +192,8 @@ def test_a_watcher_already_past_its_wait_never_ends_an_interpreter_writing_its_r
     monkeypatch.setattr(os, "_exit", exits.append)
     session_kanban._watch_submitter(Path(path), context["run_id"])
     assert checking.wait(5)
+    watcher = next(t for t in threading.enumerate() if t.name == "kanban-submitter-watch")
     session_kanban._record_worker_result(context, 1, "", storage_failure=True)
     resume.set()
-    watcher = next(t for t in threading.enumerate() if t.name == "kanban-submitter-watch")
     watcher.join(5)
-    assert exits == [] and session_kanban.worker_result(path, context)["terminal_storage_failure"] is True
+    assert not watcher.is_alive() and exits == [] and session_kanban.worker_result(path, context)["terminal_storage_failure"] is True

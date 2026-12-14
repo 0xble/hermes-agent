@@ -158,6 +158,7 @@ def test_terminal_storage_loss_parks_only_the_bound_attempt(board, monkeypatch, 
     from types import SimpleNamespace
     from agent.runtime_session_store import WorkerPersistenceError
     from gateway import session_kanban as worker
+    from tests.hermes_cli.test_kanban_managed_worker_loss import _absent_pid
 
     tid = "t_persist"
     run = board.running(tid, admission=("terminal", "failed"), claim_expires_in=-60 if fault == "expired" else 900)
@@ -177,7 +178,8 @@ def test_terminal_storage_loss_parks_only_the_bound_attempt(board, monkeypatch, 
     with pytest.raises(RuntimeError, match="storage_unavailable|permission_denied"):
         worker._run_worker_turns(SimpleNamespace(), {"policy": {"kanban_json": json.dumps(context)}}, [])
     if fault in ("wrong_claim", "wrong_pid"):
-        replacement = dict(binding, claim_lock="other") if fault == "wrong_claim" else dict(binding, pid=os.getpid() + 1)
+        replacement = dict(binding, claim_lock="other") if fault == "wrong_claim" else dict(
+            binding, pid=_absent_pid(base=3_975_000))
         board.event(tid, run, "worker_bound", replacement, 2)
     if fault != "expired":  # the owner loss note is best effort
         board.event(tid, run, "worker_lost", dict(binding, reason="managed_worker_exception", bound=True), 3)
@@ -299,6 +301,53 @@ def test_an_earlier_attempts_save_failure_in_the_log_never_excuses_a_current_car
     meta = json.loads(board.run(run)["metadata"] or "{}")
     assert board.state(tid)["consecutive_failures"] == (1 if charged else 0)
     assert bool(meta.get("infrastructure")) is not charged
+
+
+_PROVIDER_WALL = ("Provider said: HTTP 503: server_is_overloaded. "
+                  "The fallback chain was exhausted; no eligible route remains.")
+_OWNER_DEADLINE = ("The gateway restarted or became unavailable and the worker did not return "
+                   "before the retry deadline.")
+
+
+@pytest.mark.parametrize("reason, log_tail", [
+    ("EOFError", _PROVIDER_WALL), ("managed_worker_failed", _OWNER_DEADLINE)])
+@pytest.mark.parametrize("current_output, charged", [("", True), ("card raised ValueError", True)])
+def test_an_earlier_attempts_owner_loss_in_the_log_never_excuses_an_exact_current_failure(
+        board, reason, log_tail, current_output, charged):
+    """Provider-wall and owner-deadline matching read the exact result's output, not the log tail."""
+    from tests.hermes_cli.test_kanban_managed_worker_loss import _absent_pid
+    tid = "t_stale_owner_log"
+    run = board.running(tid, claim_expires_in=900, heartbeat_age=30, worker_lost=reason)
+    lock = board.state(tid)["claim_lock"]
+    binding = dict(pid=_absent_pid(base=3_987_000), claim_lock=lock)
+    board.event(tid, run, "worker_bound", binding, 1)
+    board.event(tid, run, "worker_result", dict(binding, exit_code=1, last_output=current_output), 2)
+    board.conn.commit()
+    log = kb.worker_log_path(tid)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(f"previous attempt: {log_tail}\n", encoding="utf-8")
+    board.tick()
+    meta = json.loads(board.run(run)["metadata"] or "{}")
+    assert board.state(tid)["consecutive_failures"] == (1 if charged else 0)
+    assert bool(meta.get("infrastructure")) is not charged
+    assert log_tail not in json.dumps(meta)
+
+
+@pytest.mark.parametrize("reason, current_output", [
+    ("EOFError", _PROVIDER_WALL), ("managed_worker_failed", _OWNER_DEADLINE)])
+def test_an_exact_results_own_owner_loss_output_stays_uncharged(board, reason, current_output):
+    from tests.hermes_cli.test_kanban_managed_worker_loss import _absent_pid
+    tid = "t_exact_owner_loss"
+    run = board.running(tid, claim_expires_in=900, heartbeat_age=30, worker_lost=reason)
+    lock = board.state(tid)["claim_lock"]
+    binding = dict(pid=_absent_pid(base=3_989_000), claim_lock=lock)
+    board.event(tid, run, "worker_bound", binding, 1)
+    board.event(tid, run, "worker_result", dict(binding, exit_code=1, last_output=current_output), 2)
+    board.conn.commit()
+    board.tick()
+    meta = json.loads(board.run(run)["metadata"] or "{}")
+    assert board.state(tid)["consecutive_failures"] == 0
+    assert meta.get("infrastructure") is True
 
 
 def test_card_side_worker_exception_is_not_mistaken_for_a_channel_loss(board):

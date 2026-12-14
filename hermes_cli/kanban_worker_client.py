@@ -8,7 +8,7 @@ except ModuleNotFoundError as exc:
         raise
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import sqlite3
@@ -42,7 +42,7 @@ class _Claim:
     answered: float  # monotonic time of the owner's last answer
     # Last check of the bound turn's own result. Kept across connections, so a run of short-lived
     # connections that each answer ``started`` cannot postpone the check forever.
-    storage_checked: float = 0.0
+    storage_checked: float = field(default_factory=lambda: time.monotonic() - STORAGE_RESULT_CHECK_S)
     session_id: Optional[str] = None
     admission_id: Optional[str] = None
 
