@@ -5,7 +5,7 @@ from gateway.session_authorities import all_authorities
 
 
 def executing_sessions(authority):
-    for sid, live in getattr(authority, 'sessions', {}).items():
+    for sid, live in list(getattr(authority, 'sessions', {}).items()):
         execution = getattr(getattr(live, 'event_stream', None), 'execution', None) or {}
         task = live.task
         if execution.get('execution_generation') is not None and task is not None and not task.done():
