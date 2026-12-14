@@ -113,6 +113,7 @@ def test_nested_heading(monkeypatch):
             "replace",
             "reload",
             "shared",
+            "unmarked",
             "other",
             "input",
             "duplicateFrame",
@@ -123,27 +124,45 @@ def test_nested_heading(monkeypatch):
             if mode not in ("clone", "replace", "reload"):
                 assert not inspect()["success"], mode
             assert fixture("reload")["clicks"] == [], mode
+        fixture("ignored")
         for target, text in [("heading", "Calendar"), ("line", "Selected time")]:
             current = inspect(id=target, text=text)
             assert current["ancestry"][1]["page"] == "cold"
             result = click(current["ref"])
             assert (
-                result["success"]
-                and result["selectionFocused"]
+                not result["success"]
+                and result["clicked"]
+                and not result["editableFocused"]
                 and not result["focused"]
             ), (target, result)
-            assert fixture("read")["focus"] == target
+            assert not result["selectionFocused"]
+            assert fixture("read")["clicks"][-1] == target
             assert not click(current["ref"])["success"]
+        fixture("caret")
+        ignored = click(inspect()["ref"])
+        assert ignored["clicked"] and ignored["selectionFocused"]
+        assert not ignored["success"] and not ignored["editableFocused"]
         fixture("focusable")
         focused = click(inspect()["ref"])
         assert (
             focused["success"]
             and focused["focused"]
+            and not focused["editableFocused"]
             and fixture("read")["active"] == "heading"
         )
+        fixture("ignored")
+        unchanged = click(inspect()["ref"])
+        assert unchanged["focused"] and not unchanged["success"]
         fixture("redirect")
         result = click(inspect()["ref"])
         assert not result["success"] and result["clicked"]
-        assert fixture("read")["clicks"] == ["heading", "line", "heading", "heading"]
+        fixture("reload")
+        fixture("editor")
+        current = inspect()
+        assert not current["focused"]
+        edited = click(current["ref"])
+        assert edited["success"] and edited["focused"] and edited["editableFocused"]
+        assert fixture("read")["active"] == "heading"
+        assert fixture("read")["clicks"] == ["heading", "line"] + ["heading"] * 5
         stdin.close()
         assert proc.wait(timeout=10) == 0

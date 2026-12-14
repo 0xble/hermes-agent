@@ -1498,8 +1498,8 @@ def _camofox_snapshot_schema_override() -> dict[str, Any]:
         "description": (
             "Camofox task-created tab only. Inspect one static heading or paragraph by exact top URL, "
             "nested frame URLs (outer first), section data-page, node ID and source text. Use browser_click "
-            "on its single-use ref within 30s. selectionFocused is a static caret, NOT editable focus. "
-            "Never type based on it."
+            "on its single-use ref within 30s. clicked means dispatch only, success requires new focus. "
+            "Never infer editability from selectionFocused or success. Require editableFocused too."
         ),
         "properties": {
             "top": {"type": "string"}, "frames": {"type": "array", "items": {"type": "string"}},
