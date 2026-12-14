@@ -323,3 +323,20 @@ def test_auto_main_uses_live_backend_for_vision(configured, resolved, requested)
         with pytest.raises(ValueError, match="vision-capable"):
             gate_browser_on_vision(list(BROWSER), [], ["browser"], None,
                                    provider=resolved, model="chat", requested_provider=requested)
+
+
+@pytest.mark.parametrize("main_sees, entry_sees", [(True, False), (False, True)])
+def test_fallback_without_a_url_is_judged_at_its_provider_entrys_endpoint(main_sees, entry_sees):
+    cfg = {"model": {"default": "chat", "provider": "acme-relay", "base_url": "https://proxy.invalid/A",
+                     "supports_vision": main_sees},
+           "providers": {"acme-relay": {"base_url": "https://proxy.invalid/B",
+                                        "models": {"chat": {"supports_vision": entry_sees}}}}}
+    _assert_route_sees(cfg, {"provider": "acme-relay", "model": "chat"}, entry_sees, fallback=True)
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("child_url, sees", [("https://proxy.invalid/A", False), ("https://proxy.invalid/B", True)])
+def test_catalog_alias_of_a_stripped_entry_cannot_grant_vision(child_url, sees, fallback):
+    cfg = {"model": {"default": "deepseek-flash", "provider": "acme-relay", "base_url": "https://proxy.invalid/A"},
+           "providers": {"acme-relay": {"base_url": "https://proxy.invalid/B", "catalog_provider": "deepseek"}}}
+    _assert_route_sees(cfg, {"provider": "acme-relay", "model": "deepseek-flash", "base_url": child_url}, sees, fallback)

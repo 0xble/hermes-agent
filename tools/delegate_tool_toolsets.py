@@ -134,8 +134,10 @@ def _provider_key(name: object) -> str:
     return str(name or "").strip().lower()
 
 
-def _vision_route_config(cfg: dict, identity: str, model: str, base_url: str) -> Optional[dict]:
-    """Expose only the selected provider's evidence, never a namesake or an unrelated endpoint."""
+def _vision_route_config(cfg: dict, identity: str, model: str, base_url: str, *, fallback: bool = False) -> Optional[dict]:
+    """Expose only the selected provider's evidence, never a namesake or an unrelated endpoint. A fallback without
+    its own URL resolves through its provider entry (``resolve_provider_client``), so it lands at the entry's
+    endpoint before the main route's."""
     from hermes_cli.providers import get_provider
     from hermes_cli.route_identity import normalize_route_base_url
     from hermes_cli.runtime_provider_custom import _entry_url, named_custom_provider_config_path
@@ -155,7 +157,7 @@ def _vision_route_config(cfg: dict, identity: str, model: str, base_url: str) ->
     is_main = isinstance(main, dict) and main.get("provider") == identity
     # The main route's endpoint is the alias-resolved one, or the selected provider's own when the route names none.
     main_endpoint = (_main_route(cfg, cfg["model"])[2] or entry_endpoint) if is_main else ""
-    target = base_url or main_endpoint or entry_endpoint
+    target = base_url or ((entry_endpoint or main_endpoint) if fallback else (main_endpoint or entry_endpoint))
 
     def at_target(url: str) -> bool:
         return bool(url) and normalize_route_base_url(url) == normalize_route_base_url(target)
@@ -179,26 +181,29 @@ def gate_browser_on_vision(
     Require positive vision evidence on the primary and every fallback. Without it,
     reject explicit requests and remove inherited browser access.
     """
-    from agent.image_routing import _lookup_supports_vision, _supports_vision_override
+    from agent.image_routing import _supports_vision_override
     from agent.models_dev import get_model_capabilities
     from hermes_cli.config import load_config_readonly
 
     cfg = load_config_readonly()
 
-    def sees(route_provider: str, route_model: str, route_requested: str = "", url: str = "") -> Optional[bool]:
+    def sees(route_provider: str, route_model: str, route_requested: str = "", url: str = "",
+             fallback: bool = False) -> Optional[bool]:
         identity = _route_identity(route_provider, route_requested)
-        scoped = _vision_route_config(cfg, identity, route_model, url)
+        scoped = _vision_route_config(cfg, identity, route_model, url, fallback=fallback)
         if scoped is None:
             return False
-        # Use the backend throughout. The generic transport may declare opposite capabilities.
+        # Use the backend throughout. The generic transport may declare opposite capabilities. Every lookup takes
+        # the scoped config: an unscoped catalog read would restore a provider entry endpoint matching stripped.
         verdict = _supports_vision_override(scoped, identity, route_model, requested_provider=identity)
         if verdict is None:
+            catalog_model = route_model
+            if identity.lower() == "openai-codex":  # a -900k picker variant is catalogued under its base slug
+                from agent.model_metadata import strip_codex_context_variant_suffix
+                catalog_model = strip_codex_context_variant_suffix(route_model)
             with contextlib.suppress(Exception):
-                caps = get_model_capabilities(identity, route_model, allow_network=False, config=scoped)
+                caps = get_model_capabilities(identity, catalog_model, allow_network=False, config=scoped)
                 verdict = None if caps is None else caps.supports_vision
-        if verdict is None:
-            verdict = _lookup_supports_vision(identity, route_model, scoped,
-                                              requested_provider=identity, allow_network=False)
         return verdict
 
     asked = bool(requested and "browser" in requested)
@@ -216,7 +221,7 @@ def gate_browser_on_vision(
         return child_toolsets, child_disabled, fallbacks
     kept = [f for f in fallbacks or ()
             if isinstance(f, dict) and sees(str(f.get("provider") or ""), str(f.get("model") or ""),
-                                           url=str(f.get("base_url") or "")) is True]
+                                           url=str(f.get("base_url") or ""), fallback=True) is True]
     return child_toolsets, child_disabled, (kept or None) if fallbacks else fallbacks
 
 
