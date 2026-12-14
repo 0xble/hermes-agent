@@ -196,7 +196,8 @@ async def test_handed_off_continuation_executes_as_a_goal_turn(parked, monkeypat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", ["capacity", "lease"])
-async def test_unexecuted_wake_reclaims_same_row_after_refusal(parked, monkeypatch, boundary):
+@pytest.mark.parametrize('control', ['none', 'wait', 'resume', 'remove', 'add', 'edited_before_dispatch'])
+async def test_unexecuted_wake_reclaims_same_row_after_refusal(parked, monkeypatch, boundary, control):
     from types import SimpleNamespace
     from gateway import session_automation_retry as retry
     from gateway.session_contract import SessionRef
@@ -205,6 +206,10 @@ async def test_unexecuted_wake_reclaims_same_row_after_refusal(parked, monkeypat
 
     runner, _, authority, _, sid, key, _, rows, _ = parked
     ref = SessionRef(authority.profile_id, sid)
+    if control == 'edited_before_dispatch':
+        prior = goals.GoalManager(sid)
+        prior.add_subgoal('temporary criterion')
+        prior.remove_subgoal(1)
     await runner._goal_wakeup_fire_one(sid)
     live = authority.sessions[sid]
     row, _ = await authority._claim_next(ref, live)
@@ -220,18 +225,37 @@ async def test_unexecuted_wake_reclaims_same_row_after_refusal(parked, monkeypat
     assert rows()[0]['status'] == 'queued'
     if boundary == "capacity":
         runner._running_agents.pop(busy)
+    from hermes_cli.session_controls import refresh_goal_continuation
+    current = goals.GoalManager(sid)
+    if control == 'wait':
+        current.wait_for_seconds(60, 'new barrier')
+    elif control == 'resume':
+        current.pause()
+        current.resume()
+    elif control in ('add', 'remove'):
+        current.add_subgoal('new criterion')
+        if control == 'remove':
+            current.remove_subgoal(1)
+    executed = []
+
+    async def prepare(event, *args, **kwargs):
+        if refresh_goal_continuation(event, sid) is not None:
+            executed.append(event.text)
+
     runner._handle_message_with_agent.reset_mock(side_effect=True)
+    runner._handle_message_with_agent.side_effect = prepare
     monkeypatch.setattr(runner, '_defer_post_turn_hooks', lambda **kw: asyncio.sleep(0))
     clock.now = retry.retry_state(authority.db, row['admission_id'])['due_at']
     await authority._drain(ref)
-    runner._handle_message_with_agent.assert_awaited_once()
+    assert len(executed) == int(control in ('none', 'add', 'edited_before_dispatch'))
     settled, = rows()
     assert settled['status'] == 'terminal' and settled['admission_id'] == row['admission_id']
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("refuse", [True, False])
-async def test_resume_supersedes_delayed_judgment(parked, monkeypatch, refuse):
+@pytest.mark.parametrize('control', ['resume', 'remove'])
+async def test_control_supersedes_delayed_judgment(parked, monkeypatch, refuse, control):
     from gateway import session_route_wake
 
     runner, _, _, source, sid, key, manager, rows, _ = parked
@@ -241,8 +265,12 @@ async def test_resume_supersedes_delayed_judgment(parked, monkeypatch, refuse):
 
     async def resume_first(*args, **kwargs):
         current = goals.GoalManager(sid)
-        current.pause()
-        resumed.append(current.resume())
+        if control == 'remove':
+            current.add_subgoal('superseded criterion')
+            resumed.append(current.remove_subgoal(1))
+        else:
+            current.pause()
+            resumed.append(current.resume())
         return None if refuse else await admit(*args, **kwargs)
 
     monkeypatch.setattr(session_route_wake, 'admit_route_wake_receipt', resume_first)
@@ -252,7 +280,7 @@ async def test_resume_supersedes_delayed_judgment(parked, monkeypatch, refuse):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('control', ['wait', 'resume', 'evaluation'])
+@pytest.mark.parametrize('control', ['wait', 'resume', 'evaluation', 'remove'])
 @pytest.mark.parametrize('budget', [0, 1])
 async def test_late_failure_cannot_overwrite_new_owner(parked, control, budget):
     runner, _, _, source, sid, _, manager, _, _ = parked
@@ -265,6 +293,9 @@ async def test_late_failure_cannot_overwrite_new_owner(parked, control, budget):
     elif control == 'resume':
         manager.pause()
         manager.resume()
+    elif control == 'remove':
+        manager.add_subgoal('superseded criterion')
+        manager.remove_subgoal(1)
     else:
         manager.state.last_turn_at = event.metadata['goal_continuation_created_at'] + 1
         manager._save()
@@ -273,6 +304,53 @@ async def test_late_failure_cannot_overwrite_new_owner(parked, control, budget):
     await runner._run_post_turn_hooks(agent_result={'failed': True, 'failure_retryable': True},
                                       source=source, is_internal=True, event=event)
     assert goals.load_goal(sid) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('actor', ['user', 'agent'])
+async def test_replacement_does_not_inherit_retry_budget(parked, actor):
+    from hermes_cli.goals_autonomy import autonomous_edit
+
+    _, _, _, _, sid, _, manager, _, _ = parked
+    manager.state.waiting_retry_count = 1
+    manager.state.spent_retry_wake_at = manager.state.waiting_since
+    manager._save()
+    args = dict(reason='new objective', goal='replacement objective')
+    result = (manager.replace(actor='user', **args) if actor == 'user' else
+              autonomous_edit(manager, kind='replace', **args))
+    assert result['ok']
+    state = goals.load_goal(sid)
+    assert state is not None and not state.waiting_retry_count and not state.spent_retry_wake_at
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('terminal_goal', [True, False])
+async def test_chain_refusal_never_replays_opener(parked, terminal_goal):
+    from gateway.platforms.base import MessageEvent
+    from gateway.session_automation_retry import held_runtime_refusal
+    from gateway.session_results import execution_result
+
+    runner, _, _, source, sid, _, manager, _, _ = parked
+    manager.stop_waiting()
+    wake = runner._synthetic_prompt_event(source, 'continue', reply_expected=False,
+        goal_continuation=True, goal_session_id=sid, goal_state=manager.state)
+    human = MessageEvent(text='follow up', source=source)
+    head, tail = (human, wake) if terminal_goal else (wake, human)
+    raw = dict(failed=True, completed=False, api_calls=0, messages=[], tools=[],
+               failure_retryable=True, pre_execution_runtime_refusal=True)
+    captured: dict = dict(result=raw, automation_claim=not terminal_goal)
+    token = execution_result.set(captured)
+    try:
+        identity = runner._post_turn_goal_identity(tail, queued=True)
+        merged = dict(raw, queued_terminal_goal_identity=identity)
+        assert not held_runtime_refusal(head, merged)
+        assert not captured.get('terminal_result', raw).get('pre_execution_runtime_refusal')
+        head._post_turn_goal_identity = identity
+        await runner._run_post_turn_hooks(agent_result=merged, source=source, is_internal=False, event=head)
+    finally:
+        execution_result.reset(token)
+    state = goals.load_goal(sid)
+    assert state is not None and state.status == 'active' and state.waiting_retry_count == int(terminal_goal)
 
 
 @pytest.mark.asyncio

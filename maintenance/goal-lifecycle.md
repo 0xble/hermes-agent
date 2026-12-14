@@ -64,9 +64,11 @@ clears the goal once with one short notice, before dispute pause or timed backof
   admits authority-backed local (TUI/Desktop) chats, unless a classic CLI viewer
   drives the goal. It defers to human turns, including one admitted after its busy
   probe (the admission transaction refuses while a human row is queued or started),
-  and an authored edit made during a refused admission keeps the decision, which only
-  a newer evaluation supersedes. It admits with a durable
-  wait identity. Regression: `tests/gateway/test_goal_continuation_idle_admission.py`.
+  and an additive edit keeps the decision. A newer evaluation, wait, resume or
+  explicit removal supersedes stale work, including a deferred claim at execution.
+  A refusal in a queued follow-up belongs to the tail, never the already-run
+  opener. Replacing the objective resets its retry budget. The watcher admits
+  with a durable wait identity. Regression: `tests/gateway/test_goal_continuation_idle_admission.py`.
   Progress cleanup still runs when a newer generation sweeps stale callbacks.
   Native delivery applies the existing intentional-silence policy before sending
   a bare marker, while the captured model result remains available for judging.

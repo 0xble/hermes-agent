@@ -18,6 +18,13 @@ CONTINUATION_RETRY_SECONDS = 60
 CONTINUATION_MAX_EMPTY = 3
 
 
+def replace_instance(state) -> None:
+    state.created_at = max(time.time(), float(state.created_at or 0.0) + 1e-6)
+    state.waiting_retry_count = 0
+    state.spent_retry_wake_at = 0.0
+    state.consecutive_continuation_failures = 0
+
+
 def _paused_by_contract_verdict(state) -> bool:
     """Whether the judge paused this goal over its contract (a BLOCKED verdict).
 
@@ -294,7 +301,7 @@ class GoalRevisionsMixin:
         previous = snapshot()
         lift_judge_pause = _paused_by_contract_verdict(state)
         state.goal = goal
-        state.created_at = max(time.time(), float(state.created_at or 0.0) + 1e-6)
+        replace_instance(state)
         if contract is not None:
             # A sparse edit must not turn omission into user-authorized removal. Typed
             # GoalContract values are complete contracts, mappings patch only named fields.
@@ -313,7 +320,6 @@ class GoalRevisionsMixin:
         # Per-objective judge bookkeeping restarts with the new objective.
         state.consecutive_parse_failures = 0
         state.consecutive_transport_failures = 0
-        state.consecutive_continuation_failures = 0
         state.consecutive_no_progress = 0
         state.backoff_level = 0
         state.last_progress_fingerprint = None
@@ -334,7 +340,7 @@ class GoalRevisionsMixin:
 
     @staticmethod
     def _resume_state(state, *, reset_budget: bool) -> None:
-        state.last_resumed_at = time.time()
+        state.last_wake_control_at = time.time()
         state.status = "active"
         state.paused_reason = None
         state.paused_by = ""
@@ -363,7 +369,7 @@ class GoalRevisionsMixin:
                 return None
             if expected_instance is not None and state.created_at != expected_instance:
                 return None
-            if turn_started_at is not None and max(state.last_turn_at, state.last_resumed_at) > turn_started_at:
+            if turn_started_at is not None and max(state.last_turn_at, state.last_wake_control_at) > turn_started_at:
                 return None  # a newer turn was already judged; nothing is stranded
             failures = state.consecutive_continuation_failures + 1
             if failures >= max_empty:

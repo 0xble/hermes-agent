@@ -227,8 +227,9 @@ class GoalContractCommandsMixin:
             time,
         )
 
+        state.last_wake_control_at = time.time()
         state.revisions.append({
-            "at": time.time(), "actor": "user", "kind": "remove", "authority": "explicit_command",
+            "at": state.last_wake_control_at, "actor": "user", "kind": "remove", "authority": "explicit_command",
             "reason": f"explicit /goal remove {field} command",
             "before": {field: before}, "after": {field: after},
         })

@@ -62,7 +62,7 @@ def pause_failed_goal(session_id, metadata, reason):
         stamp = metadata.get("goal_continuation_created_at", 0)
         if (state is not None and state.status == "active" and state.created_at == instance
                 and not state.waiting_since and type(stamp) in (int, float)
-                and max(state.last_turn_at, state.last_resumed_at) <= stamp):
+                and max(state.last_turn_at, state.last_wake_control_at) <= stamp):
             manager.pause(reason, by="system")
 
     db = _get_session_db()
@@ -241,6 +241,11 @@ async def dispatch_goal_wait(runner, adapter, source, key, sid, manager, prompt,
     event.metadata.update(gateway_session_key=key, gateway_session_id=sid, gateway_session_strict=True,
                           goal_continuation_created_at=state.waiting_since,
                           goal_waiting_since=state.waiting_since)
+    # A still-parked wait can survive an edit. Its stable id stays tied to the wait,
+    # but its eventual turn must reflect the decision the watcher actually observed.
+    decision = max(state.last_turn_at, state.last_wake_control_at)
+    if decision > state.waiting_since:
+        event.metadata.update(goal_wait_decision_at=decision, goal_continuation_created_at=decision)
     if state.waiting_retry_count:
         # A handed-off failed-turn retry: a second failure pauses instead of retrying again.
         event.metadata['gateway_internal_retry_count'] = state.waiting_retry_count
