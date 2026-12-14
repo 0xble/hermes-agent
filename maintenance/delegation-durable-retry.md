@@ -139,7 +139,7 @@ authorization settles the obligation without delivery.
 - The retry notice states how long ago the work was first dispatched and tells the
   parent to keep the promised check on the profile’s response schedule. If
   the profile has no timing rule, check in about 15 minutes and double the
-  interval while retries remain. Never announce the time or narrate the retry.
+  interval while the result is pending. Never announce the time or narrate the retry.
   The notice is often the first wake after a silent failure, so
   it is where an overdue promise can be noticed. This adds no gateway line.
 

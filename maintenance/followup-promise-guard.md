@@ -19,11 +19,15 @@ handle from this turn:
 - a persisted active goal or loop on this session that can resume without a completion notification.
 
 Check the final state, not just the original create receipt. A running job
-cannot detect its own stall. To verify an existing one-shot without editing
+cannot detect its own stall. A one-shot past the scheduler’s grace window
+will be held as missed even if a listing still shows it as enabled. Honor
+the job’s effective grace period. To verify an existing one-shot without editing
 it, pass its exact `job_id` with `action=list`. The returned list must
 contain that ID and the scheduler must still confirm its destination.
 A later local pause, finish, clear or completion supersedes an earlier
-active receipt for that lifecycle, not an independent wake.
+active receipt for that lifecycle, not an independent wake. Compare the
+resolved target and requester on an applied control. An explicit address
+can still refer to this session.
 
 A background process, manual cron dispatch, delegation or subscribed ticket
 can return a result. They cannot by themselves guarantee that the agent
@@ -41,10 +45,11 @@ gets one recovery iteration. If it is still unbacked, the reply keeps its real
 content, drops the promise sentences and says the follow-up was not arranged.
 The held candidate and nudge are excluded from durable history.
 
-Use the profile’s response timing rules. Without a profile rule, use the
-retry notice’s fallback cadence. Reuse the existing schedule for the same promise. If
-there is no way to detect noncompletion, report the available result
-without promising a later message.
+Use the profile’s response timing rules. If none apply, the dispatch note,
+recovery prompt and retry notice share a fallback: check in about 15 minutes
+and double the interval while the result is pending. Reuse an existing check
+for the same promise. Without a way to detect noncompletion, report the
+available result without promising a later message.
 
 Posting and sending count as promises only in the first person singular. "We'll
 send Joe the link once…" describes a workflow, and "I'll share the list here:"

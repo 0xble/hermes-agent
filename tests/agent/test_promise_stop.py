@@ -1,5 +1,6 @@
 """A messaging reply that promises a later update must leave something that will wake the agent."""
 import json
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -48,7 +49,11 @@ def _slack_session(monkeypatch):
     monkeypatch.setattr(turn_stop_gates, "_verify_on_stop_nudge", lambda agent: None)
     monkeypatch.setattr(turn_stop_gates, "_kanban_stop_nudge", lambda agent, messages: None)
     monkeypatch.delenv("HERMES_PLATFORM", raising=False)
-    tokens = set_session_vars(platform="slack", chat_id="C0BN2V5734G", thread_id="1733000000.000001")
+    from cron import jobs
+
+    now = datetime(2026, 12, 4, 1, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(jobs, "_hermes_now", lambda: now)
+    tokens = set_session_vars(platform="slack", chat_id="C0BN2V5734G", thread_id="1733000000.000001", session_id="s")
     yield
     clear_session_vars(tokens)
 
@@ -210,6 +215,39 @@ def test_only_the_surviving_local_lifecycle_can_cover_a_promise(name, action):
     for ignored in [(name, end[1], {"success": False}), (name, {**end[1], "target": "elsewhere"}, end[2]),
                     (name, end[1], {"success": True, "status": "approval_requested"})]:
         assert not _gate(_agent(), _turn(start, ignored), IO_DEC3_PROMISE).continue_turn
+
+
+@pytest.mark.parametrize("name,action", [("goal_set", "pause"), ("loop_set", "pause"), ("loop_set", "stop")])
+@pytest.mark.parametrize("with_record", [True, False])
+@pytest.mark.parametrize("target", ["s", "hermes:default/s", "hermes:default/elsewhere"])
+def test_applied_controls_use_resolved_session_identity(name, action, with_record, target):
+    active = (name, {"action": "set"}, {"success": True, "persisted": True, "state": {"status": "active"}})
+    sid = target.split("/")[-1]
+    result = {"success": True, "action": action, "status": "applied"}
+    if with_record:
+        result["record"] = {"target_session_id": sid, "requester_session_id": "s"}
+    control = (name, {"action": action, "target": target}, result)
+    assert _gate(_agent(), _turn(active, control), IO_DEC3_PROMISE).continue_turn is (sid == "s")
+
+
+@pytest.mark.parametrize("late,override,accepted", [
+    (120, None, True), (121, None, False), (180, 180, True), (181, 180, False), (None, None, False),
+])
+def test_listed_one_shot_must_still_be_dispatchable(monkeypatch, late, override, accepted):
+    from cron import jobs
+
+    now = jobs._hermes_now()
+    backup = {"deliver": "origin", "enabled": True, "next_run_at": (now + timedelta(minutes=5)).isoformat(),
+              "origin": {"platform": "slack", "chat_id": "C0BN2V5734G", "thread_id": "1733000000.000001"},
+              "schedule": {"kind": "once"}, "repeat": {"times": 1, "completed": 0}}
+    due = (now - timedelta(seconds=late)).isoformat() if late is not None else "invalid"
+    listed = {**backup, "next_run_at": due, "max_catch_up_lateness_seconds": override}
+    monkeypatch.setattr(jobs, "get_job", {"old": listed, "backup": backup}.get)
+    check = ("cronjob_manage", {"action": "list", "job_id": "old"},
+             {"success": True, "jobs": [{"job_id": "old"}]})
+    create = ("cronjob_manage", {"action": "create"}, {"success": True, "job_id": "backup"})
+    assert _gate(_agent(), _turn(check), IO_DEC3_PROMISE).continue_turn is not accepted
+    assert not _gate(_agent(), _turn(create, check), IO_DEC3_PROMISE).continue_turn
 
 
 def test_local_controls_supersede_earlier_calls_in_the_same_batch():

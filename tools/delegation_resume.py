@@ -1555,6 +1555,7 @@ def retry_note(plan: Optional[dict[str, Any]]) -> str:
 
 
 def build_retry_notice(record: dict[str, Any]) -> str:
+    from agent.promise_stop import FOLLOWUP_TIMING_FALLBACK
     from tools.process_registry_notifications import PROCESS_NOTIFICATION_END
     did = record["delegation_id"]
     attempt = record["retry_attempt"] + 1
@@ -1581,7 +1582,7 @@ def build_retry_notice(record: dict[str, Any]) -> str:
         f"Do it now: call delegate_task(action='resume', subagent_id='{did}'), "
         + spawn + "If it is no longer wanted, say so to the user. "
         "If a user was promised this result, keep its silent check scheduled under the response timing rules. "
-        "If no timing rule applies, check in about 15 minutes and double the interval while retries remain. "
+        f"{FOLLOWUP_TIMING_FALLBACK} "
         "In either case, do not tell the user a time or narrate the retry. "
         + ("If you do not dispatch it, Hermes will stop retrying it." if reprompt else
            "Replying NO_REPLY without dispatching does not cancel the retry; you will be asked once more.")

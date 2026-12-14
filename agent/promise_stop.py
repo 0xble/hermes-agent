@@ -33,11 +33,15 @@ _WAKE_TOOLS = frozenset({"cronjob", "cronjob_manage", "goal_set", "loop_set"})
 _GOAL_LOOP_WAKE_ACTIONS = frozenset({"set", "revise", "replace", "resume", "wait"})
 PROMISE_STOP_FLAG = "_promise_stop_synthetic"
 PROMISE_STOP_BLOCKER = "I couldn't finish the check or arrange a follow-up in this turn."
+FOLLOWUP_TIMING_FALLBACK = (
+    "If no timing rule applies, check in about 15 minutes and double the interval while the result is pending."
+)
 PROMISE_STOP_NUDGE = (
     "[System: your reply was not sent. A completion notice cannot detect a stall. "
     "Finish now or verify an existing one-shot for this chat and thread. "
     "Use cronjob_manage with action=list and job_id set to the exact ID. "
     "If needed, create a silent one-shot check using the response timing rules. "
+    f"{FOLLOWUP_TIMING_FALLBACK} "
     "Otherwise give the available result or explain the blocker without promising an update.]"
 )
 
@@ -68,11 +72,11 @@ def _object(value: Any) -> dict:
 
 def _cron_job_delivers_here(job_id: str) -> bool:
     """A create receipt alone does not prove that a job will fire back into this thread."""
-    from cron.jobs import get_job
+    from cron import jobs, jobs_time
     from gateway.session_context import get_session_env
 
     try:
-        job = get_job(job_id)
+        job = jobs.get_job(job_id)
     except Exception:
         # A failed/corrupt readback is not proof of a wake. The stop gate must
         # take its bounded recovery path rather than aborting the turn.
@@ -85,6 +89,10 @@ def _cron_job_delivers_here(job_id: str) -> bool:
         return False
     repeat = job.get("repeat") or {}
     if repeat.get("times") != 1 or repeat.get("completed", 0) != 0:
+        return False
+    # The due scan holds an expired occurrence even before the listing reflects it.
+    due = jobs._parse_aware(job["next_run_at"], jobs_time.zone_for_job(job))
+    if due is None or jobs._elapsed_seconds(jobs._hermes_now(), due) > jobs.oneshot_grace_seconds(job):
         return False
     route = tuple(get_session_env(f"HERMES_SESSION_{key}") or "" for key in ("PLATFORM", "CHAT_ID", "THREAD_ID"))
     if not route[0] or not route[1]:
@@ -110,11 +118,28 @@ def _is_handle(name: str, arguments: dict, result: dict, seen: set[str]) -> bool
     if name in ("goal_set", "loop_set"):
         # Scan newest first. A committed control can end this lifecycle without
         # returning a state (pause/finish), but must not cancel other wakes.
-        if (name in seen or arguments.get("target") or result.get("action", action) != action
-                or action in {"status", "subgoal_add"}):
+        if (name in seen or action in {"status", "subgoal_add"}
+                or result.get("action", action) != action):
             return False
         if result.get("persisted") is not True and result.get("status") != "applied":
             return False
+        if arguments.get("target"):
+            # Session controls resolve both bare and qualified addresses before
+            # committing. Use that identity, not the spelling of the argument.
+            record = _object(result.get("record"))
+            requester = record.get("requester_session_id")
+            target = record.get("target_session_id")
+            if not (requester and target):
+                # Older responses omit the record. An applied control has
+                # already passed the same-profile check in resolve_target.
+                from gateway.session_context import get_session_env
+
+                requester = get_session_env("HERMES_SESSION_ID")
+                target = str(arguments["target"]).strip()
+                if target.startswith("hermes:"):
+                    target = target.partition("/")[2]
+            if not requester or target != requester:
+                return False
         seen.add(name)
         return (
             action in _GOAL_LOOP_WAKE_ACTIONS

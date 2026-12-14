@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Dict, List, Optional
 
+from agent.promise_stop import FOLLOWUP_TIMING_FALLBACK
 from hermes_cli.observability.shared_metrics_loop import begin_delegation_run, finish_delegation_unit
 from tools.async_delegation import _new_delegation_id
 from tools.async_delegation_completion import record_unit_child
@@ -390,6 +391,7 @@ def _batch_progress_token(child_agents: list[Any]) -> tuple:
 _WAITING_USER_NOTE = (
     "A completion notice cannot detect a stall. If a user is waiting, verify independent coverage. "
     "If missing, schedule a silent one-shot check for this chat and thread now and follow the response timing rules. "
+    f"{FOLLOWUP_TIMING_FALLBACK} "
     "Do not tell the user a check-in time."
 )
 
