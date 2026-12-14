@@ -30,7 +30,7 @@ def test_concurrent_local_restore_does_not_kill_authorization():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('state', ['queued', 'expired', 'run_expired', 'task_expired', 'retry', 'transient', 'reclaimed', 'slow', 'lost', 'persistent', 'wrong_owner', 'unknown', 'missing'])
+@pytest.mark.parametrize('state', ['queued', 'expired', 'run_expired', 'task_expired', 'retry', 'draining', 'psutil', 'transient', 'reclaimed', 'slow', 'lost', 'persistent', 'wrong_owner', 'unknown', 'missing'])
 async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
     from gateway import run, session_local_recovery
     from gateway.config import GatewayConfig
@@ -73,6 +73,9 @@ async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
         with closing(connect(board='owned')) as board:
             _set_worker_pid(board, task.id, os.getpid())
             monkeypatch.setattr(session_local_recovery, 'restore_local_session', preflight)
+            if state == 'draining':
+                await _refused_before_commit(owner, client, params, monkeypatch, board)
+                return
             if state == 'retry':
                 accepted = await _retry_before_commit(owner, client, params, monkeypatch)
             else:
@@ -111,9 +114,12 @@ async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
             board.commit()
             aid = accepted['receipt']['admission_id']
             assert not observed
-            if state == 'transient':
+            if state in ('transient', 'psutil'):
                 with monkeypatch.context() as m:
                     def unreadable(*args):
+                        import psutil
+                        if state == 'psutil':
+                            raise psutil.AccessDenied()
                         raise OSError('board temporarily unreadable')
                     m.setattr('gateway.session_kanban._wakeable_card', unreadable)
                     await client.receipt(ref, {'admission_id': aid})
@@ -143,6 +149,28 @@ async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
         release.set()
         await client.close()
         owner.db.close()
+
+
+async def _refused_before_commit(owner, client, params, monkeypatch, board):
+    from gateway.session_kanban import run_task
+    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked
+    from hermes_state_runtime import RuntimeStoreError
+    submit = owner.submit
+
+    async def draining(*args, **kwargs):
+        owner.runner._draining = True
+        return await submit(*args, **kwargs)
+
+    monkeypatch.setattr(owner, 'submit', draining)
+    with pytest.raises(RuntimeStoreError, match='runtime_draining'):
+        await run_task(client, params)
+    owner.runner._draining = False
+    with pytest.raises(RuntimeStoreError, match='stale_kanban_claim'):
+        await run_task(client, params)
+    assert owner_reclaim_blocked(board, params['task_id'])
+    monkeypatch.setattr('hermes_cli.kanban_db_dispatch._worker_alive', lambda *_: False)
+    assert not owner_reclaim_blocked(board, params['task_id'])
+    assert not owner.db._conn.execute('SELECT 1 FROM session_admissions').fetchone()
 
 
 async def _retry_before_commit(owner, client, params, monkeypatch):
@@ -183,7 +211,7 @@ async def _retry_before_commit(owner, client, params, monkeypatch):
         await other.close()
 
 
-@pytest.mark.parametrize('change', ["UPDATE task_runs SET claim_expires=1",
+@pytest.mark.parametrize('change', ["launcher_exited", "UPDATE task_runs SET claim_expires=1",
                                     "UPDATE tasks SET claim_expires=NULL",
                                     "UPDATE tasks SET status='ready',current_run_id=NULL"])
 def test_claim_lost_before_bind(tmp_path, monkeypatch, change):
@@ -196,7 +224,12 @@ def test_claim_lost_before_bind(tmp_path, monkeypatch, change):
         'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': []}})
     monkeypatch.setattr('gateway.session_kanban._watch_submitter', lambda *_: pytest.fail('stale bind'))
     with closing(connect(board='owned')) as board:
-        board.execute(change)
+        if change == 'launcher_exited':
+            from hermes_cli.kanban_db_dispatch import _set_worker_pid
+            _set_worker_pid(board, params['task_id'], os.getpid())
+            monkeypatch.setattr('hermes_cli.kanban_db_dispatch._worker_alive', lambda *_: False)
+        else:
+            board.execute(change)
         board.commit()
         with pytest.raises(RuntimeStoreError, match='stale_kanban_claim'):
             bind_worker_context({'policy': asdict(policy)})

@@ -31,6 +31,10 @@ from hermes_state_runtime import (
     list_session_admissions, recover_session_inputs, resolve_unknown_session_input,
 )
 
+class AdmissionDraining(RuntimeStoreError):
+    """The admission gate refused the write before commit, not a lost response."""
+
+
 # Capped backoff for a claim refused by transient storage (writer lock, full disk).
 _CLAIM_RETRY_MIN_S, _CLAIM_RETRY_MAX_S = 0.25, 5.0
 # A native admission refused by a held state.db writer (before BEGIN: nothing committed) is retried in
@@ -305,13 +309,13 @@ class SessionAuthority:
         after-turn wait accepts those (#139041): the row is durable FIFO input the next owner runs
         exactly once, while this owner's claim path stays refused."""
         if self.retiring:
-            raise RuntimeStoreError('runtime_draining')
+            raise AdmissionDraining('runtime_draining')
         if self.runner._draining:
             from gateway.drain_control import restart_wait_open
             from gateway.zero_cut_handover_drain import handover_runs_followups
             if not ((queue_only and restart_wait_open(self.runner))
                     or (owned_work and handover_runs_followups(self.runner))):
-                raise RuntimeStoreError('runtime_draining')
+                raise AdmissionDraining('runtime_draining')
 
     def _admission_gate(self, authorize=None, *, queue_only=False, owned_work=False):
         """The admission gate re-checked inside an off-loop write transaction (with the caller's

@@ -354,8 +354,21 @@ async def _run_attempt(connection, params, request_id):
     payload = {'text': f'work kanban task {params["task_id"]}', 'finite': True}
     card = {k: context[k] for k in ('board', 'task_id', 'run_id')}
     if first_request:
-        receipt = await authority.submit(connection.actor, Submission(request_id, ref, payload, 'queue'),
-                                         _kanban_card=card)
+        from gateway.session_authority import AdmissionDraining
+        try:
+            receipt = await authority.submit(connection.actor, Submission(request_id, ref, payload, 'queue'),
+                                             _kanban_card=card)
+        except AdmissionDraining:
+            # Only the marker creator can submit. A successor sees that marker and
+            # only reads, even if the original socket lost this explicit refusal.
+            def refused():
+                with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
+                    if _live_claim(conn, context):
+                        kb._append_event(conn, params['task_id'], 'admission_refused',
+                            {'session_id': ref.session_id, 'request_id': request_id, 'reason': 'runtime_draining'},
+                            run_id=params['run_id'])
+            await tracked_write(authority, refused)
+            raise
     else:
         # Even an exact replay through submit schedules the FIFO. Only read here.
         from hermes_state_runtime import find_session_admission
@@ -378,7 +391,6 @@ def _wakeable_card(authority, sid, admission_id, subject):
     import os
     import psutil
     from gateway.session_policy import restore_policy
-    from hermes_cli.kanban_db_dispatch import _worker_alive, UNVERIFIED_WORKER_FINGERPRINT
     from hermes_cli.kanban_owner_recovery import _host_local_lock, _owner_receipt, _has_execution_event
     from hermes_cli.process_identity import worker_birth
     from hermes_state_local import local_receipt
@@ -405,22 +417,21 @@ def _wakeable_card(authority, sid, admission_id, subject):
         board.row_factory = sqlite3.Row
         board.execute('BEGIN')
         claim = _live_claim(board, context)
-        if (not claim or claim['last_heartbeat_at'] is not None or claim['worker_pid'] != claim['run_pid']
-                or claim['worker_started_at'] != claim['run_birth']):
+        if not claim or claim['last_heartbeat_at'] is not None or not claim['worker_started_at']:
             return False
         marker = _owner_receipt(board, tid) or {}
-        return bool(claim['worker_started_at'] and marker.get('session_id') == sid
+        return bool(marker.get('session_id') == sid
                     and marker.get('request_id') == request and marker.get('pid') == os.getpid()
                     and marker.get('birth') == worker_birth(psutil.Process())
                     and marker.get('db') == str(Path(authority.db.db_path).resolve())
                     and not _has_execution_event(board, tid, ('worker_bound', 'worker_result', 'worker_lost'))
-                    and claim['worker_started_at'] != UNVERIFIED_WORKER_FINGERPRINT
-                    and _worker_alive(claim['worker_pid'], claim['worker_started_at']))
+                    and _launcher_matches(board, context, claim))
 
 
 async def wake_stranded_card(connection, ref, receipt):
     """A poll can wake a failed pump once. Only the normal FIFO can lease the turn."""
     import logging
+    import psutil
     authority = connection.authority
     live = authority.sessions.get(ref.session_id)
     if live is None or live.task is None or not live.task.done() or live.kanban_recovery == receipt.admission_id:
@@ -431,7 +442,7 @@ async def wake_stranded_card(connection, ref, receipt):
     try:
         eligible = await asyncio.to_thread(_wakeable_card, authority, ref.session_id,
                                            receipt.admission_id, connection.actor.subject)
-    except (OSError, sqlite3.Error, KeyError, TypeError, ValueError):
+    except (OSError, sqlite3.Error, KeyError, TypeError, ValueError, psutil.Error):
         logging.getLogger(__name__).exception('Cannot verify stranded card %s', ref.session_id)
         return
     if (eligible and authority.sessions.get(ref.session_id) is live and live.task is failed
@@ -439,6 +450,20 @@ async def wake_stranded_card(connection, ref, receipt):
         logging.getLogger(__name__).warning('Waking failed Kanban drain for admission %s', receipt.admission_id)
         authority._schedule(ref)
         live.kanban_recovery = receipt.admission_id
+
+
+def _launcher_matches(conn, context, claim):
+    from hermes_cli.kanban_db_dispatch import UNVERIFIED_WORKER_FINGERPRINT, _worker_alive
+    from hermes_cli.kanban_owner_recovery import _latest_run_event
+    spawned = (_latest_run_event(conn, context['task_id'], 'spawned')
+               or _latest_run_event(conn, context['task_id'], 'worker_registered'))
+    pid, birth = claim['worker_pid'], claim['worker_started_at']
+    # An initial bind can precede publication of the launcher. Recovery always
+    # requires a published launcher, whose spawn record survives PID recycling.
+    if not spawned and pid is None and claim['run_pid'] is None:
+        return True
+    return (pid == claim['run_pid'] == spawned.get('pid') and birth == claim['run_birth'] == spawned.get('started_at')
+            and bool(birth) and birth != UNVERIFIED_WORKER_FINGERPRINT and _worker_alive(pid, birth))
 
 
 def bind_worker_context(frame):
@@ -468,7 +493,8 @@ def bind_worker_context(frame):
     from hermes_cli import kanban_db as kb
     with connect_closing(Path(context['db'])) as conn:
         with kb.write_txn(conn):
-            if not _live_claim(conn, context):
+            claim = _live_claim(conn, context)
+            if not claim or not _launcher_matches(conn, context, claim):
                 raise RuntimeStoreError('stale_kanban_claim')
             # The dispatcher's spawned worker stays the run's pid (reclaim, timeout and operator
             # kills target it; ``_watch_submitter`` ties this interpreter's life to it). The bound

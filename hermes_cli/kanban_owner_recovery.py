@@ -26,7 +26,7 @@ def _owner_receipt(conn, task_id):
     return receipt if isinstance(receipt, dict) else {}
 
 
-def _admission_row(receipt):
+def _admission_row(receipt, *, missing=None):
     """``(status, outcome)`` from the owner ledger ``receipt`` names, or None when unreadable.
 
     None is "the owner said nothing we can read" — never "the owner said the attempt ended".
@@ -39,7 +39,7 @@ def _admission_row(receipt):
                                 (receipt['session_id'], receipt['request_id'])).fetchone()
     except (OSError, KeyError, TypeError, ValueError, sqlite3.Error):
         return None
-    return (row[0], row[1]) if row is not None else None
+    return (row[0], row[1]) if row is not None else missing
 
 
 def owner_reclaim_paused(conn, task_id):
@@ -122,8 +122,12 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
     pids = _run_worker_pids(conn, row, task_id)
     if any(_worker_alive(pid, fingerprint) for pid, fingerprint in pids):
         return False
-    admission = _admission_row(receipt)
+    admission = _admission_row(receipt, missing=('absent', None))
     settled = admission is not None and admission[0] == 'terminal'
+    if admission == ('absent', None) and not _has_execution_event(conn, task_id, ('worker_result', 'worker_lost')):
+        refusal = _latest_run_event(conn, task_id, 'admission_refused')
+        settled = refusal == {'session_id': receipt['session_id'], 'request_id': receipt['request_id'],
+                              'reason': 'runtime_draining'}
     # A dead gateway is not a verdict on an admission. Only settlement can release
     # an unbound claim. A still-queued turn can be picked up by its successor.
     if not settled:
