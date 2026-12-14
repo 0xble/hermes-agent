@@ -175,12 +175,13 @@ def test_future_stored_wall_clock_still_takes_the_offset_repair_path(
     )
 
 
-def test_profile_move_reanchors_future_unpinned_cron_before_old_instant(temp_home, monkeypatch):
+def test_profile_move_reanchors_future_unpinned_cron_before_old_instant(hermes_home, fake_clock):
     """A West-coast profile must not retain an East-coast instant until the old clock fires."""
     from cron.jobs import get_due_jobs, get_job
 
     scan_time = datetime(2026, 9, 2, 5, 0, tzinfo=ZoneInfo("America/Los_Angeles"))
-    monkeypatch.setattr("cron.jobs._hermes_now", lambda: scan_time)
+    hermes_home.set_timezone("America/Los_Angeles")
+    fake_clock.freeze(scan_time)
     jid = _write_cron_job("0 9 * * *", "2026-09-02T09:00:00-04:00")
 
     assert get_due_jobs() == []
@@ -188,12 +189,13 @@ def test_profile_move_reanchors_future_unpinned_cron_before_old_instant(temp_hom
     assert get_due_jobs() == []  # persisted repair is stable on the next scan
 
 
-def test_future_dst_offset_does_not_look_like_profile_move(temp_home, monkeypatch):
+def test_future_dst_offset_does_not_look_like_profile_move(hermes_home, fake_clock):
     """A future winter occurrence already carries the governing zone's expected offset."""
     from cron.jobs import get_due_jobs, get_job
 
     scan_time = datetime(2026, 10, 31, 12, tzinfo=ZoneInfo("America/Los_Angeles"))
-    monkeypatch.setattr("cron.jobs._hermes_now", lambda: scan_time)
+    hermes_home.set_timezone("America/Los_Angeles")
+    fake_clock.freeze(scan_time)
     future = "2026-11-01T09:00:00-08:00"
     jid = _write_cron_job("0 9 * * *", future)
 

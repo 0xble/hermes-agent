@@ -649,7 +649,7 @@ class TestBuildJobPromptWithScript:
 
 @pytest.mark.parametrize("log_store", ["writable", "unwritable", "no-job", "invalid-job"])
 def test_large_script_error_is_bounded_and_full_redacted_output_is_recoverable(
-    cron_env, monkeypatch, log_store
+    cron_env, monkeypatch, log_store, caplog
 ):
     """Build logs must not flood prompts, even when the diagnostic store is unavailable."""
     from agent.redact import redact_sensitive_text
@@ -685,16 +685,23 @@ def test_large_script_error_is_bounded_and_full_redacted_output_is_recoverable(
     assert "Report status." in prompt
     assert len(prompt) < 12000
     assert secret not in prompt
+    assert not any(marker in prompt for marker in ("BUILD START", "OUT START", "BUILD FAILED", "OUT END", "Full output ("))
+    # Only the vetted failure heading reaches the model. Check the bounded
+    # diagnostic and private recovery pointer at the local log boundary.
+    (diagnostic,) = [
+        record.getMessage() for record in caplog.records if "pre-run script failed:" in record.getMessage()
+    ]
+    assert secret not in diagnostic and len(diagnostic) < 12000
     redacted = [(name, redact_sensitive_text(text)) for name, text in (
         ("stderr", stderr), ("stdout", stdout)
     )]
     for name, text in redacted:
         omitted = len(text) - 4000
-        assert f"{name}:\n{text[:1000]}\n[... {omitted} characters omitted ...]\n{text[-3000:]}" in prompt
+        assert f"{name}:\n{text[:1000]}\n[... {omitted} characters omitted ...]\n{text[-3000:]}" in diagnostic
     log = cron_env / "cron" / "output" / "build-check" / "script-error.log"
     if log_store == "writable":
         full = "\n".join(["Script exited with code 3"] + [f"{name}:\n{text}" for name, text in redacted])
-        assert f"Full output ({len(full)} characters): {log}" in prompt
+        assert f"Full output ({len(full)} characters): {log}" in diagnostic
         assert log.read_text(encoding="utf-8") == full + "\n"
         assert secret not in log.read_text(encoding="utf-8")
         if os.name == "posix":
@@ -706,7 +713,7 @@ def test_large_script_error_is_bounded_and_full_redacted_output_is_recoverable(
         _build_job_prompt({"id": job_id, "prompt": "Report status.", "script": str(script)})
         assert log.read_text(encoding="utf-8") == full + "\n"
     else:
-        assert "Full output (" in prompt and "was not saved." in prompt
+        assert "Full output (" in diagnostic and "was not saved." in diagnostic
         assert not log.exists()
 
 
