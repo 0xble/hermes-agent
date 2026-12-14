@@ -91,7 +91,7 @@ def _child_vision_cfg(cfg: Optional[dict], provider: str, model: str, requested_
     several providers with different capabilities)."""
     if not isinstance(cfg, dict) or not isinstance(model_cfg := cfg.get("model"), dict):
         return cfg
-    main_model, main_provider = _main_route(cfg, model_cfg)
+    main_model, main_provider, _ = _main_route(cfg, model_cfg)
     # Most specific identity: a named custom backend is ``provider="custom"`` at runtime but must never match the
     # generic transport. A match pins ``model.provider`` to the child's identity, so an alias that retargeted the main
     # route cannot leave the config's stale provider in the override lookup.
@@ -101,8 +101,8 @@ def _child_vision_cfg(cfg: Optional[dict], provider: str, model: str, requested_
     return {**cfg, "model": {k: v for k, v in model_cfg.items() if k not in ("supports_vision", "provider")}}
 
 
-def _main_route(cfg: dict, model_cfg: dict) -> tuple[str, str]:
-    """The main route as the child runtime sees it: ``(resolved model id, provider key)``. An alias in
+def _main_route(cfg: dict, model_cfg: dict) -> tuple[str, str, str]:
+    """The main route as the child runtime sees it: ``(resolved model id, provider key, resolved endpoint)``. An alias in
     ``model.default`` resolves to its model and provider like startup does, and a config that names no provider
     falls back to the live main provider. An empty provider means the route is unknown, which matches nothing."""
     from hermes_cli.model_alias_runtime import ModelAliasError, resolve_default_route
@@ -116,7 +116,8 @@ def _main_route(cfg: dict, model_cfg: dict) -> tuple[str, str]:
     if provider in ("", "auto"):
         from agent.image_routing import _runtime_main
         provider = _provider_key(_route_identity(_runtime_main("provider"), _runtime_main("requested_provider")))
-    return model, provider
+    base_url = str((route and route.base_url) or model_cfg.get("base_url") or "").strip()
+    return model, provider, base_url
 
 
 def _route_identity(provider: str, requested_provider: str = "") -> str:
@@ -144,15 +145,19 @@ def _vision_route_config(cfg: dict, identity: str, model: str, base_url: str) ->
     else:
         # Built-in tuning blocks may omit a URL. A shadowed legacy entry is not a tuning block.
         entry = (cfg.get("providers") or {}).get(identity) or {}
-    endpoint = _entry_url(entry)
+    entry_url = _entry_url(entry)
     main = scoped.get("model") or {}
-    if isinstance(main, dict) and main.get("provider") == identity:
-        endpoint = main.get("base_url") or endpoint
+    is_main = isinstance(main, dict) and main.get("provider") == identity
+    # The main route's endpoint is the alias-resolved one, not the raw ``model.base_url``.
+    endpoint = (_main_route(cfg, cfg["model"])[2] if is_main else "") or entry_url
     if base_url:
         if not endpoint and identity not in ("custom", "local"):
             endpoint = getattr(get_provider(identity, allow_network=False), "base_url", None)
         if normalize_route_base_url(base_url) != normalize_route_base_url(endpoint):
             return None
+    if entry_url and normalize_route_base_url(entry_url) != normalize_route_base_url(endpoint):
+        # The route bypasses this entry (an explicit URL elsewhere), so its declarations describe another backend.
+        entry = {}
     return {**scoped, "providers": {identity: entry}, "custom_providers": []}
 
 
