@@ -43,6 +43,43 @@ def test_heading_guard(monkeypatch):
             assert "task-created" in browser.browser_click(ref, task_id=task)
 
 
+def test_heading_never_adopts_or_probes_unowned_tabs(monkeypatch):
+    bind(monkeypatch, "http://127.0.0.1:1")
+    session = fox._sessions["owner"]
+    session.update(tab_id=None, fresh=True)
+    fox._owned_tabs.clear()
+    for name in ("_adopt_existing_tab", "_camofox_private_page_block", "_post"):
+        monkeypatch.setattr(fox, name, lambda *a, **kw: pytest.fail("unowned tab access"))
+    for tab in (None, "shared"):
+        session["tab_id"] = tab
+        assert "task-created" in browser.browser_snapshot(task_id="owner", heading={})
+        assert session["tab_id"] == tab and not fox._owned_tabs
+
+
+@pytest.mark.parametrize("cdp", [False, True])
+def test_registry_refuses_heading_on_another_backend(monkeypatch, cdp):
+    from unittest.mock import Mock
+    from gateway import browser_control_broker as control
+    from tools import browser_extension_router as router
+
+    broker = Mock()
+    monkeypatch.setattr(control, "browser_control_enabled", lambda: True)
+    monkeypatch.setattr(control, "get_browser_control_broker", lambda: broker)
+    monkeypatch.setattr(router, "_bound_identity", lambda: ("session", "user", "test"))
+    monkeypatch.setattr(browser, "_is_camofox_mode", lambda: True)
+    monkeypatch.setattr(browser._task_cdp, "task_browser_url", lambda _: "cdp" if cdp else None)
+    for name in ("_guarded_action", "_camofox"):
+        monkeypatch.setattr(browser, name, lambda *a, **kw: pytest.fail("wrong backend"))
+    for action, args in [("browser_snapshot", {"heading": {}}),
+                         ("browser_click", {"ref": "@heading-test"}),
+                         ("browser_click", {"ref": "heading-test"})]:
+        entry = browser.registry.get_entry(action)
+        assert entry is not None
+        result = entry.handler(args, task_id="owner")
+        broker.dispatch.assert_not_called()
+        assert not json.loads(result)["success"] and "Camofox" in result
+
+
 def test_heading_schema_only_on_camofox(monkeypatch):
     base = browser._BROWSER_SCHEMA_MAP["browser_snapshot"]["parameters"]["properties"]
     assert "heading" not in base
@@ -117,6 +154,9 @@ def test_nested_heading(monkeypatch):
             "other",
             "input",
             "duplicateFrame",
+            "sharedFrame",
+            "wrongWrapper",
+            "summary",
         ]:
             ref = inspect()["ref"]
             fixture(mode)
@@ -164,5 +204,13 @@ def test_nested_heading(monkeypatch):
         assert edited["success"] and edited["focused"] and edited["editableFocused"]
         assert fixture("read")["active"] == "heading"
         assert fixture("read")["clicks"] == ["heading", "line"] + ["heading"] * 5
+        fixture("reload")
+        fixture("focusable")
+        assert click(inspect()["ref"])["focused"]
+        fixture("editor")
+        current = inspect()
+        assert current["focused"] and not current["editableFocused"]
+        transition = click(current["ref"])
+        assert transition["success"] and transition["editableFocused"]
         stdin.close()
         assert proc.wait(timeout=10) == 0

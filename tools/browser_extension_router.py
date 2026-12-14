@@ -89,6 +89,9 @@ def route_browser_tool(
             return fallback()
         raise _controller_unavailable(f"bound browser controller unavailable for {action}")
 
+    if ((action == "browser_snapshot" and args.get("heading") is not None)
+            or (action == "browser_click" and str(args.get("ref")).lstrip("@").startswith("heading-"))):
+        return json.dumps({"success": False, "error": "Heading operations require Camofox"})
     if broker.select(scope, action) is None:
         raise _controller_unavailable(f"bound browser controller cannot execute {action}")
 

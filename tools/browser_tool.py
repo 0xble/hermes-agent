@@ -1026,6 +1026,8 @@ def browser_click(ref: str, task_id: Optional[str] = None) -> str:
     """Click the element ``ref`` (e.g. "@e5")."""
     if _task_cdp.use_camofox(task_id):
         return _camofox("camofox_click", ref, task_id)
+    if ref.lstrip("@").startswith("heading-"):
+        return tool_error("Heading operations require Camofox", success=False)
     ref = _at_ref(ref)
     return _guarded_action(task_id, "click", "click", [ref], {"clicked": ref}, f"Failed to click {ref}")
 

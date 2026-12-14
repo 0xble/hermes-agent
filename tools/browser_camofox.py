@@ -1321,10 +1321,13 @@ def camofox_heading(task_id: Optional[str], heading: Optional[dict] = None, *, r
     from tools.browser_tool import _last_session_key
 
     task = task_id or "default"
-
-    def body(session):
+    session = None
+    try:
+        # Never adopt or probe another tab for a heading-only request.
         with _sessions_lock:
-            tab = session["tab_id"]
+            session = _sessions.get(task)
+            if not session or not (tab := session.get("tab_id")):
+                return tool_error("Heading requires an unprotected task-created tab", success=False)
             key = _owned_tab_key(task, tab)
             record = _owned_tabs.get(key)
             group = session.get("session_key")
@@ -1342,6 +1345,17 @@ def camofox_heading(task_id: Optional[str], heading: Optional[dict] = None, *, r
                 return tool_error("Stale heading ref", success=False)
             path = _tab_path(session, "heading")
             payload = {"userId": session["user_id"], "sessionKey": group}
+            snapshot = session.copy()
+        # Retain account identity and server checks without adopting a tab.
+        if _get_session(task_id) is not session or session.get("tab_id") != tab:
+            return tool_error("Heading tab changed", success=False)
+        blocked = _camofox_private_page_block(snapshot, task_id, "inspect or select a heading")
+        if blocked:
+            return blocked
+        with _sessions_lock:
+            if (_sessions.get(task) is not session or session.get("tab_id") != tab
+                    or _owned_tabs.get(key) is not record):
+                return tool_error("Heading tab changed", success=False)
         payload.update({"ref": ref} if ref is not None else {"heading": heading})
         result = _post(path, payload, allow_redirects=False)
         if ref is None and result.get("success") and result.get("ref"):
@@ -1349,7 +1363,10 @@ def camofox_heading(task_id: Optional[str], heading: Optional[dict] = None, *, r
                 record["heading_ref"] = (task, result["ref"])
         return redact_registered_vault_snapshot(json.dumps(result), tab=task, origin="")
 
-    return _with_tab(task_id, "inspect or select a heading", body)
+    except requests.HTTPError as exc:
+        return _tab_error(session, exc) if session is not None else tool_error(str(exc), success=False)
+    except Exception as exc:
+        return tool_error(str(exc), success=False)
 
 
 @task_pinned
