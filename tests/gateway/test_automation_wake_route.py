@@ -442,9 +442,13 @@ async def test_consecutive_route_wakes_on_a_shared_route_keep_landing(tmp_path, 
         tmp_path, monkeypatch, 'human-1', fields, group_sessions_per_user=False)
     try:
         for tick in ('tick-1', 'tick-2', 'tick-3'):
-            assert await admit_route_wake(runner, adapter, source, tick, 'loop-tick') is True, tick
+            quiet = metadata['gateway_session_id'] if tick == 'tick-2' else None
+            assert await admit_route_wake(runner, adapter, source, tick, 'loop-tick',
+                                          heartbeat_session_id=quiet) is True, tick
         rows = authority.persistence.admissions.list(
             session_id=authority.logical_owner(metadata['gateway_session_id']), pending_only=False)
         assert [r.payload['text'] for r in rows[-3:]] == ['tick-1', 'tick-2', 'tick-3']
+        assert [r.payload['native_text_v1']['automation'].get('heartbeat') for r in rows[-3:]] == [
+            None, metadata['gateway_session_id'], None]
     finally:
         authority.runner.session_store.close_all_db_handles()

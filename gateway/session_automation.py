@@ -1223,7 +1223,7 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
     wake (``/loop … --later --forever``) names ``heartbeat_session_id`` to deliver as quietly as a
     heartbeat did."""
     from gateway.session_route_wake import admit_route_wake_receipt
-    quiet = {} if heartbeat_session_id is None else {'heartbeat_session_id': heartbeat_session_id}
     return await admit_route_wake_receipt(
         runner, adapter, source, text, producer, metadata, event=event,
-        identity=route_wake_identity(runner, source, producer, request_id), replay=replay, **quiet) is not None
+        identity=route_wake_identity(runner, source, producer, request_id), replay=replay,
+        heartbeat_session_id=heartbeat_session_id) is not None

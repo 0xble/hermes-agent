@@ -11,7 +11,7 @@ from persistence.core.errors import AuthorityRefusal
 
 async def admit_route_wake_receipt(runner, adapter, source, text, producer, metadata=None, *,
                                    event=None, identity=None, request_id=None, replay=None,
-                                   goal_wait_factory=None, check=None):
+                                   goal_wait_factory=None, check=None, heartbeat_session_id=None):
     """Return a committed receipt, or None without borrowing a classic adapter path.
 
     Strict producers keep their original session pin. On a transient route miss, refresh
@@ -40,6 +40,8 @@ async def admit_route_wake_receipt(runner, adapter, source, text, producer, meta
                                        metadata, event)
         if wake is None:
             return None
+        if heartbeat_session_id is not None:
+            wake._heartbeat_session_id = heartbeat_session_id
         try:
             # Refresh the immutable check snapshot for each route retry, outside
             # the writer. The transaction will reject any later durable change.

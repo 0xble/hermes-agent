@@ -58,7 +58,7 @@ async def _relay_only_gateway(tmp_path, monkeypatch, turns, served, instance_id=
     """A gateway whose ONLY adapter is the Relay fronting telegram, with a live session authority."""
     from gateway.relay.adapter import RelayAdapter
     from gateway.relay.ws_transport import WebSocketRelayTransport
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
 
     connector, url = served
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / 'sessions'))
@@ -208,8 +208,10 @@ async def test_saved_prompts_stop_firing_once_their_sender_leaves_the_allowlist(
         await tick()  # the heartbeat runs; the loop waits behind it
         await async_wait_until(lambda: any('HEARTBEAT_AFTER_REMOVAL' in t for t in turns), timeout=20,
                                what="the allowed sender's heartbeat ran")
-        await async_wait_until(lambda: not runner._is_session_running(entry.session_key), timeout=20,
-                               what='the heartbeat turn settled')
+        adapter = runner.adapters[Platform.RELAY]
+        await async_wait_until(lambda: not runner._is_session_running(entry.session_key)
+                               and entry.session_key not in adapter._active_sessions, timeout=20,
+                               what='the heartbeat turn and adapter delivery settled')
         await fire_loop()
         await async_wait_until(lambda: any('LOOP_AFTER_REMOVAL' in t for t in turns), timeout=20,
                                what="the allowed sender's loop ran")
