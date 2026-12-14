@@ -142,34 +142,40 @@ def test_kanban_history_read_leaves_owner_loop_free(kanban_owner, monkeypatch):
     asyncio.run(scenario())
 
 
-def test_kanban_retry_committed_during_policy_build_uses_saved_claim(kanban_owner, monkeypatch):
+@pytest.mark.parametrize('closed', [False, True])
+def test_kanban_retry_committed_during_policy_build_uses_saved_claim(kanban_owner, monkeypatch, closed):
     import threading
+    from unittest.mock import AsyncMock
     from gateway import session_kanban, session_local
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
 
     owner = kanban_owner(_CONFIG)
     build = session_kanban.build_kanban_policy
     held, release = threading.Event(), threading.Event()
 
     def delayed(*args):
-        result = build(*args)
+        result = None if closed else build(*args)
         held.set()
         assert release.wait(timeout=15)
-        return result
+        return build(*args) if closed else result
 
     async def scenario():
+        create = AsyncMock(wraps=session_local.create_local_session_async)
+        monkeypatch.setattr(session_local, 'create_local_session_async', create)
         monkeypatch.setattr(session_kanban, 'build_kanban_policy', delayed)
         first = asyncio.create_task(session_kanban.run_task(owner.connection, owner.params))
         try:
             assert await asyncio.to_thread(held.wait, 10)
             monkeypatch.setattr(session_kanban, 'build_kanban_policy', build)
             winner = await session_kanban.run_task(owner.connection, owner.params)
-
-            async def unexpected_create(*args, **kwargs):
-                pytest.fail('the retry already committed a policy for this attempt')
-
-            monkeypatch.setattr(session_local, 'create_local_session_async', unexpected_create)
+            if closed:
+                with closing(connect(board='owned')) as conn:
+                    assert kb.complete_task(conn, owner.params['task_id'], expected_run_id=owner.params['run_id'],
+                                            result='Retry admitted the card before the first read', fire_lifecycle_hook=False)
             release.set()
             assert await first == winner
+            create.assert_awaited_once()
             assert len(owner.authority.persistence.admissions.list(session_id=winner['session_id'])) == 1
         finally:
             release.set()

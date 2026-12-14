@@ -299,13 +299,21 @@ async def run_task(connection, params):
     def lookup():
         return str((store_location(store.scope) or store.scope.profile_dir).resolve()), saved_claim()
 
-    owner_db, saved = await asyncio.to_thread(lookup)
+    owner_db, saved = await tracked_write(authority, lookup)
     if saved is None:
         # Building context reads board history and can persist a quota decision. Keep that work
         # tracked off the loop. A retry may have committed a frozen policy while we waited.
-        policy, private = await tracked_write(
-            authority, lambda: build_kanban_policy(connection, params, _load_gateway_config()))
-        saved = saved_claim()
+        try:
+            policy, private = await tracked_write(
+                authority, lambda: build_kanban_policy(connection, params, _load_gateway_config()))
+        except AuthorityRefusal:
+            # The winner may already have closed the card. Only its validated receipt can
+            # supersede the board refusal, exactly as for a retry after completion.
+            saved = saved_claim()
+            if saved is None:
+                raise
+        else:
+            saved = saved_claim()
     if saved is not None:
         policy = restore_policy(saved.policy)
         context = json.loads(policy.kanban_json or '{}')
