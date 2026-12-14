@@ -602,3 +602,102 @@ async def test_cleanup_cancellation_releases_turn_ownership(monkeypatch, tmp_pat
         "sess-dedup", owner_key=key, generation=2, timeout=5)
     assert successor is not None
     assert runner._turn_leases.release(successor)
+
+
+def _finished_turn_runner(monkeypatch, tmp_path):
+    """A runner whose turns take the real session lease and finish with a reply."""
+    from gateway import active_lease_io
+    from tests.gateway.test_duplicate_user_message import _bootstrap, _event
+
+    runner = _bootstrap(monkeypatch, tmp_path)
+    runner._turn_leases = SessionTurnLeaseRegistry()
+    monkeypatch.setattr(active_lease_io, "release_soon", MagicMock())
+    runner._claim_active_session_slot = lambda *_: (MagicMock(), None)
+    runner._run_post_turn_hooks = AsyncMock()
+    generations = iter(range(1, 100))
+    current = {}
+
+    def begin(key):
+        current[key] = next(generations)
+        return current[key]
+
+    runner._begin_session_run_generation = begin
+    runner._is_session_run_current = lambda key, gen: current.get(key) == gen
+    runs = []
+
+    async def run_turn(event, source, session_key, generation):
+        token = await runner._turn_leases.acquire(
+            "sess-dedup", owner_key=session_key, generation=generation, timeout=1)
+        runner._session_state(session_key).turn.lease_tokens[generation] = token
+        runs.append(generation)
+        return f"reply {generation}"
+
+    runner._handle_message_with_agent = run_turn
+    return runner, runs, _event
+
+
+@pytest.mark.asyncio
+async def test_failed_work_count_does_not_hold_the_session_after_a_finished_turn(monkeypatch, tmp_path):
+    """Regression for #8065: the turn-boundary count raised inside the slot release, so the
+    finished turn kept its running slot and lease and every later message waited it out."""
+    runner, runs, event = _finished_turn_runner(monkeypatch, tmp_path)
+    key = runner._session_key_for_source(event().source)
+    counts = []
+
+    def count():
+        counts.append(1)
+        if len(counts) == 2:  # the release boundary of the first turn
+            raise RuntimeError("dictionary changed size during iteration")
+        return 0
+
+    runner._active_work_count = count
+    assert await runner._handle_message(event()) == "reply 1"
+    state = runner._session_state(key)
+    assert (state.turn.agent, state.turn.lease_tokens) == (None, {})
+    assert not runner._is_session_running(key)
+
+    assert await asyncio.wait_for(runner._handle_message(event()), 5) == "reply 2"
+    assert runs == [1, 2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup", ["_restore_pending_one_turn_model_override", "_release_running_agent_state"])
+async def test_raising_turn_cleanup_still_frees_its_generation_lease(monkeypatch, tmp_path, cleanup):
+    """A cleanup step that raises stays visible, but never strands the next admission behind its lease.
+    The state release raises after clearing the slot, where the turn-boundary count used to raise."""
+    runner, runs, event = _finished_turn_runner(monkeypatch, tmp_path)
+    key = runner._session_key_for_source(event().source)
+    original = getattr(runner, cleanup)
+
+    def broken(*args, **kwargs):
+        monkeypatch.setattr(runner, cleanup, original)
+        if cleanup == "_release_running_agent_state":
+            original(*args, **kwargs)
+        raise RuntimeError("cleanup failed")
+
+    monkeypatch.setattr(runner, cleanup, broken)
+    with pytest.raises(RuntimeError, match="cleanup failed"):
+        await runner._handle_message(event())
+    assert runner._session_state(key).turn.lease_tokens == {}
+
+    assert await asyncio.wait_for(runner._handle_message(event()), 5) == "reply 2"
+    assert runs == [1, 2]
+
+
+def test_released_generation_never_frees_a_live_successor_lease():
+    """The generation-scoped release on an exception path pops only its own token."""
+    from gateway.run import GatewayRunner
+
+    async def scenario():
+        runner = object.__new__(GatewayRunner)
+        runner._turn_leases = SessionTurnLeaseRegistry()
+        first = await runner._turn_leases.acquire("s", owner_key="k", generation=1, timeout=1)
+        runner._session_state("k").turn.lease_tokens[1] = first
+        assert runner._release_turn_lease("k", 1) is True
+        successor = await runner._turn_leases.acquire("s", owner_key="k", generation=2, timeout=1)
+        runner._session_state("k").turn.lease_tokens[2] = successor
+        assert runner._release_turn_lease("k", 1) is False
+        assert runner._turn_leases._leases["s"].holder is successor
+        assert runner._turn_leases.release(successor)
+
+    _run(scenario())
