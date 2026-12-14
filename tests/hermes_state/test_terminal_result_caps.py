@@ -386,3 +386,44 @@ def test_a_short_lone_surrogate_in_tool_output_is_serializable():
     value = stored_result(_result(messages, _messages_are_turn_suffix=True), user_message='q', stored_at=100.0)
     json.dumps(value, ensure_ascii=False).encode('utf-8')
     assert value['result']['messages'][2]['content'] == 'a?b'
+
+
+@pytest.mark.parametrize('prepend', [False, True])
+def test_a_summary_merged_into_an_oversized_image_carrier_keeps_bounded_handoff_text(prepend):
+    from agent.context_compressor import _MERGED_SUMMARY_DELIMITER, _SUMMARY_END_MARKER
+    from gateway.platforms.api_server import APIServerAdapter
+    image = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + 'A' * 400_000}}
+    if prepend:
+        content = [{'type': 'text', 'text': 'IMAGE-SUMMARY-TEXT\n\n' + _SUMMARY_END_MARKER + '\n\n'}, image,
+                   {'type': 'text', 'text': 'live ask'}]
+        snapshot = [{'role': 'user', 'content': content, '_compressed_summary': True}]
+    else:
+        content = [{'type': 'text', 'text': 'prior'}, image,
+                   {'type': 'text', 'text': '\n\n' + _MERGED_SUMMARY_DELIMITER + '\n\nIMAGE-SUMMARY-TEXT\n\n' + _SUMMARY_END_MARKER}]
+        snapshot = [{'role': 'user', 'content': 'q'}, {'role': 'assistant', 'content': content, '_compressed_summary': True}]
+    snapshot += _tool_messages(20, 100_000)[1:]
+    value = stored_result(_result(snapshot, _compressed=True, _messages_are_turn_suffix=True),
+                          user_message='q', stored_at=100.0)
+    assert _row_size(value) <= RESULT_ROW_CAP
+    decoded = load_result(json.dumps(value))
+    history = APIServerAdapter._build_response_conversation_history([], 'q', decoded['result'], REPLY)
+    assert any('IMAGE-SUMMARY-TEXT' in str(m.get('content')) for m in history)
+    assert not any('data:image' in str(m.get('content')) for m in history)
+    assert history[-1] == {'role': 'assistant', 'content': REPLY}
+
+
+def test_a_short_closing_reply_with_oversized_reasoning_sidecars_stays_under_the_row_cap():
+    from gateway.platforms.api_server import APIServerAdapter
+    summary = {'role': 'assistant', 'content': 'SUMMARY-OF-REWRITTEN-PREFIX', '_compressed_summary': True}
+    snapshot = [{'role': 'user', 'content': 'q'}, summary] + _tool_messages(20, 100_000)[1:]
+    thought = 'r' * 140_000
+    snapshot[-1] = {'role': 'assistant', 'content': REPLY, 'reasoning': thought, 'reasoning_content': thought,
+                    'reasoning_details': [{'type': 'reasoning.text', 'text': thought}]}
+    value = stored_result(_result(snapshot, _compressed=True, _messages_are_turn_suffix=True),
+                          user_message='q', stored_at=100.0)
+    assert _row_size(value) <= RESULT_ROW_CAP
+    decoded = load_result(json.dumps(value))
+    assert decoded['result']['final_response'] == REPLY
+    history = APIServerAdapter._build_response_conversation_history([], 'q', decoded['result'], REPLY)
+    assert history[-1] == {'role': 'assistant', 'content': REPLY}
+    assert any(m.get('content') == 'SUMMARY-OF-REWRITTEN-PREFIX' for m in history)

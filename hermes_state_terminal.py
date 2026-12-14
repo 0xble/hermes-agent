@@ -182,20 +182,36 @@ def _bound_transcript(compact, stored_at):
     return {**value, 'stored_at': stored_at}
 
 
+def _bounded_text(message):
+    """Text-only, bounded content of a pinned row. A multimodal carrier sheds its media: a
+    compaction summary keeps just its handoff text, any other row its visible text."""
+    from agent.context_compressor import _handoff_only_content, is_compaction_summary_message
+    from agent.message_content import flatten_message_text
+    content = message.get('content')
+    if isinstance(content, list):
+        if is_compaction_summary_message(message):
+            content = _handoff_only_content(content)
+        return _cut(flatten_message_text(content).strip(), TOOL_CONTENT_FLOOR)
+    return _cut_content(message, TOOL_CONTENT_FLOOR) if isinstance(content, str) else None
+
+
 def _retry_outcome(compact, inner, summary_rows, reply_row, total):
     """Last resort: every field except the transcript, which recovery and unknown-resolution read
     (cron_result, interrupt_message, error...), plus each compaction summary shortened."""
     from agent.context_compressor import is_compaction_summary_message
     # A tool-role row that carries a summary keeps its text as an assistant row: its calls are gone.
-    summary = [{'role': 'assistant' if m['role'] == 'tool' else m['role'],
-                'content': _cut_content(m, TOOL_CONTENT_FLOOR),
+    summary = [{'role': 'assistant' if m['role'] == 'tool' else m['role'], 'content': text,
                 **({'_compressed_summary': True} if m.get('_compressed_summary') else {})}
-               for m in summary_rows if isinstance(m.get('content'), str)
+               for m in summary_rows if isinstance(m, dict)
                and (m.get('role') in ('user', 'assistant', 'system')
-                    or (m.get('role') == 'tool' and is_compaction_summary_message(m)))]
+                    or (m.get('role') == 'tool' and is_compaction_summary_message(m)))
+               and (text := _bounded_text(m))]
     minimal = {k: v for k, v in inner.items() if k != 'messages'}
     minimal['_messages_dropped'] = total - len(summary) - (reply_row is not None)
-    minimal['messages'] = summary + ([reply_row] if reply_row is not None else [])
+    # The closing reply keeps only role and content: encode_result stores that content by
+    # reference, while reasoning and provider replay sidecars would defeat the row budget.
+    reply = [{'role': 'assistant', 'content': reply_row.get('content')}] if reply_row is not None else []
+    minimal['messages'] = summary + reply
     # Keep sibling top-level fields (session_usage...) that settlement recovery republishes.
     return {**{k: v for k, v in compact.items() if k != 'result'}, 'result': minimal}
 
