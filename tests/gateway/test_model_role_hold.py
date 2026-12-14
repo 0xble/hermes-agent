@@ -74,6 +74,333 @@ def _runner(store, *, config=None, states=None):
     return runner, states
 
 
+@pytest.mark.asyncio
+async def test_queued_reset_cannot_erase_newer_selection(tmp_path, monkeypatch):
+    from hermes_cli.commands import resolve_command
+
+    store = _store(tmp_path, monkeypatch)
+    source = _source()
+    key = store.get_or_create_session(source).session_key
+    runner, _ = _runner(store)
+    runner.config = GatewayConfig()
+    runner._session_state(key)
+    adapter = MagicMock()
+    adapter._deferred_commands = {key: [(key, 0, _event("/model")), (key, 1, _event("/model --refresh"))]}
+    adapter.defer_command_until_idle.return_value = 1
+    runner._delivery_adapter_for = lambda source: adapter
+    runner._normalize_source_for_session_key = lambda source: source
+    cmd = resolve_command("model")
+    bad = await runner._dispatch_busy_slash_command(_event("/model —reset --global"), cmd, key, source)
+    assert "reset" in bad.lower()
+    adapter.defer_command_until_idle.assert_not_called()
+    event = _event("/model —reset")
+    assert event.get_command_args() == "--reset"
+    await runner._dispatch_busy_slash_command(event, cmd, key, source)
+    adapter.defer_command_until_idle.assert_called_once_with(key, event)
+    await runner._set_session_model_role(key, "fast")
+    reply = await runner._handle_model_command(event)
+    assert "skipped" in reply.lower()
+    assert store.get_model_role(key) == "fast"
+    runner._persist_session_model_override_locked.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_wait_reset_behind_queued_pick_keeps_order_and_wakes_only_on_accept(tmp_path, monkeypatch):
+    from threading import Event
+    from hermes_cli.commands import resolve_command
+
+    store = _store(tmp_path, monkeypatch)
+    source = _source()
+    key = store.get_or_create_session(source).session_key
+    runner, _ = _runner(store)
+    signal = Event()
+    agent = SimpleNamespace(_attended_waiting=True, _attended_model_reset=signal)
+    runner._session_state(key).turn = SimpleNamespace(agent=agent)
+    queue = [(key, 0, _event("/model fast"))]
+    adapter = SimpleNamespace(_deferred_commands={key: queue}, defer_command_until_idle=lambda *_: None)
+    runner._delivery_adapter_for = lambda source: adapter
+    cmd = resolve_command("model")
+    runner._bulk_reset_pending_sessions = {key}
+    adapter.defer_command_until_idle = MagicMock(return_value=1)
+    await runner._dispatch_busy_slash_command(_event("/model reset"), cmd, key, source)
+    assert not signal.is_set()
+    signal.set()  # Bulk reset took ownership after a previous signal was posted.
+    from gateway.run_turn_runner_attended import skip_attended_switch
+    ctx = SimpleNamespace(session_key=key, source=source)
+    assert skip_attended_switch(SimpleNamespace(_runner=runner, _ctx=ctx), agent, False)
+    assert not signal.is_set()
+    runner._bulk_reset_pending_sessions.clear()
+    adapter.defer_command_until_idle.return_value = None
+    reply = await runner._dispatch_busy_slash_command(_event("/model reset"), cmd, key, source)
+    assert "full" in reply and not signal.is_set()
+
+    def enqueue(key, event):
+        queue.append((key, 0, event))
+        return len(queue)
+
+    adapter.defer_command_until_idle = enqueue
+    for text in ("/model --reset", "/model —reset"):
+        if signal.is_set():
+            enqueue(key, _event("/model --refresh"))
+        await runner._dispatch_busy_slash_command(_event(text), cmd, key, source)
+    assert signal.is_set()
+    assert [event.text for _, _, event in queue] == ["/model fast", "/model --reset", "/model --refresh"]
+    runner._persist_session_model_override_locked.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior, newer", [("once", False), ("fast", False), ("fast --all", True), ("fast", True)])
+async def test_deferred_reset_tracks_commits_not_restoration(tmp_path, monkeypatch, prior, newer):
+    from hermes_cli.commands import resolve_command
+
+    store = _store(tmp_path, monkeypatch)
+    source = _source()
+    key = store.get_or_create_session(source).session_key
+    runner, states = _runner(store)
+    runner._sessions = states
+    runner.config = GatewayConfig()
+    monkeypatch.setattr("gateway.run._load_gateway_config", _attended_cfg)
+    runner._perform_model_switch = AsyncMock(return_value=(SimpleNamespace(
+        new_model="fast-model", target_provider="openrouter", model_info=None, api_key="", base_url="",
+    ), None))
+    runner._model_selection_warning = AsyncMock(return_value=None)
+    queue = []
+
+    def enqueue(key, event):
+        event._deferred_session_key = key
+        queue.append((key, 0, event))
+        return len(queue)
+
+    adapter = SimpleNamespace(_deferred_commands={key: queue}, defer_command_until_idle=enqueue)
+    runner._delivery_adapter_for = lambda source: adapter
+    runner._session_state(key)
+    if prior == "once":
+        await runner._set_session_model_role(key, "fast")
+        runner._claim_one_turn_restore(key)
+        runner._session_model_overrides[key] = {"model": "temporary"}
+    else:
+        await runner._dispatch_busy_slash_command(_event("/model " + prior), resolve_command("model"), key, source)
+    await runner._dispatch_busy_slash_command(_event("/model reset"), resolve_command("model"), key, source)
+    if prior == "once":
+        runner._restore_pending_one_turn_model_override(key)
+    if newer:
+        await runner._set_session_model_role(key, "attended")
+    while queue:
+        await runner._handle_model_command(queue.pop(0)[2])
+    assert store.get_model_role(key) == ("attended" if newer else None)
+
+
+@pytest.mark.asyncio
+async def test_busy_reset_joins_queue_before_turn_release(tmp_path, monkeypatch):
+    from hermes_cli.commands import resolve_command
+
+    store = _store(tmp_path, monkeypatch)
+    source = _source()
+    key = store.get_or_create_session(source).session_key
+    runner, _ = _runner(store)
+    runner._session_state(key).turn = SimpleNamespace(agent=object())
+    adapter = MagicMock()
+    adapter.defer_command_until_idle.return_value = 1
+    runner._delivery_adapter_for = lambda source: adapter
+    event = _event("/model --reset")
+    async with runner._model_switch_lock():  # Another chat is still listing providers.
+        await asyncio.wait_for(runner._dispatch_busy_slash_command(event, resolve_command("model"), key, source), 2)
+        adapter.defer_command_until_idle.assert_called_once_with(key, event)
+
+
+@pytest.mark.asyncio
+async def test_reserved_reset_beats_configured_alias(tmp_path, monkeypatch):
+    store = _store(tmp_path, monkeypatch)
+    key = store.get_or_create_session(_source()).session_key
+    runner, _ = _runner(store)
+    runner.config = GatewayConfig()
+    cfg = _attended_cfg()
+    cfg["model_aliases"]["reset"] = cfg["model_aliases"]["fast"]
+    monkeypatch.setattr("gateway.run._load_gateway_config", lambda: cfg)
+    await runner._set_session_model_role(key, "attended")
+    await runner._handle_model_command(_event("/model —reset"))
+    assert store.get_model_role(key) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause_at", ["listing", "hydration", "confirmation"])
+async def test_topic_role_edit_survives_deferred_reset(tmp_path, monkeypatch, pause_at):
+    from gateway.telegram_topic_sessions import _apply_session_settings
+
+    store = _store(tmp_path, monkeypatch)
+    source = _source()
+    entry = store.get_or_create_session(source)
+    key = entry.session_key
+    runner, states = _runner(store)
+    runner._sessions = states
+    runner.config = GatewayConfig()
+    runner._session_state(key)
+    runner._is_session_running = lambda key: False
+    monkeypatch.setattr("gateway.run._load_gateway_config", _attended_cfg)
+    reset = _event("/model reset")
+    adapter = SimpleNamespace(_deferred_commands={key: []})
+    runner._delivery_adapter_for = lambda source: adapter
+    assert await runner._busy_model_reset(reset, key, source) is None
+    reset._deferred_session_key = key
+    if pause_at == "confirmation":
+        runner._model_selection_warning = AsyncMock(return_value=SimpleNamespace(title="Guard", message="Confirm"))
+        runner._request_slash_confirm = AsyncMock(return_value="confirm")
+        runner._perform_model_switch = AsyncMock(return_value=(SimpleNamespace(), None))
+        guarded = _event("/model fast")
+        guarded._deferred_session_key = key
+        assert await runner._handle_model_command(guarded) == "confirm"
+        assert runner._request_slash_confirm.await_args is not None
+        confirm = runner._request_slash_confirm.await_args.kwargs["handler"]
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(*args):
+        started.set()
+        await release.wait()
+
+    if pause_at == "listing":
+        adapter._deferred_commands[key].append((key, 0, reset))
+        listing = _event("/model")
+        listing._deferred_session_key = key
+        monkeypatch.setattr(runner, "_handle_model_command_locked", pause)
+        command = asyncio.create_task(runner._handle_model_command(listing))
+    else:
+        monkeypatch.setattr(runner, "_rehydrate_session_model_override_async", pause)
+        command = asyncio.create_task(runner._handle_model_command(reset))
+    await asyncio.wait_for(started.wait(), 2)
+    lock = runner._model_switch_lock()
+    attempted = asyncio.Event()
+
+    def switch_lock():
+        attempted.set()
+        return lock
+
+    runner._model_switch_lock = switch_lock
+    edit = asyncio.create_task(confirm("once") if pause_at == "confirmation" else
+                               _apply_session_settings(runner, source, entry, ("role", "fast"), None))
+    waiting = asyncio.create_task(attempted.wait())
+    try:
+        await asyncio.wait({edit, waiting}, return_when=asyncio.FIRST_COMPLETED, timeout=2)
+    finally:
+        waiting.cancel()
+        release.set()
+    await asyncio.gather(command, edit)
+    if pause_at == "listing":
+        monkeypatch.delattr(runner, "_handle_model_command_locked")
+        await runner._handle_model_command(adapter._deferred_commands[key].pop()[2])
+    assert store.get_model_role(key) == "fast"
+    assert states[key].conversation.model_role == "fast"
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_busy_reset_retries_original_request_on_default(tmp_path, monkeypatch, pinned):
+    from gateway.run_turn_runner import TurnRunner
+    from hermes_cli.commands import resolve_command
+    from tests.agent.test_attended_reset_wait import _agent, _drive, _ok, _every_route_cooling_until
+
+    agent = _agent()
+    source = _source()
+    with monkeypatch.context() as local:
+        store = _store(tmp_path, local)
+    key = store.get_or_create_session(source).session_key
+    runner, states = _runner(store)
+    runner._sessions = states
+    runner.config = GatewayConfig()
+    adapter = MagicMock()
+    adapter.defer_command_until_idle.return_value = 1
+    runner._delivery_adapter_for = lambda source: adapter
+    runner._rehydrate_session_model_override_async = AsyncMock()
+    state = runner._session_state(key)
+    state.turn = SimpleNamespace(agent=agent)
+    role = None if pinned else "fast"
+    pick = {"model": agent.model} if pinned else None
+    state.conversation.model_role = role
+    if role:
+        store.set_model_role(key, role)
+    if pinned:
+        agent._pinned_fallback_model = agent.model
+    turn = TurnRunner.__new__(TurnRunner)
+    turn._runner = runner
+    turn._ctx = SimpleNamespace(session_key=key, source=source, user_config={})
+    turn._model_assignment = {"model_role": role, "override": pick, "reasoning_override": {"effort": "high"}}
+    agent._gateway_before_api_call = lambda s: turn._apply_attended_before_api_call(agent, s, commit=False)
+    monkeypatch.setattr("gateway.run._load_gateway_config", lambda: {"model": {"default": "default-model"}})
+    runner._attended_resolution_for_session = MagicMock(return_value=None)
+    runner._resolve_session_agent_runtime = MagicMock(return_value=("default-model", {"provider": agent.provider}))
+    runner._resolve_session_reasoning_config = MagicMock(return_value={"effort": "high"})
+    replies = []
+
+    async def reset():
+        for text in ("/model --reset", "/model —reset"):
+            if replies and pinned:
+                from gateway.slash_commands_model import _ModelSwitchContext
+                ctx = _ModelSwitchContext(key, source, None, False)
+                result = SimpleNamespace(new_model="new", target_provider="openrouter", api_key="",
+                                         provider_label="", base_url="", api_mode="", alias_endpoint_applied=False,
+                                         request_overrides={}, runtime_capabilities={})
+                assert runner._session_key_for_source(source) == key
+                runner._is_session_running = lambda key: True
+                assert await runner.commit_session_model_selection_with_status(ctx, result, source) == (None, "queued")
+                assert runner._session_model_overrides[key]["model"] == "new"
+            replies.append(await runner._dispatch_busy_slash_command(
+                _event(text, source), resolve_command("model"), key, source))
+
+    cooling = _every_route_cooling_until(300)
+    def respond(route, now):
+        if route[1] == "default-model":
+            assert compressed == [("default-model", "pre_api")]
+            return _ok("answered")
+        return cooling(route, now)
+
+    from agent import turn_api_error
+    settle = turn_api_error.settle_unrecovered_error
+    budgets = []
+
+    def prior_compression(agent, **kwargs):
+        kwargs["compression_attempts"] = agent.max_compression_attempts
+        verdict = settle(agent, **kwargs)
+        if agent._attended_model_reset.is_set() and verdict.action == "break":
+            budgets.append(verdict.compression_attempts)
+        return verdict
+
+    monkeypatch.setattr(turn_api_error, "settle_unrecovered_error", prior_compression)
+    history = [{"role": "user", "content": "history " * 40000}, {"role": "assistant", "content": "ok"}]
+    compressed = []
+
+    def compress(messages, system, **kwargs):
+        compressed.append((agent.model, kwargs["trigger"]))
+        return messages[-1:], system
+
+    monkeypatch.setattr(agent, "_compress_context", compress)
+    # No real provider usage anchor in the fake transport. Supply a wire measurement
+    # so the hard-window guard cannot defer to the first successful response.
+    monkeypatch.setattr("agent.preflight_output_fit.wire_accurate_input_tokens",
+                        lambda agent, messages, **kw: sum(len(str(m["content"])) for m in messages) // 4)
+    result, calls, slices, _, _ = _drive(agent, respond, on_wait=lambda: asyncio.run(reset()), history=history)
+    assert compressed == [("default-model", "pre_api")]
+    assert budgets == [0]
+    adapter.defer_command_until_idle.assert_not_called()
+    assert len(replies) == 2 and all("reset" in str(reply).lower() for reply in replies)
+    if not pinned:
+        runner._persist_session_model_override_locked.assert_awaited_once_with(key, None)
+    assert key not in runner._session_model_overrides
+    runner._persist_session_model_override_locked.assert_awaited_with(key, None)
+    assert store.get_model_role(key) is None
+    assert turn._model_assignment["model_role"] is None and turn._model_assignment["override"] is None
+    _assert_reasoning_survives_fallback(agent)
+    assert len(slices) == 1 and calls[-1][0][1] == "default-model"
+    assert result["final_response"] == "answered"
+    assert [m["content"] for m in result["messages"] if m["role"] == "user"] == ["hello"]
+
+
+def _assert_reasoning_survives_fallback(agent):
+    from agent.chat_completion_helpers import _reresolve_fallback_reasoning_config
+    from agent.route_binding import reinstall_primary_runtime
+
+    _reresolve_fallback_reasoning_config(agent, {"reasoning_effort": "low"})
+    assert agent.reasoning_config["effort"] == "low"
+    reinstall_primary_runtime(agent, agent._primary_runtime, agent.provider, agent.model,
+                              lambda pool: False, lambda: None)
+    assert agent.reasoning_override == agent.reasoning_config == {"effort": "high"}
 
 
 def test_role_alias_reasoning_applies_when_attended_is_unconfigured(tmp_path, monkeypatch):
@@ -306,14 +633,7 @@ async def test_session_reset_clears_role_when_attended_is_unconfigured(tmp_path,
         persistent=SimpleNamespace(model_override_epoch=0),
     )
     monkeypatch.setattr("gateway.run._load_gateway_config", lambda: {"model": {"default": "gpt-6.1-sol"}})
-    monkeypatch.setattr(
-        "hermes_cli.model_switch.parse_model_switch_args",
-        lambda _raw: SimpleNamespace(
-            errors=[], error_messages=list, force_refresh=False, target="reset",
-            explicit_provider=None, reasoning_effort=None, is_all=False, is_global=False,
-            is_session=False, is_once=False,
-        ),
-    )
+
 
     reply = await runner._handle_model_command_locked(_event("/model reset"))
 
