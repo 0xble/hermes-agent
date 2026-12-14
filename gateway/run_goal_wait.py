@@ -18,6 +18,43 @@ def _settled(task):
         task.exception()  # the observer may already have been cancelled
 
 
+def late_retry_spent(metadata):
+    from hermes_cli.goals import load_goal
+    from hermes_cli.session_controls import compression_successor
+
+    sid = metadata.get("goal_continuation_session_id")
+    stamp = metadata.get("goal_continuation_created_at")
+    if not sid or not stamp:
+        return False
+    state = load_goal(compression_successor(sid) or sid)
+    return (state is not None and state.created_at == metadata.get("goal_continuation_instance")
+            and state.spent_retry_wake_at == stamp)
+
+
+def pause_failed_goal(session_id, metadata, reason):
+    from hermes_cli.goals import GoalManager, _get_session_db
+    from hermes_cli.session_controls import _wake_session_matches, compression_successor
+
+    stamped = metadata.get("goal_continuation_session_id")
+    instance = metadata.get("goal_continuation_instance")
+    if not stamped or not session_id or instance is None:
+        return
+
+    def settle(conn):
+        if not _wake_session_matches(stamped, session_id, cursor=conn):
+            return
+        target = compression_successor(session_id, cursor=conn) or session_id
+        manager = GoalManager(target, cursor=conn)
+        state = manager.state
+        if state is not None and state.status == "active" and state.created_at == instance:
+            manager.pause(reason, by="system")
+
+    db = _get_session_db()
+    if db is None:
+        raise RuntimeError("goal store unavailable during retry settlement")
+    db._execute_write(settle)
+
+
 def goal_wait_identity(authority, session_id, state):
     """A goal instance and wait generation survive retries; no per-attempt UUID."""
     owner = authority.logical_owner(session_id) if authority is not None else session_id

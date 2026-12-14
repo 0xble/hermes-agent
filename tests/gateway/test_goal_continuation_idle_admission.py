@@ -195,14 +195,19 @@ async def test_handed_off_continuation_executes_as_a_goal_turn(parked, monkeypat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refused", [True, False])
-async def test_recovered_failure_has_one_durable_retry_owner(parked, monkeypatch, refused):
+@pytest.mark.parametrize("case, budget", [
+    ("refused", 1), ("failed", 0), ("policy", 0), ("terminal", 0),
+    ("restart", 0), ("restart", 1), ("executed", 0), ("not_requeued", 0),
+])
+async def test_recovered_failure_has_one_durable_retry_owner(parked, monkeypatch, case, budget):
+    from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART
     from gateway.session_automation_retry import held_runtime_refusal
     from gateway.session_results import execution_result
     from tests.waiting import async_wait_until
 
     runner, adapter, authority, source, sid, key, manager, rows, _ = parked
-    manager.state.waiting_retry_count = int(refused)
+    refused = case == "refused"
+    manager.state.waiting_retry_count = budget
     manager._save()
     ran = []
     settled = asyncio.Event()
@@ -215,6 +220,14 @@ async def test_recovered_failure_has_one_durable_retry_owner(parked, monkeypatch
     async def turn(event, *args, **kwargs):
         ran.append(event)
         result = {"failed": True, "completed": False, "failure_retryable": True, "api_calls": int(not refused)}
+        if case in ("restart", "executed", "not_requeued"):
+            runner._draining = case != "not_requeued"
+            result = {"interrupted": True, "api_calls": int(case == "executed"),
+                      "interrupt_message": _INTERRUPT_REASON_GATEWAY_RESTART, "interrupt_source": "gateway_shutdown"}
+        elif case == "policy":
+            result.update(failure_reason="content_policy_blocked")
+        elif case == "terminal":
+            result.update(failure_retryable=False)
         captured = execution_result.get()
         assert captured is not None
         captured["result"] = result
@@ -235,16 +248,26 @@ async def test_recovered_failure_has_one_durable_retry_owner(parked, monkeypatch
         await async_wait_until(lambda: bool(ran) and hasattr(ran[0], "_post_turn_bookkeeping_fallback"),
                                timeout=10, what="refused claim bookkeeping")
         await ran[0]._post_turn_bookkeeping_fallback()
-    await asyncio.wait_for(settled.wait(), 10)
-    expected = "queued" if refused else "terminal"
-    await async_wait_until(lambda: rows()[0]["status"] == expected, timeout=5, what="FIFO settlement")
+    expected = "queued" if refused or case == "restart" else "terminal"
+    await async_wait_until(lambda: bool(ran) and rows()[0]["status"] == expected, timeout=10, what="FIFO settlement")
+    if case == "restart":
+        fallback = getattr(ran[0], "_post_turn_bookkeeping_fallback", None)
+        if fallback is not None:
+            await fallback()
+    else:
+        await asyncio.wait_for(settled.wait(), 10)
     state = goals.load_goal(sid)
     assert len(ran) == len(rows()) == 1 and not adapter._pending_messages
-    assert state is not None and state.status == "active"
-    if refused:
+    assert state is not None
+    if case in ("policy", "terminal"):
+        assert state.status == "paused" and not state.waiting_since
+        assert state.paused_reason == "non-retryable goal continuation failure"
+        return
+    assert state.status == "active"
+    if expected == "queued":
         assert not state.waiting_since and not state.consecutive_continuation_failures
     else:
-        assert state.waiting_since and state.waiting_retry_count == 1
+        assert state.waiting_since and state.waiting_retry_count == int(case == "failed")
 
 
 @pytest.mark.asyncio

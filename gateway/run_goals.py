@@ -28,6 +28,7 @@ from gateway.platforms.event import (
 )
 from hermes_cli.goal_notices import HIDDEN, notice_level
 from gateway.run_background_admission import BACKGROUND_RESERVATION_ATTR
+from gateway.run_goal_wait import late_retry_spent, pause_failed_goal
 from gateway.run_loop_wake import GatewayLoopWakeMixin
 
 if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
@@ -64,47 +65,14 @@ def _human_preempted(result):
     return isinstance(result, dict) and result.get("interrupt_source") == "gateway_user_turn_preemption"
 
 
+def _executed_failure(result):
+    return (isinstance(result, dict) and not result.get("interrupted")
+            and bool(result.get("failed") or result.get("completed") is False))
+
+
 def _retryable_failure(result):
-    return (bool(result.get("failed") or result.get("completed") is False)
-            and not result.get("interrupted") and result.get("failure_retryable") is not False
+    return (_executed_failure(result) and result.get("failure_retryable") is not False
             and result.get("failure_reason") not in {"context_overflow", "content_policy_blocked"})
-
-
-def _late_retry_spent(metadata):
-    from hermes_cli.goals import load_goal
-    from hermes_cli.session_controls import compression_successor
-
-    sid = metadata.get("goal_continuation_session_id")
-    stamp = metadata.get("goal_continuation_created_at")
-    if not sid or not stamp:
-        return False
-    state = load_goal(compression_successor(sid) or sid)
-    return (state is not None and state.created_at == metadata.get("goal_continuation_instance")
-            and state.spent_retry_wake_at == stamp)
-
-
-def _pause_exhausted_goal(session_id, metadata):
-    from hermes_cli.goals import GoalManager, _get_session_db
-    from hermes_cli.session_controls import _wake_session_matches, compression_successor
-
-    stamped = metadata.get("goal_continuation_session_id")
-    instance = metadata.get("goal_continuation_instance")
-    if not stamped or not session_id or instance is None:
-        return
-
-    def settle(conn):
-        if not _wake_session_matches(stamped, session_id, cursor=conn):
-            return
-        target = compression_successor(session_id, cursor=conn) or session_id
-        manager = GoalManager(target, cursor=conn)
-        state = manager.state
-        if state is not None and state.status == "active" and state.created_at == instance:
-            manager.pause("synthetic turn retry exhausted", by="system")
-
-    db = _get_session_db()
-    if db is None:
-        raise RuntimeError("goal store unavailable during retry settlement")
-    db._execute_write(settle)
 
 
 def _goal_suspended_while_private(session_entry) -> bool:
@@ -1000,6 +968,14 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         owner = post_delivery_owner.get()
         register = getattr(adapter, 'register_post_delivery_callback', None)
         fifo_owned = captured is not None and captured.get('post_delivery_owned') is True
+        if fifo_owned and is_goal_continuation_event(event):
+            from gateway.run_interrupt_cause import is_owner_shutdown_interrupt
+            outcome = captured.get("terminal_result", captured.get("result"))
+            if isinstance(outcome, dict) and outcome.get("interrupted") and is_owner_shutdown_interrupt(outcome):
+                # Only terminal settlement can release this hook. A delivery timeout can
+                # beat the shutdown requeue, which retains the original claim and budget.
+                captured["on_terminal"] = finish
+                return
         delivery_owned = fifo_owned or (
             owner is not None and owner[0] is adapter and owner[1] is event)
         # FIFO execution hands off an explicit owner below. Legacy adapter delivery
@@ -1211,7 +1187,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         preempted = _human_preempted(agent_result)
         if not successful and not preempted and event is not None and is_goal_continuation_event(event):
             metadata = getattr(event, "metadata", None) or {}
-            if not metadata.get("gateway_internal_retry_count") and await asyncio.to_thread(_late_retry_spent, metadata):
+            if not metadata.get("gateway_internal_retry_count") and await asyncio.to_thread(late_retry_spent, metadata):
                 event.metadata["gateway_internal_retry_count"] = 1
         retry_scheduled = False
         if not successful and not preempted:
@@ -1222,10 +1198,12 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             except Exception:
                 # Recovery is best-effort and must never mask goal/loop settlement.
                 logger.debug("failed internal turn recovery hook failed", exc_info=True)
+        non_retryable = (event is not None and is_goal_continuation_event(event)
+                         and _executed_failure(agent_result) and not _retryable_failure(agent_result))
         exhausted_synthetic = (
             not successful and not preempted and not retry_scheduled and event is not None
             and (getattr(event, "internal", False) or is_goal_continuation_event(event))
-            and (getattr(event, "metadata", None) or {}).get("gateway_internal_retry_count", 0) >= 1
+            and (non_retryable or (getattr(event, "metadata", None) or {}).get("gateway_internal_retry_count", 0) >= 1)
         )
         try:
             if existing_session_only:
@@ -1251,15 +1229,13 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         if exhausted_synthetic:
             from gateway.platforms.event import turn_origin_for_event
             origin = turn_origin_for_event(event)
-            logger.warning(
-                "synthetic turn retry exhausted: session=%s origin=%s",
-                getattr(session_entry, "session_id", "unknown"), origin,
-            )
+            reason = "non-retryable goal continuation failure" if non_retryable else "synthetic turn retry exhausted"
+            logger.warning("%s: session=%s origin=%s", reason, getattr(session_entry, "session_id", "unknown"), origin)
             if origin == "goal_loop":
                 try:
-                    await asyncio.to_thread(_pause_exhausted_goal, session_entry.session_id, event.metadata)
+                    await asyncio.to_thread(pause_failed_goal, session_entry.session_id, event.metadata, reason)
                 except Exception:
-                    logger.warning("pausing goal after synthetic retry exhaustion failed", exc_info=True)
+                    logger.warning("could not pause goal after synthetic turn failure", exc_info=True)
         # Failed/interrupted turns stay out of /goal. Successful empty turns still carry
         # tool evidence; an in-flight /loop tick always needs release/rescheduling.
         # The terminal turn's identity: a queued chain carries its last turn's, not the head's.
