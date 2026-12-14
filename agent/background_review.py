@@ -353,12 +353,16 @@ def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = Non
         return parent
     try:
         from hermes_cli.runtime_provider import resolve_runtime_provider
+        from hermes_cli.runtime_provider_custom import session_provider_identity
         rp = resolve_runtime_provider(
             requested=task_provider, target_model=task_model,
             explicit_api_key=task_api_key, explicit_base_url=task_base_url,
         )
         return {
-            "provider": rp.get("provider") or task_provider, "model": rp.get("model") or task_model,
+            "provider": session_provider_identity(
+                rp.get("provider") or task_provider, rp.get("requested_provider") or task_provider, rp.get("base_url"),
+            ),
+            "model": rp.get("model") or task_model,
             **{key: rp.get(key) for key in ("api_key", "base_url", "api_mode", "credential_pool", "command")},
             "request_overrides": dict(rp.get("request_overrides") or {}),
             "args": list(rp.get("args") or []), "routed": True,
