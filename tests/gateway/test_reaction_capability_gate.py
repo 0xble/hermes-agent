@@ -36,7 +36,7 @@ def test_reaction_capability_is_class_based_and_does_not_instantiate():
 
 def test_gateway_gate_drops_known_unsupported_and_keeps_explicit_disable(monkeypatch):
     import gateway.platform_registry as platforms
-    from toolsets import session_disabled_toolsets
+    from tools.toolsets import session_disabled_toolsets
 
     registry = PlatformRegistry()
     _register(registry, "unsupported", _UnsupportedAdapter)
@@ -84,7 +84,7 @@ def test_inherited_supports_reactions_flag_counts():
 
 def test_unknown_adapter_fails_open(monkeypatch):
     import gateway.platform_registry as platforms
-    from toolsets import session_disabled_toolsets
+    from tools.toolsets import session_disabled_toolsets
 
     registry = PlatformRegistry()
     registry.register(PlatformEntry(
