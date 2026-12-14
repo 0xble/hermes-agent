@@ -1621,6 +1621,7 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
 
     Returns a turn result dict when a phase ends the turn, else None once the loop is left
     (success, a restart armed on ``s._retry``, interrupt, or retries exhausted)."""
+    from agent.shared_primary_cooldown import live_route_admitted
     while s.retry_count < s.max_retries:
         _ng = _run_phase(nous_rate_limit_guard, agent, s)
         if _ng.action == "return":
@@ -1629,6 +1630,11 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
             return None
         try:
             _run_phase(build_api_request, agent, s)
+            if not live_route_admitted(agent):
+                # Another worker may have hit quota during backoff or preflight. Re-enter
+                # iteration admission before selecting and preflighting another route.
+                s._retry.restart_with_rebuilt_messages = True
+                return None
             if _run_phase(perform_api_call, agent, s).action == "break":
                 return None
             _rc = _run_phase(check_api_response, agent, s)

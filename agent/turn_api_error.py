@@ -626,6 +626,7 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
             base_url=_base, model=_model, delivered=_delivered, current_turn_user_idx=current_turn_user_idx,
         ))
 
+    restart_budget = max_retries
     over_wait_cap = cycle_spent or exceeds_retry_wait_cap(agent, api_error)
     if not over_wait_cap and quota_reset_outlasts_retry_wait(api_error, classified):
         logger.info("%sQuota wall resets past the retry wait cap: not waiting on this route", agent.log_prefix)
@@ -746,6 +747,8 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
             # re-runs the pre-API preflight against the fallback's context window.
             active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
             retry_count = compression_attempts = 0
+            # A spent route limits local retries, not the rebuilt-message chain.
+            max_retries = restart_budget
             return _verdict("break")
         # Fallback first (above); only with nothing left to move to does the bounded auto-recovery
         # ladder park the turn on a transient outage instead of ending it (#85426, #107307).

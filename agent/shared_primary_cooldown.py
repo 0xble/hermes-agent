@@ -927,12 +927,21 @@ def monthly_probe_failed(agent, reason) -> bool:
     """Capture the cycle lease before fallback routing can consume it."""
     if getattr(reason, "value", reason) not in _PROBE_OUTAGE_REASONS:
         return False
-    for attr in ("_shared_fallback_cooldown_record", "_shared_primary_cooldown_record"):
-        record = getattr(agent, attr, None)
-        if (isinstance(record, dict) and record.get("monthly_quota") and record.get("probe_owner")
-                and route_from_record(record) == live_route_from_agent(agent)):
-            return True
-    return False
+    record, owner = _live_probe(agent)
+    return bool(owner and record and record.get("monthly_quota"))
+
+
+def _live_probe(agent):
+    """Primary restoration keeps its token separately from the pre-claim snapshot."""
+    if getattr(agent, "_fallback_activated", False):
+        record = getattr(agent, "_shared_fallback_cooldown_record", None)
+        owner = record.get("probe_owner") if isinstance(record, dict) else None
+    else:
+        record = getattr(agent, "_shared_primary_cooldown_record", None)
+        owner = _probe_token_value(getattr(agent, "_shared_primary_probe_token", None))
+    if owner and isinstance(record, dict) and route_from_record(record) == live_route_from_agent(agent):
+        return record, owner
+    return None, None
 
 
 def settle_fallback_probe(agent, *, reason, reset_at=None) -> bool:
@@ -950,7 +959,16 @@ def settle_fallback_probe(agent, *, reason, reset_at=None) -> bool:
 
 def admit_live_route(agent) -> bool:
     """A route bound before another worker hit a cycle limit still needs admission."""
-    fallback = getattr(agent, "_provider_fallback_active", False)
+    if live_route_admitted(agent):
+        return True
+    # Walk the configured chain without attributing a new failure to the cached route.
+    agent._fallback_index = 0
+    return agent._try_activate_fallback()
+
+
+def live_route_admitted(agent) -> bool:
+    """Check the current binding without switching a preflighted request in place."""
+    fallback = getattr(agent, "_fallback_activated", False)
     route = live_route_from_agent(agent)
     claim = claim_monthly_fallback(route)
     if claim.kind == ProbeClaimKind.CLEARED:
@@ -962,16 +980,8 @@ def admit_live_route(agent) -> bool:
             agent._shared_primary_cooldown_record = claim.record
             agent._shared_primary_probe_token = claim.token
         return True
-    if fallback:
-        held = getattr(agent, "_shared_fallback_cooldown_record", None)
-        owner = held.get("probe_owner") if isinstance(held, dict) else None
-    else:
-        owner = _probe_token_value(getattr(agent, "_shared_primary_probe_token", None))
-    if owner and claim.record and owner == claim.record.get("probe_owner"):
-        return True
-    # Walk the configured chain without attributing a new failure to the cached route.
-    agent._fallback_index = 0
-    return agent._try_activate_fallback()
+    _, owner = _live_probe(agent)
+    return bool(owner and claim.record and owner == claim.record.get("probe_owner"))
 
 
 def _fail_agent_probe(agent, reason=None, reset_at=None) -> bool:

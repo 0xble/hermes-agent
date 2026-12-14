@@ -355,3 +355,75 @@ def test_failed_monthly_fallback_probe_spends_route(monkeypatch, independent):
     assert attempts == [h.FALLBACK] and result["failed"]
     record = store.active_cooldown(route)
     assert record and not record.get("probe_owner") and record["reset_at"] == time.time() + DAY
+
+
+def test_transient_arm_upgrades_to_monthly():
+    from tests.agent.test_quota_429_advances_chain import h
+    agent = h._agent("cron", with_fallback=False)
+    errors = iter(["Rate limit exceeded", "You've reached your monthly usage limit for this billing cycle."])
+
+    def request(*args):
+        raise h._ProviderError(429, next(errors))
+
+    _, calls, _ = h._drive(agent, request)
+    assert len(calls) == 2
+    record = store.active_cooldown(store.live_route_from_agent(agent))
+    assert record and record["reset_at"] == NOW + DAY
+
+
+def test_probe_does_not_spend_chain_restarts(monkeypatch):
+    from tests.agent.test_quota_429_advances_chain import _chain_agent, KIMI, MINIMAX, h
+    agent = _chain_agent("cron")
+    route = (KIMI[0], h._FALLBACK_BASE, KIMI[1])
+    store.arm_cooldown(route, reason="rate_limit", reset_at=monthly())
+    monkeypatch.setattr(time, "time", lambda: NOW + DAY + 1)
+
+    def request(current, _now):
+        if current == h.PRIMARY:
+            raise h._billing()
+        if current == KIMI:
+            raise h._ProviderError(500, "server error")
+        return h._ok("healthy")
+
+    result, calls, _ = h._drive(agent, request)
+    assert [r for r, _ in calls] == [h.PRIMARY, KIMI, MINIMAX]
+    assert result["final_response"] == "healthy"
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+def test_competing_hold_before_retry(fallback):
+    from tests.agent.test_quota_429_advances_chain import h
+    agent = h._agent("cron", with_fallback=fallback)
+    route = store.live_route_from_agent(agent)
+
+    def request(current, _now):
+        if current == h.PRIMARY and not store.get_cooldown(route):
+            store.arm_cooldown(route, reason="rate_limit", reset_at=monthly(), request_id="peer")
+            raise h._ProviderError(500, "server error")
+        return h._ok("served")
+
+    result, calls, sleeps = h._drive(agent, request)
+    assert sleeps
+    assert [r for r, _ in calls] == ([h.PRIMARY, h.FALLBACK] if fallback else [h.PRIMARY])
+    assert result["final_response"] == "served" if fallback else result["failure_reason"] == "rate_limit"
+
+
+@pytest.mark.parametrize("auxiliary", [True, False])
+def test_live_probe_ownership_after_binding(monkeypatch, auxiliary):
+    from agent.shared_primary_probe_runtime import claim_primary_probe
+    from tests.agent.test_quota_429_advances_chain import h
+    agent = h._agent("cron")
+    route = store.live_route_from_agent(agent)
+    record = store.arm_cooldown(route, reason="rate_limit", reset_at=monthly())
+    monkeypatch.setattr(time, "time", lambda: NOW + DAY + 1)
+    if auxiliary:
+        monkeypatch.setattr(agent, "_fallback_activated", True, raising=False)
+    else:
+        monkeypatch.setattr(agent, "_shared_primary_cooldown_record", record, raising=False)
+        assert claim_primary_probe(agent, "expired").token
+    assert store.admit_live_route(agent)
+    if auxiliary:
+        assert store.complete_primary_recovery(agent)
+        assert store.read_cooldown(route) is None
+    else:
+        assert store.monthly_probe_failed(agent, FailoverReason.rate_limit)
