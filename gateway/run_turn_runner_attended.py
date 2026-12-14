@@ -4,9 +4,11 @@ from __future__ import annotations
 
 def skip_attended_switch(turn, agent, commit):
     """A pending reset takes precedence over a pin, but never over another route owner."""
-    if attended_switch_exempt(turn._runner, turn._ctx, agent):
-        return True
     signal = getattr(agent, "_attended_model_reset", None)
+    if attended_switch_exempt(turn._runner, turn._ctx.source, turn._ctx.session_key, agent):
+        if signal is not None:
+            signal.clear()
+        return True
     if not commit and signal is not None and signal.is_set() is True and not agent._attended_model_reset_applied:
         apply_wait_reset(turn, agent)
         return True
@@ -40,7 +42,7 @@ def apply_wait_reset(turn, agent):
     agent._attended_model_reset_applied = True
 
 
-def attended_switch_exempt(runner, ctx, agent) -> bool:
+def attended_switch_exempt(runner, source, session_key, agent) -> bool:
     """Return True when the attended route must not rewrite this agent's request.
 
     Each owner below resolves its own route, and attended chat state must never replace it:
@@ -49,8 +51,8 @@ def attended_switch_exempt(runner, ctx, agent) -> bool:
     about to be replaced.
     """
     from gateway.session_policy import policy_for_source
-    if policy_for_source(runner, ctx.source) is not None:
+    if policy_for_source(runner, source) is not None:
         return True
     if getattr(agent, "is_subagent", False) or getattr(agent, "_is_auxiliary", False):
         return True
-    return ctx.session_key in (getattr(runner, "_bulk_reset_pending_sessions", set()) or set())
+    return session_key in (getattr(runner, "_bulk_reset_pending_sessions", set()) or set())

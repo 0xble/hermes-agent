@@ -85,6 +85,7 @@ async def test_queued_reset_cannot_erase_newer_selection(tmp_path, monkeypatch):
     runner.config = GatewayConfig()
     runner._session_state(key)
     adapter = MagicMock()
+    adapter._deferred_commands = {key: [(key, 0, _event("/model")), (key, 1, _event("/model --refresh"))]}
     adapter.defer_command_until_idle.return_value = 1
     runner._delivery_adapter_for = lambda source: adapter
     runner._normalize_source_for_session_key = lambda source: source
@@ -119,6 +120,17 @@ async def test_wait_reset_behind_queued_pick_keeps_order_and_wakes_only_on_accep
     adapter = SimpleNamespace(_deferred_commands={key: queue}, defer_command_until_idle=lambda *_: None)
     runner._delivery_adapter_for = lambda source: adapter
     cmd = resolve_command("model")
+    runner._bulk_reset_pending_sessions = {key}
+    adapter.defer_command_until_idle = MagicMock(return_value=1)
+    await runner._dispatch_busy_slash_command(_event("/model reset"), cmd, key, source)
+    assert not signal.is_set()
+    signal.set()  # Bulk reset took ownership after a previous signal was posted.
+    from gateway.run_turn_runner_attended import skip_attended_switch
+    ctx = SimpleNamespace(session_key=key, source=source)
+    assert skip_attended_switch(SimpleNamespace(_runner=runner, _ctx=ctx), agent, False)
+    assert not signal.is_set()
+    runner._bulk_reset_pending_sessions.clear()
+    adapter.defer_command_until_idle.return_value = None
     reply = await runner._dispatch_busy_slash_command(_event("/model reset"), cmd, key, source)
     assert "full" in reply and not signal.is_set()
 
@@ -180,7 +192,20 @@ def test_busy_reset_retries_original_request_on_default(tmp_path, monkeypatch, p
     def respond(route, now):
         return _ok("answered") if route[1] == "default-model" else cooling(route, now)
 
+    from agent import turn_api_error
+    settle = turn_api_error.settle_unrecovered_error
+    budgets = []
+
+    def prior_compression(agent, **kwargs):
+        kwargs["compression_attempts"] = agent.max_compression_attempts
+        verdict = settle(agent, **kwargs)
+        if agent._attended_model_reset.is_set() and verdict.action == "break":
+            budgets.append(verdict.compression_attempts)
+        return verdict
+
+    monkeypatch.setattr(turn_api_error, "settle_unrecovered_error", prior_compression)
     result, calls, slices, _, _ = _drive(agent, respond, on_wait=lambda: asyncio.run(reset()))
+    assert budgets == [0]
     adapter.defer_command_until_idle.assert_not_called()
     assert len(replies) == 2 and all("reset" in str(reply).lower() for reply in replies)
     runner._persist_session_model_override_locked.assert_awaited_once_with(key, None)

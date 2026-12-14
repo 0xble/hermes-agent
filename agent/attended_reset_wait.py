@@ -279,6 +279,9 @@ def wait_out_short_reset(
                 return {"action": "return", "result": interrupted}
             if _retry.restart_with_redirected_messages:
                 return {"action": "break"}
+            if getattr(agent, "_pending_steer", None):
+                return {"action": "return",
+                        "result": _cancelled_result(agent, messages, conversation_history, api_call_count)}
             if agent._attended_model_reset.is_set() and not agent._attended_model_reset_applied:
                 # Leave the inner retry loop. Only the turn owner may change the route and
                 # reassemble this same logical request through destination preflight.

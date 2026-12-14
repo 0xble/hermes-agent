@@ -104,7 +104,8 @@ def _drive(agent: AIAgent, behaviour, *, steer_during_wait: str | None = None, o
         patch("agent.process_bootstrap.OpenAI", return_value=MagicMock()),
         patch("agent.auxiliary_client.resolve_provider_client", return_value=(fb_client, FALLBACK[1])),
         patch("hermes_cli.model_normalize.normalize_model_for_provider", side_effect=lambda m, p: m),
-        patch("agent.model_metadata.get_model_context_length", return_value=200000),
+        patch("agent.model_metadata.get_model_context_length",
+              side_effect=lambda model, *a, **kw: 32000 if model == "default-model" else 200000),
         patch("agent.shared_primary_cooldown.read_cooldown", return_value=None),
     ):
         result = agent.run_conversation("hello", turn_origin="user")
@@ -156,6 +157,20 @@ def test_budget_spent_across_repeated_waits_fails_as_before():
     assert 0 < sum(slices) <= 1200
     assert result["completed"] is False
     assert "fallback chain was exhausted" in result["final_response"]
+
+
+def test_steer_takes_precedence_over_reset_in_same_slice():
+    agent = _agent()
+
+    def intervene():
+        setattr(agent, "_pending_steer", "new task")
+        getattr(agent, "_attended_model_reset").set()
+
+    with patch.object(wait_mod, "_restart_from_top_of_chain", wraps=wait_mod._restart_from_top_of_chain) as restart:
+        result, _, slices, _, _ = _drive(agent, _every_route_cooling_until(600), on_wait=intervene)
+    restart.assert_not_called()
+    assert len(slices) == 1 and result["interrupted"]
+    assert result["pending_steer"] == "new task"
 
 
 def test_new_message_during_the_wait_cancels_it_and_is_handed_on():

@@ -980,10 +980,19 @@ class GatewayModelCommandsMixin:
         pending = getattr(adapter, "_deferred_commands", {}).get(session_key, ())
         # An earlier queued pick must commit before the reset. Otherwise a direct
         # selection made after enqueue must supersede this command at drain time.
-        behind_pick = any(item.get_command() == "model" and "deferred_reset_epoch" not in item.metadata
-                          for _, _, item in pending)
-        if signal is None or getattr(agent, "_attended_model_reset_applied", False) is True or (
-            getattr(agent, "_attended_waiting", False) is not True and signal.is_set() is not True
+        from gateway.run_turn_runner_attended import attended_switch_exempt
+
+        def queued_pick(item):
+            if item.get_command() != "model":
+                return False
+            pick = parse_model_switch_args(item.get_command_args())
+            return not pick.errors and not pick.is_reset and bool(pick.target or pick.explicit_provider)
+
+        behind_pick = any(queued_pick(item) for _, _, item in pending)
+        if (
+            signal is None or attended_switch_exempt(self, source, session_key, agent)
+            or getattr(agent, "_attended_model_reset_applied", False) is True
+            or (getattr(agent, "_attended_waiting", False) is not True and signal.is_set() is not True)
         ):
             if state and not behind_pick:
                 event.metadata["deferred_reset_epoch"] = self._session_model_override_epoch(session_key)
