@@ -1577,4 +1577,11 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
 - Scope SSH connection reuse to the profile, key path and agent socket. Keep local process
   lookups, recovery checkpoints and shutdown receipts with the spawning profile.
   See `tests/terminal_backends/test_ssh_environment.py` and `tests/tools/test_multiplex_tool_memo_scope.py`.
+- Keep the sudo cache local to the profile and session. Let the secret resolver refuse
+  unscoped access. Feed watches and live terminal output the same masked chunks as the
+  process buffer. See `tests/tools/test_sudo_password_redaction.py`.
+- A repeated tool call ID must not overwrite the file linked by an earlier transcript.
+  Preserve the first spill path, allocate a distinct path on collision and protect remote
+  copies against replacement. See `tests/tools/test_tool_result_storage.py` and
+  [upstream issue 133892](https://github.com/NousResearch/hermes-agent/issues/133892).
 - Retire each correction when the corresponding upstream path passes its guard with the fork enabled.

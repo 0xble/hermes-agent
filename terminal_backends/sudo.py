@@ -18,7 +18,8 @@ from collections.abc import Callable, Iterator
 from contextvars import ContextVar
 
 from agent.redact_secret_sources import MIN_KNOWN_SECRET_CHARS, publish_secret_source_values
-from hermes_constants import get_hermes_home
+from agent import secret_scope
+from hermes_constants import get_hermes_home, hermes_home_key
 from terminal_backends.sudo_askpass import SUDO_ASKPASS_PREFIX, SUDO_ASKPASS_SUFFIX
 from utils import env_var_enabled
 
@@ -28,7 +29,7 @@ logger = logging.getLogger("tools.terminal_tool")
 # Interactive sudo password cache, scoped to the session key when present, else callback
 # identity (ACP / CLI), else the current thread — so one session can never reuse another's
 # cached password in a long-lived process.
-_sudo_password_cache: dict[str, str] = {}
+_sudo_password_cache: dict[tuple[str, str], str] = {}
 _sudo_password_cache_lock = threading.Lock()
 
 # Only populated while invoking a UI callback; preserve the zero-argument callback API.
@@ -58,14 +59,14 @@ def _get_sudo_password_cache_scope() -> str:
 
 def _get_cached_sudo_password() -> str:
     """Return the cached sudo password for the current scope."""
-    scope = _get_sudo_password_cache_scope()
+    scope = (hermes_home_key(), _get_sudo_password_cache_scope())
     with _sudo_password_cache_lock:
         return _sudo_password_cache.get(scope, "")
 
 
 def _set_cached_sudo_password(password: str) -> None:
     """Persist a sudo password for the current scope ("" drops the entry)."""
-    scope = _get_sudo_password_cache_scope()
+    scope = (hermes_home_key(), _get_sudo_password_cache_scope())
     with _sudo_password_cache_lock:
         if password:
             _sudo_password_cache[scope] = password
@@ -164,8 +165,8 @@ def _invalidate_cached_sudo_on_auth_failure(command: str | None, output: str) ->
     """Drop a session-cached sudo password after sudo rejects it. Env-configured
     ``SUDO_PASSWORD`` is left alone — an explicit operator choice, not a cache entry."""
     if (
-        "SUDO_PASSWORD" in os.environ
-        or not _sudo_wrong_password_failure(output)
+        not _sudo_wrong_password_failure(output)
+        or secret_scope.get_secret("SUDO_PASSWORD") is not None
         or _count_real_sudo_invocations(command or "") == 0
         or not _get_cached_sudo_password()
     ):
@@ -520,13 +521,9 @@ def _transform_sudo_command(
     if sudo_count == 0:
         return command, None
 
-    # Scope-aware read: under multiplex the process env may hold another profile's SUDO_PASSWORD;
-    # unscoped callers (UnscopedSecretError) keep the os.environ read.
-    try:
-        from agent.secret_scope import get_secret
-        _configured_password = get_secret("SUDO_PASSWORD")
-    except Exception:
-        _configured_password = os.environ.get("SUDO_PASSWORD")
+    # Single-profile environment fallback belongs to get_secret. An unbound
+    # multiplexed reader must stop before accessing any password or prompt.
+    _configured_password = secret_scope.get_secret("SUDO_PASSWORD")
     has_configured_password = _configured_password is not None
     sudo_password = _configured_password if has_configured_password else _get_cached_sudo_password()
 

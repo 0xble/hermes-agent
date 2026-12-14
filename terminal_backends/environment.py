@@ -720,7 +720,10 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         the raw stream (its masked output could no longer show the line), else split from the output."""
         taken = result.get("control_lines", {})
         if marker in taken:
-            return taken[marker], result.get("output", "")
+            value = taken[marker]
+            if validate_cwd and value and (not value.startswith("/") or "\r" in value or "\n" in value):
+                value = None
+            return value, result.get("output", "")
         return _split_cwd_marker(result.get("output", ""), marker, validate_cwd=validate_cwd)
 
     # --- Hooks ---

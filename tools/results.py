@@ -35,6 +35,7 @@ import math
 import os
 import re
 import shlex
+import secrets
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -412,14 +413,22 @@ def _write_to_spillover(content: str, filename: str, subdir: str = SPILLOVER_SUB
         spill_dir = get_hermes_home() / subdir
         spill_dir.mkdir(parents=True, exist_ok=True)
         path = spill_dir / filename
-        with open(path, "xb" if exclusive else "wb") as fh:  # exclusive: never overwrite another original
+        try:
+            stream = open(path, "xb")
+        except FileExistsError:
+            if exclusive:
+                raise
+            # Tool call IDs can repeat across turns. Keep prior transcript links immutable.
+            path = path.with_name(f"{path.stem}-{secrets.token_hex(8)}{path.suffix}")
+            stream = open(path, "xb")
+        with stream as fh:
             created = True
             fh.write(data)
         persisted_size = os.stat(path).st_size
         # Size first (cheap), then the bytes: the content is already in memory.
         exact = persisted_size == len(data) and path.read_bytes() == data
     except OSError as exc:
-        if exclusive and created:
+        if created:
             try:
                 path.unlink()
             except OSError as cleanup_error:
@@ -906,7 +915,7 @@ def _write_to_sandbox(content: str, remote_path: str, env) -> bool:
     # shared temp root on remote backends. The umask also covers the cat redirect.
     from tools.code_execution_rpc import _private_dirs_cmd
     cmd = (f"{_private_dirs_cmd(storage_dir)} "
-           f"&& cat > {shlex.quote(remote_path)}")
+           f"&& (set -C && cat > {shlex.quote(remote_path)})")
     if env.execute(cmd, timeout=30, stdin_data=content).get("returncode", 1) != 0:
         return False
 
@@ -1006,6 +1015,8 @@ def maybe_persist_tool_result(content: str, tool_name: str, tool_use_id: str, en
         visible = _sandbox_visible_spillover_path(host_path, env) if host_path else None
         if visible is not None:
             return _persisted(visible, f" [host: {host_path}]")
+        if host_path:
+            filename = os.path.basename(host_path)
         remote_path = f"{_resolve_storage_dir(env)}/{filename}"
         try:
             if _write_to_sandbox(persisted_content, remote_path, env):
@@ -1041,7 +1052,7 @@ def _persist_hosted(content: str, tool_use_id: str, env) -> str | None:
     if env is None:
         return ""
     stem = hashlib.sha256(sandbox_key.encode("utf-8")).hexdigest()[:16]
-    remote_path = f"{_resolve_storage_dir(env)}/{stem}-{_safe_result_filename(tool_use_id)}"
+    remote_path = f"{_resolve_storage_dir(env)}/{stem}-{secrets.token_hex(8)}-{_safe_result_filename(tool_use_id)}"
     try:
         return remote_path if _write_to_sandbox(content, remote_path, env) else ""
     except Exception:  # health: allow BLE001 -- a backend's failure falls back to inline truncation, logged with its traceback

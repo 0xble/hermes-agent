@@ -263,12 +263,13 @@ class ProcessSession:
             self._append_locked(text)
         return True
 
-    def _append_locked(self, text: str, *, final: bool = False) -> None:
+    def _append_locked(self, text: str, *, final: bool = False) -> str:
         text = self._scrubber.feed(text) + (self._scrubber.flush() if final else "")  # final: stream ended
         self.output_buffer += text
         self.total_output_chars += len(text)
         if len(self.output_buffer) > self.max_output_chars:
             self.output_buffer = self.output_buffer[-self.max_output_chars:]
+        return text
 
     def mark_exited(self, exit_code, reason: str = "exited", source: str = "") -> bool:
         """Record an exit unless one is already recorded: the first observer's result (a raced kill,
@@ -1071,12 +1072,11 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
             pty.wait, lambda: pty.exitstatus if hasattr(pty, 'exitstatus') else -1)
 
     def _ingest_output(self, session: ProcessSession, text: str, *, unless_exited: bool = False) -> None:
-        """Buffer a freshly-read chunk, then scan watch patterns and stream it live.
-        ``unless_exited`` drops the chunk once the session has exited (atomically with a kill)."""
-        if not unless_exited:
-            session.append_output(text)
-        elif not session.append_output_if_running(text):
-            return
+        """Share the buffer's masked chunk with watches and live output, respecting a concurrent kill."""
+        with session._lock:
+            if unless_exited and session.exited:
+                return
+            text = session._append_locked(text)
         self._check_watch_patterns(session, text)
         self._emit_output(session, text)
 

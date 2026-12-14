@@ -67,6 +67,7 @@ class TestWriteToSandbox:
             # can contain secrets: dir and archive are owner-only.
             assert os.stat(os.path.dirname(remote)).st_mode & 0o777 == 0o700
             assert os.stat(remote).st_mode & 0o777 == 0o600
+            assert not _write_to_sandbox("second", remote, env)
             with open(remote, encoding="utf-8") as fh:
                 assert fh.read() == "hello world"
         # Content travels through stdin, NOT inside the command string —
@@ -394,6 +395,15 @@ class TestSpillover:
     def _isolated_home(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
         yield
+
+    def test_repeated_id_keeps_both_saved_outputs(self):
+        first, second = ("first" * 6000, "second" * 6000)
+        original = maybe_persist_tool_result(first, "terminal", "tc_repeat", threshold=0)
+        repeated = maybe_persist_tool_result(second, "terminal", "tc_repeat", threshold=0)
+        paths = {p.read_text(): p for p in get_spillover_dir().glob("*.txt")}
+        assert len(paths) == 2
+        assert str(paths[first]) in original
+        assert str(paths[second]) in repeated
 
     def test_env_none_persists_to_spillover(self):
         """No active sandbox env (MCP-only / cron session) must persist

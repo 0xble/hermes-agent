@@ -201,6 +201,44 @@ def test_no_fragment_of_a_password_survives_the_background_process_output_cuts(t
         assert not [frag for frag in fragments if frag in seen], (pad, seen[:300])
 
 
+def test_unscoped_multiplex_never_reads_the_launch_password(monkeypatch):
+    from agent import secret_scope
+
+    monkeypatch.setenv("SUDO_PASSWORD", TYPED)
+    token = secret_scope.set_multiplex_context(True)
+    try:
+        with pytest.raises(secret_scope.UnscopedSecretError):
+            tts._transform_sudo_command("sudo true")
+    finally:
+        secret_scope.reset_multiplex_context(token)
+
+
+def test_cached_password_follows_profile_even_on_the_same_thread(tmp_path):
+    with _profile(tmp_path / "first"):
+        tts._set_cached_sudo_password(TYPED)
+    with _profile(tmp_path / "second"):
+        assert not tts._get_cached_sudo_password()
+    with _profile(tmp_path / "first"):
+        assert tts._get_cached_sudo_password() == TYPED
+
+
+def test_live_output_and_watch_use_the_stream_mask_before_cutting():
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+
+    tts._register_piped_sudo_password(TYPED)
+    session = ProcessSession(id="proc_private", command="example", watch_patterns=["READY"])
+    registry = ProcessRegistry()
+    live = []
+    registry.on_output = lambda _, chunk: live.append(chunk)
+    registry._ingest_output(session, "READY " + "x" * 1984 + TYPED[:9])
+    registry._ingest_output(session, TYPED[9:] + " done\n")
+    notification = registry.completion_queue.get_nowait()
+    assert notification["type"] == "watch_match"
+    assert TYPED[:9] not in notification["output"]
+    assert "".join(live) == session.output_buffer
+    assert TYPED not in session.output_buffer
+
+
 def test_background_output_split_anywhere_reads_as_the_whole_text_scrub_after_exit():
     """A value that is the start of a longer one (a password reused with a suffix) is held whole
     until the longer one can no longer complete, and the text held back at exit is kept."""

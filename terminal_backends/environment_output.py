@@ -329,6 +329,13 @@ class _BoundedOutputCollector:
             while at != -1:
                 line_end = text.find("\n", at + len(opener))
                 line = text[at + len(opener):line_end if line_end != -1 else len(text)]
+                # The parser-recovery wrapper streams pwd -P without command substitution.
+                # Its final newline puts the closing marker alone on the next line.
+                if line_end >= 0 and text.startswith(opener, line_end):
+                    close = line_end + len(opener)
+                    if close == len(text) or text[close] == "\n":
+                        line += marker
+                        line_end = close
                 if line.find(marker) == len(line) - len(marker) >= 0:
                     self.control_lines[marker] = line[:-len(marker)] or None  # a directory name may end in a space
                     after = text[line_end + 1:] if line_end != -1 else ""

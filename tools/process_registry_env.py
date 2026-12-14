@@ -98,18 +98,12 @@ class EnvironmentProcessMixin:
                             if session.exited:
                                 return
                             session.output_buffer = ""
+                            session._scrubber.flush()
                     prev_output_bytes = new_size
                 if delta:
-                    # A kill that landed after this fetch already published its output
-                    # snapshot: leave the output as the kill reported it (as the PTY reader does).
-                    with session._lock:
-                        if session.exited:
-                            return
-                        session.output_buffer += delta
-                        if len(session.output_buffer) > session.max_output_chars:
-                            session.output_buffer = session.output_buffer[-session.max_output_chars:]
-                    self._check_watch_patterns(session, delta)
-                    self._emit_output(session, delta)
+                    self._ingest_output(session, delta, unless_exited=True)
+                    if session.exited:
+                        return
 
                 check = env.execute(
                     f"kill -0 \"$(cat {q(pid_path)} 2>/dev/null)\" 2>/dev/null; echo $?", cwd="/", timeout=5)

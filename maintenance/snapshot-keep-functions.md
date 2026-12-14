@@ -23,7 +23,10 @@ PIPESTATUS capture inside the existing eval. Emit `pwd -P` between marker
 delimiters without command substitution, suppress its diagnostics, and reject
 non-absolute or multiline cwd marker bodies without replacing the previous cwd.
 Apply path validation only to cwd: PIPESTATUS keeps its generic numeric body,
-so piped verifier results retain per-segment attribution.
+so piped verifier results retain per-segment attribution. Bounded terminal capture must
+recognize the newline after the streamed path before masking or truncating tool output.
+Exercise both the working directory and pipeline status in
+`tests/tools/test_terminal_marker_extraction.py` and `tests/tools/test_sudo_password_redaction.py`.
 
 Contract tests: `tests/tools/test_terminal_bash_parser_recovery.py`,
   `tests/terminal_backends/test_terminal_pipeline_status.py`, `tests/terminal_backends/test_base_environment.py`,
