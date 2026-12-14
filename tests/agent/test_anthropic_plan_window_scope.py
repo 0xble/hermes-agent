@@ -277,7 +277,11 @@ def test_api_key_aux_chain_moves_past_a_refused_anthropic_client(monkeypatch):
     monkeypatch.setattr(aux, "_is_provider_unhealthy", lambda pid, *, model: False)
     served = MagicMock()
     for anthropic_result, expected in (((served, "claude-haiku"), (served, "claude-haiku")), ((None, None), (None, None))):
-        monkeypatch.setattr(aux, "_try_anthropic", lambda result=anthropic_result: result)
+        def try_anthropic(*, requested_model):
+            assert requested_model == "claude-haiku"
+            return anthropic_result
+
+        monkeypatch.setattr(aux, "_try_anthropic", try_anthropic)
         reached = []
 
         def model_for(pid):

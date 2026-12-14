@@ -2012,7 +2012,7 @@ def _resolve_api_key_provider() -> tuple[Optional[OpenAI], Optional[str]]:
             # Explicit-config gate: Claude Code credentials must not silently become aux fallback.
             if not is_provider_explicitly_configured("anthropic"):
                 continue
-            client, model = _try_anthropic()
+            client, model = _try_anthropic(requested_model=model)
             if client is None:  # a benched or missing token: try the next provider
                 continue
             return _tag_backend(client, "anthropic"), model
@@ -2939,8 +2939,8 @@ def _try_anthropic(explicit_api_key: Optional[str | Callable[[], str]] = None,
     if explicit_api_key or base_url_host_matches(base_url, "azure.com"):
         token = explicit_api_key or anthropic_foundry_key(model_cfg, base_url, requested_model or model)
     else:
-        # Automatic discovery also makes a real request. Apply the selected model's cooldown.
-        target = _normalize_resolved_model(requested_model or model, "anthropic")
+        # Discovery need not use the default model. Callers selecting a model pass it explicitly.
+        target = _normalize_resolved_model(requested_model, "anthropic")
         token = _pool_runtime_api_key(entry) if entry is not None else resolve_anthropic_token(model=target)
     if not token:
         return None, None

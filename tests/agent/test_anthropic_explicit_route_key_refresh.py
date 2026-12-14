@@ -54,11 +54,36 @@ def test_explicit_oauth_token_still_rotates():
     assert agent._anthropic_api_key == _OAUTH
 
 
+def test_explicit_oauth_fallback_follows_its_own_source(monkeypatch):
+    old = _OAUTH + "-route"
+    agent = _agent(key=old, explicit=old)
+    agent._is_anthropic_oauth = True
+    agent._explicit_route_entry = {"provider": "anthropic", "key_env": "ANTHROPIC_FALLBACK_API_KEY"}
+    monkeypatch.setenv("ANTHROPIC_FALLBACK_API_KEY", old)
+    assert _refresh(agent, _OAUTH)[0] is False
+    assert agent._anthropic_api_key == old
+    rotated = old + "-rotated"
+    monkeypatch.setenv("ANTHROPIC_FALLBACK_API_KEY", rotated)
+    assert _refresh(agent, _OAUTH)[0] is True
+    assert agent._anthropic_api_key == agent._explicit_route_api_key == rotated
+    agent._explicit_route_entry = {"provider": "anthropic", "api_key": rotated}
+    assert _refresh(agent, _OAUTH)[0] is False
+    assert agent._anthropic_api_key == rotated
+
+
 def test_reinstall_primary_runtime_clears_explicit_key():
     agent = _agent()
-    with patch("agent.route_binding.reinstall_runtime_snapshot"), \
+    agent._fallback_activated = True
+    agent._explicit_route_entry = {"api_key": _API_KEY}
+    agent.context_compressor = MagicMock()
+    rt = dict(model=agent.model, provider=agent.provider, api_mode=agent.api_mode, base_url=agent._anthropic_base_url,
+              api_key=_OAUTH, anthropic_api_key=_OAUTH, client_kwargs={}, use_prompt_caching=False,
+              compressor_model=agent.model, compressor_context_length=10000, compressor_base_url=agent._anthropic_base_url,
+              compressor_api_key=_OAUTH, compressor_provider=agent.provider)
+    with patch("agent.agent_runtime_helpers._rebuild_primary_client"), \
             patch("agent.agent_runtime_helpers._rebind_primary_credential_pool"):
-        reinstall_primary_runtime(agent, {}, "p", "m", None, None)
+        reinstall_primary_runtime(agent, rt, agent.provider, agent.model, None, None)
+    assert agent._explicit_route_entry is None
     assert agent._explicit_route_api_key is None
     assert agent._fallback_activated is False
 

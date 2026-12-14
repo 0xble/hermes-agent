@@ -996,11 +996,11 @@ class ClientLifecycleMixin:
             return False
         # A key the route was bound with explicitly (fallback entry api_key/key_env) is the operator's choice:
         # re-resolving globally would swap in the ~/.claude OAuth token and silently undo the fallback, so it
-        # follows only its own source. An explicit OAuth token is still the rotating kind, so it keeps refreshing
-        # below. This applies only while that explicit key is the one in use, so any restore path that moves off
-        # it re-enables refresh.
+        # follows only its own source, including OAuth supplied by that entry. Without an entry, a rotating
+        # login still refreshes below. Moving off the explicit key re-enables ordinary refresh.
         explicit_key = getattr(self, "_explicit_route_api_key", None)
-        if explicit_key and explicit_key == self._anthropic_api_key and not self._anthropic_oauth_flag(explicit_key):
+        if (explicit_key and explicit_key == self._anthropic_api_key
+                and (getattr(self, "_explicit_route_entry", None) or not self._anthropic_oauth_flag(explicit_key))):
             return self._refresh_explicit_route_key(explicit_key)
         # Off the official hosts (a /anthropic proxy the resolver accepts, or a URL-bearing alias,
         # #28660) rotate only a credential the endpoint already holds: swapping a custom key for
