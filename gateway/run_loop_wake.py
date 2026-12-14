@@ -49,6 +49,7 @@ class GatewayLoopWakeMixin:
 
     async def _loop_wake_execution_current(
         self, sid: str, tick: tuple, source: Any, *, run_generation: Optional[int] = None,
+        queued_claim: Optional[str] = None,
     ) -> Optional[tuple]:
         """Revalidate an admitted wake after an executor hop: ``(owning sid, stored control fence)``.
 
@@ -74,7 +75,10 @@ class GatewayLoopWakeMixin:
                     if migrated_successor("loop", sid) != current.session_id:
                         return None
                     owner = current.session_id
-            state = LoopManager(owner).state
+            manager = LoopManager(owner)
+            if queued_claim is not None and not manager.bind_queued_tick(tick, queued_claim, run_generation or 0):
+                return None
+            state = manager.state
             if not (
                 state is not None
                 and state.status == "active"
@@ -186,9 +190,24 @@ class GatewayLoopWakeMixin:
             self._current_session_run_generation(self._session_key_for_source(source))
             if hasattr(self, "_current_session_run_generation") else 0
         )
-        current = await self._loop_wake_execution_current(
-            sid, tick, source, run_generation=generation,
-        )
+        if fence is None and metadata.get("loop_queued"):
+            from gateway.run_loop_acceptance import claim_of_identity
+            from gateway.session_ingress import executing_admission
+            from gateway.session_synthetic import is_synthetic
+            claim = claim_of_identity(event.message_id)
+            if not claim or not is_synthetic(event) or not executing_admission.get():
+                return False
+            key = self._session_key_for_source(source)
+            current = await self._loop_wake_execution_current(
+                sid, tick, source, run_generation=generation + 1, queued_claim=claim,
+            )
+            if current is None or not self._is_session_run_current(key, generation):
+                return False
+            generation = self._begin_session_run_generation(key)
+        else:
+            current = await self._loop_wake_execution_current(
+                sid, tick, source, run_generation=generation,
+            )
         if current is None:
             return False
         owner, control = current

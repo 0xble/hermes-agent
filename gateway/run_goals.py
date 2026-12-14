@@ -1549,8 +1549,12 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             return
         platform_name = getattr(source.platform, "value", source.platform)
         adapter = None
+        from gateway.run_loop_acceptance import interval_queue_owner
+        queue_owner = interval_queue_owner(self, sid, session_key, state)
 
         def _turn_owner_reason(include_marker: bool = True) -> Optional[str]:
+            if queue_owner is not None:
+                return None if queue_owner() else "turn owner: changed"
             if self._is_session_running(session_key) or session_key in self._running_agents:
                 return "turn owner: running"
             if post_turn_bookkeeping_pending(self, session_key):
@@ -1666,6 +1670,8 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         mgr, goal_blocks, interval = await self._run_in_executor_with_context(_due_manager)
         if mgr is None:
             return
+        if queue_owner is not None and interval_queue_owner(self, sid, session_key, mgr.state) is None:
+            return
 
         # Preserve the full head start for short cadences without starving longer loops.
         # Live goal turns and continuations still win the turn-owner fences below, at any age.
@@ -1688,7 +1694,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             _log_deferral("full background gate")
             return  # background turn limit reached: the tick stays unclaimed and due
         begin_generation = getattr(self, "_begin_session_run_generation", None)
-        if callable(begin_generation):
+        if queue_owner is None and callable(begin_generation):
             generation = begin_generation(session_key)
         else:
             current_generation = getattr(self, "_current_session_run_generation", None)
@@ -1699,7 +1705,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         try:
             wakeup = await self._run_in_executor_with_context(
                 functools.partial(
-                    mgr.fire_tick, generation,
+                    mgr.fire_tick, generation, queued=queue_owner is not None,
                     can_claim=lambda: not _turn_owner_exists() and is_run_current(session_key, generation),
                 )
             )
@@ -1734,6 +1740,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             # wake marker while the structured identity is carried alongside them.
             "hermes_loop_wakeup": True,
             "gateway_loop_tick": list(tick),
+            **({"loop_queued": True} if queue_owner is not None else {}),
             **loop_wake_metadata(sid, mgr.state, command=is_command),
             # The claim names this tick's turn on the adapter path (an authority's admission identity carries it).
             **({LOOP_TICK_METADATA: claim} if claim else {}),
@@ -1760,6 +1767,8 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                 self, adapter, source, wakeup, "loop-tick", event=event, request_id=claim,
                 heartbeat_session_id=sid if quiet else None,
             ):
+                if queue_owner is not None:
+                    return  # never run a classic turn beside the authority
                 if not self._revived_sender_authorized(source, "loop", sid):
                     # An internal turn bypasses the inbound allowlist. Nothing ran: roll the tick back.
                     self._release_background_turn(reservation)
@@ -1816,6 +1825,9 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                     await self._run_in_executor_with_context(
                         mgr.abandon_tick, tick=tick, owns_turn=_turn_owner_exists,
                     )
+        finally:
+            if queue_owner is not None:
+                self._release_background_turn(reservation)
         # Viewers swap the countdown for "running now" (or re-anchor it after a slash tick settled).
         await self._publish_local_control(source)
 

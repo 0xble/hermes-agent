@@ -345,7 +345,7 @@ class LoopState(_StoredLoopState):
     control_generation: int = 0
     # Admission starts the tick in the same stored-row CAS that claims it. Legacy phases also
     # have unknown outcomes and are skipped on ownerless recovery, never refunded or replayed.
-    claim_phase: str = ""  # started | empty (legacy/unknown)
+    claim_phase: str = ""  # queued | started | empty (legacy/unknown)
     # Gateway session run generation captured by the admission CAS. This is a JSON state field,
     # not a database schema column, so independent processes compare the same durable row.
     run_generation: int = 0
@@ -793,6 +793,19 @@ class LoopManager(LoopRevisionsMixin):
         return bool(claim) and s is not None and s.status == "active" and s.awaiting_response \
             and s.queued_turn == claim
 
+    def bind_queued_tick(self, tick: tuple, claim: str, generation: int) -> bool:
+        """Bind a waiting interval tick once, when its FIFO turn actually starts."""
+        def bind(stored):
+            if (not claim or stored is None or stored.status != "active" or not stored.awaiting_response
+                    or stored.claim_phase != "queued" or stored.queued_turn != claim
+                    or (stored.created_at, stored.ticks_fired) != tick or generation <= 0):
+                return False
+            stored.claim_phase = "started"
+            stored.run_generation = generation
+            return True
+
+        return bool(self._mutate_current(bind, failure=False, tick_lifecycle=True))
+
     def status_line(self) -> str:
         s = self._state
         if s is None or s.status == "cleared":
@@ -985,7 +998,7 @@ class LoopManager(LoopRevisionsMixin):
         )
 
     @snapshot_control
-    def fire_tick(self, run_generation: int = 0, *, can_claim=None) -> Optional[str]:
+    def fire_tick(self, run_generation: int = 0, *, can_claim=None, queued: bool = False) -> Optional[str]:
         """Atomically claim and start a due tick before any wake preparation or effects.
 
         Admission consumes the tick even if delivery or execution is interrupted. The stored
@@ -1004,15 +1017,15 @@ class LoopManager(LoopRevisionsMixin):
             state.last_fired_at = time.time()
             state.awaiting_response = True
             state.queued_turn = uuid.uuid4().hex  # names the turn the gateway admits this tick as
-            state.claim_phase = "started"
-            state.run_generation = int(run_generation)
+            state.claim_phase = "queued" if queued else "started"
+            state.run_generation = 0 if queued else int(run_generation)
             state.fired_version = state.version
             # Provisional schedule from NOW: complete_tick reschedules from turn end, but if the
             # process dies mid-turn this keeps the persisted loop from being 'due' in a tight loop.
             state.next_due_at = state.last_fired_at + (
                 state.current_delay or state.interval_seconds or self_paced_floor_seconds())
 
-        if not self._claim_tick(claim, can_claim=can_claim):
+        if not self._claim_tick(claim, can_claim=can_claim, queued=queued):
             return None
         s = self._state
 
@@ -1022,7 +1035,7 @@ class LoopManager(LoopRevisionsMixin):
         template = WAKEUP_PROMPT_WITH_UNTIL_TEMPLATE if s.until else WAKEUP_PROMPT_TEMPLATE
         return template.format(tick=s.ticks_fired, cadence=cadence, prompt=s.prompt, until=s.until)
 
-    def _claim_tick(self, claim, *, can_claim=None) -> bool:
+    def _claim_tick(self, claim, *, can_claim=None, queued=False) -> bool:
         """Claim the due tick on the stored loop inside one write transaction.
 
         A scheduler loads its manager before awaiting the executor that fires the tick, so a pause,
@@ -1032,10 +1045,15 @@ class LoopManager(LoopRevisionsMixin):
         one loaded rejects the claim and refreshes the cache, never writing the stale fence back. A
         revise in between fires the stored (revised) definition; otherwise the caller's copy fires."""
         s = self._state
+        # A revision can turn a prompt into a slash command while the scheduler waits.
+        def eligible(row):
+            return (not queued or (row.mode == "interval" and not row.prompt.lstrip().startswith("/"))) and (
+                can_claim is None or can_claim())
+
         # An unbound manager is intentionally ephemeral: there is no stored row to fence against.
         db = _get_session_db() if self._cursor is None and self.session_id else None
         if db is None and self._cursor is None:
-            if can_claim is not None and not can_claim():
+            if not eligible(s):
                 return False
             claim(s)
             save_loop(self.session_id, s, tick_lifecycle=True)
@@ -1045,7 +1063,7 @@ class LoopManager(LoopRevisionsMixin):
         def apply(stored: Optional[LoopState]) -> bool:
             if (
                 stored is None or stored.status != "active" or stored.awaiting_response
-                or (can_claim is not None and not can_claim())
+                or not eligible(stored)
                 or stored.created_at != s.created_at or stored.ticks_fired != s.ticks_fired
                 or stored.control_generation != s.control_generation
             ):
@@ -1156,7 +1174,7 @@ class LoopManager(LoopRevisionsMixin):
                     return False
         fired = s.ticks_fired
         phase = s.claim_phase
-        if phase not in {"claimed", "started", ""}:
+        if phase not in {"claimed", "queued", "started", ""}:
             return False
 
         def settle(state: LoopState) -> None:
@@ -1621,8 +1639,8 @@ __all__ = [
     "dispatch_loop_command",
     "format_interval",
     "goal_blocks_loop_tick",
-    "is_quiet_wakeup_prompt",
     "heartbeat_control_output",
+    "is_quiet_wakeup_prompt",
     "list_active_loops",
     "load_loop",
     "loop_control_generation",

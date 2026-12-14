@@ -17,6 +17,21 @@ logger = logging.getLogger("gateway.run")
 LOOP_TICK_METADATA = "loop_tick_id"
 
 
+def interval_queue_owner(runner, sid, key, state):
+    """Only an executing authority can serialize a due prompt behind its current turn."""
+    from gateway.session_authorities import active_authority
+
+    if state.awaiting_response or getattr(state, "mode", None) != "interval" or state.prompt.lstrip().startswith("/"):
+        return None
+    authority = active_authority(runner)
+    live = getattr(authority, "sessions", {}).get(sid)
+    if live is None or live.route != key or sid not in authority.executing:
+        return None
+    generation = authority.executing[sid]
+    return lambda: (authority.sessions.get(sid) is live and live.route == key
+                    and authority.executing.get(sid) == generation)
+
+
 def loop_tick_id(event: Any) -> Optional[str]:
     """The loop-tick claim token *event* runs as, or None for any other turn."""
     if event is None:

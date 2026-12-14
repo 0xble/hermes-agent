@@ -112,6 +112,39 @@ def test_the_tick_claim_and_its_turn_are_one_write(home):
     assert stored.awaiting_response and stored.queued_turn and stored.queued_turn == mgr.state.queued_turn
 
 
+def test_only_a_queued_claim_can_bind_once_when_it_reaches_the_front(home):
+    from hermes_cli.loops import LoopManager, dispatch_loop_command
+
+    mgr = LoopManager("pending")
+    dispatch_loop_command(mgr, "1m check CI")
+    assert mgr.fire_tick(queued=True)
+    tick = mgr.state.created_at, mgr.state.ticks_fired
+    claim = mgr.state.queued_turn
+    assert not mgr.bind_queued_tick(tick, "wrong", 2)
+    assert not mgr.bind_queued_tick((tick[0], tick[1] + 1), claim, 2)
+    assert mgr.bind_queued_tick(tick, claim, 3)
+    assert not mgr.bind_queued_tick(tick, claim, 4)
+    assert LoopManager("pending").state.run_generation == 3
+
+    # A direct owner can legitimately have generation zero. It is already bound.
+    direct = LoopManager("direct")
+    dispatch_loop_command(direct, "1m check CI")
+    assert direct.fire_tick(0)
+    assert not direct.bind_queued_tick(
+        (direct.state.created_at, direct.state.ticks_fired), direct.state.queued_turn, 1)
+    assert LoopManager("direct").state.run_generation == 0
+
+
+def test_a_command_never_queues_behind_an_authority_turn(home):
+    from hermes_cli.loops import LoopManager, dispatch_loop_command
+
+    mgr = LoopManager("command")
+    dispatch_loop_command(mgr, "1m /status")
+    assert mgr.fire_tick(queued=True) is None
+    saved = LoopManager("command").state
+    assert not saved.awaiting_response and saved.ticks_fired == 0
+
+
 def test_a_stale_manager_never_restores_a_replaced_loop(home):
     """P1-b: the tick lifecycle writes are compare-and-set against the row the manager read."""
     from hermes_cli.loops import LoopManager, dispatch_loop_command
@@ -154,7 +187,8 @@ def test_a_stopped_or_replaced_loop_drops_its_unstarted_tick_turn(home):
     assert asyncio.run(loop_tick_is_current(runner, SimpleNamespace(message_id="human-1", metadata={}), "sid-x"))
 
 
-def test_worker_compression_keeps_the_tick_claim(home):
+@pytest.mark.parametrize("queued", [False, True])
+def test_worker_compression_keeps_the_tick_claim(home, queued):
     """P1-c: the compression migration's codec round-trips the claim (and the heartbeat form's quiet flag)."""
     from hermes_cli.loops import LoopManager, dispatch_loop_command
     from persistence.sqlite.workers._compression import _migrate_worker_automation
@@ -162,7 +196,7 @@ def test_worker_compression_keeps_the_tick_claim(home):
     dispatch_loop_command(LoopManager("parent-1"), "1m check CI --later --forever")
     mgr = LoopManager("parent-1")
     mgr.state.next_due_at = 0
-    assert mgr.fire_tick()
+    assert mgr.fire_tick(7, queued=queued)
     token = mgr.state.queued_turn
     holder = goals._get_session_db()._store.holder()
     with holder._lock:
@@ -170,4 +204,7 @@ def test_worker_compression_keeps_the_tick_claim(home):
         holder._conn.commit()
     child = LoopManager("child-1").state
     assert child.awaiting_response and child.queued_turn == token and child.quiet
+    assert child.claim_phase == ("queued" if queued else "started")
+    assert child.run_generation == (0 if queued else 7)
+    assert child.tick_id == mgr.state.tick_id and child.control_generation == mgr.state.control_generation
     assert LoopManager("child-1").owns_tick(token)

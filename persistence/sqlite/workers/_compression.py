@@ -447,9 +447,12 @@ def _migrate_worker_automation(holder, conn, parent, child):
         prior = conn.execute('SELECT value FROM state_meta WHERE key=?', (new_key,)).fetchone()
         if prior is not None and (family != 'heartbeat' or state_type.from_json(prior[0]).status != 'cleared'):
             continue
-        holder.set_meta(new_key, state.to_json(), cursor=conn)
-        state.status = 'cleared'
-        holder.set_meta(old_key, state.to_json(), cursor=conn)
+        # The shared codecs only know the common fields. Keep the producer's exact
+        # state, including the loop claim phase and execution fences, on transfer.
+        holder.set_meta(new_key, row[0], cursor=conn)
+        retired = json.loads(row[0])
+        retired['status'] = 'cleared'
+        holder.set_meta(old_key, json.dumps(retired, ensure_ascii=False), cursor=conn)
 
 
 def worker_publish(holder, conn, sid, payload):
