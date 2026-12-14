@@ -341,3 +341,35 @@ async def test_work_count_survives_a_session_published_while_counting():
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_work_units_survive_a_session_published_while_listing():
+    """The status listing walks the same live session map as the count (#8065)."""
+    from gateway.session_runtime_workers import uncounted_runtime_work_units
+
+    release = asyncio.Event()
+    task = asyncio.create_task(release.wait())
+    sessions = {}
+
+    class Publishing:
+        route = 'delivering-route'
+        task = None
+
+        @property
+        def event_stream(self):
+            sessions.setdefault('published', SimpleNamespace(
+                task=task, route='new-route',
+                event_stream=SimpleNamespace(execution={'execution_generation': 1})))
+            return SimpleNamespace(execution={'execution_generation': 1})
+
+    Publishing.task = task
+    sessions['delivering'] = Publishing()
+    authority = SimpleNamespace(sessions=sessions, _managed_workers={})
+    runner = SimpleNamespace(session_authority=authority, _running_agents={})
+    try:
+        assert [u['session'] for u in uncounted_runtime_work_units(runner)] == ['delivering']
+        assert {u['session'] for u in uncounted_runtime_work_units(runner)} == {'delivering', 'published'}
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
