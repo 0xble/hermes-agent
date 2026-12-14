@@ -1493,14 +1493,21 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
   proposes binding the launch profile instead. Retire when upstream binds the route owner even
   when default did not launch the host.
 
-## Failed Delegation Fallback
+## Owner-Screened Background Failures
 
-- Fork patch identity: `delegation-failure-fallback`.
-- `replace_completion_silence` still swaps a blocker in when a parent answers a failed completion with a
-  silence marker, so a failure is never hidden. The blocker names the failed child's goal (first words) and a
-  cause class read from the child's typed `failure_reason` / `status`, never from `error` or `summary` prose.
-- A delegation the durable retry plan will rerun (`retry_scheduled`, stamped by `_attach_retry_note` from
-  `retry_will_run`) posts no fallback. The completion text still reaches the owning session.
-- Repeats collapse per topic and cause: one visible fallback per 6 hours, and the next one after the window
-  carries the count merged since. The throttle is in memory, so a gateway restart can post once more.
-- Guard: `tests/gateway/test_delegation_failure_fallback.py`.
+- Fork patch identities: `delegation-failure-fallback`, `owner-screened-background-failures`.
+- A failed background process or delegation wakes its owning session with the failure and a screening note
+  (`OWNER_SCREEN_NOTE` in `gateway/run_notifications_completion.py`). The owner recovers within its authority
+  and replies to the user only for a changed awaited outcome, an uncontained material risk, or a decision or
+  action the user must take. Its reply is delivered as written and its silence marker stands.
+- The gateway does not write a reply for the owner. An earlier fork patch substituted a canned blocker for
+  the owner's `NO_REPLY` on every failed completion. On 2026-12-12 that posted "I couldn't finish the
+  follow-up because the background process exited with code 1." for a stale exit from an attempt the owner
+  had already retried successfully, twice. Delegation retry state reaches the owner through `retry_note`.
+- Visibility is kept by the owner's turn, not a text filter: a failure of the owner's own turn is retried once
+  (`_retry_failed_synthetic_event`) and never shown as failed-turn copy, and a human message answered with
+  silence still gets the visible fallback.
+- Admission still accepts `background_completion_blocker(_key)` and drops it, so completions spooled by an
+  older release replay instead of being refused.
+- Contract tests: `tests/gateway/test_owner_screened_background_failures.py`,
+  `tests/gateway/test_headless_completion_io.py::test_completion_spooled_with_a_legacy_forced_blocker_replays_without_it`.

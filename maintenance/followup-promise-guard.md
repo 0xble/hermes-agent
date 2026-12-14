@@ -48,10 +48,10 @@ delivers content now.
 `tests/agent/test_promise_stop.py` uses the verbatim 2026-12-03 reply. It fails
 on the base and passes with the gate.
 
-On a failed background completion routed into a messaging thread, the gateway
-substitutes a short blocker for an empty reply or silence marker. A real result
-is delivered as written, and successful completions may still be silent. This
-covers the silent failure in [upstream #161272](https://github.com/NousResearch/hermes-agent/issues/161272).
+A failed background completion routed into a messaging thread goes to its
+owning session to screen (see [Owner-Screened Background Failures](release-defects.md#owner-screened-background-failures)).
+The gateway no longer substitutes a blocker for the owner's silence marker: that
+forced stale, already-retried failures onto the user.
 
 `tests/tools/test_delegate_dispatch_note.py`
 covers the dispatch note.
