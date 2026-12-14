@@ -18,7 +18,53 @@ a temporarily dead pool entry must never hard-fail when a valid standalone
 credential exists.
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import pytest
+
+
+@pytest.mark.parametrize("configured", [False, True])
+@pytest.mark.parametrize("selection", ["matching", "wrong", "empty", "standalone"])
+def test_auxiliary_pool_respects_the_selected_endpoint(monkeypatch, configured, selection):
+    from agent import auxiliary_client as aux
+
+    proxy = "http://127.0.0.1:8787"
+    direct = SimpleNamespace(base_url="https://api.anthropic.com", access_token="direct")
+    local = SimpleNamespace(base_url=proxy, access_token="local")
+    pool = MagicMock()
+    pool.entries.return_value = [direct, local] if selection == "matching" else [direct]
+    pool.token_account_reset.return_value = None
+    pool.select.return_value = {"matching": local, "wrong": direct}.get(selection)
+    monkeypatch.setattr(aux, "load_pool", lambda provider: pool)
+    cfg = {"model": {"provider": "anthropic", "base_url": proxy}} if configured else {}
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: cfg)
+    legacy = "standalone" if selection == "standalone" else "direct"
+    with (
+        patch("agent.anthropic_credentials.resolve_anthropic_token", return_value=legacy),
+        patch("agent.anthropic_adapter.build_anthropic_client") as build,
+    ):
+        result = aux._try_anthropic(explicit_base_url=None if configured else proxy)
+    if selection in ("wrong", "empty"):
+        assert result == (None, None)
+        build.assert_not_called()
+    else:
+        assert result[0] is not None
+        assert build.call_args.args == ("local" if selection == "matching" else legacy, proxy)
+    assert pool.select.call_args.kwargs["endpoint_url"] == proxy
+
+
+def test_unpinned_auxiliary_route_follows_the_selected_row():
+    from agent import auxiliary_client as aux
+
+    row = SimpleNamespace(base_url="http://127.0.0.1:8787", access_token="local")
+    with (
+        patch("hermes_cli.config.load_config_readonly", return_value={}),
+        patch.object(aux, "_select_pool_entry", return_value=(True, row)),
+        patch("agent.anthropic_adapter.build_anthropic_client") as build,
+    ):
+        aux._try_anthropic()
+    assert build.call_args.args == ("local", row.base_url)
 
 
 class TestAnthropicPoolExhaustedFallsBackToEnv:

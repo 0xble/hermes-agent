@@ -906,13 +906,17 @@ def _load_pool_with_credentials(provider: str, note: str = "") -> Optional[Any]:
     return pool if pool and pool.has_credentials() else None
 
 
-def _select_pool_entry(provider: str, model: Optional[str] = None) -> tuple[bool, Optional[Any]]:
+def _select_pool_entry(provider: str, model: Optional[str] = None, *,
+                       endpoint_url: Optional[str] = None) -> tuple[bool, Optional[Any]]:
     """Return (pool_exists_for_provider, selected_entry)."""
     pool = _load_pool_with_credentials(provider)
     if pool is None:
         return False, None
     try:
-        return True, pool.select(model=_normalize_resolved_model(model, provider)) if model else pool.select()
+        options = {"model": _normalize_resolved_model(model, provider)} if model else {}
+        if endpoint_url:
+            options["endpoint_url"] = endpoint_url
+        return True, pool.select(**options)
     except Exception as exc:
         logger.debug("Auxiliary client: could not select pool entry for %s: %s", provider, exc)
         return True, None
@@ -2896,20 +2900,35 @@ def _try_azure_foundry(
     return client, final_model
 
 
+def _anthropic_aux_fallback(base_url: str, model: Optional[str]) -> Optional[str]:
+    """Allow an independent fallback, but keep a rediscovered pool token within its route and quota."""
+    from agent.anthropic_credentials import resolve_anthropic_token
+
+    token = resolve_anthropic_token(model=model)
+    if not token:
+        return None
+    pool = _load_pool_with_credentials("anthropic")
+    if pool is not None:
+        # The model-less resolver is also used for diagnostics, which can see spent accounts.
+        if not model and pool.token_account_reset(token) is not None:
+            return None
+        rows = [row for row in pool.entries() if _pool_runtime_api_key(row) == token]
+        if rows and not any(credential_pool_entry_serves_endpoint(row, base_url) for row in rows):
+            return None
+    return token
+
+
 def _try_anthropic(explicit_api_key: Optional[str | Callable[[], str]] = None,
                    explicit_base_url: Optional[str] = None,
                    requested_model: Optional[str] = None) -> tuple[Optional[Any], Optional[str]]:
     try:
         from agent.anthropic_adapter import build_anthropic_client
-        from agent.anthropic_credentials import resolve_anthropic_token
     except ImportError:
         return None, None
     model = _get_aux_model_for_provider("anthropic") or "claude-haiku-4-5-20251001"
-    # A model-scoped cooldown spares the key's other models.
-    pool_present, entry = _select_pool_entry("anthropic", requested_model or model)  # (False, None) when absent
     # Honor config.yaml model.base_url only when provider is anthropic AND the URL is an aux Anthropic
     # target (compatible host or loopback proxy root); a foreign host (Codex, OpenRouter) would 401 every aux call.
-    base_url = _pool_runtime_base_url(entry, _ANTHROPIC_DEFAULT_BASE_URL) if pool_present else _ANTHROPIC_DEFAULT_BASE_URL
+    base_url = ""
     model_cfg: Any = {}
     with contextlib.suppress(Exception):
         from hermes_cli.config import load_config_readonly
@@ -2935,13 +2954,19 @@ def _try_anthropic(explicit_api_key: Optional[str | Callable[[], str]] = None,
             )
             return None, None
         base_url = override_url
+    entry = None
+    if not explicit_api_key and not base_url_host_matches(base_url, "azure.com"):
+        _, entry = _select_pool_entry("anthropic", requested_model or model, endpoint_url=base_url or None)
+        if entry is not None and not credential_pool_entry_serves_endpoint(entry, base_url):
+            return None, None
+    base_url = base_url or _pool_runtime_base_url(entry, _ANTHROPIC_DEFAULT_BASE_URL)
     from hermes_cli.runtime_provider import anthropic_foundry_key  # Foundry: never the OAuth token (#154242)
     if explicit_api_key or base_url_host_matches(base_url, "azure.com"):
         token = explicit_api_key or anthropic_foundry_key(model_cfg, base_url, requested_model or model)
     else:
         # Discovery need not use the default model. Callers selecting a model pass it explicitly.
         target = _normalize_resolved_model(requested_model, "anthropic")
-        token = _pool_runtime_api_key(entry) if entry is not None else resolve_anthropic_token(model=target)
+        token = _pool_runtime_api_key(entry) if entry is not None else _anthropic_aux_fallback(base_url, target)
     if not token:
         return None, None
     from agent.anthropic_credentials import _is_oauth_token

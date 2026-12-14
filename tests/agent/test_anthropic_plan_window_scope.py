@@ -268,6 +268,17 @@ def test_auxiliary_client_without_a_requested_model_is_not_gated_on_the_default_
     assert aux._try_anthropic()[0] is not None
 
 
+def test_auxiliary_discovery_skips_a_spent_account_without_changing_diagnostics(tmp_path, monkeypatch):
+    from agent.anthropic_credentials import resolve_anthropic_token
+    from agent.auxiliary_client import _try_anthropic
+
+    _isolated_home(tmp_path, monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", SPENT)
+    _bench(SPENT, "seven_day", 63, model=FABLE)
+    assert resolve_anthropic_token() == SPENT
+    assert _try_anthropic() == (None, None)
+
+
 def test_api_key_aux_chain_moves_past_a_refused_anthropic_client(monkeypatch):
     import agent.auxiliary_client as aux
 
