@@ -59,12 +59,13 @@ def test_run_one_job_agent_declared_failure_uses_failure_bookkeeping(monkeypatch
     assert calls[-1] == ("mark", "declared-failure", False)
 
 
-@pytest.mark.parametrize("evidence", [
-    "The export subagent timed out after 30 minutes waiting on the database.",
-    "Yesterday's export logged [blocked_config] before the worker stopped.",
-    "Yesterday's export logged [blocked_config:silent] before the worker stopped.",
+@pytest.mark.parametrize(("evidence", "incident_type"), [
+    ("The export subagent timed out after 30 minutes waiting on the database.", "timeout"),
+    ("Yesterday's export logged [blocked_config] before the worker stopped.", "config"),
+    ("Yesterday's export logged [blocked_config:silent] before the worker stopped.", "config"),
+    ("The child could not finish the export.", "agent"),
 ])
-def test_run_one_job_agent_declared_failure_is_delivered_verbatim(monkeypatch, evidence):
+def test_run_one_job_agent_declared_failure_is_delivered_verbatim(monkeypatch, evidence, incident_type):
     """The agent's own evidence reaches the operator as written, not re-diagnosed by the
     provider-error heuristics (a child that "timed out" is not a model-service timeout)."""
     from cron.incidents import list_incidents
@@ -82,7 +83,8 @@ def test_run_one_job_agent_declared_failure_is_delivered_verbatim(monkeypatch, e
     assert evidence.rstrip(".") in delivered[0]
     assert "model service" not in delivered[0]
     (incident,) = list_incidents()
-    assert (incident["failure_type"], incident["error"]) == ("agent", evidence)
+    # Internal classification must not rewrite the evidence delivered to the operator.
+    assert (incident["failure_type"], incident["error"]) == (incident_type, evidence)
 
 
 def test_run_one_job_marker_mentioned_in_report_stays_successful(monkeypatch):
@@ -97,20 +99,24 @@ def test_run_one_job_marker_mentioned_in_report_stays_successful(monkeypatch):
     assert calls[-1] == ("mark", "quoted-marker", True)
 
 
-@pytest.mark.parametrize("failure_types", [("agent", "auth"), ("auth", "agent")], ids=["agent-first", "runtime-first"])
-def test_incident_type_follows_the_source_of_the_failure(monkeypatch, failure_types):
+@pytest.mark.parametrize("sources", [("agent", "runtime"), ("runtime", "agent")], ids=["agent-first", "runtime-first"])
+@pytest.mark.parametrize(("evidence", "agent_type", "runtime_type"), [
+    ("HTTP 401 Unauthorized", "auth", "auth"),
+    ("The export could not finish.", "agent", "unknown"),
+])
+def test_incident_type_follows_the_source_of_the_failure(monkeypatch, sources, evidence, agent_type, runtime_type):
     from cron.incidents import list_incidents
 
     # Identical evidence on the same job refreshes the same incident.
-    evidence = "HTTP 401 Unauthorized"
-    for expected_type in failure_types:
-        if expected_type == "agent":
+    for source in sources:
+        if source == "agent":
             _patch_pipeline(monkeypatch, final=f"[CRON_FAILURE]\n{evidence}")
         else:
             _patch_pipeline(monkeypatch, success=False, final="", error=evidence)
 
         s.run_one_job({"id": "incident-source", "name": "daily report", "deliver": "local"})
         (incident,) = list_incidents()
+        expected_type = agent_type if source == "agent" else runtime_type
         assert (incident["failure_type"], incident["error"]) == (expected_type, evidence)
 
 

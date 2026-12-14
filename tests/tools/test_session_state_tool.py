@@ -63,7 +63,7 @@ def _seed_delivery(
 
 
 def test_session_state_is_telegram_bundle_only():
-    from toolsets import TOOLSETS, resolve_toolset
+    from tools.toolsets import TOOLSETS, resolve_toolset
 
     assert "session_state" in TOOLSETS["session_state"]["tools"]
     assert "session_state" in resolve_toolset("hermes-telegram")

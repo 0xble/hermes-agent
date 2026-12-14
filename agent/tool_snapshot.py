@@ -224,7 +224,7 @@ def refresh_agent_delegation_tool(agent) -> bool:
     try:
         from model_tools import get_tool_definitions
         from model_tools import _clear_tool_defs_cache
-        from toolsets import agent_tool_surface
+        from tools.toolsets import agent_tool_surface
         from agent.subagents.config import gateway_delegation_inline_scope
 
         _clear_tool_defs_cache()

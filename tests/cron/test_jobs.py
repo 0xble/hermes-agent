@@ -339,7 +339,7 @@ class TestComputeNextRun:
 # =========================================================================
 
 
-def test_removed_job_journal_prunes_entries_older_than_seven_days(tmp_cron_dir, monkeypatch):
+def test_removed_job_journal_prunes_entries_older_than_seven_days(hermes_home, monkeypatch):
     import json
     from cron import jobs
 
@@ -355,7 +355,7 @@ def test_removed_job_journal_prunes_entries_older_than_seven_days(tmp_cron_dir, 
     assert {record["id"] for record in records} == {"new"}
 
 
-def test_removed_job_journal_append_recovers_from_non_utf8_contents(tmp_cron_dir):
+def test_removed_job_journal_append_recovers_from_non_utf8_contents(hermes_home):
     from cron import jobs
 
     jobs.ensure_dirs()
@@ -367,7 +367,7 @@ def test_removed_job_journal_append_recovers_from_non_utf8_contents(tmp_cron_dir
     assert jobs.get_removed_job_ids() == {"deleted"}
 
 
-def test_removed_job_journal_salvages_valid_records_around_corruption(tmp_cron_dir):
+def test_removed_job_journal_salvages_valid_records_around_corruption(hermes_home):
     import json
     from cron import jobs
 
@@ -384,7 +384,7 @@ def test_removed_job_journal_salvages_valid_records_around_corruption(tmp_cron_d
     assert jobs.get_removed_job_ids() == {"already-deleted", "deleted"}
 
 
-def test_removed_job_journal_permission_error_does_not_rewrite(tmp_cron_dir, monkeypatch):
+def test_removed_job_journal_permission_error_does_not_rewrite(hermes_home, monkeypatch):
     from cron import jobs
 
     jobs.ensure_dirs()
@@ -406,7 +406,7 @@ def test_removed_job_journal_permission_error_does_not_rewrite(tmp_cron_dir, mon
     assert removed_file.read_text(encoding="utf-8") == original.decode()
 
 
-def test_removed_job_journal_missing_is_quiet(tmp_cron_dir, caplog):
+def test_removed_job_journal_missing_is_quiet(hermes_home, caplog):
     from cron import jobs
 
     caplog.set_level(logging.WARNING, logger="cron.jobs")
@@ -606,7 +606,7 @@ class TestUpdateJob:
 
 
 class TestPauseResumeJob:
-    def test_pause_preserves_explicit_reason(self, tmp_cron_dir):
+    def test_pause_preserves_explicit_reason(self, hermes_home):
         job = create_job(prompt="Pause me", schedule="every 1h")
         paused = pause_job(job["id"], reason="user paused")
         assert paused is not None
@@ -614,6 +614,7 @@ class TestPauseResumeJob:
         assert paused["state"] == "paused"
         assert paused["paused_reason"] == "user paused"
         assert paused.get("paused_at")
+        assert get_job(job["id"])["paused_reason"] == "user paused"
 
     def test_pause_sets_state(self, hermes_home):
         job = create_job(prompt="Pause me", schedule="every 1h")
@@ -624,7 +625,7 @@ class TestPauseResumeJob:
         assert paused["paused_reason"] == "user paused"
         assert paused.get("paused_at")
 
-    def test_pause_uses_stable_fallback_for_missing_or_blank_reason(self, tmp_cron_dir):
+    def test_pause_uses_stable_fallback_for_missing_or_blank_reason(self, hermes_home):
         for reason in (None, "", "   "):
             job = create_job(prompt="Pause me", schedule="every 1h")
             paused = pause_job(job["id"], reason=reason)
@@ -632,7 +633,7 @@ class TestPauseResumeJob:
             assert paused["paused_reason"] == "Paused by operator."
             assert get_job(job["id"])["paused_reason"] == "Paused by operator."
 
-    def test_paused_creation_keeps_its_documented_fallback(self, tmp_cron_dir):
+    def test_paused_creation_keeps_its_documented_fallback(self, hermes_home):
         job = create_job(prompt="Start paused", schedule="every 1h", paused=True, paused_reason="  ")
         assert job["paused_reason"] == "Created paused; awaiting operator approval."
         stored = get_job(job["id"])

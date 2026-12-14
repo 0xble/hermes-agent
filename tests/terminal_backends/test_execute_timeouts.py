@@ -8,7 +8,7 @@ import pytest
 
 from terminal_backends.environment import BaseEnvironment
 from terminal_backends.environment_output import _ThreadedProcessHandle
-from tools.file_operations import ShellFileOperations
+from tools.builtin.files.operations import ShellFileOperations
 
 
 class _IntegerTimeoutEnvironment(BaseEnvironment):
