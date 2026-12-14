@@ -611,12 +611,9 @@ class GatewayTurnExecutionMixin:
         if self._draining and (pending_event or pending) and not handover_runs_followups(self) and getattr(pending_event, "_admitted_before_drain", False) is not True:
             # The adapter slot was already dequeued; spool it so startup recovery can replay it.
             from gateway.shutdown_flush import flush_pending_to_file
-            # Media-only events can have no text even after transcription; persist the resolved
-            # user-turn placeholder instead of writing an unrecoverable empty-text event.  A
-            # runner-level interrupt can be only a string, so bind it back to this turn's source
-            # before spooling; otherwise _serialise_value has no author or transport identity to
-            # preserve and restart recovery must decline it as an unsafe shared-chat input.
-            spool_value = pending_event if pending_event and pending_event.text else pending
+            # The spool can replay media without a caption. A transcript alone loses both
+            # the recording and its sender, who need not be the interrupted turn's author.
+            spool_value = pending_event if pending_event and (pending_event.text or pending_event.media_urls) else pending
             # Only a non-shared session (DM or per-user key) has a single participant who must
             # be the author. In a shared session another participant may have sent the leftover,
             # so leave it unauthored: recovery then declines it visibly instead of running it as

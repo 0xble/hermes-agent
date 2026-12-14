@@ -84,6 +84,7 @@ class SessionAuthorityDrainMixin:
         with events.lock:
             live.pending_ticket += 1
             ticket = live.pending_ticket
+        published = None
         for _ in range(READ_THEN_LOCK_READS):
             fence = events.durable_watermark()
             handle = self._handle(ref)
@@ -105,11 +106,15 @@ class SessionAuthorityDrainMixin:
                     'execution_generation': handle.execution_generation,
                     'revision': handle.revision,
                 }, event_type='session.info')
+                published = pending
                 break
         else:
             self._schedule_pending_retry(live, ref)
         from gateway.session_bot_mailbox import wake_bot_receipts
         wake_bot_receipts(self, ref.session_id)
+        # Only a published snapshot can confirm the admission is still queued.
+        # If another ticket or a durable event overtook the read, recheck ownership.
+        return published
 
     def _schedule_pending_retry(self, live, ref, *, include_local_info=False):
         """All reads of ``_publish_pending`` or ``publish_local_session_info`` were overtaken by durable

@@ -127,10 +127,11 @@ async def test_concurrent_pending_publishes_never_paint_an_older_read_over_a_new
     older = threading.Thread(target=authority._publish_pending, args=(ref,))
     older.start()
     assert await asyncio.to_thread(slow_started.wait, 5)
-    await asyncio.to_thread(authority._publish_pending, ref)
+    published = await asyncio.to_thread(authority._publish_pending, ref)
     release.set()
     await asyncio.to_thread(older.join, 5)
     assert frames == ['new']
+    assert published == []  # a confirmed empty queue differs from an unconfirmed snapshot
 
 
 @pytest.mark.asyncio
@@ -162,7 +163,7 @@ async def test_publish_pending_never_emits_an_overtaken_stale_snapshot(tmp_path,
         return h
 
     monkeypatch.setattr(authority, '_handle', overtake_while_busy)
-    authority._publish_pending(ref)
+    assert authority._publish_pending(ref) is None
     assert info_frames == []  # never emits a known-stale snapshot
     overtaking = False
     await asyncio.wait_for(published.wait(), 2.0)

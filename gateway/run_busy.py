@@ -726,7 +726,9 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
                         for candidate in (existing, event))
             and not existing.reply_context_conflicts(event)  # one merged event keeps one reply
             and MessageType.PHOTO in merge_types
+            and not self._overflow_queue(session_key)
             and merge_types <= {MessageType.TEXT, MessageType.PHOTO}
+            and not any(self._pending_event_audio_paths(item) for item in (existing, event))
         ):
             merge_pending_message_event(
                 adapter._pending_messages, session_key, event,
@@ -779,21 +781,6 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
             existing._gateway_accepted = True
         self._prefetch_queued_voice_transcript(event, adapter)
         return True
-
-    async def _prepare_busy_steer_text(self, event: MessageEvent) -> str:
-        """Steerable text for a busy follow-up, transcribing voice-message media first.
-
-        Steer bypasses the inbound STT queue, so a media-only voice follow-up would otherwise
-        silently degrade to queue mode. Uses the single out-of-band STT choke point, so STT runs at
-        most once per message; on failure the caption (if any) is kept.
-        """
-        text = (event.text or "").strip()
-        if not self._pending_event_audio_paths(event):
-            return text
-        enriched_text, successful_transcripts = await self._transcribe_and_echo_pending_voice(
-            event, self._delivery_adapter_for(event.source), event.source, text, log_context="Busy-steer"
-        )
-        return (enriched_text or text).strip() if successful_transcripts else text
 
     def _steer_text_with_origin(self, text: str, event: MessageEvent) -> str:
         """Keep event origin in this injection, never in the cached system prompt. In a shared
@@ -913,7 +900,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
         one of those just sees an unresponsive chat. Once the user has steered or redirected the
         turn it is theirs again.
         """
-        if state is None:
+        if state is None or self._busy_turn_closed(state):
             return False
         turn = state.turn
         running = turn.running_event()
@@ -956,11 +943,8 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
             event.message_type == MessageType.TEXT and not event.media_urls and not event.media_types
         )
         if effective_mode == "steer":
-            steer_text = await self._prepare_busy_steer_text(event)
-            # Steerable: plain text, OR every attachment is voice media folded into steer_text.
-            # A follow-up qualifies for steering when it is plain text, OR when every attachment is
-            # STT-eligible voice media whose transcript was just folded into steer_text — otherwise a voice
-            # note in steer mode silently degrades to queue mode (#58780).
+            steer_text = await self._prepare_busy_steer_text(event, session_key, running_agent)
+            # Only steer media when the transcript covers every attachment (#58780).
             _steer_media_urls = getattr(event, "media_urls", None) or []
             _steer_all_voice = bool(_steer_media_urls) and (
                 len(self._pending_event_audio_paths(event)) == len(_steer_media_urls)
@@ -1304,7 +1288,15 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
             self._queue_or_replace_pending_event(session_key, event)
             return True
         _busy_state = self._peek_session_state(session_key)
-        preempt = effective_mode == "queue" and self._human_preempts_autonomous_turn(event, _busy_state)
+        autonomous = self._human_busy_input(event) and self._human_preempts_autonomous_turn(event, _busy_state)
+        media = self._is_preempting_media(event)
+        if effective_mode in ("queue", "steer") and (self._busy_turn_closed(_busy_state) or (
+                autonomous and (media or self._human_media_waiting(session_key, adapter)))):
+            refusal = self._queue_busy_followup(event, session_key, _busy_state if autonomous else None, ack=media)
+            if refusal:
+                await self._send_busy_reply(event, adapter, refusal)
+            return True
+        preempt = effective_mode == "queue" and autonomous
         if preempt:
             logger.info("Typed message preempts autonomous turn for session %s", session_key)
             effective_mode = "steer"
@@ -1332,10 +1324,16 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
         _steer = await self._resolve_busy_steer_or_redirect(
             event, session_key, effective_mode, running_agent, preempt=preempt
         )
+        if self._voice_cancelled(event):
+            return True
         effective_mode, redirected = _steer.effective_mode, _steer.redirected
         # FIFO preserves text boundaries (#43066) and album merges. Never replay a successful steer/redirect.
         if not _steer.steered and not redirected:
-            self._queue_or_replace_pending_event(session_key, event)
+            if not self._queue_or_replace_pending_event(session_key, event):
+                from gateway.session_ingress import QUEUE_FULL_REPLY
+                if event.reply_expected is not False:
+                    await self._send_busy_reply(event, adapter, QUEUE_FULL_REPLY)
+                return True
         else:
             event._gateway_accepted = True  # folded into the running turn: admitted, not queued
         await self._busy_interrupt_and_ack(event, session_key, adapter, _busy_state, running_agent, _steer)
@@ -1433,7 +1431,8 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
         # Compression-held inputs wait silently, including arrivals admitted by
         # this busy path rather than cold ingress. Keep ordinary busy acks intact.
         if (_steer.demoted_for_compression
-                or await self._session_has_compression_in_flight(session_key)):
+                or await self._session_has_compression_in_flight(session_key)
+                or self._voice_cancelled(event)):
             return True
 
         # Disabled ack: still process input. Checked before debounce so an undelivered ack never
