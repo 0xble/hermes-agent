@@ -569,7 +569,7 @@ from cron.executions import (
     get_execution, mark_execution_handoff_pending, mark_execution_running,
     record_delivery_outcome, recover_interrupted_executions, settle_unstarted_execution, terminalize_dead_owner)
 from cron.scheduler_liveness import ExecutionProgressStamper, _inactivity_watchdog_loop
-from cron.scheduler_worker_failure import finish_interrupted_run
+from cron.scheduler_worker_failure import UNTERMINATED_WORKER_ERROR_PREFIX, finish_interrupted_run
 from cron.scheduler_bookkeeping import _classify_delivery_outcome
 from cron.cancellation import (CancelRequest, _CancelEventLike, _CombinedCancelEvent, cancel_reason,
                                clear_cancel, finish_lost_execution,
@@ -4420,8 +4420,7 @@ def _settle_unterminated_worker_execution(execution_id: str, detail: str) -> boo
             "recording a failed attempt", execution_id, detail)
         finish_execution(
             execution_id, success=False,
-            error=f"Cron worker ended without recording a terminal state ({detail}); "
-                  "side effects may have run.")
+            error=f"{UNTERMINATED_WORKER_ERROR_PREFIX}{detail}); side effects may have run.")
         return True
     except Exception:
         logger.exception("Could not settle unterminated cron execution %s", execution_id)
@@ -4560,7 +4559,8 @@ def _run_external_worker_payload(payload_path: Path, ack_path: Path) -> bool:
                     cancel_watcher.join(timeout=1)
                 if _settle_unterminated_worker_execution(
                         execution_id, f"run_one_job returned {completed!r} without a terminal state"):
-                    completed = False
+                    # Keep stderr: the gateway reads its tail if the settlement did not land.
+                    return False
                 with contextlib.suppress(OSError):
                     ack_path.with_suffix(".stderr").unlink(missing_ok=True)
                 return completed

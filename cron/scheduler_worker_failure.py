@@ -4,6 +4,11 @@ import logging
 # Logged under the scheduler name so existing log filters and alerts keep matching.
 logger = logging.getLogger("cron.scheduler")
 
+# Error prefix of the failed row a worker writes for its own adopted attempt when the job body
+# ended without a terminal state (#7709). No failure notice left the worker on that path, so the
+# gateway sends one, like the hard-wall watchdog lane.
+UNTERMINATED_WORKER_ERROR_PREFIX = "Cron worker ended without recording a terminal state ("
+
 
 def defer_proven_unstarted_worker(
     job: dict, execution: dict, *, pause: dict | None = None,
@@ -90,9 +95,10 @@ def record_external_worker_outcome(
             # For unknown outcomes the waiter may have captured the worker's stderr. Keep that
             # evidence rather than replacing it with the generic dead-owner text.
             error = error or execution_error or "Detached cron worker did not complete."
-        # A watchdog has already terminalized the row and then exits 124. Its
-        # durable error marker is the authoritative proof that no worker-owned
-        # failure notice was sent. Normal worker failures may already have sent
+        # A watchdog has already terminalized the row and then exits 124, or the
+        # worker settled its own unterminated attempt and exits 1. Either durable
+        # error marker is the authoritative proof that no worker-owned failure
+        # notice was sent. Normal worker failures may already have sent
         # their own notice (and can carry a delivered queue status), so never
         # synthesize a crash notice for them.
         from cron.scheduler_detached_worker import HARD_WALL_TIMEOUT_ERROR_PREFIX
@@ -100,7 +106,7 @@ def record_external_worker_outcome(
         watchdog_failure = (
             status == "failed"
             and str(execution.get("error") or "").startswith(
-                HARD_WALL_TIMEOUT_ERROR_PREFIX
+                (HARD_WALL_TIMEOUT_ERROR_PREFIX, UNTERMINATED_WORKER_ERROR_PREFIX)
             )
         )
         delivery_error = None

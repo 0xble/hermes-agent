@@ -141,3 +141,67 @@ def test_module_entrypoint_runs_the_canonical_scheduler_module(tmp_path):
         env=dict(os.environ, PYTHONPATH=str(repo_root)), capture_output=True, text=True,
         timeout=120, check=False)
     assert "canonical:cron.scheduler" in child.stdout and "exit 0" in child.stdout, child.stderr
+
+
+def test_unterminated_worker_keeps_stderr_for_the_gateway(tmp_path, execution_ledger, monkeypatch):
+    scheduler, _, payload, ack = _adopted_worker_payload(tmp_path, execution_ledger, monkeypatch)
+    stderr = ack.with_suffix(".stderr")
+    stderr.write_text("worker diagnostics", encoding="utf-8")
+    monkeypatch.setattr(scheduler, "run_one_job", lambda *_a, **_k: True)
+
+    assert scheduler._run_external_worker_payload(payload, ack) is False
+    assert stderr.read_text(encoding="utf-8") == "worker diagnostics"
+
+
+@pytest.mark.parametrize("owns_claim", [True, False])
+def test_gateway_sends_one_notice_for_a_self_settled_worker(
+    tmp_path, execution_ledger, monkeypatch, owns_claim
+):
+    """The worker's own settlement sent no failure notice, so the fenced gateway lane must,
+    and only while it still owns the fire."""
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from cron.scheduler_worker_failure import record_external_worker_outcome
+
+    scheduler, execution_id, payload, ack = _adopted_worker_payload(
+        tmp_path, execution_ledger, monkeypatch)
+    monkeypatch.setattr(scheduler, "run_one_job", lambda *_a, **_k: True)
+    assert scheduler._run_external_worker_payload(payload, ack) is False
+
+    deliver_crash = Mock(return_value=(None, "delivered"))
+    mark_job_run = Mock()
+    monkeypatch.setattr(scheduler, "fire_claim_fence", lambda *a, **k: nullcontext(owns_claim))
+    monkeypatch.setattr(scheduler, "_deliver_crash_failure", deliver_crash)
+    monkeypatch.setattr(scheduler, "mark_job_run", mark_job_run)
+    monkeypatch.setattr(scheduler, "_install_fire_secret_scope", lambda: object())
+    monkeypatch.setattr(scheduler, "_reset_fire_secret_scope", lambda _tokens: None)
+    job = {"id": "job-7709", "fire_claim": {"by": "owner-1"}}
+
+    assert record_external_worker_outcome(
+        job, worker_exited=True, worker_exit_code=1, execution_id=execution_id) is True
+
+    assert deliver_crash.call_count == (1 if owns_claim else 0)
+    assert mark_job_run.call_count == (1 if owns_claim else 0)
+    if owns_claim:
+        assert mark_job_run.call_args.kwargs["success"] is False
+
+
+def test_ordinary_worker_failure_still_sends_no_second_notice(execution_ledger, monkeypatch):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from cron import scheduler
+    from cron.scheduler_worker_failure import record_external_worker_outcome
+
+    deliver_crash = Mock()
+    monkeypatch.setattr(scheduler, "get_execution", lambda _id: {
+        "id": "exec-1", "job_id": "job-1", "status": "failed", "error": "model said no"})
+    monkeypatch.setattr(scheduler, "fire_claim_fence", lambda *a, **k: nullcontext(True))
+    monkeypatch.setattr(scheduler, "_deliver_crash_failure", deliver_crash)
+    monkeypatch.setattr(scheduler, "mark_job_run", Mock())
+
+    assert record_external_worker_outcome(
+        {"id": "job-1", "fire_claim": {"by": "o"}}, worker_exited=True, worker_exit_code=1,
+        execution_id="exec-1") is True
+    deliver_crash.assert_not_called()
