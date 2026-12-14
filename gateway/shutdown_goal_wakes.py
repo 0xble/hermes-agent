@@ -134,8 +134,8 @@ def _pending_successor(conn, state, same):
                 and metadata.get('goal_continuation_instance') == state.created_at
                 and same(metadata.get('goal_continuation_session_id'))
                 and not _goal_wake_superseded(state, metadata)):
-            return True
-    return False
+            return metadata
+    return None
 
 
 def _ensure_durable_owner(data, *, hand_off_slot_wake=False):
@@ -181,7 +181,8 @@ def _ensure_durable_owner(data, *, hand_off_slot_wake=False):
             return True  # a replaced or ended goal's wake retires; the current goal owns its own wakes
         parked = (state.waiting_on_pid is not None or state.waiting_on_session is not None
                   or state.waiting_on_user_message or state.waiting_until)
-        if not parked and not _pending_successor(conn, state, same):
+        pending = None if parked else _pending_successor(conn, state, same)
+        if not parked and pending is None:
             # Persist the poller's ownership of the wake before removing the spool.
             now = time.time()
             state.waiting_until = state.waiting_since = now
@@ -196,6 +197,13 @@ def _ensure_durable_owner(data, *, hand_off_slot_wake=False):
         elif not superseded and state.waiting_until and state.waiting_reason in {_SUPERSEDED_WAKE, _SLOT_WAKE}:
             # Slot and overflow files may arrive in either order. Only merge into a recovery wait.
             state.waiting_retry_count = max(state.waiting_retry_count, _retry_count(state, data))
+        elif pending and not superseded and _retry_count(state, data):
+            # The admission may already be executing. Its payload is immutable, so transfer
+            # the spent retry to that exact wake on the goal, not to a second runnable wait.
+            stamp = pending.get("goal_continuation_created_at")
+            if not stamp:
+                return False
+            state.spent_retry_wake_at = stamp
         elif spool_id is None:
             return True  # an existing wait already owns the wake and there is nothing to fence
         if spool_id is not None:

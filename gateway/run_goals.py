@@ -60,6 +60,25 @@ def _admission_row_exists(conn, *, key) -> bool:
                         key).fetchone() is not None
 
 
+def _human_preempted(event, result):
+    # Delivered turns can return only display text or None instead of the model result.
+    source = result.get("interrupt_source") if isinstance(result, dict) else None
+    return (source or getattr(event, "_agent_interrupt_source", None)) == "gateway_user_turn_preemption"
+
+
+def _late_retry_spent(metadata):
+    from hermes_cli.goals import load_goal
+    from hermes_cli.session_controls import compression_successor
+
+    sid = metadata.get("goal_continuation_session_id")
+    stamp = metadata.get("goal_continuation_created_at")
+    if not sid or not stamp:
+        return False
+    state = load_goal(compression_successor(sid) or sid)
+    return (state is not None and state.created_at == metadata.get("goal_continuation_instance")
+            and state.spent_retry_wake_at == stamp)
+
+
 def _pause_exhausted_goal(session_id, metadata):
     from hermes_cli.goals import GoalManager, _get_session_db
     from hermes_cli.session_controls import _wake_session_matches, compression_successor
@@ -1118,7 +1137,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         """
         if event is None or not isinstance(agent_result, dict) or not is_goal_continuation_event(event):
             return None
-        if agent_result.get("interrupt_source") == "gateway_user_turn_preemption":
+        if _human_preempted(event, agent_result):
             return None
         # Gateway shutdown/watchdog/transport interrupts are retryable; only a real user
         # preemption owns the session and is excluded above. Fence on the same route key the
@@ -1180,8 +1199,13 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         )
         if not successful:
             final_text = ""
+        preempted = _human_preempted(event, agent_result)
+        if not successful and not preempted and event is not None and is_goal_continuation_event(event):
+            metadata = getattr(event, "metadata", None) or {}
+            if not metadata.get("gateway_internal_retry_count") and await asyncio.to_thread(_late_retry_spent, metadata):
+                event.metadata["gateway_internal_retry_count"] = 1
         retry_scheduled = False
-        if not successful:
+        if not successful and not preempted:
             try:
                 retry_scheduled = await self._retry_failed_synthetic_event(
                     event, source, agent_result, invalidation_epoch=invalidation_epoch,
@@ -1190,7 +1214,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                 # Recovery is best-effort and must never mask goal/loop settlement.
                 logger.debug("failed internal turn recovery hook failed", exc_info=True)
         exhausted_synthetic = (
-            not successful and not retry_scheduled and event is not None
+            not successful and not preempted and not retry_scheduled and event is not None
             and (getattr(event, "internal", False) or is_goal_continuation_event(event))
             and (getattr(event, "metadata", None) or {}).get("gateway_internal_retry_count", 0) >= 1
         )

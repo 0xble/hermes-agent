@@ -195,7 +195,8 @@ async def test_handed_off_continuation_executes_as_a_goal_turn(parked, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_flushed_retry_keeps_its_spent_retry_budget(parked, monkeypatch):
+@pytest.mark.parametrize("preempted", [False, True])
+async def test_flushed_retry_keeps_its_spent_retry_budget(parked, monkeypatch, preempted):
     from gateway.run_pending_recovery import recover_pending_shutdown_flush
     from gateway.shutdown_flush import flush_pending_to_file
     from tests.waiting import async_wait_until
@@ -224,6 +225,16 @@ async def test_flushed_retry_keeps_its_spent_retry_budget(parked, monkeypatch):
     assert ran[0].metadata.get("gateway_internal_retry_count") == 1
     # Its failure is exhausted: no further retry is scheduled.
     assert await runner._retry_failed_synthetic_event(ran[0], source, {"failed": True}) is False
+    result = ({"interrupted": True, "interrupt_source": "gateway_user_turn_preemption"}
+              if preempted else {"failed": True})
+    entry = runner.session_store.lookup_by_session_key(key)
+    delivered = await runner._hmwa_deliver_turn_response(
+        ran[0], source, entry, key, 1, result, [], "", "", preempted)
+    ran[0]._agent_turn_succeeded = False
+    await runner._run_post_turn_hooks(agent_result=delivered, source=source, is_internal=True, event=ran[0])
+    state = goals.load_goal(sid)
+    assert state.status == ("active" if preempted else "paused")
+    assert not state.waiting_since and len(_rows()) == 1
 
 
 @pytest.mark.asyncio
@@ -643,7 +654,8 @@ async def test_older_spool_does_not_duplicate_queued_successor(parked):
 
 
 @pytest.mark.asyncio
-async def test_separate_retry_spool_preserves_budget_after_older_handoff(parked):
+@pytest.mark.parametrize("late", [False, True])
+async def test_separate_retry_spool_preserves_budget_after_older_handoff(parked, late):
     import time
     from gateway.run_pending_recovery import recover_pending_shutdown_flush
     from gateway.shutdown_flush import flush_pending_to_file, flush_overflow_to_file
@@ -663,6 +675,21 @@ async def test_separate_retry_spool_preserves_budget_after_older_handoff(parked)
     assert flush_pending_to_file({key: older}) == 1
     recover_pending_shutdown_flush(runner, candidates=[])
     assert goals.load_goal(sid).waiting_since
+    if late:
+        from gateway import session_route_wake
+        admit = session_route_wake.admit_route_wake_receipt
+        with patch.object(session_route_wake, "admit_route_wake_receipt", wraps=admit) as capture:
+            await runner._goal_wakeup_fire_one(sid)
+        event = capture.await_args.kwargs["event"]
+        assert len(_rows()) == 1 and not goals.load_goal(sid).waiting_since
+        assert flush_overflow_to_file({key: [retry]}) == 1
+        recover_pending_shutdown_flush(runner, candidates=[])
+        await runner._run_post_turn_hooks(
+            agent_result={"failed": True, "final_response": ""}, source=source, is_internal=True, event=event)
+        state = goals.load_goal(sid)
+        assert state.status == "paused" and state.paused_reason == "synthetic turn retry exhausted"
+        assert not state.waiting_since and len(_rows()) == 1 and not _adapter._pending_messages
+        return
     original = _authority.admit_automation
 
     async def merge_before_commit(*args, **kwargs):
