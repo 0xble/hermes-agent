@@ -7,6 +7,7 @@ import asyncio
 from contextvars import ContextVar
 from dataclasses import asdict, replace
 import json
+import logging
 import os
 from pathlib import Path
 import threading
@@ -235,6 +236,8 @@ async def operation(authority, name, params, actor=None):
     from gateway.owner_identity import same_owner
     if row is None or row['target_session_id'] != ref.session_id or not same_owner(row['principal_id'], actor.subject):
         raise RuntimeStoreError('permission_denied')
+    if name == 'status' and row['status'] == 'queued':
+        _restart_dead_drain(authority, ref)
     if name == 'cancel':
         if row['status'] == 'queued':
             row = await authority.cancel_or_claimed(actor, ref, row['admission_id']) or {'status': 'terminal'}
@@ -264,6 +267,20 @@ async def operation(authority, name, params, actor=None):
     return {'status': row['status'], 'result': result, 'job_flags': flags,
             'generation': row['generation'], 'profile_id': authority.profile_id,
             'progress_at': owner_progress.get(row['request_id'].rsplit(':', 1)[-1])}
+
+
+def _restart_dead_drain(authority, ref):
+    """A drain that died on an exception strands this queued fire until restart, and the firer
+    keeps polling it as live. Re-arm the pump; the durable claim still decides who runs it."""
+    live = authority.sessions.get(ref.session_id)
+    task = getattr(live, 'task', None)
+    if live is None or task is None or not task.done() or task.cancelled():
+        return
+    # A store refusal (``unknown_execution`` and kin) is a deliberate stop its own recovery lifts.
+    if task.exception() is None or isinstance(task.exception(), RuntimeStoreError):
+        return
+    logging.getLogger(__name__).warning('Restarting dead drain for queued cron session %s', ref.session_id)
+    authority._schedule(ref)
 
 
 def _read_admission(db, admission_id, with_result):

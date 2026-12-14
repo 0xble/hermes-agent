@@ -42,8 +42,9 @@ class LocalSessionAdapter(BasePlatformAdapter):
         if saved is None:
             return False
         original, identity = saved
+        # Off-loop restores authorize here while the owner loop publishes sessions: walk a snapshot.
         return (source is original and self._identity(source) == identity
-                and any(live.source is source for live in self.authority.sessions.values()))
+                and any(live.source is source for live in list(self.authority.sessions.values())))
 
     @staticmethod
     def _identity(source):

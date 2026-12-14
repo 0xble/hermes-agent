@@ -71,6 +71,18 @@ pauses persistence until authenticated epoch adoption, without replaying inferen
 or tools. Explicit cron cancellation uses the admission's durable cancellation
 marker. Gateway shutdown is not that cancellation.
 
+The admitted fire reaches its detached executor only through the session's drain
+pump. Off-loop local restores authorize by walking a snapshot of
+`authority.sessions`, never the live dict the owner loop publishes into. A live
+walk killed the drain with `dictionary changed size during iteration`, which left
+the admission queued with no pump. The firer kept polling it as live until the
+2-hour hard wall, holding every later tick of the job (Inbox `a97d55d8eb78` and
+Meridian `e8266b243bc7`, December 2026). As a backstop, a cron `status` poll that
+finds its admission queued behind a drain that crashed re-arms the drain. A drain
+that stopped on a `RuntimeStoreError` such as `unknown_execution` stays stopped,
+because its own recovery lifts it. The durable head claim still decides the single
+start, and cancel before claim still settles the fire with no generation.
+
 Worker owner discovery and authentication retry pre-send lifecycle failures for
 up to 90 seconds per RPC call, rediscovering the endpoint and minting a fresh ticket after
 owner replacement. Discovery, identify, ticket and WebSocket-open calls use the
