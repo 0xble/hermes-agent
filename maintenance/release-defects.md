@@ -1610,3 +1610,21 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
   `tests/agent/test_async_token_accounting.py` and
   `tests/gateway/test_loop_lock_waits.py`. Reverting restores global read
   waits without changing stored usage or schema.
+
+## Setup-timeout resend notice on automated turns
+
+- Fork patch identity: `release-defects`.
+- `gateway/run_turn_setup_guard.py::run_preagent_setup` answered every pre-agent setup
+  timeout with "Please resend your message" unless the sender was a known bot. A session-relay
+  note and a loop tick queued behind a held session lease in the same Telegram topic each timed
+  out and told the owner to resend a message he never sent.
+- `_resend_notice_owed` sends the notice only for a turn carrying a person's input:
+  `turn_origin_for_event(event) == "user"` (merged follow-ups included) or the restart resume of
+  a person's turn (`_resume_human`). The bot-peer rule still applies first. Automated turns keep
+  the error log, stack dump and failed admission result; /stop and /new are unchanged.
+- Guards: `tests/gateway/test_preagent_setup_timeout.py`, including
+  `test_setup_timeout_of_an_automated_turn_asks_nobody_to_resend` (relay note and loop tick),
+  `test_setup_timeout_of_an_automated_turn_carrying_a_person_message_asks_to_resend` and
+  `test_setup_timeout_of_a_resumed_person_turn_asks_to_resend`.
+- Upstream-origin: upstream `run_turn_setup_guard.py` (PR #153667) has the same bot-only check
+  at `9a8f5e4f4c97`. Retire when upstream gates the notice on human origin.

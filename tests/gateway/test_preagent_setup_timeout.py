@@ -156,3 +156,84 @@ async def test_setup_timeout_sends_no_notice_to_a_bot_peer(monkeypatch):
                         user_id="bot-1", user_name="peer", is_bot=True)
     result = await GatewayRunner._handle_message_with_agent(runner, _event(), bot, KEY, 1)
     assert result is None
+
+
+# Setup-timeout resend notice by turn origin (#8069): two automated turns in one Telegram topic, a
+# session-relay note (admission 282798) and a loop tick (283165), each told the owner to resend a
+# message he never sent. Only a turn carrying a person's input can be resent.
+
+_RELAY_FOOTER = "[relay from=hermes:default/20261020_123507_b40fbf0d receipt=r-1 task=t-1]"
+
+
+def _relay_note() -> MessageEvent:
+    """A session-relay note as its admission restores it (``restore_native`` automation branch)."""
+    return MessageEvent(
+        text=f"[inter-session note id=r-1 from hermes:default/x]\nstatus\n{_RELAY_FOOTER}",
+        message_type=MessageType.TEXT, source=_source(), internal=True, allow_gateway_control=False,
+        message_id='["plugin","session-relay","k","r-1"]',
+        metadata={"gateway_session_id": "s-1"},
+    )
+
+
+def _loop_tick() -> MessageEvent:
+    """A loop wake as its admission restores it (synthetic descriptor with the wake stamps)."""
+    return MessageEvent(
+        text="check the queue", message_type=MessageType.TEXT, source=_source(), internal=True,
+        allow_gateway_control=False, reply_expected=False, message_id='["loop-tick","k","t-1"]',
+        metadata={"loop_wakeup": True, "hermes_loop_wakeup": True, "loop_wakeup_tick": 264},
+    )
+
+
+async def _timed_out_setup(monkeypatch, event: MessageEvent, source: SessionSource = None):
+    from gateway.session_results import execution_result
+    monkeypatch.setenv("HERMES_AGENT_TIMEOUT", "0.05")
+    runner = _bare_runner()
+
+    async def _hang(*_args, **_kwargs):
+        await asyncio.Event().wait()
+
+    runner._hmwa_resolve_session = _hang
+    captured: dict = {}
+    token = execution_result.set(captured)
+    try:
+        reply = await GatewayRunner._handle_message_with_agent(runner, event, source or _source(), KEY, 1)
+    finally:
+        execution_result.reset(token)
+    return reply, captured
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_event", [_relay_note, _loop_tick], ids=["relay_note", "loop_tick"])
+async def test_setup_timeout_of_an_automated_turn_asks_nobody_to_resend(monkeypatch, caplog, make_event):
+    with caplog.at_level("ERROR", logger="gateway.run"):
+        reply, captured = await _timed_out_setup(monkeypatch, make_event())
+    assert reply is None
+    # Still a visible failure for its owner: the error log and a failed admission result.
+    assert "Pre-agent setup timed out" in caplog.text
+    assert captured["result"]["failed"] is True and captured["result"]["completed"] is False
+
+
+@pytest.mark.asyncio
+async def test_setup_timeout_of_a_person_message_still_asks_them_to_resend(monkeypatch):
+    reply, captured = await _timed_out_setup(monkeypatch, _event())
+    assert "Please resend" in reply
+    assert captured["result"]["failed"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("make_head", [_relay_note, _loop_tick], ids=["relay_note", "loop_tick"])
+async def test_setup_timeout_of_an_automated_turn_carrying_a_person_message_asks_to_resend(monkeypatch, make_head):
+    """A person's follow-up merged into the wake's pending slot is lost with it."""
+    head = make_head()
+    head._hermes_absorbed_events = [_event("are you there?")]
+    reply, _ = await _timed_out_setup(monkeypatch, head)
+    assert "Please resend" in reply
+
+
+@pytest.mark.asyncio
+async def test_setup_timeout_of_a_resumed_person_turn_asks_to_resend(monkeypatch):
+    """The restart auto-resume of a person's interrupted turn is internal but still theirs."""
+    resumed = MessageEvent(text="", message_type=MessageType.TEXT, source=_source(), internal=True)
+    resumed._resume_human = True
+    reply, _ = await _timed_out_setup(monkeypatch, resumed)
+    assert "Please resend" in reply
