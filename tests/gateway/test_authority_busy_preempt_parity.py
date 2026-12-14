@@ -821,8 +821,9 @@ async def test_shutdown_during_captionless_drain(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('path', ['authority', 'adapter'])
-async def test_recording_after_machine_settlement(tmp_path, monkeypatch, path):
+@pytest.mark.parametrize('path', ['authority', 'adapter', 'priority'])
+@pytest.mark.parametrize('arrival', ['voice', 'text_before_drain', 'text_after_clear'])
+async def test_input_during_machine_settlement(tmp_path, monkeypatch, path, arrival):
     from agent.interrupt_control import InterruptControlMixin
 
     import threading
@@ -851,16 +852,29 @@ async def test_recording_after_machine_settlement(tmp_path, monkeypatch, path):
     tasks = []
     monkeypatch.setattr(runner, '_retain_background_task', tasks.append)
     try:
-        assert await runner._handle_active_session_busy_message(first, key)
+        if arrival != 'voice':
+            second = MessageEvent(text='next', source=source, message_id='next')
+        if path == 'authority':
+            clip = tmp_path / 'a.ogg'
+            clip.write_bytes(b'OggS')
+            first.media_urls = [str(clip)]
+            monkeypatch.setattr(runner, '_prefetch_admitted_voice', lambda *args: None)
+            await _commit_busy(runner, authority, first, source, key)
+        else:
+            assert await runner._handle_active_session_busy_message(first, key)
         await asyncio.gather(*tasks)
         assert agent._interrupt_requested
-        assert agent._drain_leftover_steer() is None
-        agent.clear_interrupt()
-        assert agent._turn_user_intervened and not agent._interrupt_requested
+        if arrival != 'text_before_drain':
+            assert agent._drain_leftover_steer() is None
+            agent.clear_interrupt()
+            assert agent._turn_user_intervened and not agent._interrupt_requested
         if path == 'authority':
             assert not await runner._hm_busy_preempt(second, source, key)
         else:
-            assert await runner._handle_active_session_busy_message(second, key)
+            if path == 'priority':
+                await runner._hm_handle_running_session_message(second, source, key)
+            else:
+                assert await runner._handle_active_session_busy_message(second, key)
             assert adapter._pending_messages[key] is first and runner._overflow_queue(key) == [second]
         assert not agent._drain_leftover_steer()
     finally:
@@ -905,6 +919,31 @@ async def test_text_waits_behind_machine_media(tmp_path, monkeypatch, mode, path
         agent._executing_tools = False
         await asyncio.gather(*tasks)
         authority.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('followup', [True, False])
+@pytest.mark.parametrize('mode', ['steer', 'queue'])
+async def test_priority_photo_yields_after_tools(tmp_path, monkeypatch, followup, mode):
+    runner, authority, source, agent, _, turn = await _setup(tmp_path, monkeypatch, mode)
+    _goal_turn(runner, source, turn, agent)
+    agent._executing_tools = True
+    key = runner._session_key_for_source(source)
+    photo = MessageEvent(text='caption', source=source, message_type=MessageType.PHOTO,
+                         media_urls=['a.jpg'], media_types=['image/jpeg'])
+    tasks = []
+    monkeypatch.setattr(runner, '_retain_background_task', tasks.append)
+    try:
+        await runner._hm_handle_running_session_message(photo, source, key)
+        if followup:
+            await runner._hm_handle_running_session_message(MessageEvent(text='next', source=source), source, key)
+        await asyncio.sleep(0)
+        assert not agent.steers and not agent.interrupts
+    finally:
+        agent._executing_tools = False
+        await asyncio.gather(*tasks)
+        authority.db.close()
+    assert len(agent.interrupts) == 1
 
 
 @pytest.mark.asyncio

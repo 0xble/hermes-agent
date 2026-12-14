@@ -999,11 +999,14 @@ class GatewayInboundMixin(
             return True, as_command_reply(
                 await self._dispatch_busy_slash_command(event, _cmd_def_inner, _quick_key, source))
 
-        # Telegram photo bursts arrive as near-simultaneous updates — never interrupt for a
-        # photo-only follow-up; adapter-level batching absorbs them.
         if event.message_type == MessageType.PHOTO:
-            logger.debug("PRIORITY photo follow-up for session %s — queueing without interrupt", _quick_key)
-            return True, self._queue_busy_followup(event, _quick_key)
+            # Preserve album batching on human turns. Only admitted photos can yield automation.
+            from gateway.meeting_lane import busy_input_mode
+            mode = await busy_input_mode(self, event, _quick_key)
+            state = self._peek_session_state(_quick_key)
+            yield_turn = (not self._draining and mode in ("queue", "steer") and self._human_busy_input(event)
+                          and self._human_preempts_autonomous_turn(event, state))
+            return True, self._queue_busy_followup(event, _quick_key, state if yield_turn else None)
         return False, None
 
     def _hm_drop_held_input(self, event: MessageEvent) -> None:
@@ -1146,6 +1149,12 @@ class GatewayInboundMixin(
         header, end, _ = text.partition(']')
         return not (is_agent_origin_text(text) or (end and is_agent_origin_text(header + end)))
 
+    @staticmethod
+    def _machine_yielding(state) -> bool:
+        # System interruption also sets _turn_user_intervened. The stamp distinguishes
+        # settlement from a human takeover even after the finalizer clears the interrupt.
+        return state is not None and getattr(state.turn.agent, '_gateway_preempt_ctx', _UNSET) is state.turn.ctx
+
     def _human_media_waiting(self, key, adapter) -> bool:
         head = getattr(adapter, '_pending_messages', {}).get(key)
         return any(item is not None and self._is_preempting_media(item) and self._human_busy_input(item)
@@ -1247,7 +1256,7 @@ class GatewayInboundMixin(
                 )
 
         preemptible_input = event.message_type == MessageType.TEXT or event.message_type in _PREEMPTING_MEDIA_TYPES
-        if human_preempts and mode == "steer" and event.message_type == MessageType.TEXT:
+        if (human_preempts or self._machine_yielding(state)) and mode == "steer" and event.message_type == MessageType.TEXT:
             from gateway.session_authorities import active_authority
             owner = active_authority(self)
             if owner is not None and owner.media_waiting(_quick_key):
@@ -1327,7 +1336,7 @@ class GatewayInboundMixin(
             grace = self._hm_in_telegram_grace(event, source, _quick_key)
             setup = state and state.turn.agent is _AGENT_PENDING_SENTINEL
             machine = self._human_busy_input(event) and self._human_preempts_autonomous_turn(event, state)
-            if grace or setup or (machine and (waiting or media)) or self._pending_event_audio_paths(event):
+            if grace or setup or (machine and media) or (waiting and (machine or self._machine_yielding(state))) or self._pending_event_audio_paths(event):
                 yield_turn = machine and media and not grace
                 refusal = self._queue_busy_followup(event, _quick_key, state if yield_turn else None)
                 if not grace and setup and event._gateway_accepted:
@@ -3039,7 +3048,7 @@ class GatewayInboundMixin(
         # stamp survives that gap and is consumed on the next agent adoption.
         def settling():
             return (getattr(agent, '_interrupt_requested', False) is True
-                    or getattr(agent, '_gateway_preempt_ctx', _UNSET) is state.turn.ctx)
+                    or self._machine_yielding(state))
 
         if (not self._human_busy_input(event) or len(paths) != len(event.media_urls)
                 or state is None or settling()):
