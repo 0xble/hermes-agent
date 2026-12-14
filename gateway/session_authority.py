@@ -1587,6 +1587,23 @@ class SessionAuthority(SessionAuthorityDrainMixin):
             # instead of letting the drain exit idle over a committed admission.
             return (False if row is None and live.rescan else row), first
 
+    async def _native_route_current(self, ref, live, store, first):
+        from gateway.session_envelope import check_native_route
+        # Cancellation or a move during authorization invalidates either verdict, not just success.
+        async def queued_here():
+            row = await asyncio.to_thread(store.admissions.get, admission_id=first['admission_id'])
+            return row is not None and row.status == 'queued' and row.target_session_id == ref.session_id
+        try:
+            await check_native_route(self.runner, first['payload'], self.physical_target(ref), live.source,
+                                     self.runner._adapter_for_source(live.source))
+        except AuthorityRefusal as exc:
+            if exc.reason not in ('permission_denied', 'admission_conflict', 'not_found', 'invalid_params'):
+                raise
+            if await queued_here():
+                raise
+            return False
+        return await queued_here()
+
     async def _preflight_claim(self, ref, live, store, first):
         from gateway.config import Platform
         if live.source.platform == Platform.LOCAL:
@@ -1641,13 +1658,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
             if not noted_completion(first) and not refuses_input(self, ref, first):
                 await tracked_write(self, partial(reopen_local_session, self, ref))
         if first is not None and 'native_text_v1' in first['payload']:
-            from gateway.session_envelope import check_native_route
-            await check_native_route(self.runner, first['payload'], self.physical_target(ref), live.source,
-                               self.runner._adapter_for_source(live.source))
-            # Cancellation may advance FIFO while the connector is awaited.
-            # Never let the successor inherit this row's fresh verdict.
-            current = await asyncio.to_thread(store.admissions.get, admission_id=first['admission_id'])
-            if current is None or current.status != 'queued':
+            if not await self._native_route_current(ref, live, store, first):
                 return False
         if first is not None and live.source.platform == Platform.API_SERVER:
             from gateway.session_api import reopen_api_session
@@ -1705,12 +1716,14 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         return False
 
     async def _refuse_head(self, ref, admission_id, reason):
-        """Settle the queued head a preclaim check refused as cancelled: its waiters get *reason* (the
-        ingress notice, the API's refusal) and its successors revalidate on their own merits."""
+        """Cancel only the refused input. Its successors revalidate independently."""
         from gateway.session_runtime_workers import tracked_write
         store = authority_persistence(self)
         before = store.admissions.get(admission_id=admission_id)
-        if before is not None and before.status == 'queued':
+        if before is None or before.target_session_id != ref.session_id:
+            self.cancel_obligations.discard(admission_id)
+            return
+        if before.status == 'queued':
             # Owed from before the write, as in _commit_cancel: storage failing after the commit leaves
             # it for the drain's retry of this exact refusal (or an explicit cancel) to pay.
             self.cancel_obligations.add(admission_id)
@@ -1718,10 +1731,10 @@ class SessionAuthority(SessionAuthorityDrainMixin):
             row = await tracked_write(self, partial(store.admissions.cancel, epoch=self.epoch, admission_id=admission_id))
         except AuthorityRefusal:
             self.cancel_obligations.discard(admission_id)
-            return False
+            raise
         if (row.status, row.outcome) != ('terminal', 'cancelled'):
             self.cancel_obligations.discard(admission_id)
-            return False
+            return
         if admission_id in self.cancel_obligations:
             waiter = self.waiters.pop(admission_id, None)
             if waiter is not None and not waiter.done():
@@ -1729,24 +1742,20 @@ class SessionAuthority(SessionAuthorityDrainMixin):
             self._settle_cancelled(ref, admission_id)
         from gateway.session_ingress_media import release_admission_media_later
         release_admission_media_later(self, admission_id)
-        return True
 
     async def _claim_with_retry(self, ref, live):
-        """The drain's next ``(row, first)``, waiting out transient storage and a classic turn on the
-        route; None when the drain must exit (paused, held by a Stop, or stopping with committed rows
-        left queued)."""
+        """Wait out storage and classic turns. Return None on pause, Stop or retirement."""
         backoff, conflicted, refusing = 0.0, None, None
         while True:
-            # The refusal handling's own reads and writes share the claim's storage retry, which finishes
-            # that exact refusal first: once its cancellation commits, the claim no longer sees the row.
+            # Retry that exact refusal first: after cancellation the claim no longer sees the row.
             try:
-                if refusing is not None:
-                    await self._refuse_head(ref, *refusing)
-                    refusing = None
                 try:
+                    if refusing is not None:
+                        await self._refuse_head(ref, *refusing)
+                        refusing = None
                     row, first = await self._claim_next(ref, live)
                 except AuthorityRefusal as exc:
-                    if exc.reason == 'unknown_execution':
+                    if refusing is None and exc.reason == 'unknown_execution':
                         from gateway.session_unattended_unknown import settle_unattended_unknown
                         if await settle_unattended_unknown(self, ref):
                             continue

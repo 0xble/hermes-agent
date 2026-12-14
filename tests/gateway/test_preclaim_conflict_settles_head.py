@@ -137,3 +137,32 @@ async def test_storage_error_after_the_refusal_commits_still_publishes_its_compl
         assert len(completions) == 1, frames
         assert completions[0]['payload']['outcome'] == 'cancelled'
         assert head.admission_id not in authority.cancel_obligations
+
+
+@pytest.mark.asyncio
+async def test_conflict_cancellation_stops_on_lost_ownership(tmp_path, monkeypatch):
+    from gateway import session_api_turn
+    from gateway.config import Platform
+
+    db, authority = _authority(tmp_path, monkeypatch, platform=Platform.API_SERVER)
+    attempts = []
+
+    def conflict(authority, ref, payload):
+        raise AuthorityRefusal('admission_conflict')
+
+    def revoked(**kwargs):
+        attempts.append(kwargs['admission_id'])
+        assert len(attempts) == 1, 'stale owner retried cancellation'
+        raise AuthorityRefusal('stale_epoch')
+
+    monkeypatch.setattr(session_api_turn, 'check_api_turn', conflict)
+    monkeypatch.setattr(authority.persistence.admissions, 'cancel', revoked)
+    with db:
+        authority._schedule = lambda ref: None
+        head = await _submit(authority, 'stale')
+        waiter = authority.waiters.setdefault(head.admission_id, asyncio.get_running_loop().create_future())
+        await asyncio.wait_for(authority._drain(REF), 5)
+        assert attempts == [head.admission_id]
+        assert waiter.exception().reason == 'stale_epoch'
+        assert authority.persistence.admissions.get(admission_id=head.admission_id).status == 'queued'
+        assert head.admission_id not in authority.cancel_obligations

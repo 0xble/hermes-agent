@@ -217,11 +217,12 @@ def _cancel_conflicting_people(monkeypatch, authority, ref, person):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('stop', ['none', 'before_photo', 'during_claim', 'late_photo', 'at_write', 'cancel_held'])
+@pytest.mark.parametrize('stop', ['none', 'before_photo', 'during_claim', 'late_photo', 'at_write', 'cancel_held',
+                                  'cancel_denied', 'still_denied'])
 async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypatch, stop):
     from pathlib import Path
 
-    from gateway import session_queue_hold
+    from gateway import session_envelope, session_queue_hold
     from gateway.config import Platform, PlatformConfig
     from gateway.platforms.event import MessageEvent, MessageType
     from gateway.reply_latency import record_received
@@ -246,6 +247,22 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
     data = b'\x89PNG\r\n\x1a\nphoto'
     image.write_bytes(data)
     seen, photos = [], []
+    from unittest.mock import AsyncMock
+    interrupt = AsyncMock(wraps=authority.interrupt)
+    monkeypatch.setattr(authority, 'interrupt', interrupt)
+    check = session_envelope.check_native_route
+    relay_waiter = asyncio.get_running_loop().create_future()
+
+    async def deny_photo(owner, payload, *args):
+        from persistence.core.errors import AuthorityRefusal
+
+        if payload['text'] != 'look':
+            return await check(owner, payload, *args)
+        if stop == 'cancel_denied':
+            admissions = authority.persistence.admissions
+            photo_row = next(r for r in admissions.list(session_id=ref.session_id) if r.payload['text'] == 'look')
+            await authority._commit_cancel(ref, photo_row.admission_id, photo_row)
+        raise AuthorityRefusal('permission_denied')
 
     async def admit(event):
         with native_callback(runner, event, tmp_path):
@@ -266,9 +283,16 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
                 await admit(MessageEvent(text='look', source=sender, message_id='2', message_type=MessageType.PHOTO,
                                          media_urls=[str(image)], media_types=['image/png']))
                 image.unlink()
+                interrupt.assert_not_called()
+                if stop == 'none':
+                    assert authority._handle(ref).execution_generation == generation
 
             if stop not in ('late_photo', 'at_write'):
                 await photo()
+            if stop in ('cancel_denied', 'still_denied'):
+                first = next(r for r in authority._pending_rows(ref) if r['payload']['text'] == 'first')
+                authority.waiters[first['admission_id']] = relay_waiter
+                monkeypatch.setattr(session_envelope, 'check_native_route', deny_photo)
             if stop == 'at_write':
                 loop = asyncio.get_running_loop()
                 admissions = authority.persistence.admissions
@@ -320,6 +344,17 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
     try:
         ref = (await admit(MessageEvent(text='seed', source=source, message_id='1'))).ref
         await authority._drain(ref)
+        if stop == 'still_denied':
+            from persistence.core.errors import AuthorityRefusal
+            with pytest.raises(AuthorityRefusal, match='permission_denied'):
+                relay_waiter.result()
+            assert seen == ['seed']
+            return
+        if stop == 'cancel_denied':
+            assert relay_waiter.exception() is None
+            assert seen == ['seed', 'first', 'second']
+            assert not photos
+            return
         if stop in ('before_photo', 'during_claim'):
             assert seen == ['seed']
             assert authority.sessions[ref.session_id].passed_head == ('', 0)
