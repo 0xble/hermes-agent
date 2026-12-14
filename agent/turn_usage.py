@@ -350,7 +350,7 @@ def bill_response(agent: Any, response: Any, *, api_duration: float) -> BilledUs
         except Exception as e:  # silent loss here undercounts analytics
             logger.debug(
                 "Token persistence failed (session=%s, tokens=%d): %s",
-                agent.session_id, total_tokens, e,
+                agent.session_id, total_tokens, e, exc_info=True,
             )
 
     if agent.verbose_logging:
