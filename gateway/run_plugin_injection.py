@@ -453,7 +453,7 @@ class GatewayPluginInjectionMixin:
                 in session_relay_topic.WAKEABLE)
 
     async def _admit_automation_lane(self, authority, adapter, event, identity, session_key, session_id,
-                                     plugin_id, authorize, route) -> Any:
+                                     plugin_id, authorize, route, pinned=False) -> Any:
         """Admit on the relay topic lane only while no non-relay admission has landed on the topic,
         and only for a correlated wake (``route.identity``). The guards run in the admission's write
         transaction: a human turn that commits between the lane check and the write takes the ordinary
@@ -464,6 +464,8 @@ class GatewayPluginInjectionMixin:
         from gateway.session_store_async import run_store_call
         from hermes_state_runtime import RuntimeStoreError
         twin = route.guard if route is not None else None
+        # An unpinned topic note follows the topic if its route changes before it runs.
+        follows = route is not None and not pinned and session_relay_topic._topic(event.source) is not None
         lane = (route is not None
                 and await self._relay_topic_lane(authority, event.source, session_key, plugin_id))
         if not lane or authorize is not None:
@@ -476,24 +478,26 @@ class GatewayPluginInjectionMixin:
                         self, authority, session_key, event.source))
                     try:
                         return await authority.admit_automation(
-                            adapter, event, identity, authorize_write=twin, relay_topic=False)
+                            adapter, event, identity, authorize_write=twin, relay_topic=False, follows_topic=follows)
                     except RuntimeStoreError as exc:
                         if (attempt or exc.reason != "admission_conflict" or exc.field == "request_id"
                                 or exc.field in session_relay_topic.STALE_TARGET):
                             raise
             return await authority.admit_automation(
-                adapter, event, identity, authorize_write=authorize or twin, relay_topic=lane)
+                adapter, event, identity, authorize_write=authorize or twin, relay_topic=lane,
+                follows_topic=follows and authorize is None)
         owner = await run_store_call(authority.logical_owner, session_id)
         try:
             return await authority.admit_automation(
                 adapter, event, identity,
                 authorize_write=session_relay_topic.TopicGuard(session_relay_topic.human_first(owner), twin),
-                relay_topic=True)
+                relay_topic=True, follows_topic=follows)
         except RuntimeStoreError as exc:
             if exc.field != "human_first":
                 raise
         names = await session_relay_topic.committed_names(self, authority, session_key, event.source)
-        return await authority.admit_automation(adapter, replace(event, source=names), identity, authorize_write=twin)
+        return await authority.admit_automation(adapter, replace(event, source=names), identity, authorize_write=twin,
+                                                follows_topic=follows)
 
     async def _admit_plugin_injection(
         self, adapter, source: SessionSource, *, session_key: str, session_id: str, content: str,
@@ -567,7 +571,7 @@ class GatewayPluginInjectionMixin:
         try:
             receipt = await self._admit_automation_lane(
                 authority, adapter, event, identity, session_key, session_id, plugin_id,
-                authorize_reaction if reaction else None, route)
+                authorize_reaction if reaction else None, route, pinned)
             if reaction and not inserted:
                 if delivery is not None:
                     delivery.finish(False, "duplicate")

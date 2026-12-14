@@ -588,13 +588,13 @@ class SessionAuthority:
         from gateway.session_pause_announce import schedule_pause_announcement
         schedule_pause_announcement(self, ref, reason)
 
-    async def admit_automation(self, adapter, event, identity, replaces=None, fold=None, *, authorize_write=None, owned_work=False, relay_topic=False):
+    async def admit_automation(self, adapter, event, identity, replaces=None, fold=None, *, authorize_write=None, owned_work=False, relay_topic=False, follows_topic=False):
         from gateway.admission_canary import refusal_evidence
         from gateway.session_automation import admit_automation
         with refusal_evidence('automation', identity):
             return await admit_automation(self, adapter, event, identity, replaces, fold,
                                           authorize_write=authorize_write, owned_work=owned_work,
-                                          relay_topic=relay_topic)
+                                          relay_topic=relay_topic, follows_topic=follows_topic)
 
     async def admit_native(self, event):
         """Await current connector policy, then commit before ACK or scheduling execution."""
@@ -1431,7 +1431,7 @@ class SessionAuthority:
     async def _claim_with_retry(self, ref, live):
         """The drain's next ``(row, first)``, waiting out transient storage and a classic turn on the
         route; None when the drain must exit (paused, or stopping with committed rows left queued)."""
-        backoff, conflicted, refusing = 0.0, None, None
+        backoff, conflicted, refusing, followed = 0.0, None, None, set()
         while True:
             # The refusal handling's own reads and writes share the claim's storage retry, which finishes
             # that exact refusal first: once its cancellation commits, the claim no longer sees the row.
@@ -1454,13 +1454,19 @@ class SessionAuthority:
                         # repeats: pausing behind it strands the FIFO for good. Refused only once the same
                         # head conflicted twice, read after each: never a successor a cancel advanced to.
                         from gateway.session_automation_retry import claimable_head
-                        head, _passing = await claimable_head(self, [row for row in list_session_admissions(
+                        head_row, _passing = await claimable_head(self, [row for row in list_session_admissions(
                             self.db, session_id=ref.session_id) if row['status'] == 'queued'])
-                        head = head['admission_id'] if head is not None else None
+                        head = head_row['admission_id'] if head_row is not None else None
                         if head is not None and head != conflicted:
                             conflicted = head
                             continue
                         if head is not None:
+                            # An unpinned topic note follows its topic's route instead (session_relay_topic).
+                            from gateway.session_relay_topic import follow
+                            if head not in followed and await follow(self, ref, head_row):
+                                followed.add(head)
+                                conflicted = None
+                                continue
                             refusing = head, exc.reason
                             refused = await self._refuse_head(ref, *refusing)
                             refusing = None

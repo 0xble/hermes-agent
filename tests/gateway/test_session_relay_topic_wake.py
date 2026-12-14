@@ -1331,3 +1331,119 @@ async def test_route_open_during_reclaim_never_adopts_the_doomed_row(topic_gatew
     assert current.session_id != entry.session_id
     assert authority.db.get_session(current.session_id) is not None
     assert store.lookup_by_session_key(entry.session_key).session_id == current.session_id
+
+
+def _change_route(store, key, transition, departed):
+    """The route changes a topic note can straddle: a handoff releasing the topic, a failed switch
+    rolling back onto the departed conversation, and /new."""
+    if transition == "release":
+        assert store.release_route(key, store.peek_session_id(key))
+    elif transition == "restore":
+        assert store.restore_route(departed, expected_session_id=store.peek_session_id(key))
+    else:
+        store.reset_session(key)
+
+
+def _route_change_at_commit(monkeypatch, runner, authority, key, change, order):
+    """Run *change* once, right after this note's admission is prepared: ``before`` the guarded
+    write, or ``during`` it (started once the write holds the route's flight, so it must wait)."""
+    import threading
+    from gateway import session_runtime_workers
+
+    store, tracked, fired = runner.session_store, session_runtime_workers.tracked_write, []
+
+    async def intercept(owner, write, **kwargs):
+        if owner is not authority or kwargs.get("prepare") is None or fired:
+            return await tracked(owner, write, **kwargs)
+        prepare = kwargs["prepare"]
+
+        async def prepare_then_change():
+            commit = await prepare()
+            fired.append(True)
+            if order == "before":
+                await asyncio.to_thread(change)
+                return commit
+
+            def commit_during_change():
+                changing = threading.Thread(target=change, daemon=True)
+
+                def start_once_held():
+                    for _ in range(5000):
+                        if key in store._inflight_sessions:
+                            break
+                        threading.Event().wait(0.001)
+                    changing.start()
+
+                starter = threading.Thread(target=start_once_held, daemon=True)
+                starter.start()
+                try:
+                    return commit()
+                finally:
+                    starter.join(10)
+                    changing.join(10)
+            return commit_during_change
+
+        kwargs["prepare"] = prepare_then_change
+        return await tracked(owner, write, **kwargs)
+
+    monkeypatch.setattr(session_runtime_workers, "tracked_write", intercept)
+    return fired
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["origin", "keyed", "pinned"])
+@pytest.mark.parametrize("order", ["before", "during"])
+@pytest.mark.parametrize("transition", ["release", "restore", "reset"])
+async def test_route_change_around_note_commit_never_loses_it(topic_gateway, monkeypatch, path, order, transition):
+    """Every route change, not only /new, is serialized with a topic note's guarded write, and a note
+    committed before the change follows the topic: it runs once, on the conversation the topic holds
+    when it runs. A pinned note declines rather than enter another conversation."""
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    store = runner.session_store
+    departed = await runner.async_session_store.get_or_create_session(source)
+    key, db = departed.session_key, authority.db
+    db.set_session_yolo(departed.session_id, True)
+    if transition == "restore":
+        await runner.async_session_store.reset_session(key)  # a switch the rollback undoes
+    pin = store.peek_session_id(key)
+    fired = _route_change_at_commit(monkeypatch, runner, authority, key,
+                                    lambda: _change_route(store, key, transition, departed), order)
+    if path == "pinned":
+        result = await asyncio.to_thread(lambda: relay.inject_message(
+            "note", session_key=key, expected_session_id=pin, await_dispatch=True,
+            correlation_id=CORR1).result(timeout=20))
+    else:
+        result = (await asyncio.to_thread(_keyed, relay, key, "note", CORR1) if path == "keyed"
+                  else await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1))
+    assert fired
+    if path == "pinned" and not result.accepted:
+        assert result.settled and result.reason == "session_mismatch"
+        assert not _rows(authority, pin) and turns == [] and sent == []
+        return
+    assert result.accepted, result
+    if path == "pinned" and order == "during":
+        # Committed on the pinned conversation before the route left it: the pin keeps it there, so
+        # it settles cancelled with its conversation's route gone and never runs anywhere else.
+        await async_wait_until(lambda: [row["outcome"] for row in _rows(authority, pin)] == ["cancelled"],
+                               timeout=15, what="the pinned note's settlement")
+        assert turns == [] and not [item for item in sent if item[3] == 0]
+        return
+    await async_wait_until(lambda: len(turns) == 1, timeout=15, what="the note's one turn")
+    current = store.peek_session_id(key)
+    owner = authority.logical_owner(current)
+
+    def settled():
+        return [row for row in _rows(authority, owner) if row["status"] == "terminal"
+                and row["outcome"] != "cancelled"]
+    await async_wait_until(lambda: settled(), timeout=15, what="the note's settlement")
+    await asyncio.sleep(0.2)
+    assert len(turns) == 1 and turns[0].internal
+    ran = [row for row in _rows(authority, owner) if row["status"] != "queued"]
+    assert [row["outcome"] for row in ran if row["outcome"] != "cancelled"] == ["completed"], ran
+    if path == "pinned":
+        assert owner == authority.logical_owner(pin)  # a pin never enters another conversation
+    if transition != "restore" and current != departed.session_id:
+        assert not db.session_yolo_enabled(db.get_session(current))
+    for row in ran:
+        assert "provenance" not in row["payload"].get("native_text_v1", {})
+    assert not [item for item in sent if item[3] == 0]

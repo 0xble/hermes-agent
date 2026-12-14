@@ -1,5 +1,6 @@
 """Session-relay's private Telegram DM topic admission, not a connector event."""
 import asyncio
+import contextvars
 import json
 import logging
 import re
@@ -118,11 +119,25 @@ def no_twin(key, owner, other_identity):
     return guard
 
 
+_superseding = contextvars.ContextVar('relay_topic_superseding', default=None)
+
+
+def _supersede(admission_id, target):
+    """Write-transaction guard: the followed note leaves its old FIFO in the same commit that admits
+    it on the topic's current route, so it runs exactly once. Claimed or settled first: refuse."""
+    def guard(conn):
+        if conn.execute("UPDATE session_admissions SET status='terminal',outcome='cancelled' "
+                        "WHERE admission_id=? AND target_session_id=? AND status='queued'",
+                        (admission_id, target)).rowcount != 1:
+            raise RuntimeStoreError('stale_generation', field='followed')
+    return guard
+
+
 class TopicGuard:
     """Keep the concrete route stable through commit and run ledger checks inside SQLite."""
 
     def __init__(self, *checks):
-        self.checks = tuple(check for check in checks if check is not None)
+        self.checks = tuple(check for check in (*checks, _superseding.get()) if check is not None)
 
     def __call__(self, conn):
         for check in self.checks:
@@ -135,6 +150,52 @@ class TopicGuard:
             if store.peek_session_id(key) != expected:
                 raise RuntimeStoreError('admission_conflict', field='automation_target_rebound')
             return write()
+
+
+async def follow(authority, ref, row):
+    """A queued unpinned topic note whose route changed before it ran (reset, rollback, handoff
+    release): admit it on the topic's current conversation exactly as a retry of the same wake would
+    be, under the same identity and every lane rule, and retire this row in that same commit. True
+    once it moved, or once the topic's route names this row's conversation again (recovery reopened
+    it after a release), so the drain claims it. False leaves the drain's refusal (pinned or not a
+    topic note, or the topic refuses it now)."""
+    from gateway.session import SessionSource
+    from hermes_cli.plugin_injection import InjectionDelivery
+    from hermes_state_runtime import get_session_admission
+
+    envelope = row['payload'].get('native_text_v1') or {}
+    automation = envelope.get('automation') or {}
+    if automation.get('follows_topic') is not True or row['principal_id'] != 'automation:' + str(envelope.get('route')):
+        return False
+    try:
+        identity = json.loads(row['request_id'])
+    except ValueError:
+        return False
+    correlation = identity[-1] if isinstance(identity, list) and identity else None
+    source = SessionSource.from_dict(envelope['source'])
+    runner = authority.runner
+    if not correlation_valid(correlation) or runner._session_key_for_source(source) != envelope['route']:
+        return False
+    delivery = InjectionDelivery(session_key=envelope['route'], correlation_id=correlation)
+
+    async def moved():
+        _superseding.set(_supersede(row['admission_id'], ref.session_id))
+        return await dispatch(runner, source, row['payload']['text'], None)
+
+    try:
+        await asyncio.create_task(delivery.observe(moved()))
+    except Exception:
+        logger.warning('Topic note %s could not follow its route', row['admission_id'], exc_info=True)
+    current = await asyncio.to_thread(get_session_admission, authority.db, admission_id=row['admission_id'])
+    if current is None:
+        return False
+    if current['status'] == 'queued':
+        receipt = delivery.receipt
+        return (receipt is not None and receipt.accepted and receipt.admission_id == row['admission_id']
+                and runner.session_store.peek_session_id(envelope['route']) == receipt.session_id)
+    authority._settle_cancelled(ref, row['admission_id'])
+    logger.info('Topic note %s followed route %s to %s', row['admission_id'], envelope['route'], delivery.session_id)
+    return True
 
 
 def live_session(session_id):
@@ -438,7 +499,8 @@ async def _admit(runner, authority, adapter, source, key, entry, content, plugin
     guard = TopicGuard(human_first(owner), no_twin(key, owner, _keyed_identity(key, delivery)),
                     live_session(entry.session_id))
     try:
-        receipt = await authority.admit_automation(adapter, event, identity, relay_topic=True, authorize_write=guard)
+        receipt = await authority.admit_automation(adapter, event, identity, relay_topic=True, authorize_write=guard,
+                                                   follows_topic=True)
     except (RuntimeStoreError, AdmissionStorageBusy, sqlite3.OperationalError) as exc:
         if getattr(exc, 'field', None) in STALE_TARGET:
             raise TopicEnded(key) from exc

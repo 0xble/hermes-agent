@@ -1712,8 +1712,9 @@ class SessionStore(
     def release_route(self, session_key: str, session_id: str) -> bool:
         """Drop *session_key*'s routing entry while it still names *session_id*: the conversation
         moved onto another lane (a handoff into another Telegram topic), so this one starts a fresh
-        conversation at its next message instead of sharing it. Nothing is ended. True = dropped."""
-        with self._lock:
+        conversation at its next message instead of sharing it. Nothing is ended. True = dropped.
+        Holds the route's flight, as reset does, so a topic note's guarded commit never straddles it."""
+        with self.exclusive_route(session_key), self._lock:
             entry = self._entry_locked(session_key)
             if entry is None or entry.session_id != session_id:
                 return False
@@ -1754,15 +1755,17 @@ class SessionStore(
     def restore_route(self, entry: SessionEntry, *, expected_session_id: str) -> bool:
         """Undo a ``switch_session`` that could not complete: put *entry* (the route as it was, pins
         and overrides included) back while its key still names *expected_session_id*, and reopen the
-        row the switch ended. False = the route moved on since (a newer switch owns it)."""
-        with self._lock:
-            current = self._entry_locked(entry.session_key)
-            if current is None or current.session_id != expected_session_id:
-                return False
-            self._entries[entry.session_key] = entry
-            self._save()
-        if self._db_for_key(entry.session_key):
-            self._reopen_session_row(entry.session_key, entry.session_id)
+        row the switch ended. False = the route moved on since (a newer switch owns it). Holds the
+        route's flight through the reopen, so a topic note that waited on it finds a live row."""
+        with self.exclusive_route(entry.session_key):
+            with self._lock:
+                current = self._entry_locked(entry.session_key)
+                if current is None or current.session_id != expected_session_id:
+                    return False
+                self._entries[entry.session_key] = entry
+                self._save()
+            if self._db_for_key(entry.session_key):
+                self._reopen_session_row(entry.session_key, entry.session_id)
         self._announce_route(entry.session_key, entry)
         return True
 

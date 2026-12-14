@@ -872,10 +872,12 @@ def restore_local_automation(authority, ref, row):
     return event
 
 
-async def admit_automation(authority, adapter, event, identity, replaces=None, fold=None, *, authorize_write=None, owned_work=False, relay_topic=False):
+async def admit_automation(authority, adapter, event, identity, replaces=None, fold=None, *, authorize_write=None, owned_work=False, relay_topic=False, follows_topic=False):
     """Capture and commit within the existing ordered tracked admission reservation.
 
-    ``replaces`` cancels a queued predecessor in this admission's own transaction.
+    ``replaces`` cancels a queued predecessor in this admission's own transaction. ``follows_topic``
+    marks an unpinned session-relay topic note: a route change before it runs moves it to the
+    topic's current conversation (gateway/session_relay_topic.py ``follow``) instead of dropping it.
     """
     import asyncio
     from functools import partial
@@ -915,6 +917,8 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
         # Provenance/adapter identity and all live publication remain on the owner loop.
         if not relay_topic:
             payload, entry = snapshot_automation(authority, adapter, event, identity, (entry, captured, owner))
+        if follows_topic and 'native_text_v1' in payload:
+            payload['native_text_v1']['automation']['follows_topic'] = True
         sid = (payload.get('local_automation_v1') or payload['native_text_v1']['automation'])['owner']
         prepared['ref'] = SessionRef(authority.profile_id, sid)
         source, envelope = event.source, payload.get('native_text_v1')
