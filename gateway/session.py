@@ -1009,6 +1009,8 @@ class SessionStore(
         # Ids a route names before their state.db row is live: a route transition publishes under
         # _lock and inserts/reopens the row after releasing it. Guarded by _lock.
         self._rows_pending: set[str] = set()
+        # Signalled when a pending row settles; acquired before _lock, never inside it.
+        self._rows_settled = threading.Condition()
         # An unscoped legacy Slack key is claimed once per process (two workspaces must not both
         # revive one session).
         self._legacy_slack_claim_lock = threading.Lock()
@@ -1063,6 +1065,9 @@ class SessionStore(
             value = factory()
             setattr(self, name, value)
         return value
+
+    def _settled_condition(self) -> threading.Condition:
+        return self._lazy("_rows_settled", threading.Condition)
 
     def _has_active_processes_safe(self, session_key: str, *, context: str) -> bool:
         """Whether a session has active work, failing closed (True) on registry errors."""
@@ -1847,15 +1852,24 @@ class SessionStore(
     def settled_live_route(self, session_key: str) -> Optional[SessionEntry]:
         """Wait for a published route's SQLite half before admitting against its row.
 
-        Unlike opening the route, this never rotates a live but idle conversation.
+        Unlike opening the route, this never rotates a live but idle conversation. A ``/new`` or
+        expiry publishes its route before its row commits without a creation flight, so its pending
+        row is waited on too (``_row_settled`` wakes the wait).
         """
+        settled = self._settled_condition()
         while True:
             entry = self.lookup_by_session_key(session_key)
             with self._inflight_lock:
                 slot = self._inflight_sessions.get(session_key)
-            if slot is None:
-                break
-            slot.event.wait()
+            if slot is not None:
+                slot.event.wait()
+                continue
+            with settled:
+                with self._lock:
+                    pending = entry is not None and entry.session_id in self._rows_pending
+                if not pending:
+                    break
+                settled.wait(timeout=1.0)
         if entry is None or self._is_session_ended_in_db(entry.session_id, session_key):
             return None
         return entry

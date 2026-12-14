@@ -596,6 +596,85 @@ async def test_ended_topic_wakes_once_without_inheriting_permissions(topic_gatew
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["origin", "keyed", "scheduled", "pinned", "ordinary"])
+async def test_end_after_route_check_before_note_write(topic_gateway, monkeypatch, path):
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    old = await runner.async_session_store.get_or_create_session(source)
+    key, db = old.session_key, authority.db
+    db.set_session_yolo(old.session_id, True)
+    if path == "ordinary":
+        db.append_message(old.session_id, "user", "previous QA turn")
+    admit = authority.admit_automation
+
+    async def end_before_write(*args, **kwargs):
+        monkeypatch.setattr(authority, "admit_automation", admit)
+        db.end_session(old.session_id, "session_reset")
+        return await admit(*args, **kwargs)
+
+    monkeypatch.setattr(authority, "admit_automation", end_before_write)
+    if path == "pinned":
+        def pinned():
+            return relay.inject_message("note", session_key=key, expected_session_id=old.session_id,
+                                        await_dispatch=True, correlation_id=CORR1).result(timeout=20)
+        result = await asyncio.to_thread(pinned)
+        assert result.settled and not result.accepted and result.reason == "session_mismatch"
+        assert not _rows(authority, old.session_id) and turns == sent == []
+        return
+    if path == "scheduled":
+        assert await asyncio.to_thread(relay.inject_message, "note", session_key=key)
+    else:
+        result = (await asyncio.to_thread(_keyed, relay, key, "note", CORR1) if path == "keyed"
+                  else await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1))
+        assert result.accepted and result.session_id != old.session_id
+    await async_wait_until(lambda: len(turns) == 1, timeout=10, what="replacement session turn")
+    current = runner.session_store.peek_session_id(key)
+    assert current != old.session_id and not db.session_yolo_enabled(db.get_session(current))
+    assert db.get_session(old.session_id)["ended_at"] and not _rows(authority, old.session_id)
+    row, = _rows(authority, current)
+    assert "provenance" not in row["payload"]["native_text_v1"]
+    assert turns[0].internal and not [item for item in sent if item[3] == 0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["origin", "keyed"])
+async def test_note_waits_for_reset_row(topic_gateway, monkeypatch, path):
+    import threading
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    old = await runner.async_session_store.get_or_create_session(source)
+    store, key = runner.session_store, old.session_key
+    published, resume, waiting = threading.Event(), threading.Event(), threading.Event()
+    finish = store._finish_route_transition
+    check = store.settled_live_route
+
+    def pause(*args, **kwargs):
+        published.set()
+        assert resume.wait(10)
+        return finish(*args, **kwargs)
+
+    def observe(route):
+        waiting.set()
+        return check(route)
+
+    monkeypatch.setattr(store, "_finish_route_transition", pause)
+    monkeypatch.setattr(store, "settled_live_route", observe)
+    reset = asyncio.create_task(runner.async_session_store.reset_session(key))
+    try:
+        assert await asyncio.to_thread(published.wait, 5)
+        note = asyncio.create_task(asyncio.to_thread(_keyed, relay, key, "note", CORR1) if path == "keyed"
+                                   else asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1))
+        assert await asyncio.to_thread(waiting.wait, 5)
+        done, _ = await asyncio.wait([note], timeout=0.25)
+        assert not done and not turns
+    finally:
+        resume.set()
+        fresh = await reset
+    result = await note
+    assert result.accepted and result.session_id == fresh.session_id != old.session_id
+    await async_wait_until(lambda: len(turns) == 1, timeout=10, what="note after reset")
+    assert len(_rows(authority, fresh.session_id)) == 1 and not [item for item in sent if item[3] == 0]
+
+
+@pytest.mark.asyncio
 async def test_a_retry_after_the_topic_was_rebound_adopts_nothing(topic_gateway, monkeypatch):
     """The ledger's identity includes the target: an admission the old conversation holds is not
     the new conversation's, so a refused retry reports its own refusal, not the old admission."""

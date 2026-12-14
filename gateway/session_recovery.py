@@ -442,8 +442,11 @@ class SessionRecoveryMixin:
     def _row_settled(self, session_id: str) -> None:
         """The route transition that published *session_id* returned (its state.db half done or
         failed): from here a missing or ended row is real again (see ``_is_session_ended_in_db``)."""
-        with self._lock:
-            self._rows_pending.discard(session_id)
+        settled = self._settled_condition()
+        with settled:
+            with self._lock:
+                self._rows_pending.discard(session_id)
+            settled.notify_all()
 
     @staticmethod
     def _session_create_kwargs(

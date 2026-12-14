@@ -478,7 +478,7 @@ class GatewayPluginInjectionMixin:
                         return await authority.admit_automation(
                             adapter, event, identity, authorize_write=twin, relay_topic=False)
                     except RuntimeStoreError as exc:
-                        if attempt or exc.reason != "admission_conflict" or exc.field == "request_id":
+                        if attempt or exc.reason != "admission_conflict" or exc.field in {"request_id", "session_ended"}:
                             raise
             return await authority.admit_automation(
                 adapter, event, identity, authorize_write=authorize or twin, relay_topic=lane)
@@ -585,6 +585,10 @@ class GatewayPluginInjectionMixin:
         except RuntimeStoreError as exc:
             # This error is raised before INSERT; other failures may follow a
             # shielded commit and must remain ambiguous rather than replayable.
+            if exc.field == "session_ended":
+                # The topic's session ended after its route was read: the caller decides whether the
+                # note follows the topic (see session_relay_topic.recover_keyed).
+                raise session_relay_topic.TopicEnded(session_key) from exc
             if delivery is not None and route is not None and route.identity is not None:
                 # A wake owns its identity: its refusal settles the delivery unless it already committed.
                 reason = exc.reason
@@ -610,7 +614,7 @@ class GatewayPluginInjectionMixin:
 
     async def _dispatch_plugin_message_injection(
         self, *, session_key: str, content: str, plugin_id: str, plugin_home: Optional[Path] = None,
-        expected_session_id: Optional[str] = None,
+        expected_session_id: Optional[str] = None, topic_locked: bool = False,
     ) -> bool:
         """Route a plugin-triggered turn through the session's live adapter."""
         if not self._plugin_injection_accepting():
@@ -656,6 +660,8 @@ class GatewayPluginInjectionMixin:
             from gateway.session_store_async import run_store_call
             live = await run_store_call(self.session_store.settled_live_route, session_key)
             if live is None or live.session_id != entry.session_id:
+                if topic_locked:
+                    raise session_relay_topic.TopicEnded(session_key)
                 return await session_relay_topic.recover_keyed(
                     self, source, session_key, content, plugin_home, expected_session_id is not None)
 
@@ -689,6 +695,12 @@ class GatewayPluginInjectionMixin:
                 "Plugin message injection not admitted: plugin=%s session=%s", plugin_id, session_key,
             )
             return False
+        except session_relay_topic.TopicEnded:
+            # The session ended between the live-route check above and the admission's write.
+            if topic_locked:
+                raise
+            return await session_relay_topic.recover_keyed(
+                self, source, session_key, content, plugin_home, expected_session_id is not None)
         logger.info(
             "Plugin message injection dispatched: plugin=%s session=%s session_id=%s",
             plugin_id, session_key, entry.session_id,

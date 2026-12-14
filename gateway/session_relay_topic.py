@@ -126,6 +126,18 @@ def chained(*guards):
     return guard
 
 
+def live_session(session_id):
+    """Do not inherit permissions from a route that ended before the write."""
+    def guard(conn):
+        if not conn.execute('SELECT 1 FROM sessions WHERE id=? AND ended_at IS NULL', (session_id,)).fetchone():
+            raise RuntimeStoreError('admission_conflict', field='session_ended')
+    return guard
+
+
+class TopicEnded(Exception):
+    """The topic's session ended before the note was written; the topic's dispatch reopens it."""
+
+
 # The reclaim runs on the delivery's path, so it waits for the state.db writer only briefly: a held
 # writer refuses it and the background retry below takes over. It never holds the route store's
 # lock while it waits, so routing lookups do not queue behind it.
@@ -262,6 +274,20 @@ async def recover_keyed(runner, source, key, content, plugin_home, pinned):
 
 
 async def dispatch(runner, source, content, plugin_home, *, scheduled=False):
+    """Retry only a proven pre-insert loss, after releasing the topic lock."""
+    from hermes_cli.plugin_injection import active_delivery
+
+    for attempt in range(2):
+        try:
+            return await _dispatch_once(runner, source, content, plugin_home, scheduled=scheduled)
+        except TopicEnded:
+            if attempt:
+                if delivery := active_delivery():
+                    delivery.finish(False, 'session_ended')
+                return False
+
+
+async def _dispatch_once(runner, source, content, plugin_home, *, scheduled=False):
     from hermes_cli.plugin_injection import active_delivery
 
     from gateway.session_store_async import run_store_call
@@ -350,18 +376,20 @@ async def keyed_route(runner, authority, delivery, key, session_id, content, sou
     if _topic(source) is None:
         return KeyedRoute(source)
     source = await committed_names(runner, authority, key, source)
+    live = live_session(session_id)
     if delivery is None:
         # Legacy keyed injection is scheduled without a dispatch receipt. The mailbox owns
         # retries here, so keep the gateway's ordinary per-injection identity.
-        return KeyedRoute(source)
+        return KeyedRoute(source, guard=live)
     if not correlation_valid(delivery.producer_correlation_id):
         entry = await runner.async_session_store.lookup_by_session_key(key)
         wakeable = entry is not None and await run_store_call(classify, authority, entry) in WAKEABLE
-        return KeyedRoute(source, refusal='invalid_correlation' if wakeable else None)
+        return KeyedRoute(source, guard=live, refusal='invalid_correlation' if wakeable else None)
     if (settled := await settle_held(authority, delivery, key, session_id, content)) is not None:
         return KeyedRoute(source, settled=settled)
     owner = await run_store_call(authority.logical_owner, session_id)
-    return KeyedRoute(source, _keyed_identity(key, delivery), None, no_twin(key, owner, _identity(key, delivery)))
+    return KeyedRoute(source, _keyed_identity(key, delivery), None,
+                      chained(no_twin(key, owner, _identity(key, delivery)), live))
 
 
 async def settle_failure(authority, delivery, key, session_id, content, reason):
@@ -377,7 +405,7 @@ async def _keyed_lane(runner, key, content, plugin_home, entry):
     """The topic's ordinary keyed lane; its admission settles its own refusals."""
     return await runner._dispatch_plugin_message_injection(
         session_key=key, content=content, plugin_id=PRODUCER, plugin_home=plugin_home,
-        expected_session_id=entry.session_id)
+        expected_session_id=entry.session_id, topic_locked=True)
 
 
 async def _admit(runner, authority, adapter, source, key, entry, content, plugin_home, created):
@@ -392,10 +420,13 @@ async def _admit(runner, authority, adapter, source, key, entry, content, plugin
     delivery.session_key, delivery.session_id = key, entry.session_id
     delivery.started = True
     owner = await run_store_call(authority.logical_owner, entry.session_id)
-    guard = chained(human_first(owner), no_twin(key, owner, _keyed_identity(key, delivery)))
+    guard = chained(human_first(owner), no_twin(key, owner, _keyed_identity(key, delivery)),
+                    live_session(entry.session_id))
     try:
         receipt = await authority.admit_automation(adapter, event, identity, relay_topic=True, authorize_write=guard)
     except (RuntimeStoreError, AdmissionStorageBusy, sqlite3.OperationalError) as exc:
+        if getattr(exc, 'field', None) == 'session_ended':
+            raise TopicEnded(key) from exc
         if getattr(exc, 'field', None) == 'human_first':
             return await _keyed_lane(runner, key, content, plugin_home, entry)
         if not isinstance(exc, RuntimeStoreError) and not lock_refusal(exc):
