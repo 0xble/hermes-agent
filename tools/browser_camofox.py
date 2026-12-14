@@ -1355,9 +1355,9 @@ def camofox_heading(task_id: Optional[str], heading: Optional[dict] = None, *, r
 @task_pinned
 def camofox_click(ref: str, task_id: Optional[str] = None) -> str:
     """Click an element by ref via Camofox."""
-    if ref.startswith("@heading-"):
-        return camofox_heading(task_id, ref=ref)
     clean_ref = ref.lstrip("@")  # our tool convention prefixes refs with @
+    if clean_ref.startswith("heading-"):
+        return camofox_heading(task_id, ref="@" + clean_ref)
     return _tab_action(task_id, "click", "click", {"ref": clean_ref},
                        lambda data: {"success": True, "clicked": clean_ref, "url": data.get("url", "")})
 

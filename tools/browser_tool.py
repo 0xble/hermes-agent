@@ -525,16 +525,6 @@ BROWSER_TOOL_SCHEMAS = [
                     "description": "If true, returns complete page content. If false (default), returns compact view with interactive elements only.",
                     "default": False
                 },
-                "heading": {
-                    "type": "object",
-                    "description": "Camofox task-created tab only. Inspect one static heading or paragraph by exact top URL, nested frame URLs (outer first), section data-page, node ID and source text. Use browser_click on its single-use ref within 30s. selectionFocused is a static caret, NOT editable focus. Never type based on it.",
-                    "properties": {
-                        "top": {"type": "string"}, "frames": {"type": "array", "items": {"type": "string"}},
-                        "page": {"type": "string"}, "id": {"type": "string"}, "text": {"type": "string"},
-                    },
-                    "required": ["top", "frames", "page", "id", "text"],
-                    "additionalProperties": False,
-                },
                 "scope": {
                     "type": "string",
                     "description": "Optional. Return only one subtree: a ref such as @e5, or a role such as dialog or dialog \"Payment\" (name matched as a substring). Use it to read a payment or other dialog without the whole page. Refs inside the subtree stay valid. An unmatched scope returns an error, never the whole page."
@@ -1497,6 +1487,31 @@ def _camofox_account_schema_override() -> dict[str, Any]:
     return {"parameters": params}
 
 
+def _camofox_snapshot_schema_override() -> dict[str, Any]:
+    """Advertise static heading inspection only when Camofox is the active backend."""
+    if not _is_camofox_mode():
+        return {}
+    params = dict(_BROWSER_SCHEMA_MAP["browser_snapshot"]["parameters"])
+    properties = dict(params.get("properties", {}))
+    properties["heading"] = {
+        "type": "object",
+        "description": (
+            "Camofox task-created tab only. Inspect one static heading or paragraph by exact top URL, "
+            "nested frame URLs (outer first), section data-page, node ID and source text. Use browser_click "
+            "on its single-use ref within 30s. selectionFocused is a static caret, NOT editable focus. "
+            "Never type based on it."
+        ),
+        "properties": {
+            "top": {"type": "string"}, "frames": {"type": "array", "items": {"type": "string"}},
+            "page": {"type": "string"}, "id": {"type": "string"}, "text": {"type": "string"},
+        },
+        "required": ["top", "frames", "page", "id", "text"],
+        "additionalProperties": False,
+    }
+    params["properties"] = properties
+    return {"parameters": params}
+
+
 def check_browser_routed_requirements(action: str = "browser_snapshot") -> bool:
     """Availability gate for tools that can use either browser backend."""
     return _install.check_browser_requirements() or extension_controller_available(action)
@@ -1590,8 +1605,9 @@ for _name, _emoji, _check_fn, _defaults, *_extra in _BROWSER_TOOL_TABLE:
     registry.register(name=_name, toolset="browser", schema=_BROWSER_SCHEMA_MAP[_name],
                       handler=_routed_handler(_name, _fallback_call(_name, _defaults, *_extra)),
                       check_fn=_check_fn, emoji=_emoji,
-                      dynamic_schema_overrides=(
-                          _camofox_account_schema_override if _name == "browser_navigate" else None
-                      ))
+                      dynamic_schema_overrides={
+                          "browser_navigate": _camofox_account_schema_override,
+                          "browser_snapshot": _camofox_snapshot_schema_override,
+                      }.get(_name))
 
 

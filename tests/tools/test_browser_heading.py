@@ -6,6 +6,8 @@ import subprocess
 
 import pytest
 
+from hermes_platform.resolver.core import locate_command
+from hermes_platform.resolver.known_dirs import node_tool_dirs
 from tools import browser_camofox as fox, browser_tool as browser
 
 
@@ -37,7 +39,19 @@ def test_heading_guard(monkeypatch):
         if task == "owner":
             fox._protected_tab_ids.add("tab")
         assert "task-created" in browser.browser_snapshot(task_id=task, heading={})
-        assert "task-created" in browser.browser_click("@heading-fake", task_id=task)
+        for ref in ["@heading-fake", "heading-fake"]:
+            assert "task-created" in browser.browser_click(ref, task_id=task)
+
+
+def test_heading_schema_only_on_camofox(monkeypatch):
+    base = browser._BROWSER_SCHEMA_MAP["browser_snapshot"]["parameters"]["properties"]
+    assert "heading" not in base
+    monkeypatch.setattr(browser, "_is_camofox_mode", lambda: False)
+    assert browser._camofox_snapshot_schema_override() == {}
+    monkeypatch.setattr(browser, "_is_camofox_mode", lambda: True)
+    props = browser._camofox_snapshot_schema_override()["parameters"]["properties"]
+    assert set(props) == {*base, "heading"}
+    assert props["heading"]["required"] == ["top", "frames", "page", "id", "text"]
 
 
 @pytest.mark.skipif(
@@ -45,8 +59,10 @@ def test_heading_guard(monkeypatch):
     reason="requires paired offline Camofox fixture",
 )
 def test_nested_heading(monkeypatch):
+    node = locate_command("node", known_dirs=node_tool_dirs()).command
+    assert node, "node is required for the paired fixture"
     with subprocess.Popen(
-        ["node", os.environ["CAMOFOX_HEADING_FIXTURE"]],
+        [*node, os.environ["CAMOFOX_HEADING_FIXTURE"]],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -79,7 +95,6 @@ def test_nested_heading(monkeypatch):
         before = json.loads(
             browser.browser_snapshot(task_id="owner", scope='heading "Calendar"')
         )
-        print("baseline", before)
         assert (
             before["element_count"] == 0 and before["snapshot"].count("Calendar") == 3
         )
@@ -108,17 +123,16 @@ def test_nested_heading(monkeypatch):
             if mode not in ("clone", "replace", "reload"):
                 assert not inspect()["success"], mode
             assert fixture("reload")["clicks"] == [], mode
-        for node, text in [("heading", "Calendar"), ("line", "Selected time")]:
-            current = inspect(id=node, text=text)
+        for target, text in [("heading", "Calendar"), ("line", "Selected time")]:
+            current = inspect(id=target, text=text)
             assert current["ancestry"][1]["page"] == "cold"
             result = click(current["ref"])
-            print(node, result)
             assert (
                 result["success"]
                 and result["selectionFocused"]
                 and not result["focused"]
-            )
-            assert fixture("read")["focus"] == node
+            ), (target, result)
+            assert fixture("read")["focus"] == target
             assert not click(current["ref"])["success"]
         fixture("focusable")
         focused = click(inspect()["ref"])
