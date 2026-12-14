@@ -43,9 +43,16 @@ def test_main_vision_flag_follows_the_alias_resolved_endpoint(child_url, sees, f
 def test_provider_entry_capabilities_apply_only_at_its_own_endpoint(child_url, sees, fallback):
     cfg = {"model": {"default": "chat", "provider": "custom", "base_url": "https://proxy.invalid/A"},
            "providers": {"custom": {"base_url": "https://proxy.invalid/B", "models": {"chat": {"supports_vision": True}}}}}
-    if sees:
-        cfg["model"] = {"default": "other", "provider": "p"}
     _assert_route_sees(cfg, {"provider": "custom", "model": "chat", "base_url": child_url}, sees, fallback)
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("child_url, sees", [("https://proxy.invalid/A", False), ("https://proxy.invalid/B", True)])
+def test_provider_switching_alias_without_a_url_runs_at_the_new_providers_endpoint(child_url, sees, fallback):
+    cfg = {"model": {"default": "fast", "provider": "a", "base_url": "https://proxy.invalid/A", "supports_vision": True},
+           "model_aliases": {"fast": {"model": "chat", "provider": "b"}},
+           "providers": {"b": {"base_url": "https://proxy.invalid/B"}}}
+    _assert_route_sees(cfg, {"provider": "b", "model": "chat", "base_url": child_url}, sees, fallback)
 
 
 def _assert_route_sees(cfg, route, sees, fallback):

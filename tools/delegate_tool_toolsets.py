@@ -116,7 +116,9 @@ def _main_route(cfg: dict, model_cfg: dict) -> tuple[str, str, str]:
     if provider in ("", "auto"):
         from agent.image_routing import _runtime_main
         provider = _provider_key(_route_identity(_runtime_main("provider"), _runtime_main("requested_provider")))
-    base_url = str((route and route.base_url) or model_cfg.get("base_url") or "").strip()
+    # A resolved route's empty endpoint is meaningful: an alias that switched providers without a URL runs at the new
+    # provider's endpoint, never at the stale ``model.base_url``.
+    base_url = str(route.base_url if route is not None else model_cfg.get("base_url") or "").strip()
     return model, provider, base_url
 
 
@@ -138,25 +140,32 @@ def _vision_route_config(cfg: dict, identity: str, model: str, base_url: str) ->
     from hermes_cli.route_identity import normalize_route_base_url
     from hermes_cli.runtime_provider_custom import _entry_url, named_custom_provider_config_path
 
-    scoped = _child_vision_cfg(cfg, identity, model)
+    scoped = _child_vision_cfg(cfg, identity, model) or {}
     path = named_custom_provider_config_path(identity, cfg)
     if path:
         entry = cfg[path[0]][path[1]]
     else:
         # Built-in tuning blocks may omit a URL. A shadowed legacy entry is not a tuning block.
         entry = (cfg.get("providers") or {}).get(identity) or {}
-    entry_url = _entry_url(entry)
+    entry_endpoint = _entry_url(entry)
+    if not entry_endpoint and identity not in ("custom", "local"):
+        with contextlib.suppress(Exception):
+            entry_endpoint = getattr(get_provider(identity, allow_network=False), "base_url", None) or ""
     main = scoped.get("model") or {}
     is_main = isinstance(main, dict) and main.get("provider") == identity
-    # The main route's endpoint is the alias-resolved one, not the raw ``model.base_url``.
-    endpoint = (_main_route(cfg, cfg["model"])[2] if is_main else "") or entry_url
-    if base_url:
-        if not endpoint and identity not in ("custom", "local"):
-            endpoint = getattr(get_provider(identity, allow_network=False), "base_url", None)
-        if normalize_route_base_url(base_url) != normalize_route_base_url(endpoint):
-            return None
-    if entry_url and normalize_route_base_url(entry_url) != normalize_route_base_url(endpoint):
-        # The route bypasses this entry (an explicit URL elsewhere), so its declarations describe another backend.
+    # The main route's endpoint is the alias-resolved one, or the selected provider's own when the route names none.
+    main_endpoint = (_main_route(cfg, cfg["model"])[2] or entry_endpoint) if is_main else ""
+    target = base_url or main_endpoint or entry_endpoint
+
+    def at_target(url: str) -> bool:
+        return bool(url) and normalize_route_base_url(url) == normalize_route_base_url(target)
+
+    # The main flag and the provider entry each describe one endpoint, so each applies only where the route lands.
+    if base_url and not (at_target(main_endpoint) or at_target(entry_endpoint)):
+        return None
+    if is_main and target and not at_target(main_endpoint):
+        scoped = {**scoped, "model": {k: v for k, v in main.items() if k not in ("supports_vision", "provider")}}
+    if entry_endpoint and not at_target(entry_endpoint):
         entry = {}
     return {**scoped, "providers": {identity: entry}, "custom_providers": []}
 
