@@ -969,7 +969,7 @@ def _warn_ignored_reasoning_effort(agent: Any, task_cfg: Optional[dict[str, Any]
     logger.warning("%s", message)
 
 
-def _detach_fork_compression(review_agent: Any) -> None:
+def _detach_fork_compression(review_agent: Any, *, full_snapshot: bool = False) -> None:
     """Detached in-memory compaction for a fork sharing the parent's session_id. Disabling
     compression (the old guard against compacting the parent's live session) removed the only
     bound on the review's snapshot. Persistence is already off, so compaction can only rewrite the
@@ -994,10 +994,20 @@ def _detach_fork_compression(review_agent: Any) -> None:
                 "(fail-closed, issue #93057 / #38727)",
                 exc_info=True,
             )
+    review_agent._review_full_snapshot = full_snapshot
     review_agent.compression_in_place = True
     review_agent.compression_enabled = detached
     if detached:
         review_agent._review_defer_compaction_before_first_response = True
+
+
+def prepare_review_fallback(agent: Any, messages: list[dict], user_idx: int) -> None:
+    # A spare cannot reuse the parent's prefix. Let preflight enforce its context
+    # window even before the first response, without enabling a failed compressor.
+    agent._review_defer_compaction_before_first_response = False
+    if getattr(agent, "_review_full_snapshot", False) and not agent._turn_received_provider_response:
+        messages[:user_idx] = _digest_history(messages[:user_idx])
+        agent._review_full_snapshot = False
 
 
 def _routed_reasoning_config(task_cfg: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -1150,7 +1160,7 @@ def build_cache_parity_fork(
         # rotation the review's usage was attributed to a different conversation than its parent.
         review_agent._cached_conversation_root = agent._conversation_root_id()
         _inherit_parent_tool_surface(review_agent, agent)
-    _detach_fork_compression(review_agent)
+    _detach_fork_compression(review_agent, full_snapshot=not _routed and write_origin == "background_review")
     # Compaction bounds a single request; this bounds the WHOLE review (checked in
     # conversation_loop via _review_input_budget_exhausted).
     review_agent._review_input_token_budget = _review_input_token_budget(task_cfg, review_agent)

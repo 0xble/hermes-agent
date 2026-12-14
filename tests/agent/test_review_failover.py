@@ -125,6 +125,44 @@ def test_routed_background_fork_shares_named_primary_cooldown(tmp_path, monkeypa
             assert child.api_key == "spare-fixture"
 
 
+def test_first_request_overload_digests_only_the_spare_history(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    class Overloaded(RuntimeError):
+        status_code = 503
+
+    cfg = {"fallback_chain": [SPARE]}
+    _offline_home(tmp_path, monkeypatch, {"auxiliary": {"background_review": cfg}})
+    history = [{"role": role, "content": f"turn-{i}:" + " original" * 500}
+               for i in range(32) for role in ("user", "assistant")]
+    calls = []
+    with closing(_parent()) as parent:
+        child, _, routed = build_cache_parity_fork(parent, cfg, max_iterations=4)
+        assert not routed
+        monkeypatch.setattr("agent.model_metadata.get_model_context_length",
+                            lambda model, **kw: 32000 if model == SPARE["model"] else 256000)
+
+        def request(kwargs, **unused):
+            calls.append((child.model, json.dumps(kwargs["messages"])))
+            if child.model == parent.model:
+                raise Overloaded("503 Service Unavailable: overloaded")
+            assert child.context_compressor.context_length == 32000
+            return SimpleNamespace(id="r", model=child.model, stop_reason="end_turn", type="message",
+                                   content=[SimpleNamespace(type="text", text="Reviewed.")], usage=None)
+
+        with closing(child):
+            monkeypatch.setattr(child, "_interruptible_api_call", request)
+            monkeypatch.setattr(child, "_interruptible_streaming_api_call", request)
+            monkeypatch.setattr("agent.turn_api_error.interruptible_backoff_sleep", lambda *a, **kw: None)
+            result = child.run_conversation(user_message="Check this history", conversation_history=history)
+        assert calls[0][0] == parent.model and history[0]["content"] in calls[0][1]
+        assert calls[-1][0] == SPARE["model"], ([(m, len(s)) for m, s in calls], result.get("error"))
+        replay = calls[-1][1]
+        assert "Earlier conversation digest" in replay and history[0]["content"] not in replay
+        assert history[-1]["content"] in replay and "Check this history" in replay
+        assert result["final_response"] == "Reviewed."
+
+
 def test_precooled_same_model_fork_replays_a_digest_on_its_spare(tmp_path, monkeypatch):
     cfg = {"fallback_chain": [SPARE]}
     _offline_home(tmp_path, monkeypatch, {"auxiliary": {"background_review": cfg}})
