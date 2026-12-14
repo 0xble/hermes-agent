@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from typing import Any, Callable
 
 logger = logging.getLogger("gateway.run")
 _REASON = "gateway user turn preemption"
@@ -113,7 +113,7 @@ async def preempt_machine_holder(runner: Any, event: Any, quick_key: str, holder
 
 async def preempt_queued_machine_turn(
     runner: Any, event: Any, source: Any, quick_key: str, state: Any, turn: Any, generation: int,
-    running_agent: Any, running_event: Any, *, ack: bool = True,
+    running_agent: Any, running_event: Any, *, ack: bool, queued: Callable[[], bool],
 ) -> None:
     """Yield only after the adapter slot or durable FIFO owns the whole event."""
     from gateway.run import _AGENT_PENDING_SENTINEL
@@ -124,7 +124,8 @@ async def preempt_queued_machine_turn(
     pending = running_agent is _AGENT_PENDING_SENTINEL
 
     def owns_target() -> bool:
-        return (runner._peek_session_state(quick_key) is state and state.turn is turn
+        return (queued() and not runner._voice_cancelled(event)
+                and runner._peek_session_state(quick_key) is state and state.turn is turn
                 and turn.running_event() is running_event
                 and int(runner._current_session_run_generation(quick_key)) == int(generation)
                 and runner._human_preempts_autonomous_turn(event, state))
@@ -200,22 +201,25 @@ def schedule_machine_preemption(
     """
     running_event = turn.running_event()
 
-    def launch() -> None:
+    def launch(queued) -> asyncio.Task:
         task = asyncio.create_task(preempt_queued_machine_turn(
-            runner, event, source, quick_key, state, turn, generation, running_agent, running_event, ack=ack))
+            runner, event, source, quick_key, state, turn, generation, running_agent, running_event,
+            ack=ack, queued=queued))
         retain = getattr(runner, "_retain_background_task", None)
         if callable(retain):
             retain(task)
         else:
             task.add_done_callback(lambda done: done.cancelled() or done.exception())
+        return task
 
     if admitted:
-        launch()
-        return
-    earlier = getattr(event, "_on_commit", None)
+        adapter = runner._delivery_adapter_for(source)
 
-    def on_commit() -> None:
-        if earlier is not None:
-            earlier()
-        launch()
-    event._on_commit = on_commit
+        def in_fifo():
+            head = getattr(adapter, '_pending_messages', {}).get(quick_key)
+            target = getattr(event, '_hermes_absorbed_into', event)
+            return target is head or any(item is target for item in (runner._overflow_queue(quick_key) or ()))
+
+        launch(in_fifo)
+        return
+    event._preempt_on_admission = launch

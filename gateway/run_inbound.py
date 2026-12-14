@@ -1241,8 +1241,7 @@ class GatewayInboundMixin(
 
         def yield_machine_to_durable_input():
             from gateway.run_turn_pending_preemption import schedule_machine_preemption
-            if not getattr(event, "_gateway_machine_preemption_scheduled", False):
-                event._gateway_machine_preemption_scheduled = True
+            if getattr(event, "_preempt_on_admission", None) is None:
                 schedule_machine_preemption(
                     self, event, source, _quick_key, state, state.turn,
                     self._current_session_run_generation(_quick_key), running_agent,
@@ -2155,6 +2154,8 @@ class GatewayInboundMixin(
         # A bare "yes"/"no" to a blocking dangerous-command approval answers it (#46866):
         # never an interrupt (read as deny) nor a queued turn (auto-deny deadlock).
         # A turn a slash command produced (``/queue yes``) is never live typing.
+        if busy and self._pending_event_audio_paths(event):
+            self._capture_voice_fence(event, self._delivery_adapter_for(source))
         if busy and (await self._route_plaintext_approval_while_busy(event, _quick_key)
                      or await self._hm_busy_preempt(event, source, _quick_key)):
             return True, None

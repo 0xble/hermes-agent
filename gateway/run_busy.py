@@ -1181,7 +1181,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         effective_mode, redirected = _steer.effective_mode, _steer.redirected
         # FIFO preserves text boundaries (#43066) and album merges. Never replay a successful steer/redirect.
         if not _steer.steered and not redirected:
-            if not self._queue_or_replace_pending_event(session_key, event) and self._pending_event_audio_paths(event):
+            if not self._queue_or_replace_pending_event(session_key, event):
                 from gateway.session_ingress import QUEUE_FULL_REPLY
                 if event.reply_expected is not False:
                     await self._send_busy_reply(event, adapter, QUEUE_FULL_REPLY)

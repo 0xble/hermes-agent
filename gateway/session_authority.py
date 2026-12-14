@@ -199,6 +199,7 @@ class SessionAuthority:
         self.waiters = {}
         self.events = {}
         self.native_waiters = set()
+        self.queued_preemptions = set()
         self.pending_results = {}
         # (epoch, execution, generation, sequence, operation) -> (the worker persist write in flight,
         # its (session, payload)). An identical resend joins it instead of queueing another
@@ -780,6 +781,17 @@ class SessionAuthority:
         current = self.logical_owner(entry.session_id) if entry is not None else session_id
         return current if current in self.sessions else session_id
 
+    def _preempt_while_queued(self, admission_id, launch):
+        # A redelivery can replay its queued receipt. Keep one waiter until cancellation or yield.
+        if admission_id in self.queued_preemptions:
+            return
+        self.queued_preemptions.add(admission_id)
+
+        def queued():
+            return admission_id in self.queued_preemptions and admission_id not in self.cancel_obligations
+
+        launch(queued).add_done_callback(lambda _: self.queued_preemptions.discard(admission_id))
+
     def _admitted(self, ref, event, row):
         if event is not None:
             event._gateway_accepted = True
@@ -790,8 +802,10 @@ class SessionAuthority:
             if row['status'] == 'queued':
                 if prefetch := getattr(self.runner, '_prefetch_admitted_voice', None):
                     prefetch(event)
-            if row['status'] == 'queued' and (committed := getattr(event, '_on_commit', None)) is not None:
-                committed()  # a queued slash command's ack follows its commit (``_queue_command_turn``)
+                if committed := getattr(event, '_on_commit', None):
+                    committed()  # a queued slash command's ack follows its commit
+                if launch := getattr(event, '_preempt_on_admission', None):
+                    self._preempt_while_queued(row['admission_id'], launch)
             mark_producer_admission(self, event, row)
         try:
             self._publish_pending(ref)
@@ -1024,6 +1038,7 @@ class SessionAuthority:
         # The only place a queued row becomes terminal: every observer kind that waits on
         # the admission (native delivery, API/webhook/hosted waiters, ACP and viewer streams)
         # settles here, or a cancelled row that never reaches _drain blocks them forever.
+        self.queued_preemptions.discard(admission_id)
         live = self.sessions[ref.session_id]
         with live.event_stream.lock:
             self._publish_pending(ref)
