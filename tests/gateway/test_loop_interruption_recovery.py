@@ -570,7 +570,7 @@ async def test_model_loop_fence_rechecks_reset_after_admission_check(control_hom
 # coverage fails here instead of reaching review.
 _LOOP_NON_CONTROL_API = frozenset({
     "state", "refresh", "is_active", "has_loop", "status_line", "is_due",
-    "fire_tick", "complete_tick", "abandon_tick", "recover_tick", "owns_tick",
+    "fire_tick", "bind_queued_tick", "complete_tick", "abandon_tick", "recover_tick", "owns_tick",
 })
 _REPLACE_REQUEST = "please replace the loop with replacement work now"
 
@@ -640,6 +640,31 @@ async def _apply_loop_control(name, runner, source, sid):
 
 def test_every_public_loop_control_has_fence_coverage():
     assert set(_public_loop_controls()) == set(LOOP_CONTROLS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("control", LOOP_CONTROL_CASES)
+async def test_queued_tick_binds_only_if_the_control_kept_its_claim(control_home, control):
+    runner, _adapter, source, entry = native_runner(control_home)
+    sid = entry.session_id
+    try:
+        mgr = create_loop(entry, source)
+        assert mgr.fire_tick(queued=True)
+        tick = mgr.state.created_at, mgr.state.ticks_fired
+        claim = mgr.state.queued_turn
+        await _apply_loop_control(control, runner, source, sid)
+        controlled = loops.load_loop(sid)
+        retained = (controlled.status == "active" and controlled.awaiting_response
+                    and controlled.queued_turn == claim and controlled.claim_phase == "queued")
+        assert mgr.bind_queued_tick(tick, claim, 7) is retained
+        stored = loops.load_loop(sid)
+        assert stored.control_generation == controlled.control_generation
+        if retained:
+            assert stored.run_generation == 7 and _owns_started_tick(stored, tick)
+        else:
+            assert stored.status == controlled.status and stored.queued_turn == controlled.queued_turn
+    finally:
+        runner.session_store.close_all_db_handles()
 
 
 def _owns_started_tick(state, tick):
