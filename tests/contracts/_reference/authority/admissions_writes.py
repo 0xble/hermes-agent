@@ -25,7 +25,7 @@ class AdmissionWritesMixin:
     """The lifecycle writes; mixed into ``InMemoryAdmissionRepository``."""
 
     def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: Any = ANY_HEAD,
-              passing: Any = ()) -> ClaimedAdmission | Literal[False] | None:
+              passing: Any = (), accept_tail=None) -> ClaimedAdmission | Literal[False] | None:
         state = self._state()
         with state.transaction() as staged:
             authority = staged.authority
@@ -42,15 +42,20 @@ class AdmissionWritesMixin:
             if blocked or workers:
                 return None
             queued = [row for row in session_rows if row["status"] == "queued"]
+            if head in (None, ANY_HEAD):
+                passing = ()
+            if tuple(row["admission_id"] for row in queued[:len(passing)]) != tuple(passing):
+                return False
+            queued = queued[len(passing):]
             first = queued[0] if queued else None
-            if passing and first is not None and first["admission_id"] in passing and head not in (None, ANY_HEAD):
-                index = next((i for i, row in enumerate(queued) if row["admission_id"] == head), None)
-                if index is not None and {row["admission_id"] for row in queued[:index]} <= set(passing):
-                    first = queued[index]
+            if passing and first is None:
+                return False
             if head is not ANY_HEAD and (first["admission_id"] if first is not None else None) != head:
                 return False
             if first is None:
                 return None
+            if accept_tail is not None and not accept_tail(map(rows.record, queued[1:])):
+                return False
             entry = session_runtime(authority, rows._bound_id(session_id))
             queued_owner_epoch = first["owner_epoch"]
             entry["generation"] += 1

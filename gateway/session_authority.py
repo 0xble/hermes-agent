@@ -1513,16 +1513,14 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         if self.sessions.get(ref.session_id) is not live or (live is not None and live.route != route):
             raise AuthorityRefusal('admission_conflict')
 
-    async def _claim_readiness(self, store, ref, live, first):
-        from gateway.session_automation_retry import priority_changed, retry_ready
+    async def _claim_readiness(self, live, first):
+        from gateway.session_automation_retry import retry_ready
         # Claiming while a classic turn owns the route would settle this row unrun.
         # Leave it queued so /stop and /new can still cancel it.
         if await self._classic_turn_holds(live.route):
             return 'classic_busy'
         if not await retry_ready(self, first):
             return 'automation_wait'
-        if await priority_changed(self, store, ref, live, first):
-            return False
         return True
 
     async def _claim_next(self, ref, live):
@@ -1535,7 +1533,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
             pending = [admission_row(row) for row in await asyncio.to_thread(store.admissions.list, session_id=ref.session_id)]
             if any(row['status'] == 'unknown' for row in pending):
                 raise AuthorityRefusal('unknown_execution')
-            from gateway.session_automation_retry import claimable_head
+            from gateway.session_automation_retry import claim_guard, claimable_head
             queued = [row for row in pending if row['status'] == 'queued']
             first, passing = await claimable_head(self, queued, passed_head=live.passed_head)
             from gateway.session_queue_hold import held_through
@@ -1615,7 +1613,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
                 if not noted_completion(first):
                     await reopen_for_turn(self, ref)
             if first is not None:
-                readiness = await self._claim_readiness(store, ref, live, first)
+                readiness = await self._claim_readiness(live, first)
                 if readiness is not True:
                     return readiness, first
             self._require_admission_open(owned_work=True)
@@ -1641,9 +1639,10 @@ class SessionAuthority(SessionAuthorityDrainMixin):
                     previous, count = live.passed_head
                     live.passed_head = (passing[0], count + 1 if previous == passing[0] else 1) if passing else ('', 0)
                 return self._stamp_claim(ref, live, admission_row(claimed) if claimed else claimed)
+            accept_tail = claim_guard(first, live.passed_head)
             row = await tracked_write(self, lambda: store.admissions.claim(
                 epoch=self.epoch, session_id=ref.session_id, gate=self.gate_refusal(owned_work=True), head=head,
-                passing=passing), then=stamp)
+                passing=passing, accept_tail=accept_tail), then=stamp)
             # Input scheduled while this claim's transaction ran may postdate its read: re-read
             # instead of letting the drain exit idle over a committed admission.
             return (False if row is None and live.rescan else row), first
@@ -1781,7 +1780,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
             if row == 'held':
                 # Decided in the step the drain exits in: a Resume that landed while a held claim was
                 # being returned found this drain still running (``_schedule`` only set ``rescan``).
-                if first['request_id'] in live.held_requests:
+                if not live.rescan and first['request_id'] in live.held_requests:
                     return None
                 continue
             if row not in ('classic_busy', 'automation_wait'):

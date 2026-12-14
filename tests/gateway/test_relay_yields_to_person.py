@@ -4,6 +4,7 @@ Replays the admission envelopes of a topic where two relay notes queued ahead of
 ran first and held the person's turn for 11 minutes: the relay's background wait ended, but its
 own model work did not. Other plugin turns keep their FIFO place.
 """
+import asyncio
 import json
 
 import pytest
@@ -80,6 +81,16 @@ async def test_unproven_input_does_not_pass_a_relay(_no_retry_clock):
 
 
 @pytest.mark.asyncio
+async def test_deferred_relay_still_allows_desktop_submission(_no_retry_clock, monkeypatch):
+    relay = _plugin_row('1', 'session-relay', 'a')
+    local = {'admission_id': '2', 'principal_id': 'desktop', 'request_id': 'submit',
+             'status': 'queued', 'payload': {'text': 'help'}}
+    assert await retry.claimable_head(object(), [relay, local]) == (relay, ())
+    monkeypatch.setattr(retry, 'retry_state', lambda store, admission_id: {'due_at': float('inf')})
+    assert await retry.claimable_head(object(), [relay, local]) == (local, ('1',))
+
+
+@pytest.mark.asyncio
 async def test_other_plugin_turns_keep_their_fifo_place(_no_retry_clock):
     other = _plugin_row('1', 'desk', 'a')
     person = _person_row('2', 'm1')
@@ -92,7 +103,7 @@ async def test_other_plugin_turns_keep_their_fifo_place(_no_retry_clock):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('deferred_until', [0, 5])
+@pytest.mark.parametrize('deferred_until', [0, 5, 'cancel_head'])
 async def test_relay_gets_a_turn_even_under_continuous_native_input(tmp_path, monkeypatch, deferred_until):
     from gateway.reply_latency import stamp_received
     from gateway.session_contract import SessionRef
@@ -115,6 +126,20 @@ async def test_relay_gets_a_turn_even_under_continuous_native_input(tmp_path, mo
     try:
         await authority._drain(ref)
         seen.clear()
+        if deferred_until == 'cancel_head':
+            assert await runner._admit_plugin_injection(
+                adapter, source, session_key=metadata['gateway_session_key'], session_id=ref.session_id,
+                content='cancelled', plugin_id='session-relay')
+            admissions = authority.persistence.admissions
+            claim = admissions.claim
+
+            def cancel_first(**kwargs):
+                monkeypatch.setattr(admissions, 'claim', claim)
+                admissions.cancel(epoch=authority.epoch, admission_id=kwargs['passing'][0])
+                return claim(**kwargs)
+
+            monkeypatch.setattr(admissions, 'claim', cancel_first)
+            deferred_until = 0
         if deferred_until:
             monkeypatch.setattr(retry, 'retry_state', lambda store, admission_id: {
                 'due_at': float('inf') if len(seen) < deferred_until else 0})
@@ -136,7 +161,7 @@ async def test_relay_gets_a_turn_even_under_continuous_native_input(tmp_path, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('stop', ['none', 'before_photo', 'during_claim', 'late_photo'])
+@pytest.mark.parametrize('stop', ['none', 'before_photo', 'during_claim', 'late_photo', 'at_write', 'cancel_held'])
 async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypatch, stop):
     from pathlib import Path
 
@@ -153,12 +178,13 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
 
     schedule = SessionAuthority._schedule
     runner, authority = await _authority(tmp_path, monkeypatch)
-    monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', '42')
+    monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', '42,43')
     adapter = TelegramAdapter(PlatformConfig(enabled=True, token='fixture', typing_indicator=False))
     runner.adapters = {Platform.TELEGRAM: adapter}
     runner._wire_adapter_handlers(adapter)
     register_transport_home(runner, None, tmp_path)
-    source = adapter.build_source(chat_id='42', chat_type='dm', user_id='42', thread_id='77')
+    source = adapter.build_source(chat_id='-10042', chat_type='group', user_id='42', thread_id='77')
+    sender = adapter.build_source(chat_id='-10042', chat_type='group', user_id='43', thread_id='77')
     route = runner.session_store._generate_session_key(source)
     image = tmp_path / 'photo.png'
     data = b'\x89PNG\r\n\x1a\nphoto'
@@ -178,15 +204,40 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
                     adapter, source, session_key=route, session_id=ref.session_id,
                     content=content, plugin_id='session-relay')
             generation = authority._handle(ref).execution_generation
-            if stop == 'before_photo':
+            if stop in ('before_photo', 'cancel_held'):
                 assert session_queue_hold.hold(authority, ref, generation)
             async def photo():
-                await admit(MessageEvent(text='look', source=source, message_id='2', message_type=MessageType.PHOTO,
+                await admit(MessageEvent(text='look', source=sender, message_id='2', message_type=MessageType.PHOTO,
                                          media_urls=[str(image)], media_types=['image/png']))
                 image.unlink()
 
-            if stop != 'late_photo':
+            if stop not in ('late_photo', 'at_write'):
                 await photo()
+            if stop == 'at_write':
+                loop = asyncio.get_running_loop()
+                admissions = authority.persistence.admissions
+                claim = admissions.claim
+
+                def admit_before_write(**kwargs):
+                    monkeypatch.setattr(admissions, 'claim', claim)
+                    asyncio.run_coroutine_threadsafe(photo(), loop).result(timeout=5)
+                    return claim(**kwargs)
+
+                monkeypatch.setattr(admissions, 'claim', admit_before_write)
+            if stop == 'cancel_held':
+                ready = retry.retry_ready
+                authority.sessions[ref.session_id].task = asyncio.current_task()
+                monkeypatch.setattr(authority, '_schedule', schedule.__get__(authority))
+
+                async def cancel_held(owner, row):
+                    monkeypatch.setattr(retry, 'retry_ready', ready)
+                    for item in authority._pending_rows(ref):
+                        if item['request_id'] in authority.sessions[ref.session_id].held_requests:
+                            before = authority.persistence.admissions.get(admission_id=item['admission_id'])
+                            await authority._commit_cancel(ref, item['admission_id'], before)
+                    return await ready(owner, row)
+
+                monkeypatch.setattr(retry, 'retry_ready', cancel_held)
             if stop in ('during_claim', 'late_photo'):
                 original = authority._classic_turn_holds
 
@@ -194,7 +245,6 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
                     monkeypatch.setattr(authority, '_classic_turn_holds', original)
                     if stop == 'late_photo':
                         # Restore the real scheduling hook with this manual drain as the active task.
-                        import asyncio
                         authority.sessions[ref.session_id].task = asyncio.current_task()
                         monkeypatch.setattr(authority, '_schedule', schedule.__get__(authority))
                         await photo()
@@ -219,7 +269,7 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
             assert authority.sessions[ref.session_id].passed_head == ('', 0)
             assert session_queue_hold.release(authority, ref)
             await authority._drain(ref)
-        assert seen == ['seed', 'look', 'first', 'second']
-        assert photos == [('42', route, ['image/png'], data)]
+        assert seen == (['seed', 'look'] if stop == 'cancel_held' else ['seed', 'look', 'first', 'second'])
+        assert photos == [('43', route, ['image/png'], data)]
     finally:
         runner.session_store.close_all_db_handles()

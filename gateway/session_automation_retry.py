@@ -196,34 +196,45 @@ async def claimable_head(authority, queued, *, passed_head=('', 0)):
     if not queued:
         return None, ()
     head = queued[0]
+    ready = await retry_ready(authority, head)
+    if ready and not _can_yield(head, passed_head):
+        return head, ()
+    return _select(head, queued[1:], ready=ready)
+
+
+def _can_yield(head, passed_head):
     from gateway.run_plugin_injection import relay_admission
-    if await retry_ready(authority, head):
-        if not _yields_to_person(head):
-            return head, ()
-        if passed_head[0] == head['admission_id'] and passed_head[1] >= _RELAY_PASS_LIMIT and relay_admission(head):
-            return head, ()
-    for index, row in enumerate(queued[1:], 1):
+    return _yields_to_person(head) and not (
+        passed_head[0] == head['admission_id'] and passed_head[1] >= _RELAY_PASS_LIMIT and relay_admission(head))
+
+
+def _select(head, tail, *, ready):
+    from gateway.run_plugin_injection import relay_admission
+    passing = [head['admission_id']]
+    # Backoff already allowed local submissions past the deferred head. Require
+    # native receipt proof only to displace a runnable relay or a later relay.
+    requires_receipt = ready and relay_admission(head)
+    for row in tail:
         if not _yields_to_person(row):
-            if _person_input(row):
-                if any(map(relay_admission, queued[:index])) and not _native_person(row):
-                    break
-                return row, tuple(item['admission_id'] for item in queued[:index])
+            if _person_input(row) and (not requires_receipt or _native_person(row)):
+                return row, tuple(passing)
             break
+        requires_receipt = requires_receipt or relay_admission(row)
+        passing.append(row['admission_id'])
     return head, ()
 
 
-async def priority_changed(authority, store, ref, live, first):
-    """Native input can commit during route preflight without taking mutation_lock.
+def claim_guard(first, passed_head):
+    """Recheck priority under the writer lock, without consulting mutable owner state."""
+    if first is None or not _can_yield(first, passed_head):
+        return None
 
-    Revalidate priority, not just the FIFO head: more automation must not starve it.
-    """
-    if not live.rescan or not _yields_to_person(first):
-        return False
-    from gateway.session_authority import admission_row
-    pending = await asyncio.to_thread(store.admissions.list, session_id=ref.session_id)
-    queued = [admission_row(row) for row in pending if row.status == 'queued']
-    selected, _ = await claimable_head(authority, queued, passed_head=live.passed_head)
-    return selected is None or selected['admission_id'] != first['admission_id']
+    def accept_tail(records):
+        from gateway.session_authority import admission_row
+        selected, _ = _select(first, map(admission_row, records), ready=True)
+        return selected is first
+
+    return accept_tail
 
 
 def _native_person(row):

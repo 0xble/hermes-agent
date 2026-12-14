@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import builtins
 from dataclasses import fields
-from typing import TYPE_CHECKING, Any, Callable, Collection, Iterable, Literal, Mapping, Sequence, overload
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping, Sequence, overload
 
 from persistence.authority.admissions import (
     ANY_HEAD,
@@ -88,10 +88,12 @@ class SQLiteAdmissionRepository:
         return _record(row), created
 
     def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None,
-              head: str | None | AnyHead = ANY_HEAD, passing: Collection[str] = ()) -> ClaimedAdmission | Literal[False] | None:
+              head: str | None | AnyHead = ANY_HEAD, passing: Sequence[str] = (),
+              accept_tail: Callable[[Iterable[AdmissionRecord]], bool] | None = None) -> ClaimedAdmission | Literal[False] | None:
         with refused():
             row = store.claim_session_input(self._store.holder(), epoch=epoch, session_id=session_id, gate=gate,
-                                            head=store._ANY_HEAD if head is ANY_HEAD else head, passing=passing)
+                                            head=store._ANY_HEAD if head is ANY_HEAD else head, passing=passing,
+                                            accept_tail=None if accept_tail is None else lambda tail: accept_tail(map(_record, tail)))
         return row if row is None or row is False else _claimed(row)
 
     def return_claim(self, *, epoch: int, admission_id: str, generation: int,

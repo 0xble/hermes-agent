@@ -44,6 +44,21 @@ def test_claim_raises_the_gate_after_the_epoch_and_before_the_session(backend, s
     assert store.admissions.list(session_id=SESSION)[0].status == "queued"
 
 
+def test_claim_checks_the_exact_prefix_and_tail_before_starting(backend, scope_a):
+    store = backend.open(scope_a)
+    epoch = _seed(store)
+    a, b, c = [_admit(store, epoch, key).admission_id for key in ("a", "b", "c")]
+    claim = store.admissions.claim
+    assert claim(epoch=epoch, session_id=SESSION, head=a,
+                 accept_tail=lambda tail: all(row.admission_id != c for row in tail)) is False
+    store.admissions.cancel(epoch=epoch, admission_id=a)
+    assert claim(epoch=epoch, session_id=SESSION, head=c, passing=(a, b)) is False
+    assert store.sessions.get(SESSION).runtime_generation == 0
+    claimed = claim(epoch=epoch, session_id=SESSION, passing=(b,),
+                    accept_tail=lambda tail: [row.admission_id for row in tail] == [c])
+    assert claimed.admission_id == b
+
+
 def test_a_gate_refusal_claims_nothing(backend, scope_a):
     store = backend.open(scope_a)
     epoch = _seed(store)
