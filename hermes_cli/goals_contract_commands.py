@@ -221,20 +221,23 @@ class GoalContractCommandsMixin:
         return self._mutate_current(_apply)
 
     @staticmethod
-    def _record_explicit_removal(state: GoalState, field: str, before: Any, after: Any) -> None:
+    def _record_explicit_removal(state: GoalState, field: str, before: Any, after: Any, *, reissue: bool) -> None:
         """Log the current-contract edit; the audit row never binds future requirements."""
         from hermes_cli.goals import (
             time,
         )
 
+        now = time.time()
+        if reissue:
+            state.last_wake_control_at = now
         state.revisions.append({
-            "at": time.time(), "actor": "user", "kind": "remove", "authority": "explicit_command",
+            "at": now, "actor": "user", "kind": "remove", "authority": "explicit_command",
             "reason": f"explicit /goal remove {field} command",
             "before": {field: before}, "after": {field: after},
         })
 
     @snapshot_control
-    def remove_subgoal(self, index_1based: int) -> str:
+    def remove_subgoal(self, index_1based: int, *, reissue: bool = False) -> str:
         """Remove one current subgoal by 1-based index, against the live durable row."""
         from hermes_cli.goals import (
             _live_goal, contract_items,
@@ -251,7 +254,7 @@ class GoalContractCommandsMixin:
             before = list(items)
             removed = items.pop(idx)
             state.subgoals = contract_items("subgoals", items)
-            self._record_explicit_removal(state, "subgoals", before, list(state.subgoals))
+            self._record_explicit_removal(state, "subgoals", before, list(state.subgoals), reissue=reissue)
             return removed
         return self._mutate_current(_apply)
 
@@ -276,7 +279,7 @@ class GoalContractCommandsMixin:
             before = list(items)
             removed = items.pop(idx)
             setattr(state.contract, key, "\n".join(items))
-            self._record_explicit_removal(state, key, before, list(items))
+            self._record_explicit_removal(state, key, before, list(items), reissue=True)
             return removed
         return self._mutate_current(_apply)
 

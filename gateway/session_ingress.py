@@ -644,7 +644,8 @@ async def execute_admission(authority, ref, row):
     from gateway.session_operator import is_viewer_input
     viewer_token = viewer_turn.set(live if is_viewer_input(row) else None)
     api_token = api_execution.set(None)
-    captured = {'post_delivery_owned': True}
+    from gateway.session_automation_retry import capture_claim
+    captured = capture_claim(row, event)
     result_token = execution_result.set(captured)
     token = executing_admission.set(True)
     # This drain, not the handler's unwind, releases the turn's crash marker (see below).
@@ -691,6 +692,7 @@ async def execute_admission(authority, ref, row):
             # before the completion event exists in the replay ring.
             authority.pending_results[row['admission_id']] = {
                 'result': result, 'usage': captured.get('usage', {}),
+                'on_terminal': captured.pop('on_terminal', None),
                 **({'session_usage': captured['session_usage']} if 'session_usage' in captured else {})}
             if not is_api and response:
                 adapter = authority.runner._adapter_for_source(event.source)

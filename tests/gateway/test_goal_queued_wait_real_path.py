@@ -7,7 +7,7 @@ import pytest
 from gateway.platforms.base import MessageEvent, MessageType
 from gateway.turn_context import TurnContext
 from hermes_cli import goals
-from tests.gateway.test_autonomous_wake_pacing import _goal_runner, hermes_home
+from tests.gateway.test_autonomous_wake_pacing import _goal_runner, _inside_drain, hermes_home
 
 
 def _prepare_handler(runner, entry, source):
@@ -91,6 +91,7 @@ async def test_queued_terminal_turn_owns_wait_age(
         if origin:
             assert head.metadata["notification_origin"] == origin
         # The real handler above transfers the terminal identity/origin from the actual drain.
+        _inside_drain(runner, adapter, source)
         await runner._run_post_turn_hooks(
             agent_result=results[-1], source=source, is_internal=False, event=head)
 

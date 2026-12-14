@@ -2379,13 +2379,20 @@ class GatewayInboundMixin(
             except TurnLeaseTimeoutError as exc:
                 # The bounded wait expired or its durable spool failed. No turn ran,
                 # so refund the wake tick and bypass the /goal judge for the resend notice.
+                await self._release_unsettled_loop_tick(event, ran=False)
+                from gateway.platforms.event import is_goal_continuation_event
+                from gateway.session_automation_retry import held_runtime_refusal
+                if is_goal_continuation_event(event) and held_runtime_refusal(event, {
+                    "final_response": "", "failed": True, "completed": False,
+                    "error": str(exc), "pre_execution_runtime_refusal": True,
+                }):
+                    return None
                 logger.error(
                     "Cannot run queued turn for routing key %s on session %s: "
                     "turn-lease wait expired or input could not be preserved; "
                     "transcript load was not started and the user must resend",
                     _quick_key, exc.session_id,
                 )
-                await self._release_unsettled_loop_tick(event, ran=False)
                 return t("gateway.busy.another_turn_running")
             try:
                 if not getattr(event, "_gateway_compression_deferred", False):

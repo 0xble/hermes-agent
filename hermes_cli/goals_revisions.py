@@ -18,6 +18,31 @@ CONTINUATION_RETRY_SECONDS = 60
 CONTINUATION_MAX_EMPTY = 3
 
 
+def pause_continuation_failure(state, reason: str) -> None:
+    state.clear_wait()
+    state.status = "paused"
+    state.paused_reason = reason
+    state.paused_by = "system"
+    state.consecutive_no_progress = 0
+    state.backoff_level = 0
+
+
+def _transfer_wake(state, retry_count: int, reason: str) -> None:
+    """This turn never ran. Transfer ownership without charging a failure or pacing a new turn."""
+    state.clear_wait(preserve_notice_key=True)
+    state.waiting_since = state.waiting_until = time.time()
+    state.waiting_retry_count = retry_count
+    state.waiting_reason = reason
+    state.last_automatic_continuation_at = 0.0
+
+
+def replace_instance(state) -> None:
+    state.created_at = max(time.time(), float(state.created_at or 0.0) + 1e-6)
+    state.waiting_retry_count = 0
+    state.spent_retry_wake_at = state.waiting_failed_wake_at = 0.0
+    state.consecutive_continuation_failures = 0
+
+
 def _paused_by_contract_verdict(state) -> bool:
     """Whether the judge paused this goal over its contract (a BLOCKED verdict).
 
@@ -294,7 +319,7 @@ class GoalRevisionsMixin:
         previous = snapshot()
         lift_judge_pause = _paused_by_contract_verdict(state)
         state.goal = goal
-        state.created_at = max(time.time(), float(state.created_at or 0.0) + 1e-6)
+        replace_instance(state)
         if contract is not None:
             # A sparse edit must not turn omission into user-authorized removal. Typed
             # GoalContract values are complete contracts, mappings patch only named fields.
@@ -313,7 +338,6 @@ class GoalRevisionsMixin:
         # Per-objective judge bookkeeping restarts with the new objective.
         state.consecutive_parse_failures = 0
         state.consecutive_transport_failures = 0
-        state.consecutive_continuation_failures = 0
         state.consecutive_no_progress = 0
         state.backoff_level = 0
         state.last_progress_fingerprint = None
@@ -334,6 +358,7 @@ class GoalRevisionsMixin:
 
     @staticmethod
     def _resume_state(state, *, reset_budget: bool) -> None:
+        state.last_wake_control_at = time.time()
         state.status = "active"
         state.paused_reason = None
         state.paused_by = ""
@@ -345,9 +370,24 @@ class GoalRevisionsMixin:
             state.turns_used = 0
 
     @snapshot_control
+    def stop_waiting(self, *, resume: bool = False) -> bool:
+        """Release a barrier. A manual unwait transfers its wake instead of discarding it."""
+        def _apply(s):
+            if s is None or (s.waiting_on_pid is None and s.waiting_on_session is None
+                             and not s.waiting_on_user_message and not s.waiting_until):
+                return False
+            if resume and s.status == 'active':
+                _transfer_wake(s, s.waiting_retry_count, 'Wait barrier released')
+            else:
+                s.clear_wait()
+            return True
+        return self._mutate_current(_apply)
+
+    @snapshot_control
     def rearm_after_empty_continuation(
         self, *, expected_instance: Optional[float] = None, turn_started_at: Optional[float] = None,
         retry_seconds: int = CONTINUATION_RETRY_SECONDS, max_empty: int = CONTINUATION_MAX_EMPTY,
+        spend_retry: bool = False, unstarted_retry_count: Optional[int] = None,
     ) -> Optional[str]:
         """A continuation turn ended with no usable response, so no post-turn judge will queue the
         next one. Park the goal on a short timed wait so the idle watcher retries it once.
@@ -361,17 +401,18 @@ class GoalRevisionsMixin:
                 return None
             if expected_instance is not None and state.created_at != expected_instance:
                 return None
-            if turn_started_at is not None and state.last_turn_at > turn_started_at:
+            if turn_started_at is not None and max(state.last_turn_at, state.last_wake_control_at) > turn_started_at:
                 return None  # a newer turn was already judged; nothing is stranded
+            # A reconnect can transfer a spent budget right up to this writer transaction.
+            spent = bool(turn_started_at and state.spent_retry_wake_at == turn_started_at)
+            if unstarted_retry_count is not None:
+                _transfer_wake(state, max(unstarted_retry_count, int(spent)), 'Shutdown before continuation started')
+                return 'rearmed'
             failures = state.consecutive_continuation_failures + 1
-            if failures >= max_empty:
+            if spent or failures >= max_empty:
                 state.consecutive_continuation_failures = failures
-                state.clear_wait()
-                state.status = "paused"
-                state.paused_reason = f"continuation turn produced no response {failures} times in a row"
-                state.paused_by = "system"
-                state.consecutive_no_progress = 0
-                state.backoff_level = 0
+                pause_continuation_failure(state, "synthetic turn retry exhausted" if spent else
+                                           f"continuation turn produced no response {failures} times in a row")
                 return "paused"
             state.consecutive_continuation_failures = failures
             state.clear_wait(preserve_notice_key=True)
@@ -384,6 +425,8 @@ class GoalRevisionsMixin:
             state.waiting_seconds = retry_seconds
             state.waiting_reason = "continuation turn produced no response"
             state.waiting_since = now
+            state.waiting_retry_count = int(spend_retry)
+            state.waiting_failed_wake_at = turn_started_at or 0.0
             return "rearmed"
         return self._mutate_current(_apply)
 
