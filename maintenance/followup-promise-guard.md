@@ -22,7 +22,11 @@ Check the final state, not just the original create receipt. The scheduler
 owns eligibility in `cron/jobs_oneshot.py`. A recurring job with a budget of
 1 run is not a one-shot. A claimed or started occurrence cannot detect its
 own stall. An expired occurrence will be held as missed even if a listing
-still shows it as enabled.
+still shows it as enabled. Check the stored record before display formatting
+can hide a pause marker. The profile scheduler must not be known inactive.
+Probe once at the end of the turn. If the probe is inconclusive, retain the
+latest explicit readiness result from this turn. An inactive scheduler does
+not invalidate an independent local goal or loop.
 
 To verify an existing one-shot without editing it, pass its exact `job_id`
 with `action=list`. Only the matching ID is formatted, so an unrelated job

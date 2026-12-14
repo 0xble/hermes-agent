@@ -109,7 +109,7 @@ def pending_oneshot(job: dict) -> bool:
     schedule = job.get("schedule")
     if not isinstance(schedule, dict) or schedule.get("kind") != "once":
         return False
-    if not job.get("enabled") or jobs.is_terminal_job(job) or job.get("fire_claim") or job.get("run_claim"):
+    if not jobs.is_job_runnable(job) or jobs.is_terminal_job(job) or job.get("fire_claim") or job.get("run_claim"):
         return False
     repeat = job.get("repeat")
     if not isinstance(repeat, dict) or repeat.get("times") != 1 or repeat.get("completed", 0) != 0:

@@ -76,7 +76,7 @@ def _cron_job_delivers_here(job_id: str) -> bool:
     from gateway.session_context import get_session_env
 
     try:
-        job = jobs.get_job(job_id)
+        job = jobs.get_raw_job(job_id)
         if not job or not jobs_oneshot.pending_oneshot(job):
             return False
     except Exception:
@@ -101,7 +101,7 @@ def _cron_job_delivers_here(job_id: str) -> bool:
     )
 
 
-def _is_handle(name: str, arguments: dict, result: dict, seen: set[str]) -> bool:
+def _is_handle(name: str, arguments: dict, result: dict, seen: dict[str, bool]) -> bool:
     if result.get("success") is not True or result.get("error"):
         return False
     action = str(arguments.get("action") or result.get("action") or "").strip().lower()
@@ -130,7 +130,7 @@ def _is_handle(name: str, arguments: dict, result: dict, seen: set[str]) -> bool
                     target = target.partition("/")[2]
             if not requester or target != requester:
                 return False
-        seen.add(name)
+        seen[name] = True
         return (
             action in _GOAL_LOOP_WAKE_ACTIONS
             and result.get("persisted") is True
@@ -138,6 +138,13 @@ def _is_handle(name: str, arguments: dict, result: dict, seen: set[str]) -> bool
             and result.get("loop_status", "active") == "active"
         )
     if name not in ("cronjob", "cronjob_manage"):
+        return False
+    # Readiness belongs to the profile, not one job. Keep the newest known
+    # answer even when a later update/resume carries no liveness field.
+    reported = result.get("gateway_running")
+    if isinstance(reported, bool):
+        seen.setdefault("gateway_running", reported)
+    if "cron_candidate" in seen:
         return False
     if action == "list":
         # A general listing is not evidence for a particular promise.
@@ -151,10 +158,13 @@ def _is_handle(name: str, arguments: dict, result: dict, seen: set[str]) -> bool
         job_id = _object(result.get("job")).get("job_id")
     else:
         return False
-    return isinstance(job_id, str) and bool(job_id) and _cron_job_delivers_here(job_id)
+    if isinstance(job_id, str) and job_id and _cron_job_delivers_here(job_id):
+        # Keep scanning for readiness evidence and independent local wakes.
+        seen["cron_candidate"] = True
+    return False
 
 
-def _call_has_handle(call: dict, result: dict, seen: set[str]) -> bool:
+def _call_has_handle(call: dict, result: dict, seen: dict[str, bool]) -> bool:
     fn = call.get("function") or {}
     name = fn.get("name")
     if name in _WAKE_TOOLS:
@@ -196,7 +206,7 @@ def turn_has_wake_handle(messages: list[dict], turn_user_idx: int | None = None)
     if (isinstance(turn_user_idx, int) and 0 <= turn_user_idx < len(messages)
             and messages[turn_user_idx].get("role") == "user"):
         anchored, messages = True, messages[turn_user_idx + 1:]
-    seen: set[str] = set()
+    seen: dict[str, bool] = {}
     results: dict[str, Any] = {}
     for row in reversed(messages):
         role = row.get("role")
@@ -208,7 +218,14 @@ def turn_has_wake_handle(messages: list[dict], turn_user_idx: int | None = None)
             for call in reversed(row.get("tool_calls") or ()):
                 if (call_id := call.get("id")) in results and _call_has_handle(call, _object(results.pop(call_id)), seen):
                     return True
-    return False
+    if "cron_candidate" not in seen:
+        return False
+    from hermes_cli.cron import _builtin_gateway_liveness
+
+    # A live probe supersedes receipts. Unknown is neutral, not a recovery
+    # from a known outage or a reason to reject a healthy stored check.
+    ready = _builtin_gateway_liveness()
+    return seen.get("gateway_running", True) if ready is None else ready
 
 
 def promise_guard_applies(agent: Any) -> bool:

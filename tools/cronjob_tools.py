@@ -1304,7 +1304,7 @@ CRONJOB_SCHEMA = {
             },
             "job_id": {
                 "type": "string",
-                "description": "Required for update/pause/resume/remove/run/cancel."
+                "description": "Required for update/pause/resume/remove/run/cancel. For list, optionally filter by exact ID (not name). No match returns an empty list."
             },
             "pinned": {
                 "type": "boolean",
