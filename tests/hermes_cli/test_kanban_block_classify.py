@@ -58,6 +58,18 @@ def test_typed_block_classifies_untyped_breaker_block(kanban_home, monkeypatch):
         assert len(kb.list_runs(conn, tid)) == 2
 
 
+def test_classify_in_place_keeps_the_question_on_the_blocked_event(kanban_home, monkeypatch):
+    monkeypatch.setattr(kb, "_pid_alive", lambda pid: False)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="ceiling", assignee="worker", max_runtime_seconds=1)
+        _time_out_once(conn, tid)
+        _time_out_once(conn, tid)
+        question = "Raise the runtime ceiling to 2 h? Recommend yes."
+        assert kb.block_task(conn, tid, reason="decision", kind="needs_input", question=question) is True
+        blocked = [e for e in kb.list_events(conn, tid) if e.kind == "blocked"]
+        assert [(e.payload or {}).get("question") for e in blocked] == [question]
+
+
 def test_typed_block_still_refuses_typed_or_live_blocked_cards(kanban_home, monkeypatch):
     monkeypatch.setattr(kb, "_pid_alive", lambda pid: False)
     with kbc.connect() as conn:

@@ -856,9 +856,20 @@ def _handle_block(args: dict, **kw) -> str:
     reason = _redact(
         _require_text(args, "reason", "reason is required — explain what input you need"))
     kind = args.get("kind")
+    raw_question = args.get("question")
+    _check(raw_question is None or isinstance(raw_question, str), "question must be a string")
+    question = _redact(raw_question.strip()) if raw_question and raw_question.strip() else None
     with _board(args.get("board")) as (kb, conn):
         _check(kind is None or kind in kb.VALID_BLOCK_KINDS,
                f"kind must be one of {sorted(kb.VALID_BLOCK_KINDS)} (or omit it)")
+        # needs_input reads as waiting on Brian, so it must carry the exact decision. A wait on a PR,
+        # CI, review, queue or other event has no human to answer and nothing to wake it.
+        _check(kind != "needs_input" or question,
+               "kind='needs_input' requires `question`: the exact decision only Brian can make, plus "
+               "your recommended answer. If you are waiting on a PR, CI, a review, a queue or any "
+               "other external event, no human can answer and nothing will wake the card: use "
+               "kind='dependency' with no parent (a timed wait that wakes itself) or "
+               "kanban_schedule(until=<ISO8601>) instead.")
         # The goal loop treats ANY blocked status as terminal, so kanban_block
         # would be an escape hatch around the completion judge: goal_mode tasks
         # may only block on genuine external blockers.
@@ -876,7 +887,8 @@ def _handle_block(args: dict, **kw) -> str:
                f"(a quota reset, CI, an external party), call kanban_schedule with a future `until` "
                f"instead of ending your turn. If the task is actually finished or cannot proceed for "
                f"another reason, call kanban_complete — the completion judge will evaluate it.")
-        ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
+        ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid),
+                           question=question)
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
         landed = kb.get_task(conn, tid)
         extra: dict = {"block_kind": landed.block_kind}
