@@ -30,7 +30,7 @@ def test_concurrent_local_restore_does_not_kill_authorization():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('state', ['queued', 'expired', 'reclaimed', 'slow', 'lost', 'persistent', 'wrong_owner', 'unknown', 'missing'])
+@pytest.mark.parametrize('state', ['queued', 'expired', 'run_expired', 'task_expired', 'retry', 'transient', 'reclaimed', 'slow', 'lost', 'persistent', 'wrong_owner', 'unknown', 'missing'])
 async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
     from gateway import run, session_local_recovery
     from gateway.config import GatewayConfig
@@ -58,7 +58,7 @@ async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
     def preflight(*args):
         if (not entered.is_set() or state == 'persistent') and list_session_admissions(owner.db, session_id=args[1]):
             loop.call_soon_threadsafe(entered.set)
-            if state == 'slow':
+            if state in ('slow', 'retry'):
                 asyncio.run_coroutine_threadsafe(release.wait(), loop).result(10)
             else:
                 raise RuntimeError('preclaim failure')
@@ -73,20 +73,25 @@ async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
         with closing(connect(board='owned')) as board:
             _set_worker_pid(board, task.id, os.getpid())
             monkeypatch.setattr(session_local_recovery, 'restore_local_session', preflight)
-            accepted = await run_task(client, params)
+            if state == 'retry':
+                accepted = await _retry_before_commit(owner, client, params, monkeypatch)
+            else:
+                accepted = await run_task(client, params)
             sid = accepted['session_id']
             from gateway.session_contract import SessionRef
             ref = SessionRef(owner.profile_id, sid)
             live = owner.sessions[sid]
             await asyncio.wait_for(entered.wait(), 5)
             first = live.task
-            if state != 'slow':
+            if state not in ('slow', 'retry'):
                 with pytest.raises(RuntimeError, match='preclaim failure'):
                     await first
             board_changes = {
                 'reclaimed': ("UPDATE tasks SET status='ready', current_run_id=NULL",),
                 'expired': ('UPDATE tasks SET claim_expires=1, last_heartbeat_at=1',
                             'UPDATE task_runs SET claim_expires=1'),
+                'run_expired': ('UPDATE task_runs SET claim_expires=1',),
+                'task_expired': ('UPDATE tasks SET claim_expires=1',),
                 'wrong_owner': ("UPDATE task_events SET payload=json_set(payload,'$.birth',0) "
                                 "WHERE kind='owner_admitted'",),
                 'lost': ("UPDATE tasks SET worker_started_at='recycled|1'",),
@@ -106,10 +111,17 @@ async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
             board.commit()
             aid = accepted['receipt']['admission_id']
             assert not observed
+            if state == 'transient':
+                with monkeypatch.context() as m:
+                    def unreadable(*args):
+                        raise OSError('board temporarily unreadable')
+                    m.setattr('gateway.session_kanban._wakeable_card', unreadable)
+                    await client.receipt(ref, {'admission_id': aid})
+                    assert live.task is first
             await asyncio.gather(*(client.receipt(ref, {'admission_id': aid}) for _ in range(3)))
             if state == 'reclaimed':
                 assert (await run_task(client, params))['receipt']['admission_id'] == aid
-            if state == 'slow':
+            if state in ('slow', 'retry'):
                 assert live.task is first
                 release.set()
             if state == 'persistent':
@@ -119,7 +131,7 @@ async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
                     await second
                 await client.receipt(ref, {'admission_id': aid})
                 assert live.task is second
-            elif state in ('reclaimed', 'lost', 'wrong_owner', 'unknown'):
+            elif state in ('expired', 'task_expired', 'run_expired', 'reclaimed', 'lost', 'wrong_owner', 'unknown'):
                 assert live.task is first
             else:
                 await live.task
@@ -131,3 +143,61 @@ async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
         release.set()
         await client.close()
         owner.db.close()
+
+
+async def _retry_before_commit(owner, client, params, monkeypatch):
+    from gateway.session_kanban import run_task
+    from gateway.session_controls import AuthorityConnection
+    submit = owner.submit
+    paused, resume = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def gated(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            paused.set()
+            await resume.wait()
+        return await submit(*args, **kwargs)
+
+    monkeypatch.setattr(owner, 'submit', gated)
+    other = AuthorityConnection(owner, object(), {'user_id': 'owner', 'native_bootstrap': True})
+    original = asyncio.create_task(run_task(client, params))
+    await asyncio.wait_for(paused.wait(), 5)
+    from gateway import session_authority
+    waiting = asyncio.Event()
+    turn = session_authority.keyed_turn
+    monkeypatch.setattr(session_authority, 'keyed_turn', lambda table, key: turn(table, key, queued=waiting.set))
+    retry = asyncio.create_task(run_task(other, params))
+    try:
+        # The queued caller must observe the original write even if that socket goes away.
+        await asyncio.wait_for(waiting.wait(), 5)
+        original.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await original
+        resume.set()
+        answer = await asyncio.wait_for(retry, 5)
+        assert len(calls) == 1
+        return answer
+    finally:
+        resume.set()
+        await other.close()
+
+
+@pytest.mark.parametrize('change', ["UPDATE task_runs SET claim_expires=1",
+                                    "UPDATE tasks SET claim_expires=NULL",
+                                    "UPDATE tasks SET status='ready',current_run_id=NULL"])
+def test_claim_lost_before_bind(tmp_path, monkeypatch, change):
+    from dataclasses import asdict
+    from gateway.session_kanban import bind_worker_context, build_kanban_policy
+    from hermes_cli.kanban_db_connect import connect
+    from hermes_state_runtime import RuntimeStoreError
+    _, _, connection, params = _claimed_card(tmp_path, monkeypatch)
+    policy, _ = build_kanban_policy(connection, params, {
+        'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': []}})
+    monkeypatch.setattr('gateway.session_kanban._watch_submitter', lambda *_: pytest.fail('stale bind'))
+    with closing(connect(board='owned')) as board:
+        board.execute(change)
+        board.commit()
+        with pytest.raises(RuntimeStoreError, match='stale_kanban_claim'):
+            bind_worker_context({'policy': asdict(policy)})
+        assert not board.execute("SELECT 1 FROM task_events WHERE kind='worker_bound'").fetchone()

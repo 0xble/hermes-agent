@@ -259,6 +259,32 @@ def bind_run_worker_session(conn, run_id, session_id):
 async def run_task(connection, params):
     if not connection.native_owner or 'session:create' not in connection.actor.capabilities:
         raise RuntimeStoreError('permission_denied')
+    from gateway.session_authority import keyed_turn
+    from gateway.session_runtime_workers import track_mutation
+    # Keep a lost socket from separating the marker from its original submission.
+    # A reconnect waits for that commit, not for the worker to finish.
+    authority = connection.authority
+    turns = vars(authority).setdefault('_kanban_turns', {})
+    request_id = 'kanban:' + json.dumps([params.get('board'), params.get('task_id'), params.get('run_id')], separators=(',', ':'))
+
+    async def settle():
+        async with keyed_turn(turns, request_id):
+            return await _run_attempt(connection, params, request_id)
+
+    return await asyncio.shield(track_mutation(authority, settle()))
+
+
+def _live_claim(conn, context):
+    return conn.execute(
+        "SELECT t.worker_pid, t.worker_started_at, r.last_heartbeat_at, r.worker_pid AS run_pid, "
+        "r.worker_started_at AS run_birth FROM tasks t JOIN task_runs r ON r.id=t.current_run_id "
+        "WHERE t.id=? AND r.task_id=t.id AND r.id=? AND t.status='running' AND r.status='running' "
+        "AND t.claim_lock=? AND r.claim_lock=t.claim_lock "
+        "AND t.claim_expires>unixepoch() AND r.claim_expires>unixepoch()",
+        (context['task_id'], context['run_id'], context['claim_lock'])).fetchone()
+
+
+async def _run_attempt(connection, params, request_id):
     from gateway.run import _load_gateway_config
     from gateway.session_local import create_local_session_async
     from gateway.session_contract import Submission
@@ -271,9 +297,6 @@ async def run_task(connection, params):
     # same session. The Kanban claim check and its marker share one off-loop transaction, so it
     # then meets that marker (same session) or a stale claim.
     owner_db = str(await asyncio.to_thread(Path(authority.db.db_path).resolve))
-    # The dispatcher attempt is the durable request identity, including after the
-    # task closes. Retry checks the saved claim, never reinterprets updated cards.
-    request_id = 'kanban:' + json.dumps([params.get('board'), params.get('task_id'), params.get('run_id')], separators=(',', ':'))
     sid = local_identity(authority.profile_id, connection.actor.subject, request_id)
     saved = local_receipt(authority.db, sid) if authority.db.get_session(sid) is not None else None
     if saved:
@@ -315,13 +338,12 @@ async def run_task(connection, params):
                 # be between resume and submit, or the claim may already have closed.
                 return False
             else:
-                task = kb.get_task(conn, params['task_id'])
-                if not (task and task.status == 'running' and task.current_run_id == params['run_id'] and task.claim_lock == params['claim_lock']):
+                if not _live_claim(conn, context):
                     raise RuntimeStoreError('stale_kanban_claim')
-                kb._append_event(conn, task.id, 'owner_admitted',
+                kb._append_event(conn, params['task_id'], 'owner_admitted',
                     {'db': owner_db, 'session_id': ref.session_id,
                      'request_id': request_id, 'pid': os.getpid(), 'birth': worker_birth(psutil.Process())},
-                    run_id=task.current_run_id)
+                    run_id=params['run_id'])
             # The run row exists from claim time, before any session does; the admitted
             # session is the one the worker executes under, so the run names it from here.
             bind_run_worker_session(conn, params['run_id'], ref.session_id)
@@ -329,29 +351,25 @@ async def run_task(connection, params):
     from gateway.session_runtime_workers import tracked_write
     first_request = await tracked_write(authority, admit_claim)
     await connection.resume(ref, {})
-    # Finite like the `chat -q` worker it replaced: nobody can answer an approval or clarify in a
-    # card (approvals.single_query_mode applies). Never unattended: that is `-z`'s auto-approval.
-    # Read the original receipt, including cards admitted before the finite marker.
-    from hermes_state_runtime import find_session_admission
-    committed = None if first_request else await asyncio.to_thread(find_session_admission, authority.db,
-        principal_id=connection.actor.subject, session_id=ref.session_id, request_id=request_id)
-    if committed is not None:
+    payload = {'text': f'work kanban task {params["task_id"]}', 'finite': True}
+    card = {k: context[k] for k in ('board', 'task_id', 'run_id')}
+    if first_request:
+        receipt = await authority.submit(connection.actor, Submission(request_id, ref, payload, 'queue'),
+                                         _kanban_card=card)
+    else:
+        # Even an exact replay through submit schedules the FIFO. Only read here.
+        from hermes_state_runtime import find_session_admission
+        from hermes_state_terminal import retry_terminal_admission
+        identity = dict(principal_id=connection.actor.subject, session_id=ref.session_id, request_id=request_id)
+        committed = await asyncio.to_thread(find_session_admission, authority.db, **identity)
+        if committed is None:
+            committed = await asyncio.to_thread(retry_terminal_admission, authority.db, **identity,
+                epoch=authority.epoch, payload={**payload, 'kanban_card_v1': card})
+        if committed is None:
+            raise RuntimeStoreError('stale_kanban_claim')
         receipt = await authority.receipt(connection.actor, ref, committed['admission_id'])
         if receipt.status == 'queued' and receipt.execution_generation is None:
             await wake_stranded_card(connection, ref, receipt)
-        return {'session_id': ref.session_id, 'receipt': asdict(receipt)}
-
-    def lookup_only(_conn):
-        # A terminal tombstone or a concurrent original commit is still readable, but
-        # absence behind a marker is never authority to create a fresh admission.
-        raise RuntimeStoreError('stale_kanban_claim')
-
-    payload: dict = {'text': f'work kanban task {params["task_id"]}'}
-    payload['finite'] = True
-    # Trusted producer marker: the owner can settle a card lost across restart.
-    card = {'board': context.get('board'), 'task_id': params['task_id'], 'run_id': params['run_id']}
-    receipt = await authority.submit(connection.actor, Submission(request_id, ref, payload, 'queue'),
-                                     _kanban_card=card, _authorize_write=None if first_request else lookup_only)
     return {'session_id': ref.session_id, 'receipt': asdict(receipt)}
 
 
@@ -386,14 +404,12 @@ def _wakeable_card(authority, sid, admission_id, subject):
     with closing(sqlite3.connect(Path(context['db']).as_uri() + '?mode=ro', uri=True)) as board:
         board.row_factory = sqlite3.Row
         board.execute('BEGIN')
-        claim = board.execute(
-            "SELECT t.worker_pid, t.worker_started_at FROM tasks t JOIN task_runs r ON r.id=t.current_run_id "
-            "WHERE t.id=? AND r.task_id=t.id AND r.id=? AND t.status='running' AND r.status='running' "
-            "AND t.claim_lock=? AND r.claim_lock=t.claim_lock AND r.last_heartbeat_at IS NULL "
-            "AND t.worker_pid=r.worker_pid AND t.worker_started_at=r.worker_started_at",
-            (tid, run, context['claim_lock'])).fetchone()
+        claim = _live_claim(board, context)
+        if (not claim or claim['last_heartbeat_at'] is not None or claim['worker_pid'] != claim['run_pid']
+                or claim['worker_started_at'] != claim['run_birth']):
+            return False
         marker = _owner_receipt(board, tid) or {}
-        return bool(claim and claim['worker_started_at'] and marker.get('session_id') == sid
+        return bool(claim['worker_started_at'] and marker.get('session_id') == sid
                     and marker.get('request_id') == request and marker.get('pid') == os.getpid()
                     and marker.get('birth') == worker_birth(psutil.Process())
                     and marker.get('db') == str(Path(authority.db.db_path).resolve())
@@ -412,7 +428,6 @@ async def wake_stranded_card(connection, ref, receipt):
     failed = live.task
     if failed.cancelled() or failed.exception() is None or 'session:create' not in connection.actor.capabilities:
         return
-    live.kanban_recovery = receipt.admission_id
     try:
         eligible = await asyncio.to_thread(_wakeable_card, authority, ref.session_id,
                                            receipt.admission_id, connection.actor.subject)
@@ -423,6 +438,7 @@ async def wake_stranded_card(connection, ref, receipt):
             and not authority.retiring and not authority.runner._draining):
         logging.getLogger(__name__).warning('Waking failed Kanban drain for admission %s', receipt.admission_id)
         authority._schedule(ref)
+        live.kanban_recovery = receipt.admission_id
 
 
 def bind_worker_context(frame):
@@ -452,19 +468,17 @@ def bind_worker_context(frame):
     from hermes_cli import kanban_db as kb
     with connect_closing(Path(context['db'])) as conn:
         with kb.write_txn(conn):
-            task = kb.get_task(conn, context['task_id'])
-            if (task is None or task.status != 'running' or task.current_run_id != context['run_id']
-                    or task.claim_lock != context['claim_lock']):
+            if not _live_claim(conn, context):
                 raise RuntimeStoreError('stale_kanban_claim')
             # The dispatcher's spawned worker stays the run's pid (reclaim, timeout and operator
             # kills target it; ``_watch_submitter`` ties this interpreter's life to it). The bound
             # interpreter is recorded beside it so a sweep can tell when the attempt is truly gone.
             from hermes_cli.kanban_db_dispatch import UNVERIFIED_WORKER_FINGERPRINT, _process_fingerprint
             fingerprint = _process_fingerprint(os.getpid()) or UNVERIFIED_WORKER_FINGERPRINT
-            kb._append_event(conn, task.id, 'worker_bound', {'pid': os.getpid(), 'claim_lock': context['claim_lock'],
+            kb._append_event(conn, context['task_id'], 'worker_bound', {'pid': os.getpid(), 'claim_lock': context['claim_lock'],
                              'started_at': fingerprint}, run_id=context['run_id'])
             claimed = conn.execute("SELECT payload, created_at FROM task_events WHERE task_id=? AND run_id=? AND kind='claimed' ORDER BY id DESC LIMIT 1",
-                                   (task.id, context['run_id'])).fetchone()
+                                   (context['task_id'], context['run_id'])).fetchone()
     # Heartbeats extend the claim by the TTL the dispatcher claimed it with (a spawned worker
     # inherited it from the dispatcher's environment); this daemon's own default is not that.
     expires = json.loads(claimed[0]).get('expires') if claimed else None
