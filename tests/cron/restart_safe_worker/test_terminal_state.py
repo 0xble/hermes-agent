@@ -74,6 +74,37 @@ def test_worker_that_exits_zero_without_a_terminal_row_exits_non_zero(
     assert "exit(0)" in row["error"]
 
 
+@pytest.mark.parametrize("record", [None, {"status": "unexpected"}])
+def test_worker_cannot_confirm_terminal_state(tmp_path, execution_ledger, monkeypatch, record):
+    scheduler, _, payload, ack = _adopted_worker_payload(tmp_path, execution_ledger, monkeypatch)
+    monkeypatch.setattr(scheduler, "run_one_job", lambda *a, **k: True)
+    monkeypatch.setattr(scheduler, "get_execution", lambda _id: record)
+
+    assert scheduler._run_external_worker_payload(payload, ack) is False
+
+
+@pytest.mark.parametrize(("code", "expected"), [(None, 1), (0, 1), (7, 7)])
+def test_setup_exit_before_adoption_is_not_success(
+    tmp_path, execution_ledger, monkeypatch, code, expected
+):
+    scheduler, execution_id, payload, ack = _adopted_worker_payload(
+        tmp_path, execution_ledger, monkeypatch)
+
+    def exit_setup(_home):
+        raise SystemExit(code)
+
+    monkeypatch.setattr("hermes_cli.env_loader.hydrate_profile_secret_sources", exit_setup)
+    monkeypatch.setattr("hermes_logging.setup_logging", lambda **kw: None)
+    monkeypatch.setattr(scheduler, "finish_worker_boot", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["cron.scheduler", "--external-worker-file", str(payload),
+                                      "--ack-file", str(ack)])
+    with pytest.raises(SystemExit) as exited:
+        scheduler._main()
+    assert exited.value.code == expected
+    assert not ack.exists()
+    assert execution_ledger.get_execution(execution_id)["status"] == "claimed"
+
+
 def test_worker_that_finished_its_row_is_not_rewritten(
     tmp_path, execution_ledger, monkeypatch
 ):

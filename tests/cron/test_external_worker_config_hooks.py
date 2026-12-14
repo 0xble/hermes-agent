@@ -70,6 +70,7 @@ def test_worker_registers_owning_profile_config_hooks(homes, tmp_path, monkeypat
     )
     monkeypatch.setattr(scheduler, "run_one_job", lambda *a, **k: True)
 
+    monkeypatch.setattr(scheduler, "get_execution", lambda _id: {"status": "completed"})
     assert scheduler._run_external_worker_payload(payload, tmp_path / "exec-1.ready") is True
     # Registered under the OWNING profile's home key, not the launch home's.
     profile_key = hermes_home_key(profile)

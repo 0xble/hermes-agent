@@ -4406,12 +4406,15 @@ def _settle_unterminated_worker_execution(execution_id: str, detail: str) -> boo
     under an owner that is about to exit 0, which the gateway can only file as ``unknown`` (#7709).
     The worker is the one process that knows it took such an exit, so it records the failed attempt and
     the caller exits non-zero. A raise already exits non-zero and keeps its stderr-tail ``unknown``
-    contract, except ``SystemExit(0)``. True when it had to settle one.
+    contract, except ``SystemExit(0)``. True when the worker must fail.
     """
     try:
         record = get_execution(execution_id)
-        if not record or record.get("status") not in ("claimed", "running"):
+        if record and record.get("status") in _TERMINAL_STATES:
             return False
+        if not record or record.get("status") not in ("claimed", "running"):
+            logger.error("Cannot verify terminal state for cron execution %s", execution_id)
+            return True
         logger.error(
             "Cron external worker ending without a terminal state for execution %s (%s); "
             "recording a failed attempt", execution_id, detail)
@@ -5070,27 +5073,38 @@ from cron.scheduler_preflight import (
 )
 
 
+def _external_worker_main() -> int:
+    finish_worker_boot()  # may relaunch: before the payload is read and the ack published
+    import argparse
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--external-worker-file", type=Path, required=True)
+    parser.add_argument("--ack-file", type=Path, required=True)
+    args = parser.parse_args()
+    # The gateway spawns this worker with stdout on DEVNULL and stderr on a
+    # capture file it only reads back if we die before the ack; without a
+    # log handler every adoption/ack failure below would otherwise be
+    # invisible to the persistent log.
+    try:
+        from hermes_logging import setup_logging
+
+        setup_logging(hermes_home=_get_hermes_home(), mode="cron")
+    except Exception:
+        logger.exception("Cron external worker could not set up its log handler")
+    return 0 if _run_external_worker_payload(args.external_worker_file, args.ack_file) else 1
+
+
 def _main() -> int:
     """``python -m cron.scheduler`` body, run from the canonical ``cron.scheduler`` module."""
     if "--external-worker-file" in sys.argv:
-        finish_worker_boot()  # may relaunch: before the payload is read and the ack published
-        import argparse
-
-        parser = argparse.ArgumentParser(add_help=False)
-        parser.add_argument("--external-worker-file", type=Path, required=True)
-        parser.add_argument("--ack-file", type=Path, required=True)
-        args = parser.parse_args()
-        # The gateway spawns this worker with stdout on DEVNULL and stderr on a
-        # capture file it only reads back if we die before the ack; without a
-        # log handler every adoption/ack failure below would otherwise be
-        # invisible to the persistent log.
         try:
-            from hermes_logging import setup_logging
-
-            setup_logging(hermes_home=_get_hermes_home(), mode="cron")
-        except Exception:
-            logger.exception("Cron external worker could not set up its log handler")
-        return 0 if _run_external_worker_payload(args.external_worker_file, args.ack_file) else 1
+            return _external_worker_main()
+        except SystemExit as exc:
+            # Boot, profile hooks and cleanup can exit outside the adopted job body.
+            if exc.code is None or (isinstance(exc.code, int) and exc.code % 256 == 0):
+                logger.error("Cron worker exited before confirming a terminal result")
+                raise SystemExit(1) from exc
+            raise
     from hermes_agent.compat import install as _install_compat
 
     _install_compat()

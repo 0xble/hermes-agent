@@ -80,6 +80,7 @@ def test_worker_hydrates_owning_profile_plugin_secret_source(homes, tmp_path, mo
 
     monkeypatch.setattr(scheduler, "run_one_job", capture)
 
+    monkeypatch.setattr(scheduler, "get_execution", lambda _id: {"status": "completed"})
     assert scheduler._run_external_worker_payload(payload, tmp_path / "exec-1.ready") is True
     assert scopes and scopes[0].get("TESTVAULT_API_KEY") == "stub-vault-key"
 
@@ -128,5 +129,6 @@ def test_worker_reads_owning_profiles_vault_bootstrap(homes, tmp_path, monkeypat
 
     monkeypatch.setattr(scheduler, "run_one_job", capture)
 
+    monkeypatch.setattr(scheduler, "get_execution", lambda _id: {"status": "completed"})
     assert scheduler._run_external_worker_payload(payload, tmp_path / "exec-1.ready") is True
     assert values == ["profile-file", "bootstrap-file", "profile-override", None]
