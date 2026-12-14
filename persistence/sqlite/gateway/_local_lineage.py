@@ -42,9 +42,12 @@ def moved_receipts(conn, target_ids=None, *, owners=None):
         params.append(json.dumps(list(target_ids)))
     hint = f" INDEXED BY {index}" if index else ""
     rows = rows.format(hint=hint)
+    # The owner recheck constructs exact prefixed keys below. Only the partial
+    # indexes need a prefix range, which can otherwise scan unrelated receipts.
+    prefix = f"m.key GLOB '{POLICY_PREFIX}*' AND " if index else ""
     query = (
         f"SELECT substr(m.key, ?), s.id, s.source FROM {rows} "
-        f"ON s.id = {target} WHERE m.key GLOB '{POLICY_PREFIX}*' AND s.session_key IS NOT NULL "
+        f"ON s.id = {target} WHERE {prefix}s.session_key IS NOT NULL "
         "AND s.session_key IS NOT CASE WHEN json_valid(m.value) THEN json_extract(m.value, '$.route') END"
     )
     if owners is not None:

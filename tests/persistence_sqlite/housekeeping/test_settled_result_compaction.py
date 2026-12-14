@@ -13,11 +13,11 @@ from persistence.authority.vocabulary import RETRY_HORIZON_S
 from persistence.conversation.sessions import NewSession
 from persistence.sqlite.authority._admission_store import admit_session_input, claim_session_input
 from persistence.sqlite.authority._mutation import mutate_runtime_session
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
 from persistence.sqlite.conversation._store.sessions import get_session
 from persistence.sqlite.conversation._store.terminal import RESULT_PREFIX
 from persistence.sqlite.housekeeping import _settled_results
 from tests.persistence_sqlite.authority._support import counted_transactions
+from tests.fakes.runtime_owner import begin_runtime_epoch
 
 T0, DAY = 1_800_000_000.0, 86400.0
 TRANSCRIPT_FIELDS = ("last_reasoning", "tools", "_turn_user_row")

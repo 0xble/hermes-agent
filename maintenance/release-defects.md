@@ -1585,3 +1585,14 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
   copies against replacement. See `tests/tools/test_tool_result_storage.py` and
   [upstream issue 133892](https://github.com/NousResearch/hermes-agent/issues/133892).
 - Retire each correction when the corresponding upstream path passes its guard with the fork enabled.
+
+## Hourly settlement marks
+
+- Fork patch identity: `release-defects`.
+- In `persistence/sqlite/housekeeping/_settled_results.py`, record live admissions
+  and terminal steers separately so SQLite uses the held and steering indexes.
+  The combined predicate scans admission history while holding the writer lock.
+  Keep the mark and its waiting set in the same transaction.
+- Retire when upstream bounds both lookups and preserves the retry horizon.
+  See `tests/persistence_sqlite/core/test_lock_hold_indexes.py` and
+  `tests/persistence_sqlite/housekeeping/test_settled_result_compaction.py`.

@@ -18,6 +18,7 @@ from persistence.sqlite.conversation._store.sessions import (
     create_session, get_session, update_session_tool_names, update_system_prompt,
 )
 from persistence.sqlite.gateway._local_lineage import moved_receipts
+from persistence.sqlite.housekeeping._settled_results import _record_mark
 from persistence.sqlite.workers._context import worker_prompt
 from persistence.sqlite.conversation._store.worker_lifecycle import insert_session_row_in_transaction
 
@@ -130,7 +131,10 @@ def test_moved_receipts_is_indexed_and_matches_not_indexed_for_all_target_modes(
             assert actual == expected
 
         indexed = moved_receipts(db._conn)
-        assert moved_receipts(db._conn, owners={"owner-2"}) == {"owner-2": ("s2", "slack")}
+        recorder = _RecordingConnection(db._conn)
+        assert moved_receipts(recorder, owners={"owner-2"}) == {"owner-2": ("s2", "slack")}
+        plan = _plan(db._conn, *recorder.calls[0])
+        assert any("SEARCH m " in step and "(key=?)" in step for step in plan), plan
         db._conn.execute("DROP INDEX idx_state_meta_local_policy_route")
         db._conn.execute("DROP INDEX idx_state_meta_local_target")
         # Without the index the scan is slower but must still answer, never fail the boot heal or repoint.
@@ -149,6 +153,29 @@ def _insert_admission(conn, seq_name, request_id, status, payload, principal_id=
         (seq_name, request_id, principal_id, "media-session", "[]", json.dumps(payload), seq_name, status,
          1 if status == "started" else None, 1 if status == "started" else None),
     )
+
+
+def test_settlement_mark_uses_both_partial_indexes_and_preserves_unsettled_rows(tmp_path):
+    db = StoreHolder(tmp_path / "state.db")
+    try:
+        create_session(db, "media-session", "cli")
+        conn = db._conn
+        for name in ("queued", "started", "unknown", "terminal"):
+            _insert_admission(conn, name, name, name, {})
+        _insert_admission(conn, "media", "media", "terminal", {"api_turn_v1": {"media": []}})
+        conn.execute("UPDATE session_admissions SET outcome='steering' WHERE admission_id IN ('started','terminal')")
+        expected = {str(row[0]) for row in conn.execute(
+            "SELECT seq FROM session_admissions NOT INDEXED WHERE status!='terminal' OR outcome='steering'")}
+        state = {"marks": [], "waiting": {}}
+        recorder = _RecordingConnection(conn)
+        _record_mark(recorder, state, 100)
+        assert state["waiting"] == dict.fromkeys(expected)
+        plan = [step for sql, params in recorder.calls for step in _plan(conn, sql, params)]
+        for index in ("idx_session_admissions_held", "idx_session_admissions_steering"):
+            assert any(index in step for step in plan), plan
+        assert "SCAN session_admissions" not in plan
+    finally:
+        db.close()
 
 
 def test_held_media_uses_partial_index_and_matches_not_indexed_after_mutations(tmp_path):

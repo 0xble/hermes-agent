@@ -58,8 +58,12 @@ def settled_results_due(conn, older_than=RETRY_HORIZON_S):
 def _record_mark(conn, state, now):
     """Append ``[now, newest seq]`` and track each unsettled admission once in ``waiting``: None while unsettled,
     then the time of the first mark that sees it settled. A row deleted while unsettled is dropped."""
+    # A single OR scans every historical payload under the writer lock. Order just
+    # the live branch by seq to use the held index. Terminal steers have their own
+    # partial index and cannot overlap the live rows.
     unsettled = {str(seq) for seq, in conn.execute(
-        "SELECT seq FROM session_admissions WHERE status!='terminal' OR outcome=?", (STEERING,))}
+        "SELECT seq FROM (SELECT seq FROM session_admissions WHERE status!='terminal' ORDER BY seq) "
+        "UNION ALL SELECT seq FROM session_admissions WHERE status='terminal' AND outcome=?", (STEERING,))}
     waiting = state['waiting']
     for key, at in list(waiting.items()):
         if key in unsettled:
