@@ -35,7 +35,7 @@ def _runner():
     return runner
 
 
-def _queued_tick(runner, sid):
+def _queued_tick(runner, sid, *, queued=False):
     """A Telegram loop whose tick is claimed; returns ``(claim token, the identity its turn is admitted as)``."""
     from hermes_cli.loops import LoopManager, dispatch_loop_command
 
@@ -43,17 +43,18 @@ def _queued_tick(runner, sid):
     dispatch_loop_command(mgr, "1m check CI")
     mgr.state.route = {"platform": "telegram", "chat_id": "1"}
     mgr._save()
-    assert mgr.fire_tick()
+    assert mgr.fire_tick(queued=queued)
     token = mgr.state.queued_turn
     return token, route_wake_identity(runner, SimpleNamespace(), "loop-tick", token)  # what admit_route_wake admits
 
 
 @pytest.mark.parametrize("after_restart", [False, True])
-def test_the_reply_a_tick_queued_behind_does_not_complete_it(home, after_restart):
+@pytest.mark.parametrize("queued", [False, True])
+def test_the_reply_a_tick_queued_behind_does_not_complete_it(home, after_restart, queued):
     from hermes_cli.loops import LoopManager
 
     runner = _runner()
-    turn_id, _identity = _queued_tick(runner, "sid-q")
+    turn_id, _identity = _queued_tick(runner, "sid-q", queued=queued)
     if after_restart:
         runner._gateway_started_at = LoopManager("sid-q").state.last_fired_at + 1
     completed = []
@@ -72,17 +73,21 @@ def test_the_reply_a_tick_queued_behind_does_not_complete_it(home, after_restart
 
     asyncio.run(finish("human-message-1", "the busy reply"))
     assert completed == [] and LoopManager("sid-q").state.awaiting_response
+    if queued:
+        mgr = LoopManager("sid-q")
+        assert mgr.bind_queued_tick((mgr.state.created_at, mgr.state.ticks_fired), turn_id, 9)
     asyncio.run(finish(turn_id, "the tick's answer"))
     state = LoopManager("sid-q").state
     assert completed == ["the tick's answer"] and not state.awaiting_response and state.queued_turn == ""
 
 
-def test_a_queued_tick_dropped_before_it_ran_is_released(home, monkeypatch):
+@pytest.mark.parametrize("queued", [False, True])
+def test_a_queued_tick_dropped_before_it_ran_is_released(home, monkeypatch, queued):
     from gateway import session_authorities, session_persistence
     from hermes_cli.loops import LoopManager
 
     runner = _runner()
-    _token, identity = _queued_tick(runner, "sid-c")
+    _token, identity = _queued_tick(runner, "sid-c", queued=queued)
     pending = [SimpleNamespace(request_id=identity)]
     authority = SimpleNamespace(logical_owner=lambda sid: sid)
     store = SimpleNamespace(admissions=SimpleNamespace(list=lambda session_id: list(pending)),
@@ -99,6 +104,7 @@ def test_a_queued_tick_dropped_before_it_ran_is_released(home, monkeypatch):
     pending.clear()  # prompt.cancel made the admission terminal; no post-turn hook will run
     state = scan()
     assert not state.awaiting_response and state.queued_turn == "" and state.status == "active"
+    assert state.ticks_fired == 1 and state.next_due_at >= state.last_fired_at + 60
 
 
 def test_the_tick_claim_and_its_turn_are_one_write(home):

@@ -70,6 +70,53 @@ async def scan(runner, sid):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["finished", "successor", "invalidated", "replaced", "prime_failure"])
+async def test_interval_prompt_can_outlive_its_predecessor(control_home, monkeypatch, outcome):
+    runner, _adapter, source, entry = native_runner(control_home)
+    sid, key = entry.session_id, entry.session_key
+    live = SimpleNamespace(route=key)
+    runner.session_authority = SimpleNamespace(sessions={sid: live}, executing={sid: 42})
+    admit = AsyncMock(return_value=True)
+    monkeypatch.setattr("gateway.session_automation.admit_route_wake", admit)
+    runner._reserve_background_turn = Mock(return_value=object())
+    runner._release_background_turn = Mock()
+    if outcome == "prime_failure":
+        runner._prime_revived_route = Mock(side_effect=RuntimeError("prime failed"))
+
+    async def executor(fn, *args, **kwargs):
+        value = await asyncio.to_thread(fn, *args, **kwargs)
+        if getattr(getattr(fn, "func", None), "__name__", "") == "fire_tick" and value:
+            if outcome != "prime_failure":
+                del runner.session_authority.executing[sid]
+            if outcome == "successor":
+                runner._begin_session_run_generation(key)
+            elif outcome == "invalidated":
+                runner._invalidate_session_run_generation(key)
+            elif outcome == "replaced":
+                runner.session_authority = None
+        return value
+
+    runner._run_in_executor_with_context = executor
+    try:
+        create_loop(entry, source)
+        if outcome == "prime_failure":
+            with pytest.raises(RuntimeError, match="prime failed"):
+                await scan(runner, sid)
+        else:
+            await scan(runner, sid)
+        saved = loops.load_loop(sid)
+        assert saved.claim_phase == "queued" and saved.ticks_fired == 1
+        if outcome in ("finished", "successor"):
+            admit.assert_awaited_once()
+            assert admit.await_args.kwargs["request_id"] == saved.queued_turn
+        else:
+            admit.assert_not_awaited()
+        runner._release_background_turn.assert_called_once_with(runner._reserve_background_turn.return_value)
+    finally:
+        runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_refused_adapter_admission_consumes_tick_until_recovery(control_home):
     runner, _adapter, source, entry = native_runner(control_home)
     create_loop(entry, source)

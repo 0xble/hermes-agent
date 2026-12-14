@@ -28,8 +28,19 @@ def interval_queue_owner(runner, sid, key, state):
     if live is None or live.route != key or sid not in authority.executing:
         return None
     generation = authority.executing[sid]
-    return lambda: (authority.sessions.get(sid) is live and live.route == key
-                    and authority.executing.get(sid) == generation)
+    epoch = runner._session_invalidation_epoch(key)
+
+    def current(*, claimed=False):
+        if runner._session_invalidation_epoch(key) != epoch:
+            return False
+        if claimed:
+            # The predecessor may have finished during the writer hop. The strict
+            # route pin and the exact tick claim still gate durable admission.
+            return active_authority(runner) is authority
+        return (authority.sessions.get(sid) is live and live.route == key
+                and authority.executing.get(sid) == generation)
+
+    return current
 
 
 def loop_tick_id(event: Any) -> Optional[str]:

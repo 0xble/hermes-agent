@@ -1712,46 +1712,52 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         except BaseException:
             self._release_background_turn(reservation)
             raise
-        if not wakeup or _turn_owner_exists() or not is_run_current(session_key, generation):
+        still_current = (queue_owner(claimed=True) if queue_owner is not None
+                         else not _turn_owner_exists() and is_run_current(session_key, generation))
+        if not wakeup or not still_current:
             self._release_background_turn(reservation)
             # A consumed claim is skipped by recovery after the current owner releases.
             return
-        # The claim token fire_tick wrote (one compare-and-set write with the claim) names the tick's turn:
-        # no other turn completes the tick, and a /loop stop or replace drops the claim and with it the turn.
-        claim = getattr(mgr.state, "queued_turn", "") or None
-        quiet = bool(getattr(mgr.state, "quiet", False))
-        # #85957: after the parent turn's event.complete the CLIENT owns the next turn on this stateless
-        # surface. Persist the completion as a durable delivery row — never self-post it as a new role=user
-        # prompt.
-        # #85957: same client-owns-the-turn rule as the raw-key branch above — persist the completion as a
-        # delivery row, never self-post it as a new role=user prompt.
-        tick = (mgr.state.created_at, mgr.state.ticks_fired)
-        is_command = wakeup.lstrip().startswith("/")
-        event = self._synthetic_prompt_event(
-            source, wakeup, internal=True, reply_expected=False, goal_continuation=False,
-        )
-        setattr(event, BACKGROUND_RESERVATION_ATTR, reservation)  # a claimed tick is never refused
-        from hermes_cli.session_controls import loop_wake_metadata
-        event.metadata.update({
-            "gateway_session_key": session_key,
-            "gateway_session_id": sid,
-            "gateway_session_strict": True,
-            # Keep the legacy fields for adapters and standalone hosts that still use the original
-            # wake marker while the structured identity is carried alongside them.
-            "hermes_loop_wakeup": True,
-            "gateway_loop_tick": list(tick),
-            **({"loop_queued": True} if queue_owner is not None else {}),
-            **loop_wake_metadata(sid, mgr.state, command=is_command),
-            # The claim names this tick's turn on the adapter path (an authority's admission identity carries it).
-            **({LOOP_TICK_METADATA: claim} if claim else {}),
-        })
-        if quiet:
-            event._heartbeat_session_id = sid  # heartbeat's quiet delivery (no typing, chrome or notices)
-        event._gateway_loop_execution_fence = (
-            sid, tick, generation, mgr.state.control_generation,
-        )
-        # After a restart nothing warmed this chat's Relay egress yet: the reply would be declined.
-        self._prime_revived_route(adapter, source)
+        try:
+            # The claim token fire_tick wrote (one compare-and-set write with the claim) names the tick's turn:
+            # no other turn completes the tick, and a /loop stop or replace drops the claim and with it the turn.
+            claim = getattr(mgr.state, "queued_turn", "") or None
+            quiet = bool(getattr(mgr.state, "quiet", False))
+            # #85957: after the parent turn's event.complete the CLIENT owns the next turn on this stateless
+            # surface. Persist the completion as a durable delivery row — never self-post it as a new role=user
+            # prompt.
+            # #85957: same client-owns-the-turn rule as the raw-key branch above — persist the completion as a
+            # delivery row, never self-post it as a new role=user prompt.
+            tick = (mgr.state.created_at, mgr.state.ticks_fired)
+            is_command = wakeup.lstrip().startswith("/")
+            event = self._synthetic_prompt_event(
+                source, wakeup, internal=True, reply_expected=False, goal_continuation=False,
+            )
+            setattr(event, BACKGROUND_RESERVATION_ATTR, reservation)  # a claimed tick is never refused
+            from hermes_cli.session_controls import loop_wake_metadata
+            event.metadata.update({
+                "gateway_session_key": session_key,
+                "gateway_session_id": sid,
+                "gateway_session_strict": True,
+                # Keep the legacy fields for adapters and standalone hosts that still use the original
+                # wake marker while the structured identity is carried alongside them.
+                "hermes_loop_wakeup": True,
+                "gateway_loop_tick": list(tick),
+                **({"loop_queued": True} if queue_owner is not None else {}),
+                **loop_wake_metadata(sid, mgr.state, command=is_command),
+                # The claim names this tick's turn on the adapter path (an authority's admission identity carries it).
+                **({LOOP_TICK_METADATA: claim} if claim else {}),
+            })
+            if quiet:
+                event._heartbeat_session_id = sid  # heartbeat's quiet delivery (no typing, chrome or notices)
+            event._gateway_loop_execution_fence = (
+                sid, tick, generation, mgr.state.control_generation,
+            )
+            # After a restart nothing warmed this chat's Relay egress yet: the reply would be declined.
+            self._prime_revived_route(adapter, source)
+        except BaseException:
+            self._release_background_turn(reservation)
+            raise
         try:
             logger.info(
                 "loop wakeup #%s — injecting for %s chat=%s thread=%s",
