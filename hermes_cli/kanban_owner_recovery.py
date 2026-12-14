@@ -94,6 +94,14 @@ def bound_interpreter_gone(conn, task_id):
     return not _worker_alive(bound.get('pid'), bound.get('started_at'))
 
 
+def _launcher_gone(conn, task_id):
+    """True when the run's spawned submitter is not running. An unreadable row is not proof
+    it is alive, so it reads as gone and the caller holds the claim."""
+    from hermes_cli.kanban_db_dispatch import _worker_alive
+    row = conn.execute('SELECT worker_pid, worker_started_at FROM tasks WHERE id=?', (task_id,)).fetchone()
+    return row is None or not _worker_alive(row['worker_pid'], row['worker_started_at'])
+
+
 def _run_worker_pids(conn, task_row, task_id):
     """Every worker pid recorded for the task's current run, with its spawn fingerprint."""
     recorded = [(task_row['worker_pid'], task_row['worker_started_at'])]
@@ -176,7 +184,7 @@ def report_unbound_attempts(conn):
                 continue
             if _has_execution_event(conn, task_id, ('worker_bound',)) and not (
                     _host_local_lock(kb.get_task(conn, task_id).claim_lock)
-                    and bound_interpreter_gone(conn, task_id)
+                    and (bound_interpreter_gone(conn, task_id) or _launcher_gone(conn, task_id))
                     and owner_reclaim_blocked(conn, task_id, crash_sweep=True)):
                 continue
             kb._append_event(conn, task_id, 'admission_stalled', {'admission': status}, run_id=run_id)
@@ -417,8 +425,13 @@ def _late_bind_unsettled(conn, task_id) -> bool:
     """A late bind is not a result. Before the run's first heartbeat, a dead bound interpreter
     holds the claim until the owner settles terminal or records an exact exit, even while the
     owner gateway is live and its ledger still says ``started`` (``_settle_lost`` in flight)."""
+    # A dead launcher holds it the same way while the bound interpreter is still live: that
+    # interpreter can still execute until _watch_submitter stops it. With a live launcher the
+    # run is the intentional timeout path's, which signals it.
     receipt = _owner_receipt(conn, task_id)
-    if receipt is None or not bound_interpreter_gone(conn, task_id):
+    if receipt is None or not _has_execution_event(conn, task_id, ('worker_bound',)):
+        return False
+    if not (bound_interpreter_gone(conn, task_id) or _launcher_gone(conn, task_id)):
         return False
     run = conn.execute(
         "SELECT r.last_heartbeat_at, t.worker_pid, t.claim_lock FROM tasks t "

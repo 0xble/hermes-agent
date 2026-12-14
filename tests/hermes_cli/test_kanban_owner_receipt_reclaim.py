@@ -231,6 +231,30 @@ def test_late_binding_under_a_live_owner_holds_until_settled(board, run_heartbea
     assert [e['kind'] for e in board.events('t_ghost')].count('admission_stalled') == 1
 
 
+def test_a_dead_launcher_with_a_live_bound_interpreter_holds_until_settled(board):
+    """Launcher first: the bound interpreter may still execute, then dies before any heartbeat.
+    The same run stays current through the started-to-unknown transition."""
+    run = board.dead_attempt(owner_pid=os.getpid(), owner_birth=worker_birth(psutil.Process()),
+                             admission=('started', None))
+    board.event('t_ghost', run, 'worker_bound',
+                {'pid': os.getpid(), 'started_at': kbd._process_fingerprint(os.getpid())}, NOW)
+    board.conn.commit()
+    assert owner_reclaim_blocked(board.conn, 't_ghost') is True
+    assert kb.release_stale_claims(board.conn) == 0
+    kbd.dispatch_once(board.conn, max_spawn=0)
+    assert board.state('t_ghost')['current_run_id'] == run
+    board.conn.execute("UPDATE task_events SET payload=? WHERE task_id='t_ghost' AND kind='worker_bound'",
+                       (json.dumps({'pid': _absent_pid(), 'started_at': FINGERPRINT}),))
+    board.conn.commit()
+    kbd.dispatch_once(board.conn, max_spawn=0)
+    with sqlite3.connect(board.ledger) as store:
+        store.execute("UPDATE session_admissions SET status='unknown'")
+    kbd.dispatch_once(board.conn, max_spawn=0)
+    assert kb.release_stale_claims(board.conn) == 0
+    assert (board.state('t_ghost')['status'], board.state('t_ghost')['current_run_id']) == ('running', run)
+    assert [e['kind'] for e in board.events('t_ghost')].count('admission_stalled') == 1
+
+
 def test_new_claim_resets_only_the_previous_attempt_heartbeat(board):
     board.ready('t_fresh')
     board.conn.execute('UPDATE tasks SET last_heartbeat_at=1')
