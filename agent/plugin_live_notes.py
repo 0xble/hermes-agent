@@ -73,27 +73,33 @@ def with_plugin_notices(agent: Any, row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _reply_checkpoint(agent: Any, *, correction: bool) -> None:
-    """One host instruction at a safe continuation, never a message to the chat."""
+    """One host instruction at a safe continuation, never a message to the chat.
+
+    Only real pressure asks for an answer: a person's message committed to the
+    queue behind this turn, or a human steer joining this request. An ordinary
+    multi-step turn with nobody waiting keeps working undisturbed.
+    """
     turn = getattr(agent, "_current_turn_id", None)
     if (not turn or getattr(agent, "platform", None) != "telegram"
             or getattr(agent, "is_subagent", False) or getattr(agent, "_delegate_depth", 0)):
         return
-    intervened = getattr(agent, "_turn_user_intervened", False) is True
     queued = getattr(agent, "_queued_person_turn", None) == turn
     # A steer can arrive after this iteration drained its inputs. Don't prompt a
     # silent machine turn until the correction actually joins its model request.
-    if not (intervened and (correction or queued)) and (
-        getattr(agent, "_turn_provenance", None) != "user" or getattr(agent, "_turn_reply_expected", None) is False
-    ):
+    steered = correction and getattr(agent, "_turn_user_intervened", False) is True
+    if not (queued or steered):
         return
-    if not (correction and intervened) and getattr(agent, "_reply_checkpoint", None) == (turn, queued):
+    # Renew only for a new human steer; machine steers never repeat the notice.
+    key = (turn, queued, getattr(agent, "_human_steer_count", 0))
+    if getattr(agent, "_reply_checkpoint", None) == key:
         return
-    agent._reply_checkpoint = (turn, queued)
+    agent._reply_checkpoint = key
     queue_plugin_notice(agent, "reply_checkpoint", (
-        ("A follow-up is queued separately. Do not infer its contents. " if queued else "")
-        + "Answer the person before resuming automation. Give a useful final reply now from verified results "
-        "if possible. Do not send an acknowledgment or progress report. If work remains, preserve approvals "
-        "and secure its continuation before ending this turn. Do not repeat completed actions."
+        ("A follow-up from the person is queued separately. Do not infer its contents. " if queued
+         else "The person just joined this turn. ")
+        + "Give them a useful final reply now from verified results if possible. Do not send an "
+        "acknowledgment or progress report. If work remains, preserve approvals and secure its "
+        "continuation before ending this turn. Do not repeat completed actions."
     ))
 
 

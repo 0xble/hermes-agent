@@ -375,6 +375,7 @@ class InterruptControlMixin:
             # A consumer must see the intervention flag before it can drain the human text.
             if human:
                 self._turn_user_intervened = True
+                self._human_steer_count = getattr(self, "_human_steer_count", 0) + 1
             _set_steer_parts(self, _steer_parts(self) + [_SteerPart(ticket, cleaned, on_delivered)])
         return True
 
@@ -399,6 +400,7 @@ class InterruptControlMixin:
                 if accepted:
                     if human:
                         self._turn_user_intervened = True
+                        self._human_steer_count = getattr(self, "_human_steer_count", 0) + 1
                     if on_delivered is not None:
                         on_delivered()
                 return accepted
@@ -437,6 +439,7 @@ class InterruptControlMixin:
             self._interrupt_message = None
             if human:
                 self._turn_user_intervened = True
+                self._human_steer_count = getattr(self, "_human_steer_count", 0) + 1
 
         # Interrupt only the model request — no fan-out to tool workers / child agents as interrupt() does.
         _execution_thread_id = getattr(self, "_execution_thread_id", None)

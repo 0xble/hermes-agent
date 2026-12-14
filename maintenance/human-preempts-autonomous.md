@@ -24,12 +24,14 @@ classification.
   boundary. A complete voice transcript can redirect the same machine turn after
   a generation check. Partial transcription keeps the media and caption together
   for admission. Photos and documents still queue.
-- At the first complete Telegram tool batch, a human turn gets a model-only
-  reminder to answer from verified results and preserve unfinished work. A
-  redirect or incorporated steer renews it. A separate committed follow-up in
-  steer mode can prompt the current turn to finish without injecting the queued
-  content, replaying tools or cutting off an answer. No new platform sends or
-  progress settings. This is guidance, not a bound on model or tool runtime.
+- On Telegram, a model-only reminder to answer from verified results and
+  preserve unfinished work joins the next complete tool batch only under real
+  pressure: a person's follow-up committed to the queue behind this turn, or a
+  human steer or redirect incorporated into it. Each new human steer renews it;
+  machine steers never do. A turn with nobody waiting keeps working. The queued
+  content is never injected, tools never replay and answers are not cut off. No
+  new platform sends or progress settings. This is guidance, not a bound on
+  model or tool runtime.
 - The running turn answers incorporated typed input. Its reply expectation moves
   only when a steer is inserted into model history. Input buffered after the last
   boundary becomes a human successor without changing the predecessor's silence

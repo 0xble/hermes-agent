@@ -702,6 +702,34 @@ async def test_voice_redirects_machine_with_transcript_not_caption_alone(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('race', ['generation-bump', 'agent-swap'])
+async def test_voice_transcribed_after_its_turn_ended_queues_with_media(tmp_path, monkeypatch, race):
+    """STT outlives the turn: the transcript never steers a successor that reuses the agent."""
+    runner, authority, source, _, _, turn = await _setup(tmp_path, monkeypatch, 'steer')
+    agent = _RedirectableAgent()
+    _goal_turn(runner, source, turn, agent)
+    key = runner._session_key_for_source(source)
+
+    async def transcribe(*args, **kwargs):
+        if race == 'generation-bump':
+            turn.publish_agent(agent, None, runner._begin_session_run_generation(key))
+        else:
+            turn.publish_agent(_RedirectableAgent(), None, runner._current_session_run_generation(key))
+        return ('caption plus speech', ['speech'])
+
+    monkeypatch.setattr(runner, '_transcribe_and_echo_pending_voice', transcribe)
+    monkeypatch.setattr(runner, '_pending_event_audio_paths', lambda event: event.media_urls)
+    try:
+        event = MessageEvent(text='caption', message_type=MessageType.VOICE, source=source,
+                             media_urls=['note.ogg'], media_types=['audio/ogg'], reply_expected=True)
+        consumed = await runner._hm_busy_preempt(event, source, key)
+        assert not consumed and not agent.redirects and not agent.steers
+        assert event.media_urls == ['note.ogg'] and event.text == 'caption'
+    finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('machine', [True, False], ids=['machine-turn', 'persons-turn'])
 async def test_steer_mode_redirects_a_live_machine_turn_at_once(tmp_path, monkeypatch, machine):
     """A person's text reaches a live machine turn's model now, not at its next tool boundary (#6531).
