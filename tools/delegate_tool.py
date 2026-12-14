@@ -413,7 +413,9 @@ def _build_child_agent(
         "quota_admission": pin_payload(quota_admission),
         "endpoint": endpoint_identity(rt["provider"], rt["base_url"]),  # a digest: the URL may carry a key
     }
-    if child_pool is not None:
+    # Construction may already have adopted a cooled primary's spare and bound that route's pool;
+    # the primary-route pool must not replace it, or the startup lease swaps a primary key into the spare.
+    if child_pool is not None and getattr(child, "_fallback_activated", False) is not True:
         child._credential_pool = child_pool
 
     _attach_child(parent_agent, child)  # interrupt propagation
@@ -619,9 +621,12 @@ def _routes_for(task_list: list[dict[str, Any]], cfg: dict[str, Any], credential
                 parent_agent: Any) -> tuple[list[Any], Optional[str]]:
     """Per-task routes: an internal caller's explicit ``credentials_cfg`` (e.g. /review → auxiliary.review) owns
     every task's route; otherwise the active delegation provider decides each one."""
-    from tools.delegate_tool_routes import resolve_task_routes, route_for_config
+    from tools.delegate_tool_routes import resolve_task_routes, route_for_config, with_route_policy
     if credentials_cfg is None:
         return resolve_task_routes(task_list, cfg, parent_agent)
+    if credentials_cfg.get("_policy_only"):
+        routes, err = resolve_task_routes(task_list, cfg, parent_agent)
+        return [with_route_policy(r, credentials_cfg) for r in routes], err
     try:
         route = route_for_config(credentials_cfg, parent_agent)
     except ValueError as exc:

@@ -1086,6 +1086,9 @@ def build_cache_parity_fork(
     if not _routed and write_origin == "background_review":
         _warn_ignored_reasoning_effort(agent, task_cfg)
     review_agent = AIAgent(**_fork_init_kwargs(agent, _rt, _routed, max_iterations, task_cfg, write_origin=write_origin))
+    if not _routed and getattr(review_agent, "_fallback_activated", False) is True:
+        # Construction adopted a cooled primary's spare: cache parity is gone, so replay a digest.
+        _routed, _rt = True, {**_rt, "routed": True}
     review_agent._memory_write_origin = review_agent._memory_write_context = write_origin
     # Fork-turn log tag: the fork shares the parent's session_id (and model on the
     # same-model path), so its turn-start/turn-exit log lines are otherwise

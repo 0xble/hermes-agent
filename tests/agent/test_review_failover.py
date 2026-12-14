@@ -8,8 +8,39 @@ from agent.background_review import build_cache_parity_fork
 from agent.error_classifier import FailoverReason
 from agent.review_engine import _load_review_credentials_cfg
 from run_agent import AIAgent
-from tools.delegate_tool import _build_child_agent, _route_overrides
+from agent.shared_primary_cooldown import arm_cooldown, route_from_agent
+from tools.delegate_tool import _build_child_agent, _route_overrides, _routes_for
+from tools.delegate_tool_child_run import _lease_child_credential
 from tools.delegate_tool_routes import route_for_config
+
+URL = "http://127.0.0.1:9/v1"
+SPARE = dict(provider="custom:claude-proxy", model="claude-opus-5-5", reasoning_effort="medium")
+
+
+def _offline_home(tmp_path, monkeypatch, config, pool=None):
+    def offline(*args, **kwargs):
+        raise AssertionError("no network during review routing")
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("socket.socket.connect", offline)
+    monkeypatch.setattr("model_tools.get_tool_definitions", lambda **kw: [])
+    monkeypatch.setattr("agent.model_metadata._probe_local_context_length", lambda *a, **kw: 128000)
+    # Both named providers share one gateway URL, so only the provider name keeps their keys apart.
+    providers = {
+        "openai-proxy": dict(api=URL, api_key="primary-fixture", api_mode="codex_responses"),
+        "claude-proxy": dict(api=URL, api_key="spare-fixture", api_mode="anthropic_messages"),
+    }
+    (tmp_path / "config.yaml").write_text(json.dumps({"providers": providers, **config}))
+    if pool:
+        entry = {"id": "p1", "label": "p1", "auth_type": "api_key", "priority": 0, "source": "manual",
+                 "access_token": "primary-pool-fixture", "base_url": URL}
+        (tmp_path / "auth.json").write_text(json.dumps({"version": 1, "credential_pool": {pool: [entry]}}))
+
+
+def _parent(**kw):
+    return AIAgent(**{"provider": "custom", "model": "parent", "base_url": "https://parent.invalid/v1",
+                      "api_key": "parent-fixture", "quiet_mode": True, "skip_memory": True,
+                      "skip_context_files": True, **kw})
 
 
 @pytest.mark.parametrize("task", ["review", "background_review"])
@@ -55,3 +86,64 @@ def test_review_owns_failover(tmp_path, monkeypatch, task, enabled):
             else:
                 assert child.model == cfg["model"]
             assert parent.model == "parent"
+
+
+def test_precooled_review_child_keeps_the_spare_credentials_through_its_startup_lease(tmp_path, monkeypatch):
+    """Construction adopts the spare while the primary is cooling; the primary pool must not follow it."""
+    cfg = dict(provider="custom:openai-proxy", model="gpt-6.3-astra", fallback_chain=[SPARE])
+    _offline_home(tmp_path, monkeypatch, {"auxiliary": {"review": cfg}}, pool="openai-proxy")
+    with closing(_parent()) as parent:
+        route = route_for_config(_load_review_credentials_cfg(), parent)
+
+        def build():
+            return _build_child_agent(0, "review", None, [], route.creds["model"], 2, 1, parent, **_route_overrides(route))
+
+        with closing(build()) as warm:
+            assert warm._credential_pool is not None
+            assert arm_cooldown(route_from_agent(warm), reason=FailoverReason.overloaded)
+        with closing(build()) as child:
+            assert child._fallback_activated and child.model == SPARE["model"]
+            _lease_child_credential(child)
+            assert child.api_key == "spare-fixture"
+            assert child.api_mode == "anthropic_messages"
+
+
+def test_precooled_same_model_fork_replays_a_digest_on_its_spare(tmp_path, monkeypatch):
+    cfg = {"fallback_chain": [SPARE]}
+    _offline_home(tmp_path, monkeypatch, {"auxiliary": {"background_review": cfg}})
+    with closing(_parent()) as parent:
+        assert arm_cooldown(route_from_agent(parent), reason=FailoverReason.overloaded)
+        parent._cached_system_prompt = "parent-model prompt"
+        child, rt, routed = build_cache_parity_fork(parent, cfg, max_iterations=2)
+        with closing(child):
+            assert child.model == SPARE["model"]
+            assert routed and rt["routed"]
+            assert child._cached_system_prompt != "parent-model prompt"
+
+
+@pytest.mark.parametrize("review", [{"fallback_chain": []}, {"fallback_chain": [SPARE], "reasoning_effort": "low"}])
+def test_policy_only_review_keeps_the_delegation_primary(tmp_path, monkeypatch, review):
+    delegation = {"provider": "custom:openai-proxy", "model": "gpt-6.3-astra"}
+    _offline_home(tmp_path, monkeypatch, {"delegation": delegation, "auxiliary": {"review": review}})
+    with closing(_parent()) as parent:
+        from tools import delegate_tool_config
+        routes, err = _routes_for([{"goal": "review"}], delegate_tool_config._load_config(),
+                                  _load_review_credentials_cfg(), parent)
+        assert err is None and not routes[0].error
+        assert routes[0].creds["model"] == "gpt-6.3-astra"
+        assert routes[0].creds["api_key"] == "primary-fixture"
+        assert routes[0].routing_cfg["fallback_providers"] == review["fallback_chain"]
+        assert routes[0].reasoning_effort == review.get("reasoning_effort")
+
+
+def test_review_policy_cannot_inject_routes_into_another_profile(tmp_path):
+    from tools.delegate_tool_routes import TaskRoute, with_route_policy
+
+    route = TaskRoute({}, {"fallback_providers": [{"model": "local"}]}, "high", profile_home=tmp_path)
+    assert with_route_policy(route, {"fallback_providers": [SPARE], "reasoning_effort": "low"}) == route
+    assert with_route_policy(route, {"fallback_providers": []}).routing_cfg["fallback_providers"] == []
+
+
+def test_unconfigured_review_takes_the_plain_delegation_route(tmp_path, monkeypatch):
+    _offline_home(tmp_path, monkeypatch, {})
+    assert _load_review_credentials_cfg() is None

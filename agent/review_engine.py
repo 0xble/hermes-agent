@@ -137,7 +137,8 @@ def build_review_task(snapshot: list[dict[str, str]], user_prompt: str = "", loa
 
 
 def _load_review_credentials_cfg() -> Optional[dict[str, Any]]:
-    """Map an explicit auxiliary review route to delegation, or use normal delegation defaults."""
+    """``auxiliary.review`` as a delegation route with its own chain and effort. Without a review primary,
+    only its chain/effort (``_policy_only``) override the normal delegation route; None leaves that route as is."""
     try:
         from hermes_cli.config import load_config_readonly
         review = (load_config_readonly().get("auxiliary") or {}).get("review") or {}
@@ -152,12 +153,12 @@ def _load_review_credentials_cfg() -> Optional[dict[str, Any]]:
     # Delegation normalizes the child-owned chain. Keep [] distinct from inheritance.
     if isinstance(review.get("fallback_chain"), list):
         cfg["fallback_providers"] = review["fallback_chain"]
-    if "reasoning_effort" in review:
+    if review.get("reasoning_effort") not in (None, ""):
         cfg["reasoning_effort"] = review["reasoning_effort"]
     if not (cfg["provider"] or cfg["model"] or cfg["base_url"]):
-        if "fallback_providers" not in cfg and "reasoning_effort" not in cfg:
-            return None
-        cfg["api_key"] = cfg["api_mode"] = ""
+        # No review primary: the delegation route stays, with only these policy keys applied over it.
+        policy = {k: cfg[k] for k in ("fallback_providers", "reasoning_effort") if k in cfg}
+        return {**policy, "_policy_only": True} if policy else None
     return cfg
 
 

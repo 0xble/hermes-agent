@@ -645,6 +645,9 @@ class TestValidateConfigKey:
         "platform_toolsets.cli",
         "nodes.default",
         "nodes.hosts.macstudio.ssh",
+        # Read by /review (agent/review_engine.py) but unseeded so sparse configs keep "no chain".
+        "auxiliary.review.fallback_chain",
+        "auxiliary.review.reasoning_effort",
     ])
     def test_known_keys_pass(self, key):
         from hermes_cli.config import _validate_config_key
