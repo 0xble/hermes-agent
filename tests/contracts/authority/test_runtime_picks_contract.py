@@ -128,7 +128,7 @@ def test_forget_finished_viewer_closes_drops_only_closes_with_nothing_left(backe
     from persistence.workers.executions import WorkerExecutionId, WorkerKind
 
     store = backend.open(scope_a)
-    epoch = store.runtime.begin_epoch(instance_id="instance-pick")
+    epoch = begin_runtime_epoch(store, instance_id="instance-pick")
     ids = {name: _local(store, name) for name in ("done", "compressed", "queued", "working", "open")}
     store.sessions.create(NewSession(session_id="no-receipt", source="tui"))
     for name in ("done", "queued", "working", "no-receipt"):
