@@ -410,6 +410,9 @@ def test_a_summary_merged_into_an_oversized_image_carrier_keeps_bounded_handoff_
     assert any('IMAGE-SUMMARY-TEXT' in str(m.get('content')) for m in history)
     assert not any('data:image' in str(m.get('content')) for m in history)
     assert history[-1] == {'role': 'assistant', 'content': REPLY}
+    if prepend:
+        # The carrier also held this turn's live ask; the projection keeps it beside the handoff.
+        assert any(m.get('role') == 'user' and 'live ask' in str(m.get('content')) for m in history)
 
 
 def test_a_short_closing_reply_with_oversized_reasoning_sidecars_stays_under_the_row_cap():
@@ -487,3 +490,55 @@ def test_the_last_resort_shrinks_handoff_rows_to_fit_beside_a_long_answer():
     assert decoded['final_response'] == long_reply
     assert decoded['messages'][-1] == {'role': 'assistant', 'content': long_reply}
     assert any(str(m.get('content', '')).startswith('S') for m in decoded['messages'][:-1])
+
+@pytest.mark.parametrize('handoff_first', [False, True])
+def test_several_oversized_list_text_parts_share_one_budget(handoff_first):
+    from agent.context_compressor import _MERGED_SUMMARY_DELIMITER
+    parts = [{'type': 'text', 'text': 'a' * 100_000}, {'type': 'text', 'text': 'b' * 100_000},
+             {'type': 'text', 'text': 'c' * 100_000}]
+    message = {'role': 'assistant', 'content': parts}
+    if handoff_first:
+        parts.insert(0, {'type': 'text', 'text': _MERGED_SUMMARY_DELIMITER + '\n\n' + 'H' * 100_000})
+        message['_compressed_summary'] = True
+    messages = [{'role': 'user', 'content': 'q'}, message, {'role': 'assistant', 'content': REPLY}]
+    value = stored_result(_result(messages, _messages_are_turn_suffix=True), user_message='q', stored_at=100.0)
+    texts = [p['text'] for p in value['result']['messages'][1]['content']]
+    assert sum(len(t.encode('utf-8')) for t in texts) <= MESSAGE_CONTENT_CAP
+    if handoff_first:
+        assert 'H' in texts[0]
+
+
+def test_a_short_lone_surrogate_in_a_list_text_part_is_serializable():
+    messages = [{'role': 'user', 'content': 'q'},
+                {'role': 'assistant', 'content': [{'type': 'text', 'text': 'a\udc80b'}]},
+                {'role': 'assistant', 'content': REPLY}]
+    value = stored_result(_result(messages, _messages_are_turn_suffix=True), user_message='q', stored_at=100.0)
+    json.dumps(value, ensure_ascii=False).encode('utf-8')
+    assert value['result']['messages'][1]['content'][0]['text'] == 'a?b'
+
+
+def test_a_turn_runner_result_stores_a_long_answer_once_and_fits():
+    """The gateway result repeats the answer as delivery_text and _model_final_response."""
+    answer = 'z' * 100_000
+    snapshot = [{'role': 'user', 'content': 'q'},
+                {'role': 'assistant', 'content': 'SUMMARY', '_compressed_summary': True}]
+    snapshot += _tool_messages(20, 100_000)[1:-1] + [{'role': 'assistant', 'content': answer}]
+    row = {'result': {'final_response': answer, 'delivery_text': answer, '_model_final_response': answer,
+                      'messages': snapshot, '_compressed': True, 'interrupt_message': None},
+           'usage': {'tokens_in': 1}}
+    value = stored_result(row, user_message='q', stored_at=100.0)
+    assert _row_size(value) <= RESULT_ROW_CAP
+    assert json.dumps(value).count('z' * 1000) == 100
+    decoded = load_result(json.dumps(value))['result']
+    assert decoded['final_response'] == answer
+    assert decoded['messages'][-1] == {'role': 'assistant', 'content': answer}
+    from hermes_cli.goal_turn_outcome import model_final_response
+    assert model_final_response(decoded) == answer
+
+
+def test_a_distinct_delivery_copy_is_kept():
+    row = {'result': {'final_response': '', 'delivery_text': 'sorry, that failed', '_model_final_response': '',
+                      'messages': [{'role': 'user', 'content': 'q'}]}, 'usage': {}}
+    value = stored_result(row, user_message='q', stored_at=100.0)
+    assert value['result']['delivery_text'] == 'sorry, that failed'
+    assert '_model_final_response' not in value['result']

@@ -35,6 +35,9 @@ def _cut(text, keep):
         # A short string is whole here. Return the replacement-encoded copy so the stored row stays
         # strictly UTF-8 serializable; it equals the input unless a lone surrogate was present.
         return prefix.decode('utf-8')
+    if keep <= len(_TRUNCATED):
+        # No room for even the marker: the text is omitted rather than overrunning the budget.
+        return ''
     return prefix[:keep - len(_TRUNCATED)].decode('utf-8', errors='ignore') + _TRUNCATED
 
 
@@ -48,7 +51,7 @@ def _cut_content(message, keep):
     if whole == content or at <= 0 or not is_compaction_summary_message(message):
         return whole
     tail = _cut(content[at:], keep // 2)
-    return _cut(content[:at], keep - len(tail.encode('utf-8', errors='replace'))) + tail
+    return _cut(content[:at], keep - len(tail.encode('utf-8'))) + tail
 
 
 def _cut_parts(message, keep):
@@ -60,18 +63,18 @@ def _cut_parts(message, keep):
     content = message['content']
     texts = [(i, t) for i, p in enumerate(content) if isinstance(t := _part_text(p), str)]
     if sum(len(t.encode('utf-8', errors='replace')) for _, t in texts) <= keep:
-        return content
+        # Within budget: only a lone surrogate changes, so the row stays UTF-8 serializable.
+        clean = {i: _cut(t, keep) for i, t in texts}
+        if all(clean[i] == t for i, t in texts):
+            return content
+        return [_with_part_text(p, clean[i]) if i in clean else p for i, p in enumerate(content)]
     summary = is_compaction_summary_message(message)
     def handoff(text):
         return summary and (_MERGED_SUMMARY_DELIMITER in text or _SUMMARY_END_MARKER in text)
     parts, budget = list(content), keep
     for i, text in sorted(texts, key=lambda it: not handoff(it[1])):
-        if budget <= len(_TRUNCATED):
-            short = _TRUNCATED if text else text
-        elif handoff(text):
-            short = _cut_content({**message, 'content': text}, budget)
-        else:
-            short = _cut(text, budget)
+        # Each cut fits the remaining budget, marker included, so the parts never overrun it.
+        short = _cut_content({**message, 'content': text}, budget) if handoff(text) else _cut(text, budget)
         parts[i] = _with_part_text(parts[i], short)
         budget -= len(short.encode('utf-8'))
     return parts
@@ -249,16 +252,27 @@ def _bounded_text(message, keep=TOOL_CONTENT_FLOOR):
 def _retry_outcome(compact, inner, summary_rows, reply_row, total, text_cap=TOOL_CONTENT_FLOOR):
     """Last resort: every field except the transcript, which recovery and unknown-resolution read
     (cron_result, interrupt_message, error...), plus each compaction summary shortened."""
-    from agent.context_compressor import is_compaction_summary_message
+    from agent.context_compressor import is_compaction_summary_message, split_user_originated_turn
+    rows = []
+    for m in summary_rows:
+        if not isinstance(m, dict):
+            continue
+        if m.get('role') == 'user' and is_compaction_summary_message(m):
+            # A user carrier can hold the live ask beside the handoff. Keep both, as the compressor
+            # splits them, so the turn boundary and the request survive the projection.
+            handoff, live = split_user_originated_turn(m)
+            rows += [r for r in (handoff, live) if r is not None]
+        else:
+            rows.append(m)
     # A tool-role row that carries a summary keeps its text as an assistant row: its calls are gone.
     summary = [{'role': 'assistant' if m['role'] == 'tool' else m['role'], 'content': text,
                 **({'_compressed_summary': True} if m.get('_compressed_summary') else {})}
-               for m in summary_rows if isinstance(m, dict)
-               and (m.get('role') in ('user', 'assistant', 'system')
-                    or (m.get('role') == 'tool' and is_compaction_summary_message(m)))
+               for m in rows
+               if (m.get('role') in ('user', 'assistant', 'system')
+                   or (m.get('role') == 'tool' and is_compaction_summary_message(m)))
                and (text := _bounded_text(m, text_cap))]
     minimal = {k: v for k, v in inner.items() if k != 'messages'}
-    minimal['_messages_dropped'] = total - len(summary) - (reply_row is not None)
+    minimal['_messages_dropped'] = max(0, total - len(summary) - (reply_row is not None))
     # The closing reply keeps only role and content: encode_result stores that content by
     # reference, while reasoning and provider replay sidecars would defeat the row budget.
     reply = [{'role': 'assistant', 'content': reply_row.get('content')}] if reply_row is not None else []
@@ -285,6 +299,9 @@ def write_result(conn, admission_id, result, *, user_message):
                  (result_age_key(stamp, admission_id),))
 
 
+_REPLY_COPIES = ('delivery_text', '_model_final_response')
+
+
 def compact_result(result, *, user_message=None):
     """Retain replay/accounting and current-turn API output, never cumulative history."""
     result = dict(result)
@@ -295,6 +312,12 @@ def compact_result(result, *, user_message=None):
     # The tool schema list rides every turn result for in-process transcript logging; it is the
     # same session-wide copy each turn (tens of KB, more with MCP) and no stored-result reader uses it.
     value.pop('tools', None)
+    # A gateway turn result repeats the answer as delivery_text and _model_final_response. Readers
+    # fall back to final_response when either is absent, so an equal copy is not stored.
+    reply = value.get('final_response')
+    for key in _REPLY_COPIES:
+        if key in value and value[key] == reply:
+            del value[key]
     messages = value.get('messages')
     if isinstance(messages, list):
         # Agent results include all previous turns. APIs only project this turn's
