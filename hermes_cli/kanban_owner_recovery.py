@@ -404,21 +404,32 @@ def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False) -> bool:
     the shape that used to be unreclaimable forever, because ``bound_interpreter_gone`` was the
     only override and it needs the ``worker_bound`` event that run never wrote.
     """
+    if _late_bind_unsettled(conn, task_id):
+        return True
     if not owner_reclaim_paused(conn, task_id):
         return False
     if crash_sweep and bound_interpreter_gone(conn, task_id):
-        # A late bind is not a result. Before the first worker heartbeat, keep
-        # the admission fence until the owner settles or records an exact exit.
-        run = conn.execute(
-            "SELECT r.last_heartbeat_at, t.worker_pid, t.claim_lock FROM tasks t "
-            "JOIN task_runs r ON r.id=t.current_run_id WHERE t.id=? AND r.task_id=t.id",
-            (task_id,)).fetchone()
-        if run and run['last_heartbeat_at'] is None:
-            admission = _admission_row(_owner_receipt(conn, task_id))
-            if not admission or admission[0] != 'terminal':
-                return managed_run_exit_code(conn, task_id, run['worker_pid'], run['claim_lock']) is None
         return False
     return not owner_attempt_provably_over(conn, task_id)
+
+
+def _late_bind_unsettled(conn, task_id) -> bool:
+    """A late bind is not a result. Before the run's first heartbeat, a dead bound interpreter
+    holds the claim until the owner settles terminal or records an exact exit, even while the
+    owner gateway is live and its ledger still says ``started`` (``_settle_lost`` in flight)."""
+    receipt = _owner_receipt(conn, task_id)
+    if receipt is None or not bound_interpreter_gone(conn, task_id):
+        return False
+    run = conn.execute(
+        "SELECT r.last_heartbeat_at, t.worker_pid, t.claim_lock FROM tasks t "
+        "JOIN task_runs r ON r.id=t.current_run_id WHERE t.id=? AND r.task_id=t.id",
+        (task_id,)).fetchone()
+    if run is None or run['last_heartbeat_at'] is not None:
+        return False
+    admission = _admission_row(receipt)
+    if admission is not None and admission[0] == 'terminal':
+        return False
+    return managed_run_exit_code(conn, task_id, run['worker_pid'], run['claim_lock']) is None
 
 
 def owner_reclaim_blocked_after_kill(conn, task_id, *, signalled: bool) -> bool:

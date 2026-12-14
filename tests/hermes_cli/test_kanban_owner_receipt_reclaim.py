@@ -209,6 +209,28 @@ def test_late_binding_without_settlement_never_replays(board, early_tick):
     assert [e['kind'] for e in board.events('t_ghost')].count('admission_stalled') == 1
 
 
+@pytest.mark.parametrize('run_heartbeat', [False, True], ids=['startup', 'mid-run'])
+def test_late_binding_under_a_live_owner_holds_until_settled(board, run_heartbeat):
+    """Launcher and interpreter dead, owner still live, admission not yet settled ``unknown``:
+    no sweep may replay it before or after the owner settles. A run that heartbeated is
+    mid-run loss and keeps its existing crash booking."""
+    run = board.dead_attempt(worker_bound=True, owner_pid=os.getpid(),
+                             owner_birth=worker_birth(psutil.Process()), admission=('started', None))
+    if run_heartbeat:
+        board.conn.execute('UPDATE task_runs SET last_heartbeat_at=? WHERE id=?', (NOW - 600, run))
+        board.conn.commit()
+        assert kbd.detect_crashed_workers(board.conn) == ['t_ghost']
+        return
+    assert kb.release_stale_claims(board.conn) == 0
+    kbd.dispatch_once(board.conn, max_spawn=0)
+    with sqlite3.connect(board.ledger) as store:  # the owner's _settle_lost lands
+        store.execute("UPDATE session_admissions SET status='unknown'")
+    kbd.dispatch_once(board.conn, max_spawn=0)
+    assert kb.release_stale_claims(board.conn) == 0
+    assert (board.state('t_ghost')['status'], board.state('t_ghost')['current_run_id']) == ('running', run)
+    assert [e['kind'] for e in board.events('t_ghost')].count('admission_stalled') == 1
+
+
 def test_new_claim_resets_only_the_previous_attempt_heartbeat(board):
     board.ready('t_fresh')
     board.conn.execute('UPDATE tasks SET last_heartbeat_at=1')
