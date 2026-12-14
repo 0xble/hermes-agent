@@ -4,6 +4,7 @@ import json
 import logging
 from time import monotonic, time
 
+from gateway.config import Platform
 from hermes_state_runtime import RuntimeStoreError
 
 logger = logging.getLogger(__name__)
@@ -15,6 +16,46 @@ def _settled(task):
     _SETTLING.discard(task)
     if not task.cancelled():
         task.exception()  # the observer may already have been cancelled
+
+
+def settlement_event(event):
+    """Keep the delivery anchor intact, but never retry a chain's opener for its tail's failure."""
+    identity = getattr(event, "_post_turn_goal_identity", None)
+    if not isinstance(identity, dict):
+        return event
+    wake = identity.get("terminal_wake")
+    if not wake:
+        return None
+    terminal = copy.copy(event)
+    terminal.metadata = dict(wake)
+    return terminal
+
+
+def pause_failed_goal(session_id, metadata, reason):
+    from hermes_cli.goals import GoalManager, _get_session_db
+    from hermes_cli.session_controls import _wake_session_matches, compression_successor
+
+    stamped = metadata.get("goal_continuation_session_id")
+    instance = metadata.get("goal_continuation_instance")
+    if not stamped or not session_id or instance is None:
+        return
+
+    def settle(conn):
+        if not _wake_session_matches(stamped, session_id, cursor=conn):
+            return
+        target = compression_successor(session_id, cursor=conn) or session_id
+        manager = GoalManager(target, cursor=conn)
+        state = manager.state
+        stamp = metadata.get("goal_continuation_created_at", 0)
+        if (state is not None and state.status == "active" and state.created_at == instance
+                and not state.waiting_since and type(stamp) in (int, float)
+                and max(state.last_turn_at, state.last_wake_control_at) <= stamp):
+            manager.pause(reason, by="system")
+
+    db = _get_session_db()
+    if db is None:
+        raise RuntimeError("goal store unavailable during retry settlement")
+    db._execute_write(settle)
 
 
 def goal_wait_identity(authority, session_id, state):
@@ -45,6 +86,10 @@ def _route_snapshot(authority, key):
         # or fall back to the public route that preceded the private interval.
         raise _TerminalGoalWait('incognito')
     routing_db, scope = store._routing_db, store._routing_scope()
+    if entry is not None and entry.platform == Platform.LOCAL:
+        # A local chat's route is committed with its session in the authority's own store, under
+        # the empty scope (hermes_state_local.commit_local_session), not the store's sessions_dir.
+        routing_db, scope = authority.db, ''
     if routing_db is None:
         raise _TerminalGoalWait('missing_durable_route')
     with routing_db._read_ctx() as conn:
@@ -69,12 +114,27 @@ def goal_wait_guard(authority, event):
     key = metadata.get('gateway_session_key')
     waiting_since = metadata.get('goal_waiting_since', 0)
     session_id, scope, same_db = _route_snapshot(authority, key)
+    # Every id the route's admissions can target: the compression root, the physical head and,
+    # for a local chat, its chat id (local automation and human input commit under it).
+    owners = {session_id, authority.logical_owner(session_id)}
+    if event.source.platform == Platform.LOCAL and event.source.chat_id:
+        owners.add(event.source.chat_id)
 
     def acknowledge(conn):
         from hermes_cli.goals import GoalState, _meta_key
         from hermes_cli.session_controls import (
             _definition_fingerprint, _wake_session_matches, compression_successor,
         )
+        from gateway.session_viewer_automation import viewer_driven
+        if event.source.platform == Platform.LOCAL and viewer_driven(authority, event.source.chat_id):
+            raise RuntimeStoreError('admission_conflict', field='goal_viewer')
+        marks = ','.join('?' * len(owners))
+        if conn.execute(f"SELECT 1 FROM session_admissions WHERE target_session_id IN ({marks}) "
+                        "AND status IN ('queued','started') "
+                        "AND principal_id NOT LIKE 'automation:%' LIMIT 1", tuple(owners)).fetchone():
+            # A human turn admitted after the watcher's busy probe preempts the wake. The wait
+            # stays; that turn's own post-turn judge decides what runs next.
+            raise RuntimeStoreError('admission_conflict', field='goal_human_turn')
         stamped = metadata.get('goal_continuation_session_id')
         if same_db:
             row = conn.execute('SELECT entry_json FROM gateway_routing WHERE scope=? AND session_key=?',
@@ -102,6 +162,7 @@ def goal_wait_guard(authority, event):
         if (state is None or state.status != 'active'
                 or state.created_at != metadata.get('goal_continuation_instance')
                 or state.waiting_since != waiting_since or waiting_since <= 0
+                or state.waiting_retry_count != metadata.get('gateway_internal_retry_count', 0)
                 or _definition_fingerprint('goal', raw) != metadata.get('goal_continuation_fingerprint')):
             raise RuntimeStoreError('admission_conflict', field='goal_wait')
         # All reads and writes use this connection. Never a nested GoalManager save.
@@ -167,6 +228,14 @@ async def dispatch_goal_wait(runner, adapter, source, key, sid, manager, prompt,
     event.metadata.update(gateway_session_key=key, gateway_session_id=sid, gateway_session_strict=True,
                           goal_continuation_created_at=state.waiting_since,
                           goal_waiting_since=state.waiting_since)
+    # A still-parked wait can survive an edit. Its stable id stays tied to the wait,
+    # but its eventual turn must reflect the decision the watcher actually observed.
+    decision = max(state.last_turn_at, state.last_wake_control_at)
+    if decision > state.waiting_since:
+        event.metadata.update(goal_wait_decision_at=decision, goal_continuation_created_at=decision)
+    if state.waiting_retry_count:
+        # A handed-off failed-turn retry: a second failure pauses instead of retrying again.
+        event.metadata['gateway_internal_retry_count'] = state.waiting_retry_count
     reservation = runner._reserve_background_turn(key, event)
     if reservation is None:
         return

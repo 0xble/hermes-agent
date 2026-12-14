@@ -213,7 +213,8 @@ def autonomous_edit(manager, *, reason, goal=None, contract=None, subgoals=None,
     # Replacement is a new continuation instance. Keep breach/contract history, but
     # require fresh proof of the new objective rather than accepting stale readbacks.
     if kind == "replace":
-        state.created_at = max(time.time(), state.created_at + 1e-6)
+        from hermes_cli.goals_revisions import replace_instance
+        replace_instance(state)
     revision = {"at": time.time(), "actor": "agent", "authority": "autonomy", "kind": kind,
                 "reason": reason, "before": before, "after": after,
                 "user_quote": user_quote if removed else ""}

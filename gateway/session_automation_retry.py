@@ -19,11 +19,30 @@ _PREFIX = 'automation_refusal:'
 _WRITE_RETRY_MIN_S, _WRITE_RETRY_MAX_S = 0.25, 5.0
 
 
+def capture_claim(row, event) -> dict:
+    from gateway.platforms.event import is_goal_continuation_event
+    automation = is_automation(row)
+    if automation and is_goal_continuation_event(event):
+        event.metadata['goal_claimed'] = True
+    return {'post_delivery_owned': True, 'automation_claim': automation}
+
+
 def held_runtime_refusal(event, result):
+    from gateway.platforms.event import is_goal_continuation_event
     from gateway.session_results import execution_result
     captured = execution_result.get()
-    if not (event.internal and isinstance(result, dict)
-            and result.get('pre_execution_runtime_refusal') and captured is not None):
+    if isinstance(result, dict) and 'queued_terminal_goal_identity' in result:
+        # The opener ran. Never replay it for a refused or interrupted tail. Only the
+        # executor capture is serializable: display routing holds live source/receipt objects.
+        if captured is not None and isinstance(captured.get('result'), dict) and (
+                result.get('pre_execution_runtime_refusal') or result.get('interrupted')):
+            terminal = dict(captured['result'], queued_followup=True)
+            terminal.pop('pre_execution_runtime_refusal', None)
+            captured['terminal_result'] = terminal
+        return False
+    # Native goal wakes retain non-internal display semantics. Trust the FIFO, not inbound text.
+    if not (captured is not None and isinstance(result, dict) and result.get('pre_execution_runtime_refusal')
+            and (event.internal or (captured.get('automation_claim') and is_goal_continuation_event(event)))):
         return False
     captured['terminal_result'] = result
     return True
