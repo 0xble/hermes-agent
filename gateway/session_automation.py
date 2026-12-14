@@ -923,10 +923,17 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
             source = restore_native_source(payload, authority.runner)
         if sid not in authority.sessions:
             authority.sessions[sid] = LiveSession(source, entry.session_key)
-        return partial(admit_session_input, authority.db, epoch=authority.epoch,
+        write = partial(admit_session_input, authority.db, epoch=authority.epoch,
             principal_id='automation:' + entry.session_key, session_id=sid, request_id=identity,
             payload=deepcopy(payload),
             _authorize_write=authority._admission_gate(authorize, owned_work=owned_work))
+
+        if authorize_write is not None:
+            from gateway.session_relay_topic import TopicGuard
+            if isinstance(authorize_write, TopicGuard):
+                return partial(authorize_write.commit, authority.runner.session_store, entry.session_key,
+                               event.metadata['gateway_session_id'], write)
+        return write
 
     def admitted(row):
         ref = prepared['ref']

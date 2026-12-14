@@ -595,9 +595,51 @@ async def test_ended_topic_wakes_once_without_inheriting_permissions(topic_gatew
     assert not [item for item in sent if item[3] == 0]  # Only the bot's reply may reach the topic.
 
 
+def _reset_at_write_gate(monkeypatch, runner, authority, key):
+    """Pause /new after publishing its route but before ending the old row."""
+    import threading
+    from gateway import session_runtime_workers
+
+    published, resume = threading.Event(), threading.Event()
+    store = runner.session_store
+    finish = store._finish_route_transition
+    tracked = session_runtime_workers.tracked_write
+    resets = []
+
+    def pause(*args, **kwargs):
+        published.set()
+        assert resume.wait(10)
+        return finish(*args, **kwargs)
+
+    async def intercept(owner, write, **kwargs):
+        if owner is not authority or kwargs.get("prepare") is None or resets:
+            return await tracked(owner, write, **kwargs)
+        prepare = kwargs["prepare"]
+
+        async def prepare_then_reset():
+            commit = await prepare()
+            resets.append(asyncio.create_task(runner.async_session_store.reset_session(key)))
+            assert await asyncio.to_thread(published.wait, 5)
+
+            def write_during_reset():
+                try:
+                    return commit()
+                finally:
+                    resume.set()
+
+            return write_during_reset
+
+        kwargs["prepare"] = prepare_then_reset
+        return await tracked(owner, write, **kwargs)
+
+    monkeypatch.setattr(store, "_finish_route_transition", pause)
+    monkeypatch.setattr(session_runtime_workers, "tracked_write", intercept)
+    return resets
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["origin", "keyed", "scheduled", "pinned", "ordinary"])
-@pytest.mark.parametrize("transition", ["end", "reset"])
+@pytest.mark.parametrize("transition", ["end", "reset", "write_gate"])
 async def test_end_after_route_check_before_note_write(topic_gateway, monkeypatch, path, transition):
     runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
     old = await runner.async_session_store.get_or_create_session(source)
@@ -615,12 +657,20 @@ async def test_end_after_route_check_before_note_write(topic_gateway, monkeypatc
             db.end_session(old.session_id, "session_reset")
         return await admit(*args, **kwargs)
 
-    monkeypatch.setattr(authority, "admit_automation", end_before_write)
+    resets = []
+    if transition == "write_gate":
+        resets = _reset_at_write_gate(monkeypatch, runner, authority, key)
+    else:
+        monkeypatch.setattr(authority, "admit_automation", end_before_write)
     if path == "pinned":
         def pinned():
             return relay.inject_message("note", session_key=key, expected_session_id=old.session_id,
                                         await_dispatch=True, correlation_id=CORR1).result(timeout=20)
         result = await asyncio.to_thread(pinned)
+        if transition == "write_gate":
+            fresh = await resets[0]
+            assert fresh.session_id != old.session_id and not _rows(authority, fresh.session_id)
+            assert not db.session_yolo_enabled(db.get_session(fresh.session_id))
         assert result.settled and not result.accepted and result.reason == "session_mismatch"
         assert not _rows(authority, old.session_id) and turns == sent == []
         return
@@ -632,6 +682,8 @@ async def test_end_after_route_check_before_note_write(topic_gateway, monkeypatc
         assert result.accepted and result.session_id != old.session_id
     await async_wait_until(lambda: len(turns) == 1, timeout=10, what="replacement session turn")
     current = runner.session_store.peek_session_id(key)
+    if transition == "write_gate":
+        assert (await resets[0]).session_id == current
     assert current != old.session_id and not db.session_yolo_enabled(db.get_session(current))
     assert db.get_session(old.session_id)["ended_at"] and not _rows(authority, old.session_id)
     row, = _rows(authority, current)

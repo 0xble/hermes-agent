@@ -7,6 +7,7 @@ import logging
 import os
 import json
 import threading
+from contextlib import contextmanager
 from itertools import count
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -1193,10 +1194,19 @@ class SessionStore(
         entry, created = slot.result
         return entry, created and not slot.activity_joined
 
+    @contextmanager
+    def exclusive_route(self, key: str):
+        """Serialize a route mutation or admission with opens, without holding the index lock over I/O."""
+        slot, _ = self._route_flight(key, exclusive=True)
+        try:
+            yield
+        finally:
+            self._finish_flight(key, slot)
+
     def _route_flight(
-        self, key: str, *, removing: bool = False, touch_activity: bool = False,
+        self, key: str, *, exclusive: bool = False, touch_activity: bool = False,
     ) -> tuple[_SessionFlight, bool]:
-        """Openers can share an open, but removal must run alone, including during DB recovery."""
+        """Openers can share an open. Exclusive callers never join a preceding flight."""
         lock = self._lazy("_inflight_lock", threading.Lock)
         flights = self._lazy("_inflight_sessions", dict)
         while True:
@@ -1208,8 +1218,8 @@ class SessionStore(
                 if touch_activity:
                     slot.activity_joined = True
             slot.event.wait()
-            # A removal publishes no result. Recheck the route after it finishes.
-            if not removing and (slot.result is not None or slot.error is not None):
+            # An exclusive operation publishes no shared result. Recheck after it finishes.
+            if not exclusive and (slot.result is not None or slot.error is not None):
                 return slot, False
 
     def _finish_flight(self, key: str, slot: _SessionFlight) -> None:
@@ -1571,7 +1581,7 @@ class SessionStore(
             if is_incognito():
                 from contextvars import Context
                 return Context().run(self.reset_session, session_key)
-        with self._lock:
+        with self.exclusive_route(session_key), self._lock:
             old_entry = self._entry_locked(session_key)
             if old_entry is None:
                 return None
@@ -1713,8 +1723,7 @@ class SessionStore(
 
     def release_untouched_route(self, session_key: str, session_id: str, reclaim=None) -> bool:
         """Exclude same-key recovery until the unused row and its binding are both gone."""
-        slot, _ = self._route_flight(session_key, removing=True)
-        try:
+        with self.exclusive_route(session_key):
             with self._lock:
                 entry = self._entry_locked(session_key)
                 if entry is not None:
@@ -1732,8 +1741,6 @@ class SessionStore(
             self._persist_routing_data(data, generation)
             self._confirm_route_removed(session_key, session_id)
             return True
-        finally:
-            self._finish_flight(session_key, slot)
 
     def _confirm_route_removed(self, session_key: str, session_id: str) -> None:
         """The routing index save logs a state.db failure and carries on once the sessions.json mirror
@@ -1776,7 +1783,7 @@ class SessionStore(
         starts a different conversation on the same routing key. Attended pins also follow
         non-boundary repoints; /resume and /branch explicitly drop them.
         """
-        with self._lock:
+        with self.exclusive_route(session_key), self._lock:
             old_entry = self._entry_locked(session_key)
             refused = old_entry is None or (
                 expected_session_id is not None and old_entry.session_id != expected_session_id)

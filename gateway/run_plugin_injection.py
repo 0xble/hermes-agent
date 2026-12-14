@@ -487,7 +487,7 @@ class GatewayPluginInjectionMixin:
         try:
             return await authority.admit_automation(
                 adapter, event, identity,
-                authorize_write=session_relay_topic.chained(session_relay_topic.human_first(owner), twin),
+                authorize_write=session_relay_topic.TopicGuard(session_relay_topic.human_first(owner), twin),
                 relay_topic=True)
         except RuntimeStoreError as exc:
             if exc.field != "human_first":

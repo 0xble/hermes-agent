@@ -118,12 +118,23 @@ def no_twin(key, owner, other_identity):
     return guard
 
 
-def chained(*guards):
-    def guard(conn):
-        for each in guards:
-            if each is not None:
-                each(conn)
-    return guard
+class TopicGuard:
+    """Keep the concrete route stable through commit and run ledger checks inside SQLite."""
+
+    def __init__(self, *checks):
+        self.checks = tuple(check for check in checks if check is not None)
+
+    def __call__(self, conn):
+        for check in self.checks:
+            check(conn)
+
+    def commit(self, store, key, expected, write):
+        # Reset publishes the new binding before ending the old row. Take the flight in the
+        # write worker, before SQLite, so we never acquire the index lock inside a transaction.
+        with store.exclusive_route(key):
+            if store.peek_session_id(key) != expected:
+                raise RuntimeStoreError('admission_conflict', field='automation_target_rebound')
+            return write()
 
 
 def live_session(session_id):
@@ -384,16 +395,16 @@ async def keyed_route(runner, authority, delivery, key, session_id, content, sou
     if delivery is None:
         # Legacy keyed injection is scheduled without a dispatch receipt. The mailbox owns
         # retries here, so keep the gateway's ordinary per-injection identity.
-        return KeyedRoute(source, guard=live)
+        return KeyedRoute(source, guard=TopicGuard(live))
     if not correlation_valid(delivery.producer_correlation_id):
         entry = await runner.async_session_store.lookup_by_session_key(key)
         wakeable = entry is not None and await run_store_call(classify, authority, entry) in WAKEABLE
-        return KeyedRoute(source, guard=live, refusal='invalid_correlation' if wakeable else None)
+        return KeyedRoute(source, guard=TopicGuard(live), refusal='invalid_correlation' if wakeable else None)
     if (settled := await settle_held(authority, delivery, key, session_id, content)) is not None:
         return KeyedRoute(source, settled=settled)
     owner = await run_store_call(authority.logical_owner, session_id)
     return KeyedRoute(source, _keyed_identity(key, delivery), None,
-                      chained(no_twin(key, owner, _identity(key, delivery)), live))
+                      TopicGuard(no_twin(key, owner, _identity(key, delivery)), live))
 
 
 async def settle_failure(authority, delivery, key, session_id, content, reason):
@@ -424,7 +435,7 @@ async def _admit(runner, authority, adapter, source, key, entry, content, plugin
     delivery.session_key, delivery.session_id = key, entry.session_id
     delivery.started = True
     owner = await run_store_call(authority.logical_owner, entry.session_id)
-    guard = chained(human_first(owner), no_twin(key, owner, _keyed_identity(key, delivery)),
+    guard = TopicGuard(human_first(owner), no_twin(key, owner, _keyed_identity(key, delivery)),
                     live_session(entry.session_id))
     try:
         receipt = await authority.admit_automation(adapter, event, identity, relay_topic=True, authorize_write=guard)
