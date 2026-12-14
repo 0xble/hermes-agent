@@ -127,14 +127,16 @@ def test_routed_background_fork_shares_named_primary_cooldown(tmp_path, monkeypa
             assert child.api_key == "spare-fixture"
 
 
-@pytest.mark.parametrize("failure", ["overload", "content_filter"])
-def test_first_request_failover_digests_only_the_spare_history(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize("failure", ["overload", "content_filter", "after_tool", "explicit_budget"])
+def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path, monkeypatch, failure):
     from types import SimpleNamespace
 
     class Overloaded(RuntimeError):
         status_code = 503
 
     cfg = {"fallback_chain": [SPARE]}
+    if failure == "explicit_budget":
+        cfg["max_input_tokens"] = 50000
     _offline_home(tmp_path, monkeypatch, {"auxiliary": {"background_review": cfg}})
     history = [{"role": role, "content": f"turn-{i}:" + " original" * 500}
                for i in range(32) for role in ("user", "assistant")]
@@ -148,6 +150,9 @@ def test_first_request_failover_digests_only_the_spare_history(tmp_path, monkeyp
         def request(kwargs, **unused):
             calls.append((child.model, json.dumps(kwargs["messages"])))
             if child.model == parent.model:
+                if failure in ("after_tool", "explicit_budget") and len(calls) == 1:
+                    from tests.agent.test_background_review_input_budget import _tool_response
+                    return _tool_response(30000)
                 if failure == "content_filter":
                     message = SimpleNamespace(role="assistant", content="", tool_calls=None)
                     return SimpleNamespace(id="filtered", model=child.model, usage=None,
@@ -161,14 +166,24 @@ def test_first_request_failover_digests_only_the_spare_history(tmp_path, monkeyp
             monkeypatch.setattr(child, "_interruptible_api_call", request)
             monkeypatch.setattr(child, "_interruptible_streaming_api_call", request)
             monkeypatch.setattr("agent.turn_api_error.interruptible_backoff_sleep", lambda *a, **kw: None)
+            def execute(message, messages, *args, **kw):
+                messages.append(dict(role="tool", tool_call_id=message.tool_calls[0].id, content="ok"))
+
+            monkeypatch.setattr(child, "_execute_tool_calls", execute)
             result = child.run_conversation(user_message="Check this history", conversation_history=history)
+        if failure in ("after_tool", "explicit_budget"):
+            assert child.session_input_tokens >= 30000 and child._fallback_activated
+            if failure == "after_tool":
+                assert all(m == parent.model for m, _ in calls)
+                assert not result["completed"]
+                return
         assert calls[0][0] == parent.model and history[0]["content"] in calls[0][1]
         assert calls[-1][0] == SPARE["model"], ([(m, len(s)) for m, s in calls], result.get("error"))
         replay = calls[-1][1]
         assert "Earlier conversation digest" in replay and history[0]["content"] not in replay
         assert history[-1]["content"] in replay and "Check this history" in replay
         assert result["final_response"] == "Reviewed."
-        assert child._review_input_token_budget == 24000
+        assert child._review_input_token_budget == cfg.get("max_input_tokens", 24000)
 
 
 @pytest.mark.parametrize("before_construction", [True, False])

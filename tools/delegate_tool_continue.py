@@ -99,14 +99,15 @@ def _refusal(parent_agent: Any) -> Optional[str]:
 def _durable_spec(sid: str, record: dict[str, Any], parent_agent: Any) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     """A resume spec from the durable record: its route re-resolved from the task's own routing request."""
     from tools.delegate_tool_routes import resolve_task_routes
-    if record.get("quota_admission") is not None and record.get("session_id"):
-        from tools.delegate_tool_quota import resume_pin
-        _, route = resume_pin(record, parent_agent)
-        return {**record, "route": route, "endpoint": tuple(record.get("endpoint") or ()) or None}, None
+    # A quota pin identifies a model, not the internal review policy or credentials.
     request = record.get("route_request")
     if not isinstance(request, dict) or not record.get("session_id"):
         return None, (f"Subagent '{sid}' ran on a route that cannot be rebuilt after a restart. "
                       "Spawn a new task instead.")
+    if record.get("quota_admission") is not None:
+        from tools.delegate_tool_quota import resume_pin
+        _, route = resume_pin(record, parent_agent)
+        return {**record, "route": route, "endpoint": tuple(record.get("endpoint") or ()) or None}, None
     routes, err = resolve_task_routes([{"goal": record.get("goal"), **request}], delegate_tool_config._load_config(), parent_agent)
     if err or not routes or routes[0].error:
         return None, err or (routes[0].error if routes else "no route")
