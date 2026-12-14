@@ -171,8 +171,13 @@ def _clear_refusal(authority, row):
                                                                   admission_id=row['admission_id'])
 
 
-async def claimable_head(authority, queued):
-    """``(row, passing)``: the queued row the next claim validates and the ids it may pass.
+# Per live owner, count all committed passes, including during backoff. A relay that has
+# already waited through a burst gets the next turn once ready, never before its retry deadline.
+_RELAY_PASS_LIMIT = 4
+
+
+async def claimable_head(authority, queued, *, passed_head=('', 0)):
+    """``(row, passing, expires)``: selected input, skipped ids and pending head retry deadline.
 
     Normally the FIFO head. A queued unattended turn (goal continuation, Kanban wake, relay,
     cron or process notice) yields to the first person's input queued behind it: a synthetic
@@ -183,18 +188,73 @@ async def claimable_head(authority, queued):
     a local completion written as a note (no model call, and the person's turn should see it),
     and a plugin-injected turn, which a person's queued input already cuts short by ending its
     background wait.
+
+    A relayed inter-session note is the exception among plugin turns. Ending its background wait
+    does not end the relay's own model work, which can run for minutes, and nothing in the
+    person's turn depends on a note from another session landing first.
     """
     if not queued:
-        return None, ()
+        return None, (), None
     head = queued[0]
-    if await retry_ready(authority, head) and not _yields_to_person(head):
-        return head, ()
-    for index, row in enumerate(queued[1:], 1):
+    deadline = await retry_deadline(authority, head)
+    return select_head(queued, passed_head, deadline)
+
+
+def select_head(queued, passed_head, deadline):
+    """Apply the same priority rule to the claim and the final refusal snapshot."""
+    head = queued[0]
+    ready = deadline <= time.time()
+    if ready and not _can_yield(head, passed_head):
+        return head, (), None
+    selected, passing = _select(head, queued[1:], ready=ready)
+    return selected, passing, None if ready else deadline
+
+
+def _can_yield(head, passed_head):
+    from gateway.run_plugin_injection import relay_admission
+    return _yields_to_person(head) and not (
+        passed_head[0] == head['admission_id'] and passed_head[1] >= _RELAY_PASS_LIMIT and relay_admission(head))
+
+
+def _select(head, tail, *, ready):
+    from gateway.run_plugin_injection import relay_admission
+    passing = [head['admission_id']]
+    # Backoff already allowed local submissions past the deferred head. Require
+    # native receipt proof only to displace a runnable relay or a later relay.
+    requires_receipt = ready and relay_admission(head)
+    for row in tail:
         if not _yields_to_person(row):
-            if _person_input(row):
-                return row, tuple(item['admission_id'] for item in queued[:index])
+            if _person_input(row) and (not requires_receipt or _native_person(row)):
+                return row, tuple(passing)
             break
+        requires_receipt = requires_receipt or relay_admission(row)
+        passing.append(row['admission_id'])
     return head, ()
+
+
+def claim_guard(first, passed_head, expires):
+    """Recheck priority under the writer lock, without consulting mutable owner state."""
+    if expires is not None:
+        # A blocked head may have exhausted its passes or require stronger proof once ready.
+        return lambda records: time.time() < expires
+    if first is None or not _can_yield(first, passed_head):
+        return None
+
+    def accept_tail(records):
+        from gateway.session_authority import admission_row
+        selected, _ = _select(first, map(admission_row, records), ready=True)
+        return selected is first
+
+    return accept_tail
+
+
+def _native_person(row):
+    # Relay turns borrow the person's source. Only native ingress stamps a human receipt.
+    native = (row.get('payload') or {}).get('native_text_v1') or {}
+    return (str(row.get('principal_id')).startswith('messaging:')
+            and (native.get('attended_activity') or {}).get('received_at') is not None
+            and not (native.get('source') or {}).get('is_bot')
+            and 'automation' not in native and 'webhook_delivery' not in native)
 
 
 def _person_input(row):
@@ -204,13 +264,18 @@ def _person_input(row):
 
 def _yields_to_person(row):
     """An unattended row a person's later input may pass (see ``claimable_head``)."""
-    from gateway.run_plugin_injection import _plugin_admission
+    from gateway.run_plugin_injection import _plugin_admission, relay_admission
     from gateway.session_completion_notes import noted_completion
     from gateway.session_unattended_unknown import is_unattended
-    return is_unattended(row) and not noted_completion(row) and not _plugin_admission(row)
+    return (is_unattended(row) and not noted_completion(row)
+            and (relay_admission(row) or not _plugin_admission(row)))
 
 
 async def retry_ready(authority, row):
+    return await retry_deadline(authority, row) <= time.time()
+
+
+async def retry_deadline(authority, row):
     """Honor a proven refusal's deadline without probing the executor's model or credentials.
 
     Initial admissions, notes and managed-worker handoffs must reach their own executor.
@@ -219,6 +284,6 @@ async def retry_ready(authority, row):
     still run before every eventual claim.
     """
     if not is_automation(row):
-        return True
+        return 0
     state = await asyncio.to_thread(retry_state, authority_persistence(authority), row['admission_id'])
-    return state.get('due_at', 0) <= time.time()
+    return state.get('due_at', 0)

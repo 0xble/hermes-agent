@@ -8,7 +8,7 @@ Owner-memory checks arrive as data: ``gate`` is the ``GateRefusal`` the caller d
 from __future__ import annotations
 
 import builtins
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, Any, Literal, NewType, Protocol, runtime_checkable
@@ -284,10 +284,11 @@ class AdmissionRepository(Protocol):
         """
         ...
 
-    def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: str | None | AnyHead = ANY_HEAD, passing: Collection[str] = ()) -> ClaimedAdmission | Literal[False] | None:
+    def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: str | None | AnyHead = ANY_HEAD, passing: Sequence[str] = (),
+              accept_tail: Callable[[Iterable[AdmissionRecord]], bool] | None = None) -> ClaimedAdmission | Literal[False] | None:
         """Start the FIFO head under the next execution generation.
 
-        Order: epoch, ``gate`` (its refusal is raised when given; a callable is answered here, on every attempt), session (``not_found``); an ``unknown`` admission or worker on the session is ``unknown_execution``; a started admission or a live worker is ``None``; ``head`` other than :data:`ANY_HEAD` must name the current head (``None``: none queued) else ``False``; an empty queue is ``None``. ``passing`` names queued rows the caller let ``head`` overtake (an automation retry in backoff): when every row queued ahead of ``head`` is in it, ``head`` counts as the current head. The claim bumps ``runtime_generation`` and starts the row under ``epoch``.
+        Order: epoch, ``gate`` (its refusal is raised when given; a callable is answered here, on every attempt), session (``not_found``); an ``unknown`` admission or worker on the session is ``unknown_execution``; a started admission or a live worker is ``None``; ``head`` other than :data:`ANY_HEAD` must name the current head (``None``: none queued) else ``False``; an empty queue is ``None``. ``passing`` names queued rows the caller let ``head`` overtake (an automation retry in backoff): for an explicit row id it must match the exact ordered prefix before ``head`` or the claim returns ``False``. A supplied ``accept_tail`` must accept the remaining queued records after the validated head inside the transaction, else the claim returns ``False``. The claim bumps ``runtime_generation`` and starts the row under ``epoch``.
         """
         ...
 
@@ -305,8 +306,9 @@ class AdmissionRepository(Protocol):
         """
         ...
 
-    def cancel(self, *, epoch: int, admission_id: str) -> AdmissionRecord:
-        """Cancel a queued admission: ``unknown`` refuses ``unknown_execution``; ``started`` or an in-flight steer refuses ``stale_generation``; a queued row goes terminal ``cancelled``; a terminal row is returned unchanged."""
+    def cancel(self, *, epoch: int, admission_id: str,
+               accept: Callable[[str, str], bool] | None = None) -> AdmissionRecord:
+        """If accept(target session, request ID) rejects the row inside the write, return it unchanged. Otherwise ``unknown`` refuses ``unknown_execution``; ``started`` or an in-flight steer refuses ``stale_generation``; a queued row goes terminal ``cancelled``; a terminal row is returned unchanged."""
         ...
 
     def steer(self, *, epoch: int, admission_id: str, generation: int) -> tuple[AdmissionRecord, bool]:

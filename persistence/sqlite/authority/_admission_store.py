@@ -173,16 +173,22 @@ def latest_session_admission(holder, *, session_id: str, payload_marker: str, ac
                 cursor.close()
 
 
+def _prefix_matches(conn, session_id, passing):
+    rows = conn.execute("SELECT admission_id FROM session_admissions WHERE target_session_id=? AND status='queued' "
+                        "ORDER BY seq LIMIT ?", (session_id, len(passing)))
+    return tuple(row[0] for row in rows) == tuple(passing)
+
+
 _ANY_HEAD = object()
 
 
 def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=_ANY_HEAD,
-                        passing=()) -> dict[str, Any] | Literal[False] | None:
+                        passing=(), accept_tail=None) -> dict[str, Any] | Literal[False] | None:
     """Claim the FIFO head. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every attempt)
     refuses right after the epoch fence. ``head`` is the admission id the caller's preclaim checks validated (None: it saw nothing queued); if
     the head is another row by the time this write runs, nothing is claimed and False tells the caller to re-read and
     validate the row that is now first. ``passing`` names queued rows the caller let ``head`` overtake (an automation
-    retry in backoff); any other row still ahead of it refuses the claim the same way. The claimed row carries
+    retry in backoff); a changed prefix or rejected tail refuses the claim the same way. The claimed row carries
     ``queued_owner_epoch``, the ``owner_epoch`` it held while queued."""
     def write(conn):
         _epoch(conn, epoch)
@@ -197,19 +203,23 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
             raise AuthorityRefusal('unknown_execution')
         if blocked or workers:
             return None
-        row = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' ORDER BY seq LIMIT 1", (session_id,)).fetchone()
-        if passing and row is not None and row['admission_id'] in passing and head not in (None, _ANY_HEAD):
-            target = conn.execute("SELECT * FROM session_admissions WHERE admission_id=? AND target_session_id=? "
-                                  "AND status='queued'", (head, session_id)).fetchone()
-            ahead = () if target is None else {item[0] for item in conn.execute(
-                "SELECT admission_id FROM session_admissions WHERE target_session_id=? AND status='queued' "
-                "AND seq<?", (session_id, target['seq']))}
-            if target is not None and ahead <= set(passing):
-                row = target
+        prefix = passing if head not in (None, _ANY_HEAD) else ()
+        row = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' "
+                           "ORDER BY seq LIMIT 1 OFFSET ?", (session_id, len(prefix))).fetchone()
+        if prefix and (row is None or not _prefix_matches(conn, session_id, prefix)):
+            return False
         if head is not _ANY_HEAD and (row['admission_id'] if row is not None else None) != head:
             return False
         if row is None:
             return None
+        if accept_tail is not None:
+            tail = conn.execute("SELECT * FROM session_admissions WHERE target_session_id=? AND status='queued' "
+                                "AND seq>? ORDER BY seq", (session_id, row['seq']))
+            try:
+                if not accept_tail(map(_row, tail)):
+                    return False
+            finally:
+                tail.close()
         generation = session['runtime_generation'] + 1
         conn.execute('UPDATE sessions SET runtime_generation=? WHERE id=?', (generation, session_id))
         changed = conn.execute("UPDATE session_admissions SET status='started',owner_epoch=?,generation=? WHERE admission_id=? AND status='queued'", (epoch, generation, row['admission_id']))
@@ -303,10 +313,12 @@ def _incognito_admission_ids(holder, admission_id):
         return admission_owners(conn, admission_id)
 
 
-def cancel_session_input(holder, *, epoch: int, admission_id: str) -> dict:
+def cancel_session_input(holder, *, epoch: int, admission_id: str, accept=None) -> dict:
     def write(conn):
         _epoch(conn, epoch)
         row = _admission(conn, admission_id)
+        if accept is not None and not accept(row['target_session_id'], row['request_id']):
+            return _row(row)
         if row['status'] == 'unknown':
             raise AuthorityRefusal('unknown_execution')
         # A steer in transfer reads as its running claim and settles with it: as started, not cancellable.

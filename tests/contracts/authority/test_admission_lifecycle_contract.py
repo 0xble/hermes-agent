@@ -44,6 +44,31 @@ def test_claim_raises_the_gate_after_the_epoch_and_before_the_session(backend, s
     assert store.admissions.list(session_id=SESSION)[0].status == "queued"
 
 
+def test_claim_rejects_a_reordered_prefix_without_consuming_a_generation(backend, scope_a):
+    store = backend.open(scope_a)
+    epoch = _seed(store)
+    a, b, c = [_admit(store, epoch, key).admission_id for key in ("a", "b", "c")]
+    claim = store.admissions.claim
+    assert claim(epoch=epoch, session_id=SESSION, head=c, passing=(b, a)) is False
+    assert store.sessions.get(SESSION).runtime_generation == 0
+    assert claim(epoch=epoch, session_id=SESSION, head=c, passing=(a, b)).admission_id == c
+
+
+def test_claim_checks_the_exact_prefix_and_tail_before_starting(backend, scope_a):
+    store = backend.open(scope_a)
+    epoch = _seed(store)
+    a, b, c = [_admit(store, epoch, key).admission_id for key in ("a", "b", "c")]
+    claim = store.admissions.claim
+    assert claim(epoch=epoch, session_id=SESSION, head=a,
+                 accept_tail=lambda tail: all(row.admission_id != c for row in tail)) is False
+    store.admissions.cancel(epoch=epoch, admission_id=a)
+    assert claim(epoch=epoch, session_id=SESSION, head=c, passing=(a, b)) is False
+    assert store.sessions.get(SESSION).runtime_generation == 0
+    claimed = claim(epoch=epoch, session_id=SESSION, passing=(b,),
+                    accept_tail=lambda tail: [row.admission_id for row in tail] == [c])
+    assert claimed.admission_id == b
+
+
 def test_a_gate_refusal_claims_nothing(backend, scope_a):
     store = backend.open(scope_a)
     epoch = _seed(store)
@@ -176,6 +201,10 @@ def test_rehome_queued_moves_prefixed_rows_keeping_identity_and_order(backend, s
         store.admissions.rehome_queued(epoch=epoch, old_session_id=SESSION, new_session_id="sess-absent", principal_prefix="local:")
     moved = store.admissions.rehome_queued(epoch=epoch, old_session_id=SESSION, new_session_id="sess-new", principal_prefix="local:")
     assert moved == [first.admission_id, third.admission_id]
+    # A refusal for the former session cannot cancel input that moved before the write.
+    current = store.admissions.cancel(epoch=epoch, admission_id=first.admission_id,
+                                      accept=lambda target, request: target == SESSION)
+    assert (current.target_session_id, current.status) == ("sess-new", "queued")
     rows = store.admissions.list(session_id="sess-new")
     assert [(r.admission_id, r.request_id, r.seq) for r in rows] == [(first.admission_id, "r1", first.seq), (third.admission_id, "r3", third.seq)]
     # CONTRACT: the digest follows the new target, so an exact retry on the new target replays.

@@ -23,9 +23,15 @@ The hold is in memory: a gateway restart releases it, as it ends the turn the St
 from dataclasses import asdict
 
 
-def holds_head(live, pending, first):
-    """Whether the drain must leave ``first`` (the FIFO head) queued."""
-    return first is not None and first['request_id'] in live.held_requests
+def held_through(live, queued, first):
+    """A Stop fences both the selected row and any earlier rows it would pass."""
+    if first is not None and live.held_requests:
+        for row in queued:
+            if row['request_id'] in live.held_requests:
+                return row
+            if row is first:
+                break
+    return None
 
 
 def queue_held(live, pending):
