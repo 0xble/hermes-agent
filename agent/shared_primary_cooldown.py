@@ -541,6 +541,26 @@ def _keep_window(old, reason, monthly, requested_reset):
             and old.get("source") == "provider_reset" and float(old["reset_at"]) > requested_reset)
 
 
+def _recovered_request(old: Any, now: float, request_id: str | None, request_started_at: Any) -> bool:
+    if not isinstance(old, dict) or old.get("state") != "tombstone":
+        return False
+    recovered_at = _finite_float(old.get("recorded_at"))
+    if recovered_at is None or (_finite_float(old.get("tombstone_until")) or 0.0) <= now:
+        return False
+    started_at = _finite_float(request_started_at)
+    if started_at is not None:
+        return started_at <= recovered_at
+    return bool(request_id) and now - recovered_at < _RECOVERY_TOMBSTONE_GRACE_SECONDS
+
+
+def _carry_outage_state(entry: dict[str, Any], old: dict[str, Any]) -> None:
+    for field in ("merged_outage_ids", "probe_owner", "probe_until", "state"):
+        if field in old:
+            entry[field] = old[field]
+    if old.get("notice_fallback"):
+        entry["notice_fallback"] = old["notice_fallback"]
+
+
 def arm_cooldown(
     route: tuple[str, str, str], *, reason: Any, reset_at: Any = None,
     backoff_count: int | None = None, request_id: str | None = None,
@@ -560,16 +580,10 @@ def arm_cooldown(
             changed = _merge_duplicate_routes(state)
             changed = _prune_stale(state, now) or changed
             old = state["routes"].get(key)
-            if isinstance(old, dict) and old.get("state") == "tombstone":
-                tombstone_until = _finite_float(old.get("tombstone_until")) or 0.0
-                recovered_at = _finite_float(old.get("recorded_at"))
-                started_at = _finite_float(request_started_at)
-                late_request = started_at is not None and recovered_at is not None and started_at <= recovered_at
-                within_grace = bool(request_id) and started_at is None and recovered_at is not None and now - recovered_at < _RECOVERY_TOMBSTONE_GRACE_SECONDS
-                if tombstone_until > now and (late_request or within_grace):
-                    if changed:
-                        _write_state(path, state)
-                    return None
+            if _recovered_request(old, now, request_id, request_started_at):
+                if changed:
+                    _write_state(path, state)
+                return None
             # Only a successful primary response clears the record, so an active or recently
             # expired entry is the same outage: escalate shared backoff, keep notice state. A
             # stale entry was pruned above, so a 429 long after expiry starts a new outage.
@@ -658,13 +672,9 @@ def arm_cooldown(
             if monthly:
                 entry["monthly_quota"] = monthly
             if same_outage:
-                for field in ("merged_outage_ids", "probe_owner", "probe_until", "state"):
-                    if field in old:
-                        entry[field] = old[field]
+                _carry_outage_state(entry, old)
             if prior_ids:
                 entry["failure_request_ids"] = sorted(prior_ids)[-16:]
-            if same_outage and old.get("notice_fallback"):
-                entry["notice_fallback"] = old["notice_fallback"]
             state["routes"][key] = entry
             _write_state(path, state)
             return dict(entry)

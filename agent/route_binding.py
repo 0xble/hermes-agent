@@ -165,18 +165,27 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
                                 explicit_switch=explicit_switch).bound
 
 
+def _route_refusal(agent: Any, provider: str, model: str, explicit_switch: bool) -> str | None:
+    if explicit_switch:
+        return None
+    from agent.quota_routing import recovery_allowed
+    if not recovery_allowed(agent, provider, model):
+        return "fenced"
+    pinned = getattr(agent, "_pinned_fallback_model", None)
+    if isinstance(pinned, str) and pinned:
+        from hermes_cli.fallback_config import same_fallback_model
+        if not same_fallback_model(pinned, model) and not getattr(agent, "_billing_fallback_attempt", False):
+            return "pinned"
+    return None
+
+
 def try_bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: str, *,
                          commit_pool_choice: bool = True, explicit_switch: bool = False) -> RouteBind:
     """``bind_route_entry`` plus the reason a route was not bound, so a policy refusal (model pin,
     quota fence) is not reported or cached as an unconfigured provider."""
-    from agent.quota_routing import recovery_allowed
-    if not explicit_switch and not recovery_allowed(agent, provider, model):
-        return RouteBind(None, "fenced")
-    pinned = getattr(agent, "_pinned_fallback_model", None)
-    if not explicit_switch and isinstance(pinned, str) and pinned:
-        from hermes_cli.fallback_config import same_fallback_model
-        if not same_fallback_model(pinned, model) and not getattr(agent, "_billing_fallback_attempt", False):
-            return RouteBind(None, "pinned")
+    refusal = _route_refusal(agent, provider, model, explicit_switch)
+    if refusal:
+        return RouteBind(None, refusal)
 
     from agent.chat_completion_helpers import (
         _fallback_api_mode_resolved, _rebind_fallback_credential_pool,
@@ -200,20 +209,11 @@ def try_bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model
         elif not api_mode_explicit and api_mode == "chat_completions":
             api_mode = _fallback_api_mode_resolved(agent, provider, model, base_url)
 
-    if not explicit_switch and not recovery_allowed(agent, provider, model):
+    refusal = _route_refusal(agent, provider, model, explicit_switch)
+    if refusal:
         if client is not getattr(agent, "client", None):
             _close_failed_route_client(agent, client)
-        return RouteBind(None, "fenced")
-    if (
-        not explicit_switch
-        and isinstance(pinned, str)
-        and pinned
-        and not same_fallback_model(pinned, model)
-        and not getattr(agent, "_billing_fallback_attempt", False)
-    ):
-        if client is not getattr(agent, "client", None):
-            _close_failed_route_client(agent, client)
-        return RouteBind(None, "pinned")
+        return RouteBind(None, refusal)
 
     from agent.shared_primary_cooldown import claim_monthly_fallback, ProbeClaimKind, _release_probe
     candidate = (provider, base_url, model)
