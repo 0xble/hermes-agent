@@ -47,7 +47,7 @@ from persistence.sqlite.conversation._store.messages_sql import (
     _DISPLAY_ACTIVE_CLAUSE, _DISPLAY_INDEX_MISSING_SQL, _DISPLAY_META_ROW_SQL, _INSERT_MESSAGE_SQL, _INVALID,
     _LIVE_IDENTITY_SQL, _MESSAGE_SCHEMA_KEYS, _MESSAGE_WRITE_COLUMNS, _RESET_COUNTERS_SQL, _SET_CODEX_REASONING_SQL,
     _SET_COUNTERS_SQL, _SET_DISPLAY_META_SQL, _SHADOWED_CHECKPOINT_ROWS_SQL, _TURN_LEASE_ROW_SQL, _coerce_timestamp,
-    _lineage_rows_sql, _parse_tool_calls, _scrub_surrogates, _stale_holder, _tool_calls_count, _tool_calls_len, logger,
+    _lineage_rows_sql, _parse_tool_calls, _replay_order, _scrub_surrogates, _stale_holder, _tool_calls_count, _tool_calls_len, logger,
 )
 from persistence.sqlite.conversation._store.rules import (
     CANONICAL_ROW, DATA_USE, DB_ROW_SNAPSHOT, TOOL_CALL_UID, _is_checkpoint_item, _newest_checkpoint_carrier,
@@ -616,7 +616,7 @@ def _carry_parent_timestamps(holder: StoreHolder, conn, parent_session_id: str, 
         donors: dict[tuple[Any, ...], list[Any]] = {}
         for row in conn.execute(
                 "SELECT id, role, content, timestamp, tool_call_id, tool_calls, tool_name FROM messages "
-                "WHERE session_id = ? AND active = 1 ORDER BY id", (parent_session_id,)).fetchall():
+                "WHERE session_id = ? AND active = 1 ORDER BY +id", (parent_session_id,)).fetchall():
             donors.setdefault((row["role"], row["content"], row["tool_call_id"], row["tool_calls"],
                 row["tool_name"]), []).append(row["timestamp"])
         for i in candidates:
@@ -1034,7 +1034,7 @@ def _archive_and_compact_on_conn(
             merged_away=proved[1], fold_plan=affected_fold)
     with write_phase("archive_enumerate"):
         tail_ids: list[int] = [] if watermark is None else [int(row["id"]) for row in conn.execute(
-            "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND id > ? ORDER BY id",
+            "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND id > ? ORDER BY +id",
             (session_id, int(watermark))).fetchall()]
         # A concurrent-tail row the compacted set already carries is superseded by that copy, not
         # cloned beside it (#137197); its carried dict then has no original below the watermark.
@@ -1518,12 +1518,6 @@ def _fetch_conversation_rows(holder: StoreHolder, session_ids: list[str], active
                f"{_CONVERSATION_ROW_COLUMNS}")
     sql = _lineage_rows_sql(columns, session_ids, _DISPLAY_ACTIVE_CLAUSE if with_compacted else active_clause)
     return _display_set(holder, sql, session_ids) if with_compacted else holder._read_all(sql, tuple(session_ids))
-
-
-def _replay_order(active_clause: str, with_compacted: bool = False) -> str:
-    """The live replay read orders by ``+id``: SQLite then filters on the active-rows index instead of walking
-    the session's whole id range, archived generations included, so replay work tracks the live context."""
-    return "+id" if active_clause.startswith(" AND active = 1") and not with_compacted else "id"
 
 
 _REMOVED_IDENTITY_COLUMNS = (

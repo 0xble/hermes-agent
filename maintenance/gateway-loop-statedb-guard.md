@@ -221,6 +221,18 @@ recorded separately by the native updater's `~/.hermes/logs/update_receipts/` an
 Revert this query change to roll back; retire it when an upstream release supplies
 archive-bounded id-ordered replay.
 
+The prepared-summary compaction hit path reads active rows the same way and takes the same
+`ORDER BY +id` order: the held-history staleness check (`_ACTIVE_IDS_SQL` and the active
+transcript page in `transcript_paging.py` / `tool_preview.py`), the snapshot freshness digest in
+`compaction_prepare.py::_session_freshness`, carried-row coverage in `coverage.py`, the
+`archive_enumerate` tail and parent timestamp donors in `messages.py`.
+`_replay_order` in `messages_sql.py` keeps `ORDER BY id` for limited transcript pages, including
+tool previews, so an indexed read can stop as soon as the page is full. The bounded prefix
+lookup for transcript replacement also keeps its indexed order. Display and audit reads
+that include compacted rows also keep `ORDER BY id`. The compaction tests measure SQLite work
+as archived history grows for full reads and as live history grows for fixed-size tail pages.
+They check the returned message IDs and page order against the original ordering.
+
 ## Crash-recovery integrity scan
 
 After an unclean prior life, `gateway/lifecycle_ledger.py::record_startup` logs
@@ -360,7 +372,7 @@ upstream bounds restart replay and cron catch-up itself.
 
 Contract tests: `tests/gateway/test_owner_loop_writes_bot_chat_create.py`,
   `tests/gateway/test_session_store_lock_off_io.py`,
-  `tests/tools/test_completed_process_results.py`, `tests/persistence_sqlite/core/test_active_conversation_replay.py`, `tests/gateway/test_lifecycle_state_db_check.py`, `tests/gateway/test_lifecycle_ledger.py`, `tests/gateway/test_admission_adapter_reconnect_wait.py`, `tests/gateway/test_startup_resume_admission.py`, `tests/gateway/test_reaped_eviction_interrupts_run.py`, `tests/gateway/test_classic_slot_holds_fifo_head.py`, `tests/cron/test_scheduler.py`, `tests/agent/test_turn_facade_lease.py`, `tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py`, `tests/persistence_sqlite/core/test_generation_checkpoint_durability.py`, `tests/persistence_sqlite/core/test_hermes_state.py`, `tests/persistence_sqlite/core/test_gateway_routing_replace_diff.py`, `tests/persistence_sqlite/core/test_db_identity_probe_off_lock.py`, `tests/persistence_sqlite/core/test_archive_compact_off_writer_lock.py`, `tests/agent/test_turn_liveness_watchdog.py`, `tests/persistence_sqlite/core/test_loop_guard.py`, `tests/persistence_sqlite/core/test_holder_scan_bounded.py`, `tests/gateway/test_turn_state_db_off_loop.py`, `tests/hermes_cli/test_worktree_pushed_tier.py`, `tests/gateway/test_loop_thread_statedb_sites.py`, `tests/gateway/test_loop_thread_statedb_sweep.py`,
+  `tests/tools/test_completed_process_results.py`, `tests/persistence_sqlite/core/test_active_conversation_replay.py`, `tests/persistence_sqlite/core/test_compaction_active_reads.py`, `tests/gateway/test_lifecycle_state_db_check.py`, `tests/gateway/test_lifecycle_ledger.py`, `tests/gateway/test_admission_adapter_reconnect_wait.py`, `tests/gateway/test_startup_resume_admission.py`, `tests/gateway/test_reaped_eviction_interrupts_run.py`, `tests/gateway/test_classic_slot_holds_fifo_head.py`, `tests/cron/test_scheduler.py`, `tests/agent/test_turn_facade_lease.py`, `tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py`, `tests/persistence_sqlite/core/test_generation_checkpoint_durability.py`, `tests/persistence_sqlite/core/test_hermes_state.py`, `tests/persistence_sqlite/core/test_gateway_routing_replace_diff.py`, `tests/persistence_sqlite/core/test_db_identity_probe_off_lock.py`, `tests/persistence_sqlite/core/test_archive_compact_off_writer_lock.py`, `tests/agent/test_turn_liveness_watchdog.py`, `tests/persistence_sqlite/core/test_loop_guard.py`, `tests/persistence_sqlite/core/test_holder_scan_bounded.py`, `tests/gateway/test_turn_state_db_off_loop.py`, `tests/hermes_cli/test_worktree_pushed_tier.py`, `tests/gateway/test_loop_thread_statedb_sites.py`, `tests/gateway/test_loop_thread_statedb_sweep.py`,
   `tests/gateway/test_routing_save_delta.py`, `tests/gateway/test_api_admission_off_loop.py`,
   `tests/gateway/test_api_observer_generation.py`,
   `tests/gateway/test_adversarial_responses_eviction.py`, and
