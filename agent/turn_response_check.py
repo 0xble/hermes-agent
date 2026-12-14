@@ -215,6 +215,16 @@ def check_api_response(
         retry_count = _tv.retry_count
         compression_attempts = _tv.compression_attempts
         if _tv.action in ("return", "break", "continue"):
+            if not filter_cut:
+                # Recovery always exits here, so bill this response now, before any restart
+                # can reach a spare route. Billing only: compressor and anchor state keep
+                # their pre-existing behaviour for continuations.
+                record_response_usage(
+                    agent, response, messages=messages, api_call_count=api_call_count,
+                    api_duration=api_duration, compression_attempts=compression_attempts,
+                    max_compression_attempts=max_compression_attempts, ledger_already_recorded=True,
+                    billing_only=True,
+                )
             return _verdict(_tv.action, _tv.result)
 
     # Fold provider usage into compressor / anchors / session counters / state.db
