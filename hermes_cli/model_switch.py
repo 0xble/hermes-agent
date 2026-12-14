@@ -5,10 +5,7 @@ normalize model name -> metadata lookup -> build result. Provider switching uses
 exclusively; colons are reserved for OpenRouter variant suffixes (``:free``, ``:extended``)."""
 
 from __future__ import annotations
-from hermes_cli.model_switch_secrets import (
-    _scoped_key_env
-)
-
+from hermes_cli.model_switch_secrets import _scoped_key_env
 
 import logging
 import os
@@ -637,17 +634,17 @@ class ModelSwitchRequest:
 
 
 def parse_model_switch_args(raw: str) -> ModelSwitchRequest:
-    """The ONE parser for every /model surface: tokenization plus flag-conflict validation.
-
-    ``--once`` + ``--global`` -> ``MODEL_SWITCH_ERR_ONCE_WITH_GLOBAL``; ``--once`` with neither
-    a model nor ``--provider`` -> ``MODEL_SWITCH_ERR_ONCE_REQUIRES_TARGET``; an unknown
-    ``--reasoning`` level -> ``MODEL_SWITCH_ERR_BAD_REASONING``; ``reset`` with any flag ->
-    ``MODEL_SWITCH_ERR_RESET_WITH_FLAGS`` (see :attr:`ModelSwitchRequest.is_reset`). Targets pass through
-    untouched (bare names, ``vendor/model``, ``vendor:model``) for :func:`switch_model`."""
+    """Validate /model flags across surfaces. Only a standalone reset alias is a command."""
     raw = str(raw or "")
-    parsed = parse_model_flags_detailed(raw)
+    text = raw.strip().lower()
+    alias = text in ("--reset", "—reset")
+    parsed = parse_model_flags_detailed(MODEL_SWITCH_RESET_TOKEN if alias else raw)
 
     errors: list = []
+    if not alias and any(token.startswith(("-", *_UNICODE_DASH_CHARS)) and
+                         token.lstrip("-" + _UNICODE_DASH_CHARS).startswith("reset")
+                         for token in text.split()):
+        errors.append(MODEL_SWITCH_ERR_RESET_WITH_FLAGS)
     if parsed.is_once and parsed.is_global:
         errors.append(MODEL_SWITCH_ERR_ONCE_WITH_GLOBAL)
     if parsed.is_once and not parsed.model_input and not parsed.explicit_provider:
@@ -656,9 +653,10 @@ def parse_model_switch_args(raw: str) -> ModelSwitchRequest:
         from hermes_constants import parse_reasoning_effort
         if parse_reasoning_effort(parsed.reasoning_effort) is None:
             errors.append(MODEL_SWITCH_ERR_BAD_REASONING)
-    if parsed.model_input.strip().lower() == MODEL_SWITCH_RESET_TOKEN and (
+    if parsed.model_input.lower().split()[:1] == [MODEL_SWITCH_RESET_TOKEN] and (
+            len(parsed.model_input.split()) > 1 or
             parsed.explicit_provider or parsed.reasoning_effort or parsed.is_global
-            or parsed.is_session or parsed.is_once):
+            or parsed.is_session or parsed.is_once or parsed.force_refresh):
         errors.append(MODEL_SWITCH_ERR_RESET_WITH_FLAGS)
     # First matching flag wins: once > session > global > default.
     scope = next((name for name, on in (("once", parsed.is_once), ("session", parsed.is_session),

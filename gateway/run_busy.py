@@ -6,10 +6,7 @@ for GatewayRunner (mixin bound via the MRO).
 """
 
 from __future__ import annotations
-from gateway.run_busy_keys import (
-    _strip_slot, _tail_has_slot, _same_chat_key_slots
-)
-
+from gateway.run_busy_keys import _strip_slot, _tail_has_slot, _same_chat_key_slots
 
 import logging
 from typing import TYPE_CHECKING
@@ -1430,6 +1427,10 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
             if reject_key is not None:
                 return t(reject_key)
         if policy == "defer_until_idle":
+            if name == "model":
+                reply = await self._busy_model_reset(event, quick_key, source)
+                if reply is not None:
+                    return reply
             prompt = (event.get_command_args() or "").strip() if name == "moa" else None
             if prompt == "":
                 from hermes_cli.moa_config import moa_usage
