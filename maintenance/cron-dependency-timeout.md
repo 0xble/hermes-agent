@@ -47,5 +47,5 @@ Retire when upstream names the stalled dependency in detached cron failures and 
 shared dependency outage into one incident. Roll back by reverting this logical patch.
 
 Contract tests: `tests/cron/test_dependency_timeout.py`,
-`tests/cron/test_unreachable_retry.py::test_agent_reported_model_route_503_is_rerun_only_before_any_tool`,
-`tests/cron/test_unreachable_retry.py::test_a_503_not_reported_by_the_agent_route_is_not_rerun`.
+  `tests/cron/test_unreachable_retry.py::test_agent_reported_model_route_503_is_rerun_only_before_any_tool`,
+  `tests/cron/test_unreachable_retry.py::test_a_503_not_reported_by_the_agent_route_is_not_rerun`.
