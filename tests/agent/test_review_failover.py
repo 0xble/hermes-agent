@@ -108,6 +108,23 @@ def test_precooled_review_child_keeps_the_spare_credentials_through_its_startup_
             assert child.api_mode == "anthropic_messages"
 
 
+def test_routed_background_fork_shares_named_primary_cooldown(tmp_path, monkeypatch):
+    cfg = dict(provider="custom:openai-proxy", model="gpt-6.3-astra", fallback_chain=[SPARE])
+    _offline_home(tmp_path, monkeypatch, {"auxiliary": {"review": cfg, "background_review": cfg}})
+    with closing(_parent()) as parent:
+        review = _load_review_credentials_cfg()
+        assert review is not None
+        route = route_for_config(review, parent)
+        with closing(_build_child_agent(0, "review", None, [], route.creds["model"], 2, 1, parent,
+                                        **_route_overrides(route))) as warm:
+            assert warm.model == cfg["model"]
+            assert arm_cooldown(route_from_agent(warm), reason=FailoverReason.overloaded)
+        child, _, routed = build_cache_parity_fork(parent, cfg, max_iterations=2)
+        with closing(child):
+            assert routed and child.model == SPARE["model"]
+            assert child.api_key == "spare-fixture"
+
+
 def test_precooled_same_model_fork_replays_a_digest_on_its_spare(tmp_path, monkeypatch):
     cfg = {"fallback_chain": [SPARE]}
     _offline_home(tmp_path, monkeypatch, {"auxiliary": {"background_review": cfg}})

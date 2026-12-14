@@ -18,7 +18,8 @@ Run `scripts/run_tests.sh tests/agent/test_review_failover.py tests/agent/test_a
 to verify provider switching, empty chains, credential isolation and native effort.
 Retire these bindings when upstream passes both tests without the patch.
 
-Absent and empty chains keep existing request behavior. Config check and
+For a review policy without its own primary, omitting `fallback_chain` preserves
+the delegation route’s chain. An explicit `[]` disables it. Config check and
 migration must not backfill these fields into a sparse current-version file.
 Unrelated config saves preserve authored `model_aliases` and bare alias references.
 The old preset reference-restoration path and its exclusive tests are retired
