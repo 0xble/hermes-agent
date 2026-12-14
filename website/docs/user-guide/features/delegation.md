@@ -377,7 +377,7 @@ auxiliary:
     model: anthropic/claude-opus-4.6   # a strong reviewer model
 ```
 
-Credentials resolve like a `delegation.provider` pin (base URL, API key and API mode). Without a review primary, `/review` uses the normal delegation route. Omit `auxiliary.review.fallback_chain` to keep that route's chain, set it to `[]` to disable fallback, or supply an ordered list of provider and model entries. Set `auxiliary.review.reasoning_effort` to `none` to disable reasoning instead of inheriting the delegation effort.
+Credentials resolve like a `delegation.provider` pin (base URL, API key and API mode). Without a review primary, `/review` uses the normal delegation route. Omit `auxiliary.review.fallback_chain` to keep that route's chain, set it to `[]` to disable fallback, or supply an ordered list of provider and model entries. Set `auxiliary.review.reasoning_effort` to `none` to disable reasoning instead of inheriting the delegation effort. An explicit `/reasoning` setting in the parent session takes precedence over the review effort, including `none`.
 
 If delegation selects a profile, that profile controls reasoning and fallback credentials. In this case `/review` ignores `auxiliary.review.reasoning_effort` and nonempty review chains. You can still set `auxiliary.review.fallback_chain` to `[]` to disable fallback.
 
