@@ -645,7 +645,7 @@ class TestValidateConfigKey:
         "platform_toolsets.cli",
         "nodes.default",
         "nodes.hosts.macstudio.ssh",
-        # Read by /review (agent/review_engine.py) but unseeded so sparse configs keep "no chain".
+        # Only the chain is unseeded: omission preserves the delegation policy.
         "auxiliary.review.fallback_chain",
         "auxiliary.review.reasoning_effort",
     ])

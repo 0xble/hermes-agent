@@ -134,7 +134,8 @@ def test_precooled_same_model_fork_replays_a_digest_on_its_spare(tmp_path, monke
         child, rt, routed = build_cache_parity_fork(parent, cfg, max_iterations=2)
         with closing(child):
             assert child.model == SPARE["model"]
-            assert routed and rt["routed"]
+            assert routed and not rt["routed"]
+            assert rt["model"] == parent.model
             assert child._cached_system_prompt != "parent-model prompt"
 
 
@@ -159,6 +160,22 @@ def test_review_policy_cannot_inject_routes_into_another_profile(tmp_path):
     route = TaskRoute({}, {"fallback_providers": [{"model": "local"}]}, "high", profile_home=tmp_path)
     assert with_route_policy(route, {"fallback_providers": [SPARE], "reasoning_effort": "low"}) == route
     assert with_route_policy(route, {"fallback_providers": []}).routing_cfg["fallback_providers"] == []
+
+
+def test_review_cli_none_disables_inherited_reasoning(tmp_path, monkeypatch):
+    from hermes_cli.config import set_config_value
+    from tools import delegate_tool_config
+
+    delegation = dict(provider="custom:openai-proxy", model="gpt-6.3-astra", reasoning_effort="high")
+    _offline_home(tmp_path, monkeypatch, {"delegation": delegation})
+    set_config_value("auxiliary.review.reasoning_effort", "none")
+    with closing(_parent(reasoning_config={"enabled": True, "effort": "high"})) as parent:
+        routes, err = _routes_for([{"goal": "review"}], delegate_tool_config._load_config(),
+                                  _load_review_credentials_cfg(), parent)
+        assert err is None and not routes[0].error
+        with closing(_build_child_agent(0, "review", None, [], routes[0].creds["model"], 2, 1, parent,
+                                        **_route_overrides(routes[0]))) as child:
+            assert child.reasoning_config == {"enabled": False}
 
 
 def test_unconfigured_review_takes_the_plain_delegation_route(tmp_path, monkeypatch):

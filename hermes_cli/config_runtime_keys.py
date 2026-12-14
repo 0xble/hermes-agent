@@ -31,8 +31,7 @@ logger = logging.getLogger(__name__)
 CORE_RUNTIME_KEYS: dict[str, str] = {
     "computer_use.backend": "plugins/computer_use/__init__.py configured_backend_name() (unset = cua)",
     "dashboard.kanban": "plugins/kanban/dashboard/plugin_api.py (bundled dashboard tab preferences)",
-    "auxiliary.review.fallback_chain": "agent/review_engine.py _load_review_credentials_cfg() (unset = no chain)",
-    "auxiliary.review.reasoning_effort": "agent/review_engine.py _load_review_credentials_cfg() (unset = delegation level)",
+    "auxiliary.review.fallback_chain": "agent/review_engine.py _load_review_credentials_cfg() (unset = no review override)",
 }
 
 
