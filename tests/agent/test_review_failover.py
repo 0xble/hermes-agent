@@ -133,7 +133,8 @@ def test_routed_background_fork_shares_named_primary_cooldown(tmp_path, monkeypa
             assert child.api_key == "spare-fixture"
 
 
-@pytest.mark.parametrize("failure", ["overload", "content_filter", "after_tool", "explicit_budget", "filter_usage"])
+@pytest.mark.parametrize("failure", ["overload", "content_filter", "after_tool", "explicit_budget", "filter_usage",
+                                     "filter_explicit", "filter_stream"])
 def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path, monkeypatch, failure):
     from types import SimpleNamespace
 
@@ -141,7 +142,7 @@ def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path,
         status_code = 503
 
     cfg = {"fallback_chain": [SPARE]}
-    if failure == "explicit_budget":
+    if failure in ("explicit_budget", "filter_explicit"):
         cfg["max_input_tokens"] = 50000
     _offline_home(tmp_path, monkeypatch, {"auxiliary": {"background_review": cfg}})
     history = [{"role": role, "content": f"turn-{i}:" + " original" * 500}
@@ -159,12 +160,17 @@ def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path,
                 if failure in ("after_tool", "explicit_budget") and len(calls) == 1:
                     from tests.agent.test_background_review_input_budget import _tool_response
                     return _tool_response(30000)
-                if failure in ("content_filter", "filter_usage"):
-                    message = SimpleNamespace(role="assistant", content="", tool_calls=None)
+                if failure in ("content_filter", "filter_usage", "filter_explicit", "filter_stream"):
+                    # filter_stream: a stream the filter cut mid-answer arrives as a length-truncated stub.
+                    stream = failure == "filter_stream"
+                    message = SimpleNamespace(role="assistant", content="partial" if stream else "", tool_calls=None)
                     usage = SimpleNamespace(prompt_tokens=30000, completion_tokens=1, total_tokens=30001)
-                    return SimpleNamespace(id="filtered", model=child.model,
-                                           usage=usage if failure == "filter_usage" else None,
-                                           choices=[SimpleNamespace(message=message, finish_reason="content_filter")])
+                    filtered = SimpleNamespace(id="filtered", model=child.model,
+                                               usage=None if failure == "content_filter" else usage,
+                                               choices=[SimpleNamespace(message=message,
+                                                                        finish_reason="length" if stream else "content_filter")])
+                    filtered._content_filter_terminated = stream
+                    return filtered
                 raise Overloaded("503 Service Unavailable: overloaded")
             assert child.context_compressor.context_length == 32000
             return SimpleNamespace(id="r", model=child.model, stop_reason="end_turn", type="message",
@@ -179,7 +185,9 @@ def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path,
 
             monkeypatch.setattr(child, "_execute_tool_calls", execute)
             result = child.run_conversation(user_message="Check this history", conversation_history=history)
-        if failure in ("after_tool", "explicit_budget", "filter_usage"):
+        billed = ("after_tool", "explicit_budget", "filter_usage", "filter_explicit", "filter_stream")
+        blocked = ("after_tool", "filter_usage", "filter_stream")
+        if failure in billed:
             assert child.session_input_tokens >= 30000 and child._fallback_activated
             from agent.background_review import _record_review_usage_to_parent, _snapshot_review_usage
 
@@ -194,12 +202,12 @@ def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path,
             by_model = {row["model"]: row for row in Ledger.rows}
             # The primary served the tool round; the spare is billed only for requests it actually served.
             assert by_model[parent.model]["input_tokens"] >= 30000 and by_model[parent.model]["api_call_count"] == 1
-            if failure in ("after_tool", "filter_usage"):
+            if failure in blocked:
                 assert set(by_model) == {parent.model}
             else:
                 assert set(by_model) == {parent.model, SPARE["model"]}
                 assert by_model[SPARE["model"]]["input_tokens"] == 0 and by_model[SPARE["model"]]["api_call_count"] == 1
-            if failure in ("after_tool", "filter_usage"):
+            if failure in blocked:
                 assert all(m == parent.model for m, _ in calls)
                 assert not result["completed"]
                 return

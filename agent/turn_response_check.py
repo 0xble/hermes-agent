@@ -183,10 +183,21 @@ def check_api_response(
         compression_attempts = 0
         return _verdict("break")
 
+    # A filter-cut stream escalates to the fallback chain inside truncation recovery.
+    filter_cut = finish_reason == "length" and getattr(response, "_content_filter_terminated", False)
     if finish_reason == "length":
         # Truncation recovery can return before the normal accounting fold. Queue the
         # physical response first, then suppress the fold's duplicate ledger note.
         record_response_ledger(agent, response)
+        if filter_cut:
+            # Fold its usage on the serving route before any switch, as the refusal branch
+            # does; the fold below is then skipped.
+            _usage_outcome = record_response_usage(
+                agent, response, messages=messages, api_call_count=api_call_count,
+                api_duration=api_duration, compression_attempts=compression_attempts,
+                max_compression_attempts=max_compression_attempts, ledger_already_recorded=True,
+            )
+            compression_attempts = _usage_outcome.compression_attempts
         _tv = recover_from_truncation(
             agent, response, finish_reason, _retry, messages=messages,
             conversation_history=conversation_history, api_kwargs=api_kwargs,
@@ -208,13 +219,14 @@ def check_api_response(
 
     # Fold provider usage into compressor / anchors / session counters / state.db
     # (agent/turn_usage.py). A rearmed budget also clears the preflight-block latch.
-    _usage_outcome = record_response_usage(
-        agent, response, messages=messages, api_call_count=api_call_count,
-        api_duration=api_duration, compression_attempts=compression_attempts,
-        max_compression_attempts=max_compression_attempts,
-        ledger_already_recorded=(finish_reason == "length"),
-    )
-    compression_attempts = _usage_outcome.compression_attempts
+    if not filter_cut:
+        _usage_outcome = record_response_usage(
+            agent, response, messages=messages, api_call_count=api_call_count,
+            api_duration=api_duration, compression_attempts=compression_attempts,
+            max_compression_attempts=max_compression_attempts,
+            ledger_already_recorded=(finish_reason == "length"),
+        )
+        compression_attempts = _usage_outcome.compression_attempts
     if _usage_outcome.rearmed:
         _preflight_compression_blocked = False
         _last_preflight_pressure = None
