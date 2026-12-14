@@ -22,6 +22,7 @@ class SessionAuthorityDrainMixin:
 
     async def _commit_cancel(self, ref, admission_id, *, live=None, reason=None):
         from gateway.session_persistence import authority_persistence
+        from persistence.authority.vocabulary import STEERING
         from persistence.core.errors import AuthorityRefusal
 
         admissions = authority_persistence(self).admissions
@@ -33,8 +34,10 @@ class SessionAuthorityDrainMixin:
                 if live is not None:
                     return None
                 raise AuthorityRefusal('not_found')
-            queued = before.status == 'queued'
-            if queued:
+            # Stop can return a claim and an undelivered steer can revert before the
+            # write. Reserve settlement for every row that can still enter the queue.
+            mutable = before.status != 'terminal' or before.outcome == STEERING
+            if mutable:
                 # A terminal retry must pay the original debt, including its waiter result,
                 # even when the write committed but storage lost the response.
                 self.cancel_obligations[admission_id] = reason
@@ -42,7 +45,7 @@ class SessionAuthorityDrainMixin:
             def accept(target, request):
                 if target != ref.session_id:
                     return False
-                if live is not None and queued:
+                if live is not None and mutable:
                     self._require_admission_open(owned_work=True)
                     if self.sessions.get(target) is not live:
                         raise AuthorityRefusal('runtime_draining')
@@ -53,7 +56,7 @@ class SessionAuthorityDrainMixin:
                 row = await asyncio.to_thread(admissions.cancel, epoch=self.epoch,
                                               admission_id=admission_id, accept=accept)
             except AuthorityRefusal:
-                if queued:
+                if mutable:
                     self.cancel_obligations.pop(admission_id, None)
                 raise
             if row.target_session_id != ref.session_id:
