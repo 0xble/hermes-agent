@@ -1767,11 +1767,18 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             # The tick is already durably started before any adapter/turn preparation. Lightweight
             # native/plugin doubles without the adapter receipt surface retain the direct path.
             from gateway.session_automation import admit_route_wake
+            def check_queue_owner():
+                # Route capture and writer contention can both outlive a Stop.
+                if queue_owner is not None and not queue_owner(claimed=True):
+                    from persistence.core.errors import AuthorityRefusal
+                    raise AuthorityRefusal("stale_generation")
+
             # Authority-backed routes commit to the canonical FIFO; slash commands and legacy
             # adapters retain the fork's strict admission-receipt path.
             if is_command or not await admit_route_wake(
                 self, adapter, source, wakeup, "loop-tick", event=event, request_id=claim,
                 heartbeat_session_id=sid if quiet else None,
+                **({"check": check_queue_owner} if queue_owner is not None else {}),
             ):
                 if queue_owner is not None:
                     return  # never run a classic turn beside the authority

@@ -77,7 +77,16 @@ class GatewayLoopWakeMixin:
                     owner = current.session_id
             manager = LoopManager(owner)
             if queued_claim is not None and not manager.bind_queued_tick(tick, queued_claim, run_generation or 0):
-                return None
+                # Compression can move the row after the lookup but before the bind.
+                # Only follow the verified successor while it still owns this route.
+                successor = migrated_successor("loop", owner)
+                fresh = lookup(session_key) if successor and callable(lookup) and session_key else None
+                if fresh is None or fresh.session_id != successor or not successor:
+                    return None
+                owner = successor
+                manager = LoopManager(owner)
+                if not manager.bind_queued_tick(tick, queued_claim, run_generation or 0):
+                    return None
             state = manager.state
             if not (
                 state is not None

@@ -117,6 +117,42 @@ async def test_interval_prompt_can_outlive_its_predecessor(control_home, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_invalidation_during_interval_route_capture_refuses_the_admission(control_home, monkeypatch):
+    from gateway import session_route_wake
+    from gateway.session_authority import SessionAuthority
+
+    runner, _adapter, source, entry = native_runner(control_home)
+    sid, key = entry.session_id, entry.session_key
+    admitted = []
+    refusals = []
+
+    async def admit(_adapter, _wake, identity, *, check, **kwargs):
+        refusal = SessionAuthority.gate_refusal(authority, check)()
+        if refusal is not None:
+            refusals.append(refusal.reason)
+            return None
+        admitted.append(identity)
+        return object()
+
+    authority = SimpleNamespace(sessions={sid: SimpleNamespace(route=key)}, executing={sid: 42},
+                                _require_admission_open=lambda **kwargs: None, admit_automation=admit)
+    runner.session_authority = authority
+    def invalidate(*args):
+        runner._invalidate_session_run_generation(key)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(session_route_wake, "_capture", invalidate)
+    monkeypatch.setattr("gateway.session_local_recovery.restore_completion_route", AsyncMock())
+    try:
+        create_loop(entry, source)
+        await scan(runner, sid)
+        assert not admitted
+        assert refusals == ["stale_generation"]
+    finally:
+        runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_refused_adapter_admission_consumes_tick_until_recovery(control_home):
     runner, _adapter, source, entry = native_runner(control_home)
     create_loop(entry, source)

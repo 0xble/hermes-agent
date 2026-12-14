@@ -1216,7 +1216,7 @@ def route_wake_identity(runner, source, producer, request_id=None) -> str:
 
 
 async def admit_route_wake(runner, adapter, source, text, producer, metadata=None, *, event=None, request_id=None,
-                           replay=None, heartbeat_session_id=None):
+                           replay=None, heartbeat_session_id=None, check=None):
     """Compatibility boolean for producers whose adapter fallback is still supported. A producer that
     names its own ``request_id`` (a plugin card's id) gets the admission's replay dedupe and reads
     created-versus-existing from the ``AdmissionReplay`` it passes as ``replay``. A heartbeat-form
@@ -1226,4 +1226,4 @@ async def admit_route_wake(runner, adapter, source, text, producer, metadata=Non
     return await admit_route_wake_receipt(
         runner, adapter, source, text, producer, metadata, event=event,
         identity=route_wake_identity(runner, source, producer, request_id), replay=replay,
-        heartbeat_session_id=heartbeat_session_id) is not None
+        heartbeat_session_id=heartbeat_session_id, check=check) is not None

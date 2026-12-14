@@ -102,9 +102,11 @@ def test_a_queued_tick_dropped_before_it_ran_is_released(home, monkeypatch, queu
 
     assert scan().awaiting_response  # still queued behind the reply: the claim stays
     pending.clear()  # prompt.cancel made the admission terminal; no post-turn hook will run
+    recovered_at = LoopManager("sid-c").state.last_fired_at + 600
+    monkeypatch.setattr("hermes_cli.loops.time.time", lambda: recovered_at)
     state = scan()
     assert not state.awaiting_response and state.queued_turn == "" and state.status == "active"
-    assert state.ticks_fired == 1 and state.next_due_at >= state.last_fired_at + 60
+    assert state.ticks_fired == 1 and state.next_due_at == recovered_at + 60
 
 
 def test_the_tick_claim_and_its_turn_are_one_write(home):
@@ -139,6 +141,33 @@ def test_only_a_queued_claim_can_bind_once_when_it_reaches_the_front(home):
     assert not direct.bind_queued_tick(
         (direct.state.created_at, direct.state.ticks_fired), direct.state.queued_turn, 1)
     assert LoopManager("direct").state.run_generation == 0
+
+
+def test_compression_between_route_lookup_and_binding_follows_exact_claim(home, monkeypatch):
+    from hermes_cli.loops import LoopManager
+    from persistence.sqlite.workers._compression import _migrate_worker_automation
+
+    runner = _runner()
+    entry = SimpleNamespace(session_id="parent")
+    runner.session_store = SimpleNamespace(lookup_by_session_key=lambda key: entry)
+    claim, _ = _queued_tick(runner, "parent", queued=True)
+    state = LoopManager("parent").state
+    tick = state.created_at, state.ticks_fired
+    original = LoopManager.bind_queued_tick
+    def move(mgr, *args):
+        if mgr.session_id == "parent":
+            holder = goals._get_session_db()._store.holder()
+            with holder._lock:
+                _migrate_worker_automation(holder, holder._conn, "parent", "child")
+                holder._conn.commit()
+            entry.session_id = "child"
+        return original(mgr, *args)
+    monkeypatch.setattr(LoopManager, "bind_queued_tick", move)
+    monkeypatch.setattr("hermes_cli.session_controls.compression_successor", lambda sid: "child")
+    current = asyncio.run(runner._loop_wake_execution_current(
+        "parent", tick, SimpleNamespace(), run_generation=4, queued_claim=claim))
+    assert current == ("child", state.control_generation)
+    assert LoopManager("child").state.run_generation == 4
 
 
 def test_a_command_never_queues_behind_an_authority_turn(home):
