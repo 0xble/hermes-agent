@@ -104,6 +104,14 @@ def commit_goal_snapshot(session_id: str, expected: str, state: GoalState, db: S
         raise GoalEvaluationPersistenceError from exc
 
 
+def continuation_pending(state: GoalState | None, decided: GoalState) -> bool:
+    # A recovery wait may already have been consumed. Its acknowledgement advances the
+    # dispatch stamp even before the next evaluation, so neither producer can re-arm it.
+    return (state is not None and state.status == "active" and not state.waiting_since
+            and state.created_at == decided.created_at and state.last_turn_at == decided.last_turn_at
+            and state.last_automatic_continuation_at == decided.last_automatic_continuation_at)
+
+
 @snapshot_control
 def hand_off_continuation_to_watcher(
     manager: GoalManager, is_current: Callable[[], bool], *,
@@ -124,7 +132,6 @@ def hand_off_continuation_to_watcher(
     # The deciding evaluation stamped (instance, last_turn_at). Only a newer evaluation, a
     # replacement or a lifecycle change supersedes it; an authored edit (subgoal, revision) keeps
     # it, and the watcher's prompt is built from the current definition at admission.
-    instance, evaluated_at = decided.created_at, decided.last_turn_at
     sid = manager.session_id
     own_key = _meta_key(sid)
 
@@ -145,8 +152,7 @@ def hand_off_continuation_to_watcher(
                 key = _meta_key(successor)
                 row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
                 state = GoalState.from_json(row[0]) if row and row[0] else None
-        if (state is None or state.created_at != instance or state.last_turn_at != evaluated_at
-                or state.status != "active" or state.waiting_since or not is_current()):
+        if state is None or not continuation_pending(state, decided) or not is_current():
             return None
         state.waiting_since = state.waiting_until = time.time()
         state.waiting_reason = "Continue after adapter turn settled"

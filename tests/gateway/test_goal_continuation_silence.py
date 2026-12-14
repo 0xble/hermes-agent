@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from unittest.mock import MagicMock, patch
+import asyncio
 import uuid
 
 import pytest
@@ -44,6 +45,9 @@ def _runner_with_goal(hermes_home):
     runner.session_store.get_or_create_session.return_value = entry
     runner.session_store._generate_session_key.return_value = key
     adapter = _DrainProbeAdapter()
+    task = asyncio.current_task()
+    assert task is not None
+    adapter._session_tasks[key] = task
     runner.adapters = {Platform.SLACK: adapter}
     GoalManager(entry.session_id).set("ship it")
     return runner, adapter, entry, src, key

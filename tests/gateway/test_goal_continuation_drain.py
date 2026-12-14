@@ -185,6 +185,9 @@ async def test_runner_goal_hook_enqueues_into_the_key_the_adapter_drains(hermes_
     adapter = _DrainProbeAdapter()
     runner.adapters = {Platform.SLACK: adapter}
 
+    task = asyncio.current_task()
+    assert task is not None
+    adapter._session_tasks[adapter_key] = task
     GoalManager(session_entry.session_id).set("ship it")
     with patch(
         "hermes_cli.goals.judge_goal",

@@ -663,6 +663,72 @@ async def test_separate_retry_spool_preserves_budget_after_older_handoff(parked)
     assert flush_pending_to_file({key: older}) == 1
     recover_pending_shutdown_flush(runner, candidates=[])
     assert goals.load_goal(sid).waiting_since
-    assert flush_overflow_to_file({key: [retry]}) == 1
-    recover_pending_shutdown_flush(runner, candidates=[])
+    original = _authority.admit_automation
+
+    async def merge_before_commit(*args, **kwargs):
+        assert flush_overflow_to_file({key: [retry]}) == 1
+        recover_pending_shutdown_flush(runner, candidates=[])
+        return await original(*args, **kwargs)
+
+    with patch.object(_authority, "admit_automation", merge_before_commit):
+        await runner._goal_wakeup_fire_one(sid)
     assert goals.load_goal(sid).waiting_retry_count == 1
+    assert not _rows()
+    with patch("gateway.run_goal_wait.monotonic", return_value=float("inf")):
+        await runner._goal_wakeup_fire_one(sid)
+    assert len(_rows()) == 1 and not goals.load_goal(sid).waiting_since
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("consume", [False, True])
+async def test_recovery_wins_before_direct_admission(parked, consume):
+    from gateway.run_pending_recovery import recover_pending_shutdown_flush
+    from gateway.shutdown_flush import flush_pending_to_file
+    from gateway import session_route_wake
+
+    runner, _, _, source, sid, key, manager, rows, _ = parked
+    manager.stop_waiting()
+    older = runner._synthetic_prompt_event(
+        source, manager.next_continuation_prompt(), reply_expected=False,
+        goal_continuation=True, goal_session_id=sid, goal_state=manager.state)
+    assert flush_pending_to_file({key: older}) == 1
+    admit = session_route_wake.admit_route_wake_receipt
+
+    async def recover_first(*args, **kwargs):
+        if args[4] == "goal-continuation":
+            recover_pending_shutdown_flush(runner, candidates=[])
+            assert goals.load_goal(sid).waiting_since
+            if consume:
+                await runner._goal_wakeup_fire_one(sid)
+        return await admit(*args, **kwargs)
+
+    with patch.object(session_route_wake, "admit_route_wake_receipt", recover_first):
+        await _run_hook(runner, source, key)
+    await runner._goal_wakeup_fire_one(sid)
+    assert len(rows()) == 1 and not goals.load_goal(sid).waiting_since
+
+
+@pytest.mark.asyncio
+async def test_exhausted_retry_cannot_pause_replacement(parked):
+    from tests.gateway.test_goal_wait_durable_admission import captured_event
+
+    runner, _, _, source, sid, _, manager, _, _ = parked
+    manager.stop_waiting()
+    event = captured_event(runner, source, sid, manager)
+    event.metadata["gateway_internal_retry_count"] = 1
+    successor = goals.GoalManager(sid).set("replacement")
+    await runner._run_post_turn_hooks(
+        agent_result={"final_response": "", "failed": True}, source=source, is_internal=True, event=event)
+    state = goals.load_goal(sid)
+    assert state.created_at == successor.created_at and state.status == "active"
+
+
+@pytest.mark.asyncio
+async def test_unmanaged_judge_after_drain_hands_off_without_blocking_slot(parked, monkeypatch):
+    runner, adapter, _, source, sid, key, manager, _, _ = parked
+    manager.stop_waiting()
+    for attr in ("session_authority", "session_authorities"):
+        monkeypatch.delattr(runner, attr, raising=False)
+    assert key not in adapter._session_tasks
+    await _run_hook(runner, source, key)
+    assert key not in adapter._pending_messages and goals.load_goal(sid).waiting_since

@@ -119,6 +119,7 @@ def goal_wait_guard(authority, event):
         if (state is None or state.status != 'active'
                 or state.created_at != metadata.get('goal_continuation_instance')
                 or state.waiting_since != waiting_since or waiting_since <= 0
+                or state.waiting_retry_count != metadata.get('gateway_internal_retry_count', 0)
                 or _definition_fingerprint('goal', raw) != metadata.get('goal_continuation_fingerprint')):
             raise RuntimeStoreError('admission_conflict', field='goal_wait')
         # All reads and writes use this connection. Never a nested GoalManager save.

@@ -60,6 +60,30 @@ def _admission_row_exists(conn, *, key) -> bool:
                         key).fetchone() is not None
 
 
+def _pause_exhausted_goal(session_id, metadata):
+    from hermes_cli.goals import GoalManager, _get_session_db
+    from hermes_cli.session_controls import _wake_session_matches, compression_successor
+
+    stamped = metadata.get("goal_continuation_session_id")
+    instance = metadata.get("goal_continuation_instance")
+    if not stamped or not session_id or instance is None:
+        return
+
+    def settle(conn):
+        if not _wake_session_matches(stamped, session_id, cursor=conn):
+            return
+        target = compression_successor(session_id, cursor=conn) or session_id
+        manager = GoalManager(target, cursor=conn)
+        state = manager.state
+        if state is not None and state.status == "active" and state.created_at == instance:
+            manager.pause("synthetic turn retry exhausted", by="system")
+
+    db = _get_session_db()
+    if db is None:
+        raise RuntimeError("goal store unavailable during retry settlement")
+    db._execute_write(settle)
+
+
 def _goal_suspended_while_private(session_entry) -> bool:
     """A goal neither judges nor changes during a private interval and resumes untouched after it.
 
@@ -875,9 +899,11 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         authority = active_authority(self)
         managed = authority is not None or hasattr(self, "session_authority") or hasattr(self, "session_authorities")
         if not managed and source.platform != Platform.LOCAL:
-            if adapter is not None and route:
-                runner._enqueue_fifo(route, event, adapter)  # unmanaged embeddings keep the adapter FIFO
-            # Only an accepted FIFO entry owns the wake; an adapter without one leaves it unowned.
+            # Bookkeeping can outlive the adapter's join timeout. Check and enqueue without
+            # yielding: after the drain releases this key, a slot would block the idle watcher.
+            task = getattr(adapter, "_session_tasks", {}).get(route)
+            if task is not None and not task.done() and not task.cancelling():
+                runner._enqueue_fifo(route, event, adapter)
             return getattr(event, "_gateway_accepted", False) is True, None
         # The adapter slot would jump ahead of already durable human rows.
         from gateway.session_route_wake import admit_route_wake_receipt
@@ -887,7 +913,12 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         event.metadata.update(gateway_session_strict=True, gateway_session_id=mgr.session_id)
         identity = json.dumps(["goal-continuation", route, uuid.uuid4().hex], separators=(",", ":"))
 
-        def authorize_write(_conn):
+        def authorize_write(conn):
+            from hermes_cli.goals import load_goal
+            from hermes_cli.goals_evaluation import continuation_pending
+
+            if not continuation_pending(load_goal(mgr.session_id, cursor=conn, db=authority.db), mgr.state):
+                raise RuntimeStoreError('admission_conflict', field='goal_continuation')
             # /incognito fences its pending-row read with a transition marker. If
             # admission commits first, that read sees this row and refuses the switch.
             if session_private(mgr.session_id, route):
@@ -1193,13 +1224,9 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             )
             if origin == "goal_loop":
                 try:
-                    manager, _ = await self._get_goal_manager_for_event(event)
-                    if manager is not None and manager.is_active():
-                        await asyncio.to_thread(
-                            manager.pause, "synthetic turn retry exhausted", by="system",
-                        )
+                    await asyncio.to_thread(_pause_exhausted_goal, session_entry.session_id, event.metadata)
                 except Exception:
-                    logger.debug("pausing goal after synthetic retry exhaustion failed", exc_info=True)
+                    logger.warning("pausing goal after synthetic retry exhaustion failed", exc_info=True)
         # Failed/interrupted turns stay out of /goal. Successful empty turns still carry
         # tool evidence; an in-flight /loop tick always needs release/rescheduling.
         # The terminal turn's identity: a queued chain carries its last turn's, not the head's.
