@@ -60,10 +60,14 @@ def _admission_row_exists(conn, *, key) -> bool:
                         key).fetchone() is not None
 
 
-def _human_preempted(event, result):
-    # Delivered turns can return only display text or None instead of the model result.
-    source = result.get("interrupt_source") if isinstance(result, dict) else None
-    return (source or getattr(event, "_agent_interrupt_source", None)) == "gateway_user_turn_preemption"
+def _human_preempted(result):
+    return isinstance(result, dict) and result.get("interrupt_source") == "gateway_user_turn_preemption"
+
+
+def _retryable_failure(result):
+    return (bool(result.get("failed") or result.get("completed") is False)
+            and not result.get("interrupted") and result.get("failure_retryable") is not False
+            and result.get("failure_reason") not in {"context_overflow", "content_policy_blocked"})
 
 
 def _late_retry_spent(metadata):
@@ -1070,22 +1074,14 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         if not isinstance(agent_result, dict) or event is None:
             return False
         metadata = getattr(event, "metadata", None) or {}
-        if not (getattr(event, "internal", False) or is_goal_continuation_event(event)):
-            return False
+        if is_goal_continuation_event(event) or not getattr(event, "internal", False):
+            return False  # goal retries belong to the durable watcher, never an adapter slot
         if metadata.get("gateway_internal_retry_count", 0) >= 1:
             return False
         from hermes_cli.session_controls import LOOP_WAKE_METADATA_KEY
         if metadata.get("gateway_loop_tick") or metadata.get(LOOP_WAKE_METADATA_KEY):
             return False  # loop settlement schedules the next due tick
-        if agent_result.get("failure_reason") in {"context_overflow", "content_policy_blocked"}:
-            return False
-        # An interrupt is a user/lifecycle decision, not a provider failure. In particular, a
-        # /stop or /new invalidation must never be resurrected by this post-turn hook.
-        if agent_result.get("interrupted"):
-            return False
-        if not (agent_result.get("failed") or agent_result.get("completed") is False):
-            return False
-        if agent_result.get("failure_retryable") is False:
+        if not _retryable_failure(agent_result):
             return False
         try:
             key = self._session_key_for_source(source)
@@ -1137,7 +1133,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         """
         if event is None or not isinstance(agent_result, dict) or not is_goal_continuation_event(event):
             return None
-        if _human_preempted(event, agent_result):
+        if _human_preempted(agent_result):
             return None
         # Gateway shutdown/watchdog/transport interrupts are retryable; only a real user
         # preemption owns the session and is excluded above. Fence on the same route key the
@@ -1162,6 +1158,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                               min_continuation_gap_seconds=self._goal_min_continuation_gap_from_config())
             return mgr.rearm_after_empty_continuation(
                 expected_instance=instance, turn_started_at=turn_started_at,
+                spend_retry=_retryable_failure(agent_result),
             )
         return await self._run_in_executor_with_context(_rearm)
 
@@ -1192,6 +1189,18 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         from gateway.platforms.base_post_delivery import turn_run_generation
         if viewer_driven(active_authority(self), getattr(source, "chat_id", None)):
             return  # the classic CLI viewer judges and continues through ``session.automation``
+        if event is not None and is_goal_continuation_event(event):
+            # Delivery returns text or None. The FIFO's executor, not that display value,
+            # knows whether the claim ran and who owns its next attempt.
+            from gateway.session_results import execution_result
+            captured = execution_result.get() or {}
+            outcome = captured.get("terminal_result", captured.get("result"))
+            if isinstance(outcome, dict):
+                if outcome.get("pre_execution_runtime_refusal"):
+                    return  # defer_claimed_refusal retains the same admission and budget
+                agent_result = outcome
+            elif not isinstance(agent_result, dict):
+                agent_result = getattr(event, "_goal_turn_outcome", agent_result)
         final_text = self._final_text_for_post_turn_hooks(agent_result, event)
         from hermes_cli.goal_turn_outcome import is_successful_goal_turn
         successful = not self._turn_failed() and is_successful_goal_turn(
@@ -1199,7 +1208,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         )
         if not successful:
             final_text = ""
-        preempted = _human_preempted(event, agent_result)
+        preempted = _human_preempted(agent_result)
         if not successful and not preempted and event is not None and is_goal_continuation_event(event):
             metadata = getattr(event, "metadata", None) or {}
             if not metadata.get("gateway_internal_retry_count") and await asyncio.to_thread(_late_retry_spent, metadata):

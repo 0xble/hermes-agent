@@ -348,6 +348,7 @@ class GoalRevisionsMixin:
     def rearm_after_empty_continuation(
         self, *, expected_instance: Optional[float] = None, turn_started_at: Optional[float] = None,
         retry_seconds: int = CONTINUATION_RETRY_SECONDS, max_empty: int = CONTINUATION_MAX_EMPTY,
+        spend_retry: bool = False,
     ) -> Optional[str]:
         """A continuation turn ended with no usable response, so no post-turn judge will queue the
         next one. Park the goal on a short timed wait so the idle watcher retries it once.
@@ -384,6 +385,7 @@ class GoalRevisionsMixin:
             state.waiting_seconds = retry_seconds
             state.waiting_reason = "continuation turn produced no response"
             state.waiting_since = now
+            state.waiting_retry_count = int(spend_retry)
             return "rearmed"
         return self._mutate_current(_apply)
 

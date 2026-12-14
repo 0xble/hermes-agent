@@ -195,6 +195,59 @@ async def test_handed_off_continuation_executes_as_a_goal_turn(parked, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refused", [True, False])
+async def test_recovered_failure_has_one_durable_retry_owner(parked, monkeypatch, refused):
+    from gateway.session_automation_retry import held_runtime_refusal
+    from gateway.session_results import execution_result
+    from tests.waiting import async_wait_until
+
+    runner, adapter, authority, source, sid, key, manager, rows, _ = parked
+    manager.state.waiting_retry_count = int(refused)
+    manager._save()
+    ran = []
+    settled = asyncio.Event()
+    hooks = runner._run_post_turn_hooks
+
+    async def observe(**kwargs):
+        await hooks(**kwargs)
+        settled.set()
+
+    async def turn(event, *args, **kwargs):
+        ran.append(event)
+        result = {"failed": True, "completed": False, "failure_retryable": True, "api_calls": int(not refused)}
+        captured = execution_result.get()
+        assert captured is not None
+        captured["result"] = result
+        if refused:
+            result["pre_execution_runtime_refusal"] = True
+            if held_runtime_refusal(event, result):
+                return None
+        event._agent_turn_succeeded = False
+        entry = runner.session_store.lookup_by_session_key(key)
+        return await runner._hmwa_deliver_turn_response(event, source, entry, key, 1, result, [], "", "", False)
+
+    monkeypatch.setattr(runner, "_handle_message_with_agent", turn)
+    monkeypatch.setattr(runner, "_run_post_turn_hooks", observe)
+    monkeypatch.setattr(authority, "_schedule", type(authority)._schedule.__get__(authority))
+    await runner._goal_wakeup_fire_one(sid)
+    if refused:
+        # A refused claim delivers nothing. Run the deferred fallback without its cosmetic timeout.
+        await async_wait_until(lambda: bool(ran) and hasattr(ran[0], "_post_turn_bookkeeping_fallback"),
+                               timeout=10, what="refused claim bookkeeping")
+        await ran[0]._post_turn_bookkeeping_fallback()
+    await asyncio.wait_for(settled.wait(), 10)
+    expected = "queued" if refused else "terminal"
+    await async_wait_until(lambda: rows()[0]["status"] == expected, timeout=5, what="FIFO settlement")
+    state = goals.load_goal(sid)
+    assert len(ran) == len(rows()) == 1 and not adapter._pending_messages
+    assert state is not None and state.status == "active"
+    if refused:
+        assert not state.waiting_since and not state.consecutive_continuation_failures
+    else:
+        assert state.waiting_since and state.waiting_retry_count == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("preempted", [False, True])
 async def test_flushed_retry_keeps_its_spent_retry_budget(parked, monkeypatch, preempted):
     from gateway.run_pending_recovery import recover_pending_shutdown_flush
