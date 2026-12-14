@@ -187,6 +187,7 @@ def test_billing_route_replaces_the_route_and_keeps_the_stored_prompt(backend, s
 
 
 @pytest.mark.parametrize("key, value", [("codex_thread_id", "x"),
+                                        ("_prepared_compaction_summary", {"summary": "ready"}),
                                         ("reasoning_rejected_carriers", [["custom", "host", "m", ["reasoning_content"]]])])
 def test_worker_written_binding_lands_through_session_sidecars_and_clears(backend, scope_a, key, value):
     worker = _Worker(backend, scope_a)

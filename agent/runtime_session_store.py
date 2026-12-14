@@ -20,6 +20,8 @@ import sys
 import threading
 import time
 
+from persistence.workers.vocabulary import sidecar_patch_too_large
+
 logger = logging.getLogger(__name__)
 
 OWNER_RESTART_TIMEOUT = 90.0
@@ -115,6 +117,15 @@ class GatewayHandshakeTimeout(TimeoutError):
         if detail:
             message += f": {detail}"
         super().__init__(message)
+
+
+def _refused_sidecar(entry, exc):
+    """An owner's validation refusal of a never-sent ``session.sidecars`` patch. Sidecars are best-effort
+    per-session state, and the owner refused inside the receipt transaction, which rolled back and consumed no
+    sequence, so the outcome is known: the entry is dropped and the caller's write fails, never the worker."""
+    from persistence.core.errors import AuthorityRefusal
+    return (entry['operation'] == 'session.sidecars' and str(exc) == 'invalid_params'
+            and (type(exc) is WorkerPersistenceError or isinstance(exc, AuthorityRefusal)))
 
 
 def owner_link_lost(exc):
@@ -575,7 +586,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
 
     def retry_pending(self, *, _first_send=False):
         with self.lock:
-            results = []
+            results, refused = [], False
             try:
                 while self.journal['pending']:
                     entry = self.journal['pending'][0]
@@ -591,7 +602,10 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                     except Exception as exc:
                         # Reopened/retried entries may already have committed under
                         # a lost ACK. A later privacy refusal cannot disprove that.
-                        if _first_send and authoritative_privacy_denial(exc):
+                        if _first_send and _refused_sidecar(entry, exc):
+                            discard_refused_entry(self, entry)
+                            refused = True
+                        elif _first_send and authoritative_privacy_denial(exc):
                             discard_refused_entry(self, entry)
                         raise
                     candidate = dict(self.journal, pending=self.journal['pending'][1:])
@@ -602,7 +616,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                     results.append(result)
             except Exception as exc:
                 from agent.runtime_session_privacy import authoritative_privacy_denial
-                if not authoritative_privacy_denial(exc):
+                if not (authoritative_privacy_denial(exc) or refused):
                     self._record_failure(exc)
                 raise
             self.failure = None
@@ -840,6 +854,9 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
 
     def patch_session_model_config(self, session_id, patch):
         self._session(session_id)
+        # A never-sent sidecar must not exhaust the outbox and block mandatory writes.
+        if sidecar_patch_too_large(patch):
+            raise WorkerPersistenceError('invalid_params')
         self._apply('session.sidecars', {'patch': patch})
 
     def update_session_tool_names(self, session_id, pin):

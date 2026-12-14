@@ -1629,3 +1629,18 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
   `tests/gateway/test_runtime_worker_shutdown.py` (route published mid-count and mid-listing).
 - Upstream `main` and `v1.0.4` still release sequentially and walk the live map. Offer upstream, and
   retire when a released upstream passes these guards without this patch.
+
+## Worker-saved prepared summaries
+
+- Fork patch identity: `release-defects`.
+- A managed worker saves a closed chat's prepared summary under
+  `_prepared_compaction_summary` as a `session.sidecars` patch. The key is in
+  `SESSION_SIDECAR_KEYS` (`persistence/workers/vocabulary.py`). The worker checks
+  `SIDECAR_PATCH_MAX_BYTES` (1 MiB) before journaling and the owner checks it on receipt.
+  Archive and prune operations retain their original key set and cannot write this summary.
+- The worker store drops a sidecar patch the owner refuses as `invalid_params`
+  on its first send instead of latching it. The receipt rolled back, so only
+  that best-effort write fails, never the close-time flush or finish (#8072).
+- Retire when upstream lets workers save prepared summaries and keeps refused
+  best-effort sidecars non-fatal. Guard:
+  `tests/persistence_sqlite/workers/test_runtime_worker_prepared_summary.py`.
