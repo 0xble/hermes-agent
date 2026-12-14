@@ -840,7 +840,10 @@ def _action_create(a: dict[str, Any]) -> str:
 
 
 def _action_list(a: dict[str, Any]) -> str:
-    jobs = [_format_job(job) for job in list_jobs(include_disabled=a["include_disabled"])]
+    # Keep exact verification bounded without losing list_jobs' execution metadata.
+    job_id = a.get("job_id")
+    jobs = [_format_job(job) for job in list_jobs(include_disabled=a["include_disabled"])
+            if job_id is None or job["id"] == job_id]
     _result = {"success": True, "count": len(jobs), "jobs": jobs}
     # Same inert-job class as create; an empty list has nothing inert.
     if jobs:

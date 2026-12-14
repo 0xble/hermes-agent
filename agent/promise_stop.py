@@ -72,27 +72,17 @@ def _object(value: Any) -> dict:
 
 def _cron_job_delivers_here(job_id: str) -> bool:
     """A create receipt alone does not prove that a job will fire back into this thread."""
-    from cron import jobs, jobs_time
+    from cron import jobs, jobs_oneshot
     from gateway.session_context import get_session_env
 
     try:
         job = jobs.get_job(job_id)
+        if not job or not jobs_oneshot.pending_oneshot(job):
+            return False
     except Exception:
         # A failed/corrupt readback is not proof of a wake. The stop gate must
         # take its bounded recovery path rather than aborting the turn.
         logger.warning("Promise guard could not read back cron job %s", job_id, exc_info=True)
-        return False
-    if not job or not job.get("enabled") or not job.get("next_run_at"):
-        return False
-    # A one-shot retains next_run_at while its only occurrence is in flight.
-    if job.get("fire_claim") or job.get("run_claim"):
-        return False
-    repeat = job.get("repeat") or {}
-    if repeat.get("times") != 1 or repeat.get("completed", 0) != 0:
-        return False
-    # The due scan holds an expired occurrence even before the listing reflects it.
-    due = jobs._parse_aware(job["next_run_at"], jobs_time.zone_for_job(job))
-    if due is None or jobs._elapsed_seconds(jobs._hermes_now(), due) > jobs.oneshot_grace_seconds(job):
         return False
     route = tuple(get_session_env(f"HERMES_SESSION_{key}") or "" for key in ("PLATFORM", "CHAT_ID", "THREAD_ID"))
     if not route[0] or not route[1]:

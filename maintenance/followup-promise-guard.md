@@ -18,12 +18,16 @@ handle from this turn:
 - an enabled one-shot cron job with an unclaimed occurrence resolving to this exact conversation, or
 - a persisted active goal or loop on this session that can resume without a completion notification.
 
-Check the final state, not just the original create receipt. A running job
-cannot detect its own stall. A one-shot past the scheduler’s grace window
-will be held as missed even if a listing still shows it as enabled. Honor
-the job’s effective grace period. To verify an existing one-shot without editing
-it, pass its exact `job_id` with `action=list`. The returned list must
-contain that ID and the scheduler must still confirm its destination.
+Check the final state, not just the original create receipt. The scheduler
+owns eligibility in `cron/jobs_oneshot.py`. A recurring job with a budget of
+1 run is not a one-shot. A claimed or started occurrence cannot detect its
+own stall. An expired occurrence will be held as missed even if a listing
+still shows it as enabled.
+
+To verify an existing one-shot without editing it, pass its exact `job_id`
+with `action=list`. Only the matching ID is formatted, so an unrelated job
+cannot crowd the receipt out of context. The guard checks the returned ID,
+then verifies eligibility and delivery against the stored job.
 A later local pause, finish, clear or completion supersedes an earlier
 active receipt for that lifecycle, not an independent wake. Compare the
 resolved target and requester on an applied control. An explicit address
@@ -65,7 +69,9 @@ owning session to screen (see [Owner-Screened Background Failures](release-defec
 The gateway no longer substitutes a blocker for the owner's silence marker: that
 forced stale, already-retried failures onto the user.
 
-`tests/tools/test_delegate_dispatch_note.py`
-covers the dispatch note.
+`tests/tools/test_delegate_dispatch_note.py` and
+`tests/tools/test_delegate_capacity_interrupt.py` cover the initial guidance
+for dispatched and queued work. `tests/tools/test_cronjob_tools.py` checks
+exact-ID verification alongside a large catalog.
 
 Contract tests: `tests/agent/test_promise_stop.py`, `tests/gateway/test_promise_stream_retract.py`, `tests/gateway/test_background_process_notifications.py`.

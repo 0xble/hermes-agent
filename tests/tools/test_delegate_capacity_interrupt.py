@@ -489,3 +489,5 @@ def test_capacity_queues_background_batch_without_inline_execution(registry_stat
     assert registry_state.get(timeout=10)["type"] == "async_delegation"
     assert child.finished.is_set()
     assert child.closed.wait(5)
+    assert "completion notice cannot detect a stall" in result["note"]
+    assert "If no timing rule applies" in result["note"] and "15 minutes" in result["note"]

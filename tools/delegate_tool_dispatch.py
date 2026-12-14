@@ -694,7 +694,7 @@ def _dispatch_background(batch: _Batch) -> str:
         payload["note"] = (
             "The delegation is queued because the async pool is at capacity. It will start automatically "
             "when a slot frees, and its result will re-enter the conversation. Do not poll or re-dispatch it. "
-            "Queued units are controlled by their delegation_id, not a subagent_id."
+            "Queued units are controlled by their delegation_id, not a subagent_id. " + _WAITING_USER_NOTE
         )
         payload["queue_reason"] = "async pool capacity"
         return json.dumps(payload, ensure_ascii=False)

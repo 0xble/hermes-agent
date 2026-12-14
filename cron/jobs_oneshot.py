@@ -92,13 +92,41 @@ def occurrence_finished(job: dict) -> bool:
     return instant is not None and occurrence_started(job) and completed_occurrence(job, instant)
 
 
+def _within_grace(now: datetime, due: datetime, allowance: float) -> bool:
+    from cron import jobs
+
+    return jobs._elapsed_seconds(now, due) <= allowance
+
+
+def pending_oneshot(job: dict) -> bool:
+    """An unclaimed, unconsumed one-shot still eligible for a future scan.
+
+    A recurring schedule can also have a one-run budget. Its own deadline
+    and advancement rules never establish a pending one-shot.
+    """
+    from cron import jobs, jobs_time
+
+    schedule = job.get("schedule")
+    if not isinstance(schedule, dict) or schedule.get("kind") != "once":
+        return False
+    if not job.get("enabled") or jobs.is_terminal_job(job) or job.get("fire_claim") or job.get("run_claim"):
+        return False
+    repeat = job.get("repeat")
+    if not isinstance(repeat, dict) or repeat.get("times") != 1 or repeat.get("completed", 0) != 0:
+        return False
+    due = jobs._parse_aware(job.get("next_run_at"), jobs_time.zone_for_job(job))
+    now = jobs._hermes_now()
+    return (due is not None and _within_grace(now, due, jobs.oneshot_grace_seconds(job))
+            and not occurrence_started(job, now=now))
+
+
 def retire_expired_oneshot(d) -> bool:
     """Keep overdue never-started payloads held; continuity is provenance, not send approval."""
     from cron import jobs
     from cron.oneshot_retirement import queue_retirement_alert
 
     allowance = jobs.oneshot_grace_seconds(d.job)
-    if jobs._elapsed_seconds(d.scan.now, d.next_run_dt) <= allowance:
+    if _within_grace(d.scan.now, d.next_run_dt, allowance):
         return False
     covered = jobs.store_health.outage_covers(
         jobs._current_cron_store().cron_dir, d.next_run_dt.timestamp(), allowance)
