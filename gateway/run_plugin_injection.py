@@ -45,6 +45,12 @@ def _plugin_admission(row) -> bool:
     return bool(_plugin_identity(row))
 
 
+def relay_admission(row) -> bool:
+    """A session-relay note, by the producer identity the admission committed."""
+    from gateway.session_relay_topic import PRODUCER
+    return _plugin_identity(row)[1:2] == [PRODUCER]
+
+
 def reaction_admission(row) -> bool:
     """Only the committed producer identity, never the prompt or adapter metadata. Any row the
     reaction producer committed counts, including one queued before this policy in the older

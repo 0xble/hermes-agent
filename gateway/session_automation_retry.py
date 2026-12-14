@@ -183,6 +183,10 @@ async def claimable_head(authority, queued):
     a local completion written as a note (no model call, and the person's turn should see it),
     and a plugin-injected turn, which a person's queued input already cuts short by ending its
     background wait.
+
+    A relayed inter-session note is the exception among plugin turns. Ending its background wait
+    does not end the relay's own model work, which can run for minutes, and nothing in the
+    person's turn depends on a note from another session landing first.
     """
     if not queued:
         return None, ()
@@ -204,10 +208,11 @@ def _person_input(row):
 
 def _yields_to_person(row):
     """An unattended row a person's later input may pass (see ``claimable_head``)."""
-    from gateway.run_plugin_injection import _plugin_admission
+    from gateway.run_plugin_injection import _plugin_admission, relay_admission
     from gateway.session_completion_notes import noted_completion
     from gateway.session_unattended_unknown import is_unattended
-    return is_unattended(row) and not noted_completion(row) and not _plugin_admission(row)
+    return (is_unattended(row) and not noted_completion(row)
+            and (relay_admission(row) or not _plugin_admission(row)))
 
 
 async def retry_ready(authority, row):
