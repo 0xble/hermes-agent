@@ -29,7 +29,7 @@ from ..conversation.sessions import session_record
 from ._local_lineage import hand_off_conversations, moved_receipts
 from ._routes import (
     _COMPRESSION_LINEAGE_CTE, _ORPHAN_CONTIGUITY_DONORS_SQL, _ORPHAN_LINEAGE_DONOR_SQL, _ORPHANS_SQL,
-    _PEER_BY_KEY_SQL, _PEER_BY_TUPLE_SQL, ROUTE_RETIRED_MANY_SQL, ROUTE_RETIRED_SQL, ROUTE_SAVE_DELETE_SQL,
+    _PEER_BY_KEY_SQL, _PEER_BY_TUPLE_SQL, _ROUTING_BY_KEY_SQL, ROUTE_RETIRED_MANY_SQL, ROUTE_RETIRED_SQL, ROUTE_SAVE_DELETE_SQL,
     ROUTE_SAVE_UPSERT_SQL, apply_telegram_topic_migration, fence_shared_routes, route_retired_many_params,
     route_retired_params, route_save_batches,
 )
@@ -264,11 +264,11 @@ class SQLiteRoutingRepository:
 
     def unbind_session_peer(self, session_key: str, expected_session_id: str) -> bool:
         def _do(conn):
-            rows = conn.execute("SELECT entry_json FROM gateway_routing WHERE session_key = ?",
+            rows = conn.execute(_ROUTING_BY_KEY_SQL.format(action="SELECT entry_json"),
                                 (session_key,)).fetchall()
             if any(json.loads(row[0]).get("session_id") != expected_session_id for row in rows):
                 return False
-            conn.execute("DELETE FROM gateway_routing WHERE session_key = ?", (session_key,))
+            conn.execute(_ROUTING_BY_KEY_SQL.format(action="DELETE"), (session_key,))
             conn.execute("UPDATE sessions SET session_key = NULL WHERE id = ? AND session_key = ?",
                          (expected_session_id, session_key))
             return True

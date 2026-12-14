@@ -15,6 +15,17 @@ from .._schema_ddl import _RESET_CHILD_SQL, _RESET_END_REASONS_SQL, _sql_json_ex
 from ..conversation._store.sql_common import _DELEGATE_CHILD_SQL
 from ..conversation._store.retirement import RETIRED_PREFIX, _mark_retired, entry_session_id
 
+# Seek each distinct scope through the composite key. A session_key-only scan
+# holds the writer while it reads every unrelated route, including large payloads.
+_ROUTING_BY_KEY_SQL = (
+    "WITH RECURSIVE scopes(scope) AS ("
+    "SELECT MIN(scope) FROM gateway_routing UNION ALL "
+    "SELECT (SELECT MIN(g.scope) FROM gateway_routing g WHERE g.scope > scopes.scope) "
+    "FROM scopes WHERE scopes.scope IS NOT NULL) "
+    "{action} FROM gateway_routing "
+    "WHERE scope IN (SELECT scope FROM scopes WHERE scope IS NOT NULL) AND session_key = ?"
+)
+
 # Accidental end reasons recovery treats as resumable: superseded_by_resume = sentinel-parked runtime replaced
 # by a fresh session.resume; startup_orphan_reap = dead-gateway sweep, same class as ws_orphan_reap but kept
 # distinct for forensics.

@@ -50,9 +50,10 @@ def test_routing_by_key_seeks_every_scope(db):
         _save(db, "k", json.dumps({"session_id": "s1"}), scope=scope)
         _save(db, "unrelated", json.dumps({"session_id": "s2"}), scope=scope)
     sql = _ROUTING_BY_KEY_SQL.format(action="SELECT scope")
-    plan = _plan(db._conn, sql, ("k",))
-    assert "SCAN gateway_routing" not in plan
-    assert "(scope=? AND session_key=?)" in plan
+    for action in ("SELECT scope", "SELECT entry_json", "DELETE"):
+        plan = _plan(db._conn, _ROUTING_BY_KEY_SQL.format(action=action), ("k",))
+        assert "SCAN gateway_routing" not in plan
+        assert "(scope=? AND session_key=?)" in plan
     assert sorted(r[0] for r in db._conn.execute(sql, ("k",))) == ["", "/profile/sessions", "other"]
     assert db._conn.execute(_ROUTING_BY_KEY_SQL.format(action="SELECT 1"), ("k",)).fetchall()
     assert not db._conn.execute(sql, ("missing",)).fetchall()
