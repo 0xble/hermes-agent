@@ -822,7 +822,7 @@ async def test_shutdown_during_captionless_drain(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', ['authority', 'adapter', 'priority'])
-@pytest.mark.parametrize('arrival', ['voice', 'text_before_drain', 'text_after_clear'])
+@pytest.mark.parametrize('arrival', ['voice', 'text_before_drain', 'text_after_clear', 'natural'])
 async def test_input_during_machine_settlement(tmp_path, monkeypatch, path, arrival):
     from agent.interrupt_control import InterruptControlMixin
 
@@ -840,6 +840,10 @@ async def test_input_during_machine_settlement(tmp_path, monkeypatch, path, arri
     _goal_turn(runner, source, turn, agent)
     key = runner._session_key_for_source(source)
     adapter = runner._delivery_adapter_for(source)
+    if arrival == 'natural':
+        from gateway.turn_context import TurnContext
+        turn.ctx = TurnContext(session_key=key, source=source, session_id='session', history=[])
+        monkeypatch.setattr(runner, '_agent_has_active_subagents', lambda _: True)
     first, second = [MessageEvent(text='', message_type=MessageType.VOICE, source=source,
                                   media_urls=[name], media_types=['audio/ogg'], message_id=name)
                      for name in ('a.ogg', 'b.ogg')]
@@ -863,8 +867,8 @@ async def test_input_during_machine_settlement(tmp_path, monkeypatch, path, arri
         else:
             assert await runner._handle_active_session_busy_message(first, key)
         await asyncio.gather(*tasks)
-        assert agent._interrupt_requested
-        if arrival != 'text_before_drain':
+        assert agent._interrupt_requested == (arrival != 'natural')
+        if arrival not in ('text_before_drain', 'natural'):
             assert agent._drain_leftover_steer() is None
             agent.clear_interrupt()
             assert agent._turn_user_intervened and not agent._interrupt_requested
@@ -876,7 +880,10 @@ async def test_input_during_machine_settlement(tmp_path, monkeypatch, path, arri
             else:
                 assert await runner._handle_active_session_busy_message(second, key)
             assert adapter._pending_messages[key] is first and runner._overflow_queue(key) == [second]
-            if arrival == 'text_after_clear':
+            if arrival in ('text_after_clear', 'natural'):
+                result = {'interrupted': arrival != 'natural'}
+                if arrival == 'natural':
+                    turn.ctx.result_holder[0] = result
                 third = MessageEvent(text='last', source=source, message_id='last')
 
                 async def during_drain(event, *args, **kwargs):
@@ -889,7 +896,7 @@ async def test_input_during_machine_settlement(tmp_path, monkeypatch, path, arri
 
                 monkeypatch.setattr(runner, '_transcribe_and_echo_pending_voice', during_drain)
                 assert await runner._run_agent_drain_pending(
-                    {'interrupted': True}, adapter, source, key) == (first, 'speech')
+                    result, adapter, source, key) == (first, 'speech')
                 assert adapter._pending_messages[key] is second and runner._overflow_queue(key) == [third]
         assert not agent._drain_leftover_steer()
     finally:
@@ -934,6 +941,45 @@ async def test_text_waits_behind_machine_media(tmp_path, monkeypatch, mode, path
         agent._executing_tools = False
         await asyncio.gather(*tasks)
         authority.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['priority', 'adapter'])
+async def test_text_after_grace_yields_behind_voice(tmp_path, monkeypatch, path):
+    runner, authority, source, agent, _, _ = await _setup(tmp_path, monkeypatch, 'steer')
+    adapter = runner._delivery_adapter_for(source)
+    source.platform = Platform.TELEGRAM
+    source.user_id = '12345'
+    monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', source.user_id)
+    runner.adapters[Platform.TELEGRAM] = adapter
+    key = runner._session_key_for_source(source)
+    turn = runner._session_state(key).turn
+    _goal_turn(runner, source, turn, agent)
+    voice = MessageEvent(text='', source=source, message_type=MessageType.VOICE,
+                         media_urls=['a.ogg'], media_types=['audio/ogg'], raw_message=object())
+    text = MessageEvent(text='next', source=source, raw_message=object())
+    turn.started_ts = voice.timestamp.timestamp() - 1
+    text.timestamp = text.timestamp.fromtimestamp(turn.started_ts + 5, tz=text.timestamp.tzinfo)
+    tasks = []
+    monkeypatch.setattr(runner, '_retain_background_task', tasks.append)
+    monkeypatch.setattr(runner, '_prefetch_queued_voice_transcript', lambda *args: None)
+    try:
+        await runner._hm_handle_running_session_message(voice, source, key)
+        await asyncio.gather(*tasks)
+        assert not agent.interrupts and adapter._pending_messages[key] is voice
+        agent._executing_tools = True
+        if path == 'priority':
+            await runner._hm_handle_running_session_message(text, source, key)
+        else:
+            assert await runner._handle_active_session_busy_message(text, key)
+        await asyncio.sleep(0)
+        assert not agent.steers and not agent.interrupts
+        assert adapter._pending_messages[key] is voice and runner._overflow_queue(key) == [text]
+    finally:
+        agent._executing_tools = False
+        await asyncio.gather(*tasks)
+        authority.db.close()
+    assert len(agent.interrupts) == 1
 
 
 @pytest.mark.asyncio

@@ -754,7 +754,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         one of those just sees an unresponsive chat. Once the user has steered or redirected the
         turn it is theirs again.
         """
-        if state is None:
+        if state is None or self._busy_turn_closed(state):
             return False
         turn = state.turn
         running = turn.running_event()
@@ -1142,9 +1142,9 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         _busy_state = self._peek_session_state(session_key)
         autonomous = self._human_busy_input(event) and self._human_preempts_autonomous_turn(event, _busy_state)
         media = self._is_preempting_media(event)
-        if effective_mode in ("queue", "steer") and (self._machine_yielding(_busy_state) or (
+        if effective_mode in ("queue", "steer") and (self._busy_turn_closed(_busy_state) or (
                 autonomous and (media or self._human_media_waiting(session_key, adapter)))):
-            refusal = self._queue_busy_followup(event, session_key, _busy_state if autonomous and media else None, ack=True)
+            refusal = self._queue_busy_followup(event, session_key, _busy_state if autonomous else None, ack=media)
             if refusal:
                 await self._send_busy_reply(event, adapter, refusal)
             return True
