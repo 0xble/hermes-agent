@@ -1076,8 +1076,9 @@ def build_cache_parity_fork(
     runtime/credentials as the parent, byte-identical system prompt / tools[] / reasoning config on
     the same-model path, shared session_id for prefix warmth, full persistence detachment (no
     state.db writes, rotation, or external memory providers; in-place-only compaction). Returns
-    ``(fork_agent, runtime_dict, routed)``; ``routed`` means a different model (cache cold —
-    replay a digest). The caller owns registration, whitelisting, running, usage attribution and
+    ``(fork_agent, requested_runtime, routed)``. The dictionary describes the original request.
+    Use the separate ``routed`` flag for digest replay: startup failover can break cache parity
+    even for a same-model request. The caller owns registration, whitelisting, running, usage attribution and
     teardown."""
     from run_agent import AIAgent  # local: avoids a circular import at load
     # Inherit the parent's live runtime: AIAgent.__init__'s env auto-resolution fails for
@@ -1092,7 +1093,7 @@ def build_cache_parity_fork(
     review_agent = AIAgent(**_fork_init_kwargs(agent, _rt, _routed, max_iterations, task_cfg, write_origin=write_origin))
     if not _routed and getattr(review_agent, "_fallback_activated", False) is True:
         # Construction adopted a cooled primary's spare: cache parity is gone, so replay a digest.
-        _routed, _rt = True, {**_rt, "routed": True}
+        _routed = True
     review_agent._memory_write_origin = review_agent._memory_write_context = write_origin
     # Fork-turn log tag: the fork shares the parent's session_id (and model on the
     # same-model path), so its turn-start/turn-exit log lines are otherwise

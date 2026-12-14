@@ -377,7 +377,7 @@ auxiliary:
     model: anthropic/claude-opus-4.6   # a strong reviewer model
 ```
 
-Credentials resolve exactly like a `delegation.provider` pin (full runtime-provider bundle: base_url, api key, api_mode). `provider: auto` with an empty `model` means "inherit the main agent's model" — the default.
+Credentials resolve like a `delegation.provider` pin (base URL, API key and API mode). Without a review primary, `/review` uses the normal delegation route. Omit `auxiliary.review.fallback_chain` to keep that route's chain, set it to `[]` to disable fallback, or supply an ordered list of provider and model entries. Set `auxiliary.review.reasoning_effort` to `none` to disable reasoning instead of inheriting the delegation effort.
 
 `/review` is deliberately separate from `/refine`: `/refine` reviews the conversation to update memory and skills, `/review` reviews the *work product* the conversation created.
 
