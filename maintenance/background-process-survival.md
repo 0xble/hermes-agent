@@ -9,6 +9,10 @@ Ordinary attached local jobs use the base Popen/PTY path unchanged: no shell
 wrapper, exit marker, `process-runs` directory, or checkpoint `exit_path`.
 Popen's wait status is authoritative, including explicit exits 129–192 and
 negative signal statuses. Kill uses the base local process-tree path.
+On macOS the registry checks for direct children with libproc before asking
+psutil to scan the whole host. Only a live process with no children skips
+the scan. A nonempty or unavailable lookup keeps the recursive snapshot,
+including its process identity checks and the original shutdown order.
 Kanban reaps only the worker Popen handles it spawned. Reaping every child with
 `waitpid(-1)` can steal an ordinary terminal child's failure status, making Popen
 report success and holding its completion in the gateway's success batch window.

@@ -96,6 +96,22 @@ def test_invalid_memory_limit_logs_warning(tmp_path, caplog, setting):
     assert "using 8192 MiB" in warnings[0].message
 
 
+def test_memory_watch_counts_root_when_child_lookup_fails(monkeypatch, caplog):
+    from unittest.mock import Mock
+    from tools import code_kernel_memory as memory
+
+    root = Mock(pid=123)
+    root.is_running.return_value = True
+    monkeypatch.setattr(memory.psutil, "Process", lambda pid: root)
+    monkeypatch.setattr(memory, "process_memory_bytes", lambda member: 20)
+    monkeypatch.setattr(memory, "_descendants", Mock(side_effect=OSError("unavailable")))
+
+    watch = memory.KernelMemoryWatch(root.pid, 15)
+    assert watch.exceeded(final=True) == 20
+    assert watch.exceeded(final=True) == 20
+    assert caplog.text.count("kernel process-tree memory sample unavailable") == 1
+
+
 @pytest.mark.parametrize("denied_operation", ["is_running", "memory_info"])
 def test_memory_watch_skips_access_denied_descendant(monkeypatch, denied_operation):
     from tools import code_kernel_memory as memory

@@ -42,7 +42,7 @@ from tools.process_registry_ssh import SSHProcessBinding, SSHProcessMixin, proce
 from terminal_backends.process_registry_env_scope import ProcessEnvScopeMixin
 from terminal_backends.process_registry_output_log import ProcessOutputLogMixin, open_output_log, record_exit_command, worker_output_log
 from terminal_backends.process_registry_ownership import ProcessOwnershipMixin
-from terminal_backends.process_registry_termination import ProcessTerminationMixin
+from terminal_backends.process_registry_termination import ProcessTerminationMixin, _descendant_snapshot
 from tools.process_registry_survival import ProcessSurvivalMixin, is_restart_safe
 from terminal_backends.process_registry_results import (
     load_completed_results,
@@ -2222,7 +2222,7 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
                 pgid = None
             try:
                 import psutil
-                descendants = psutil.Process(pid).children(recursive=True)
+                descendants = _descendant_snapshot(psutil.Process(pid))
             except Exception:
                 descendants = []
 

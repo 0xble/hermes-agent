@@ -58,6 +58,62 @@ def test_sleep_probe_tolerates_vanished_child(error):
     assert _sleep_started(parent)
 
 
+@pytest.mark.parametrize("probe", ["leaf", "children", "unavailable", "stale", "other_os"])
+def test_registry_skips_full_scan_only_for_confirmed_darwin_leaf(monkeypatch, probe):
+    from terminal_backends import process_registry_termination as termination
+    from tools import code_kernel_memory
+
+    parent = Mock(spec=psutil.Process, pid=123)
+    parent.is_running.return_value = probe != "stale"
+    parent.children.return_value = [object(), object()]
+    lookup = Mock(return_value=[456] if probe == "children" else [])
+    if probe == "unavailable":
+        lookup.side_effect = OSError("no kernel query")
+    monkeypatch.setattr(termination, "sys", Mock(platform="linux" if probe == "other_os" else "darwin"))
+    monkeypatch.setattr(code_kernel_memory, "darwin_child_pids", lookup)
+
+    snapshot = termination._descendant_snapshot(parent)
+    if probe == "leaf":
+        lookup.assert_called_once_with(parent.pid)
+        parent.children.assert_not_called()
+        assert snapshot == []
+    else:
+        parent.children.assert_called_once_with(recursive=True)
+        assert snapshot == parent.children.return_value
+    if probe == "other_os":
+        lookup.assert_not_called()
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_kernel_zero_uses_only_current_call_errno(monkeypatch, failed):
+    import ctypes
+    import errno
+    from terminal_backends import process_registry_termination as termination
+    from tools import code_kernel_memory
+
+    def lookup(pid, buffer, size):
+        assert ctypes.get_errno() == 0
+        if failed:
+            ctypes.set_errno(errno.EIO)
+        return 0
+
+    parent = Mock(spec=psutil.Process, pid=123)
+    parent.is_running.return_value = True
+    monkeypatch.setattr(termination, "sys", Mock(platform="darwin"))
+    monkeypatch.setattr(code_kernel_memory, "_darwin_listchildpids", lambda: lookup)
+    previous = ctypes.set_errno(errno.EINVAL)
+    try:
+        snapshot = termination._descendant_snapshot(parent)
+        if failed:
+            assert snapshot is parent.children.return_value
+            parent.children.assert_called_once_with(recursive=True)
+        else:
+            assert snapshot == []
+            parent.children.assert_not_called()
+    finally:
+        ctypes.set_errno(previous)
+
+
 @pytest.mark.platforms("posix")
 def test_attached_sleep_retains_fast_native_kill(local_registry, tmp_path):
     session = local_registry.spawn_local("sleep 30", cwd=str(tmp_path))
