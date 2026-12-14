@@ -24,7 +24,7 @@ from persistence.sqlite.conversation._store.messages import (
     _resume_lineage_ids,
     _row_to_message_dict,
 )
-from persistence.sqlite.conversation._store.messages_sql import _lineage_rows_sql
+from persistence.sqlite.conversation._store.messages_sql import _lineage_rows_sql, _replay_order
 from persistence.sqlite.conversation._store.sql_common import _in_one_read
 from persistence.sqlite.conversation._store.stored_reads import (
     _transcript_cursor_slot,
@@ -187,7 +187,7 @@ def _read_plain_page(
             params.append(after_id)
         elif before_id is not None:
             params.append(before_id)
-        sql = f"SELECT * FROM messages WHERE session_id = ?{active_clause}{bound_clause} ORDER BY id {'DESC' if latest else 'ASC'}"
+        sql = f"SELECT * FROM messages WHERE session_id = ?{active_clause}{bound_clause} ORDER BY {_replay_order(active_clause)} {'DESC' if latest else 'ASC'}"
         if probe_limit is not None or offset:
             sql += " LIMIT ? OFFSET ?"
             params.extend([-1 if probe_limit is None else probe_limit, offset])

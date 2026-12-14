@@ -272,7 +272,7 @@ def _resolve_carried_row_ids(
         narrow = f" AND id IN ({_placeholders(ids)})" if ids else ""
         for row in conn.execute(
             "SELECT id, role, content, tool_call_id, tool_calls, timestamp FROM messages "
-            f"WHERE session_id = ? AND active = 1{narrow} ORDER BY id",
+            f"WHERE session_id = ? AND active = 1{narrow} ORDER BY +id",
             (session_id, *(ids or ())),
         ).fetchall():
             rid = int(row["id"])

@@ -77,11 +77,18 @@ _DISPLAY_INDEX_MISSING_SQL = ("SELECT 1 FROM messages WHERE session_id = ?" + _D
                               + " AND (display_order IS NULL OR display_identity IS NULL) LIMIT 1")
 
 
-_ACTIVE_IDS_SQL = "SELECT id FROM messages WHERE session_id = ? AND active = 1 ORDER BY id"
+def _replay_order(active_clause: str, with_compacted: bool = False) -> str:
+    """Active-only reads sort by ``+id``. On ``ORDER BY id`` SQLite walks idx_messages_session_id over the session's
+    whole id range, archived generations included (100k+ rows on a long topic), instead of filtering on
+    idx_messages_session_active. The unary plus keeps the integer-id order and changes only the access path."""
+    return "+id" if active_clause.startswith(" AND active = 1") and not with_compacted else "id"
+
+
+_ACTIVE_IDS_SQL = "SELECT id FROM messages WHERE session_id = ? AND active = 1 ORDER BY +id"
 
 
 _LIVE_IDENTITY_SQL = ("SELECT id, role, content, tool_call_id, tool_calls, message_uid FROM messages "
-                      "WHERE session_id = ? AND active = 1 ORDER BY id LIMIT ?")
+                      "WHERE session_id = ? AND active = 1 ORDER BY +id LIMIT ?")
 
 
 _SET_COUNTERS_SQL = "UPDATE sessions SET message_count = ?, tool_call_count = ?"

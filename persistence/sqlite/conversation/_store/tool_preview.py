@@ -17,6 +17,7 @@ from persistence.conversation.messages import (
     TOOL_PREVIEW_ENVELOPE_FAMILIES,
     WHOLE_CARD_TOOL_NAMES,
 )
+from persistence.sqlite.conversation._store.messages_sql import _replay_order
 
 def _sql_in_list(names: Sequence[str], *, named_prefix: Optional[str] = None) -> tuple[str, dict[str, Any] | list[Any]]:
     if named_prefix is not None:
@@ -251,7 +252,7 @@ def read_plain_rows_with_preview(
     elif before_id is not None:
         bound_clause = " AND id < ?"
         bound_params.append(before_id)
-    sql = f"SELECT {cols_sql} FROM messages WHERE session_id = ?{active_clause}{bound_clause} ORDER BY id {'DESC' if latest else 'ASC'}"
+    sql = f"SELECT {cols_sql} FROM messages WHERE session_id = ?{active_clause}{bound_clause} ORDER BY {_replay_order(active_clause)} {'DESC' if latest else 'ASC'}"
     params: list[Any] = [*preview_params, session_id, *bound_params]
     if limit is not None or offset:
         sql += " LIMIT ? OFFSET ?"
