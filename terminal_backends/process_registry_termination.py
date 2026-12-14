@@ -11,6 +11,11 @@ from typing import TYPE_CHECKING, List, Optional
 
 from hermes_cli._subprocess_compat import windows_hide_flags
 
+try:
+    from tools import code_kernel_memory
+except ImportError:  # Lean clients can import the registry without psutil.
+    code_kernel_memory = None
+
 if TYPE_CHECKING:
     from terminal_backends.process_registry import ProcessSession
 
@@ -19,13 +24,11 @@ logger = logging.getLogger("terminal_backends.process_registry")
 
 def _descendant_snapshot(parent):
     """Avoid a host-wide parent scan for a verified leaf on macOS."""
-    if sys.platform == "darwin" and isinstance(parent.pid, int):
+    if sys.platform == "darwin" and code_kernel_memory is not None and isinstance(parent.pid, int):
         try:
-            from tools.code_kernel_memory import darwin_child_pids
-
-            if not darwin_child_pids(parent.pid) and parent.is_running():
+            if not code_kernel_memory.darwin_child_pids(parent.pid) and parent.is_running():
                 return []
-        except (AttributeError, ImportError, OSError):
+        except (AttributeError, OSError):
             pass  # An unavailable kernel query says nothing about the tree.
     return parent.children(recursive=True)
 
