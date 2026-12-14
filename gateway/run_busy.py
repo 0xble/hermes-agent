@@ -798,10 +798,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         )
         if effective_mode == "steer":
             steer_text = await self._prepare_busy_steer_text(event, session_key, running_agent)
-            # Steerable: plain text, OR every attachment is voice media folded into steer_text.
-            # A follow-up qualifies for steering when it is plain text, OR when every attachment is
-            # STT-eligible voice media whose transcript was just folded into steer_text — otherwise a voice
-            # note in steer mode silently degrades to queue mode (#58780).
+            # Only steer media when the transcript covers every attachment (#58780).
             _steer_media_urls = getattr(event, "media_urls", None) or []
             _steer_all_voice = bool(_steer_media_urls) and (
                 len(self._pending_event_audio_paths(event)) == len(_steer_media_urls)
