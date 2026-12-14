@@ -647,12 +647,46 @@ class _RedirectableAgent(_RunningAgent):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('clips, successes', [(1, 1), (1, 0), (2, 1)])
-async def test_voice_redirects_machine_with_transcript_not_caption_alone(tmp_path, monkeypatch, clips, successes):
+@pytest.mark.parametrize('origin', ['bot', 'relay', 'notification'])
+@pytest.mark.parametrize('mode', ['queue', 'steer'])
+async def test_adapter_never_injects_machine_voice(tmp_path, monkeypatch, origin, mode):
+    runner, authority, source, _, _, _ = await _setup(tmp_path, monkeypatch, mode)
+    source.is_bot = origin == 'bot'
+    source.delivered_via_upstream_relay = origin == 'relay'
+    key = runner._session_key_for_source(source)
+    agent = _RedirectableAgent()
+    _goal_turn(runner, source, runner._session_state(key).turn, agent)
+    event = MessageEvent(text='', message_type=MessageType.VOICE, source=source,
+                         media_urls=['note.ogg'], media_types=['audio/ogg'], reply_expected=True)
+    if origin == 'notification':
+        event.metadata = {'notification_origin': 'cron_delivery'}
+
+    async def transcribe(*args, **kwargs):
+        return 'speech', ['speech']
+
+    queued = []
+    monkeypatch.setattr(runner, '_transcribe_and_echo_pending_voice', transcribe)
+    monkeypatch.setattr(runner, '_queue_or_replace_pending_event', lambda key, item: queued.append(item))
+    try:
+        assert await runner._handle_active_session_busy_message(event, key)
+        assert not agent.redirects and not agent.steers and not agent.interrupts
+        assert queued == [event] and event.media_urls == ['note.ogg']
+    finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('clips, successes, duplicate', [(1, 1, False), (1, 0, False), (2, 1, False), (2, 1, True)])
+async def test_voice_redirects_machine_with_transcript_not_caption_alone(
+    tmp_path, monkeypatch, clips, successes, duplicate,
+):
     runner, authority, source, _, _, turn = await _setup(tmp_path, monkeypatch, 'steer')
     agent = _RedirectableAgent()
     _goal_turn(runner, source, turn, agent)
-    paths = ['note.ogg', 'second.ogg'][:clips]
+    paths = [str(tmp_path / name) for name in ['note.ogg', 'second.ogg'][:clips]]
+    if duplicate:  # Same clip attached directly and via a reply, STT returns 1 result.
+        for name in ['note.ogg', 'second.ogg']:
+            (tmp_path / name).write_bytes(b'OggS')
 
     async def transcribe(*args, **kwargs):
         return ('caption plus speech', ['speech']) if successes else ('caption', [])
@@ -663,7 +697,7 @@ async def test_voice_redirects_machine_with_transcript_not_caption_alone(tmp_pat
         event = MessageEvent(text='caption', message_type=MessageType.VOICE, source=source,
                              media_urls=paths.copy(), media_types=['audio/ogg'] * clips, reply_expected=True)
         consumed = await runner._hm_busy_preempt(event, source, runner._session_key_for_source(source))
-        if successes < clips:
+        if successes < clips and not duplicate:
             assert not consumed and not agent.redirects and not agent.steers
             assert event.media_urls == paths and event.text == 'caption'
             return
@@ -675,7 +709,7 @@ async def test_voice_redirects_machine_with_transcript_not_caption_alone(tmp_pat
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('race', ['generation-bump', 'agent-swap'])
+@pytest.mark.parametrize('race', ['generation-bump', 'agent-swap', 'machine', 'person', 'failed-stt'])
 async def test_voice_transcribed_after_its_turn_ended_queues_with_media(tmp_path, monkeypatch, race):
     """STT outlives the turn: the transcript never steers a successor that reuses the agent."""
     runner, authority, source, _, _, turn = await _setup(tmp_path, monkeypatch, 'steer')
@@ -686,8 +720,16 @@ async def test_voice_transcribed_after_its_turn_ended_queues_with_media(tmp_path
     async def transcribe(*args, **kwargs):
         if race == 'generation-bump':
             turn.publish_agent(agent, None, runner._begin_session_run_generation(key))
-        else:
+        elif race == 'agent-swap':
             turn.publish_agent(_RedirectableAgent(), None, runner._current_session_run_generation(key))
+        elif race == 'person':
+            turn.follow_up_event = MessageEvent(source=source, text='new request', reply_expected=True)
+        else:
+            turn.follow_up_event = runner._synthetic_prompt_event(
+                source, 'next goal', reply_expected=False, goal_continuation=True,
+                goal_session_id='goal-session', goal_instance=2.0)
+            if race == 'failed-stt':
+                return ('caption', [])
         return ('caption plus speech', ['speech'])
 
     monkeypatch.setattr(runner, '_transcribe_and_echo_pending_voice', transcribe)

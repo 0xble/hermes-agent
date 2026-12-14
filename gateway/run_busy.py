@@ -27,7 +27,8 @@ from agent.session_activity import format_iteration_progress
 from gateway.compression_probe import UnreadableLockEpisodes
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
-from gateway.platforms.event import MessageEvent, MessageType, turn_origin_for_event
+from gateway.platforms.event import MessageEvent, MessageType, _is_human_event, turn_origin_for_event
+from gateway.run_inbound_transcription import _dedupe_audio_paths
 from gateway.response_filters import (
     apply_agent_origin_reply_expectation,
     is_agent_origin_text,
@@ -575,13 +576,23 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         most once per message. A partial transcript must not consume the whole attachment.
         """
         text = (event.text or "").strip()
-        if not self._pending_event_audio_paths(event):
+        paths = self._pending_event_audio_paths(event)
+        if not paths:
             return text
+        if not _is_human_event(event) or len(paths) != len(event.media_urls):
+            return ""
         enriched_text, successful_transcripts = await self._transcribe_and_echo_pending_voice(
             event, self._delivery_adapter_for(event.source), event.source, text, log_context="Busy-steer"
         )
-        if len(successful_transcripts) != len(event.media_urls):
-            return ""  # Keep every clip and the caption together in the FIFO.
+        if not successful_transcripts:
+            return ""
+        if len(successful_transcripts) != len(paths):
+            # Telegram can attach the same recording directly and through a reply.
+            distinct = await asyncio.to_thread(_dedupe_audio_paths, paths)
+            if len(successful_transcripts) != len(distinct):
+                return ""
+        if paths != event.media_urls:
+            return ""  # Media merged during transcription belongs in the FIFO.
         return (enriched_text or "").strip()
 
     def _steer_text_with_origin(self, text: str, event: MessageEvent) -> str:
@@ -812,11 +823,14 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         if effective_mode == "steer":
             # STT can outlive this turn, including reuse of its agent by a successor.
             generation = self._current_session_run_generation(session_key)
+            original = self._peek_session_state(session_key)
+            running_event = original.turn.running_event() if original else None
             steer_text = await self._prepare_busy_steer_text(event)
             voice = bool(event.media_urls) and len(self._pending_event_audio_paths(event)) == len(event.media_urls)
             if voice:
                 state = self._peek_session_state(session_key)
-                if (not state or state.turn.agent is not running_agent
+                if (not state or state is not original or state.turn.agent is not running_agent
+                        or state.turn.running_event() is not running_event
                         or generation != self._current_session_run_generation(session_key)):
                     steer_text = ""
                 preempt = preempt and self._human_preempts_autonomous_turn(event, state)
@@ -1147,7 +1161,8 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
             self._queue_or_replace_pending_event(session_key, event)
             return True
         _busy_state = self._peek_session_state(session_key)
-        preempt = effective_mode == "queue" and self._human_preempts_autonomous_turn(event, _busy_state)
+        preempt = (effective_mode == "queue" and _is_human_event(event)
+                   and self._human_preempts_autonomous_turn(event, _busy_state))
         if preempt:
             logger.info("Typed message preempts autonomous turn for session %s", session_key)
             effective_mode = "steer"

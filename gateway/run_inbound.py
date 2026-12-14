@@ -1203,9 +1203,13 @@ class GatewayInboundMixin(
 
         # A voice transcription can finish after the same agent starts a new turn.
         generation = self._current_session_run_generation(_quick_key)
+        running_event = state.turn.running_event()
 
         def yield_machine_to_durable_input():
             from gateway.run_turn_pending_preemption import schedule_authority_machine_preemption
+            # In-band follow-ups reuse both the published agent and its generation.
+            if state.turn.running_event() is not running_event:
+                return
             if not getattr(event, "_gateway_machine_preemption_scheduled", False):
                 event._gateway_machine_preemption_scheduled = True
                 schedule_authority_machine_preemption(
