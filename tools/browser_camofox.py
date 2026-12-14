@@ -1365,7 +1365,7 @@ def camofox_heading(task_id: Optional[str], heading: Optional[dict] = None, *, r
 
     except requests.HTTPError as exc:
         return _tab_error(session, exc) if session is not None else tool_error(str(exc), success=False)
-    except Exception as exc:
+    except (requests.RequestException, RuntimeError, ValueError) as exc:
         return tool_error(str(exc), success=False)
 
 
