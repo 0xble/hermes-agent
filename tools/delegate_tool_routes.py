@@ -496,3 +496,20 @@ def route_for_config(routing_cfg: dict[str, Any], parent_agent: Any) -> TaskRout
     ``auxiliary.review``); bypasses the provider, as those callers own their route."""
     return TaskRoute(_resolve_delegation_credentials(routing_cfg, parent_agent), routing_cfg,
                      routing_cfg.get("reasoning_effort"))
+
+
+def with_route_policy(route: TaskRoute, policy: Mapping[str, Any]) -> TaskRoute:
+    """``route`` with an internal caller's policy-only overrides (``fallback_providers``, ``reasoning_effort``)
+    applied; its primary and credentials stay as resolved. An explicit ``[]`` chain disables fallback."""
+    if route.error:
+        return route
+    if route.profile_home is not None:
+        # A profile owns its credentials and reasoning. The caller may disable fallback, not inject routes.
+        if policy.get("fallback_providers") == []:
+            return replace(route, routing_cfg={**route.routing_cfg, "fallback_providers": []})
+        return route
+    if isinstance(policy.get("fallback_providers"), list):
+        route = replace(route, routing_cfg={**route.routing_cfg, "fallback_providers": list(policy["fallback_providers"])})
+    if policy.get("reasoning_effort") not in (None, ""):
+        route = replace(route, reasoning_effort=policy["reasoning_effort"])
+    return route
