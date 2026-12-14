@@ -1914,12 +1914,15 @@ def route_classified_error(
     # A known account/provider outage must reach the cross-process breaker before any local
     # backoff, even when the fallback chain is empty or its switch is deferred. Ordinary 5xx,
     # timeouts and request-specific errors do not poison other sessions' primary route.
-    if (is_rate_limited and _wrapped_output_cap_budget is None) or _provider_wide_overload:
+    # A validated overload reset can supersede an earlier backoff even when
+    # this response does not warrant an eager provider-wide switch.
+    reset_at = route_reset_hint(classified, error_context, api_error)
+    upgrade = upgrades_transient_backoff(classified.reason, reset_at)
+    if (is_rate_limited and _wrapped_output_cap_budget is None) or _provider_wide_overload or upgrade:
         pool_may_recover = (
             False if classified.reason == FailoverReason.upstream_rate_limit or _provider_wide_overload
             else _ra()._pool_may_recover_from_rate_limit(agent._credential_pool)
         )
-        reset_at = route_reset_hint(classified, error_context, api_error)
         # OpenAI TPM responses from the local multiplexer include explicit accounting.
         # That is stronger evidence than a gateway's occasionally absurd prose Retry-After
         # (e.g. 138h): arm this route for the short token bucket window and let the shared
@@ -1933,7 +1936,7 @@ def route_classified_error(
         if (
             not pool_may_recover
             and (not getattr(_retry, "shared_cooldown_arm_attempted", False)
-                 or upgrades_transient_backoff(classified.reason, reset_at))
+                 or upgrade)
             and (
                 agent._fallback_index >= len(agent._fallback_chain)
                 # try_activate_fallback returns before arming when the reset is near enough
@@ -1968,7 +1971,6 @@ def route_classified_error(
         )
         if not pool_may_recover:
             agent._buffer_diagnostic_status(_eager_fallback_status(classified, _is_upstream, _is_transport_failure))
-            reset_at = route_reset_hint(classified, error_context, api_error)
             from agent.retry_utils import tpm_overage_cooldown_seconds
             tpm_window = tpm_overage_cooldown_seconds(api_error)
             if tpm_window is not None:

@@ -547,6 +547,11 @@ def apply_retry_restarts(
 
     if _retry.restart_with_rebuilt_messages:
         from agent.fallback_endpoint_domain import reserve_independent_attempt
+        # A same-route retry extension cannot fund a switch, including when
+        # admission or eager routing bypasses terminal error settlement.
+        base = getattr(_retry, "noninteractive_hold_base_retries", None)
+        if base is not None:
+            max_retries = min(max_retries, base)
         _independent_attempt = restart_count >= max_retries and reserve_independent_attempt(agent)
         if not _independent_attempt:
             restart_count += 1

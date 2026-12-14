@@ -357,7 +357,8 @@ def switch_deferred_by_reset(agent, reason: FailoverReason | None, reset_at) -> 
     the fallback walk is skipped and the retry loop's own backoff rides out the window. Only for
     rate-limit failovers leaving the primary with a valid future ``reset_at``."""
     # Monthly exhaustion spends the route. A Retry-After minimum cannot authorize a retry.
-    if isinstance(reset_at, MonthlyQuota):
+    from agent.shared_primary_cooldown import monthly_probe_failed
+    if isinstance(reset_at, MonthlyQuota) or monthly_probe_failed(agent, reason):
         return False
     if reason not in _RATE_LIMIT_FAILOVER_REASONS or getattr(agent, "_fallback_activated", False):
         return False

@@ -358,8 +358,11 @@ def test_failed_monthly_fallback_probe_spends_route(monkeypatch, independent):
 
 
 @pytest.mark.parametrize("probe", [False, True])
-@pytest.mark.parametrize("monthly_limit", [False, True])
-def test_retry_upgrades_transient_window(monkeypatch, caplog, probe, monthly_limit):
+@pytest.mark.parametrize("status, message", [
+    (429, "You've reached your monthly usage limit for this billing cycle."),
+    (529, "overloaded"), (503, "Service Unavailable"), (429, "overloaded"),
+])
+def test_retry_upgrades_transient_window(monkeypatch, caplog, probe, status, message):
     from tests.agent.test_quota_429_advances_chain import h
     agent = h._agent("telegram", with_fallback=probe)
     route = store.live_route_from_agent(agent)
@@ -367,8 +370,8 @@ def test_retry_upgrades_transient_window(monkeypatch, caplog, probe, monthly_lim
         store.arm_cooldown(route, reason="rate_limit")
         monkeypatch.setattr(time, "time", lambda: NOW + 61)
         monkeypatch.setattr("agent.chat_completion_helpers._bind_fallback_candidate", lambda *a, **kw: False)
-    second = (h._ProviderError(429, "You've reached your monthly usage limit for this billing cycle.")
-              if monthly_limit else h._ProviderError(529, "overloaded", "172800"))
+    monthly_limit = "monthly" in message
+    second = h._ProviderError(status, message) if monthly_limit else h._ProviderError(status, message, "172800")
     errors = iter([h._rate_limited(), second])
 
     def request(*args):
@@ -382,30 +385,76 @@ def test_retry_upgrades_transient_window(monkeypatch, caplog, probe, monthly_lim
         assert "172800" in caplog.text
 
 
-def test_monthly_minimum_does_not_defer_fallback(monkeypatch):
+def test_voice_failure_does_not_consume_primary_probe(monkeypatch):
+    from tests.agent.test_quota_429_advances_chain import h
+    from agent import voice_turn_route
+    agent = h._agent("telegram")
+    primary = store.live_route_from_agent(agent)
+    h._drive(agent, h._primary_down_fallback_up(h._billing))
+    store.arm_cooldown(primary, reason="rate_limit", reset_at=monthly())
+    monkeypatch.setattr(time, "time", lambda: NOW + DAY + 1)
+    monkeypatch.setattr(agent, "_voice_turn_pending", True, raising=False)
+    begin = voice_turn_route.begin_voice_turn_route
+
+    def check_claim(current, messages, prompt):
+        assert store.primary_probe_is_owned(current)
+        return begin(current, messages, prompt)
+
+    monkeypatch.setattr(voice_turn_route, "begin_voice_turn_route", check_claim)
+    monkeypatch.setattr("agent.auxiliary_task_config._get_auxiliary_task_config", lambda *a, **kw: {
+        "provider": h.FALLBACK[0], "model": h.FALLBACK[1], "base_url": h._FALLBACK_BASE,
+    })
+    routes = []
+
+    def request(*args):
+        routes.append(store.live_route_from_agent(agent))
+        raise h._ProviderError(429, "You've reached your monthly usage limit for this billing cycle.")
+
+    _, calls, _ = h._drive(agent, request)
+    assert [r for r, _ in calls] == [h.FALLBACK]
+    held = store.active_cooldown(routes[0])
+    assert held and held["monthly_quota"]
+    assert store.claim_monthly_fallback(primary).token
+
+
+@pytest.mark.parametrize("recheck", [False, True])
+def test_monthly_minimum_does_not_defer_fallback(monkeypatch, recheck):
     from tests.agent.test_quota_429_advances_chain import h
     agent = h._agent("telegram")
     monkeypatch.setattr("hermes_cli.config.load_config", lambda: {"fallback": {"min_switch_reset_seconds": 120}})
     error = h._ProviderError(429, "You've reached your monthly usage limit for this billing cycle.", "30")
+    if recheck:
+        h._drive(agent, h._primary_down_fallback_up(h._billing))
+        store.arm_cooldown(store.route_from_agent(agent), reason="rate_limit", reset_at=monthly())
+        monkeypatch.setattr(time, "time", lambda: NOW + DAY + 1)
+        error = h._ProviderError(429, "rate limit exceeded", "30")
     _, calls, _ = h._drive(agent, h._primary_down_fallback_up(lambda: error))
     assert [route for route, _ in calls] == [h.PRIMARY, h.FALLBACK]
 
 
-def test_expired_hold_does_not_buy_another_switch():
+@pytest.mark.parametrize("trigger", ["expiry", "peer", "monthly"])
+def test_hold_does_not_buy_another_switch(trigger):
     from tests.agent.test_quota_429_advances_chain import _chain_agent, KIMI, h
     agent = _chain_agent("cron")
     agent._api_max_retries = 1
-    agent._noninteractive_transient_retry_window_seconds = 2
+    if trigger == "expiry":
+        agent._noninteractive_transient_retry_window_seconds = 2
+    attempts = []
 
     def request(current, _now):
         if current == h.PRIMARY:
             raise h._billing()
         if current == KIMI:
+            attempts.append(current)
+            if trigger == "peer":
+                store.arm_cooldown(store.live_route_from_agent(agent), reason="rate_limit", reset_at=monthly())
+            if trigger == "monthly" and len(attempts) > 1:
+                raise h._ProviderError(429, "You've reached your monthly usage limit for this billing cycle.")
             raise h._ProviderError(500, "server error")
         return h._ok("unexpected switch")
 
     _, calls, _ = h._drive(agent, request)
-    assert [route for route, _ in calls] == [h.PRIMARY, KIMI, KIMI]
+    assert [route for route, _ in calls] == [h.PRIMARY] + [KIMI] * (1 if trigger == "peer" else 2)
 
 
 def test_probe_does_not_spend_chain_restarts(monkeypatch):
