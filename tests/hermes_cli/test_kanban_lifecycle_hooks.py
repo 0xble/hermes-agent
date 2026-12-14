@@ -67,6 +67,27 @@ def test_cli_create_refuses_missing_done_when(kanban_home, monkeypatch):
         assert kb.create_task(conn, title="retry", idempotency_key="key") == tid
 
 
+def test_pre_create_policy_sees_the_connected_board(kanban_home, monkeypatch):
+    from hermes_cli.kanban_db_graph import decompose_triage_task
+
+    kb.create_board("other")
+    seen: list[str] = []
+    monkeypatch.setitem(get_plugin_manager()._hooks, "kanban_task_pre_create",
+                        [lambda board, **_: seen.append(board)])
+    with kbc.connect_closing(board="other") as conn:
+        root = kb.create_task(conn, title="incident", body="root", triage=True)
+        decompose_triage_task(conn, root, root_assignee=None, children=[{"title": "child"}])
+    assert kb.get_current_board() == kb.DEFAULT_BOARD
+    assert seen == ["other", "other"]
+
+
+def test_pre_create_policy_cannot_be_a_shell_hook():
+    from agent import shell_hooks
+
+    specs = shell_hooks._parse_hooks_block({"kanban_task_pre_create": [{"command": "/tmp/gate.sh"}]})
+    assert specs == []
+
+
 def test_pre_create_policy_failure_rolls_back_decomposition(kanban_home, monkeypatch):
     from hermes_cli.kanban_db_graph import decompose_triage_task
 

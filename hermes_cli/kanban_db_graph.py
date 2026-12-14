@@ -244,7 +244,7 @@ def _insert_decomposed_child(
     new_id = _new_task_id()
     body = child.get("body")
     body = body if isinstance(body, str) else None
-    _check_create_policy(body, None, None)
+    _check_create_policy(conn, body, None, None)
     conn.execute(
         "INSERT INTO tasks "
         "(id, title, body, assignee, status, workspace_kind, "

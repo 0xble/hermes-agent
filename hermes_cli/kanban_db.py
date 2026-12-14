@@ -1193,14 +1193,52 @@ def _normalize_task_skills(skills: Optional[Iterable[str]]) -> Optional[list[str
     return cleaned
 
 
-def _check_create_policy(body: Optional[str], idempotency_key: Optional[str], board: Optional[str]) -> None:
+def _destination_board(conn: sqlite3.Connection, board: Optional[str]) -> str:
+    """The board *conn* writes to, from its file's place in the on-disk layout.
+
+    A script may open ``connect(board="x")`` and omit ``board=`` on the create, so the ambient
+    board is only a fallback for a file outside the layout (a pinned or in-memory DB).
+    """
+    from hermes_cli.kanban_db_connect import _main_db_file  # late: import cycle
+
+    db_file = _main_db_file(conn)
+    if db_file:
+        path = Path(db_file).resolve()
+        if path == (kanban_home() / "kanban.db").resolve():
+            return DEFAULT_BOARD
+        if path.name == "kanban.db" and path.parent.parent == boards_root().resolve():
+            return path.parent.name
+    return (_normalize_board_slug(board) if board else None) or get_current_board()
+
+
+def _check_create_policy(
+    conn: sqlite3.Connection, body: Optional[str], idempotency_key: Optional[str], board: Optional[str],
+) -> None:
     """A refusal must propagate out of any enclosing graph or subscription transaction."""
+    import asyncio
+    import concurrent.futures
+    import contextvars
     from hermes_cli.lifecycle import invoke_hook
 
-    for decision in invoke_hook(
-        "kanban_task_pre_create", body=body, idempotency_key=idempotency_key,
-        board=board or get_current_board(),
-    ):
+    payload = {"body": body, "idempotency_key": idempotency_key, "board": _destination_board(conn, board)}
+    ctx = contextvars.copy_context()
+
+    def call() -> list[Any]:
+        return ctx.run(lambda: invoke_hook("kanban_task_pre_create", **payload))
+
+    try:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            decisions = call()
+        else:
+            # A synchronous caller on a loop thread would get a discovery refusal there; a policy
+            # must not fail open, so deliver from a worker that may await discovery.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                decisions = pool.submit(call).result()
+    except asyncio.CancelledError as exc:  # BaseException: would skip write_txn rollback
+        raise ValueError("Kanban creation refused: policy callback was cancelled") from exc
+    for decision in decisions:
         if isinstance(decision, dict) and decision.get("action") == "block":
             raise ValueError(decision.get("message") or "Kanban creation refused by plugin")
 
@@ -1283,7 +1321,7 @@ def create_task(
         if existing:
             return existing
 
-    _check_create_policy(body, idempotency_key, board)
+    _check_create_policy(conn, body, idempotency_key, board)
     now = int(time.time())
 
     workspace_path = anchor_workspace_path(
