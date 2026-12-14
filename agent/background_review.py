@@ -423,8 +423,17 @@ def _digest_history(messages_snapshot: list[dict], tail: int = 24) -> list[dict]
         tail += 1
     else:
         return msgs
+    digest = (
+        "[Earlier conversation digest — older turns summarised to bound the "
+        "review's cold-write cost on the routed aux model. Recent turns "
+        "follow verbatim below.]\n" + _digest_text(msgs[:-len(keep)])
+    )
+    return [{"role": "user", "content": digest}] + keep
+
+
+def _digest_text(messages: list[dict]) -> str:
     lines: list[str] = []
-    for m in msgs[:-len(keep)]:
+    for m in messages:
         if not isinstance(m, dict):
             continue
         role, text = m.get("role"), _msg_text(m).replace("\n", " ")
@@ -436,12 +445,7 @@ def _digest_history(messages_snapshot: list[dict], tail: int = 24) -> list[dict]
                 lines.append(f"ASSISTANT[tools: {', '.join(names)}]")
             if text:
                 lines.append(f"ASSISTANT: {text[:200]}")
-    digest = (
-        "[Earlier conversation digest — older turns summarised to bound the "
-        "review's cold-write cost on the routed aux model. Recent turns "
-        "follow verbatim below.]\n" + "\n".join(lines)
-    )
-    return [{"role": "user", "content": digest}] + keep
+    return "\n".join(lines)
 
 
 # Review prompts. AIAgent exposes them as class attributes (``_MEMORY_REVIEW_PROMPT`` etc.) so
@@ -1001,13 +1005,39 @@ def _detach_fork_compression(review_agent: Any, *, full_snapshot: bool = False) 
         review_agent._review_defer_compaction_before_first_response = True
 
 
-def prepare_review_fallback(agent: Any, messages: list[dict], user_idx: int) -> None:
+def _fit_spare_history(history: list[dict], budget: int) -> list[dict]:
+    # Generic preflight deliberately waits for real usage on an unfamiliar route.
+    # Bound the cold replay itself, keeping whole recent turns, never orphan tool results.
+    from agent.model_metadata import estimate_messages_tokens_rough
+
+    if estimate_messages_tokens_rough(history) <= budget:
+        return history
+    keep = len(history)
+    remaining = budget // 2
+    for i in reversed(range(len(history))):
+        remaining -= estimate_messages_tokens_rough([history[i]])
+        if remaining < 0:
+            break
+        if history[i].get("role") == "user":
+            keep = i
+    earlier = _digest_text(history[:keep])
+    summary = "[Earlier conversation digest, shortened for fallback]\n" + earlier[-max(1, budget // 2):]
+    return [{"role": "user", "content": summary}] + history[keep:]
+
+
+def prepare_review_fallback(agent: Any, messages: list[dict], user_idx: int | None) -> None:
+    if not agent._fallback_activated or agent._turn_received_provider_response:
+        return
     # A spare cannot reuse the parent's prefix. Let preflight enforce its context
     # window even before the first response, without enabling a failed compressor.
     agent._review_defer_compaction_before_first_response = False
-    if getattr(agent, "_review_full_snapshot", False) and not agent._turn_received_provider_response:
-        messages[:user_idx] = _digest_history(messages[:user_idx])
+    if user_idx is None or user_idx <= 0:
+        return
+    history = messages[:user_idx]
+    if getattr(agent, "_review_full_snapshot", False):
+        history = _digest_history(history)
         agent._review_full_snapshot = False
+    messages[:user_idx] = _fit_spare_history(history, _context_derived_review_input_budget(agent))
 
 
 def _routed_reasoning_config(task_cfg: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:

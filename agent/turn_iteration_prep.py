@@ -156,6 +156,13 @@ def prepare_iteration(
         from agent.nous_wire import apply_pending_wire_switch
         apply_pending_wire_switch(agent)
 
+    # Resolve cache parity here, after turn-start cooldown adoption or a retry,
+    # but before alternation repair, re-anchoring and request sizing.
+    if getattr(agent, "_turn_origin", None) == "background_review":
+        from agent.background_review import prepare_review_fallback
+
+        prepare_review_fallback(agent, messages, current_turn_user_idx)
+
     # Fire step_callback for gateway hooks (agent:step event).
     if agent.step_callback is not None:
         try:
@@ -552,11 +559,6 @@ def apply_retry_restarts(
         api_call_count -= 1
         agent.iteration_budget.refund()
         _retry.restart_with_rebuilt_messages = False
-        if getattr(agent, "_turn_origin", None) == "background_review" and agent._fallback_activated:
-            from agent.background_review import prepare_review_fallback
-
-            prepare_review_fallback(agent, messages, current_turn_user_idx)
-            current_turn_user_idx = _reanchor(agent, messages, user_message)
         # Failover shrank the compressor window: clear the preflight block so
         # preflight re-runs before the first fallback call (single consumer).
         _preflight_compression_blocked = False
