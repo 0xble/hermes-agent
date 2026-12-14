@@ -43,6 +43,60 @@ def test_heading_guard(monkeypatch):
             assert "task-created" in browser.browser_click(ref, task_id=task)
 
 
+@pytest.mark.parametrize("change", ["kept", "handoff", "protected", "rebound"])
+def test_heading_rechecks_eligibility_after_probe(monkeypatch, change):
+    bind(monkeypatch, "http://127.0.0.1:1")
+    monkeypatch.setattr(fox, "_handoffs_in_flight", {})
+    record = next(iter(fox._owned_tabs.values()))
+    record["heading_ref"] = ("owner", "@heading-test")
+
+    def probe(*args):
+        if change == "kept":
+            fox.keep_task_tabs("owner")
+        elif change == "handoff":
+            fox._handoffs_in_flight["fixture"] = 1
+        elif change == "protected":
+            fox._protected_tab_ids.add("tab")
+        else:
+            fox._sessions["owner"]["tab_id"] = "other"
+
+    monkeypatch.setattr(fox, "_camofox_private_page_block", probe)
+    monkeypatch.setattr(fox, "_post", lambda *a, **kw: pytest.fail("unauthorized click"))
+    assert not json.loads(browser.browser_click("@heading-test", task_id="owner"))["success"]
+    assert "heading_ref" not in record
+
+
+@pytest.mark.parametrize("rebound", [False, True])
+@pytest.mark.parametrize("probe", [False, True])
+def test_heading_stale_response_releases_only_original_tab(monkeypatch, rebound, probe):
+    from tools import browser_camofox_leases as leases, browser_tool_eval_policy as policy
+
+    bind(monkeypatch, "http://127.0.0.1:1")
+    monkeypatch.setattr(fox, "_stale_tab_ids", {})
+    monkeypatch.setattr(policy, "_eval_ssrf_guard_active", lambda task: probe)
+    session = fox._sessions["owner"]
+    session["tab_ids"] = {"tab"}
+    released = []
+    monkeypatch.setattr(leases, "release", lambda server, user, tab: released.append(tab))
+
+    def gone(path, *args, **kwargs):
+        assert path == ("/tabs/tab/evaluate" if probe else "/tabs/tab/heading")
+        if rebound:
+            session.update(tab_id="new")
+            session["tab_ids"].add("new")
+            fox._record_owned_tab(session, "new")
+        response = fox.requests.Response()
+        response.status_code = 410
+        raise fox.requests.HTTPError(response=response)
+
+    monkeypatch.setattr(fox, "_post", gone)
+    assert "tab is gone" in browser.browser_snapshot(task_id="owner", heading={})
+    assert session["tab_id"] == ("new" if rebound else None)
+    assert session["tab_ids"] == ({"new"} if rebound else set())
+    assert released == ["tab"]
+    assert {key[-1] for key in fox._owned_tabs} == session["tab_ids"]
+
+
 def test_heading_never_adopts_or_probes_unowned_tabs(monkeypatch):
     bind(monkeypatch, "http://127.0.0.1:1")
     session = fox._sessions["owner"]

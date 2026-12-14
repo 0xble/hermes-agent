@@ -1321,52 +1321,76 @@ def camofox_heading(task_id: Optional[str], heading: Optional[dict] = None, *, r
     from tools.browser_tool import _last_session_key
 
     task = task_id or "default"
-    session = None
+    with _sessions_lock:
+        session = _sessions.get(task)
+        if not session or not (tab := session.get("tab_id")):
+            return tool_error("Heading requires an unprotected task-created tab", success=False)
+        key = _owned_tab_key(task, tab)
+        record = _owned_tabs.get(key)
+        if record is None:
+            return tool_error("Heading requires an unprotected task-created tab", success=False)
+        group = session.get("session_key")
+        user = session["user_id"]
+
+    def require_owner() -> None:
+        # Caller holds the lock. Handoff can change eligibility in place.
+        if (_sessions.get(task) is not session or session.get("tab_id") != tab
+                or _owned_tabs.get(key) is not record or _owned_tab_key(task, tab) != key
+                or session["user_id"] != user or session.get("session_key") != group):
+            raise RuntimeError("Heading tab changed")
+        protected = _protected_tabs_on_disk()
+        if (not record or record.get("kept") or not group or group in {SHARED_IDENTITY_GROUP, "__popups__"}
+                or record["user_id"] != session["user_id"] or record["session_key"] != group
+                or session.get("closing_tab_id") or session["user_id"] in _handoffs_in_flight
+                or any(tab in _session_tab_ids(s) for owner, s in _sessions.items() if owner != task)
+                or any(k != key and k[2:] == key[2:] for k in _owned_tabs)
+                or protected is None or tab in protected or tab in _protected_tab_ids
+                or has_vault_scoped_components(_last_session_key(task))):
+            raise RuntimeError("Heading requires an unprotected task-created tab")
+
+    snapshot = None
     try:
-        # Never adopt or probe another tab for a heading-only request.
         with _sessions_lock:
-            session = _sessions.get(task)
-            if not session or not (tab := session.get("tab_id")):
-                return tool_error("Heading requires an unprotected task-created tab", success=False)
-            key = _owned_tab_key(task, tab)
-            record = _owned_tabs.get(key)
-            group = session.get("session_key")
-            protected = _protected_tabs_on_disk()
-            if (not record or record.get("kept") or not group or group in {SHARED_IDENTITY_GROUP, "__popups__"}
-                    or record["user_id"] != session["user_id"] or record["session_key"] != group
-                    or session.get("closing_tab_id") or session["user_id"] in _handoffs_in_flight
-                    or any(tab in _session_tab_ids(s) for owner, s in _sessions.items() if owner != task)
-                    or any(k != key and k[2:] == key[2:] for k in _owned_tabs)
-                    or protected is None or tab in protected or tab in _protected_tab_ids
-                    or has_vault_scoped_components(_last_session_key(task))):
-                return tool_error("Heading requires an unprotected task-created tab", success=False)
+            require_owner()
             previous = record.pop("heading_ref", None)
             if ref is not None and previous != (task, ref):
                 return tool_error("Stale heading ref", success=False)
             path = _tab_path(session, "heading")
             payload = {"userId": session["user_id"], "sessionKey": group}
-            snapshot = session.copy()
-        # Retain account identity and server checks without adopting a tab.
-        if _get_session(task_id) is not session or session.get("tab_id") != tab:
-            return tool_error("Heading tab changed", success=False)
+            snapshot = dict(session, tab_ids=set(session.get("tab_ids", ())))
+        current = _get_session(task_id)  # validate account without adopting a tab
+        with _sessions_lock:
+            if current is not session:
+                return tool_error("Heading tab changed", success=False)
+            require_owner()
         blocked = _camofox_private_page_block(snapshot, task_id, "inspect or select a heading")
         if blocked:
             return blocked
-        with _sessions_lock:
-            if (_sessions.get(task) is not session or session.get("tab_id") != tab
-                    or _owned_tabs.get(key) is not record):
-                return tool_error("Heading tab changed", success=False)
         payload.update({"ref": ref} if ref is not None else {"heading": heading})
+        with _sessions_lock:
+            require_owner()
         result = _post(path, payload, allow_redirects=False)
-        if ref is None and result.get("success") and result.get("ref"):
-            with _sessions_lock:
+        with _sessions_lock:
+            require_owner()
+            if ref is None and result.get("success") and result.get("ref"):
                 record["heading_ref"] = (task, result["ref"])
         return redact_registered_vault_snapshot(json.dumps(result), tab=task, origin="")
 
     except requests.HTTPError as exc:
-        return _tab_error(session, exc) if session is not None else tool_error(str(exc), success=False)
+        return _tab_error(snapshot, exc) if snapshot is not None else tool_error(str(exc), success=False)
     except (requests.RequestException, RuntimeError, ValueError) as exc:
         return tool_error(str(exc), success=False)
+    finally:
+        # Both the probe and POST clear stale tabs on the captured snapshot.
+        # Release the original live binding without clearing a newer selection.
+        if snapshot is not None and snapshot["tab_id"] is None:
+            with _sessions_lock:
+                if (_sessions.get(task) is session and session["user_id"] == user
+                        and tab in _session_tab_ids(session)):
+                    if session.get("tab_id") == tab:
+                        session["tab_id"] = None
+                    session.get("tab_ids", set()).discard(tab)
+                    _release_unused_tab_lease(tab, user)
 
 
 @task_pinned
