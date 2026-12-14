@@ -265,6 +265,38 @@ class TestUnifiedCronjobTool:
         from cron.jobs import get_job
         assert get_job(job_id)["schedule"]["expr"] == "0 9 * * *"
 
+    def test_list_exact_id_is_bounded_and_preserves_disabled_filter(self, monkeypatch):
+        from tools import cronjob_tools
+        from tools.registry import registry
+
+        unrelated = [{"id": f"backup-{i}", "name": "backup", "prompt": "x" * 500} for i in range(600)]
+        target = {"id": "backup", "name": "real", "enabled": True}
+        paused = {"id": "paused", "enabled": False}
+        catalog = [*unrelated, target, paused]
+
+        def listed_jobs(include_disabled, *, include_latest, require_live):
+            assert not include_latest and require_live
+            return [dict(j, running=False) for j in catalog if include_disabled or j.get("enabled", True)]
+
+        monkeypatch.setattr(cronjob_tools, "list_jobs", listed_jobs)
+        formatted = []
+        original = cronjob_tools._format_job
+
+        def track(job, *, listed):
+            assert listed
+            formatted.append(job["id"])
+            return original(job, listed=listed)
+
+        monkeypatch.setattr(cronjob_tools, "_format_job", track)
+        raw = registry.dispatch("cronjob_manage", {"action": "list", "job_id": "backup"})
+        assert isinstance(raw, str) and len(raw) < 4096
+        result = json.loads(raw)
+        assert result["count"] == 1 and result["jobs"][0]["job_id"] == "backup"
+        assert formatted == ["backup"]
+        assert json.loads(cronjob(action="list", job_id="real"))["jobs"] == []
+        assert json.loads(cronjob(action="list", job_id="paused"))["jobs"] == []
+        assert json.loads(cronjob(action="list", job_id="paused", include_disabled=True))["count"] == 1
+
     def test_list_handles_partial_legacy_job_records(self):
         from cron.jobs import save_jobs
 

@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Dict, List, Optional
 
+from agent.promise_stop import FOLLOWUP_TIMING_FALLBACK
 from hermes_cli.observability.shared_metrics_loop import begin_delegation_run, finish_delegation_unit
 from agent.subagents.background import _new_delegation_id
 from tools.async_delegation_completion import record_unit_child
@@ -387,12 +388,12 @@ def _batch_progress_token(child_agents: list[Any]) -> tuple:
             parts.append(None)
     return tuple(parts), in_tool
 
-# A completion wake fires only when the work ends, so a user told "when it finishes" can wait an hour
-# in silence. The parent arms its own silent check and does not name a time to the user.
+# Completion and noncompletion need separate signals. Timing belongs to the response rules.
 _WAITING_USER_NOTE = (
-    "Nothing wakes you before the work ends, and that can take over an hour. If a user is waiting on this result, "
-    "schedule a silent one-shot check about 15 min out (cron job delivering to this chat and thread, in this turn), "
-    "doubling each time it finds the work still running. Do not tell the user a check-in time."
+    "A completion notice cannot detect a stall. If a user is waiting, verify independent coverage. "
+    "If missing, schedule a silent one-shot check for this chat and thread now and follow the response timing rules. "
+    f"{FOLLOWUP_TIMING_FALLBACK} "
+    "Do not tell the user a check-in time."
 )
 
 _BACKGROUND_NOTES = {
@@ -694,7 +695,7 @@ def _dispatch_background(batch: _Batch) -> str:
         payload["note"] = (
             "The delegation is queued because the async pool is at capacity. It will start automatically "
             "when a slot frees, and its result will re-enter the conversation. Do not poll or re-dispatch it. "
-            "Queued units are controlled by their delegation_id, not a subagent_id."
+            "Queued units are controlled by their delegation_id, not a subagent_id. " + _WAITING_USER_NOTE
         )
         payload["queue_reason"] = "async pool capacity"
         return json.dumps(payload, ensure_ascii=False)
