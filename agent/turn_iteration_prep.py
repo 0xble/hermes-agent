@@ -402,6 +402,10 @@ def begin_iteration(
             )
         return _verdict("break")
 
+    from agent.shared_primary_cooldown import admit_cached_fallback
+    if not admit_cached_fallback(agent):
+        _turn_exit_reason = "monthly_quota_exhausted"
+        return _verdict("break")
     api_call_count += 1
     agent._api_call_count = api_call_count
     agent._touch_activity(f"starting API call #{api_call_count}")

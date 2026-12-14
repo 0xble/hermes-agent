@@ -676,6 +676,8 @@ def finalize_turn(
     from agent.conversation_loop import logger
     from agent.turn_context import PRE_LLM_BLOCK_EXIT_REASON
 
+    from agent.shared_primary_cooldown import settle_fallback_probe
+    settle_fallback_probe(agent, reason="release")
     vetoed = _turn_exit_reason == PRE_LLM_BLOCK_EXIT_REASON  # a pre_llm_call block: no model call at all
 
     agent._empty_response_retry_hint = None

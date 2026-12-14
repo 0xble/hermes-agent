@@ -262,20 +262,53 @@ class MonthlyQuota:
     renewal: bool
 
 
-def route_reset_hint(classified, context):
-    """Keep cycle evidence specific to route selection, not credential billing or retry sleeps."""
-    if not isinstance(context, dict):
-        return None
-    hint = context.get("reset_at")
+@dataclass(frozen=True)
+class OverloadReset:
+    reset_at: object
+    raw_hint: object
+
+
+def _cycle_reset(payload, now):
+    from agent.shared_primary_cooldown import _MAX_PROVIDER_RESET_SECONDS, _plausible_reset
+    for key in ("resets_at", "reset_at"):
+        reset = _plausible_reset(_provider_reset_epoch(payload.get(key)), now)
+        if reset:
+            return reset
+    seconds = payload.get("resets_in_seconds")
+    if type(seconds) in (int, float) and 0 < seconds <= _MAX_PROVIDER_RESET_SECONDS:
+        return now + seconds
+    return None
+
+
+def route_reset_hint(classified, context, error):
+    """Retry-After is a minimum wait, never evidence of a billing-cycle renewal."""
+    hint = context.get("reset_at") if isinstance(context, dict) else None
+    body = getattr(error, "body", None)
+    payload = body if isinstance(body, dict) else {}
+    if isinstance(payload.get("error"), dict):
+        payload = payload["error"]
+    headers = getattr(getattr(error, "response", None), "headers", None) or {}
+    retry = headers.get("Retry-After") or headers.get("retry-after")
     if (getattr(classified, "error_context", None) or {}).get("monthly_quota"):
-        return MonthlyQuota(hint, classified.error_context.get("renewal", False))
+        from agent.retry_utils import parse_retry_after_seconds
+        from agent.shared_primary_cooldown import _plausible_reset
+        now = time.time()
+        cycle = _cycle_reset(payload, now)
+        minima = [now + (parse_retry_after_seconds(raw) or 0) for raw in (retry, payload.get("retry_after"))]
+        floor = max(_plausible_reset(value, now) or 0 for value in minima)
+        return MonthlyQuota(max(cycle or 0, floor, _plausible_reset(_provider_reset_epoch(hint), now) or 0),
+                            cycle is not None)
+    if getattr(classified, "reason", None) == FailoverReason.overloaded and hint is not None:
+        raw = next((payload[k] for k in ("resets_at", "reset_at", "resets_in_seconds", "retry_after")
+                    if payload.get(k) not in (None, "")), retry)
+        return OverloadReset(hint, raw if raw is not None else hint)
     return hint
 
 
 def _provider_reset_epoch(reset_at) -> float | None:
     """Absolute epoch for a future provider reset, or None when missing/invalid/expired."""
     from agent.credential_pool import _parse_absolute_timestamp
-    if isinstance(reset_at, MonthlyQuota):
+    if isinstance(reset_at, (MonthlyQuota, OverloadReset)):
         reset_at = reset_at.reset_at
     try:
         parsed = _parse_absolute_timestamp(reset_at)
@@ -349,6 +382,9 @@ def _arm_rate_limit_cooldown(
     Only arm when leaving the primary: chain-switching from an active fallback means the primary
     was not the failing source. Return the armed cooldown in seconds, or None when not armed.
     """
+    from agent.shared_primary_cooldown import settle_fallback_probe
+    if settle_fallback_probe(agent, reason=reason, reset_at=reset_at):
+        return None
     if reason not in _SHARED_COOLDOWN_REASONS:
         return None
     if getattr(agent, "_shared_primary_probe_token", None):
@@ -379,13 +415,7 @@ def _arm_rate_limit_cooldown(
         if live_route != primary_route:
             # Fallback routes have their own breaker. A fallback failure is never evidence that
             # the primary recovered. Settle a leased fallback before any ordinary re-arm.
-            from agent.shared_primary_cooldown import arm_cooldown, _settle_probe, route_from_record
-            probe = getattr(agent, "_shared_fallback_cooldown_record", None)
-            if isinstance(probe, dict) and probe.get("probe_owner") and route_from_record(probe) == live_route:
-                _settle_probe(live_route, probe["outage_id"], probe["probe_owner"], success=False,
-                              reset_at=reset_at, reason=reason)
-                agent._shared_fallback_cooldown_record = None
-                return None
+            from agent.shared_primary_cooldown import arm_cooldown
             fallback_record = arm_cooldown(
                 live_route, reason=reason, reset_at=reset_at,
                 backoff_count=0, request_id=request_id,
@@ -393,7 +423,7 @@ def _arm_rate_limit_cooldown(
                 short_window=(reset_at is None and reason != FailoverReason.overloaded
                               and (live_route[0] == "custom" or live_route[0].startswith("custom:"))),
             )
-            if fallback_record:
+            if fallback_record and not fallback_record.get("probe_owner"):
                 agent._shared_fallback_cooldown_record = fallback_record
             return None
     agent._rate_limit_backoff_count = backoff_count + 1

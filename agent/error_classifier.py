@@ -1382,12 +1382,8 @@ def _status_429(c: _Ctx) -> Verdict:
         return _v(_R.upstream_rate_limit, should_fallback=True, error_context=ctx)
     # A cycle limit is a route 429, not credential billing. The wording may omit a reset.
     if "reached your monthly usage limit for this billing cycle" in c.msg:
-        # Retry-After is a minimum wait, not proof that the monthly allowance renews then.
-        payload = _error_obj(c.body) or c.body or {}
-        renewal = any(payload.get(key) not in (None, "")
-                      for key in ("reset_at", "resets_at", "resets_in_seconds"))
         return _v(_R.rate_limit, **_ROTATE_FALLBACK, error_context={
-            "quota_exhausted": True, "monthly_quota": True, "renewal": renewal,
+            "quota_exhausted": True, "monthly_quota": True,
         })
     transient = _has_usage_limit_transient_signal(c.msg, c.body, c.headers)
     if not transient and any(p in c.msg for p in _LONG_QUOTA_WINDOW_PATTERNS):

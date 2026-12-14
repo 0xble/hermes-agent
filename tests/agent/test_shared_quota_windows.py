@@ -29,7 +29,7 @@ def monthly(reset=None):
     error.body = {"error": {"type": "exceeded_current_quota_error", "message": message, "reset_at": reset}}
     classified = classify_api_error(error)
     assert classified.reason == FailoverReason.rate_limit
-    return cooldown.route_reset_hint(classified, extract_api_error_context(error))
+    return cooldown.route_reset_hint(classified, extract_api_error_context(error), error)
 
 
 def test_distant_overload_is_clamped_on_disk_and_warns(caplog, monkeypatch):
@@ -115,5 +115,64 @@ def test_recheck_is_not_recovery_and_a_confirmed_date_replaces_it(monkeypatch):
 def test_transient_limit_still_uses_short_backoff():
     error = Exception("Rate limit exceeded. Retry later.")
     error.status_code = 429
-    hint = cooldown.route_reset_hint(classify_api_error(error), extract_api_error_context(error))
+    hint = cooldown.route_reset_hint(classify_api_error(error), extract_api_error_context(error), error)
     assert store.arm_cooldown(ROUTE, reason="rate_limit", reset_at=hint)["reset_at"] == NOW + 60
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_confirmed_renewal_beats_advisory_overload(reverse):
+    writes = [("overloaded", NOW + 26 * DAY), ("rate_limit", monthly(NOW + 90))]
+    for reason, hint in reversed(writes) if reverse else writes:
+        store.arm_cooldown(ROUTE, reason=reason, reset_at=hint, request_id=reason)
+    record = store.active_cooldown(ROUTE)
+    assert record and record["reset_at"] == NOW + 90
+
+
+@pytest.mark.parametrize("field,delay", [("resets_in_seconds", 300), ("reset_at", 2 * DAY)])
+def test_retry_minimum_is_not_monthly_renewal(field, delay):
+    from tests.agent.test_noninteractive_fallback_retry import _ProviderError
+    msg = "You've reached your monthly usage limit for this billing cycle."
+    err = _ProviderError(429, msg, retry_after=str(delay))
+    err.body = {"error": {"message": msg, field: "unknown"}}
+    hint = cooldown.route_reset_hint(classify_api_error(err), extract_api_error_context(err), err)
+    record = store.arm_cooldown(ROUTE, reason="rate_limit", reset_at=hint)
+    assert record and record["reset_at"] == NOW + max(DAY, delay)
+    assert record["monthly_quota"] == "recheck"
+
+
+def test_raw_overload_header_survives_extraction(caplog):
+    from tests.agent.test_noninteractive_fallback_retry import _ProviderError
+    err = _ProviderError(529, "overloaded", retry_after="172800")
+    hint = cooldown.route_reset_hint(classify_api_error(err), extract_api_error_context(err), err)
+    store.arm_cooldown(ROUTE, reason="overloaded", reset_at=hint)
+    assert "172800" in caplog.text
+
+
+@pytest.mark.parametrize("reason", [FailoverReason.timeout, FailoverReason.server_error, "cancel"])
+def test_fallback_probe_exit(reason, monkeypatch):
+    store.arm_cooldown(ROUTE, reason="rate_limit", reset_at=monthly())
+    monkeypatch.setattr(time, "time", lambda: NOW + DAY + 1)
+    claim = store.claim_monthly_fallback(ROUTE)
+    agent = SimpleNamespace(provider=ROUTE[0], base_url=ROUTE[1], model=ROUTE[2],
+                            _fallback_activated=True, _shared_fallback_cooldown_record=claim.record)
+    if reason == "cancel":
+        store.settle_primary_probe_on_exit(agent, reason=reason)
+    else:
+        cooldown._arm_rate_limit_cooldown(agent, reason)
+    record = store.read_cooldown(ROUTE)
+    assert record and not record.get("probe_owner")
+    assert record["reset_at"] == (NOW + DAY if reason == "cancel" else time.time() + DAY)
+
+
+def test_cached_fallback_obeys_another_agents_monthly_hold():
+    from tests.agent.test_quota_429_advances_chain import _chain_agent, KIMI, MINIMAX, h
+
+    cached = _chain_agent("cron")
+    store.arm_cooldown(store.route_from_agent(cached), reason="rate_limit", reset_at=NOW + 3600)
+    h._drive(cached, h._primary_down_fallback_up(h._billing))
+    assert (cached.provider, cached.model) == KIMI
+    other = _chain_agent("cron")
+    h._drive(other, h._primary_down_fallback_up(h._billing))
+    cooldown._arm_rate_limit_cooldown(other, FailoverReason.rate_limit, monthly())
+    result, calls, _ = h._drive(cached, h._primary_down_fallback_up(h._billing))
+    assert result["final_response"] == "served by fallback"
+    assert [route for route, _ in calls] == [MINIMAX]

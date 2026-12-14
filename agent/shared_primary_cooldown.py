@@ -16,7 +16,7 @@ Invariants:
 """
 from __future__ import annotations
 
-from agent.fallback_cooldown import _SHARED_COOLDOWN_REASONS, MonthlyQuota, _provider_reset_epoch
+from agent.fallback_cooldown import _SHARED_COOLDOWN_REASONS, MonthlyQuota, OverloadReset, _provider_reset_epoch
 from agent.error_classifier import FailoverReason
 from agent.notice_style import ContextNotice
 
@@ -351,7 +351,8 @@ def _route_window(reason, hint, now, *, warn=True):
         return max(reset or 0, now + _RECHECK_SECONDS), "recheck"
     if getattr(reason, "value", reason) == FailoverReason.overloaded.value and reset and reset > now + _RECHECK_SECONDS:
         if warn:
-            logger.warning("Clamping overload reset hint %r to 24 hours", hint)
+            raw = hint.raw_hint if isinstance(hint, OverloadReset) else hint
+            logger.warning("Clamping overload reset hint %r to 24 hours", raw)
         reset = now + _RECHECK_SECONDS
     return reset or 0.0, None
 
@@ -620,8 +621,8 @@ def arm_cooldown(
             # the route closed for as long as the failures kept arriving and the half-open probe
             # never came due.
             in_flight = still_active and bool(request_id) and not distinct_escalation and old_reset > now
-            if monthly == "confirmed" and still_active and old.get("monthly_quota") == "recheck":
-                in_flight = False  # An actual renewal supersedes the estimated recheck.
+            if monthly == "confirmed":
+                in_flight = False  # A renewal supersedes both overload and estimated recheck windows.
             if request_id:
                 prior_ids.add(str(request_id))
             if requested_reset:
@@ -912,6 +913,39 @@ _PROBE_OUTAGE_REASONS = frozenset(
 ) | _PROBE_ONLY_OUTAGE_REASONS
 
 
+def settle_fallback_probe(agent, *, reason, reset_at=None) -> bool:
+    """Consume only a locally claimed fallback lease, including on non-outage exits."""
+    record = getattr(agent, "_shared_fallback_cooldown_record", None)
+    if not isinstance(record, dict) or not record.get("probe_owner"):
+        return False
+    route = route_from_record(record)
+    agent._shared_fallback_cooldown_record = None
+    if route == live_route_from_agent(agent) and getattr(reason, "value", reason) in _PROBE_OUTAGE_REASONS:
+        return _settle_probe(route, record["outage_id"], record["probe_owner"], success=False,
+                             reset_at=reset_at, reason=reason)
+    return _release_probe(route, record["outage_id"], record["probe_owner"])
+
+
+def admit_cached_fallback(agent) -> bool:
+    """A route bound before another worker hit a cycle limit still needs admission."""
+    if not getattr(agent, "_provider_fallback_active", False):
+        return True
+    route = live_route_from_agent(agent)
+    claim = claim_monthly_fallback(route)
+    if claim.kind == ProbeClaimKind.CLEARED:
+        return True
+    if claim.kind == ProbeClaimKind.CLAIMED:
+        agent._shared_fallback_cooldown_record = claim.record
+        return True
+    held = getattr(agent, "_shared_fallback_cooldown_record", None)
+    if (isinstance(held, dict) and held.get("probe_owner") and claim.record
+            and held["probe_owner"] == claim.record.get("probe_owner")):
+        return True
+    # Walk the configured chain without attributing a new failure to the cached route.
+    agent._fallback_index = 0
+    return agent._try_activate_fallback()
+
+
 def _fail_agent_probe(agent, reason=None, reset_at=None) -> bool:
     """Settle an in-flight probe after an outage-class provider error, exactly once."""
     reason_value = getattr(reason, "value", reason)
@@ -931,7 +965,7 @@ def settle_primary_probe_on_exit(agent, *, reason=None, reset_at=None) -> bool:
     record = getattr(agent, "_shared_primary_cooldown_record", None)
     if not token or not isinstance(record, dict):
         agent._shared_primary_probe_token = None
-        return False
+        return settle_fallback_probe(agent, reason=reason, reset_at=reset_at)
     route = route_from_record(record)
     outage_id = str(record.get("outage_id") or "")
     if reason in {"success", "primary_success"}:

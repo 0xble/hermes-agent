@@ -500,7 +500,7 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
             from agent.shared_primary_cooldown import settle_primary_probe_on_exit
             settle_primary_probe_on_exit(
                 agent, reason=classified.reason,
-                reset_at=route_reset_hint(classified, error_context),
+                reset_at=route_reset_hint(classified, error_context, api_error),
             )
 
     def _wait_out() -> Optional[UnrecoveredErrorVerdict]:
@@ -588,7 +588,7 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
             if agent._has_pending_fallback():
                 _label = _NONRETRYABLE_LABELS.get(classified.reason, f"Non-retryable error (HTTP {status_code})")
                 agent._buffer_diagnostic_status(f"⚠️ {_label} — trying fallback...")
-            reset_at = route_reset_hint(classified, error_context)
+            reset_at = route_reset_hint(classified, error_context, api_error)
             if (
                 (not getattr(_retry, "shared_cooldown_arm_attempted", False) or agent._has_pending_fallback())
                 and agent._try_activate_fallback(reason=classified.reason, reset_at=reset_at)
@@ -721,7 +721,7 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
             return _verdict("continue")
         if agent._has_pending_fallback():
             agent._buffer_diagnostic_status(f"⚠️ Max retries ({max_retries}) exhausted — trying fallback...")
-        reset_at = route_reset_hint(classified, error_context)
+        reset_at = route_reset_hint(classified, error_context, api_error)
         # An empty-chain rate-limit arm already happened in classified-error routing.
         # Do not arm again on terminal exhaustion, including after a durable-write failure.
         if (

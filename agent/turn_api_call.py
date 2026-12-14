@@ -198,7 +198,8 @@ def handle_api_interrupt(
     from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
 
     thinking_spinner = stop_thinking_spinner(agent, thinking_spinner)
-    from agent.shared_primary_cooldown import _probe_token_value
+    from agent.shared_primary_cooldown import _probe_token_value, settle_fallback_probe
+    settle_fallback_probe(agent, reason="interrupt")
     token = _probe_token_value(getattr(agent, "_shared_primary_probe_token", None))
     if token:
         from agent.shared_primary_probe_runtime import release_primary_probe
