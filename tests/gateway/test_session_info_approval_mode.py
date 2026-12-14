@@ -107,7 +107,7 @@ async def test_a_watched_change_repaints_a_secondary_profiles_messaging_chat_wit
     from gateway.config import GatewayConfig, Platform
     from gateway.platforms.base import SessionSource
     from gateway.session_authorities import SessionAuthorities
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from tui_gateway import server
 
     root, beta = tmp_path / 'root', tmp_path / 'root' / 'profiles' / 'beta'

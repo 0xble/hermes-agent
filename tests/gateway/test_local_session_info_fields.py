@@ -284,7 +284,7 @@ async def test_messaging_chat_pick_publishes_stamped_session_info_with_provider(
     from gateway.config import GatewayConfig
     from gateway.run import GatewayRunner
     from gateway.session import SessionSource
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_contract import SessionRef
     from gateway.session_controls import AuthorityConnection
     from gateway.session_messaging_picks import apply_chat_pick

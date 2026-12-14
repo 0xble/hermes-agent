@@ -65,7 +65,7 @@ async def _gateway(monkeypatch):
     from gateway.run_api import GatewayRuntimeAPI
     from gateway.runtime_bootstrap import TicketStore
     from gateway.session import SessionStore
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from hermes_cli import gateway_client, gateway_runtime
     from hermes_cli import web_server as web
     from hermes_cli import web_server_chat

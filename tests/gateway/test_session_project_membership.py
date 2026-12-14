@@ -41,7 +41,7 @@ async def test_session_create_project_id_metadata_validation_and_policy_isolatio
     """``session.create(project_id=...)`` stamps row metadata only (excluded from frozen policy),
     validates active projects in the owning profile's ``projects.db``, and refuses unknown/archived
     IDs with ``invalid_project``."""
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_controls import AuthorityConnection
     from gateway.session_local import create_local_session
     from gateway.session_policy import restore_policy
@@ -110,7 +110,8 @@ async def test_sidebar_membership_mutation_lineage_inheritance_and_revision_bump
     """Sidebar ``project_membership`` supports tri-state edits, propagates across compression lineages,
     inherits on compression and branch (not /new reset), lets branches file independently, and bumps
     ``sessions_list_revision``."""
-    from gateway.session_authority import SessionRef, initialize_session_authority
+    from gateway.session_authority import SessionRef
+    from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_controls import AuthorityConnection
     from gateway.session_local import create_local_session
     from gateway.session_mutations import mutate_session
@@ -277,7 +278,8 @@ async def test_reupserting_a_branch_keeps_its_auto_membership(tmp_path, monkeypa
     """A branch inherits its parent's project once, when its row gains the parent edge. After the
     user resets it to auto (NULL), the constructor upsert the legacy server repeats on every submit
     (``_ensure_session_db_row``) must not copy the parent's project back."""
-    from gateway.session_authority import SessionRef, initialize_session_authority
+    from gateway.session_authority import SessionRef
+    from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_controls import AuthorityConnection
     from gateway.session_local import create_local_session
     from gateway.session_mutations import mutate_session

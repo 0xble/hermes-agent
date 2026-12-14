@@ -15,7 +15,7 @@ from tests.fakes.runtime_owner import begin_runtime_epoch
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_session
-from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle  # noqa: F401  (autouse fixture)
+from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
 @pytest.mark.asyncio
@@ -166,7 +166,7 @@ async def _dashboard(tmp_path, monkeypatch, sid, source='cron', **row):
     seed_session(store, sid, source, model='m-old', **row)
     app.state.session_authority = SessionAuthority(
         SimpleNamespace(_draining=False), profile_id=str(tmp_path), instance_id='owner',
-        epoch=store.runtime.begin_epoch(instance_id='owner'), persistence=store)
+        epoch=begin_runtime_epoch(store, instance_id='owner'), persistence=store)
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://localhost',
                                headers={'Authorization': 'Bearer fixture-token'})
     return client, store

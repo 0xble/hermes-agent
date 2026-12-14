@@ -18,6 +18,7 @@ from gateway.config import GatewayConfig
 from gateway.session import SessionStore
 from gateway.session_authority import SessionAuthority
 from gateway.session_controls import AuthorityConnection
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from tests.gateway.fixtures.storage_handles import storage_handle
 
 pytestmark = pytest.mark.usefixtures('authority_cwd_in_tmp')
@@ -84,7 +85,7 @@ async def session_env(tmp_path, monkeypatch):
         profile_id=str(home),
         instance_id='owner',
         persistence=storage_handle(home),
-        epoch=db.runtime.begin_epoch(instance_id='owner'),
+        epoch=begin_runtime_epoch(db, instance_id='owner'),
     )
     runner.session_authority = authority
     monkeypatch.setattr(authority, '_schedule', lambda ref: None)

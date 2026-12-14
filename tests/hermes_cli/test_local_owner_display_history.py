@@ -13,6 +13,7 @@ import pytest_asyncio
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import session_row, transcript_rows
 from tests.fixtures.storage_seed import seed_messages, seed_session
@@ -41,7 +42,7 @@ async def reset_history(tmp_path, monkeypatch):
     from gateway import run
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_contract import SessionActor as Principal
     from gateway.session_local import create_local_session
     from hermes_cli.web_routers.sessions import manage_router
@@ -205,7 +206,7 @@ def test_unbound_reset_and_foreign_profile(reset_history):
 
     logical = str(local_session_id("default", "user-1", "foreign-ancestor"))
     binding = make_binding(logical, route="foreign-ancestor", request_id="foreign-ancestor")
-    epoch = t.db.runtime.begin_epoch(instance_id="foreign-ancestor")
+    epoch = begin_runtime_epoch(t.db, instance_id="foreign-ancestor")
     t.db.bindings.reserve(epoch=epoch, binding=binding, owner=None)
     parent = logical
     for child, profile in (("foreign-middle", "other-profile"), ("same-tip", "default")):

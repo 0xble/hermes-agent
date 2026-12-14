@@ -54,7 +54,7 @@ def test_bindings_with_no_owned_rooms_skip_the_room_list_read(tmp_path, monkeypa
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     db = open_persistence(profile_scope(home=tmp_path))
     authority = SimpleNamespace(db=db, persistence=storage_handle(tmp_path), profile_id=str(tmp_path),
-                                epoch=db.runtime.begin_epoch(instance_id='test'))
+                                epoch=begin_runtime_epoch(db, instance_id='test'))
     try:
         service = CanonicalHostedRoomService(authority, None)
         calls = []

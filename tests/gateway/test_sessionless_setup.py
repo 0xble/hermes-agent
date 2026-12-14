@@ -31,7 +31,7 @@ class _Transport:
 async def _desktop(tmp_path, monkeypatch, turns, *, configured=True):
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_controls import AuthorityConnection
     from tui_gateway import server
 
@@ -186,7 +186,7 @@ async def test_setup_dispatch_requires_operator_and_preserves_root_scope(tmp_pat
     from agent import onboarding_record
     from gateway.runtime_bootstrap import TicketStore
     from gateway.session_authorities import SessionAuthorities
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_controls import AuthorityConnection
     from hermes_cli.config import read_user_config_raw
     from persistence_assembly import open_persistence, profile_scope

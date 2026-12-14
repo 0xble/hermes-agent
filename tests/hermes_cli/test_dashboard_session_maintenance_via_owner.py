@@ -19,6 +19,7 @@ from gateway.session_controls import AuthorityConnection
 from hermes_cli.web_models import BulkDeleteSessions, SessionPrune
 from hermes_cli.web_routers import sessions as routes
 from persistence_assembly import open_persistence, profile_scope
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_messages, seed_session
@@ -35,9 +36,13 @@ def _ended(handle, sid, days):
 
 @pytest.fixture
 def home(monkeypatch, tmp_path):
+    from hermes_cli import maintenance_window
+
+    # The routing tests exercise an eligible prune regardless of the host clock.
+    monkeypatch.setattr(maintenance_window, 'deletion_window_spec', lambda: '00:00-24:00')
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     handle = open_persistence(profile_scope(home=tmp_path))
-    epoch = handle.runtime.begin_epoch(instance_id='owner')
+    epoch = begin_runtime_epoch(handle, instance_id='owner')
     retired = []
     runner = SimpleNamespace(_draining=False, session_store=SimpleNamespace(retire_runtime_sessions=retired.extend))
     authority = SessionAuthority(runner, profile_id=str(tmp_path), instance_id='owner', epoch=epoch,

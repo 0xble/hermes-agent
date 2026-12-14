@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -113,10 +114,11 @@ def test_cli_gateway_run_parses_listen_and_rejects_malformed_value(monkeypatch, 
 
     seen: list[dict] = []
     monkeypatch.setattr(gw, "_maybe_redirect_run_to_s6_supervision", lambda _a: False)
+    assert inspect.signature(gw.run_gateway).parameters["sessions_only"].default is False
     monkeypatch.setattr(gw, "run_gateway", lambda *a, **k: seen.append(k))
     gw._cmd_run(args)
     assert seen == [{"quiet": False, "replace": False, "force": False,
-                     "idle_exit": False, "sessions_only": False, "listen": "[::1]:9119"}]
+                     "idle_exit": False, "listen": "[::1]:9119"}]
 
     bad_args = parser.parse_args(["gateway", "run", "--listen", "127.0.0.1:99999"])
     with pytest.raises(SystemExit) as exc_info:
@@ -136,7 +138,7 @@ def test_loopback_listen_accepts_provisioned_session_token_and_blocks_unauthenti
     """
     from gateway import webapp_listener as wl
     from gateway.run import GatewayRunner
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from hermes_cli import browser_credential
 
     home = _home(tmp_path, json.dumps({
@@ -219,7 +221,7 @@ def test_live_listen_override_falls_back_to_dashboard_public_url(tmp_path, monke
     """When ``--listen`` is used with ``webapp.public_url`` unset,
     ``dashboard.public_url`` engages the sign-in gate and is trusted as the public Host."""
     from gateway.run import GatewayRunner
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from hermes_cli.dashboard_auth import clear_providers, register_provider
     import plugins.dashboard_auth.session_token as session_token_plugin
 
@@ -275,7 +277,7 @@ def test_loopback_provisioned_token_mints_redeemable_socket_and_file_tickets(tmp
     """
     from gateway import webapp_listener as wl
     from gateway.run import GatewayRunner
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from hermes_cli import browser_credential
     from hermes_cli.web_server_boundary import loopback_browser_token
 

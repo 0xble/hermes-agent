@@ -11,12 +11,12 @@ from gateway.platforms.msgraph_webhook import MSGraphWebhookAdapter
 from gateway.run import GatewayRunner
 from gateway.session_api import bind_api_session
 from gateway.session_api_turn import admit_api_turn_async
-from gateway.session_authority import initialize_session_authority
 from gateway.session_contract import SessionActor, Submission
 from gateway.session_ingress import admit_message
 from gateway.session_local import create_local_session
 from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX
 from persistence.core.errors import AuthorityRefusal
+from tests.fakes.runtime_owner import initialize_session_authority
 from tests.gateway.test_session_authority_cancel_settlement import ACTOR, REF, _authority, _submit
 
 
@@ -80,7 +80,7 @@ async def test_admit_native_overflow_wakes_evicted_full_fifo_with_clean_ingress_
     from gateway import session_finite
     from gateway.config import GatewayConfig, Platform, PlatformConfig
     from gateway.run import GatewayRunner
-    from gateway.session_authority import initialize_session_authority, messaging_admission
+    from gateway.session_authority import messaging_admission
     from gateway.session_ingress_context import native_callback
     from plugins.platforms.telegram.adapter import TelegramAdapter
 

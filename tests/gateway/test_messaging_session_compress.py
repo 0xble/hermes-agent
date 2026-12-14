@@ -39,7 +39,7 @@ def _seed_long_chat(db, sid, count=6):
 async def _setup_messaging_chat(tmp_path, *, compressed_segment=False, detach_after=False):
     from gateway.config import GatewayConfig, Platform
     from gateway.session import SessionSource
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_controls import AuthorityConnection
     from gateway.session_detached import detach
 
@@ -282,9 +282,16 @@ async def test_viewer_compress_refuses_stale_route_and_handles_unadopted_rotatio
     resetting/compressing another conversation; an unadopted rotation returns False."""
     runner, authority, source, route, viewer, root, fences = await _setup_messaging_chat(tmp_path)
     try:
-        # Unadopted rotation: route already moved to another session while persist runs.
         entry = await runner.async_session_store.lookup_by_session_key(route)
         assert entry is not None
+        # Model the stale route before reset, which legitimately detaches the viewer.
+        with monkeypatch.context() as patch:
+            patch.setattr(runner.session_store._entries[route], 'session_id', 'other-session-id')
+            stale = await viewer.dispatch(_mutate_compress(root, fences, {}, 'cmp-stale-route'))
+        assert stale.get('error', {}).get('data', {}).get('reason') == 'stale_generation', stale
+        assert authority.persistence.sessions.get(root).runtime_revision == fences['revision']
+
+        # Unadopted rotation: route already moved to another session while persist runs.
         runner.session_store.reset_session(route)
         tmp_agent = SimpleNamespace(session_id=f'{root}-orphan', _last_compaction_in_place=False)
         monkeypatch.setattr(
@@ -292,14 +299,6 @@ async def test_viewer_compress_refuses_stale_route_and_handles_unadopted_rotatio
         adopted = await runner._persist_manual_compression(tmp_agent, entry, source, [])
         assert adopted is False
 
-        # Viewer compress against a stale attached route (route points elsewhere without detaching)
-        # refuses stale_generation rather than resetting or compressing another conversation.
-        runner.session_store._entries[route].session_id = 'other-session-id'
-        authority.sessions[root].source = source
-        authority.sessions[root].route = route
-        stale = await viewer.dispatch(_mutate_compress(root, fences, {}, 'cmp-stale-route'))
-        assert stale.get('error', {}).get('data', {}).get('reason') == 'stale_generation', stale
-        assert authority.persistence.sessions.get(root).runtime_revision == fences['revision']
     finally:
         await viewer.close()
         runner.session_store.close_all_db_handles()

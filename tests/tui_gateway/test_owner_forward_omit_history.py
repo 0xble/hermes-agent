@@ -17,6 +17,7 @@ from gateway.session_controls import AuthorityConnection
 from gateway.session_settlement_recovery import commit_and_publish
 from hermes_cli import gateway_client
 from persistence_assembly import open_persistence, profile_scope
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from tests.fixtures.storage_seed import seed_session, seed_messages
 from tui_gateway import owner_forward
 
@@ -52,7 +53,7 @@ async def test_long_history_forward_admits_once_and_relays_completion(tmp_path, 
     seed_session(db, key, "test")
     for _ in range(9):
         seed_messages(db, key, {"role": "user", "content": "x" * (1024 * 1024)})
-    epoch = db.runtime.begin_epoch(instance_id="gateway")
+    epoch = begin_runtime_epoch(db, instance_id="gateway")
     authority = SessionAuthority(SimpleNamespace(_draining=False), profile_id="owned",
                                  instance_id="gateway", persistence=db, epoch=epoch)
     authority.sessions[key] = LiveSession(SimpleNamespace(platform=None, user_id="desktop"), "route")

@@ -14,6 +14,7 @@ from gateway.session_controls import AuthorityConnection
 from gateway.session_ingress_media import _ATTACHMENT_LIMIT
 from persistence.core.errors import AuthorityRefusal
 from persistence_assembly import open_persistence, profile_scope
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
@@ -28,7 +29,7 @@ def _make_authority(home, db, monkeypatch, *, runner=None, session_id='s', sourc
         runner or SimpleNamespace(_draining=False),
         profile_id=str(home),
         instance_id='current',
-        epoch=db.runtime.begin_epoch(instance_id='current'),
+        epoch=begin_runtime_epoch(db, instance_id='current'),
         persistence=storage_handle(home),
     )
     monkeypatch.setattr(authority, '_schedule', lambda ref: None)

@@ -30,7 +30,7 @@ async def _make_authority(tmp_path, monkeypatch, *, extra_config: str = ""):
     from gateway import run
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from hermes_cli import banner
     from utils import files as files_mod
 

@@ -238,7 +238,7 @@ async def test_a_retired_authority_refuses_instead_of_reading_its_closed_store(t
     """#166557: retirement closes the store reference; a socket still bound to it must get a typed
     refusal, not 'persistence handle used after close' on every session.list poll."""
     db = storage_handle(tmp_path)
-    epoch = db.runtime.begin_epoch(instance_id='test')
+    epoch = begin_runtime_epoch(db, instance_id='test')
     authority = SessionAuthority(SimpleNamespace(), profile_id='test', instance_id='test', epoch=epoch, persistence=db)
     viewer = AuthorityConnection(authority, object(), {'user_id': 'human'})
     request = {'id': 1, 'method': 'session.list', 'params': {'title': 'Bot Chat'}}
@@ -256,7 +256,7 @@ async def test_a_request_waiting_on_owner_scope_refuses_when_retired_mid_wait(tm
     import gateway.session_authorities as authorities
 
     db = storage_handle(tmp_path)
-    epoch = db.runtime.begin_epoch(instance_id='test')
+    epoch = begin_runtime_epoch(db, instance_id='test')
     authority = SessionAuthority(SimpleNamespace(), profile_id='test', instance_id='test', epoch=epoch, persistence=db)
     viewer = AuthorityConnection(authority, object(), {'user_id': 'human'})
 
