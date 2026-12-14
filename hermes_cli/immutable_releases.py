@@ -1336,12 +1336,16 @@ def _receipt_pins(home: Path) -> set[Path]:
     return pins
 
 
+UNKNOWN_EXECUTION_PIN_DAYS = 3
+RELEASE_ROLLBACK_COUNT = 1  # previous + 1 beyond current/previous
+
+
 def _execution_code_sha_pins(home: Path) -> set[Path]:
     """Keep releases referenced by the durable cron execution ledger.
 
     Detached cron workers import an immutable release and persist its ``code_sha``.
-    Only rows that may still run pin a release. ``unknown`` stays a pin because its
-    owner may have disappeared mid-run, and NULL or unrecognized statuses pin so the
+    Keep ``unknown`` rows for a grace period after the claim because their owners
+    disappeared mid-run. NULL or unrecognized statuses always pin so the
     check fails closed. Finished rows (completed, failed, cancelled, missed) do not,
     otherwise every release that ever ran a cron job would be kept forever.
     Read the ledger without acquiring a writer handle; an unreadable ledger must
@@ -1361,12 +1365,20 @@ def _execution_code_sha_pins(home: Path) -> set[Path]:
                 return set()
             if "status" in columns:
                 terminal = ("completed", "failed", "cancelled", "missed")
-                values = connection.execute(
+                query = (
                     "SELECT DISTINCT code_sha FROM executions "
                     "WHERE code_sha IS NOT NULL "
-                    "AND (status IS NULL OR status NOT IN (?, ?, ?, ?))",
-                    terminal,
-                ).fetchall()
+                    "AND (status IS NULL OR status NOT IN (?, ?, ?, ?))"
+                )
+                params: tuple[str | int, ...] = terminal
+                if "claimed_at" in columns:
+                    # Only an explicitly lost owner with a readable timestamp can age out.
+                    query += (
+                        " AND NOT (status IS 'unknown' AND julianday(claimed_at) IS NOT NULL "
+                        "AND julianday(claimed_at) < julianday('now') - ?)"
+                    )
+                    params += (UNKNOWN_EXECUTION_PIN_DAYS,)
+                values = connection.execute(query, params).fetchall()
             else:
                 # A ledger without statuses cannot say which rows finished, so every row pins.
                 values = connection.execute(
@@ -1399,8 +1411,12 @@ def _live_process_pins(home: Path) -> set[Path]:
     if current_uid is None:
         return all_releases()
     try:
-        for proc in psutil.process_iter(["uids", "name", "cmdline", "environ", "cwd", "exe"]):
+        for proc in psutil.process_iter(["uids", "name", "cmdline", "environ", "cwd", "exe", "status"]):
             info = proc.info
+            if info.get("status") == psutil.STATUS_ZOMBIE:
+                # A zombie has exited: it runs no code from any release, and the OS hides its
+                # cmdline/environ/cwd/exe, which would otherwise pin every release forever.
+                continue
             uids = info.get("uids")
             if uids is None:
                 # Unknown ownership is not proof that a process is safe to ignore.
@@ -1429,7 +1445,7 @@ def _live_process_pins(home: Path) -> set[Path]:
     return pins
 
 
-def retain(home: Path, *, extra_pins: Iterable[Path] = (), rollback_count: int = 3) -> list[Path]:
+def retain(home: Path, *, extra_pins: Iterable[Path] = (), rollback_count: int = RELEASE_ROLLBACK_COUNT) -> list[Path]:
     paths = ReleasePaths.for_home(home)
     releases = sorted((p for p in paths.releases.iterdir() if p.is_dir() and not p.name.startswith(".")),
                       key=lambda p: p.stat().st_mtime, reverse=True)
