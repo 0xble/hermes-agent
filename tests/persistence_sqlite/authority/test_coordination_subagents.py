@@ -71,6 +71,9 @@ def _seed(conn: sqlite3.Connection) -> None:
         owed = {"auto_promised": True} if i % 11 == 0 else {}
         rows.append((f"sa-{i:03d}", state, int(i % 3 == 0), None, None, None, json.dumps({"pad": "x" * 2000, **owed}),
                      float(i), float(i * 5), None if i % 5 == 0 else float(i * 10)))
+    # Pins tied on updated_at, inserted out of id order, so the cap has to break ties the way a full scan does.
+    for sid in ("tie-c", "tie-a", "tie-b"):
+        rows.append((sid, "resumable", 1, None, None, None, "{}", 0.0, 2000.0, None))
     conn.executemany("INSERT INTO resumable_subagents VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
 
 
@@ -96,6 +99,10 @@ def test_the_limits_pass_seeks_its_rows_and_writes_what_a_full_scan_would(backen
             dump = "SELECT subagent_id, state, pinned FROM resumable_subagents ORDER BY subagent_id"
             assert conn.execute(dump).fetchall() == ref.execute(dump).fetchall()
             assert conn.execute("SELECT count(*) FROM resumable_subagents WHERE pinned=1").fetchone() == (7,)
+            for keep in (1, 2, 3):  # the cap lands inside the tie
+                _apply_limits(conn, SubagentLimits(ttl_hours=0, max_resumable=keep), now)
+                _apply_limits(ref, SubagentLimits(ttl_hours=0, max_resumable=keep), now)
+                assert conn.execute(dump).fetchall() == ref.execute(dump).fetchall(), keep
 
 
 def test_a_removed_profiles_records_are_never_created_again():
