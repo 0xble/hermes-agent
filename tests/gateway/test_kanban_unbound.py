@@ -83,12 +83,17 @@ async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
             if state != 'slow':
                 with pytest.raises(RuntimeError, match='preclaim failure'):
                     await first
-            if state == 'reclaimed':
-                board.execute("UPDATE tasks SET status='ready', current_run_id=NULL")
-            elif state == 'expired':
-                board.execute('UPDATE tasks SET claim_expires=1, last_heartbeat_at=1')
-                board.execute('UPDATE task_runs SET claim_expires=1')
-            elif state == 'missing':
+            board_changes = {
+                'reclaimed': ("UPDATE tasks SET status='ready', current_run_id=NULL",),
+                'expired': ('UPDATE tasks SET claim_expires=1, last_heartbeat_at=1',
+                            'UPDATE task_runs SET claim_expires=1'),
+                'wrong_owner': ("UPDATE task_events SET payload=json_set(payload,'$.birth',0) "
+                                "WHERE kind='owner_admitted'",),
+                'lost': ("UPDATE tasks SET worker_started_at='recycled|1'",),
+            }
+            for statement in board_changes.get(state, ()):
+                board.execute(statement)
+            if state == 'missing':
                 from hermes_state_runtime import RuntimeStoreError
                 owner.db._execute_write(lambda c: c.execute('DELETE FROM session_admissions'))
                 with pytest.raises(RuntimeStoreError, match='stale_kanban_claim'):
@@ -96,12 +101,8 @@ async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
                 assert not list_session_admissions(owner.db, session_id=sid, pending_only=False)
                 assert not observed
                 return
-            elif state == 'wrong_owner':
-                board.execute("UPDATE task_events SET payload=json_set(payload,'$.birth',0) WHERE kind='owner_admitted'")
             elif state == 'unknown':
                 owner.db._execute_write(lambda c: c.execute("UPDATE session_admissions SET status='unknown'"))
-            elif state == 'lost':
-                board.execute("UPDATE tasks SET worker_started_at='recycled|1'")
             board.commit()
             aid = accepted['receipt']['admission_id']
             assert not observed
