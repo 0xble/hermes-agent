@@ -15,8 +15,15 @@ can publish them. Cron turns, delegated children and turns that do not expect
 a reply are exempt. A narrow first-person follow-up promise needs a wake
 handle from this turn:
 
-- a persisted, enabled one-shot cron job resolving to this exact conversation, or
+- an enabled one-shot cron job with an unclaimed occurrence resolving to this exact conversation, or
 - a persisted active goal or loop on this session that can resume without a completion notification.
+
+Check the final state, not just the original create receipt. A running job
+cannot detect its own stall. To verify an existing one-shot without editing
+it, pass its exact `job_id` with `action=list`. The returned list must
+contain that ID and the scheduler must still confirm its destination.
+A later local pause, finish, clear or completion supersedes an earlier
+active receipt for that lifecycle, not an independent wake.
 
 A background process, manual cron dispatch, delegation or subscribed ticket
 can return a result. They cannot by themselves guarantee that the agent
@@ -34,8 +41,8 @@ gets one recovery iteration. If it is still unbacked, the reply keeps its real
 content, drops the promise sentences and says the follow-up was not arranged.
 The held candidate and nudge are excluded from durable history.
 
-Keep timing in the response rules. Dispatch and retry notices refer to
-that single owner. Reuse the existing schedule for the same promise. If
+Use the profile’s response timing rules. Without a profile rule, use the
+retry notice’s fallback cadence. Reuse the existing schedule for the same promise. If
 there is no way to detect noncompletion, report the available result
 without promising a later message.
 

@@ -179,6 +179,69 @@ def test_reused_cron_uses_persisted_destination_not_requested_name(monkeypatch, 
     readback.assert_called_once_with("resolved")
 
 
+@pytest.mark.parametrize("claim", ["fire_claim", "run_claim"])
+def test_claimed_one_shot_cannot_cover_its_own_dispatch(monkeypatch, claim):
+    from cron import jobs
+
+    pending = {"deliver": "origin", "enabled": True, "next_run_at": "2026-12-04T01:06:00Z",
+               "origin": {"platform": "slack", "chat_id": "C0BN2V5734G", "thread_id": "1733000000.000001"},
+               "repeat": {"times": 1, "completed": 0}}
+    claimed = {**pending, claim: {"at": pending["next_run_at"], "by": "worker"}}
+    monkeypatch.setattr(jobs, "get_job", {"running": claimed, "backup": pending}.get)
+    resume = ("cronjob_manage", {"action": "resume"}, {"success": True, "job": {"job_id": "running"}})
+    run = ("cronjob_manage", {"action": "run"}, {"success": True, "job": {"job_id": "running"}})
+    backup = ("cronjob_manage", {"action": "create"}, {"success": True, "job_id": "backup"})
+    assert _gate(_agent(), _turn(resume, run), IO_DEC3_PROMISE).continue_turn
+    assert not _gate(_agent(), _turn(backup, resume, run), IO_DEC3_PROMISE).continue_turn
+
+
+@pytest.mark.parametrize("name,action", [("loop_set", "pause"), ("loop_set", "finish"),
+                                         ("goal_set", "pause"), ("goal_set", "complete")])
+def test_only_the_surviving_local_lifecycle_can_cover_a_promise(name, action):
+    active = {"success": True, "persisted": True, "state": {"status": "active"}}
+    start = (name, {"action": "set"}, active)
+    other = ("loop_set" if name == "goal_set" else "goal_set", {"action": "set"}, active)
+    end = (name, {"action": action}, {"success": True, "action": action, "status": "applied"})
+    if action == "complete":
+        end[2].update(persisted=True, state={"status": "done"})
+    assert _gate(_agent(), _turn(start, end), IO_DEC3_PROMISE).continue_turn
+    assert not _gate(_agent(), _turn(other, start, end), IO_DEC3_PROMISE).continue_turn
+    assert not _gate(_agent(), _turn(start, end, start), IO_DEC3_PROMISE).continue_turn
+    for ignored in [(name, end[1], {"success": False}), (name, {**end[1], "target": "elsewhere"}, end[2]),
+                    (name, end[1], {"success": True, "status": "approval_requested"})]:
+        assert not _gate(_agent(), _turn(start, ignored), IO_DEC3_PROMISE).continue_turn
+
+
+def test_local_controls_supersede_earlier_calls_in_the_same_batch():
+    from agent.promise_stop import turn_has_wake_handle
+
+    entries = [{"name": "loop_set", "arguments": {"action": action}} for action in ("set", "finish")]
+    replies = [{"success": True, "persisted": True, "state": {"status": "active"}},
+               {"success": True, "status": "applied", "loop_status": "finished"}]
+    batch = {"results": [{"index": i, "name": "loop_set", "response": reply} for i, reply in enumerate(replies)]}
+    assert not turn_has_wake_handle(_turn(("tool_call", {"calls": entries}, batch)))
+    rows = _turn(*[(entry["name"], entry["arguments"], reply) for entry, reply in zip(entries, replies)])
+    rows[1]["tool_calls"].extend(rows.pop(3)["tool_calls"])
+    assert not turn_has_wake_handle(rows)
+
+
+def test_only_explicitly_verified_existing_job_counts(monkeypatch):
+    from agent import promise_stop
+
+    readback = MagicMock(return_value=True)
+    monkeypatch.setattr(promise_stop, "_cron_job_delivers_here", readback)
+    listed = {"success": True, "jobs": [{"job_id": "backup"}]}
+    for args in ({}, {"job_id": "missing"}):
+        handle = ("cronjob_manage", {"action": "list", **args}, listed)
+        assert _gate(_agent(), _turn(handle), IO_DEC3_PROMISE).continue_turn
+    readback.assert_not_called()
+    check = ("cronjob_manage", {"action": "list", "job_id": "backup"}, listed)
+    assert not _gate(_agent(), _turn(check), IO_DEC3_PROMISE).continue_turn
+    readback.assert_called_once_with("backup")
+    readback.return_value = False
+    assert _gate(_agent(), _turn(check), IO_DEC3_PROMISE).continue_turn
+
+
 def test_failed_or_unrelated_tool_result_is_not_a_handle():
     failed = ("tool_call", {"name": "cronjob_manage", "arguments": {"action": "create"}}, {"error": "denied"})
     unrelated = ("terminal", {}, {"session_id": "p1", "output": '{"notify_on_complete":true}'})

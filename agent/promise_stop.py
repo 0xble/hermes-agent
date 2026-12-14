@@ -35,7 +35,8 @@ PROMISE_STOP_FLAG = "_promise_stop_synthetic"
 PROMISE_STOP_BLOCKER = "I couldn't finish the check or arrange a follow-up in this turn."
 PROMISE_STOP_NUDGE = (
     "[System: your reply was not sent. A completion notice cannot detect a stall. "
-    "Finish now or verify a scheduled check in this exact chat and thread. Reuse existing coverage. "
+    "Finish now or verify an existing one-shot for this chat and thread. "
+    "Use cronjob_manage with action=list and job_id set to the exact ID. "
     "If needed, create a silent one-shot check using the response timing rules. "
     "Otherwise give the available result or explain the blocker without promising an update.]"
 )
@@ -79,6 +80,9 @@ def _cron_job_delivers_here(job_id: str) -> bool:
         return False
     if not job or not job.get("enabled") or not job.get("next_run_at"):
         return False
+    # A one-shot retains next_run_at while its only occurrence is in flight.
+    if job.get("fire_claim") or job.get("run_claim"):
+        return False
     repeat = job.get("repeat") or {}
     if repeat.get("times") != 1 or repeat.get("completed", 0) != 0:
         return False
@@ -99,30 +103,47 @@ def _cron_job_delivers_here(job_id: str) -> bool:
     )
 
 
-def _is_handle(name: str, arguments: dict, result: dict) -> bool:
+def _is_handle(name: str, arguments: dict, result: dict, seen: set[str]) -> bool:
     if result.get("success") is not True or result.get("error"):
         return False
     action = str(arguments.get("action") or result.get("action") or "").strip().lower()
     if name in ("goal_set", "loop_set"):
+        # Scan newest first. A committed control can end this lifecycle without
+        # returning a state (pause/finish), but must not cancel other wakes.
+        if (name in seen or arguments.get("target") or result.get("action", action) != action
+                or action in {"status", "subgoal_add"}):
+            return False
+        if result.get("persisted") is not True and result.get("status") != "applied":
+            return False
+        seen.add(name)
         return (
-            not arguments.get("target")
-            and action in _GOAL_LOOP_WAKE_ACTIONS
-            and result.get("action", action) == action
+            action in _GOAL_LOOP_WAKE_ACTIONS
             and result.get("persisted") is True
             and _object(result.get("state")).get("status") == "active"
             and result.get("loop_status", "active") == "active"
         )
-    if name not in ("cronjob", "cronjob_manage") or action not in ("create", "update", "resume"):
+    if name not in ("cronjob", "cronjob_manage"):
         return False
-    job_id = result.get("job_id") if action == "create" else _object(result.get("job")).get("job_id")
+    if action == "list":
+        # A general listing is not evidence for a particular promise.
+        job_id = arguments.get("job_id")
+        jobs = result.get("jobs")
+        if not isinstance(jobs, list) or not any(isinstance(j, dict) and j.get("job_id") == job_id for j in jobs):
+            return False
+    elif action == "create":
+        job_id = result.get("job_id")
+    elif action in ("update", "resume"):
+        job_id = _object(result.get("job")).get("job_id")
+    else:
+        return False
     return isinstance(job_id, str) and bool(job_id) and _cron_job_delivers_here(job_id)
 
 
-def _call_has_handle(call: dict, result: dict) -> bool:
+def _call_has_handle(call: dict, result: dict, seen: set[str]) -> bool:
     fn = call.get("function") or {}
     name = fn.get("name")
     if name in _WAKE_TOOLS:
-        return _is_handle(name, _object(fn.get("arguments")), result)
+        return _is_handle(name, _object(fn.get("arguments")), result, seen)
     if name != "tool_call":
         return False
     from tools.tool_search_validation import normalize_tool_call_entries
@@ -132,15 +153,19 @@ def _call_has_handle(call: dict, result: dict) -> bool:
         return False
     if len(entries) == 1:
         entry = entries[0]
-        return _is_handle(entry["name"], entry["arguments"], result)
+        return _is_handle(entry["name"], entry["arguments"], result, seen)
+    responses = {}
     for item in result.get("results") or ():
         if not isinstance(item, dict) or item.get("error"):
             continue
         index = item.get("index")
         if type(index) is not int or not 0 <= index < len(entries):
             continue
+        if item.get("name") == entries[index]["name"]:
+            responses[index] = _object(item.get("response"))
+    for index in sorted(responses, reverse=True):
         entry = entries[index]
-        if item.get("name") == entry["name"] and _is_handle(entry["name"], entry["arguments"], _object(item.get("response"))):
+        if _is_handle(entry["name"], entry["arguments"], responses[index], seen):
             return True
     return False
 
@@ -156,6 +181,7 @@ def turn_has_wake_handle(messages: list[dict], turn_user_idx: int | None = None)
     if (isinstance(turn_user_idx, int) and 0 <= turn_user_idx < len(messages)
             and messages[turn_user_idx].get("role") == "user"):
         anchored, messages = True, messages[turn_user_idx + 1:]
+    seen: set[str] = set()
     results: dict[str, Any] = {}
     for row in reversed(messages):
         role = row.get("role")
@@ -164,8 +190,8 @@ def turn_has_wake_handle(messages: list[dict], turn_user_idx: int | None = None)
         if role == "tool" and (call_id := row.get("tool_call_id")):
             results[call_id] = row.get("content")
         if role == "assistant":
-            for call in row.get("tool_calls") or ():
-                if (call_id := call.get("id")) in results and _call_has_handle(call, _object(results.pop(call_id))):
+            for call in reversed(row.get("tool_calls") or ()):
+                if (call_id := call.get("id")) in results and _call_has_handle(call, _object(results.pop(call_id)), seen):
                     return True
     return False
 
