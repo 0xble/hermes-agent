@@ -87,7 +87,7 @@ class SessionAuthorities:
         return None if key == self.launch_key else self._names.get(key)
 
     def __len__(self) -> int:
-        return sum(authority is not None for authority in self._by_key.values())
+        return sum(authority is not None for authority in list(self._by_key.values()))
 
     def __iter__(self):
         """The built authorities, retiring ones included. A slot still being built is no authority

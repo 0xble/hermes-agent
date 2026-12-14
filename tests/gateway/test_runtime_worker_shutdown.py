@@ -373,3 +373,21 @@ async def test_work_units_survive_a_session_published_while_listing():
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)
+
+
+def test_running_agent_items_survive_a_session_created_while_listing():
+    """The cache cap and turn-boundary count list running turns while sessions are created (#8065)."""
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    sessions = runner._sessions_map()
+
+    class Creating:
+        @property
+        def turn(self):
+            sessions.setdefault('created', SimpleNamespace(turn=SimpleNamespace(agent='new-agent')))
+            return SimpleNamespace(agent='agent')
+
+    sessions['running'] = Creating()
+    assert runner._running_agent_items() == [('running', 'agent')]
+    assert dict(runner._running_agent_items()) == {'running': 'agent', 'created': 'new-agent'}
