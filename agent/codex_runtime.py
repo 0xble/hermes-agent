@@ -170,6 +170,8 @@ def _record_codex_app_server_usage(agent, turn, messages=None) -> dict[str, Any]
             compressor.note_usage_less_response()
         _queue_token_counts(agent, "Codex app-server api-call persistence failed (session=%s): %s",
                             counts=lambda: billing(billing_mode="subscription_included"))
+        from agent.turn_usage import _fold_route_usage
+        _fold_route_usage(agent)
         return {}
     from agent.usage_pricing import CanonicalUsage, estimate_usage_cost
     # ``inputTokens`` is INCLUSIVE of ``cachedInputTokens`` (same contract as the Responses API, see
@@ -214,6 +216,8 @@ def _record_codex_app_server_usage(agent, turn, messages=None) -> dict[str, Any]
     if cost_usd is not None:
         agent.session_estimated_cost_usd += cost_usd
     agent.session_cost_status, agent.session_cost_source = cost_result.status, cost_result.source
+    from agent.turn_usage import _fold_route_usage
+    _fold_route_usage(agent, canonical_usage, cost_usd)
     cost_fields = {"estimated_cost_usd": cost_usd, "cost_status": cost_result.status, "cost_source": cost_result.source}
     # The app-server builds its own requests (cache options included), so Hermes cannot know the
     # window: an explicit unknown keeps an older window from outliving this cache activity.

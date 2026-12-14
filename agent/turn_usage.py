@@ -138,6 +138,20 @@ def record_response_ledger(agent: Any, response: Any) -> None:
     _note_response_usage(agent, canonical)
 
 
+def _fold_route_usage(agent: Any, usage: Any = None, cost_usd: Any = None) -> None:
+    """Per-serving-route usage for agents that opt in with ``_route_usage = {}`` (cache-parity forks, whose
+    parent attributes their spend per model). The session counters stay aggregate for budgets."""
+    routes = getattr(agent, "_route_usage", None)
+    if not isinstance(routes, dict):
+        return
+    row = routes.setdefault((agent.model, agent.provider, agent.base_url), {"api_calls": 0})
+    row["api_calls"] += 1
+    for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens"):
+        row[key] = row.get(key, 0) + int(getattr(usage, key, 0) or 0)
+    if cost_usd is not None:
+        row["estimated_cost_usd"] = (row.get("estimated_cost_usd") or 0.0) + float(cost_usd)
+
+
 def record_response_usage(
     agent: Any, response: Any, *, messages: list[dict[str, Any]], api_call_count: int,
     api_duration: float, compression_attempts: int, max_compression_attempts: int,
@@ -167,6 +181,7 @@ def record_response_usage(
             effort_log_label(getattr(agent, "reasoning_config", None)),
         )
         _note_response_if_needed(agent, None, ledger_already_recorded)
+        _fold_route_usage(agent)
         return ResponseUsageOutcome(compression_attempts=compression_attempts, rearmed=rearmed)
 
     canonical_usage = with_served_service_tier(
@@ -326,6 +341,7 @@ def record_response_usage(
             _cost_delta = (_cost_delta or 0.0) + _moa_cost
     agent.session_cost_status = cost_result.status
     agent.session_cost_source = cost_result.source
+    _fold_route_usage(agent, canonical_usage, _cost_delta)
     # A provider-billed delta is persisted as "actual" only when it is exactly that billed
     # amount; folded MoA advisor estimates make the delta an estimate again.
     _persist_status = cost_result.status

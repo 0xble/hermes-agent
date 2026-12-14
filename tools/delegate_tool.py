@@ -416,6 +416,9 @@ def _build_child_agent(
         "goal": goal, "context": context, "toolsets": list(child_toolsets),
         "quota_admission": pin_payload(quota_admission),
         "endpoint": endpoint_identity(rt["provider"], rt["base_url"]),  # a digest: the URL may carry a key
+        # The model this route resolved, not child.model: construction may already have adopted a cooled
+        # primary's spare, and a continue rebuilds on the primary route, endpoint and credentials.
+        "model": rt["model"],
     }
     # Construction may already have adopted a cooled primary's spare and bound that route's pool;
     # the primary-route pool must not replace it, or the startup lease swaps a primary key into the spare.

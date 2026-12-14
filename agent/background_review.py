@@ -866,11 +866,15 @@ _USAGE_COUNTERS = (
 
 
 def _snapshot_review_usage(review_agent: Any) -> dict[str, Any]:
-    """Snapshot in-memory usage counters from a review fork (pre-close)."""
+    """Snapshot in-memory usage counters from a review fork (pre-close). ``routes`` splits them per serving
+    route: a fork that failed over must not bill its primary's tokens to the spare it ended on."""
+    routes = getattr(review_agent, "_route_usage", None)
     return {
         **{key: getattr(review_agent, key, None) for key in ("model", "provider", "base_url")},
         **{key: int(getattr(review_agent, f"session_{key}", 0) or 0) for key in _USAGE_COUNTERS},
         "estimated_cost_usd": getattr(review_agent, "session_estimated_cost_usd", None),
+        "routes": [{"model": model, "provider": provider, "base_url": base_url, **dict(row)}
+                   for (model, provider, base_url), row in routes.items()] if isinstance(routes, dict) else None,
     }
 
 
@@ -886,15 +890,19 @@ def _record_review_usage_to_parent(
     try:
         session_db = getattr(parent_agent, "_session_db", None)
         session_id = session_id or getattr(parent_agent, "session_id", None)
-        counts = {key: int(usage.get(key) or 0) for key in _USAGE_COUNTERS}
-        if session_db is None or not session_id or not any(counts.values()):
-            return  # no DB, or the fork made no successful API calls (e.g. failed at spawn)
-        session_db.record_auxiliary_usage(
-            session_id, task=task, model=usage.get("model"),
-            billing_provider=usage.get("provider"), billing_base_url=usage.get("base_url"),
-            estimated_cost_usd=usage.get("estimated_cost_usd"),
-            api_call_count=counts.pop("api_calls"), **counts,
-        )
+        if session_db is None or not session_id:
+            return
+        routes = usage.get("routes")
+        for row in routes if isinstance(routes, list) else [usage]:
+            counts = {key: int(row.get(key) or 0) for key in _USAGE_COUNTERS}
+            if not any(counts.values()):
+                continue  # this route made no successful API calls (e.g. the fork failed at spawn)
+            session_db.record_auxiliary_usage(
+                session_id, task=task, model=row.get("model"),
+                billing_provider=row.get("provider"), billing_base_url=row.get("base_url"),
+                estimated_cost_usd=row.get("estimated_cost_usd"),
+                api_call_count=counts.pop("api_calls"), **counts,
+            )
     except Exception as e:
         logger.debug("Background review usage recording failed (non-fatal): %s", e)
 
@@ -1158,6 +1166,7 @@ def build_cache_parity_fork(
         # Construction adopted a cooled primary's spare: cache parity is gone, so replay a digest.
         _routed = True
     review_agent._memory_write_origin = review_agent._memory_write_context = write_origin
+    review_agent._route_usage = {}  # per-route spend, so a failover bills each model only what it served
     # Fork-turn log tag: the fork shares the parent's session_id (and model on the
     # same-model path), so its turn-start/turn-exit log lines are otherwise
     # indistinguishable from live turns (#118693).

@@ -108,6 +108,12 @@ def test_precooled_review_child_keeps_the_spare_credentials_through_its_startup_
             assert child.api_key == "spare-fixture"
             assert child.api_mode == "anthropic_messages"
             assert child._pre_fallback_reasoning_override == parent.reasoning_override
+            # A continue rebuilds on the saved primary route and endpoint, so it must name the primary model too.
+            from tools.delegate_tool_registry import _resume_spec
+            from tools.delegate_tool_resumable import _spec
+            child._delegate_resume["route"] = route
+            assert _resume_spec({"agent": child, "model": child.model})["model"] == cfg["model"]
+            assert _spec(child)["model"] == cfg["model"]
 
 
 def test_routed_background_fork_shares_named_primary_cooldown(tmp_path, monkeypatch):
@@ -173,6 +179,24 @@ def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path,
             result = child.run_conversation(user_message="Check this history", conversation_history=history)
         if failure in ("after_tool", "explicit_budget"):
             assert child.session_input_tokens >= 30000 and child._fallback_activated
+            from agent.background_review import _record_review_usage_to_parent, _snapshot_review_usage
+
+            class Ledger:
+                rows = []
+
+                def record_auxiliary_usage(self, session_id, **row):
+                    self.rows.append(row)
+
+            parent._session_db = Ledger()
+            _record_review_usage_to_parent(parent, _snapshot_review_usage(child))
+            by_model = {row["model"]: row for row in Ledger.rows}
+            # The primary served the tool round; the spare is billed only for requests it actually served.
+            assert by_model[parent.model]["input_tokens"] >= 30000 and by_model[parent.model]["api_call_count"] == 1
+            if failure == "after_tool":
+                assert set(by_model) == {parent.model}
+            else:
+                assert set(by_model) == {parent.model, SPARE["model"]}
+                assert by_model[SPARE["model"]]["input_tokens"] == 0 and by_model[SPARE["model"]]["api_call_count"] == 1
             if failure == "after_tool":
                 assert all(m == parent.model for m, _ in calls)
                 assert not result["completed"]
