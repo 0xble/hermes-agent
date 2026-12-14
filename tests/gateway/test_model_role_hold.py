@@ -770,27 +770,22 @@ async def test_migration_persists_every_conversion_in_one_routing_write():
 
 
 def test_status_card_shows_role_marker():
-    from gateway.slash_commands_status import GatewayStatusCommandsMixin
+    from tests.gateway.test_status_command import _make_runner
 
     entry = SessionEntry(
         session_key="k", session_id="s", created_at=datetime.now(UTC),
         updated_at=datetime.now(UTC), model_role="attended",
     )
-    runner = object.__new__(GatewayStatusCommandsMixin)
-    runner._running_agents = {}
-    runner.adapters = {}
-    runner.session_store = SimpleNamespace(get_model_role=lambda _key: None)
-    runner._queue_depth = lambda *_args, **_kwargs: 0
-    runner._status_session_db_facts = AsyncMock(return_value=(None, {}, 0, {}))
-    runner._cached_agent_for = lambda _key: None
-    runner._rehydrate_session_model_override_async = AsyncMock(return_value=None)
-    runner._session_model_override = lambda _key: {}
+    runner = _make_runner(entry)
+    runner.session_store.get_model_override.return_value = None
+    runner.session_store.get_model_role.return_value = None
+    runner._status_next_turn_route = lambda *_: ("test-model", {})
     runner._resolve_route_context = AsyncMock(return_value=None)
-    runner.async_session_store = SimpleNamespace(get_or_create_session=AsyncMock(return_value=entry))
 
     card = asyncio.run(runner._handle_status_command(_event("/status")))
 
     assert "(attended)" in card
+    runner.session_store.get_model_role.assert_not_called()
 
 
 def test_held_wakeup_posts_no_switch_card(monkeypatch):
