@@ -379,59 +379,58 @@ def resolve_attended_model(
 
 
 def _configured_primary_entry(config: Mapping[str, Any]) -> dict[str, Any] | None:
-    """The configured primary written as a ``fallback_providers`` entry, or None when it can't be.
+    """The configured primary as a hand-written ``fallback_providers`` entry, or None.
 
-    The entry is what a user would hand-write for that route, so it resolves through the ordinary
-    fallback path and never binds an endpoint to a credential the route does not own:
-
-    - A named provider (``providers:``/``custom_providers:``) is ``{provider, model}`` only. Its own
-      definition supplies endpoint, key, headers and transport; a ``model.base_url`` is never
-      promoted over it. A ``custom:<name>`` with no definition in the snapshot is no primary.
-    - Otherwise the route keeps the ``model:`` block's endpoint, ``api_mode`` and credential, or an
-      alias's own endpoint and key when the alias retargets. An endpoint with no key of its own is
-      left out, since the fallback path would fill the key from the provider's credential.
-    - An unset or ``auto`` provider is left out: the runtime picks it from the environment, which a
-      fallback entry cannot reproduce without guessing the credential.
+    Only a named provider (``providers:``/``custom_providers:``) that the fallback path binds through
+    its own definition becomes ``{provider, model}``: that definition alone supplies endpoint, key,
+    headers and transport, exactly as for a hand-written entry. Every other primary adds no entry,
+    so the configured chain stays as it is rather than gaining a route the fallback path would bind
+    differently: a direct route whose endpoint, key or ``api_mode`` lives in the ``model:`` block, an
+    alias that brings its own endpoint or key, a name a built-in branch claims (``custom:openrouter``),
+    an undefined or disabled name, and an unset or ``auto`` provider.
     """
-    from hermes_cli.model_alias_runtime import CREDENTIAL_KEYS, alias_retargets, resolve_default_route, resolve_model_alias
+    from hermes_cli.model_alias_runtime import ROUTE_BINDING_KEYS, resolve_default_route, resolve_model_alias
     from hermes_cli.runtime_provider_custom import _get_named_custom_provider
 
     try:
         route = resolve_default_route(dict(config))
+        alias = resolve_model_alias(route.name, dict(config)) if route.name else None
     except (ValueError, TypeError):
         logger.warning("attended fallback: configured default route unavailable; keeping fallback chain")
         return None
     model, provider = str(route.model or "").strip(), str(route.provider or "").strip()
-    if not model or provider.lower() in ("", "auto"):
+    raw_model = config.get("model")
+    model_cfg: Mapping[str, Any] = raw_model if isinstance(raw_model, Mapping) else {}
+    if (not model or not _binds_named_definition(provider) or (alias and (alias.base_url or alias.api_key))
+            or any(model_cfg.get(key) for key in ROUTE_BINDING_KEYS)):
         return None
-    model_cfg = config.get("model") if isinstance(config.get("model"), Mapping) else {}
-    alias = resolve_model_alias(route.name, dict(config)) if route.name else None
-    retargets = bool(alias and alias_retargets(alias, model_cfg.get("provider")))
-    entry: dict[str, Any] = {"model": model, "provider": provider}
-    if _get_named_custom_provider(provider, config=dict(config), resolve_credentials=False) is not None:
-        if not (retargets and route.base_url):
-            return entry
-        # An alias with its own endpoint owns its destination and key as a bundle.
-        entry["provider"] = "custom"
-    elif provider.lower().startswith("custom:"):
+    definition = _get_named_custom_provider(provider, config=dict(config), resolve_credentials=False)
+    if definition is None or not _swap_reproduces(definition):
         return None
-    if route.base_url:
-        entry["base_url"] = route.base_url
-    if route.api_key:
-        entry["api_key"] = route.api_key
-    if not retargets:
-        if isinstance(mode := model_cfg.get("api_mode"), str) and mode.strip():
-            entry["api_mode"] = mode.strip()
-        if "api_key" not in entry:
-            for key in CREDENTIAL_KEYS:
-                if isinstance(value := model_cfg.get(key), str) and value.strip():
-                    entry["api_key" if key == "api" else key] = value.strip()
-                    break
-    if entry.get("base_url") and not any(entry.get(key) for key in ("api_key", "key_env", "api_key_env")):
-        # A fallback entry resolves a missing key from its provider's own credential, which this
-        # endpoint may not own. Without a key the route carries, there is no safe primary entry.
-        return None
-    return entry
+    return {"model": model, "provider": provider}
+
+
+def _binds_named_definition(provider: str) -> bool:
+    """Whether the fallback client resolver binds ``provider`` through its ``providers:`` /
+    ``custom_providers:`` definition alone. A name rewritten by an alias, claimed by a dedicated
+    built-in branch (``custom:openrouter``), a local-server alias or the ``moa``/``main`` virtual
+    providers can bind another endpoint or credential than that definition names."""
+    from agent.auxiliary_client import _EXPLICIT_PROVIDER_BRANCHES, _LOCAL_SERVER_ALIASES, _normalize_aux_provider
+    original = (provider or "").strip().lower()
+    name = original.removeprefix("custom:").strip()
+    return bool(name) and _normalize_aux_provider(original) == name and name not in (
+        *_EXPLICIT_PROVIDER_BRANCHES, *_LOCAL_SERVER_ALIASES, "moa", "main", "azure-foundry")
+
+
+def _swap_reproduces(definition: Mapping[str, Any]) -> bool:
+    """Whether the fallback swap installs everything this named definition needs. The swap keeps
+    only the cleaned URL, credential and headers, so URL query parameters are lost, and a
+    ``codex_responses`` client exposes neither a command credential nor custom headers."""
+    from urllib.parse import urlsplit
+    if urlsplit(str(definition.get("base_url") or "")).query:
+        return False
+    mode = str(definition.get("api_mode") or "").strip()
+    return not (mode == "codex_responses" and (definition.get("key_cmd") or definition.get("extra_headers")))
 
 
 def attended_fallback_chain(
@@ -447,8 +446,9 @@ def attended_fallback_chain(
         return chain
     from hermes_cli.fallback_config import _entry_identity
 
-    def route(entry: Mapping[str, Any]) -> tuple[str, str]:
-        return _entry_identity(dict(entry))[:2]
+    def route(entry: Mapping[str, Any]) -> tuple[str, str, str]:
+        # Full identity: an entry with its own explicit endpoint is a different route.
+        return _entry_identity(dict(entry))
 
     primary = _configured_primary_entry(config or {})
     if primary is None:

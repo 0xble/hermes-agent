@@ -730,9 +730,15 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                     mark_route(ctx.session_key, decision.reason == "attended")
 
             if getattr(agent, "_fallback_activated", False) or getattr(agent, "_provider_fallback_active", False):
+                # Desired, not applied: the live primary is still the old route. The first boundary
+                # back on the primary must reconcile it instead of trusting the equal key.
+                agent._gateway_attended_decision_deferred = desired_key != previous_key or bool(
+                    getattr(agent, "_gateway_attended_decision_deferred", False))
                 agent._gateway_attended_decision_key = desired_key
                 return
-            if desired_key == previous_key:
+            deferred = bool(getattr(agent, "_gateway_attended_decision_deferred", False))
+            agent._gateway_attended_decision_deferred = False
+            if desired_key == previous_key and not deferred:
                 self._apply_attended_fallback_chain(agent, decision, boundary_config)
                 _persist_committed_route_marker()
                 return
@@ -790,8 +796,12 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                 )
             current_route = (
                 getattr(agent, "model", ""), getattr(agent, "provider", ""), getattr(agent, "api_mode", ""),
+                str(getattr(agent, "base_url", "") or "").rstrip("/"),
             )
-            destination_route = (model, runtime.get("provider", ""), runtime.get("api_mode", ""))
+            # The endpoint is part of the destination: two named proxies both resolve to provider
+            # ``custom`` and can serve the same model in the same mode.
+            destination_route = (model, runtime.get("provider", ""), runtime.get("api_mode", ""),
+                                 str(runtime.get("base_url", "") or current_route[3]).rstrip("/"))
             unavailable_emitted = False
             if decision.reason == "attended" and destination_route == current_route:
                 consume_notice = getattr(runner, "_consume_pre_agent_fallback_notice", None)
