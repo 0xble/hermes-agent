@@ -120,16 +120,42 @@ _SUPERSEDED_WAKE = "Resume goal after superseded shutdown wake"
 _SLOT_WAKE = "Resume goal after shutdown slot flush"
 
 
-def _pending_successor(conn, state, same):
-    """An admitted continuation may still be queued when recovery precedes drain startup."""
+# Only live callbacks count. A historical terminal admission, including one from a
+# previous gateway process, cannot promise to settle a recovered wake.
+_SETTLING_WAKES = {}
+
+
+def track_goal_settlement(callback, event):
+    import weakref
+    from hermes_constants import hermes_home_key
+
+    metadata = getattr(event, "metadata", None) or {}
+    if metadata.get("goal_continuation") is not True:
+        return None
+    token = object()
+    _SETTLING_WAKES[token] = (hermes_home_key(), dict(metadata))
+    # A requeued shutdown claim discards its terminal-only callback without invoking it.
+    return weakref.finalize(callback, _SETTLING_WAKES.pop, token, None)
+
+
+def _successor_metadata(conn):
     import json
+    from hermes_constants import hermes_home_key
 
     for (encoded,) in conn.execute(
             "SELECT payload_json FROM session_admissions WHERE status IN ('queued','started') "
             "AND principal_id LIKE 'automation:%'"):
         payload = json.loads(encoded)
         descriptor = payload.get('local_automation_v1') or payload.get('native_text_v1') or {}
-        metadata = (descriptor.get('synthetic') or {}).get('metadata') or {}
+        yield (descriptor.get('synthetic') or {}).get('metadata') or {}
+    home = hermes_home_key()
+    for owner, metadata in _SETTLING_WAKES.copy().values():
+        if owner == home:
+            yield metadata
+
+
+def _pending_successor(conn, state, same):
+    for metadata in _successor_metadata(conn):
         if (metadata.get('goal_continuation') is True
                 and metadata.get('goal_continuation_instance') == state.created_at
                 and same(metadata.get('goal_continuation_session_id'))

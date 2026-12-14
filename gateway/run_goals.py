@@ -28,7 +28,8 @@ from gateway.platforms.event import (
 )
 from hermes_cli.goal_notices import HIDDEN, notice_level
 from gateway.run_background_admission import BACKGROUND_RESERVATION_ATTR
-from gateway.run_goal_wait import late_retry_spent, pause_failed_goal, settlement_event
+from gateway.run_goal_wait import pause_failed_goal, settlement_event
+from gateway.shutdown_goal_wakes import track_goal_settlement
 from gateway.run_loop_wake import GatewayLoopWakeMixin
 
 if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
@@ -974,7 +975,10 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             finally:
                 _post_turn_delivered.reset(delivered_token)
                 execution_result.reset(token)
+                if release_wake is not None:
+                    release_wake()
 
+        release_wake = track_goal_settlement(finish, settlement_event(event))
         adapter = self._delivery_adapter_for(source)
         from gateway.platforms.base import post_delivery_owner
         owner = post_delivery_owner.get()
@@ -1201,10 +1205,6 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         if not successful:
             final_text = ""
         preempted = _human_preempted(agent_result)
-        if not successful and not preempted and event is not None and is_goal_continuation_event(event):
-            metadata = getattr(event, "metadata", None) or {}
-            if not metadata.get("gateway_internal_retry_count") and await asyncio.to_thread(late_retry_spent, metadata):
-                event.metadata["gateway_internal_retry_count"] = 1
         retry_scheduled = False
         if not successful and not preempted:
             try:

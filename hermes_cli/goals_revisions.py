@@ -394,15 +394,18 @@ class GoalRevisionsMixin:
                 return None
             if turn_started_at is not None and max(state.last_turn_at, state.last_wake_control_at) > turn_started_at:
                 return None  # a newer turn was already judged; nothing is stranded
+            # A reconnect can transfer a spent budget right up to this writer transaction.
+            spent = bool(turn_started_at and state.spent_retry_wake_at == turn_started_at)
             if unstarted_retry_count is not None:
-                _transfer_wake(state, unstarted_retry_count, 'Shutdown before continuation started')
+                _transfer_wake(state, max(unstarted_retry_count, int(spent)), 'Shutdown before continuation started')
                 return 'rearmed'
             failures = state.consecutive_continuation_failures + 1
-            if failures >= max_empty:
+            if spent or failures >= max_empty:
                 state.consecutive_continuation_failures = failures
                 state.clear_wait()
                 state.status = "paused"
-                state.paused_reason = f"continuation turn produced no response {failures} times in a row"
+                state.paused_reason = ("synthetic turn retry exhausted" if spent else
+                                       f"continuation turn produced no response {failures} times in a row")
                 state.paused_by = "system"
                 state.consecutive_no_progress = 0
                 state.backoff_level = 0

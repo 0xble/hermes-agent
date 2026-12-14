@@ -508,6 +508,30 @@ async def test_recovered_failure_has_one_durable_retry_owner(parked, monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("budget", [0, 1])
+async def test_adapter_shutdown_before_first_call_keeps_budget(parked, budget):
+    import time
+    from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART
+    from gateway.session_results import execution_result
+
+    runner, _, _, source, sid, key, manager, rows, _ = parked
+    manager.stop_waiting()
+    event = runner._synthetic_prompt_event(source, manager.next_continuation_prompt(), reply_expected=False,
+        goal_continuation=True, goal_session_id=sid, goal_state=manager.state)
+    event.metadata["gateway_internal_retry_count"] = budget
+    result = {"interrupted": True, "api_calls": 0, "interrupt_message": _INTERRUPT_REASON_GATEWAY_RESTART,
+              "interrupt_source": "gateway_shutdown"}
+    entry = runner.session_store.lookup_by_session_key(key)
+    assert execution_result.get() is None
+    delivered = await runner._hmwa_deliver_turn_response(event, source, entry, key, 1, result, [], "", "", False)
+    event._agent_turn_succeeded = False
+    await runner._run_post_turn_hooks(agent_result=delivered, source=source, is_internal=True, event=event)
+    state = goals.load_goal(sid)
+    assert state is not None and state.status == "active" and 0 < state.waiting_until <= time.time()
+    assert not state.consecutive_continuation_failures and state.waiting_retry_count == budget and not rows()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("preempted", [False, True])
 async def test_flushed_retry_keeps_its_spent_retry_budget(parked, monkeypatch, preempted):
     from gateway.run_pending_recovery import recover_pending_shutdown_flush
@@ -1011,8 +1035,8 @@ async def test_older_spool_does_not_duplicate_queued_successor(parked):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("late", [False, True])
-async def test_separate_retry_spool_preserves_budget_after_older_handoff(parked, late):
+@pytest.mark.parametrize("late", [False, True, "terminal", "rearming"])
+async def test_separate_retry_spool_preserves_budget_after_older_handoff(parked, late, monkeypatch):
     import time
     from gateway.run_pending_recovery import recover_pending_shutdown_flush
     from gateway.shutdown_flush import flush_pending_to_file, flush_overflow_to_file
@@ -1032,6 +1056,50 @@ async def test_separate_retry_spool_preserves_budget_after_older_handoff(parked,
     assert flush_pending_to_file({key: older}) == 1
     recover_pending_shutdown_flush(runner, candidates=[])
     assert goals.load_goal(sid).waiting_since
+    if late in ("terminal", "rearming"):
+        from gateway.session_results import execution_result
+        from tests.waiting import async_wait_until
+
+        entered, release, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        hooks = runner._run_post_turn_hooks
+        rearm = runner._rearm_failed_goal_continuation
+
+        async def fail(event, *args, **kwargs):
+            captured = execution_result.get()
+            assert captured is not None
+            captured["result"] = {"failed": True, "final_response": ""}
+            event._agent_turn_succeeded = False
+
+        async def hold(**kwargs):
+            entered.set()
+            await release.wait()
+            return await rearm(**kwargs)
+
+        async def observe(**kwargs):
+            if late == "terminal":
+                entered.set()
+                await release.wait()
+            await hooks(**kwargs)
+            done.set()
+
+        if late == "rearming":
+            monkeypatch.setattr(runner, "_rearm_failed_goal_continuation", hold)
+        monkeypatch.setattr(runner, "_run_post_turn_hooks", observe)
+        monkeypatch.setattr(runner, "_handle_message_with_agent", fail)
+        monkeypatch.setattr(_authority, "_schedule", type(_authority)._schedule.__get__(_authority))
+        await runner._goal_wakeup_fire_one(sid)
+        try:
+            await asyncio.wait_for(entered.wait(), 10)
+            await async_wait_until(lambda: _rows()[0]["status"] == "terminal", timeout=10, what="terminal wake")
+            assert flush_overflow_to_file({key: [retry]}) == 1
+            recover_pending_shutdown_flush(runner, candidates=[])
+        finally:
+            release.set()
+        await asyncio.wait_for(done.wait(), 10)
+        state = goals.load_goal(sid)
+        assert state is not None and state.status == "paused" and state.paused_reason == "synthetic turn retry exhausted"
+        assert not state.waiting_since and len(_rows()) == 1 and not _adapter._pending_messages
+        return
     if late:
         from gateway import session_route_wake
         admit = session_route_wake.admit_route_wake_receipt

@@ -879,7 +879,8 @@ class GatewayTurnPersistenceMixin:
             from gateway.run_goal_wait import settlement_event
             if is_goal_continuation_event(settlement_event(event)):
                 event._goal_turn_outcome = {key: agent_result[key] for key in (
-                    "failed", "completed", "interrupted", "interrupt_source", "failure_retryable", "failure_reason",
+                    "failed", "completed", "interrupted", "interrupt_source", "interrupt_message", "api_calls",
+                    "failure_retryable", "failure_reason",
                 ) if key in agent_result}
             event._agent_final_response = model_final_response(agent_result)
         if diagnostic_wake_muted(event):

@@ -31,19 +31,6 @@ def settlement_event(event):
     return terminal
 
 
-def late_retry_spent(metadata):
-    from hermes_cli.goals import load_goal
-    from hermes_cli.session_controls import compression_successor
-
-    sid = metadata.get("goal_continuation_session_id")
-    stamp = metadata.get("goal_continuation_created_at")
-    if not sid or not stamp:
-        return False
-    state = load_goal(compression_successor(sid) or sid)
-    return (state is not None and state.created_at == metadata.get("goal_continuation_instance")
-            and state.spent_retry_wake_at == stamp)
-
-
 def pause_failed_goal(session_id, metadata, reason):
     from hermes_cli.goals import GoalManager, _get_session_db
     from hermes_cli.session_controls import _wake_session_matches, compression_successor
