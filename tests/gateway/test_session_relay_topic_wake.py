@@ -597,7 +597,8 @@ async def test_ended_topic_wakes_once_without_inheriting_permissions(topic_gatew
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["origin", "keyed", "scheduled", "pinned", "ordinary"])
-async def test_end_after_route_check_before_note_write(topic_gateway, monkeypatch, path):
+@pytest.mark.parametrize("transition", ["end", "reset"])
+async def test_end_after_route_check_before_note_write(topic_gateway, monkeypatch, path, transition):
     runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
     old = await runner.async_session_store.get_or_create_session(source)
     key, db = old.session_key, authority.db
@@ -608,7 +609,10 @@ async def test_end_after_route_check_before_note_write(topic_gateway, monkeypatc
 
     async def end_before_write(*args, **kwargs):
         monkeypatch.setattr(authority, "admit_automation", admit)
-        db.end_session(old.session_id, "session_reset")
+        if transition == "reset":
+            await runner.async_session_store.reset_session(key)
+        else:
+            db.end_session(old.session_id, "session_reset")
         return await admit(*args, **kwargs)
 
     monkeypatch.setattr(authority, "admit_automation", end_before_write)

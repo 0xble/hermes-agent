@@ -134,6 +134,10 @@ def live_session(session_id):
     return guard
 
 
+# A reset can win before ownership validation or after it, at the write guard.
+STALE_TARGET = frozenset({'automation_target_rebound', 'session_ended'})
+
+
 class TopicEnded(Exception):
     """The topic's session ended before the note was written; the topic's dispatch reopens it."""
 
@@ -425,7 +429,7 @@ async def _admit(runner, authority, adapter, source, key, entry, content, plugin
     try:
         receipt = await authority.admit_automation(adapter, event, identity, relay_topic=True, authorize_write=guard)
     except (RuntimeStoreError, AdmissionStorageBusy, sqlite3.OperationalError) as exc:
-        if getattr(exc, 'field', None) == 'session_ended':
+        if getattr(exc, 'field', None) in STALE_TARGET:
             raise TopicEnded(key) from exc
         if getattr(exc, 'field', None) == 'human_first':
             return await _keyed_lane(runner, key, content, plugin_home, entry)

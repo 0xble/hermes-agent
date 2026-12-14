@@ -478,7 +478,8 @@ class GatewayPluginInjectionMixin:
                         return await authority.admit_automation(
                             adapter, event, identity, authorize_write=twin, relay_topic=False)
                     except RuntimeStoreError as exc:
-                        if attempt or exc.reason != "admission_conflict" or exc.field in {"request_id", "session_ended"}:
+                        if (attempt or exc.reason != "admission_conflict" or exc.field == "request_id"
+                                or exc.field in session_relay_topic.STALE_TARGET):
                             raise
             return await authority.admit_automation(
                 adapter, event, identity, authorize_write=authorize or twin, relay_topic=lane)
@@ -585,7 +586,7 @@ class GatewayPluginInjectionMixin:
         except RuntimeStoreError as exc:
             # This error is raised before INSERT; other failures may follow a
             # shielded commit and must remain ambiguous rather than replayable.
-            if exc.field == "session_ended":
+            if route is not None and route.guard is not None and exc.field in session_relay_topic.STALE_TARGET:
                 # The topic's session ended after its route was read: the caller decides whether the
                 # note follows the topic (see session_relay_topic.recover_keyed).
                 raise session_relay_topic.TopicEnded(session_key) from exc
@@ -634,6 +635,10 @@ class GatewayPluginInjectionMixin:
             # replacement conversation.
             current_entry = await self.async_session_store.lookup_by_session_key(session_key)
             if current_entry is None or current_entry.origin is None or current_entry.session_id != expected_session_id:
+                if topic_locked:
+                    # The outer topic dispatch supplied a snapshot, not a caller pin.
+                    from gateway.session_relay_topic import TopicEnded
+                    raise TopicEnded(session_key)
                 from hermes_cli.plugin_injection import active_delivery
                 if delivery := active_delivery():
                     delivery.finish(False, "session_mismatch")

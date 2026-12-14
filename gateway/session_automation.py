@@ -438,8 +438,10 @@ def _owner(runner, event, authority):
     expected = event.metadata.get('gateway_session_id')
     # A completed child may follow compression, and a process a subagent started its parent
     # conversation, but never /new or an unrelated resume.
-    if not expected or not _owned_by(authority.db, expected, entry.session_id):
+    if not expected:
         raise RuntimeStoreError('admission_conflict')
+    if not _owned_by(authority.db, expected, entry.session_id):
+        raise RuntimeStoreError('admission_conflict', field='automation_target_rebound')
     return entry
 
 
