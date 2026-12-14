@@ -1511,3 +1511,21 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
   older release replay instead of being refused.
 - Contract tests: `tests/gateway/test_owner_screened_background_failures.py`,
   `tests/gateway/test_headless_completion_io.py::test_completion_spooled_with_a_legacy_forced_blocker_replays_without_it`.
+
+## Turn Lease Release After Count Failure
+
+- Fork patch identity: `turn-lease-release-after-count-failure`.
+- The turn finalizer's slot release publishes the in-flight work count. Counting walked
+  `authority.sessions` live, and a route published during that walk raised `dictionary changed size
+  during iteration` out of `_release_running_agent_state`. `_release_turn_lease` never ran, so the
+  finished generation held its session lease until restart and every later message waited it out.
+- `uncounted_runtime_work` snapshots the session and managed-worker maps before counting.
+  `_persist_active_agents` logs a counting failure instead of raising out of a slot release, and the
+  next boundary republishes the count. The finalizer releases the generation-scoped lease in a
+  `finally` around the state release, and the one-turn override restore sits inside the protected
+  region. The release stays token-scoped, so a successor's lease is never freed, and the original
+  error still propagates.
+- Guards: `tests/gateway/test_turn_lease.py` (count failure, raising cleanup, successor safety) and
+  `tests/gateway/test_runtime_worker_shutdown.py` (route published mid-count).
+- Upstream `main` and `v1.0.4` still release sequentially and walk the live map. Offer upstream, and
+  retire when a released upstream passes these guards without this patch.

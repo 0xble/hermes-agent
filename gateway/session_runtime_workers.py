@@ -22,13 +22,15 @@ def uncounted_runtime_work(runner):
     """Count claims absent from the ordinary agent map, including pre-bootstrap managed turns."""
     running = getattr(runner, '_running_agents', {})
     authorities = all_authorities(runner)
+    # Snapshot each map before walking it: routes are published and workers registered while a turn
+    # boundary counts, and a live walk raised out of the release that frees the session (#8065).
     managed = sum(_held(worker) for authority in authorities
-                  for worker in getattr(authority, '_managed_workers', {}).values())
+                  for worker in list(getattr(authority, '_managed_workers', {}).values()))
     # Stream execution stamps clear before outbound delivery. The existing FIFO
     # drain task still owns that send, so count it through its final await.
     return (managed + sum(live.task is not None and not live.task.done()
                 and live.route not in running and sid not in getattr(authority, '_managed_workers', {})
-                for authority in authorities for sid, live in authority.sessions.items())
+                for authority in authorities for sid, live in list(authority.sessions.items()))
             + sum(len(mutation_tasks(authority)) + len(side_agents(authority)) for authority in authorities))
 
 

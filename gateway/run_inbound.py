@@ -2407,9 +2407,9 @@ class GatewayInboundMixin(
             with suppress(Exception):
                 self._session_state(_quick_key).conversation.attended_new_session = False
                 self._session_state(getattr(event, "_hermes_attended_session_key", _quick_key)).conversation.attended_new_session = False
-            # One-shot restore runs on every exit; the generation guard ignores displaced turns.
-            self._restore_pending_one_turn_model_override(_quick_key, _run_generation)
             try:
+                # One-shot restore runs on every exit; the generation guard ignores displaced turns.
+                self._restore_pending_one_turn_model_override(_quick_key, _run_generation)
                 if getattr(event, "_gateway_lease_wait_spool", None) is not None:
                     from gateway.run_turn_lease_wait import retire_lease_wait
                     with suppress(Exception):
@@ -2419,8 +2419,11 @@ class GatewayInboundMixin(
             finally:
                 # Cancellation during spool retirement must still release this generation, without
                 # clearing the running state or transcript token of a successor admitted after /stop.
-                self._release_running_agent_state(_quick_key, run_generation=_run_generation)
-                self._release_turn_lease(_quick_key, _run_generation)
+                # A raise from either cleanup still propagates, after this generation's lease is freed.
+                try:
+                    self._release_running_agent_state(_quick_key, run_generation=_run_generation)
+                finally:
+                    self._release_turn_lease(_quick_key, _run_generation)
             # Release before the cancellable marker clear (upstream #130341). The token guards
             # against clearing a successor, and adapter-owned markers stay until delivery is durable.
             if not getattr(event, "_turn_marker_handoff", False):
