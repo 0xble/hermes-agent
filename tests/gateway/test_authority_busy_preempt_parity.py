@@ -712,7 +712,8 @@ async def test_voice_redirects_machine_with_transcript_not_caption_alone(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode, race', [('queue', 'human'), ('steer', 'human'), ('queue', 'drain'),
-                                        ('queue', 'older'), ('queue', 'full'), ('queue', 'stop')])
+                                        ('queue', 'older'), ('queue', 'full'), ('queue', 'stop'),
+                                        ('queue', 'fenced'), ('steer', 'fenced')])
 async def test_adapter_voice_rechecks_queue_policy_after_stt(tmp_path, monkeypatch, mode, race):
     runner, authority, source, _, sent, turn = await _setup(tmp_path, monkeypatch, mode)
     agent = _RedirectableAgent()
@@ -734,19 +735,29 @@ async def test_adapter_voice_rechecks_queue_policy_after_stt(tmp_path, monkeypat
             runner._draining = True
         if race == 'stop':
             agent._interrupt_requested = True
+        if race == 'fenced':
+            authority.fence_route(key)
         return ('caption', []) if race == 'full' else ('speech', ['speech'])
 
     monkeypatch.setattr(runner, '_transcribe_and_echo_pending_voice', transcribe)
     monkeypatch.setattr(runner, '_prefetch_queued_voice_transcript', lambda *_: None)
     try:
-        assert await runner._handle_active_session_busy_message(event, key)
+        if race == 'fenced' and mode == 'steer':
+            assert await runner._hm_busy_preempt(event, source, key)
+        else:
+            assert await runner._handle_active_session_busy_message(event, key)
         assert not agent.redirects and not agent.interrupts
+        if race == 'fenced':
+            assert not agent.steers and not sent and key not in adapter._pending_messages
+            return
         if mode == 'steer':
             assert len(agent.steers) == 1 and key not in adapter._pending_messages
             return
         assert not agent.steers
         if race == 'full':
-            assert not sent and not event._gateway_accepted and adapter._pending_messages[key] is older
+            from gateway.session_ingress import QUEUE_FULL_REPLY
+            assert sent == [QUEUE_FULL_REPLY] and not event._gateway_accepted
+            assert adapter._pending_messages[key] is older
         elif race == 'older':
             assert adapter._pending_messages[key] is older and runner._overflow_queue(key) == [event]
         else:
@@ -754,6 +765,53 @@ async def test_adapter_voice_rechecks_queue_policy_after_stt(tmp_path, monkeypat
             if race == 'drain':
                 assert event._drain_deferred and not sent
     finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('later', ['text', 'voice', 'stop'])
+async def test_promoted_voice_waits_in_arrival_order_but_not_across_stop(tmp_path, monkeypatch, later):
+    runner, authority, source, _, sent, turn = await _setup(tmp_path, monkeypatch, 'queue')
+    agent = _RedirectableAgent()
+    _goal_turn(runner, source, turn, agent)
+    key = runner._session_key_for_source(source)
+    adapter = runner._delivery_adapter_for(source)
+    first = MessageEvent(text='first', message_type=MessageType.VOICE, source=source,
+                         media_urls=['first.ogg'], media_types=['audio/ogg'], reply_expected=True)
+    second = MessageEvent(text='later', source=source, reply_expected=True)
+    if later == 'voice':
+        second.message_type = MessageType.VOICE
+        second.media_urls, second.media_types = ['later.ogg'], ['audio/ogg']
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def transcribe(event, *args, **kwargs):
+        if event is first:
+            started.set()
+            await release.wait()
+            return ('first', [])
+        return ('later speech', ['speech'])
+
+    monkeypatch.setattr(runner, '_transcribe_and_echo_pending_voice', transcribe)
+    monkeypatch.setattr(runner, '_prefetch_queued_voice_transcript', lambda *_: None)
+    pending = asyncio.create_task(runner._handle_active_session_busy_message(first, key))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        if later == 'stop':
+            await runner._busy_stop_command(MessageEvent(text='/stop', source=source), key, source)
+        else:
+            following = asyncio.create_task(runner._handle_active_session_busy_message(second, key))
+            await asyncio.sleep(0)  # let the second admission enter before transcription returns
+        release.set()
+        assert await pending
+        if later == 'stop':
+            assert key not in adapter._pending_messages and not sent
+        else:
+            assert await following
+            assert adapter._pending_messages[key] is first and runner._overflow_queue(key) == [second]
+        assert not agent.redirects and not agent.steers
+    finally:
+        release.set()
+        await pending
         authority.db.close()
 
 

@@ -10,6 +10,7 @@ import threading
 
 import pytest
 
+from agent.agent_runtime_helpers import apply_pending_steer_to_tool_results
 from agent.interrupt_control import InterruptControlMixin
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.base import _reply_anchor_for_event
@@ -56,6 +57,10 @@ async def test_live_status_after_redirect_reaches_turn_start_surface():
 
     redirect = MessageEvent(text="actually check the logs", source=source, message_id="222.2")
     assert runner._redirect_active_turn(agent, redirect.text, "key", redirect)
+    assert ctx.event_message_id == "171.1"  # buffered, not delivered
+    messages = [{"role": "tool", "content": "done", "tool_call_id": "t1"}]
+    apply_pending_steer_to_tool_results(agent, messages, 1)
+    assert redirect.text in messages[-1]["content"]
     assert ctx.event_message_id == "222.2"  # the answer now quotes the redirecting message
 
     TurnRunner(runner, ctx)._progress_live_status("tool.started", "terminal", {"command": "tail log"})

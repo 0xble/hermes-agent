@@ -26,7 +26,11 @@ classification.
   person has taken over or older input is waiting. Explicit steering remains
   available on a human turn. Partial transcription keeps the media and caption
   together for admission, with audio markers pointing at the durable copy.
-  Photos and documents still queue.
+  Photos and documents still queue. While delegation is active, steer the parent
+  and its live children instead of buffering the correction on the parent alone.
+  Serialize competing steers before transcription. Stop and reset cancel pending
+  input, but a normal turn change keeps it queued. A redirect buffered during
+  tools moves the reply anchor only when the same turn incorporates it.
 - The running turn answers incorporated typed input. Its reply expectation moves
   only when a steer is inserted into model history. Input buffered after the last
   boundary becomes a human successor without changing the predecessor's silence

@@ -1236,6 +1236,8 @@ class GatewayInboundMixin(
         # A person's text redirects a live machine turn: steer alone waits for its next tool result.
         outcome = await self._resolve_busy_steer_or_redirect(
             event, _quick_key, mode, running_agent, preempt=mode == "steer" and human_preempts)
+        if outcome is None:  # /stop or /new fenced this voice before admission
+            return True
         note_busy_outcome(event, outcome)
         if (human_preempts and mode == "steer" and preemptible_input
                 and not (outcome.steered or outcome.redirected)):
@@ -2958,6 +2960,25 @@ class GatewayInboundMixin(
         if enriched_parts:
             user_text = self._prepend_media_prefix("\n\n".join(enriched_parts), user_text)
         return user_text, successful_transcripts
+
+    async def _prepare_busy_steer_text(self, event: MessageEvent) -> str:
+        """Steer bypasses inbound STT. Keep incomplete voice messages in the FIFO."""
+        text = (event.text or "").strip()
+        paths = self._pending_event_audio_paths(event)
+        if not paths:
+            return text
+        if not _is_human_event(event) or len(paths) != len(event.media_urls):
+            return ""
+        enriched_text, successful_transcripts = await self._transcribe_and_echo_pending_voice(
+            event, self._delivery_adapter_for(event.source), event.source, text, log_context="Busy-steer"
+        )
+        if not successful_transcripts:
+            return ""
+        # Telegram can attach the same recording directly and through a reply.
+        count = len(successful_transcripts)
+        if count != len(paths) and count != len(await asyncio.to_thread(_dedupe_audio_paths, paths)):
+            return ""
+        return (enriched_text or "").strip() if paths == event.media_urls else ""
 
     def _pending_event_audio_paths(self, event) -> list[str]:
         """Return STT-eligible paths from a pending voice message."""

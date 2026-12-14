@@ -8,7 +8,7 @@ import pytest
 from agent.interrupt_control import InterruptControlMixin
 from agent.agent_runtime_helpers import apply_pending_steer_to_tool_results
 from gateway.config import GatewayConfig, Platform
-from gateway.platforms.event import MessageEvent
+from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
 from gateway.turn_context import TurnContext
@@ -43,6 +43,41 @@ def _running():
     runner._refresh_agent_cache_message_count = AsyncMock()
     runner._run_agent = AsyncMock(return_value={"final_response": "Acknowledged.", "messages": []})
     return runner, agent, opener, ctx, source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["child", "deliver", "leftover", "successor", "generation"])
+async def test_voice_during_tools_tracks_actual_incorporation(finish):
+    runner, agent, opener, ctx, source = _running()
+    agent._executing_tools = True
+    if finish == "child":
+        child = Receiver()
+        agent._active_children.append(child)
+    event = MessageEvent(text="caption", message_type=MessageType.VOICE, source=source, message_id="v1",
+                         media_urls=["note.ogg"], media_types=["audio/ogg"], reply_expected=True)
+    runner._transcribe_and_echo_pending_voice = AsyncMock(return_value=("caption plus speech", ["speech"]))
+    outcome = await runner._resolve_busy_steer_or_redirect(event, "key", "steer", agent, preempt=True)
+    if finish == "child":
+        assert "caption plus speech" in _incorporate(child)
+        assert child._drain_leftover_steer() is None
+    assert outcome.steered or outcome.redirected
+    assert opener.ledger_message_id is None and ctx.inbound_message_id is None
+    if finish == "leftover":
+        assert "caption plus speech" in agent._drain_leftover_steer()
+        assert agent._drain_leftover_steer() is None and opener.reply_expected is False
+        return
+    if finish == "successor":
+        runner._session_state("key").turn.event = MessageEvent(text="next", source=source, reply_expected=False)
+    if finish == "generation":
+        runner._begin_session_run_generation("key")
+    assert "caption plus speech" in _incorporate(agent)
+    assert agent._drain_leftover_steer() is None
+    if finish in ("generation", "successor"):
+        assert runner._session_state("key").turn.event.reply_expected is False
+        assert ctx.inbound_message_id is None and ctx.reply_expected is False
+    elif finish == "deliver":
+        assert opener.ledger_message_id == ctx.inbound_message_id == "v1"
+        assert ctx.reply_expected is True
 
 
 def _incorporate(agent):
