@@ -70,12 +70,24 @@ async def scan(runner, sid):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["finished", "successor", "invalidated", "replaced", "prime_failure"])
+@pytest.mark.parametrize("outcome", ["finished", "successor", "invalidated", "replaced", "prime_failure", "compressed"])
 async def test_interval_prompt_can_outlive_its_predecessor(control_home, monkeypatch, outcome):
     runner, _adapter, source, entry = native_runner(control_home)
     sid, key = entry.session_id, entry.session_key
     live = SimpleNamespace(route=key)
     runner.session_authority = SimpleNamespace(sessions={sid: live}, executing={sid: 42})
+    if outcome == "compressed":
+        # The current transcript owns the loop state, but the held turn still owns the root FIFO.
+        root = "original"
+        runner.session_authority.sessions = {root: live}
+        runner.session_authority.executing = {root: 42}
+        runner._running_agents[key] = object()
+        owner_thread = threading.get_ident()
+        def resolve(authority, transcript):
+            assert threading.get_ident() != owner_thread
+            assert authority is runner.session_authority and transcript == sid
+            return root
+        monkeypatch.setattr("gateway.session_authorities.admission_owner", resolve)
     admit = AsyncMock(return_value=True)
     monkeypatch.setattr("gateway.session_automation.admit_route_wake", admit)
     runner._reserve_background_turn = Mock(return_value=object())
@@ -86,7 +98,7 @@ async def test_interval_prompt_can_outlive_its_predecessor(control_home, monkeyp
     async def executor(fn, *args, **kwargs):
         value = await asyncio.to_thread(fn, *args, **kwargs)
         if getattr(getattr(fn, "func", None), "__name__", "") == "fire_tick" and value:
-            if outcome != "prime_failure":
+            if outcome not in ("prime_failure", "compressed"):
                 del runner.session_authority.executing[sid]
             if outcome == "successor":
                 runner._begin_session_run_generation(key)
@@ -106,9 +118,10 @@ async def test_interval_prompt_can_outlive_its_predecessor(control_home, monkeyp
             await scan(runner, sid)
         saved = loops.load_loop(sid)
         assert saved.claim_phase == "queued" and saved.ticks_fired == 1
-        if outcome in ("finished", "successor"):
+        if outcome in ("finished", "successor", "compressed"):
             admit.assert_awaited_once()
             assert admit.await_args.kwargs["request_id"] == saved.queued_turn
+            assert admit.await_args.kwargs["event"].metadata["gateway_session_id"] == sid
         else:
             admit.assert_not_awaited()
         runner._release_background_turn.assert_called_once_with(runner._reserve_background_turn.return_value)

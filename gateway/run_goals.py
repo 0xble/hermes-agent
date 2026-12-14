@@ -1550,7 +1550,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         platform_name = getattr(source.platform, "value", source.platform)
         adapter = None
         from gateway.run_loop_acceptance import interval_queue_owner
-        queue_owner = interval_queue_owner(self, sid, session_key, state)
+        queue_owner = await interval_queue_owner(self, sid, session_key, state)
 
         def _turn_owner_reason(include_marker: bool = True) -> Optional[str]:
             if queue_owner is not None:
@@ -1670,9 +1670,6 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         mgr, goal_blocks, interval = await self._run_in_executor_with_context(_due_manager)
         if mgr is None:
             return
-        if queue_owner is not None and interval_queue_owner(self, sid, session_key, mgr.state) is None:
-            return
-
         # Preserve the full head start for short cadences without starving longer loops.
         # Live goal turns and continuations still win the turn-owner fences below, at any age.
         goal_grace = min(interval, _IDLE_GOAL_LOOP_GRACE_SECONDS)

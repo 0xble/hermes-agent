@@ -17,18 +17,24 @@ logger = logging.getLogger("gateway.run")
 LOOP_TICK_METADATA = "loop_tick_id"
 
 
-def interval_queue_owner(runner, sid, key, state):
+async def interval_queue_owner(runner, sid, key, state):
     """Only an executing authority can serialize a due prompt behind its current turn."""
-    from gateway.session_authorities import active_authority
+    from gateway.session_authorities import active_authority, admission_owner
 
     if state.awaiting_response or getattr(state, "mode", None) != "interval" or state.prompt.lstrip().startswith("/"):
         return None
     authority = active_authority(runner)
-    live = getattr(authority, "sessions", {}).get(sid)
+    if not getattr(authority, "executing", None):
+        return None
+    # Compression moves the loop and strict transcript pin. The original session
+    # still owns the input queue. Resolve that mapping outside the gateway loop.
+    epoch = runner._session_invalidation_epoch(key)
+    if sid not in authority.executing:
+        sid = await runner._run_in_executor_with_context(admission_owner, authority, sid)
+    live = authority.sessions.get(sid)
     if live is None or live.route != key or sid not in authority.executing:
         return None
     generation = authority.executing[sid]
-    epoch = runner._session_invalidation_epoch(key)
 
     def current(*, claimed=False):
         if runner._session_invalidation_epoch(key) != epoch:
