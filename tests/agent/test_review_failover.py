@@ -164,16 +164,25 @@ def test_first_request_overload_digests_only_the_spare_history(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("before_construction", [True, False])
-def test_cold_spare_compacts_oversized_digest_before_first_request(tmp_path, monkeypatch, before_construction):
+@pytest.mark.parametrize("with_tools", [False, True])
+def test_cold_spare_compacts_oversized_digest_before_first_request(tmp_path, monkeypatch, before_construction, with_tools):
     from types import SimpleNamespace
     from agent.background_review import _digest_history
+    from agent.model_metadata import estimate_request_tokens_rough
 
     cfg = {"fallback_chain": [SPARE]}
     _offline_home(tmp_path, monkeypatch, {"auxiliary": {"background_review": cfg}})
     monkeypatch.setattr("agent.model_metadata.get_model_context_length",
                         lambda model, **kw: 32000 if model == SPARE["model"] else 256000)
-    history = [{"role": role, "content": f"turn-{i}:" + " original" * 2200}
+    history = [{"role": role, "content": f"turn-{i}:" + " original" * (380 if with_tools else 2200)}
                for i in range(16) for role in ("user", "assistant")]
+    if with_tools:
+        tools = [{"type": "function", "function": {"name": "read_file", "description": " read" * 8800,
+                                                  "parameters": {"type": "object", "properties": {}}}}]
+        monkeypatch.setattr("model_tools.get_tool_definitions", lambda **kw: tools)
+        digest = _digest_history(history)
+        assert estimate_request_tokens_rough(digest) < 24000
+        assert estimate_request_tokens_rough(digest, tools=tools) > 32000
     requests = []
     with closing(_parent()) as parent:
         if before_construction:
@@ -184,7 +193,7 @@ def test_cold_spare_compacts_oversized_digest_before_first_request(tmp_path, mon
                 assert arm_cooldown(route_from_agent(parent), reason=FailoverReason.overloaded)
 
             def request(kwargs, **unused):
-                requests.append((child.model, json.dumps(kwargs["messages"])))
+                requests.append((child.model, json.dumps(kwargs["messages"]), kwargs))
                 return SimpleNamespace(id="r", model=child.model, stop_reason="end_turn", type="message",
                                        content=[SimpleNamespace(type="text", text="Reviewed.")], usage=None)
 
@@ -193,6 +202,12 @@ def test_cold_spare_compacts_oversized_digest_before_first_request(tmp_path, mon
             result = child.run_conversation(user_message="Inspect", conversation_history=(
                 _digest_history(history) if routed else history))
             assert child.context_compressor.context_length == 32000
+            payload = requests[0][2]
+            if with_tools:
+                assert payload["tools"]
+                size = estimate_request_tokens_rough(payload["messages"], tools=payload["tools"],
+                                                     system_prompt=str(payload.get("system", "")))
+                assert size <= 24000
             assert "Earlier conversation digest" in requests[0][1] and history[-1]["content"] in requests[0][1]
             assert requests[0][0] == SPARE["model"] and len(requests[0][1]) < 100000
             assert "Inspect" in requests[0][1] and result["final_response"] == "Reviewed."

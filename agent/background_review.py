@@ -1021,11 +1021,18 @@ def _fit_spare_history(history: list[dict], budget: int) -> list[dict]:
         if history[i].get("role") == "user":
             keep = i
     earlier = _digest_text(history[:keep])
-    summary = "[Earlier conversation digest, shortened for fallback]\n" + earlier[-max(1, budget // 2):]
-    return [{"role": "user", "content": summary}] + history[keep:]
+    marker = "[Earlier conversation digest, shortened for fallback]\n"
+    summary = {"role": "user", "content": marker}
+    room = budget // 2 - estimate_messages_tokens_rough([summary])
+    if room <= 0:
+        raise ValueError("Background review fallback has no context left for conversation history")
+    summary["content"] += earlier[-room:]
+    return [summary] + history[keep:]
 
 
-def prepare_review_fallback(agent: Any, messages: list[dict], user_idx: int | None) -> None:
+def prepare_review_fallback(
+    agent: Any, messages: list[dict], user_idx: int | None, active_system_prompt: str | None,
+) -> None:
     if not agent._fallback_activated or agent._turn_received_provider_response:
         return
     # A spare cannot reuse the parent's prefix. Let preflight enforce its context
@@ -1037,7 +1044,16 @@ def prepare_review_fallback(agent: Any, messages: list[dict], user_idx: int | No
     if getattr(agent, "_review_full_snapshot", False):
         history = _digest_history(history)
         agent._review_full_snapshot = False
-    messages[:user_idx] = _fit_spare_history(history, _context_derived_review_input_budget(agent))
+    from agent.model_metadata import estimate_request_tokens_rough
+
+    # Reserve the same output runway as the review budget. Only the inherited
+    # transcript is expendable, not the task, system instructions or tool schemas.
+    system = "\n\n".join(filter(None, (active_system_prompt, agent.ephemeral_system_prompt)))
+    fixed = estimate_request_tokens_rough(
+        [*(agent.prefill_messages or []), *messages[user_idx:]], system_prompt=system, tools=agent.tools,
+    )
+    available = _context_derived_review_input_budget(agent) - fixed
+    messages[:user_idx] = _fit_spare_history(history, available)
 
 
 def _routed_reasoning_config(task_cfg: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
