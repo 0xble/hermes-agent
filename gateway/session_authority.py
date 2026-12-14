@@ -59,7 +59,7 @@ native_write_started = ContextVar('native_write_started', default=False)
 messaging_admission = ContextVar('messaging_admission', default=None)
 
 
-class _PreflightConflict(AuthorityRefusal):
+class _PreflightRefusal(AuthorityRefusal):
     def __init__(self, admission_id, refusal):
         super().__init__(refusal.reason, field=refusal.field, detail=refusal.detail)
         self.admission_id = admission_id
@@ -659,7 +659,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
             if sid in self.sessions:
                 self._schedule(SessionRef(self.profile_id, sid))
 
-    def _pause(self, ref, reason):
+    def _pause(self, ref, reason, *, candidate=None):
         """The FIFO stopped without claiming its head. Committed rows stay queued for a later
         drain; process-local delivery/HTTP/producer waiters on this session are released,
         with the reason instead of a reply, so an adapter loop is never parked on a turn that
@@ -668,7 +668,12 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         ``session_busy`` is transient (a registered worker finishes and wakes the FIFO), so only
         the messaging delivery waiters are released for it; an API/webhook/Bot observer keeps
         waiting for the answer instead of reporting accepted work as a conflict."""
-        for row in authority_persistence(self).admissions.list(session_id=ref.session_id):
+        pending = authority_persistence(self).admissions.list(session_id=ref.session_id)
+        # Validate and release from one snapshot: an earlier worker read may predate cancellation.
+        if candidate is not None and not any(
+                row.admission_id == candidate and row.status == 'queued' for row in pending):
+            return False
+        for row in pending:
             admission_id = row.admission_id
             if reason == 'session_busy' and admission_id not in self.native_waiters:
                 continue
@@ -680,6 +685,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         # the reply path): input the previous owner admitted has no waiter here to carry it.
         from gateway.session_pause_announce import schedule_pause_announcement
         schedule_pause_announcement(self, ref, reason)
+        return True
 
     async def admit_automation(self, adapter, event, identity, replaces=None, fold=None, *, replay=None, owned_work=False,
                                goal_wait=None, check=None, unique_request=False, relay_topic=False):
@@ -1549,9 +1555,9 @@ class SessionAuthority(SessionAuthorityDrainMixin):
                 if not await self._preflight_claim(ref, live, store, first):
                     return False, first
             except AuthorityRefusal as exc:
-                if first is None or exc.reason != 'admission_conflict':
+                if first is None or exc.reason not in ('admission_conflict', 'permission_denied', 'not_found', 'invalid_params'):
                     raise
-                raise _PreflightConflict(first['admission_id'], exc) from exc
+                raise _PreflightRefusal(first['admission_id'], exc) from exc
             if first is not None:
                 readiness = await self._claim_readiness(live, first)
                 if readiness is not True:
@@ -1715,33 +1721,16 @@ class SessionAuthority(SessionAuthorityDrainMixin):
             return True
         return False
 
-    async def _refuse_head(self, ref, admission_id, reason):
-        """Cancel only the refused input. Its successors revalidate independently."""
-        from gateway.session_runtime_workers import tracked_write
-        store = authority_persistence(self)
-        before = store.admissions.get(admission_id=admission_id)
-        if before is None or before.target_session_id != ref.session_id:
-            self.cancel_obligations.discard(admission_id)
-            return
-        if before.status == 'queued':
-            # Owed from before the write, as in _commit_cancel: storage failing after the commit leaves
-            # it for the drain's retry of this exact refusal (or an explicit cancel) to pay.
-            self.cancel_obligations.add(admission_id)
-        try:
-            row = await tracked_write(self, partial(store.admissions.cancel, epoch=self.epoch, admission_id=admission_id))
-        except AuthorityRefusal:
-            self.cancel_obligations.discard(admission_id)
-            raise
-        if (row.status, row.outcome) != ('terminal', 'cancelled'):
-            self.cancel_obligations.discard(admission_id)
-            return
-        if admission_id in self.cancel_obligations:
-            waiter = self.waiters.pop(admission_id, None)
-            if waiter is not None and not waiter.done():
-                waiter.set_exception(AuthorityRefusal(reason))
-            self._settle_cancelled(ref, admission_id)
-        from gateway.session_ingress_media import release_admission_media_later
-        release_admission_media_later(self, admission_id)
+    def _pause_for_refusal(self, ref, exc):
+        import logging
+        from gateway.session_local_recovery import _refused_check
+        if isinstance(exc, _PreflightRefusal):
+            if not self._pause(ref, exc.reason, candidate=exc.admission_id):
+                return False
+        else:
+            self._pause(ref, exc.reason)
+        logging.getLogger(__name__).warning('Session %s paused: %s', ref.session_id, _refused_check(exc))
+        return True
 
     async def _claim_with_retry(self, ref, live):
         """Wait out storage and classic turns. Return None on pause, Stop or retirement."""
@@ -1751,7 +1740,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
             try:
                 try:
                     if refusing is not None:
-                        await self._refuse_head(ref, *refusing)
+                        await self._refuse_head(ref, live, *refusing)
                         refusing = None
                     row, first = await self._claim_next(ref, live)
                 except AuthorityRefusal as exc:
@@ -1762,7 +1751,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
                         from gateway.session_lost_chat import settle_lost_chat
                         if await settle_lost_chat(self, ref, live):
                             continue
-                    if isinstance(exc, _PreflightConflict):
+                    if isinstance(exc, _PreflightRefusal) and exc.reason == 'admission_conflict':
                         # A fresh selection may be an innocent successor or a relay the failed input
                         # overtook. Only two failed validations of the same admission can retire it.
                         if exc.admission_id != conflicted:
@@ -1770,11 +1759,9 @@ class SessionAuthority(SessionAuthorityDrainMixin):
                             continue
                         refusing = conflicted, exc.reason
                         continue
-                    import logging
-                    from gateway.session_local_recovery import _refused_check
-                    logging.getLogger(__name__).warning('Session %s paused: %s', ref.session_id, _refused_check(exc))
-                    self._pause(ref, exc.reason)
-                    return None
+                    if self._pause_for_refusal(ref, exc):
+                        return None
+                    continue
             except (CorruptStoreError, StoreReplaced):
                 raise
             except (OSError, sqlite3.OperationalError, *STORE_FAILURES) as exc:

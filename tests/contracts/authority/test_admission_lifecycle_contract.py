@@ -201,6 +201,10 @@ def test_rehome_queued_moves_prefixed_rows_keeping_identity_and_order(backend, s
         store.admissions.rehome_queued(epoch=epoch, old_session_id=SESSION, new_session_id="sess-absent", principal_prefix="local:")
     moved = store.admissions.rehome_queued(epoch=epoch, old_session_id=SESSION, new_session_id="sess-new", principal_prefix="local:")
     assert moved == [first.admission_id, third.admission_id]
+    # A refusal for the former session cannot cancel input that moved before the write.
+    current = store.admissions.cancel(epoch=epoch, admission_id=first.admission_id,
+                                      accept=lambda target, request: target == SESSION)
+    assert (current.target_session_id, current.status) == ("sess-new", "queued")
     rows = store.admissions.list(session_id="sess-new")
     assert [(r.admission_id, r.request_id, r.seq) for r in rows] == [(first.admission_id, "r1", first.seq), (third.admission_id, "r3", third.seq)]
     # CONTRACT: the digest follows the new target, so an exact retry on the new target replays.

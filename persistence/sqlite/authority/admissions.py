@@ -111,9 +111,11 @@ class SQLiteAdmissionRepository:
                 self._store.holder(), epoch=epoch, admission_id=admission_id, generation=generation, outcome=outcome,
                 result=result, _transfers=transfers, boundary=boundary))
 
-    def cancel(self, *, epoch: int, admission_id: str) -> AdmissionRecord:
+    def cancel(self, *, epoch: int, admission_id: str,
+               accept: Callable[[str, str], bool] | None = None) -> AdmissionRecord:
         with refused():
-            return _record(store.cancel_session_input(self._store.holder(), epoch=epoch, admission_id=admission_id))
+            return _record(store.cancel_session_input(
+                self._store.holder(), epoch=epoch, admission_id=admission_id, accept=accept))
 
     def steer(self, *, epoch: int, admission_id: str, generation: int) -> tuple[AdmissionRecord, bool]:
         with refused():

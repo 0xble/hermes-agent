@@ -313,10 +313,12 @@ def _incognito_admission_ids(holder, admission_id):
         return admission_owners(conn, admission_id)
 
 
-def cancel_session_input(holder, *, epoch: int, admission_id: str) -> dict:
+def cancel_session_input(holder, *, epoch: int, admission_id: str, accept=None) -> dict:
     def write(conn):
         _epoch(conn, epoch)
         row = _admission(conn, admission_id)
+        if accept is not None and not accept(row['target_session_id'], row['request_id']):
+            return _row(row)
         if row['status'] == 'unknown':
             raise AuthorityRefusal('unknown_execution')
         # A steer in transfer reads as its running claim and settles with it: as started, not cancellable.

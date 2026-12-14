@@ -11,6 +11,49 @@ import threading
 
 
 class SessionAuthorityDrainMixin:
+    async def _refuse_head(self, ref, live, admission_id, reason):
+        """Cancel only the refused input. Its successors revalidate independently."""
+        from gateway.session_persistence import authority_persistence
+        from gateway.session_runtime_workers import tracked_write
+        from persistence.core.errors import AuthorityRefusal
+        store = authority_persistence(self)
+        before = store.admissions.get(admission_id=admission_id)
+        if before is None or before.target_session_id != ref.session_id:
+            self.cancel_obligations.discard(admission_id)
+            return
+        if before.status == 'queued':
+            # Owed from before the write, as in _commit_cancel: storage failing after the commit leaves
+            # it for the drain's retry of this exact refusal (or an explicit cancel) to pay.
+            self.cancel_obligations.add(admission_id)
+
+        def accept(target, request):
+            # Check under the writer lock on every retry. Never cancel another session's input.
+            if target != ref.session_id:
+                return False
+            if before.status == 'queued':
+                self._require_admission_open(owned_work=True)
+                if self.sessions.get(target) is not live:
+                    raise AuthorityRefusal('runtime_draining')
+                return request not in live.held_requests
+            return True
+
+        try:
+            row = await tracked_write(self, partial(store.admissions.cancel, epoch=self.epoch,
+                                                    admission_id=admission_id, accept=accept))
+        except AuthorityRefusal:
+            self.cancel_obligations.discard(admission_id)
+            raise
+        if row.target_session_id != ref.session_id or (row.status, row.outcome) != ('terminal', 'cancelled'):
+            self.cancel_obligations.discard(admission_id)
+            return
+        if admission_id in self.cancel_obligations:
+            waiter = self.waiters.pop(admission_id, None)
+            if waiter is not None and not waiter.done():
+                waiter.set_exception(AuthorityRefusal(reason))
+            self._settle_cancelled(ref, admission_id)
+        from gateway.session_ingress_media import release_admission_media_later
+        release_admission_media_later(self, admission_id)
+
     def _publish_pending(self, ref):
         from gateway.session_retirement import restore_retired
         restore_retired(self, ref.session_id)  # input committed after its conversation retired

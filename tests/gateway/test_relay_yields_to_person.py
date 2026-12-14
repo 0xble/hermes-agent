@@ -218,7 +218,7 @@ def _cancel_conflicting_people(monkeypatch, authority, ref, person):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('stop', ['none', 'before_photo', 'during_claim', 'late_photo', 'at_write', 'cancel_held',
-                                  'cancel_denied', 'still_denied'])
+                                  'cancel_denied', 'snapshot_denied', 'still_denied'])
 async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypatch, stop):
     from pathlib import Path
 
@@ -258,6 +258,19 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
 
         if payload['text'] != 'look':
             return await check(owner, payload, *args)
+        if stop == 'snapshot_denied':
+            admissions = authority.persistence.admissions
+            get = admissions.get
+            loop = asyncio.get_running_loop()
+
+            def cancel_after_read(**kwargs):
+                row = get(**kwargs)
+                monkeypatch.setattr(admissions, 'get', get)
+                asyncio.run_coroutine_threadsafe(
+                    authority._commit_cancel(ref, row.admission_id, row), loop).result(timeout=5)
+                return row
+
+            monkeypatch.setattr(admissions, 'get', cancel_after_read)
         if stop == 'cancel_denied':
             admissions = authority.persistence.admissions
             photo_row = next(r for r in admissions.list(session_id=ref.session_id) if r.payload['text'] == 'look')
@@ -289,7 +302,7 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
 
             if stop not in ('late_photo', 'at_write'):
                 await photo()
-            if stop in ('cancel_denied', 'still_denied'):
+            if stop in ('cancel_denied', 'snapshot_denied', 'still_denied'):
                 first = next(r for r in authority._pending_rows(ref) if r['payload']['text'] == 'first')
                 authority.waiters[first['admission_id']] = relay_waiter
                 monkeypatch.setattr(session_envelope, 'check_native_route', deny_photo)
@@ -350,7 +363,7 @@ async def test_telegram_photo_preserves_media_and_stop_order(tmp_path, monkeypat
                 relay_waiter.result()
             assert seen == ['seed']
             return
-        if stop == 'cancel_denied':
+        if stop in ('cancel_denied', 'snapshot_denied'):
             assert relay_waiter.exception() is None
             assert seen == ['seed', 'first', 'second']
             assert not photos

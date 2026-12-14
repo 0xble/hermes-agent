@@ -306,8 +306,9 @@ class AdmissionRepository(Protocol):
         """
         ...
 
-    def cancel(self, *, epoch: int, admission_id: str) -> AdmissionRecord:
-        """Cancel a queued admission: ``unknown`` refuses ``unknown_execution``; ``started`` or an in-flight steer refuses ``stale_generation``; a queued row goes terminal ``cancelled``; a terminal row is returned unchanged."""
+    def cancel(self, *, epoch: int, admission_id: str,
+               accept: Callable[[str, str], bool] | None = None) -> AdmissionRecord:
+        """If accept(target session, request ID) rejects the row inside the write, return it unchanged. Otherwise ``unknown`` refuses ``unknown_execution``; ``started`` or an in-flight steer refuses ``stale_generation``; a queued row goes terminal ``cancelled``; a terminal row is returned unchanged."""
         ...
 
     def steer(self, *, epoch: int, admission_id: str, generation: int) -> tuple[AdmissionRecord, bool]:

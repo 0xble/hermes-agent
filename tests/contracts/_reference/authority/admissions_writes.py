@@ -114,12 +114,14 @@ class AdmissionWritesMixin:
         user_message = row["payload"].get("text") if isinstance(row["payload"], dict) else None
         authority["meta"][rows._result_key(row["admission_id"])] = rows.encode(encode_result(compact_result(result, user_message=user_message)))
 
-    def cancel(self, *, epoch: int, admission_id: str) -> AdmissionRecord:
+    def cancel(self, *, epoch: int, admission_id: str, accept=None) -> AdmissionRecord:
         state = self._state()
         with state.transaction() as staged:
             authority = staged.authority
             state.require_epoch(authority, epoch)
             row = rows.admission(authority, admission_id)
+            if accept is not None and not accept(row["target_session_id"], row["request_id"]):
+                return rows.record(row)
             if row["status"] == "unknown":
                 raise rows.unknown("admission", admission_id)
             if row["status"] == "started" or row["outcome"] == STEERING:

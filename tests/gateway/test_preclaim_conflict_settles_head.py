@@ -140,6 +140,53 @@ async def test_storage_error_after_the_refusal_commits_still_publishes_its_compl
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('when', ['recheck', 'retry', 'retire', 'rehome'])
+async def test_refusal_preserves_stopped_or_retiring_input(tmp_path, monkeypatch, when):
+    from gateway import session_api_turn, session_authority, session_queue_hold
+    from gateway.config import Platform
+
+    db, authority = _authority(tmp_path, monkeypatch, platform=Platform.API_SERVER)
+    monkeypatch.setattr(session_authority, '_CLAIM_RETRY_MIN_S', 0.0)
+    loop = asyncio.get_running_loop()
+    checks = []
+    cancel = authority.persistence.admissions.cancel
+
+    async def stop():
+        assert session_queue_hold.hold(authority, REF, 0)
+
+    def conflict(owner, ref, payload):
+        checks.append(payload['text'])
+        if len(checks) == 2 and when == 'recheck':
+            asyncio.run_coroutine_threadsafe(stop(), loop).result(timeout=5)
+        raise AuthorityRefusal('admission_conflict')
+
+    def interrupt(**kwargs):
+        monkeypatch.setattr(authority.persistence.admissions, 'cancel', cancel)
+        if when == 'retry':
+            asyncio.run_coroutine_threadsafe(stop(), loop).result(timeout=5)
+            raise StoreContention('locked')
+        if when == 'retire':
+            authority.retiring = True
+        if when == 'rehome':
+            moved = authority.persistence.admissions.rehome_queued(
+                epoch=authority.epoch, old_session_id='s', new_session_id='next', principal_prefix='human')
+            assert moved == [kwargs['admission_id']]
+        return cancel(**kwargs)
+
+    monkeypatch.setattr(session_api_turn, 'check_api_turn', conflict)
+    monkeypatch.setattr(authority.persistence.admissions, 'cancel', interrupt)
+    with db:
+        authority._schedule = lambda ref: None
+        from tests.fixtures.storage_seed import seed_session
+        seed_session(authority.persistence, 'next', 'test')
+        head = await _submit(authority, 'stale')
+        await asyncio.wait_for(authority._drain(REF), 5)
+        assert checks == ['stale', 'stale']
+        assert authority.persistence.admissions.get(admission_id=head.admission_id).status == 'queued'
+        assert head.admission_id not in authority.cancel_obligations
+
+
+@pytest.mark.asyncio
 async def test_conflict_cancellation_stops_on_lost_ownership(tmp_path, monkeypatch):
     from gateway import session_api_turn
     from gateway.config import Platform
