@@ -695,12 +695,11 @@ async def test_displaced_finalizer_with_raising_cleanup_keeps_the_successor_leas
 
     async def displaced_turn(ev, source, session_key, generation):
         reply = await first_turn(ev, source, session_key, generation)
-        # /stop: bump the generation, sweep the displaced token, admit the successor.
+        # The successor is admitted on a fresh session id while the displaced turn still holds its own.
         tokens = runner._session_state(session_key).turn.lease_tokens
-        runner._turn_leases.release(tokens.pop(generation))
         next_gen = runner._begin_session_run_generation(session_key)
         successor["token"] = await runner._turn_leases.acquire(
-            "sess-dedup", owner_key=session_key, generation=next_gen, timeout=1)
+            "sess-successor", owner_key=session_key, generation=next_gen, timeout=1)
         tokens[next_gen] = successor["token"]
         runner._session_state(session_key).turn.agent = "successor-agent"
         return reply
@@ -714,7 +713,8 @@ async def test_displaced_finalizer_with_raising_cleanup_keeps_the_successor_leas
         await runner._handle_message(event())
 
     state = runner._session_state(key)
-    assert runner._turn_leases._leases["sess-dedup"].holder is successor["token"]
+    assert "sess-dedup" not in runner._turn_leases._leases or runner._turn_leases._leases["sess-dedup"].holder is None
+    assert runner._turn_leases._leases["sess-successor"].holder is successor["token"]
     assert list(state.turn.lease_tokens) == [2]
     assert state.turn.agent == "successor-agent"
     assert runs == [1]
