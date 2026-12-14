@@ -17,7 +17,7 @@ async def test_recycled_pid_recorded_exit_restores_gateway_watcher(tmp_path, mon
     import asyncio
 
     home = tmp_path / "home"
-    monkeypatch.setattr(registry_module, "get_hermes_home", lambda: home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
     run_dir = home / "process-runs" / "proc_recycled"
     run_dir.mkdir(parents=True)
     (run_dir / "out.log").write_text("finished\n", encoding="utf-8")

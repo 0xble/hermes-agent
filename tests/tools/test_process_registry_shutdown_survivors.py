@@ -131,7 +131,7 @@ def test_pending_scope_stop_cannot_starve_active_term(registry, monkeypatch, fin
             return False
 
         monkeypatch.setattr("terminal_backends.process_registry.os.killpg", observe_signal)
-        monkeypatch.setattr("terminal_backends.process_registry._stop_systemd_unit", spend_budget)
+        monkeypatch.setattr("gateway.systemd_scope._stop_systemd_unit", spend_budget)
         deadline = time.monotonic() + 2.0
         try:
             registry.kill_all(deadline=deadline)

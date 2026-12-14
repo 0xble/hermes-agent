@@ -348,7 +348,7 @@ async def test_survivor_notification_acknowledges_only_successful_gateway_admiss
     import terminal_backends.process_registry as registry_module
 
     home = tmp_path / "home"
-    monkeypatch.setattr(registry_module, "get_hermes_home", lambda: home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
     registry = ProcessRegistry()
     monkeypatch.setattr(registry_module, "process_registry", registry)
     run_dir = home / "process-runs" / "proc_notice"
@@ -488,7 +488,7 @@ async def test_survivor_watcher_does_not_admit_completion_claimed_by_live_peer(t
     import terminal_backends.process_registry as registry_module
 
     home = tmp_path / "home"
-    monkeypatch.setattr(registry_module, "get_hermes_home", lambda: home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
     run_dir = home / "process-runs" / "proc_peer"
     run_dir.mkdir(parents=True)
 
@@ -532,7 +532,7 @@ async def test_survivor_watcher_acknowledges_after_presenting_or_suppressing(tmp
     import terminal_backends.process_registry as registry_module
 
     home = tmp_path / "home"
-    monkeypatch.setattr(registry_module, "get_hermes_home", lambda: home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
     run_dir = home / "process-runs" / "proc_text"
     run_dir.mkdir(parents=True)
     registry = ProcessRegistry()
@@ -568,7 +568,7 @@ async def test_survivor_text_watcher_retries_failed_send_before_acknowledging(tm
     import terminal_backends.process_registry as registry_module
 
     home = tmp_path / "home"
-    monkeypatch.setattr(registry_module, "get_hermes_home", lambda: home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
     run_dir = home / "process-runs" / "proc_retry"
     run_dir.mkdir(parents=True)
     registry = ProcessRegistry()

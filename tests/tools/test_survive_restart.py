@@ -16,10 +16,8 @@ from tools.process_registry_survival import (
 
 
 def _home(monkeypatch, tmp_path):
-    import terminal_backends.process_registry as registry_module
-
     home = tmp_path / "home"
-    monkeypatch.setattr(registry_module, "get_hermes_home", lambda: home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
     return home
 
 
@@ -297,10 +295,10 @@ def test_survivor_artifact_sweeps_are_throttled_per_home(tmp_path, monkeypatch):
     delivered_text = marker.read_text(encoding="utf-8-sig")
     second_marker.write_text(delivered_text, encoding="utf-8")
     os.utime(second_marker, (expired, expired))
-    monkeypatch.setattr("terminal_backends.process_registry.get_hermes_home", lambda: second_home)
+    monkeypatch.setenv("HERMES_HOME", str(second_home))
     registry._prune_if_needed()
     assert not second_run.exists()
-    monkeypatch.setattr("terminal_backends.process_registry.get_hermes_home", lambda: home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
     clock[0] += 1
     registry._prune_if_needed()
     assert scans == [run_dir.parent]
@@ -528,9 +526,7 @@ def test_real_wrapper_survives_producer_exit_and_reports_one_recovered_result(tm
     # its survivor-excluding shutdown sweep. Only the real wrapper owns the job.
     producer = subprocess.run([sys.executable, "-c", textwrap.dedent(f"""
         import os
-        from pathlib import Path
         import terminal_backends.process_registry as module
-        module.get_hermes_home = lambda: Path({str(home)!r})
         registry = module.ProcessRegistry()
         session = registry.spawn_local(
             "sleep 0.4; printf 'SURVIVOR_BOOT_OK\\\\n'; exit 9",
@@ -714,9 +710,7 @@ def test_survivor_claim_by_crashed_owner_is_reclaimed_once(tmp_path, monkeypatch
     session = _checkpoint_survivor(producer, home, pid=999999, exit_code=0, log_text="after crash\n")
     crashed = subprocess.run([sys.executable, "-c", textwrap.dedent(f"""
         import os
-        from pathlib import Path
         import terminal_backends.process_registry as module
-        module.get_hermes_home = lambda: Path({str(home)!r})
         registry = module.ProcessRegistry()
         assert registry.recover_from_checkpoint() == 1
         assert registry.get({session.id!r})._completion_event.wait(5)

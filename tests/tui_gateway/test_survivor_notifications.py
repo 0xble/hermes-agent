@@ -14,7 +14,7 @@ from tui_gateway import server
 
 def _survivor_registry(tmp_path, monkeypatch, session_key="tui-session"):
     home = tmp_path / "home"
-    monkeypatch.setattr("terminal_backends.process_registry.get_hermes_home", lambda: home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
     registry = ProcessRegistry()
     session = ProcessSession(
         id="proc_tui_survivor", command="make test", task_id=session_key,

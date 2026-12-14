@@ -28,7 +28,7 @@ async def test_watcher_unknown_send_result_is_not_repeated(monkeypatch):
 @pytest.mark.parametrize("failure", ["send-raises", "adapter-missing"])
 async def test_transient_watcher_delivery_failure_retries_until_delivered(tmp_path, monkeypatch, failure):
     """A raised send or a temporarily absent adapter (reconnect, runtime fatal) is never settled."""
-    monkeypatch.setattr(registry_module, "get_hermes_home", lambda: tmp_path / "home")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
     registry = ProcessRegistry()
     session = ProcessSession(
         id="proc_transient", command="echo finished", task_id="task", session_key="session",
@@ -87,7 +87,7 @@ async def test_send_exception_reports_known_failure(monkeypatch):
 @pytest.mark.parametrize("recovery", ["in-process", "restart", "unknown-result"])
 async def test_text_survivor_failed_sends_back_off_and_leave_pending(tmp_path, monkeypatch, recovery):
     home = tmp_path / "home"
-    monkeypatch.setattr(registry_module, "get_hermes_home", lambda: home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
     run_dir = home / "process-runs" / "proc_failed_text"
     run_dir.mkdir(parents=True)
     (run_dir / "out.log").write_text("finished\n", encoding="utf-8")

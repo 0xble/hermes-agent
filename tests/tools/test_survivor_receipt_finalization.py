@@ -13,12 +13,10 @@ from terminal_backends.process_registry import ProcessRegistry
 @pytest.mark.platforms("posix")
 def test_shutdown_fence_does_not_wait_for_survivor_receipt_writer(tmp_path, monkeypatch):
     """Receipt IO cannot block shutdown or publish an offer into the stopped gateway."""
-    from terminal_backends import process_registry as module
     from terminal_backends import process_registry_results as receipts
 
     home = tmp_path / "home"
-    monkeypatch.setattr(module, "get_hermes_home", lambda: home)
-    monkeypatch.setattr(receipts, "get_hermes_home", lambda: home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
     held, release, finalizing, stopped = (threading.Event() for _ in range(4))
     real_acquire = receipts._acquire_result_lock
 
@@ -90,12 +88,8 @@ def test_shutdown_fence_does_not_wait_for_survivor_receipt_writer(tmp_path, monk
 
 @pytest.mark.platforms("posix")
 def test_bounded_shutdown_cuts_only_ordinary_jobs_and_preserves_survivor_result(tmp_path, monkeypatch):
-    from terminal_backends import process_registry as module
-    from terminal_backends import process_registry_results as receipts
-
     home = tmp_path / "home"
-    monkeypatch.setattr(module, "get_hermes_home", lambda: home)
-    monkeypatch.setattr(receipts, "get_hermes_home", lambda: home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
     registry = ProcessRegistry()
     gate = tmp_path / "release-job"
     survivor = registry.spawn_local(

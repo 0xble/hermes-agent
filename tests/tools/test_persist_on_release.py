@@ -226,10 +226,8 @@ def test_persist_on_release_local_spawn_is_file_backed_and_readable_after_readop
     once that gateway exits the next write raises BrokenPipeError and the re-adopted job
     dies. Its stdout/stderr go to a file-backed log that a successor can still read."""
     import json
-    import terminal_backends.process_registry as registry_module
-
     home = tmp_path / "home"
-    monkeypatch.setattr(registry_module, "get_hermes_home", lambda: home)
+    monkeypatch.setenv("HERMES_HOME", str(home))
     gate = tmp_path / "release"
     producer = ProcessRegistry()
     session = producer.spawn_local(
