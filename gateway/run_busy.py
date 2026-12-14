@@ -27,7 +27,7 @@ from agent.session_activity import format_iteration_progress
 from gateway.compression_probe import UnreadableLockEpisodes
 from gateway.config import Platform
 from gateway.platforms.base import EphemeralReply
-from gateway.platforms.event import MessageEvent, MessageType, _is_human_event, turn_origin_for_event
+from gateway.platforms.event import MessageEvent, MessageType, turn_origin_for_event
 from gateway.response_filters import (
     apply_agent_origin_reply_expectation,
     is_agent_origin_text,
@@ -795,7 +795,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
             event.message_type == MessageType.TEXT and not event.media_urls and not event.media_types
         )
         if effective_mode == "steer":
-            steer_text = await self._prepare_busy_steer_text(event)
+            steer_text = await self._prepare_busy_steer_text(event, session_key, running_agent)
             # Steerable: plain text, OR every attachment is voice media folded into steer_text.
             # A follow-up qualifies for steering when it is plain text, OR when every attachment is
             # STT-eligible voice media whose transcript was just folded into steer_text — otherwise a voice
@@ -1138,9 +1138,9 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
             self._queue_or_replace_pending_event(session_key, event)
             return True
         _busy_state = self._peek_session_state(session_key)
-        autonomous = _is_human_event(event) and self._human_preempts_autonomous_turn(event, _busy_state)
+        autonomous = self._human_busy_input(event) and self._human_preempts_autonomous_turn(event, _busy_state)
         if effective_mode in ("queue", "steer") and autonomous and self._is_preempting_media(event):
-            refusal = self._queue_machine_media(event, session_key, _busy_state, ack=True)
+            refusal = self._queue_busy_media(event, session_key, _busy_state, ack=True)
             if refusal:
                 await self._send_busy_reply(event, adapter, refusal)
             return True
@@ -1172,10 +1172,16 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin):
         _steer = await self._resolve_busy_steer_or_redirect(
             event, session_key, effective_mode, running_agent, preempt=preempt
         )
+        if self._voice_cancelled(event):
+            return True
         effective_mode, redirected = _steer.effective_mode, _steer.redirected
         # FIFO preserves text boundaries (#43066) and album merges. Never replay a successful steer/redirect.
         if not _steer.steered and not redirected:
-            self._queue_or_replace_pending_event(session_key, event)
+            if not self._queue_or_replace_pending_event(session_key, event) and self._pending_event_audio_paths(event):
+                from gateway.session_ingress import QUEUE_FULL_REPLY
+                if event.reply_expected is not False:
+                    await self._send_busy_reply(event, adapter, QUEUE_FULL_REPLY)
+                return True
         else:
             event._gateway_accepted = True  # folded into the running turn: admitted, not queued
         await self._busy_interrupt_and_ack(event, session_key, adapter, _busy_state, running_agent, _steer)

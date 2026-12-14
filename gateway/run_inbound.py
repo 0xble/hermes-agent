@@ -1136,13 +1136,26 @@ class GatewayInboundMixin(
         return event.message_type in _PREEMPTING_MEDIA_TYPES or (
             event.message_type == MessageType.TEXT and bool(event.media_urls or event.media_types))
 
-    def _queue_machine_media(self, event, key, state, *, ack: bool) -> Optional[str]:
+    def _human_busy_input(self, event: MessageEvent) -> bool:
+        from gateway.response_filters import is_agent_origin_text
+        if not _is_human_event(event):
+            return False
+        if not self._is_preempting_media(event):
+            return True
+        # Captions can flatten the relay header and body onto a single line.
+        text = (event.text or '').strip()
+        header, end, _ = text.partition(']')
+        return not (is_agent_origin_text(text) or (end and is_agent_origin_text(header + end)))
+
+    def _queue_busy_media(self, event, key, state=None, *, ack: bool = False) -> Optional[str]:
         """Keep the original sender and media together even if the machine turn ends during STT."""
         from gateway.run import _AGENT_PENDING_SENTINEL
         from gateway.run_turn_pending_preemption import preempt_queued_machine_turn
         from gateway.session_ingress import QUEUE_FULL_REPLY
         if not self._queue_or_replace_pending_event(key, event):
             return QUEUE_FULL_REPLY if event.reply_expected is not False else None
+        if state is None:
+            return None
         turn = state.turn
         if turn.agent is not None and turn.agent is not _AGENT_PENDING_SENTINEL:
             self._retain_background_task(asyncio.create_task(preempt_queued_machine_turn(
@@ -1213,7 +1226,7 @@ class GatewayInboundMixin(
             return False
         # Human provenance gates the preemption decision for both typed text and attachments.  An
         # event may carry text and media while still being a bot, webhook, notification or relay.
-        human_preempts = (_is_human_event(event)
+        human_preempts = (self._human_busy_input(event)
                           and self._human_preempts_autonomous_turn(event, state))
         media_preempts = (self._is_preempting_media(event) and mode in ("queue", "steer")
                           and not superseded and not getattr(source, "is_bot", False)
@@ -1248,6 +1261,8 @@ class GatewayInboundMixin(
         # A person's text redirects a live machine turn: steer alone waits for its next tool result.
         outcome = await self._resolve_busy_steer_or_redirect(
             event, _quick_key, mode, running_agent, preempt=human_preempts)
+        if self._voice_cancelled(event):
+            return True
         note_busy_outcome(event, outcome)
         if (human_preempts and mode == "steer" and preemptible_input
                 and not (outcome.steered or outcome.redirected)):
@@ -1296,6 +1311,15 @@ class GatewayInboundMixin(
             event, source, enabled=bool(self._relay_fyi_passive_enabled(source)),
         ):
             effective_busy_input_mode = "queue"
+        if effective_busy_input_mode in ("queue", "steer") and self._is_preempting_media(event):
+            state = self._peek_session_state(_quick_key)
+            grace = self._hm_in_telegram_grace(event, source, _quick_key)
+            preempt = not grace and self._human_busy_input(event) and self._human_preempts_autonomous_turn(event, state)
+            if preempt or self._pending_event_audio_paths(event):
+                refusal = self._queue_busy_media(event, _quick_key, state if preempt else None)
+                if not grace and state and state.turn.agent is _AGENT_PENDING_SENTINEL and event._gateway_accepted:
+                    return pending_setup_busy_notice(self, _quick_key, source)
+                return refusal
         if self._hm_busy_telegram_grace_queue(event, source, _quick_key, effective_busy_input_mode):
             return None
 
@@ -1311,9 +1335,6 @@ class GatewayInboundMixin(
                 return EphemeralReply(t("gateway.stop.force_stopped_pending"))
             self._hm_merge_pending_for_source(source, _quick_key, event, merge_text=True)  # picked up after start
             return pending_setup_busy_notice(self, _quick_key, source)
-        if (effective_busy_input_mode in ("queue", "steer") and self._is_preempting_media(event)
-                and _is_human_event(event) and self._human_preempts_autonomous_turn(event, _ra_state)):
-            return self._queue_machine_media(event, _quick_key, _ra_state, ack=False)
         if effective_busy_input_mode == "queue":
             logger.debug("PRIORITY queue follow-up for session %s", _quick_key)
             self._queue_or_replace_pending_event(_quick_key, event)
@@ -2974,14 +2995,36 @@ class GatewayInboundMixin(
             user_text = self._prepend_media_prefix("\n\n".join(enriched_parts), user_text)
         return user_text, successful_transcripts
 
-    async def _prepare_busy_steer_text(self, event: MessageEvent) -> str:
+    def _capture_voice_fence(self, event, adapter) -> None:
+        if not hasattr(event, '_gateway_voice_fence'):
+            key = self._session_key_for_source(event.source)
+            event._gateway_voice_fence = (key, self._route_stop_epoch(key),
+                                          getattr(adapter, '_session_generations', {}).get(key, 0),
+                                          self._session_invalidation_epoch(key))
+
+    def _voice_cancelled(self, event) -> bool:
+        fence = getattr(event, '_gateway_voice_fence', None)
+        if fence is None:
+            return False
+        key, epoch, generation, invalidation = fence
+        adapter = self._delivery_adapter_for(event.source)
+        return (epoch != self._route_stop_epoch(key)
+                or (generation != getattr(adapter, '_session_generations', {}).get(key, 0)
+                    and invalidation != self._session_invalidation_epoch(key)))
+
+    async def _prepare_busy_steer_text(self, event: MessageEvent, key: str, agent: Any) -> str:
         """Steer bypasses inbound STT. Keep incomplete voice messages in the FIFO."""
         text = (event.text or "").strip()
         paths = self._pending_event_audio_paths(event)
         if not paths:
             return text
-        if not _is_human_event(event) or len(paths) != len(event.media_urls):
+        state = self._peek_session_state(key)
+        if (not self._human_busy_input(event) or len(paths) != len(event.media_urls)
+                or state is None or getattr(agent, '_interrupt_requested', False) is True):
             return ""
+        running = state.turn.running_event()
+        generation = self._current_session_run_generation(key)
+        self._capture_voice_fence(event, self._delivery_adapter_for(event.source))
         enriched_text, successful_transcripts = await self._transcribe_and_echo_pending_voice(
             event, self._delivery_adapter_for(event.source), event.source, text, log_context="Busy-steer"
         )
@@ -2990,6 +3033,11 @@ class GatewayInboundMixin(
         # Telegram can attach the same recording directly and through a reply.
         count = len(successful_transcripts)
         if count != len(paths) and count != len(await asyncio.to_thread(_dedupe_audio_paths, paths)):
+            return ""
+        if (self._voice_cancelled(event) or self._peek_session_state(key) is not state
+                or state.turn.agent is not agent or state.turn.running_event() is not running
+                or generation != self._current_session_run_generation(key)
+                or getattr(agent, '_interrupt_requested', False) is True):
             return ""
         return (enriched_text or "").strip() if paths == event.media_urls else ""
 
@@ -3083,6 +3131,7 @@ class GatewayInboundMixin(
         metadata = _interim_metadata(
             self._thread_metadata_for_source(event.source, self._reply_anchor_for_event(event))
         )
+        self._capture_voice_fence(event, adapter)
         event._gateway_pending_stt_prefetch = self._retain_background_task(asyncio.create_task(
             self._transcribe_and_echo_pending_voice(
                 event, adapter, event.source, event.text or "", log_context="Voice-queue",
@@ -3193,7 +3242,7 @@ class GatewayInboundMixin(
         # count as shown. Retry refused echoes on the claimed turn without paying for STT again.
         shown = getattr(live, "_gateway_pending_stt_shown", ())
         owed = [text for index, text in enumerate(transcripts) if index not in shown]
-        if owed and self._should_echo_stt_transcripts():
+        if owed and not self._voice_cancelled(live) and self._should_echo_stt_transcripts():
             source = event.source
             if adapter := self._delivery_adapter_for(source):
                 metadata = self._thread_metadata_for_source(source, self._reply_anchor_for_event(event))
@@ -3208,14 +3257,9 @@ class GatewayInboundMixin(
         if not self._pending_event_audio_paths(event):
             return text, []
         try:
-            key = self._session_key_for_source(source)
-            epoch = self._route_stop_epoch(key)
-            generations = getattr(adapter, "_session_generations", {})
-            generation = generations.get(key, 0)
-            invalidation = self._session_invalidation_epoch(key)
+            self._capture_voice_fence(event, adapter)
             enriched_text, transcripts = await self._transcribe_pending_audio_event_once(event, text)
-            if (epoch != self._route_stop_epoch(key) or (generation != generations.get(key, 0)
-                    and invalidation != self._session_invalidation_epoch(key))):
+            if self._voice_cancelled(event):
                 return text, []
             if metadata is _UNSET:
                 metadata = self._thread_metadata_for_source(source, self._reply_anchor_for_event(event))

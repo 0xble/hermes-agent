@@ -682,17 +682,29 @@ async def test_adapter_never_injects_machine_voice(tmp_path, monkeypatch, origin
 @pytest.mark.asyncio
 @pytest.mark.parametrize('mode', ['queue', 'steer'])
 @pytest.mark.parametrize('path', ['adapter', 'priority'])
-async def test_classic_voice_capacity_refused(tmp_path, monkeypatch, mode, path):
+@pytest.mark.parametrize('owner', ['automation', 'human', 'grace', 'setup'])
+async def test_classic_voice_capacity_refused(tmp_path, monkeypatch, mode, path, owner):
     from gateway.session_ingress import QUEUE_FULL_REPLY
     runner, authority, source, agent, sent, turn = await _setup(tmp_path, monkeypatch, mode)
-    _goal_turn(runner, source, turn, agent)
+    from gateway.run import _AGENT_PENDING_SENTINEL
+    if owner == 'automation':
+        _goal_turn(runner, source, turn, agent)
+    if owner == 'setup':
+        turn.agent = _AGENT_PENDING_SENTINEL
+    if owner == 'grace':
+        monkeypatch.setattr(runner, '_hm_in_telegram_grace', lambda *args: True)
+
+    async def partial(*args, **kwargs):
+        return 'partial', ['partial']
+
+    monkeypatch.setattr(runner, '_transcribe_and_echo_pending_voice', partial)
     key = runner._session_key_for_source(source)
     adapter = runner._delivery_adapter_for(source)
     older = MessageEvent(text='first', source=source, reply_expected=True)
     adapter._pending_messages[key] = older
     monkeypatch.setattr(runner, '_BUSY_QUEUE_MAX_PENDING', 1)
     event = MessageEvent(text='caption', message_type=MessageType.VOICE, source=source,
-                         media_urls=['note.ogg'], media_types=['audio/ogg'], reply_expected=True)
+                         media_urls=['a.ogg', 'b.ogg'], media_types=['audio/ogg'] * 2, reply_expected=True)
     try:
         if path == 'adapter':
             assert await runner._handle_active_session_busy_message(event, key)
@@ -742,6 +754,46 @@ async def test_machine_voice_keeps_envelope_before_takeover(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('race', ['interrupted', 'caption', 'successor', 'replacement', 'generation', 'stop'])
+@pytest.mark.parametrize('path', ['adapter', 'authority'])
+async def test_voice_steer_ownership(tmp_path, monkeypatch, race, path):
+    runner, authority, source, agent, sent, turn = await _setup(tmp_path, monkeypatch, 'steer')
+    key = runner._session_key_for_source(source)
+    if race == 'interrupted':
+        _goal_turn(runner, source, turn, agent)
+        agent._turn_user_intervened = agent._interrupt_requested = True
+    text = '[relay from=agent:other receipt=r1] continue this' if race == 'caption' else ''
+    event = MessageEvent(text=text, message_type=MessageType.VOICE, source=source, message_id='second',
+                         media_urls=['second.ogg'], media_types=['audio/ogg'])
+
+    async def transcribe(*args):
+        if race == 'successor':
+            turn.event = MessageEvent(text='next', source=source, message_id='next')
+        if race == 'replacement':
+            turn.agent = _RunningAgent()
+        if race == 'generation':
+            runner._begin_session_run_generation(key)
+        if race == 'stop':
+            authority.fence_route(key)
+        return 'speech', ['speech']
+
+    monkeypatch.setattr(runner, '_transcribe_pending_audio_event_once', transcribe)
+    monkeypatch.setattr(runner, '_prefetch_queued_voice_transcript', lambda *args: None)
+    try:
+        if path == 'adapter':
+            assert await runner._handle_active_session_busy_message(event, key)
+            pending = runner._delivery_adapter_for(source)._pending_messages.get(key)
+            assert pending is (None if race == 'stop' else event)
+        else:
+            assert await runner._hm_busy_preempt(event, source, key) == (race == 'stop')
+        assert not agent.steers and not agent.interrupts
+        if race == 'stop':
+            assert not sent
+    finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('stop', [True, False])
 async def test_stop_before_voice_echo(tmp_path, monkeypatch, stop):
     runner, authority, source, _, sent, _ = await _setup(tmp_path, monkeypatch, 'queue')
@@ -750,6 +802,7 @@ async def test_stop_before_voice_echo(tmp_path, monkeypatch, stop):
                          media_urls=['note.ogg'], media_types=['audio/ogg'])
 
     async def transcribe(*args):
+        event.__dict__.update(_gateway_pending_stt_text='speech', _gateway_pending_stt_transcripts=['speech'])
         if stop:
             authority.fence_route(key)
         return 'speech', ['speech']
@@ -758,7 +811,9 @@ async def test_stop_before_voice_echo(tmp_path, monkeypatch, stop):
     monkeypatch.setattr(runner, '_should_echo_stt_transcripts', lambda: True)
     try:
         runner._prefetch_admitted_voice(event)
-        await event._gateway_pending_stt_prefetch
+        restored = MessageEvent(text='', message_type=MessageType.VOICE, source=source, message_id='stop-echo',
+                                media_urls=['saved/note.ogg'], media_types=['audio/ogg'])
+        await runner._adopt_admitted_voice(restored)
         assert len(sent) == int(not stop)
     finally:
         authority.db.close()
