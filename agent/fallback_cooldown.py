@@ -9,7 +9,8 @@ import logging
 import math
 import time
 
-from agent.error_classifier import FailoverReason
+from agent.error_classifier import FailoverReason, _extract_error_body, _from_cause_chain, _headers_of
+from agent.retry_utils import parse_retry_after_seconds
 from agent.fallback_session_route import mark_fallback_route  # re-exported for the fallback walk
 
 logger = logging.getLogger(__name__)
@@ -280,17 +281,29 @@ def _cycle_reset(payload, now):
     return None
 
 
+def _overload_hint(payload, retry, hint):
+    from agent.shared_primary_cooldown import _plausible_reset
+    now = time.time()
+    for key in ("resets_at", "reset_at"):
+        raw = payload.get(key)
+        if _plausible_reset(_provider_reset_epoch(raw), now):
+            return OverloadReset(raw, raw)
+    for raw in (payload.get("resets_in_seconds"), payload.get("retry_after"), retry):
+        seconds = parse_retry_after_seconds(raw)
+        if seconds and _plausible_reset(now + seconds, now):
+            return OverloadReset(now + seconds, raw)
+    return hint
+
+
 def route_reset_hint(classified, context, error):
     """Retry-After is a minimum wait, never evidence of a billing-cycle renewal."""
     hint = context.get("reset_at") if isinstance(context, dict) else None
-    body = getattr(error, "body", None)
-    payload = body if isinstance(body, dict) else {}
+    payload = _extract_error_body(error)
     if isinstance(payload.get("error"), dict):
         payload = payload["error"]
-    headers = getattr(getattr(error, "response", None), "headers", None) or {}
+    headers = _from_cause_chain(error, _headers_of, {})
     retry = headers.get("Retry-After") or headers.get("retry-after")
     if (getattr(classified, "error_context", None) or {}).get("monthly_quota"):
-        from agent.retry_utils import parse_retry_after_seconds
         from agent.shared_primary_cooldown import _plausible_reset
         now = time.time()
         cycle = _cycle_reset(payload, now)
@@ -298,10 +311,8 @@ def route_reset_hint(classified, context, error):
         floor = max(_plausible_reset(value, now) or 0 for value in minima)
         return MonthlyQuota(max(cycle or 0, floor, _plausible_reset(_provider_reset_epoch(hint), now) or 0),
                             cycle is not None)
-    if getattr(classified, "reason", None) == FailoverReason.overloaded and hint is not None:
-        raw = next((payload[k] for k in ("resets_at", "reset_at", "resets_in_seconds", "retry_after")
-                    if payload.get(k) not in (None, "")), retry)
-        return OverloadReset(hint, raw if raw is not None else hint)
+    if getattr(classified, "reason", None) == FailoverReason.overloaded:
+        return _overload_hint(payload, retry, hint)
     return hint
 
 

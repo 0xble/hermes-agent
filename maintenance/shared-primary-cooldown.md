@@ -70,6 +70,7 @@ omits the renewal date. Use the provider's valid cycle reset, otherwise recheck 
 reset from a recheck. Neither a concurrent throttle nor an overload can shorten that
 hold. Primary requests and fallback binds compete for the same probe lease. The
 listed deadline includes the lease so reviewers do not fan out while a probe runs.
+An undated recheck survives idle periods beyond the ordinary stale-record grace.
 Only a successful response from that route proves recovery.
 
 An ordinary transient failure with no provider reset is not quota evidence, so its shared window is

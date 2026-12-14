@@ -357,6 +357,8 @@ def quota_reset_outlasts_retry_wait(api_error: Any, classified: Any) -> bool:
     later than one capped retry wait (``RETRY_AFTER_CAP_S``) can reach. Each retry would sleep the
     full cap and meet the same wall, so the route is spent for this turn: move to the next chain
     entry now, or end the turn naming the reset. A reset inside the cap is still waited out."""
+    if (getattr(classified, "error_context", None) or {}).get("monthly_quota"):
+        return True  # An undated cycle wall also requires a shared recheck, not a local retry.
     from agent.retry_utils import RETRY_AFTER_CAP_S, provider_retry_after_seconds
     from agent.turn_recovery import _usage_window_as_quota_wall
     reason = getattr(getattr(classified, "reason", None), "value", None)

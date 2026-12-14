@@ -343,11 +343,13 @@ def _record_reset(entry, now):
     return _plausible_reset(entry.get("reset_at", 0), max(now, min(recorded, now + 300)))
 
 
-def _route_window(reason, hint, now, *, warn=True):
+def _route_window(reason, hint, now, *, warn=True, previous=None):
     reset = _plausible_reset(_provider_reset_epoch(hint), now)
     if isinstance(hint, MonthlyQuota):
         if reset and hint.renewal:
             return reset, "confirmed"
+        if previous and previous.get("monthly_quota") == "recheck" and _active(previous, now):
+            return max(reset or 0, float(previous["reset_at"])), "recheck"
         return max(reset or 0, now + _RECHECK_SECONDS), "recheck"
     if getattr(reason, "value", reason) == FailoverReason.overloaded.value and reset and reset > now + _RECHECK_SECONDS:
         if warn:
@@ -371,6 +373,8 @@ def _stale(entry: Any, now: float) -> bool:
     probe_until = _finite_float(entry.get("probe_until"))
     if entry.get("probe_owner") and probe_until is not None and probe_until > now:
         return False  # A valid long-request lease outlasts the expired-record grace.
+    if entry.get("monthly_quota") == "recheck":
+        return False  # Idle time is not evidence of renewal. Keep the single-probe gate.
     window = min(max(0.0, reset_at - recorded_at), float(_MAX_BACKOFF_SECONDS))
     return now > reset_at + max(float(_STALE_GRACE_FLOOR_SECONDS), window)
 
@@ -535,6 +539,9 @@ def active_cooldown(route: tuple[str, str, str]) -> dict[str, Any] | None:
 
 def _keep_window(old, reason, monthly, requested_reset):
     if old.get("monthly_quota"):
+        if monthly == old["monthly_quota"] == "recheck":
+            # Only an explicit retry minimum can extend the existing estimate.
+            return requested_reset <= float(old["reset_at"])
         # A fresh provider date can replace an estimate. No weaker signal can move it.
         return monthly != "confirmed" or (
             old["monthly_quota"] == "confirmed" and float(old["reset_at"]) >= requested_reset)
@@ -573,7 +580,6 @@ def arm_cooldown(
         # future caller reaches this durable writer without going through the arming helper.
         return None
     now = time.time()
-    requested_reset, monthly = _route_window(reason, reset_at, now)
     route = canonical_route(route)
     key = route_key(provider=route[0], base_url=route[1], model=route[2])
     try:
@@ -603,6 +609,7 @@ def arm_cooldown(
             old_reset = float(old.get("reset_at", 0) or 0) if still_active else 0.0
             if still_active and old.get("probe_owner") and old.get("monthly_quota"):
                 return None  # Only the lease owner can settle a monthly probe.
+            requested_reset, monthly = _route_window(reason, reset_at, now, previous=old)
             if still_active and old_reset > now and _keep_window(old, reason, monthly, requested_reset):
                 if changed:
                     _write_state(path, state)
@@ -926,20 +933,26 @@ def settle_fallback_probe(agent, *, reason, reset_at=None) -> bool:
     return _release_probe(route, record["outage_id"], record["probe_owner"])
 
 
-def admit_cached_fallback(agent) -> bool:
+def admit_live_route(agent) -> bool:
     """A route bound before another worker hit a cycle limit still needs admission."""
-    if not getattr(agent, "_provider_fallback_active", False):
-        return True
+    fallback = getattr(agent, "_provider_fallback_active", False)
     route = live_route_from_agent(agent)
     claim = claim_monthly_fallback(route)
     if claim.kind == ProbeClaimKind.CLEARED:
         return True
     if claim.kind == ProbeClaimKind.CLAIMED:
-        agent._shared_fallback_cooldown_record = claim.record
+        if fallback:
+            agent._shared_fallback_cooldown_record = claim.record
+        else:
+            agent._shared_primary_cooldown_record = claim.record
+            agent._shared_primary_probe_token = claim.token
         return True
-    held = getattr(agent, "_shared_fallback_cooldown_record", None)
-    if (isinstance(held, dict) and held.get("probe_owner") and claim.record
-            and held["probe_owner"] == claim.record.get("probe_owner")):
+    if fallback:
+        held = getattr(agent, "_shared_fallback_cooldown_record", None)
+        owner = held.get("probe_owner") if isinstance(held, dict) else None
+    else:
+        owner = _probe_token_value(getattr(agent, "_shared_primary_probe_token", None))
+    if owner and claim.record and owner == claim.record.get("probe_owner"):
         return True
     # Walk the configured chain without attributing a new failure to the cached route.
     agent._fallback_index = 0

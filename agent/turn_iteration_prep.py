@@ -405,12 +405,12 @@ def begin_iteration(
             )
         return _verdict("break")
 
-    from agent.shared_primary_cooldown import admit_cached_fallback
+    from agent.shared_primary_cooldown import admit_live_route
     previous_prompt = getattr(agent, "_cached_system_prompt", None)
-    if not admit_cached_fallback(agent):
+    if not admit_live_route(agent):
         _turn_exit_reason = "monthly_quota_exhausted"
         final_response = (
-            "The fallback model reached its monthly quota and no other route is available. "
+            "The model reached its monthly quota and no other route is available. "
             "Try another model with /model."
         )
         return _verdict("break")

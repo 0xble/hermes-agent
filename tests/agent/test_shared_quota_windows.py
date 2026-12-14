@@ -139,11 +139,75 @@ def test_retry_minimum_is_not_monthly_renewal(field, delay):
     assert record["monthly_quota"] == "recheck"
 
 
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_response_only_renewal(wrapped):
+    msg = "You've reached your monthly usage limit for this billing cycle."
+    import httpx
+    inner = httpx.HTTPStatusError("HTTP 429", request=httpx.Request("GET", ROUTE[1]),
+                                  response=httpx.Response(429, json={
+                                      "error": {"message": msg, "reset_at": NOW + 10 * DAY}}))
+    err: Exception = inner
+    if wrapped:
+        err = Exception("provider error")
+        err.__cause__ = inner
+    hint = cooldown.route_reset_hint(classify_api_error(err), extract_api_error_context(err), err)
+    assert hint == cooldown.MonthlyQuota(NOW + 10 * DAY, True)
+
+
+def test_longer_retry_minimum_survives_concurrent_monthly_failures(monkeypatch):
+    store.arm_cooldown(ROUTE, reason="rate_limit", reset_at=monthly())
+    monkeypatch.setattr(time, "time", lambda: NOW + 120)
+    store.arm_cooldown(ROUTE, reason="rate_limit", reset_at=monthly())
+    record = store.active_cooldown(ROUTE)
+    assert record and record["reset_at"] == NOW + DAY
+    store.arm_cooldown(ROUTE, reason="rate_limit", reset_at=cooldown.MonthlyQuota(NOW + 2 * DAY, False))
+    record = store.active_cooldown(ROUTE)
+    assert record and record["reset_at"] == NOW + 2 * DAY
+
+
+def test_idle_primary_requires_one_recheck(monkeypatch):
+    from tests.agent.test_quota_429_advances_chain import h
+    agent = h._agent("cron", with_fallback=False)
+    route = store.live_route_from_agent(agent)
+    store.arm_cooldown(route, reason="rate_limit", reset_at=monthly())
+    monkeypatch.setattr(time, "time", lambda: NOW + 3 * DAY)
+    owner = store.claim_monthly_fallback(route)
+    assert owner.token
+    result, calls, _ = h._drive(agent, lambda *_: h._ok("unexpected"))
+    assert not calls and result["failure_reason"] == "rate_limit"
+    monkeypatch.setattr(time, "time", lambda: NOW + 4 * DAY)
+
+    def recover(*args):
+        # _drive replaces the provider wrapper that normally settles successful requests.
+        response = h._ok("recovered")
+        assert store.primary_probe_is_owned(agent)
+        assert store.complete_primary_recovery(agent)
+        return response
+
+    result, calls, _ = h._drive(agent, recover)
+    assert len(calls) == 1 and result["final_response"] == "recovered"
+    assert store.read_cooldown(route) is None
+
+
+def test_monthly_last_route_does_not_spend_retry_budget():
+    from tests.agent.test_quota_429_advances_chain import h
+    agent = h._agent("cron", with_fallback=False)
+    def request(*args):
+        raise h._ProviderError(429, "You've reached your monthly usage limit for this billing cycle.")
+    result, calls, _ = h._drive(agent, request)
+    assert len(calls) == 1 and result["failed"]
+    result, calls, _ = h._drive(agent, request)
+    assert not calls and result["failure_reason"] == "rate_limit"
+
+
 def test_raw_overload_header_survives_extraction(caplog):
     from tests.agent.test_noninteractive_fallback_retry import _ProviderError
     err = _ProviderError(529, "overloaded", retry_after="172800")
+    err.body = {"error": {"reset_at": "unknown"}}
     hint = cooldown.route_reset_hint(classify_api_error(err), extract_api_error_context(err), err)
     store.arm_cooldown(ROUTE, reason="overloaded", reset_at=hint)
+    record = store.active_cooldown(ROUTE)
+    assert record and record["reset_at"] == NOW + DAY
     assert "172800" in caplog.text
 
 
