@@ -20,10 +20,12 @@ _WRITE_RETRY_MIN_S, _WRITE_RETRY_MAX_S = 0.25, 5.0
 
 
 def held_runtime_refusal(event, result):
+    from gateway.platforms.event import is_goal_continuation_event
     from gateway.session_results import execution_result
     captured = execution_result.get()
-    if not (event.internal and isinstance(result, dict)
-            and result.get('pre_execution_runtime_refusal') and captured is not None):
+    # Native goal wakes retain non-internal display semantics. Trust the FIFO, not inbound text.
+    if not (captured is not None and isinstance(result, dict) and result.get('pre_execution_runtime_refusal')
+            and (event.internal or (captured.get('automation_claim') and is_goal_continuation_event(event)))):
         return False
     captured['terminal_result'] = result
     return True

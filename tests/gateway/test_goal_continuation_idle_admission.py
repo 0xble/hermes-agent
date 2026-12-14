@@ -195,6 +195,107 @@ async def test_handed_off_continuation_executes_as_a_goal_turn(parked, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["capacity", "lease"])
+async def test_unexecuted_wake_reclaims_same_row_after_refusal(parked, monkeypatch, boundary):
+    from types import SimpleNamespace
+    from gateway import session_automation_retry as retry
+    from gateway.session_contract import SessionRef
+    from gateway.turn_lease import TurnLeaseTimeoutError
+    from tests.gateway.test_max_concurrent_sessions import _occupy_session
+
+    runner, _, authority, _, sid, key, _, rows, _ = parked
+    ref = SessionRef(authority.profile_id, sid)
+    await runner._goal_wakeup_fire_one(sid)
+    live = authority.sessions[sid]
+    row, _ = await authority._claim_next(ref, live)
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(retry, 'time', SimpleNamespace(time=lambda: clock.now))
+    if boundary == "capacity":
+        runner.config.max_concurrent_sessions = 1
+        busy = _occupy_session(runner)
+    else:
+        runner._handle_message_with_agent.side_effect = TurnLeaseTimeoutError(
+            sid, owner_key=key, generation=1, wait_seconds=0)
+    assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
+    assert rows()[0]['status'] == 'queued'
+    if boundary == "capacity":
+        runner._running_agents.pop(busy)
+    runner._handle_message_with_agent.reset_mock(side_effect=True)
+    monkeypatch.setattr(runner, '_defer_post_turn_hooks', lambda **kw: asyncio.sleep(0))
+    clock.now = retry.retry_state(authority.db, row['admission_id'])['due_at']
+    await authority._drain(ref)
+    runner._handle_message_with_agent.assert_awaited_once()
+    settled, = rows()
+    assert settled['status'] == 'terminal' and settled['admission_id'] == row['admission_id']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refuse", [True, False])
+async def test_resume_supersedes_delayed_judgment(parked, monkeypatch, refuse):
+    from gateway import session_route_wake
+
+    runner, _, _, source, sid, key, manager, rows, _ = parked
+    manager.stop_waiting()
+    admit = session_route_wake.admit_route_wake_receipt
+    resumed = []
+
+    async def resume_first(*args, **kwargs):
+        current = goals.GoalManager(sid)
+        current.pause()
+        resumed.append(current.resume())
+        return None if refuse else await admit(*args, **kwargs)
+
+    monkeypatch.setattr(session_route_wake, 'admit_route_wake_receipt', resume_first)
+    await _run_hook(runner, source, key)
+    state = goals.load_goal(sid)
+    assert state is not None and resumed and not rows() and not state.waiting_since
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('control', ['wait', 'resume', 'evaluation'])
+@pytest.mark.parametrize('budget', [0, 1])
+async def test_late_failure_cannot_overwrite_new_owner(parked, control, budget):
+    runner, _, _, source, sid, _, manager, _, _ = parked
+    manager.stop_waiting()
+    event = runner._synthetic_prompt_event(source, 'continue', reply_expected=False,
+        goal_continuation=True, goal_session_id=sid, goal_state=manager.state)
+    event.metadata['gateway_internal_retry_count'] = budget
+    if control == 'wait':
+        manager.wait_for_seconds(60, 'new barrier')
+    elif control == 'resume':
+        manager.pause()
+        manager.resume()
+    else:
+        manager.state.last_turn_at = event.metadata['goal_continuation_created_at'] + 1
+        manager._save()
+    before = goals.load_goal(sid)
+    assert before is not None
+    await runner._run_post_turn_hooks(agent_result={'failed': True, 'failure_retryable': True},
+                                      source=source, is_internal=True, event=event)
+    assert goals.load_goal(sid) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('terminal_goal', [True, False])
+async def test_failure_settles_only_terminal_wake(parked, terminal_goal):
+    from gateway.platforms.base import MessageEvent
+
+    runner, _, _, source, sid, _, manager, _, _ = parked
+    manager.stop_waiting()
+    wake = runner._synthetic_prompt_event(source, 'continue', reply_expected=False,
+        goal_continuation=True, goal_session_id=sid, goal_state=manager.state)
+    wake.metadata['gateway_internal_retry_count'] = 1
+    human = MessageEvent(text='follow up', source=source)
+    head, tail = (human, wake) if terminal_goal else (wake, human)
+    head._post_turn_goal_identity = runner._post_turn_goal_identity(tail, queued=True)
+    await runner._run_post_turn_hooks(agent_result={'failed': True, 'failure_retryable': True},
+                                      source=source, is_internal=head.internal, event=head)
+    state = goals.load_goal(sid)
+    assert state is not None and not state.waiting_since
+    assert state.status == ('paused' if terminal_goal else 'active')
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("case, budget", [
     ("refused", 1), ("failed", 0), ("policy", 0), ("terminal", 0),
     ("restart", 0), ("restart", 1), ("executed", 0), ("not_requeued", 0),
@@ -349,7 +450,8 @@ async def test_retained_spool_is_not_handed_off_twice(parked, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_local_chat_goal_wait_is_admitted_by_the_watcher(tmp_path, monkeypatch):
+@pytest.mark.parametrize("attach", [False, True])
+async def test_local_chat_goal_wait_is_admitted_by_the_watcher(tmp_path, monkeypatch, attach):
     from hermes_state_runtime import list_session_admissions
     from tests.gateway.test_session_end_delegations import _local
 
@@ -360,6 +462,18 @@ async def test_local_chat_goal_wait_is_admitted_by_the_watcher(tmp_path, monkeyp
     manager.stop_waiting()
     # What a refused managed admission leaves behind: the watcher owns an immediately due wait.
     assert _hand_off(manager, authority)
+    if attach:
+        from types import SimpleNamespace
+
+        async def attach_viewer(*args, **kwargs):
+            authority.viewer_automation = {ref.session_id: SimpleNamespace(subscriptions={ref.session_id: True})}
+            return True
+
+        with patch('gateway.wake.automatic_route_available', attach_viewer):
+            await runner._goal_wakeup_fire_one(ref.session_id)
+        state = goals.load_goal(ref.session_id)
+        assert state is not None and state.waiting_since
+        authority.viewer_automation.clear()
 
     await runner._goal_wakeup_fire_one(ref.session_id)
     await runner._goal_wakeup_fire_one(ref.session_id)

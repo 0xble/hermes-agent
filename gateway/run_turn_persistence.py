@@ -876,7 +876,8 @@ class GatewayTurnPersistenceMixin:
         with suppress(Exception):
             from hermes_cli.goal_turn_outcome import model_final_response
             from gateway.platforms.event import is_goal_continuation_event
-            if is_goal_continuation_event(event):
+            from gateway.run_goal_wait import settlement_event
+            if is_goal_continuation_event(settlement_event(event)):
                 event._goal_turn_outcome = {key: agent_result[key] for key in (
                     "failed", "completed", "interrupted", "interrupt_source", "failure_retryable", "failure_reason",
                 ) if key in agent_result}

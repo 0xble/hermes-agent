@@ -109,6 +109,7 @@ def continuation_pending(state: GoalState | None, decided: GoalState) -> bool:
     # dispatch stamp even before the next evaluation, so neither producer can re-arm it.
     return (state is not None and state.status == "active" and not state.waiting_since
             and state.created_at == decided.created_at and state.last_turn_at == decided.last_turn_at
+            and state.last_resumed_at == decided.last_resumed_at
             and state.last_automatic_continuation_at == decided.last_automatic_continuation_at)
 
 

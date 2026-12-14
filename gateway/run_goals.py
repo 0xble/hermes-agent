@@ -28,7 +28,7 @@ from gateway.platforms.event import (
 )
 from hermes_cli.goal_notices import HIDDEN, notice_level
 from gateway.run_background_admission import BACKGROUND_RESERVATION_ATTR
-from gateway.run_goal_wait import late_retry_spent, pause_failed_goal
+from gateway.run_goal_wait import late_retry_spent, pause_failed_goal, settlement_event
 from gateway.run_loop_wake import GatewayLoopWakeMixin
 
 if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
@@ -685,7 +685,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                 logger.debug("goal stop: notice failed: %s", exc)
             return True
 
-    def _post_turn_goal_identity(self, event) -> dict[str, Any]:
+    def _post_turn_goal_identity(self, event, *, queued=False) -> dict[str, Any]:
         """Plain-data identity of the turn whose response the post-turn goal judge evaluates."""
         if event is None:
             return {"user_turn": False, "goal_instance": None, "loop_tick": None}
@@ -702,7 +702,12 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             legacy_tick = metadata.get("gateway_loop_tick")
             if isinstance(legacy_tick, (list, tuple)) and len(legacy_tick) == 2:
                 loop_tick = list(legacy_tick)
-        return {"user_turn": self._is_user_turn_event(event),
+        wake = {key: metadata[key] for key in (
+            GOAL_CONTINUATION_METADATA_KEY, "goal_continuation_session_id", "goal_continuation_instance",
+            "goal_continuation_created_at", "gateway_internal_retry_count",
+        ) if key in metadata} if queued and instance is not None else None
+        return {**({"terminal_wake": wake} if wake else {}),
+                "user_turn": self._is_user_turn_event(event),
                 "goal_instance": instance if type(instance) in (int, float) else None,
                 "loop_tick": loop_tick}
 
@@ -968,7 +973,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         owner = post_delivery_owner.get()
         register = getattr(adapter, 'register_post_delivery_callback', None)
         fifo_owned = captured is not None and captured.get('post_delivery_owned') is True
-        if fifo_owned and is_goal_continuation_event(event):
+        if fifo_owned and is_goal_continuation_event(settlement_event(event)):
             from gateway.run_interrupt_cause import is_owner_shutdown_interrupt
             outcome = captured.get("terminal_result", captured.get("result"))
             if isinstance(outcome, dict) and outcome.get("interrupted") and is_owner_shutdown_interrupt(outcome):
@@ -1127,7 +1132,8 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             return None
         instance = self._post_turn_goal_identity(event).get("goal_instance")
         turn_state = getattr(self, "_peek_session_state", lambda _key: None)(entry_key)
-        turn_started_at = (turn_state.conversation.last_turn_started_at or None) if turn_state else None
+        turn_started_at = (event.metadata or {}).get("goal_continuation_created_at") or (
+            turn_state.conversation.last_turn_started_at if turn_state else None)
         def _rearm():
             from hermes_cli.goals import GoalManager
             mgr = GoalManager(session_entry.session_id, default_max_turns=self._goal_max_turns_from_config(),
@@ -1165,6 +1171,8 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         from gateway.platforms.base_post_delivery import turn_run_generation
         if viewer_driven(active_authority(self), getattr(source, "chat_id", None)):
             return  # the classic CLI viewer judges and continues through ``session.automation``
+        opening_event = event
+        event = settlement_event(event)
         if event is not None and is_goal_continuation_event(event):
             # Delivery returns text or None. The FIFO's executor, not that display value,
             # knows whether the claim ran and who owns its next attempt.
@@ -1177,10 +1185,10 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                 agent_result = outcome
             elif not isinstance(agent_result, dict):
                 agent_result = getattr(event, "_goal_turn_outcome", agent_result)
-        final_text = self._final_text_for_post_turn_hooks(agent_result, event)
+        final_text = self._final_text_for_post_turn_hooks(agent_result, opening_event)
         from hermes_cli.goal_turn_outcome import is_successful_goal_turn
         successful = not self._turn_failed() and is_successful_goal_turn(
-            agent_result, final_text, succeeded=getattr(event, "_agent_turn_succeeded", None),
+            agent_result, final_text, succeeded=getattr(opening_event, "_agent_turn_succeeded", None),
         )
         if not successful:
             final_text = ""
@@ -1231,11 +1239,13 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             origin = turn_origin_for_event(event)
             reason = "non-retryable goal continuation failure" if non_retryable else "synthetic turn retry exhausted"
             logger.warning("%s: session=%s origin=%s", reason, getattr(session_entry, "session_id", "unknown"), origin)
-            if origin == "goal_loop":
+            if is_goal_continuation_event(event) and (invalidation_epoch is None or invalidation_epoch ==
+                    self._session_invalidation_epoch(self._session_key_for_source(source))):
                 try:
                     await asyncio.to_thread(pause_failed_goal, session_entry.session_id, event.metadata, reason)
                 except Exception:
                     logger.warning("could not pause goal after synthetic turn failure", exc_info=True)
+        event = opening_event
         # Failed/interrupted turns stay out of /goal. Successful empty turns still carry
         # tool evidence; an in-flight /loop tick always needs release/rescheduling.
         # The terminal turn's identity: a queued chain carries its last turn's, not the head's.
@@ -1878,6 +1888,8 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             return
         # The barrier check ran off-loop; a turn, adapter guard, or queued event may have appeared
         # while it was running. Re-check every admission fence before clearing or injecting.
+        if local_adapter is not None and viewer_driven(local_adapter.authority, source.chat_id):
+            return
         if self._goal_wake_busy(key, adapter, source if local else None):
             return
         from gateway.run_goal_wait import dispatch_goal_wait

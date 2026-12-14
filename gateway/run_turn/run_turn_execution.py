@@ -1111,7 +1111,7 @@ class GatewayTurnExecutionMixin:
                     if pending_event is not None and pending_event.internal else None),
                 # The chain's single post-turn judge evaluates the TERMINAL turn's response, so it
                 # must see that turn's goal-continuation identity and origin, not the head's.
-                "queued_terminal_goal_identity": self._post_turn_goal_identity(pending_event),
+                "queued_terminal_goal_identity": self._post_turn_goal_identity(pending_event, queued=True),
             }
         return merged
 

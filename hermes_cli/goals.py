@@ -1082,6 +1082,7 @@ class GoalState:
     waiting_retry_count: int = 0
     # A late retry spool can arrive after the immutable wake has already been admitted.
     spent_retry_wake_at: float = 0.0
+    last_resumed_at: float = 0.0  # A resume owns a fresh wake even without a new evaluation.
     # Spool ids already handed to the watcher (capped): fences a spool whose unlink failed.
     handed_off_wakes: list[str] = field(default_factory=list)
     contract: GoalContract = field(default_factory=GoalContract)
@@ -1120,7 +1121,7 @@ class GoalState:
             "consecutive_continuation_failures", "waiting_retry_count")}
         floats = {k: float(data.get(k) or 0.0) for k in (
             "created_at", "last_turn_at", "waiting_until", "waiting_since",
-            "last_automatic_continuation_at", "spent_retry_wake_at")}
+            "last_automatic_continuation_at", "spent_retry_wake_at", "last_resumed_at")}
         def opt_str(key: str) -> Optional[str]: return str(data[key]) if data.get(key) else None
         def opt_bool(key: str) -> Optional[bool]: return None if data.get(key) is None else bool(data[key])
         return cls(

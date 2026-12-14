@@ -18,6 +18,19 @@ def _settled(task):
         task.exception()  # the observer may already have been cancelled
 
 
+def settlement_event(event):
+    """Keep the delivery anchor intact, but never retry a chain's opener for its tail's failure."""
+    identity = getattr(event, "_post_turn_goal_identity", None)
+    if not isinstance(identity, dict):
+        return event
+    wake = identity.get("terminal_wake")
+    if not wake:
+        return None
+    terminal = copy.copy(event)
+    terminal.metadata = dict(wake)
+    return terminal
+
+
 def late_retry_spent(metadata):
     from hermes_cli.goals import load_goal
     from hermes_cli.session_controls import compression_successor
@@ -46,7 +59,10 @@ def pause_failed_goal(session_id, metadata, reason):
         target = compression_successor(session_id, cursor=conn) or session_id
         manager = GoalManager(target, cursor=conn)
         state = manager.state
-        if state is not None and state.status == "active" and state.created_at == instance:
+        stamp = metadata.get("goal_continuation_created_at", 0)
+        if (state is not None and state.status == "active" and state.created_at == instance
+                and not state.waiting_since and type(stamp) in (int, float)
+                and max(state.last_turn_at, state.last_resumed_at) <= stamp):
             manager.pause(reason, by="system")
 
     db = _get_session_db()
@@ -122,6 +138,9 @@ def goal_wait_guard(authority, event):
         from hermes_cli.session_controls import (
             _definition_fingerprint, _wake_session_matches, compression_successor,
         )
+        from gateway.session_viewer_automation import viewer_driven
+        if event.source.platform == Platform.LOCAL and viewer_driven(authority, event.source.chat_id):
+            raise RuntimeStoreError('admission_conflict', field='goal_viewer')
         marks = ','.join('?' * len(owners))
         if conn.execute(f"SELECT 1 FROM session_admissions WHERE target_session_id IN ({marks}) "
                         "AND status IN ('queued','started') "

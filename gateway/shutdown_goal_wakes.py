@@ -81,7 +81,7 @@ def _goal_wake_superseded(state, metadata):
     # Age alone is never sufficient: only parked goals have a polling backstop.
     return (isinstance(queued_at, (int, float)) and not isinstance(queued_at, bool)
             and math.isfinite(queued_at) and queued_at > 0
-            and state.last_turn_at > queued_at)
+            and max(state.last_turn_at, state.last_resumed_at) > queued_at)
 
 
 def _wake_identities(data):

@@ -334,6 +334,7 @@ class GoalRevisionsMixin:
 
     @staticmethod
     def _resume_state(state, *, reset_budget: bool) -> None:
+        state.last_resumed_at = time.time()
         state.status = "active"
         state.paused_reason = None
         state.paused_by = ""
@@ -362,7 +363,7 @@ class GoalRevisionsMixin:
                 return None
             if expected_instance is not None and state.created_at != expected_instance:
                 return None
-            if turn_started_at is not None and state.last_turn_at > turn_started_at:
+            if turn_started_at is not None and max(state.last_turn_at, state.last_resumed_at) > turn_started_at:
                 return None  # a newer turn was already judged; nothing is stranded
             failures = state.consecutive_continuation_failures + 1
             if failures >= max_empty:

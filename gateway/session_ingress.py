@@ -644,7 +644,8 @@ async def execute_admission(authority, ref, row):
     from gateway.session_operator import is_viewer_input
     viewer_token = viewer_turn.set(live if is_viewer_input(row) else None)
     api_token = api_execution.set(None)
-    captured = {'post_delivery_owned': True}
+    from gateway.session_automation_retry import is_automation
+    captured = {'post_delivery_owned': True, 'automation_claim': is_automation(row)}
     result_token = execution_result.set(captured)
     token = executing_admission.set(True)
     # This drain, not the handler's unwind, releases the turn's crash marker (see below).
