@@ -93,6 +93,7 @@ def test_precooled_review_child_keeps_the_spare_credentials_through_its_startup_
     cfg = dict(provider="custom:openai-proxy", model="gpt-6.3-astra", fallback_chain=[SPARE])
     _offline_home(tmp_path, monkeypatch, {"auxiliary": {"review": cfg}}, pool="openai-proxy")
     with closing(_parent()) as parent:
+        parent.reasoning_override = parent.reasoning_config = {"enabled": False}
         route = route_for_config(_load_review_credentials_cfg(), parent)
 
         def build():
@@ -106,6 +107,7 @@ def test_precooled_review_child_keeps_the_spare_credentials_through_its_startup_
             _lease_child_credential(child)
             assert child.api_key == "spare-fixture"
             assert child.api_mode == "anthropic_messages"
+            assert child._pre_fallback_reasoning_override == parent.reasoning_override
 
 
 def test_routed_background_fork_shares_named_primary_cooldown(tmp_path, monkeypatch):
@@ -125,7 +127,8 @@ def test_routed_background_fork_shares_named_primary_cooldown(tmp_path, monkeypa
             assert child.api_key == "spare-fixture"
 
 
-def test_first_request_overload_digests_only_the_spare_history(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", ["overload", "content_filter"])
+def test_first_request_failover_digests_only_the_spare_history(tmp_path, monkeypatch, failure):
     from types import SimpleNamespace
 
     class Overloaded(RuntimeError):
@@ -145,6 +148,10 @@ def test_first_request_overload_digests_only_the_spare_history(tmp_path, monkeyp
         def request(kwargs, **unused):
             calls.append((child.model, json.dumps(kwargs["messages"])))
             if child.model == parent.model:
+                if failure == "content_filter":
+                    message = SimpleNamespace(role="assistant", content="", tool_calls=None)
+                    return SimpleNamespace(id="filtered", model=child.model, usage=None,
+                                           choices=[SimpleNamespace(message=message, finish_reason=failure)])
                 raise Overloaded("503 Service Unavailable: overloaded")
             assert child.context_compressor.context_length == 32000
             return SimpleNamespace(id="r", model=child.model, stop_reason="end_turn", type="message",
@@ -161,6 +168,7 @@ def test_first_request_overload_digests_only_the_spare_history(tmp_path, monkeyp
         assert "Earlier conversation digest" in replay and history[0]["content"] not in replay
         assert history[-1]["content"] in replay and "Check this history" in replay
         assert result["final_response"] == "Reviewed."
+        assert child._review_input_token_budget == 24000
 
 
 @pytest.mark.parametrize("before_construction", [True, False])
@@ -240,6 +248,7 @@ def test_policy_only_review_keeps_the_delegation_primary(tmp_path, monkeypatch, 
         assert routes[0].creds["api_key"] == "primary-fixture"
         assert routes[0].routing_cfg["fallback_providers"] == review["fallback_chain"]
         assert routes[0].reasoning_effort == review.get("reasoning_effort")
+        assert routes[0].request is None
 
 
 def test_review_policy_cannot_inject_routes_into_another_profile(tmp_path):

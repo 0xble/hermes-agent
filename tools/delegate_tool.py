@@ -364,8 +364,12 @@ def _build_child_agent(
             bind_private_session(getattr(child, "session_id", None), parent_private_dir)
     # An inherited explicit pick stays explicit, so an orchestrator's own children keep it too.
     if profile_home is None and explicit_parent_reasoning(parent_agent) is not None:
-        rc = child.reasoning_config
-        child.reasoning_override = dict(rc) if isinstance(rc, dict) else rc
+        if getattr(child, "_fallback_activated", False):
+            # Constructor cooldown already switched the child to its spare.
+            child._pre_fallback_reasoning_override = rt["reasoning_config"]
+        else:
+            rc = child.reasoning_config
+            child.reasoning_override = dict(rc) if isinstance(rc, dict) else rc
     _apply_child_cache_ttl(child)
     if child_session_db is not None:
         child._owns_session_db = True  # released by the child's close(), never by the parent

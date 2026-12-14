@@ -503,6 +503,8 @@ def with_route_policy(route: TaskRoute, policy: Mapping[str, Any]) -> TaskRoute:
     applied; its primary and credentials stay as resolved. An explicit ``[]`` chain disables fallback."""
     if route.error:
         return route
+    # A durable delegation request cannot reconstruct the internal policy.
+    route = replace(route, request=None)
     if route.profile_home is not None:
         # A profile owns its credentials and reasoning. The caller may disable fallback, not inject routes.
         if policy.get("fallback_providers") == []:
