@@ -863,7 +863,8 @@ def _action_create(a: dict[str, Any]) -> str:
 
 
 def _action_list(a: dict[str, Any]) -> str:
-    jobs = [_format_job(job, listed=True) for job in list_jobs(include_disabled=a["include_disabled"])]
+    rows = list_jobs(include_disabled=a["include_disabled"], include_latest=False, require_live=True)
+    jobs = [_format_job(job, listed=True) for job in rows]
     _result = {"success": True, "count": len(jobs), "jobs": jobs}
     # Same inert-job class as create; an empty list has nothing inert.
     if jobs:

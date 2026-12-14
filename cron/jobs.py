@@ -2337,18 +2337,32 @@ def job_running_state(job: dict[str, Any], **lookup: Any) -> dict:
             "run_started_at": claim.get("started_at", claim.get("at")) if live else None}
 
 
-def list_jobs(include_disabled: bool = False) -> list[dict[str, Any]]:
-    """List all jobs, optionally including disabled ones."""
+def list_jobs(
+    include_disabled: bool = False, *, include_latest: bool = True, require_live: bool = False
+) -> list[dict[str, Any]]:
+    """List jobs with batched execution status and optional run history.
+
+    Callers that rely on running status can reject an unavailable ledger instead
+    of falling back to process-local controls and fire claims.
+    """
     jobs = [_normalize_job_record(j) for j in load_jobs()]
     if not include_disabled:
         jobs = [j for j in jobs if j.get("enabled", True)]
     ids = [job.get("id", "") for job in jobs]
     try:
-        from cron.executions import latest_executions, live_executions
-
-        latest, live = latest_executions(ids), live_executions(ids)
+        from cron.executions import live_executions
+        live = live_executions(ids)
     except Exception:
-        latest, live = {}, {}
+        if require_live:
+            raise RuntimeError("Could not verify cron job running status. Retry the listing.") from None
+        live = {}
+    latest = {}
+    if include_latest:
+        try:
+            from cron.executions import latest_executions
+            latest = latest_executions(ids)
+        except Exception:
+            logger.warning("Cron execution history unavailable while listing jobs", exc_info=True)
     for job in jobs:
         job["latest_execution"] = latest.get(job.get("id", ""))
         running = job_running_state(job, detached_execution=live.get(job.get("id", "")))

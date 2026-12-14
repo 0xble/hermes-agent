@@ -304,7 +304,29 @@ def test_list_jobs_reads_live_detached_rows_in_one_query(isolated_store, monkeyp
     for job_id, row in listed.items():
         assert rendered[job_id]["running"] is row["running"]
         assert rendered[job_id]["running_since"] == row["running_since"]
-    assert len(calls) <= 2  # Formatting the tool response must not query each job again.
+    assert len(calls) == 1  # The tool only displays live status, never execution history.
+
+
+def test_tool_list_distinguishes_unavailable_live_status_from_idle(isolated_store, monkeypatch):
+    from sqlite3 import OperationalError
+    from cron import executions
+
+    job = jobs.create_job(prompt="work", schedule="every 5m", deliver="local")
+    live = _detached_live_execution(job["id"])
+    history = Mock(side_effect=OperationalError("unavailable history"))
+    monkeypatch.setattr(executions, "latest_executions", history)
+
+    row = dispatch("list")["jobs"][0]
+    assert row["running"] is True
+    assert row["running_since"] == (live["started_at"] or live["claimed_at"])
+    history.assert_not_called()
+
+    unavailable = Mock(side_effect=OperationalError("private details"))
+    monkeypatch.setattr(executions, "live_executions", unavailable)
+    result = dispatch("list")
+    assert result["success"] is False
+    assert "running status" in result["error"] and "private details" not in result["error"]
+    unavailable.assert_called_once_with([job["id"]])
 
 
 def test_remove_survives_unreadable_execution_ledger(isolated_store, monkeypatch):
