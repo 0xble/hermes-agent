@@ -115,6 +115,9 @@ def _start_gateway_cron(monkeypatch, homes):
         def start(self):
             pass
 
+        def is_alive(self):
+            return False  # This double never starts a writer.
+
     monkeypatch.setattr(gw_run, "_cron_tick_profile_homes", lambda _cfg: homes)
     monkeypatch.setattr(scheduler_thread, "SupervisedTickerThread", _Thread)
     monkeypatch.setattr(gw_run, "_start_gateway_housekeeping", lambda *a, **k: None)
