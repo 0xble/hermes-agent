@@ -27,6 +27,20 @@ def test_config_set_auxiliary_fallback_chain_is_recognized(tmp_path, monkeypatch
     assert _get_auxiliary_task_config(task)["fallback_chain"] == chain
 
 
+def test_review_chain_requires_a_list_on_first_write(tmp_path, monkeypatch):
+    from hermes_cli.config import set_config_value
+    from agent.review_engine import _load_review_credentials_cfg
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    key = "auxiliary.review.fallback_chain"
+    for invalid in ("false", '{"model":"solo"}'):
+        with pytest.raises(SystemExit):
+            set_config_value(key, invalid)
+    set_config_value(key, "[]")
+    policy = _load_review_credentials_cfg()
+    assert policy is not None and policy["fallback_providers"] == []
+
+
 def test_default_auxiliary_chain_is_inert_and_not_materialized(tmp_path, monkeypatch):
     from agent.auxiliary_client import _try_configured_fallback_chain
     from agent.auxiliary_task_config import _get_auxiliary_task_config

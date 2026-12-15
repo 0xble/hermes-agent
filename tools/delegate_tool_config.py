@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional
 from agent.fast_mode import BOUNDED_MODES, STATIC_TIERS
 from utils import base_url_hostname, is_truthy_value
-from hermes_cli.fallback_config import scoped_fallback_chain
+from hermes_cli.fallback_config import review_fallback_chain, scoped_fallback_chain
 
 logger = logging.getLogger("tools.delegate_tool")  # log-record parity with the origin module
 
@@ -787,6 +787,8 @@ def _resolve_child_runtime(
         # Routing filters reset to their defaults under a pinned provider (see _ROUTING_FILTER_DEFAULTS).
         **{a: d if override_provider else getattr(parent_agent, a, d) for a, d in _ROUTING_FILTER_DEFAULTS},
     }
+    if route_config.get("_review_chain"):
+        kwargs["fallback_model"] = review_fallback_chain(kwargs["fallback_model"], effective_provider)
     if not override_provider:
         kwargs["provider_data_collection"] = kwargs["provider_data_collection"] or ""
     child_max_tokens = getattr(parent_agent, "max_tokens", None)
