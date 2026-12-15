@@ -1230,24 +1230,37 @@ def _check_create_policy(
                "board": _destination_board(conn, board), "session_id": session_id}
     ctx = contextvars.copy_context()
 
-    def call() -> list[Any]:
-        return ctx.run(lambda: invoke_hook("kanban_task_pre_create", **payload))
+    def dispatch() -> None:
+        from agent.incognito import current_session_id, incognito_scope, is_incognito
+
+        # Off-turn calls have registry provenance but no bound storage or nested hook scope.
+        origin = current_session_id() if is_incognito() and current_session_id() else session_id
+        with incognito_scope(enabled=False, session_id=origin):
+            try:
+                for decision in invoke_hook("kanban_task_pre_create", **payload):
+                    if isinstance(decision, dict) and decision.get("action") == "block":
+                        raise ValueError(decision.get("message") or "Kanban creation refused by plugin")
+            except (Exception, asyncio.CancelledError):
+                if not is_incognito():
+                    raise
+                # Both exception diagnostics and intentional vetoes can quote the private body.
+                raise ValueError("Kanban creation refused in a private scope") from None
+
+    def call() -> None:
+        ctx.run(dispatch)
 
     try:
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            decisions = call()
+            call()
         else:
             # A synchronous caller on a loop thread would get a discovery refusal there; a policy
             # must not fail open, so deliver from a worker that may await discovery.
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                decisions = pool.submit(call).result()
+                pool.submit(call).result()
     except asyncio.CancelledError as exc:  # BaseException: would skip write_txn rollback
         raise ValueError("Kanban creation refused: policy callback was cancelled") from exc
-    for decision in decisions:
-        if isinstance(decision, dict) and decision.get("action") == "block":
-            raise ValueError(decision.get("message") or "Kanban creation refused by plugin")
 
 
 def create_task(
