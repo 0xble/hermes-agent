@@ -569,7 +569,7 @@ from cron.executions import (
     get_execution, mark_execution_handoff_pending, mark_execution_running,
     record_delivery_outcome, recover_interrupted_executions, settle_unstarted_execution, terminalize_dead_owner)
 from cron.scheduler_liveness import ExecutionProgressStamper, _inactivity_watchdog_loop
-from cron.scheduler_worker_failure import finish_interrupted_run
+from cron.scheduler_worker_failure import UNTERMINATED_WORKER_ERROR_PREFIX, finish_interrupted_run
 from cron.scheduler_bookkeeping import _classify_delivery_outcome
 from cron.cancellation import (CancelRequest, _CancelEventLike, _CombinedCancelEvent, cancel_reason,
                                clear_cancel, finish_lost_execution,
@@ -4399,6 +4399,34 @@ def _launch_external_cron_worker(job: dict) -> bool:
     )
 
 
+def _settle_unterminated_worker_execution(execution_id: str, detail: str) -> bool:
+    """Close this worker's adopted attempt when ``run_one_job`` returned without a terminal row.
+
+    Every return is supposed to follow a terminal write. One that does not leaves the row ``running``
+    under an owner that is about to exit 0, which the gateway can only file as ``unknown`` (#7709).
+    The worker is the one process that knows it took such an exit, so it records the failed attempt and
+    the caller exits non-zero. A raise already exits non-zero and keeps its stderr-tail ``unknown``
+    contract, except ``SystemExit(0)``. True when the worker must fail.
+    """
+    try:
+        record = get_execution(execution_id)
+        if record and record.get("status") in _TERMINAL_STATES:
+            return False
+        if not record or record.get("status") not in ("claimed", "running"):
+            logger.error("Cannot verify terminal state for cron execution %s", execution_id)
+            return True
+        logger.error(
+            "Cron external worker ending without a terminal state for execution %s (%s); "
+            "recording a failed attempt", execution_id, detail)
+        finish_execution(
+            execution_id, success=False,
+            error=f"{UNTERMINATED_WORKER_ERROR_PREFIX}{detail}); side effects may have run.")
+        return True
+    except Exception:
+        logger.exception("Could not settle unterminated cron execution %s", execution_id)
+        return True
+
+
 def _run_external_worker_payload(payload_path: Path, ack_path: Path) -> bool:
     """Adopt and execute one gateway-dispatched cron payload.
 
@@ -4518,9 +4546,21 @@ def _run_external_worker_payload(payload_path: Path, ack_path: Path) -> bool:
                     completed = run_one_job(
                         job, adapters=None, loop=None, verbose=False,
                         cancel_event=cancel_event, hard_wall_fence=watchdog_stop)
+                except SystemExit as exc:
+                    # A clean-looking exit mid-run would leave the gateway nothing but "exited with
+                    # status 0" over a ``running`` row. Other raises already exit non-zero.
+                    if exc.code in (0, None):
+                        _settle_unterminated_worker_execution(
+                            execution_id, "worker called exit(0) before a terminal state")
+                        raise SystemExit(1) from exc
+                    raise
                 finally:
                     cancel_stop.set()
                     cancel_watcher.join(timeout=1)
+                if _settle_unterminated_worker_execution(
+                        execution_id, f"run_one_job returned {completed!r} without a terminal state"):
+                    # Keep stderr: the gateway reads its tail if the settlement did not land.
+                    return False
                 with contextlib.suppress(OSError):
                     ack_path.with_suffix(".stderr").unlink(missing_ok=True)
                 return completed
@@ -5033,31 +5073,51 @@ from cron.scheduler_preflight import (
 )
 
 
-# `python -m cron.scheduler` entry: MUST stay below the split-module imports so the worker /
-# tick paths see every name they need.
-if __name__ == "__main__":
+def _external_worker_main() -> int:
+    finish_worker_boot()  # may relaunch: before the payload is read and the ack published
+    import argparse
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--external-worker-file", type=Path, required=True)
+    parser.add_argument("--ack-file", type=Path, required=True)
+    args = parser.parse_args()
+    # The gateway spawns this worker with stdout on DEVNULL and stderr on a
+    # capture file it only reads back if we die before the ack; without a
+    # log handler every adoption/ack failure below would otherwise be
+    # invisible to the persistent log.
+    try:
+        from hermes_logging import setup_logging
+
+        setup_logging(hermes_home=_get_hermes_home(), mode="cron")
+    except Exception:
+        logger.exception("Cron external worker could not set up its log handler")
+    return 0 if _run_external_worker_payload(args.external_worker_file, args.ack_file) else 1
+
+
+def _main() -> int:
+    """``python -m cron.scheduler`` body, run from the canonical ``cron.scheduler`` module."""
     if "--external-worker-file" in sys.argv:
-        finish_worker_boot()  # may relaunch: before the payload is read and the ack published
-        import argparse
-
-        parser = argparse.ArgumentParser(add_help=False)
-        parser.add_argument("--external-worker-file", type=Path, required=True)
-        parser.add_argument("--ack-file", type=Path, required=True)
-        args = parser.parse_args()
-        # The gateway spawns this worker with stdout on DEVNULL and stderr on a
-        # capture file it only reads back if we die before the ack; without a
-        # log handler every adoption/ack failure below would otherwise be
-        # invisible to the persistent log.
         try:
-            from hermes_logging import setup_logging
-
-            setup_logging(hermes_home=_get_hermes_home(), mode="cron")
-        except Exception:
-            pass
-        raise SystemExit(
-            0 if _run_external_worker_payload(args.external_worker_file, args.ack_file) else 1
-        )
+            return _external_worker_main()
+        except SystemExit as exc:
+            # Boot, profile hooks and cleanup can exit outside the adopted job body.
+            if exc.code is None or (isinstance(exc.code, int) and exc.code % 256 == 0):
+                logger.error("Cron worker exited before confirming a terminal result")
+                raise SystemExit(1) from exc
+            raise
     from hermes_agent.compat import install as _install_compat
 
     _install_compat()
     tick(verbose=True, headless=True)
+    return 0
+
+
+# `python -m cron.scheduler` entry: MUST stay below the split-module imports so the worker /
+# tick paths see every name they need. ``cron/__init__.py`` already imported this module as
+# ``cron.scheduler``, so runpy executes the file a second time as ``__main__``: that copy holds its
+# own locks, registries and interrupt flags, which the split modules (``from cron import scheduler``)
+# never see. Run the canonical module instead of this duplicate.
+if __name__ == "__main__":
+    from cron import scheduler as _canonical_scheduler
+
+    raise SystemExit(_canonical_scheduler._main())

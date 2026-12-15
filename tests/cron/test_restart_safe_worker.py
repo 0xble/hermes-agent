@@ -235,7 +235,7 @@ def test_external_worker_adopts_execution_and_runs_payload_once(
     )
     monkeypatch.setattr("cron.executions.adopt_claimed_execution", adopted)
     monkeypatch.setattr(scheduler, "run_one_job", run)
-
+    monkeypatch.setattr(scheduler, "get_execution", lambda _id: {"status": "completed"})
     assert scheduler._run_external_worker_payload(payload, ack) is True
 
     adopted.assert_called_once_with("exec-1")
@@ -281,7 +281,7 @@ def test_external_worker_cancel_marker_sets_run_cancel_event(tmp_path, monkeypat
         return True
 
     monkeypatch.setattr(scheduler, "run_one_job", run)
-
+    monkeypatch.setattr(scheduler, "get_execution", lambda _id: {"status": "completed"})
     assert scheduler._run_external_worker_payload(payload, ack) is True
     assert seen == {"cancelled": True}
 
@@ -315,7 +315,7 @@ def test_external_worker_ack_is_never_observable_half_written(tmp_path, monkeypa
         return real_dump(obj, fp, *args, **kwargs)
 
     monkeypatch.setattr(scheduler.json, "dump", spying_dump)
-
+    monkeypatch.setattr(scheduler, "get_execution", lambda _id: {"status": "completed"})
     assert scheduler._run_external_worker_payload(payload, ack) is True
 
     assert visible_while_writing == [False]
