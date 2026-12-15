@@ -146,6 +146,29 @@ def test_an_inherited_route_refuses_once_the_parent_switched_provider():
     assert (model.builds[1]["provider"], model.builds[1]["base_url"]) == ("openrouter", "https://openrouter.ai/api/v1")
 
 
+def test_an_inherited_route_refuses_once_the_parent_switched_named_provider_on_a_shared_url():
+    """Two named custom providers on one gateway URL differ only by name, which owns the key and pool."""
+    from tools.delegate_tool import delegate_task
+
+    model = _ScriptedModel()
+    parent = _parent()
+    parent.provider, parent.base_url, parent.requested_provider = "custom", "https://gw.invalid/v1", "custom:a"
+    with patch("run_agent.AIAgent", side_effect=model):
+        sid, _ = _spawn(parent, "write the parser")
+        parent.requested_provider, parent.api_key = "custom:b", "b-key"
+        out = json.loads(delegate_task(action="continue", subagent_id=sid, message="more", background=True,
+                                       parent_agent=parent))
+        assert "Spawn a new task" in out["error"], out
+        assert len(model.builds) == 1
+
+        parent.requested_provider, parent.api_key = "custom:a", "a-key-refreshed"
+        out = json.loads(delegate_task(action="continue", subagent_id=sid, message="more", background=True,
+                                       parent_agent=parent))
+        assert out.get("status") == "dispatched", out
+        _completion(out["delegation_id"])
+    assert model.builds[1]["requested_provider"] == "custom:a"
+
+
 def test_continue_on_a_running_child_points_to_steer():
     from tools.delegate_tool import _register_subagent, _unregister_subagent, delegate_task
 

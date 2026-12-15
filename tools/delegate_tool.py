@@ -296,7 +296,8 @@ def _build_child_agent(
         )
         # An inherited route re-resolves from the parent, which may have switched provider since: its transcript
         # must not continue on another backend (or send another provider's key to its endpoint).
-        if expect_endpoint is not None and endpoint_identity(rt["provider"], rt["base_url"]) != tuple(expect_endpoint):
+        if expect_endpoint is not None and endpoint_identity(
+                rt["provider"], rt["base_url"], rt.get("requested_provider")) != tuple(expect_endpoint):
             raise ValueError(
                 f"Subagent '{subagent_id}' ran on provider '{expect_endpoint[0]}', and its route now resolves to "
                 f"provider '{rt['provider']}' or a different endpoint (the parent switched since), so its "
@@ -415,7 +416,8 @@ def _build_child_agent(
     child._delegate_resume = {  # for action='continue'
         "goal": goal, "context": context, "toolsets": list(child_toolsets),
         "quota_admission": pin_payload(quota_admission),
-        "endpoint": endpoint_identity(rt["provider"], rt["base_url"]),  # a digest: the URL may carry a key
+        # a digest: the URL may carry a key
+        "endpoint": endpoint_identity(rt["provider"], rt["base_url"], rt.get("requested_provider")),
         # The model this route resolved, not child.model: construction may already have adopted a cooled
         # primary's spare, and a continue rebuilds on the primary route, endpoint and credentials.
         "model": rt["model"],
