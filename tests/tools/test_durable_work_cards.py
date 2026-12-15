@@ -12,6 +12,9 @@ def _kanban_create_description() -> str:
 def test_delegate_guidance_sends_durable_work_to_a_task_keyed_card():
     for independent in (False, True):
         text = _build_top_level_description(independent_completions=independent)
+        assert "Keep bounded changes with the current owner" in text
+        assert "background process" in text
+        assert "independent owner" in text
         assert "kanban_create" in text
         assert "after checking for an existing card or task" in text
         assert "goal_mode=true" in text
@@ -23,6 +26,9 @@ def test_kanban_create_guidance_invites_any_session_to_start_durable_work():
     text = _kanban_create_description()
     assert "Any session" in text
     assert "instead of a background delegate" in text
+    assert "priority queue" in text
+    assert "bounded changes" in text and "verify" in text
+    assert "independent owner" in text
     # Check for existing work first, and key to a task only when the card delivers all of it
     # (2026-11-29: a card was created without a check and keyed task:vps-preswitch-qa-20261129).
     assert "First check for existing work" in text and "kanban_list" in text and "is:open" in text
