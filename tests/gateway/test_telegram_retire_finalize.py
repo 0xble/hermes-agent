@@ -597,8 +597,8 @@ async def test_missing_merge_holds_across_activity_and_probe_failures(runtime, p
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("callback", ["admit", "refuse", "decide", "cancel"])
-async def test_missing_merge_fences_queued_preparation(runtime, callback):
+@pytest.mark.parametrize("callback", ["admit", "refuse", "decide", "cancel", "tool_cancel"])
+async def test_missing_merge_fences_queued_preparation(runtime, callback, monkeypatch):
     r = runtime
     r.state.update(target="Successor", phase="waiting", preparation={"items": []})
     await retire.save(r.runner, r.source, r.state)
@@ -611,6 +611,18 @@ async def test_missing_merge_fences_queued_preparation(runtime, callback):
         assert await retire.intercept(r.runner, event) == ""
     elif callback == "refuse":
         await retire.record_preparation_refusal(r.runner, event, "busy")
+    elif callback == "tool_cancel":
+        from tools import telegram_topic_tool as topic
+
+        async def dispatch(runner, make_coro, error):
+            return await make_coro()
+
+        monkeypatch.setattr("gateway.outbound.send._dispatch_on_gateway_loop", dispatch)
+        monkeypatch.setattr(topic, "_live_runner", lambda: r.runner)
+        monkeypatch.setattr(topic, "_calling_source", lambda _: r.source)
+        r.runner._session_state = lambda _: SimpleNamespace(turn=SimpleNamespace(event=event))
+        result = json.loads(await topic.telegram_topic_tool({"action": "cancel_retire"}))
+        assert "superseded" in result.get("error", ""), result
     else:
         with pytest.raises(retire.TopicRequestError, match="superseded"):
             await retire.request(r.runner, r.source, generation="gen", reason="changed", cancel=callback == "cancel")

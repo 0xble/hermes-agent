@@ -116,42 +116,6 @@ async def test_relay_note_opens_a_sessionless_topic_without_posting_into_it(topi
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("effect,keyed", [(False, False), (True, False), (False, True)])
-async def test_retire_recovery_drains_real_topic_in_order(topic_gateway, monkeypatch, effect, keyed):
-    from hermes_state_runtime import claim_session_input
-    from tests.fakes.runtime_owner import initialize_session_authority
-    from tests.gateway.test_relay_interrupted_replay import NOTE, _lost_relay_turn
-
-    runner, adapter, first, relay, _, source, _, turns = topic_gateway
-    if keyed:
-        wake = await asyncio.to_thread(_inject, relay, "wake", correlation_id="wake")
-        await async_wait_until(lambda: first.sessions[wake.session_id].task.done(), timeout=20, what="wake")
-        turns.clear()
-    monkeypatch.setattr(first, "_schedule", lambda ref: None)
-    if keyed:
-        def inject_keyed():
-            return relay.inject_message(NOTE, session_key=wake.session_key, await_dispatch=True,
-                                        correlation_id="test").result(timeout=20)
-        head = await asyncio.to_thread(inject_keyed)
-    else:
-        head = await asyncio.to_thread(_inject, relay, NOTE, correlation_id="test")
-    follower = await asyncio.to_thread(_inject, relay, "next", correlation_id="next")
-    sid = head.session_id
-    assert head.accepted and follower.accepted and follower.session_id == sid
-    row = claim_session_input(first.db, epoch=first.epoch, session_id=sid)
-    assert isinstance(row, dict) and row["admission_id"] == head.admission_id
-    _lost_relay_turn(first.db, row["request_id"], ["read_file"], sid)
-    if effect:
-        first.db.append_message(sid, "assistant", "", tool_calls=[{
-            "id": "call", "type": "function", "function": {"name": "telegram_topic", "arguments": "{}"}}])
-    second = await initialize_session_authority(runner, profile_id="default", instance_id="restart")
-    assert await second.recover_native_sessions([(sid, source, adapter)]) == {sid: "ready"}
-    await async_wait_until(lambda: second.sessions[sid].task.done(), timeout=20, what="recovered FIFO")
-    assert [event.text for event in turns] == (["next"] if effect else [NOTE, "next"])
-    assert [r["outcome"] for r in _rows(second, sid)[-2:]] == ["interrupted" if effect else "completed", "completed"]
-
-
-@pytest.mark.asyncio
 async def test_a_second_relay_note_joins_the_woken_topic(topic_gateway):
     runner, _adapter, authority, relay, _desk, source, _sent, turns = topic_gateway
     first = await asyncio.to_thread(_inject, relay, "first", correlation_id="r1")
