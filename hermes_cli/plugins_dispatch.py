@@ -63,6 +63,11 @@ _HOOK_CALL_IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
 
 # Policy hooks: timeout / still-running must fail closed (block the tool).
 _HOOK_TIMEOUT_FAIL_CLOSED_HOOKS: set[str] = {"pre_tool_call", "kanban_task_pre_create"}
+# Policy hooks a privacy refusal must not turn into permission: the callback is withheld the
+# payload and the action is refused instead.
+_HOOK_PRIVACY_FAIL_CLOSED_HOOKS: set[str] = {"kanban_task_pre_create"}
+_PRIVACY_REFUSAL_BLOCK = {"action": "block",
+                          "message": "Policy plugin is not incognito-safe; refused in a private scope."}
 # Documented parent-thread serialization contract — never run on a timeout worker (hooks.md).
 _HOOK_CALLER_THREAD_HOOKS: set[str] = {"subagent_stop"}
 # Separate hung and live limits: the abandoned threshold must not throttle healthy parallel
@@ -500,6 +505,8 @@ class PluginDispatchMixin:
         fail_closed = hook_name in _HOOK_TIMEOUT_FAIL_CLOSED_HOOKS
         for cb in callbacks:
             if not callback_allowed(self, cb, kwargs):
+                if hook_name in _HOOK_PRIVACY_FAIL_CLOSED_HOOKS:
+                    results.append(dict(_PRIVACY_REFUSAL_BLOCK))
                 continue
             cb_timeout, cb_fail_closed = timeout, fail_closed
             try:
@@ -624,6 +631,8 @@ class PluginDispatchMixin:
         def _invoke_private_aware():
             if callback_allowed(self, cb, kwargs):
                 return self._invoke_hook_callback(cb, kwargs)
+            if hook_name in _HOOK_PRIVACY_FAIL_CLOSED_HOOKS:
+                return dict(_PRIVACY_REFUSAL_BLOCK)
             return None
 
         def _runner() -> None:
@@ -867,6 +876,8 @@ class PluginDispatchMixin:
         callbacks = self._hooks.get(hook_name, []) if _callbacks is None else _callbacks
         for cb in callbacks:
             if not callback_allowed(self, cb, kwargs):
+                if hook_name in _HOOK_PRIVACY_FAIL_CLOSED_HOOKS:
+                    results.append(dict(_PRIVACY_REFUSAL_BLOCK))
                 continue
             callback_name = getattr(cb, "__name__", repr(cb))
             try:
