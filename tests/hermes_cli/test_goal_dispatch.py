@@ -103,6 +103,11 @@ def test_goal_set_notice_renders_budget_in_existing_locale_template(budget, tran
 def test_surface_goal_state_matches_cli(surface, command, monkeypatch):
     monkeypatch.setattr(goals, 'draft_contract', lambda objective: goals.GoalContract())
     goals._DB_CACHE.clear()
+    # Compare the persisted control and due timestamps at the same command time.
+    from hermes_cli import goals_revisions
+    clock = SimpleNamespace(time=lambda: 1_800_000_000.0)
+    monkeypatch.setattr(goals, 'time', clock)
+    monkeypatch.setattr(goals_revisions, 'time', clock)
     command = command.format(pid=os.getpid())
     snapshots = []
     for name in ('cli', surface):

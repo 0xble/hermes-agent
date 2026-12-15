@@ -875,6 +875,13 @@ class GatewayTurnPersistenceMixin:
         # text; post-turn hooks prefer the model copy (see _final_text_for_post_turn_hooks).
         with suppress(Exception):
             from hermes_cli.goal_turn_outcome import model_final_response
+            from gateway.platforms.event import is_goal_continuation_event
+            from gateway.run_goal_wait import settlement_event
+            if is_goal_continuation_event(settlement_event(event)):
+                event._goal_turn_outcome = {key: agent_result[key] for key in (
+                    "failed", "completed", "interrupted", "interrupt_source", "interrupt_message", "api_calls",
+                    "failure_retryable", "failure_reason",
+                ) if key in agent_result}
             event._agent_final_response = model_final_response(agent_result)
         if diagnostic_wake_muted(event):
             return None

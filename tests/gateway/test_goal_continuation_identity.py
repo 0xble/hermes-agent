@@ -1,6 +1,7 @@
 """Goal lifecycle fences through real continuation producers and gateway admission."""
 from __future__ import annotations
 
+import asyncio
 import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -27,6 +28,7 @@ async def _control_event(runner, record):
 
 
 async def _post_turn_event(runner):
+    runner.adapter._session_tasks = {runner.target.session_key: asyncio.current_task()}
     # Exercise the actual judge/manager and shared constructor, not a hand-built event.
     from hermes_cli.goals import GoalManager
 

@@ -106,7 +106,10 @@ async def test_lifted_goal_barrier_drives_real_native_admission(native_chat):
     assert restored.metadata['goal_continuation'] is True
     assert restored.internal is False  # goal evaluation is not an internal notification turn
     assert restored.reply_expected is False
-    assert turns[-1].metadata == restored.metadata
+    # The executor marks its automation claim so a human passing it can be fenced at execution.
+    executed = dict(turns[-1].metadata)
+    assert executed.pop('goal_claimed') is True
+    assert executed == restored.metadata
     assert load_goal(entry.session_id).waiting_on_session is None
     await check_native_route(runner, admitted[-1]['payload'], entry.session_id, source, adapter)
     assert not any('refused this message' in text for text in sent)
