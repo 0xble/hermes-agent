@@ -993,7 +993,7 @@ class GatewayInboundMixin(
                 return True, _denied
             if _cmd_def_inner.name in ("stop", "new"):
                 self._hm_drop_held_input(event)  # before the fence: a burst flushing later would pass it
-                await self._hm_stop_owner_turn(_quick_key)
+                await self._hm_stop_owner_turn(_quick_key, reset=_cmd_def_inner.name == "new")
             # Any recognized slash command dispatches per its declared busy_policy (dispatch /
             # interrupt_then_dispatch / reject). Unrecognized commands and plain text fall through.
             return True, as_command_reply(
@@ -1016,10 +1016,10 @@ class GatewayInboundMixin(
         if (adapter := self._intake_adapter_for(event.source)) is not None:
             adapter._discard_text_debounce(adapter._event_session_key(event))
 
-    async def _hm_stop_owner_turn(self, _quick_key: str) -> None:
+    async def _hm_stop_owner_turn(self, _quick_key: str, *, reset=False) -> None:
         """Messaging /stop and /new (busy, idle or confirmed) act on the authority's turn, as main
         cancelled the adapter task that ran it and dropped its pending slot. Cancels the still-queued
-        ``messaging:*`` rows of this route's logical owner first (automation wakes, LOCAL/API input
+        ``messaging:*`` rows of this route's logical owner first (fresh automation wakes, LOCAL/API input
         and ``unknown`` rows are untouched; settled silently, no pause notice), then interrupts the
         claimed generation: a turn still constructing its agent latches the Stop for adopt_agent."""
         from gateway.session_authorities import active_authority
@@ -1094,6 +1094,10 @@ class GatewayInboundMixin(
             # The claim can settle between the snapshot and this generation-fenced Stop.
             with suppress(RuntimeStoreError):
                 await authority.interrupt(actor, ref, handle.execution_generation)
+        if not paused and not reset:
+            # /new carries route wakes forward. An explicit /stop also ends pending retries.
+            from gateway.session_automation_retry import stop_exhausted_re_offers
+            await stop_exhausted_re_offers(authority, ref)
 
     def _hm_in_telegram_grace(self, event: MessageEvent, source: SessionSource, _quick_key: str) -> bool:
         """A Telegram text or voice follow-up inside the post-start grace window (it waits, never interrupts).

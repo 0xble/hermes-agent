@@ -193,7 +193,7 @@ ADMISSION_QUEUE_MAX = 32
 
 def admit_session_input(db, *, epoch: int, principal_id: str, session_id: str,
                         request_id: str, payload: dict, intent: str = 'queue',
-                        _authorize_write=None, _replay_guard=None) -> dict:
+                        _authorize_write=None, _replay_guard=None, _on_admit=None) -> dict:
     """Admit input; the trusted private guard raises to refuse a NEW write.
 
     The guard receives the owning transaction connection, must not commit it or
@@ -201,6 +201,8 @@ def admit_session_input(db, *, epoch: int, principal_id: str, session_id: str,
     and terminal replays bypass it: they cannot create or change accepted work.
     ``_replay_guard(conn)`` runs on the exact live replay instead, inside the same
     transaction (a replacement's binding to the admission it retired).
+    ``_on_admit(conn, admission_id)`` binds effects that need the newly allocated ID
+    in the same transaction, and never runs on a replay.
     """
     for value in (principal_id, session_id, request_id):
         _text(value)
@@ -242,6 +244,8 @@ def admit_session_input(db, *, epoch: int, principal_id: str, session_id: str,
             target_session_id,lineage_json,payload_json,payload_digest,intent,status,owner_epoch)
             VALUES(?,?,?,?,?,?,?,?,'queued',?)''',
             (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), encoded, digest, intent, epoch))
+        if _on_admit is not None:
+            _on_admit(conn, admission_id)
         return _row(_admission(conn, admission_id))
     if is_incognito():
         from hermes_state_incognito import runtime_internal_write

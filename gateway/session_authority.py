@@ -70,6 +70,8 @@ class LiveSession:
     pause_notified: bool = False
     # Failed-delegation wakes run in a row with no viewer (session_completion_notes.UNATTENDED_WAKE_LIMIT).
     unattended_wakes: int = 0
+    # Unlike pending_steers, this survives adoption until the claim decides whether to retry.
+    steered_generation: int | None = None
     mutation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Held by the FIFO claim and by compress across its summarization (which runs outside
     # ``mutation_lock``, so admissions are not parked behind an LLM call): no turn is claimed
@@ -1246,6 +1248,10 @@ class SessionAuthority:
         latched for the agent this generation adopts (adopt_agent, under the same lock):
         ``(None, True)``. A claim with no steer seam (cron, managed worker) latches nothing."""
         from gateway.run_plugin_injection import wake_background_wait
+        live = self.sessions[ref.session_id]
+        if (live.event_stream.execution.get('execution_generation') == generation
+                and self.executing.get(ref.session_id) != generation):
+            return None, False  # execution has returned, even if settlement is still writing
         wake_background_wait(self, ref, person_input=True)  # a steer/redirect ends a plugin turn's grace
         adopted_generation, agent = self.adopted.get(ref.session_id, (None, None))
         if adopted_generation != generation:
@@ -1280,6 +1286,8 @@ class SessionAuthority:
                 request_hard_interrupt(agent)
             latched, steers = self.pending_steers.pop(session_id, (None, ()))
             latched_human = self.pending_steer_human.pop(session_id, True)
+            if live is not None and latched == generation and steers and latched_human:
+                live.steered_generation = generation
             for text in steers if latched == generation else ():
                 agent.steer(text, human=latched_human)
 

@@ -53,13 +53,18 @@ def held_runtime_refusal(event, result):
     return True
 
 
-async def defer_claimed_refusal(authority, ref, row, result):
+async def defer_claimed_refusal(authority, ref, row, result, *, event=None):
     if not is_automation(row):
         return
     from gateway.session_runtime_workers import tracked_write
+    from gateway.run_interrupt_cause import unstarted_shutdown
+    if isinstance(result, dict) and unstarted_shutdown(result):
+        return  # shutdown recovery can requeue this same admission with its spent budget
     runtime_refusal = isinstance(result, dict) and result.get('pre_execution_runtime_refusal')
     unseen = _unseen_delegation_result(row, result)
-    exhausted = await _exhausted_not_yet_re_offered(authority, ref, row, result)
+    exhausted = exhausted_re_offer(event, result) is True
+    if (runtime_refusal or unseen or exhausted) and not _close_for_deferral(authority, ref, row):
+        return  # normal settlement owns any transfers already registered
     if not (runtime_refusal or unseen or exhausted):
         # A claim does not prove execution. Keep the attempt count until the executor
         # succeeds, so repeated refusals grow the same admission's backoff.
@@ -83,9 +88,6 @@ async def defer_claimed_refusal(authority, ref, row, result):
         result.update(interrupted=True, completed=False)
         return
     if exhausted and _stop_accepted(authority, ref, row):
-        # A Stop accepted while the requeue was committing: the in-write check ran before it, and
-        # after the commit the claim reads queued, so no later Stop can land. Withdraw the re-offer.
-        await _withdraw_stopped_re_offer(authority, ref, row)
         raise AutomationRuntimeDeferred()
     if unseen:
         logging.getLogger(__name__).info('Requeued unseen delegation completion admission=%s', row['admission_id'])
@@ -96,13 +98,15 @@ async def defer_claimed_refusal(authority, ref, row, result):
     raise AutomationRuntimeDeferred()
 
 
-async def _exhausted_not_yet_re_offered(authority, ref, row, result):
-    if not (re_offer_eligible(row) and provider_exhausted_unexecuted(result)):
-        return False  # a human, API, goal or loop turn, or a legacy retry copy, is never re-offered here
-    if _steer_reached_claim(authority, ref, row):
-        return False  # a person's steered text joined the turn: it is a user turn now
-    state = await asyncio.to_thread(retry_state, authority.db, row['admission_id'])
-    return not state.get('exhausted')
+def _close_for_deferral(authority, ref, row):
+    # A deferred claim skips settlement. Close the receiving generation under the same
+    # lock as steer registration, or a transfer could be left in 'steering' forever.
+    with authority.sessions[ref.session_id].event_stream.lock:
+        if _steer_reached_claim(authority, ref, row):
+            return False
+        if authority.executing.get(ref.session_id) == row['generation']:
+            authority.executing.pop(ref.session_id)
+        return True
 
 
 # Producers whose retries already have a durable owner (the goal watcher, loop settlement) or that
@@ -128,20 +132,49 @@ def _steer_reached_claim(authority, ref, row) -> bool:
     generation = row['generation']
     transfers = getattr(authority, 'steer_transfers', {}).get(ref.session_id)
     latched = getattr(authority, 'pending_steers', {}).get(ref.session_id)
-    return bool((transfers and transfers[0] == generation and transfers[1])
+    return bool(authority.sessions[ref.session_id].steered_generation == generation
+                or (transfers and transfers[0] == generation and transfers[1])
                 or (latched and latched[0] == generation))
+
+
+def _interrupt_re_offer(authority, admission_id):
+    """A Stop on the executing claim remains an interruption after the claim returns to the FIFO."""
+    def write(conn):
+        _epoch(conn, authority.epoch)
+        current = _admission(conn, admission_id)
+        if current['status'] == 'terminal':
+            return current['outcome'] == 'interrupted'  # commit followed by a storage error
+        if (current['status'] != 'queued' or current['owner_epoch'] is not None
+                or current['generation'] is not None or not refusal_held(conn, admission_id)):
+            raise RuntimeStoreError('stale_generation')
+        conn.execute("UPDATE session_admissions SET status='terminal',outcome='interrupted' WHERE admission_id=?",
+                     (admission_id,))
+        conn.execute('DELETE FROM state_meta WHERE key=?', (_PREFIX + admission_id,))
+        return True
+    return authority.db._execute_write(write)
+
+
+async def stop_exhausted_re_offers(authority, ref):
+    """A stopped route may be idle because a prior turn is waiting for the provider."""
+    from hermes_state_runtime import list_session_admissions
+
+    def waiting():
+        rows = list_session_admissions(authority.db, session_id=ref.session_id)
+        return [row for row in rows if row['status'] == 'queued' and is_automation(row)
+                and retry_state(authority.db, row['admission_id']).get('exhausted')]
+
+    for row in await asyncio.to_thread(waiting):
+        await _withdraw_stopped_re_offer(authority, ref, row)
 
 
 async def _withdraw_stopped_re_offer(authority, ref, row):
     from gateway.session_runtime_workers import tracked_write
-    from hermes_state_runtime import cancel_session_input
     admission_id = row['admission_id']
     authority.cancel_obligations.add(admission_id)
     backoff = 0.0
     while True:
         try:
-            cancelled = await tracked_write(authority, lambda: cancel_session_input(
-                authority.db, epoch=authority.epoch, admission_id=admission_id))
+            interrupted = await tracked_write(authority, lambda: _interrupt_re_offer(authority, admission_id))
             break
         except RuntimeStoreError:
             authority.cancel_obligations.discard(admission_id)
@@ -152,7 +185,7 @@ async def _withdraw_stopped_re_offer(authority, ref, row):
             # The row is queued with a future due time: retry until the cancel lands, never run it.
             backoff = min(max(backoff * 2, _WRITE_RETRY_MIN_S), _WRITE_RETRY_MAX_S)
             await asyncio.sleep(backoff)
-    if (cancelled.get('status'), cancelled.get('outcome')) == ('terminal', 'cancelled'):
+    if interrupted and admission_id in authority.cancel_obligations:
         authority._settle_cancelled(ref, admission_id, outcome='interrupted')
     else:
         authority.cancel_obligations.discard(admission_id)
@@ -224,7 +257,7 @@ def _proven_unexecuted(result: dict) -> bool:
         return False
     messages = _turn_suffix(result)
     api_calls = result.get('api_calls')
-    if messages is None or type(api_calls) is not int or isinstance(api_calls, bool) or api_calls < 0:
+    if not messages or type(api_calls) is not int or api_calls < 0:
         return False
     users = boundaries = 0
     for message in messages:
@@ -306,7 +339,8 @@ def unseen_completion(result: object) -> bool:
     A tool runs only after a model call, so ``api_calls == 0`` is the proof. The result's
     ``tools`` key is the agent's tool catalog, not the tools this turn ran: never read it here.
     """
-    if not isinstance(result, dict) or result.get('api_calls') != 0 or not _turn_unexecuted(result):
+    if (not isinstance(result, dict) or result.get('queued_followup') or 'queued_terminal_goal_identity' in result
+            or result.get('api_calls') != 0 or not _turn_unexecuted(result)):
         return False
     if result.get('interrupted'):
         # User-turn preemption can produce a runtime placeholder, not a model answer.
@@ -339,11 +373,18 @@ async def _commit_refusal(authority, ref, row, exhausted=None):
     of counting the attempt twice. Once the drain stops, the claim is left started for the next
     owner's recovery to fence, never settled here."""
     from gateway.session_runtime_workers import tracked_write
+
+    async def after_commit(requeued):
+        # Tracked with the write, even if the drain awaiting it is cancelled mid-commit.
+        if requeued and exhausted is not None and _stop_accepted(authority, ref, row):
+            await _withdraw_stopped_re_offer(authority, ref, row)
+        return requeued
+
     backoff, retried = 0.0, False
     while True:
         try:
             return await tracked_write(authority, lambda retried=retried: _record_refusal(
-                authority, ref, row, retried=retried, exhausted=exhausted))
+                authority, ref, row, retried=retried, exhausted=exhausted), then=after_commit)
         except (OSError, sqlite3.OperationalError) as exc:
             if authority._drain_stopping(ref, authority.sessions.get(ref.session_id)):
                 raise AutomationRuntimeDeferred() from exc
@@ -371,6 +412,11 @@ def is_automation(row):
 def refusal_held(conn, admission_id):
     """True inside a write when this queued admission carries a proven refusal's backoff."""
     return conn.execute('SELECT 1 FROM state_meta WHERE key=?', (_PREFIX + admission_id,)).fetchone() is not None
+
+
+def move_retry_state(conn, old_id, new_id):
+    """Move the deadline and spent budget in the transaction that replaces a route wake."""
+    conn.execute('UPDATE state_meta SET key=? WHERE key=?', (_PREFIX + new_id, _PREFIX + old_id))
 
 
 def retry_state(db, admission_id):
