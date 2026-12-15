@@ -109,6 +109,10 @@ def _retire_admission_workers(conn, row, owner_epoch):
                  (*targets, row['generation'], owner_epoch))
 
 
+UNCLAIMED_SQL = ("SELECT 'unclaimed' FROM sqlite_master WHERE type='trigger' "
+                 "AND name='session_admissions_claim_marker'")
+
+
 def _row(row):
     if row is None:
         return None
@@ -117,6 +121,7 @@ def _row(row):
     result.pop('payload_digest')
     result.pop('lineage_json')
     result.pop('retired_at', None)  # tombstone retention stamp, not admission state
+    result.pop('claim_state', None)  # claim evidence, read only through gateway.session_relay_verdict
     return result
 
 
@@ -238,9 +243,11 @@ def admit_session_input(db, *, epoch: int, principal_id: str, session_id: str,
         if _authorize_write is not None:
             _authorize_write(conn)
         admission_id = uuid.uuid4().hex
-        conn.execute('''INSERT INTO session_admissions(admission_id,request_id,principal_id,
-            target_session_id,lineage_json,payload_json,payload_digest,intent,status,owner_epoch)
-            VALUES(?,?,?,?,?,?,?,?,'queued',?)''',
+        # The no-claim marker is written only where the trigger that clears it on any claim exists, so
+        # a store whose schema setup stopped short of it reads unknown rather than a false unrun.
+        conn.execute(f'''INSERT INTO session_admissions(admission_id,request_id,principal_id,
+            target_session_id,lineage_json,payload_json,payload_digest,intent,status,owner_epoch,claim_state)
+            VALUES(?,?,?,?,?,?,?,?,'queued',?,({UNCLAIMED_SQL}))''',
             (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), encoded, digest, intent, epoch))
         return _row(_admission(conn, admission_id))
     if is_incognito():

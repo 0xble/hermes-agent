@@ -641,6 +641,9 @@ CREATE TABLE IF NOT EXISTS session_admissions (
     outcome TEXT,
     owner_epoch INTEGER,
     generation INTEGER,
+    -- 'unclaimed' from admission until any claim; then 'claimed' for good (triggers below). NULL:
+    -- admitted by a release that wrote no marker, or imported, so nothing is known.
+    claim_state TEXT,
     UNIQUE (principal_id, target_session_id, request_id),
     CHECK (status != 'started' OR (owner_epoch IS NOT NULL AND generation IS NOT NULL))
 );
@@ -914,6 +917,41 @@ CREATE INDEX IF NOT EXISTS idx_async_delegations_delivery
 # otherwise dies on the bare FK with no hint. It prints the RAISE text verbatim and buckets errors by phrase,
 # so the text must stay free of the words it reads as storage damage, lock contention or disk trouble.
 DEFERRED_INDEX_SQL = """
+DROP TRIGGER IF EXISTS session_admissions_claim_marker;
+CREATE TRIGGER IF NOT EXISTS session_admissions_claim_marker
+AFTER UPDATE OF status, outcome ON session_admissions
+WHEN old.claim_state = 'unclaimed' AND NOT (
+    (new.status = old.status AND new.outcome IS old.outcome)
+    OR (old.status = 'queued' AND new.status = 'terminal' AND new.outcome = 'cancelled'))
+BEGIN
+    UPDATE session_admissions SET claim_state = 'claimed' WHERE seq = new.seq;
+END;
+-- A claim of one copy of a session-relay wake marks every sibling copy too (both lanes, any
+-- conversation, suffixed after retirement), so the claimed evidence outlives the claimer's own row.
+DROP TRIGGER IF EXISTS session_admissions_claim_marker_copies;
+CREATE TRIGGER IF NOT EXISTS session_admissions_claim_marker_copies
+AFTER UPDATE OF status, outcome ON session_admissions
+WHEN NOT ((new.status = old.status AND new.outcome IS old.outcome)
+          OR (old.status = 'queued' AND new.status = 'terminal' AND new.outcome = 'cancelled'))
+  AND substr(new.request_id, 1, 15) IN ('["relay-topic",', '["plugin","sess')
+BEGIN
+    UPDATE session_admissions SET claim_state = 'claimed'
+    WHERE principal_id = new.principal_id AND claim_state = 'unclaimed' AND seq != new.seq
+      AND substr(request_id, 1, 15) IN ('["relay-topic",', '["plugin","sess')
+      AND json_extract(CASE WHEN instr(request_id, ']~') THEN substr(request_id, 1, instr(request_id, ']~'))
+                            ELSE request_id END, '$[#-1]')
+          = json_extract(CASE WHEN instr(new.request_id, ']~') THEN substr(new.request_id, 1, instr(new.request_id, ']~'))
+                              ELSE new.request_id END, '$[#-1]');
+END;
+DROP TRIGGER IF EXISTS session_admissions_claim_marker_guard;
+CREATE TRIGGER IF NOT EXISTS session_admissions_claim_marker_guard
+BEFORE UPDATE OF claim_state ON session_admissions
+WHEN new.claim_state IS NOT old.claim_state
+  AND (old.claim_state IS NOT 'unclaimed'
+       OR NOT (new.claim_state = 'claimed' OR new.claim_state GLOB 'consumed:?*'))
+BEGIN
+    SELECT RAISE(ABORT, 'session admission claim marker only moves from unclaimed to claimed or consumed');
+END;
 DROP TRIGGER IF EXISTS sessions_runtime_ledger_delete_guard;
 CREATE TRIGGER IF NOT EXISTS sessions_runtime_ledger_delete_guard
 BEFORE DELETE ON sessions
