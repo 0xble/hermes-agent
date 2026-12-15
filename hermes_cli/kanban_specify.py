@@ -272,6 +272,7 @@ def specify_task(
     *,
     author: Optional[str] = None,
     timeout: Optional[int] = None,
+    reviewed_reopen: Optional[int] = None,
 ) -> SpecifyOutcome:
     """Specify one triage task and promote it to ``todo``. Expected failures
     (not in triage, no aux client, API error, malformed reply) surface as
@@ -310,6 +311,7 @@ def specify_task(
             body=new_body,
             author=author or _profile_author(),
             expected=task,
+            reviewed_reopen=reviewed_reopen,
         )
     if not ok:
         return SpecifyOutcome(task_id, False, "task changed or moved out of triage before promotion")
