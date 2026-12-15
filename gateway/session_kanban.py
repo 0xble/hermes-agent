@@ -301,6 +301,11 @@ async def _run_attempt(connection, params, request_id):
     owner_db = str(await asyncio.to_thread(Path(authority.db.db_path).resolve))
     sid = local_identity(authority.profile_id, connection.actor.subject, request_id)
     saved = local_receipt(authority.db, sid) if authority.db.get_session(sid) is not None else None
+    if not saved:
+        from hermes_state_mutation_retirement import retired_session
+        if await asyncio.to_thread(retired_session, authority.db, sid):
+            # A retired attempt only reads its durable receipt: never a fresh policy, session or FIFO.
+            return await asyncio.to_thread(_retired_attempt, connection, params, request_id, sid)
     if saved:
         policy = restore_policy(saved['policy'])
         context = json.loads(policy.kanban_json or '{}')
@@ -402,6 +407,40 @@ async def _run_attempt(connection, params, request_id):
         if receipt.status == 'queued' and receipt.execution_generation is None:
             await wake_stranded_card(connection, ref, receipt)
     return {'session_id': ref.session_id, 'receipt': asdict(receipt)}
+
+
+def _retired_attempt(connection, params, request_id, sid):
+    """The exact retired attempt's terminal receipt, read only. The board must still name this
+    session and claim for the run, and the tombstone must hold the identical submission."""
+    from dataclasses import asdict
+    from hermes_cli import kanban_db as kb
+    from hermes_state_terminal import retry_terminal_admission
+    if (set(params) not in ({'board', 'task_id', 'run_id', 'claim_lock'}, {'board', 'task_id', 'run_id', 'claim_lock', 'db'})
+            or any(not isinstance(params[k], str) or not params[k] for k in ('board', 'task_id', 'claim_lock'))
+            or type(params['run_id']) is not int):
+        raise RuntimeStoreError('invalid_params')
+    try:
+        path = (Path(params['db']).resolve(strict=True) if 'db' in params
+                else kb.kanban_db_path(board=kb._require_slug(params['board'])).resolve())
+        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
+            run = conn.execute('SELECT task_id, claim_lock FROM task_runs WHERE id=?', (params['run_id'],)).fetchone()
+            marker = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' "
+                                  "ORDER BY id DESC LIMIT 1", (params['task_id'], params['run_id'])).fetchone()
+            marker = json.loads(marker[0]) if marker else {}
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise RuntimeStoreError('invalid_kanban_claim') from exc
+    if (run is None or tuple(run) != (params['task_id'], params['claim_lock'])
+            or marker.get('session_id') != sid or marker.get('request_id') != request_id):
+        raise RuntimeStoreError('stale_kanban_claim')
+    authority = connection.authority
+    card = {k: params[k] for k in ('board', 'task_id', 'run_id')}
+    row = retry_terminal_admission(authority.db, epoch=authority.epoch, principal_id=connection.actor.subject,
+                                   session_id=sid, request_id=request_id,
+                                   payload={'text': f'work kanban task {params["task_id"]}', 'finite': True,
+                                            'kanban_card_v1': card})
+    if row is None:
+        raise RuntimeStoreError('stale_kanban_claim')
+    return {'session_id': sid, 'receipt': asdict(authority._receipt(row))}
 
 
 def _wakeable_card(authority, sid, admission_id, subject):

@@ -513,3 +513,55 @@ def test_an_earlier_runs_live_pid_does_not_hide_the_current_dead_run(board):
     board.event("t_ghost", run - 1, "spawned", {"pid": os.getpid()}, NOW - 100_000)
     board.conn.commit()
     assert [d.kind for d in board.diagnostics("t_ghost") if d.kind == "stale_running"] == ["stale_running"]
+
+@pytest.mark.parametrize('kind', ['worker_registered', 'owner_admitted', 'worker_bound'])
+def test_a_startup_milestone_racing_the_report_restarts_its_grace(board, monkeypatch, kind):
+    """A milestone committed while the report reads the owner ledger is progress: no report now,
+    and the run keeps its one report for a wedge after its own grace."""
+    from hermes_cli import kanban_owner_recovery as recovery
+    run = board.dead_attempt(admission=('started', None))
+    real = recovery._admission_row
+
+    def milestone_during_ledger_read(*args, **kwargs):
+        board.event('t_ghost', run, kind, {}, NOW)
+        board.conn.commit()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(recovery, '_admission_row', milestone_during_ledger_read)
+    recovery.report_unbound_attempts(board.conn)
+    assert 'admission_stalled' not in [e['kind'] for e in board.events('t_ghost')]
+
+
+@pytest.mark.parametrize('path', sorted(_RECLAIM_PATHS))
+def test_processes_that_exit_before_an_undelivered_signal_keep_the_fence(board, monkeypatch, path):
+    """Both pids alive at the first look under a live owner, then both exit before the kill, which
+    finds nothing: the reclaim did not end the attempt, so unknown execution is never released."""
+    worker, interpreter = (subprocess.Popen([sys.executable, '-c', 'input()'], stdin=subprocess.PIPE)
+                           for _ in range(2))
+    try:
+        run = board.dead_attempt(
+            worker_pid=worker.pid, worker_fingerprint=kbd._process_fingerprint(worker.pid), heartbeat_age=7200,
+            owner_pid=os.getpid(), owner_birth=worker_birth(psutil.Process()), admission=('started', None))
+        board.event('t_ghost', run, 'worker_bound', {'pid': interpreter.pid,
+                    'started_at': kbd._process_fingerprint(interpreter.pid)}, NOW)
+        board.conn.execute("UPDATE tasks SET max_runtime_seconds=1 WHERE id='t_ghost'")
+        board.conn.commit()
+        for child in (worker, interpreter):  # exit on their own, after the first gate
+            child.kill()
+            child.wait()
+
+        def gone(pid, sig):
+            raise ProcessLookupError
+
+        monkeypatch.setattr(kanban_owner_recovery, 'owner_reclaim_blocked',
+                            lambda conn, tid, **kw: False if not kw.get('crash_sweep') and kw.get('terminating')
+                            else owner_reclaim_blocked(conn, tid, **kw))
+        paths = {'ttl': lambda: kb.release_stale_claims(board.conn, signal_fn=gone),
+                 'stale': lambda: kbd.detect_stale_running(board.conn, stale_timeout_seconds=1, signal_fn=gone),
+                 'runtime': lambda: kbd.enforce_max_runtime(board.conn, signal_fn=gone)}
+        assert not paths[path]()
+        assert (board.state('t_ghost')['status'], board.state('t_ghost')['current_run_id']) == ('running', run)
+    finally:
+        for child in (worker, interpreter):
+            child.kill()
+            child.wait()

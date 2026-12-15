@@ -360,6 +360,7 @@ def test_claim_reclaimed_before_admission_marker_is_refused(tmp_path, monkeypatc
         calls.append(('submit', submission))
     async def resume(ref, params):
         calls.append(('resume', ref))
+    monkeypatch.setattr('hermes_state_mutation_retirement.retired_session', lambda db, sid: False)  # fresh store
     db = SimpleNamespace(get_session=lambda sid: None, db_path=str(tmp_path / 'state.db'))
     authority = SimpleNamespace(profile_id=str(tmp_path), db=db, submit=submit)
     actor = SessionActor('owner', str(tmp_path), frozenset({'session:create'}), 'transport')

@@ -259,3 +259,62 @@ def test_claim_lost_before_bind(tmp_path, monkeypatch, change):
         with pytest.raises(RuntimeStoreError, match='stale_kanban_claim'):
             bind_worker_context({'policy': asdict(policy)})
         assert not board.execute("SELECT 1 FROM task_events WHERE kind='worker_bound'").fetchone()
+
+@pytest.mark.asyncio
+async def test_retired_attempt_retry_only_reads_its_receipt(tmp_path, monkeypatch):
+    """A retired session's exact retry returns its durable terminal receipt: no fresh policy, session
+    or FIFO. A retry naming another claim for that run is refused."""
+    from gateway import run, session_kanban
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
+    from gateway.session_controls import AuthorityConnection
+    from gateway.session_kanban import run_task
+    from hermes_cli.kanban_db_connect import connect
+    from hermes_cli.kanban_db_dispatch import _set_worker_pid
+    from hermes_state_mutation_retirement import retire_sessions, retired_session
+    from hermes_state_runtime import RuntimeStoreError
+    from tests.fakes.runtime_owner import initialize_session_authority
+
+    task, _, _, params = _claimed_card(tmp_path, monkeypatch)
+    monkeypatch.setattr(run, '_load_gateway_config', lambda: {
+        'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': []}})
+    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+    runner = SimpleNamespace(session_store=store, _session_db=store._db, adapters={}, _draining=False,
+                             _cached_agent_for=lambda route: None, _adapter_for_source=lambda source: None)
+    owner = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='fixture')
+    client = AuthorityConnection(owner, object(), {'user_id': 'owner', 'native_bootstrap': True})
+    executed = []
+
+    async def execute(authority, ref, row):
+        executed.append(row['admission_id'])
+        return 'ok'
+
+    monkeypatch.setattr('gateway.session_finite.execute_finite_admission', execute)
+    try:
+        with closing(connect(board='owned')) as board:
+            _set_worker_pid(board, task.id, os.getpid())
+        accepted = await run_task(client, params)
+        sid, aid = accepted['session_id'], accepted['receipt']['admission_id']
+        await owner.sessions[sid].task
+        assert executed == [aid]
+        await client.close()
+        owner.sessions.pop(sid, None)
+
+        def retire(conn):
+            retire_sessions(conn, [sid])
+            conn.execute('DELETE FROM sessions WHERE id=?', (sid,))
+        owner.db._execute_write(retire)
+        assert retired_session(owner.db, sid)
+        monkeypatch.setattr(session_kanban, 'build_kanban_policy', lambda *a: pytest.fail('fresh policy'))
+        monkeypatch.setattr('gateway.session_local.create_local_session_async', lambda *a, **k: pytest.fail('new session'))
+        retry = AuthorityConnection(owner, object(), {'user_id': 'owner', 'native_bootstrap': True})
+        answer = await run_task(retry, params)
+        assert (answer['session_id'], answer['receipt']['admission_id'], answer['receipt']['status']) == (
+            sid, aid, 'terminal')
+        assert sid not in owner.sessions and executed == [aid]
+        with pytest.raises(RuntimeStoreError, match='stale_kanban_claim'):
+            await run_task(retry, dict(params, claim_lock='other:1'))
+        await retry.close()
+    finally:
+        await client.close()
+        owner.db.close()

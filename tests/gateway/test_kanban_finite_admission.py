@@ -52,6 +52,7 @@ def test_kanban_submission_enters_single_query_approval_context(tmp_path, monkey
     async def resume(ref, params):
         pass
 
+    monkeypatch.setattr('hermes_state_mutation_retirement.retired_session', lambda db, sid: False)  # fresh store
     authority = SimpleNamespace(profile_id=str(tmp_path), submit=submit,
                                 db=SimpleNamespace(get_session=lambda sid: None, db_path=str(tmp_path / 'state.db')))
     actor = SessionActor('owner', str(tmp_path), frozenset({'session:create'}), 'transport')

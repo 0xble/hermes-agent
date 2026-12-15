@@ -164,15 +164,21 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
 STARTUP_PROGRESS_GRACE_SECONDS = 300
 
 
+_STARTUP_MILESTONES = "('spawned','worker_registered','owner_admitted','worker_bound')"
+
+
 def _run_progress(conn, task_id):
-    """``(run_id, heartbeat)`` of the current running run with no result or stall report yet."""
+    """``(run_id, heartbeat, latest milestone event id)`` of the current running run with no
+    result or stall report yet. Any startup milestone or heartbeat changes the snapshot."""
     run = conn.execute(
-        "SELECT r.id, r.last_heartbeat_at FROM tasks t JOIN task_runs r ON r.id=t.current_run_id "
+        "SELECT r.id, r.last_heartbeat_at, (SELECT MAX(e.id) FROM task_events e WHERE e.task_id=r.task_id "
+        f"AND e.run_id=r.id AND e.kind IN {_STARTUP_MILESTONES}) AS milestone "
+        "FROM tasks t JOIN task_runs r ON r.id=t.current_run_id "
         "WHERE t.id=? AND r.task_id=t.id AND t.status='running' AND r.status='running'",
         (task_id,)).fetchone()
     if run is None or _has_execution_event(conn, task_id, ('admission_stalled', 'worker_result')):
         return None
-    return run['id'], run['last_heartbeat_at']
+    return run['id'], run['last_heartbeat_at'], run['milestone']
 
 
 def _stall_stage(conn, task_id, now):
@@ -183,10 +189,10 @@ def _stall_stage(conn, task_id, now):
     progress = _run_progress(conn, task_id)
     if progress is None:
         return None
-    run_id, heartbeat_at = progress
+    run_id, heartbeat_at, _ = progress
     started, milestone = conn.execute(
         "SELECT r.started_at, (SELECT MAX(e.created_at) FROM task_events e WHERE e.task_id=r.task_id "
-        "AND e.run_id=r.id AND e.kind IN ('spawned','worker_registered','owner_admitted','worker_bound')) "
+        f"AND e.run_id=r.id AND e.kind IN {_STARTUP_MILESTONES}) "
         "FROM task_runs r WHERE r.id=?", (run_id,)).fetchone()
     signs = [kb._to_epoch(v) for v in (started, milestone, heartbeat_at)]
     signs = [v for v in signs if v is not None]
@@ -220,7 +226,8 @@ def report_unbound_attempts(conn):
         row = _admission_row(_owner_receipt(conn, task_id))
         status = row[0] if row else 'unverified'
         with kb.write_txn(conn):
-            # A heartbeat, result or report that landed since the first look wins.
+            # A heartbeat, startup milestone, result or report that landed since the first look wins:
+            # the run's own grace restarts from it.
             if _run_progress(conn, task_id) != progress:
                 continue
             kb._append_event(conn, task_id, 'admission_stalled', {'admission': status, 'stage': stage},
@@ -502,6 +509,8 @@ def unsettled_execution(conn, task_id) -> bool:
 def owner_reclaim_blocked_after_kill(conn, task_id, *, signalled: bool) -> bool:
     """The under-lock re-check for a reclaim path, after its termination step.
 
+    ``signalled`` means this host delivered a signal to the verified original worker, not that it
+    tried: a kill that found the pid gone or recycled proves nothing about why the interpreter died.
     When this host just signalled the run's worker (``signalled``), killing it takes its bound
     interpreter down too (``_watch_submitter``) and the owner settles the admission ``unknown``:
     a pause this path caused itself, which would leave a timed-out run for the crash sweep to

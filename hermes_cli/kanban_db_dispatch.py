@@ -512,6 +512,8 @@ def _terminate_reclaimed_worker(
     info["termination_attempted"] = True
     try:
         kill(int(pid), signal.SIGTERM)
+        # Delivered to the fingerprint-verified worker: its loss is this reclaim's own doing.
+        info["signal_delivered"] = True
     except OSError:
         # Already gone = successful termination (Windows reports an absent pid as a bare OSError, not
         # ProcessLookupError). Leaving terminated=False would make the reclaim defer forever.
@@ -722,11 +724,12 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         # SIGTERM then SIGKILL after 5 s grace; workers wanting a cleaner
         # shutdown install their own SIGTERM handler. A recycled PID (fingerprint
         # mismatch) is never signalled: the worker is already gone.
-        killed = False
+        killed = delivered = False
         kill = _kill_fn(signal_fn)
         if kill is not None and not (_kb._pid_alive(pid) and _pid_recycled(pid, started_at)):
             with contextlib.suppress(ProcessLookupError, OSError):
                 kill(pid, signal.SIGTERM)
+                delivered = True
             # Short polling wait — no time.sleep on the write txn.
             _poll_worker_exit(pid, started_at)
             if _worker_alive(pid, started_at):
@@ -737,7 +740,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         with _kb.write_txn(conn):
             # Again under the write lock, after the kill wait: an interpreter that bound
             # meanwhile is invisible to the pid/claim CAS below. Host-local by the filter above.
-            if owner_reclaim_blocked_after_kill(conn, tid, signalled=True):
+            if owner_reclaim_blocked_after_kill(conn, tid, signalled=delivered):
                 continue
             retry_status = _kb._retry_status_for_run(conn, tid)
             # The owner restarted under this run: its clock ran through the restart, not the card's work.
@@ -850,7 +853,7 @@ def detect_stale_running(
 
         with _kb.write_txn(conn):
             # Again under the write lock, after the termination wait (see enforce_max_runtime).
-            if owner_reclaim_blocked_after_kill(conn, tid, signalled=bool(termination.get("termination_attempted"))):
+            if owner_reclaim_blocked_after_kill(conn, tid, signalled=bool(termination.get("signal_delivered"))):
                 continue
             retry_status = _kb._retry_status_for_run(conn, tid)
             cur = conn.execute(
