@@ -460,8 +460,8 @@ KANBAN_CREATE_SCHEMA = _schema(
         )),
         "priority": _prop("integer", (
                 "Required. Priority level as its number; higher runs sooner. P0 Critical 200, "
-                "P1 Urgent 150, P2 High 50, P3 Normal 0, P4 Low -50. Only P0 and P1 may "
-                "spend the reserved model usage. P0 to P2 also need a one-line reason: pass "
+                "P1 Urgent 150, P2 High 50, P3 Normal 0, P4 Low -50. No level may spend the "
+                "Claude usage reserved for chats. P0 to P2 also need a one-line reason: pass "
                 "priority_reason, or add a body line `Priority reason: ...`."
         )),
         "workspace_kind": {

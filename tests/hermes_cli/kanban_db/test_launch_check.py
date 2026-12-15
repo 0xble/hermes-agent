@@ -28,8 +28,9 @@ def kanban_home(tmp_path, monkeypatch):
     return home
 
 
-def _claude(label, *, week, five=0.0, week_reset=NOW + 5 * 86400, five_reset=NOW + 3600, **extra):
-    return {"provider": "claude", "label": label, "quota": {"signals": {
+def _claude(label, *, week, five=0.0, week_reset=NOW + 5 * 86400, five_reset=NOW + 3600,
+            observed=NOW - 60, **extra):
+    return {"provider": "claude", "label": label, "quota": {"observed_at": observed, "signals": {
         "Anthropic-Ratelimit-Unified-7d-Utilization": str(week),
         "Anthropic-Ratelimit-Unified-7d-Reset": str(int(week_reset)),
         "Anthropic-Ratelimit-Unified-5h-Utilization": str(five),
@@ -70,13 +71,12 @@ def test_levels_map_existing_priority_numbers():
         "P0", "P1", "P1", "P2", "P2", "P3", "P3", "P4", "P4"]
 
 
-@pytest.mark.parametrize("priority,launch", [(200, True), (150, True), (50, False), (0, False)])
-def test_only_p0_and_p1_spend_the_weekly_reserve(kanban_home, cpa, priority, launch):
+@pytest.mark.parametrize("priority", [200, 150, 50, 0, -50])
+def test_no_priority_spends_the_weekly_reserve(kanban_home, cpa, priority):
     cpa["files"] = [_claude("a", week=0.8)]  # 20% left, under the 30% reserve
     verdict = klc.check(_task(priority), _config(), now=NOW)
-    assert verdict.launch is launch
-    if not launch:
-        assert verdict.reset_at == pytest.approx(NOW + 5 * 86400)
+    assert verdict.launch is False
+    assert verdict.reset_at == pytest.approx(NOW + 5 * 86400)
 
 
 def test_p2_launches_strictly_above_the_reserve(kanban_home, cpa):
@@ -93,7 +93,51 @@ def test_five_hour_share_is_held_back_for_chats(kanban_home, cpa):
     cpa["files"] = [_claude("a", week=0.1, five=0.75)]
     verdict = klc.check(_task(0), _config(), now=NOW)
     assert (verdict.launch, verdict.reset_at) == (False, pytest.approx(NOW + 3600))
-    assert klc.check(_task(200), _config(), now=NOW).launch is True
+    assert klc.check(_task(200), _config(), now=NOW).launch is False
+
+
+def test_night_keeps_every_floor(kanban_home, cpa):
+    night = {"enabled": True, "night_start": "00:00", "night_end": "23:59", "timezone": "UTC"}
+    cpa["files"] = [_claude("a", week=0.1, five=0.75)]
+    for priority in (200, 150, 50, 0, -50):
+        assert klc.check(_task(priority), _config(shifts=night), now=NOW).launch is False
+
+
+STUDIO = {"reserve_percent": 35, "final_reserve_percent": 10, "five_hour_reserve_percent": 30}
+
+
+@pytest.mark.parametrize("priority", [200, 150, 50, 0])
+@pytest.mark.parametrize("week,five,week_reset,launch", [
+    (0.65, 0.0, NOW + 5 * 86400, True),    # exactly 35% weekly left
+    (0.66, 0.0, NOW + 5 * 86400, False),   # 34%
+    (0.90, 0.0, NOW + 12 * 3600, True),    # final 24 h: exactly 10% left
+    (0.91, 0.0, NOW + 12 * 3600, False),   # final 24 h: 9%
+    (0.10, 0.70, NOW + 5 * 86400, True),   # exactly 30% of 5 h left
+    (0.10, 0.71, NOW + 5 * 86400, False),  # 29%
+])
+def test_studio_floor_boundaries_for_every_priority(kanban_home, cpa, priority, week, five, week_reset, launch):
+    cpa["files"] = [_claude("a", week=week, five=five, week_reset=week_reset)]
+    assert klc.check(_task(priority), _config(**STUDIO), now=NOW).launch is launch
+
+
+@pytest.mark.parametrize("files", [
+    [_claude("a", week=0.1, observed=None)],                     # no observation time
+    [_claude("a", week=0.1, observed=NOW - 7 * 3600)],           # stale
+    [_claude("a", week=0.1, week_reset=NOW - 60)],               # weekly window already reset
+    [{"provider": "claude", "label": "a", "quota": {"observed_at": NOW, "signals": {}}}],  # no signals
+    [],                                                           # no credentials listed
+])
+def test_missing_or_stale_claude_data_keeps_cards_off(kanban_home, cpa, files):
+    cpa["files"] = files
+    for priority in (200, 0):
+        assert klc.check(_task(priority), _config(**STUDIO), now=NOW).launch is False
+
+
+def test_one_stale_credential_leaves_a_fresh_one_usable(kanban_home, cpa):
+    cpa["files"] = [_claude("old", week=0.1, observed=NOW - 7 * 3600), _claude("new", week=0.2)]
+    assert klc.check(_task(0), _config(**STUDIO), now=NOW).launch is True
+    verdict = klc.judge_pool(cpa["files"], "claude", "claude-sonnet-5-5", "P3", klc.settings(_config(**STUDIO)), NOW)
+    assert "new" in verdict.detail
 
 
 def _codex(label, *, week, five=0.0, week_reset=NOW + 5 * 86400, five_reset=NOW + 3600):
@@ -125,9 +169,9 @@ def test_claude_p3_launches_only_above_the_reserve(kanban_home, cpa, left, launc
     assert klc.check(_task(0), _config(**LIVE_RESERVE), now=NOW).launch is launch
 
 
-def test_claude_p1_spends_the_reserve(kanban_home, cpa):
+def test_claude_p1_keeps_the_reserve(kanban_home, cpa):
     cpa["files"] = [_claude("a", week=0.66)]
-    assert klc.check(_task(150), _config(**LIVE_RESERVE), now=NOW).launch is True
+    assert klc.check(_task(150), _config(**LIVE_RESERVE), now=NOW).launch is False
 
 
 def test_claude_final_reserve_holds_p3_near_reset(kanban_home, cpa):
@@ -142,9 +186,12 @@ def test_unavailable_credential_parks_until_next_retry(kanban_home, cpa):
     assert (verdict.launch, verdict.reset_at) == (False, pytest.approx(NOW + 900))
 
 
-def test_unreadable_proxy_state_never_blocks(kanban_home, monkeypatch):
+def test_unreadable_proxy_state_keeps_cards_off_claude_only(kanban_home, monkeypatch):
     monkeypatch.setattr(klc, "read_cpa_files", lambda *_a, **_k: None)
-    assert klc.check(_task(-50 + 51), _config(), now=NOW).launch is True
+    assert klc.check(_task(200), _config(), now=NOW).launch is False
+    config = _config()
+    config["model"] = {"default": "gpt-6.2-sol", "provider": "custom", "base_url": CPA}
+    assert klc.check(_task(1), config, now=NOW).launch is True
 
 
 def test_p4_runs_only_on_expiring_usage_or_at_night(kanban_home, cpa):
@@ -442,9 +489,9 @@ def test_failed_proxy_read_is_cached_briefly(monkeypatch):
 
 # ── request class ───────────────────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("level,expected", [("P0", "interactive"), ("P1", "interactive"),
+@pytest.mark.parametrize("level,expected", [("P0", "background"), ("P1", "background"),
                                             ("P2", "background"), ("P4", "background")])
-def test_reserve_levels_send_interactive_class(level, expected):
+def test_every_card_level_sends_background_class(level, expected):
     from agent.proxy_request_class import turn_request_class
     agent = SimpleNamespace(_turn_provenance="kanban", _kanban_card_level=level,
                             _turn_user_intervened=False, _pending_steer=None)

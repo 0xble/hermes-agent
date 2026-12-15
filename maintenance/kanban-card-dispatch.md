@@ -104,9 +104,12 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
   when upstream ships an equivalent key.
 - With `kanban.launch_check.enabled`, a ready or review card launches only when 1 model on its
   chain has usage its level may spend (`hermes_cli/kanban_launch_check.py`). Levels sit on the
-  numeric priority: P0 200, P1 150, P2 50, P3 0, P4 -50. P0 and P1 may spend the reserve, and their
-  turns send the `interactive` request class so CLIProxyAPI's floor admits them. P2 to P4 launch
-  only above the weekly reserve and the 5-hour share held back for chats. P4 launches only on
+  numeric priority: P0 200, P1 150, P2 50, P3 0, P4 -50. On reserve pools (Claude) every level, P0
+  included, launches only while a credential keeps the weekly reserve (smaller in the final window
+  before the weekly reset) and the 5-hour share held back for chats, day and night. A reserve-pool
+  credential with no fresh weekly reading, or unreadable proxy state, counts as exhausted for cards
+  only. Every card turn sends the `background` request class. Brian set these floors on 2026-12-13
+  (Kanban card `t_e309f141`); GPT has no card reserve. P4 launches only on
   usage about to expire or at night. Usage comes from the shared cooldown store (429 resets,
   overload pauses) and CLIProxyAPI's management auth-files. A card with no usable model parks
   `scheduled` until the earliest reset with reason `launch_check`. It wakes when the 5-minute

@@ -15,8 +15,12 @@ Usage sources, per route on the card's chain:
    ``unavailable``/``next_retry_after`` and the weekly and 5-hour utilization headers.
 
 Priority levels sit on the existing numeric ``priority`` field (higher runs first); the table
-below is the only place that maps a number to a level. P0 and P1 may spend the reserve; P2 to P4
-launch only above it. P4 runs only on usage about to expire, or at night when shifts are on.
+below is the only place that maps a number to a level. Every level, P0 included, launches on a
+reserve pool (Claude) only while a credential keeps its floors: the weekly reserve (smaller in the
+final window before the weekly reset) and the 5-hour reserve. The floors protect Brian's chats, so
+no priority, retry, fallback or night releases them. A reserve-pool credential with no fresh weekly
+reading counts as exhausted for cards; chats never pass through this check. P4 runs only on usage
+about to expire, or at night when shifts are on.
 """
 
 from __future__ import annotations
@@ -40,7 +44,8 @@ from typing import Any, Callable, ContextManager, Mapping, Optional, Sequence
 logger = logging.getLogger(__name__)
 
 # ── priority levels ─────────────────────────────────────────────────────────────────────────────
-# (level, lowest priority number at that level, may spend the reserve). Checked top-down.
+# (level, lowest priority number at that level, urgent). Checked top-down. Urgent levels get the
+# pool-empty notice; no level may spend the reserve.
 LEVELS: tuple[tuple[str, int, bool], ...] = (
     ("P0", 200, True),
     ("P1", 150, True),
@@ -50,18 +55,21 @@ LEVELS: tuple[tuple[str, int, bool], ...] = (
 )
 LEVEL_PRIORITY = {"P0": 200, "P1": 150, "P2": 50, "P3": 0, "P4": -50}
 LEVEL_NAMES = {"P0": "Critical", "P1": "Urgent", "P2": "High", "P3": "Normal", "P4": "Low"}
-RESERVE_LEVELS = frozenset(name for name, _, reserve in LEVELS if reserve)
+URGENT_LEVELS = frozenset(name for name, _, urgent in LEVELS if urgent)
 
 PARK_REASON = "launch_check"
 DEFAULTS: dict[str, Any] = {
     "enabled": False,
-    # Weekly reserve held back from P2 to P4 on reserve_pools: reserve_percent until the final window before the
-    # weekly reset, then final_reserve_percent.
+    # Weekly reserve held back from every card on reserve_pools: reserve_percent until the final window before
+    # the weekly reset, then final_reserve_percent. A credential at exactly the floor still launches.
     "reserve_percent": 30,
     "final_reserve_percent": 5,
     "final_window_hours": 24,
-    # The 5-hour share held back for Brian's chats (P2 to P4 only).
+    # The 5-hour share held back for Brian's chats, from every card, day and night.
     "five_hour_reserve_percent": 30,
+    # A reserve-pool reading older than this is stale, and a stale or missing reading excludes that
+    # credential for cards until fresh traffic (a chat, or a reset) refreshes it.
+    "max_reading_age_hours": 6,
     # "About to expire" for P4: the weekly window resets within this many hours.
     "expiring_hours": 12,
     # A pinned model cooling down for longer than this falls back to the card's mapping chain.
@@ -76,7 +84,7 @@ DEFAULTS: dict[str, Any] = {
     # Route model glob -> CLIProxyAPI pool provider.
     "pools": {"claude*": "claude", "gpt-*": "codex", "*codex*": "codex"},
     # Pools that hold back the weekly and 5-hour reserves above. Every other pool launches
-    # whenever it has usage left: Brian's chats fall back to GPT without a reserve.
+    # whenever it has usage left: GPT has no card reserve.
     "reserve_pools": ["claude"],
     "shifts": {"enabled": False, "night_start": "00:00", "night_end": "06:00",
                "timezone": "America/Los_Angeles"},
@@ -252,6 +260,7 @@ def _windows(signals: Mapping[str, Any], now: float) -> list[tuple[str, float, O
 
 
 def _reserve(cfg: Mapping[str, Any], window: str, reset: Optional[float], now: float) -> float:
+    """The share of ``window`` a card must leave unspent."""
     if window == "5h":
         return float(cfg.get("five_hour_reserve_percent") or 0) / 100.0
     final_window = float(cfg.get("final_window_hours") or 0) * 3600
@@ -268,13 +277,28 @@ def pool_for_model(cfg: Mapping[str, Any], model: str) -> Optional[str]:
     return None
 
 
-def judge_pool(files: Sequence[Mapping[str, Any]], pool: str, model: str, level: str,
-               cfg: Mapping[str, Any], now: float, *, night: bool = False) -> PoolVerdict:
-    """Whether 1 credential of ``pool`` has usage this level may spend on ``model``."""
+def is_reserve_pool(cfg: Mapping[str, Any], pool: Optional[str]) -> bool:
     reserve_pools = cfg.get("reserve_pools") or ()
     if isinstance(reserve_pools, str):
         reserve_pools = (reserve_pools,)
-    reserve_ok = level in RESERVE_LEVELS or pool not in reserve_pools
+    return pool is not None and pool in reserve_pools
+
+
+def _basis_points(fraction: float) -> int:
+    # Compare shares in whole basis points, so 1.0 - 0.65 meets a 35% floor exactly.
+    return round(fraction * 10000)
+
+
+def _reading_fresh(source: Optional[Mapping[str, Any]], cfg: Mapping[str, Any], now: float) -> bool:
+    observed = _epoch((source or {}).get("observed_at"))
+    max_age = float(cfg.get("max_reading_age_hours") or 0) * 3600
+    return observed is not None and (max_age <= 0 or now - observed <= max_age)
+
+
+def judge_pool(files: Sequence[Mapping[str, Any]], pool: str, model: str, level: str,
+               cfg: Mapping[str, Any], now: float, *, night: bool = False) -> PoolVerdict:
+    """Whether 1 credential of ``pool`` has usage this level may spend on ``model``."""
+    reserve_pool = is_reserve_pool(cfg, pool)
     resets: list[float] = []
     seen = 0
     expiring_hours = float(cfg.get("expiring_hours") or 0) * 3600
@@ -291,17 +315,22 @@ def judge_pool(files: Sequence[Mapping[str, Any]], pool: str, model: str, level:
                 continue
         quotas = cred.get("model_quotas")
         entry = quotas.get(model) if isinstance(quotas, Mapping) else None
+        source = entry if isinstance(entry, Mapping) else None
         signals = (entry or {}).get("signals") if isinstance(entry, Mapping) else None
         if not isinstance(signals, Mapping) or not signals:
             quota = cred.get("quota")
+            source = quota if isinstance(quota, Mapping) else None
             signals = quota.get("signals") if isinstance(quota, Mapping) else None
         windows = _windows(signals if isinstance(signals, Mapping) else {}, now)
+        if reserve_pool:
+            # Floors cannot be checked without a fresh weekly reading for a window that has not reset yet.
+            week = [reset for window, _, reset in windows if window == "week"]
+            if not week or not _reading_fresh(source, cfg, now) or any(r is None or r <= now for r in week):
+                continue
         usable, expiring, blocked_until = True, False, None
         for window, used, reset in windows:
-            reserve = 0.0 if reserve_ok else _reserve(cfg, window, reset, now)
-            if window == "5h" and night:
-                reserve = 0.0  # night releases only the 5-hour reserve
-            if 1.0 - used <= reserve:
+            reserve = _reserve(cfg, window, reset, now) if reserve_pool else 0.0
+            if _basis_points(1.0 - used) < _basis_points(reserve) or used >= 1.0:
                 usable = False
                 if reset is not None and reset > now:
                     blocked_until = max(blocked_until or 0.0, reset)
@@ -318,9 +347,11 @@ def judge_pool(files: Sequence[Mapping[str, Any]], pool: str, model: str, level:
         if blocked_until is not None:
             resets.append(blocked_until)
     if not seen:
+        if reserve_pool:
+            return PoolVerdict(False, None, f"no {pool} credentials listed; cards keep off the reserve pool")
         return PoolVerdict(True, None, f"no {pool} credentials listed; unknown")
     return PoolVerdict(False, min(resets) if resets else None,
-                       f"{pool}: {seen} credentials walled or under the {level} reserve")
+                       f"{pool}: {seen} credentials walled, under the card reserve, or without a fresh reading")
 
 
 # ── the card's chain ────────────────────────────────────────────────────────────────────────────
@@ -408,6 +439,10 @@ def _route_verdict(route: ChainRoute, level: str, cfg: Mapping[str, Any], now: f
         verdict = judge_pool(files, pool, route.model, level, cfg, now, night=night)
         if not verdict.usable:
             out.update(usable=False, reset_at=verdict.reset_at, why=verdict.detail)
+        return out
+    if pool and is_reserve_pool(cfg, pool):
+        # Unreadable proxy state: the floors cannot be checked, so cards keep off the reserve pool.
+        out.update(usable=False, reset_at=None, why=f"{pool} usage unreadable; floors unchecked")
         return out
     if level == "P4" and not night:
         # No usage reading for this pool: nothing shows its usage is about to expire.
@@ -604,7 +639,7 @@ def notify_pool_empty(conn: sqlite3.Connection, task: Any, verdict: Verdict,
     """Tell Brian once per park that a P0 or P1 card has no eligible pool: the earliest reset and
     1 option. Recorded on the card so a re-park of the same wall does not message again."""
     from hermes_cli import kanban_db as _kb
-    if verdict.level not in RESERVE_LEVELS:
+    if verdict.level not in URGENT_LEVELS:
         return False
     command = str(cfg.get("notify_command") or "").strip()
     if not command:
