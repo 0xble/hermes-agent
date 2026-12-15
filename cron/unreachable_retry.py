@@ -95,7 +95,8 @@ _CODE_WITH_REASON = "|".join(
     rf"{status.value}(?=\s+{re.escape(status.phrase.lower())}\b)" for status in HTTPStatus)
 
 # An explicit status field (matched on lowercased text): ``HTTP n``, an ``HTTP/1.1 n`` status
-# line, ``Error code: n``, ``status: n`` / ``status=n`` / ``status_code=n``, or a bare leading
+# line, ``Error code: n``, ``status: n`` / ``status=n`` / ``status_code=n`` (quoted keys and values
+# too, as in a serialized ``{"status_code": 502, ...}`` body), or a bare leading
 # code followed by a status separator (``503: ...``, ``503 - ...``) or its standard reason phrase
 # (``502 bad gateway``). A separator is required after ``status`` and after a bare leading code,
 # so an ID such as ``status503-abc`` or ``503-abc``, or a count such as ``503 requests rejected``,
@@ -103,7 +104,7 @@ _CODE_WITH_REASON = "|".join(
 _STATUS_FIELD = re.compile(
     r"\bhttp(?:/\d(?:\.\d)?)?\s+(\d{3})\b"
     r"|\berror code:\s*(\d{3})\b"
-    r"|\bstatus(?:[ _]code)?(?:\s*[:=]\s*|\s+)(\d{3})\b"
+    r"""|\bstatus(?:[ _]code)?["']?(?:\s*[:=]\s*|\s+)["']?(\d{3})\b"""
     r"|^\s*(\d{3})(?=\s*:|\s+-\s)"
     rf"|^\s*({_CODE_WITH_REASON})")
 
@@ -181,14 +182,11 @@ def is_session_storage_busy_failure(result: Any) -> bool:
 
 def _model_route_retryable(job: dict[str, Any], exc: BaseException, agent: Any, result: Any) -> bool:
     """The model-unreachable class. A failure the agent reported from its own route passes the
-    restrictive gate first: an untallied runtime, a dispatched tool or a billing wall never
-    re-runs, and an explicit HTTP status decides by status alone, so network text inside it
+    restrictive gate first: a dispatched tool or a billing wall never re-runs, and an explicit HTTP status decides by status alone, so network text inside it
     (``HTTP 503: ... (last upstream error: Name or service not known)``) cannot reach the
     transport branch. Only an agent-reported failure with no status falls back to it."""
     if getattr(exc, "agent_reported", False) is not True:
         return is_model_unreachable_failure(exc, agent)
-    if not _tool_tally_trustworthy(agent, job):
-        return False
     if isinstance(result, dict) and (
             result.get("tool_calls_attempted") or result.get("failure_reason") == "billing"):
         return False
@@ -212,9 +210,13 @@ def flag_transient_retry_failure(
       the agent ran (``cron/monitor.py``): the re-run sees no change and stays silent;
     * a manual run-now (``extra_fire``) or a run scoped by a one-fire ``manual_run_prompt``:
       completion consumes that prompt and keeps the pending slot, so a re-run would move
-      the slot and run the base prompt instead."""
+      the slot and run the base prompt instead;
+    * a turn on a runtime whose tools bypass the tally (the codex app-server, including a codex
+      turn that failed over): no cause, transport, 503 or locked store, can prove nothing ran."""
     if (job.get("script") or job.get("monitor_script") or job.get("monitor_url")
             or job.get("manual_run_prompt") or extra_fire.is_extra(job)):
+        return None
+    if not _tool_tally_trustworthy(agent, job):
         return None
     if _model_route_retryable(job, exc, agent, result):
         job["_model_unreachable"] = True

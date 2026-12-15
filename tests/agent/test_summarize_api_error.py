@@ -73,6 +73,21 @@ def test_wrapped_dns_resolution_failure_gets_the_same_friendly_message():
     assert "Connection error" not in summary
 
 
+def test_http_status_response_quoting_dns_text_keeps_status_and_body():
+    """A server answered with a status, so the client is not offline even when the body quotes an
+    upstream DNS error."""
+    class _Status503(Exception):
+        status_code = 503
+        body = {"error": {"message": "no auth available (last upstream error: Name or service not known)"}}
+
+    err = _Status503("Service Unavailable")
+
+    summary = AIAgent._summarize_api_error(err)
+
+    assert summary.startswith("HTTP 503: no auth available")
+    assert "You may be offline" not in summary
+
+
 def test_unread_streaming_response_does_not_crash_and_falls_back_to_exception_message():
     """Unread streaming responses must not replace the real provider error."""
 

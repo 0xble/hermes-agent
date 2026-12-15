@@ -333,3 +333,64 @@ def test_agent_reported_network_failure_without_status_keeps_transport_retry(api
     cause = ur.flag_transient_retry_failure(
         {}, agent_reported_failure("Connection error: Name or service not known"), agent, {"failed": True})
     assert (cause == ur.MODEL_UNREACHABLE_CAUSE) is expected
+
+
+@pytest.mark.parametrize("message,expected", [
+    # A serialized error body: the first quoted status field is the route's own status.
+    ('{"status_code":502,"message":"upstream returned HTTP 503: servers overloaded"}', False),
+    ("{'status': '502', 'message': 'upstream returned HTTP 503: servers overloaded'}", False),
+    ('{"status_code": 503, "message": "servers overloaded"}', True),
+])
+def test_quoted_status_field_is_the_outer_status(message, expected):
+    from types import SimpleNamespace
+    from cron.dependency_timeout import agent_reported_failure
+
+    agent = SimpleNamespace(base_url="http://127.0.0.1:8317/v1", session_api_calls=1)
+    cause = ur.flag_transient_retry_failure(
+        {}, agent_reported_failure(message), agent, {"failed": True})
+    assert (cause == ur.MODEL_UNREACHABLE_CAUSE) is expected
+
+
+@pytest.mark.parametrize("api_mode,primary_mode", [
+    ("codex_app_server", None), ("chat_completions", "codex_app_server")])
+def test_untallied_runtime_never_enters_any_ladder(api_mode, primary_mode):
+    """A codex turn (or one that failed over from codex) may have run native tools the tally never
+    saw, so neither a locked session store nor a raw transport failure re-runs it."""
+    from types import SimpleNamespace
+
+    agent = SimpleNamespace(
+        base_url="http://127.0.0.1:8317/v1", session_api_calls=0, api_mode=api_mode,
+        _primary_runtime={"api_mode": primary_mode} if primary_mode else None)
+    locked = {"failed": True, "failure_reason": "session_persistence_failed:locked"}
+    assert ur.flag_transient_retry_failure({}, RuntimeError("locked"), agent, locked) is None
+    transport = OSError("Temporary failure in name resolution")
+    assert ur.flag_transient_retry_failure({}, transport, agent, None) is None
+    # The same failures on a tallied runtime keep their ladders.
+    tallied = SimpleNamespace(base_url="http://127.0.0.1:8317/v1", session_api_calls=0,
+                              api_mode="chat_completions", _primary_runtime=None)
+    assert ur.flag_transient_retry_failure({}, RuntimeError("locked"), tallied, locked) == ur.STORAGE_BUSY_CAUSE
+    assert ur.flag_transient_retry_failure({}, transport, tallied, None) == ur.MODEL_UNREACHABLE_CAUSE
+
+
+@pytest.mark.parametrize("status_code,expected", [(503, True), (502, False)])
+def test_proxy_503_quoting_upstream_dns_text_survives_the_summarizer(status_code, expected):
+    """Through the real failure envelope: the agent's summary of an SDK 503 whose body quotes an
+    upstream DNS error keeps the status, and the scheduler's agent-reported failure re-runs it."""
+    from types import SimpleNamespace
+    from run_agent import AIAgent
+
+    class _SdkError(Exception):
+        body = {"error": {"message": "auth_unavailable: no auth available "
+                                     "(last upstream error: Name or service not known)"}}
+
+    sdk_error = _SdkError("Service Unavailable")
+    sdk_error.status_code = status_code  # type: ignore[attr-defined]
+    summary = AIAgent._summarize_api_error(sdk_error)
+    assert summary.startswith(f"HTTP {status_code}: auth_unavailable")
+    with pytest.raises(RuntimeError) as raised:
+        sched._final_response_from_result(
+            {"failed": True, "completed": False, "error": summary}, "payroll", "payroll", AIAgent)
+    agent = SimpleNamespace(base_url="http://127.0.0.1:8317/v1", session_api_calls=1,
+                            api_mode="chat_completions", _primary_runtime=None)
+    cause = ur.flag_transient_retry_failure({}, raised.value, agent, {"failed": True})
+    assert (cause == ur.MODEL_UNREACHABLE_CAUSE) is expected

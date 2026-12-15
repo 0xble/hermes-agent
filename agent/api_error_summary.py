@@ -177,7 +177,9 @@ class ApiErrorSummaryMixin:
         """
         raw = str(error)
 
-        current: Optional[BaseException] = error
+        # A response with an HTTP status means a server answered, so the client is not offline even
+        # when the body quotes an upstream DNS error; keep the status and the body.
+        current: Optional[BaseException] = None if _http_prefix(error) else error
         seen: set[int] = set()
         while current is not None and id(current) not in seen:
             seen.add(id(current))
