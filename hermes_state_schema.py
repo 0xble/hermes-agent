@@ -14,6 +14,7 @@ import sqlite3
 import tempfile
 import time
 import uuid
+from pathlib import Path
 from typing import Dict, List, Optional, Sequence
 
 
@@ -25,12 +26,13 @@ from hermes_state_common import (
     DEFERRED_INDEX_SQL, FTS_REBUILD_DEFERRAL_KEY, FTS_STALE_KEY, FTS_SQL,
     FTS_STORAGE_VERSION, FTS_TOOL_CONTENT_PREFIX_CHARS, FTS_TRIGRAM_SQL, LEGACY_FTS_SQL,
     LEGACY_FTS_TRIGRAM_SQL, SCHEMA_SQL,
-    SCHEMA_VERSION, _FTS_TRIGGERS, _ephemeral_child_sql, _sql_json_extract, fts_rebuild_admission,
+    SCHEMA_VERSION, _FTS_TRIGGERS, REPLY_ANCHOR_BUILD_HINT, REPLY_ANCHOR_DDL, REPLY_ANCHOR_INDEX,
+    _ephemeral_child_sql, _sql_json_extract, fts_rebuild_admission,
     fts_trigram_session_sql,
 )
 from hermes_state_fts import (_drop_orphan_fts_shadow_tables, base_index_recognised, base_source_view_is_stale,
                               drop_retired_cjk_index, fts_layout_current)
-from hermes_state_holders import _read_proc_argv
+from hermes_state_holders import _read_proc_argv, offline_state_db_holders
 from hermes_state_search import _delete_meta, _meta_row
 from hermes_state_errors import is_sqlite_lock_error
 from hermes_state_titles import next_title_in_lineage
@@ -184,6 +186,50 @@ def schema_read_probe_statements() -> tuple:
             for table, cols in sorted(tables.items())
         )
     return _READ_PROBE_STATEMENTS
+
+
+def build_reply_anchor_index(db_path: Path, *, budget_seconds: float = 600) -> None:
+    """Offline upgrade for populated stores. SQLite commits the entire index or none of it.
+
+    Refuses while any connection or descriptor, in this process or another, holds the database or a
+    sidecar. The connection-lifecycle lock is held from that check until the build's connection
+    closes, so no tracked connection in this process can open in between.
+    """
+    from hermes_cli.sqlite_safe_read import connect_tracked, offline_file_access
+
+    path = Path(db_path).resolve()
+    with offline_file_access(path, what="index reply anchors in"):
+        holders = offline_state_db_holders(path)
+        if holders:
+            raise RuntimeError(f"Close all state database holders before indexing reply anchors in {path}: "
+                               + "; ".join(holders))
+        conn = connect_tracked(path.as_uri() + "?mode=rw", tracking_path=path, uri=True, timeout=0,
+                               isolation_level=None)
+        with contextlib.closing(conn):
+            deadline = time.monotonic() + budget_seconds
+            conn.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
+            conn.execute(REPLY_ANCHOR_DDL)
+
+
+def _ensure_small_reply_anchor_index(cursor: sqlite3.Cursor, db_path) -> None:
+    # Even a sparse CREATE INDEX walks every page under a writer lock. Check both
+    # rowid endpoints separately (combined min/max scans) before taking that lock.
+    if cursor.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (REPLY_ANCHOR_INDEX,)).fetchone():
+        return
+    # Pin the size check and DDL to one snapshot, even if another writer imports history.
+    cursor.execute("SAVEPOINT anchor_index")
+    try:
+        span = cursor.execute(
+            "SELECT (SELECT max(rowid) FROM messages) - (SELECT min(rowid) FROM messages)"
+        ).fetchone()[0]
+        if span is None or span < 2000:
+            cursor.execute(REPLY_ANCHOR_DDL)
+        else:
+            logger.warning("Reply binding stays disabled for %s until %s is built offline. Close every holder, "
+                           "then run %s", db_path, REPLY_ANCHOR_INDEX, REPLY_ANCHOR_BUILD_HINT)
+    finally:
+        if cursor.connection.in_transaction:
+            cursor.execute("RELEASE anchor_index")
 
 
 class SessionSchemaMixin:
@@ -1012,6 +1058,7 @@ class SessionSchemaMixin:
             if cursor.execute("SELECT 1 FROM messages WHERE active IS NULL LIMIT 1").fetchone() is not None:
                 cursor.execute("UPDATE messages SET active = 1 WHERE active IS NULL")
 
+        _ensure_small_reply_anchor_index(cursor, self.db_path)
         fts5_available = self._sqlite_supports_fts5(cursor)
         stale_row = cursor.execute("SELECT 1 FROM state_meta WHERE key = ? LIMIT 1", (FTS_STALE_KEY,)).fetchone()
         self._fts_stale = stale_row is not None

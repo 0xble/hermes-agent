@@ -1866,22 +1866,6 @@ class SessionMessagesMixin(SessionMessageReactionsMixin, DisplayFoldMixin, Sessi
             return bound
         return self._execute_write(_write, session_id=session_id)
 
-    def reply_anchor_binding(self, name: str) -> dict[str, Any] | None:
-        """Binding for a reply anchor name, or None. Only a name held by exactly 1 visible row binds."""
-        from gateway.reply_anchor import is_reply_anchor
-        if not is_reply_anchor(name):
-            return None
-        rows = self._read_all(
-            "SELECT session_id, id, platform_message_id, "
-            f"{_sql_json_extract('display_metadata', '$.reply_anchor_chat')} AS chat_id FROM messages "
-            f"WHERE {_VISIBLE_MESSAGE_SQL} AND active = 1 AND role = 'assistant' AND platform_message_id IS NOT NULL "
-            f"AND {_sql_json_extract('display_metadata', '$.reply_anchor')} = ? LIMIT 2", (name,))
-        if len(rows) != 1 or not rows[0]["chat_id"]:
-            return None
-        row = rows[0]
-        return {"anchor": name, "session_id": row["session_id"], "message_row_id": row["id"],
-                "chat_id": row["chat_id"], "platform_message_id": row["platform_message_id"]}
-
     def has_platform_message_id(self, session_id: str, platform_message_id: str) -> bool:
         """True when *platform_message_id* exists (partial-index probe; the gateway's transient-failure dedupe).
 
