@@ -81,35 +81,49 @@ def _delivered_result(conn: Any, sub: dict) -> Optional[str]:
     return row[0] if row and row[0] else None
 
 
-def _new_results(events: list, delivered: Optional[str]) -> list:
-    """Drop result parks that repeat the result this destination already has (or an earlier one in
-    the same claim). Returns the remaining events; plain parks are already filtered out."""
-    out, last = [], delivered
-    for ev in events:
-        if ev.kind == "scheduled":
-            result = (ev.payload or {}).get("result")
-            if _same_result(result, last):
-                continue
-            last = result
-        out.append(ev)
-    return out
-
-
 # Mutually exclusive card states a claim can report; only the newest one is current.
 _STATUS_KINDS = ("scheduled", "completed", "review_requested")
+_HANDOFF_KINDS = ("completed", "review_requested")
 
 
-def _latest_status(events: list) -> tuple:
-    """Keep only the newest status event of a claim, so a catch-up never reports both "done" and
-    "not done". Returns ``(events, carried)``: ``carried`` is the newest result park that a later
-    handoff superseded, whose result still has to reach the topic beside that handoff."""
+@dataclass(frozen=True)
+class _Status:
+    """The newest status of a claim and what the statuses it superseded still owe the topic."""
+    events: list
+    # Newest result park a later handoff superseded; its result rides beside that handoff.
+    carried: Any = None
+    # ``(event_id, paths)`` staged by superseded handoffs; they ride the surviving handoff's ping.
+    artifacts: tuple = ()
+
+
+def _latest_status(events: list) -> _Status:
+    """Keep only the newest status event of a claim, chosen in event order before any duplicate
+    result is suppressed, so a catch-up never reports both "done" and "not done" or a handoff the
+    card has since left."""
     status = [ev for ev in events if ev.kind in _STATUS_KINDS]
     if len(status) <= 1:
-        return events, None
-    superseded = {id(ev) for ev in status[:-1]}
-    parks = [ev for ev in status[:-1] if ev.kind == "scheduled"]
-    carried = parks[-1] if parks and status[-1].kind != "scheduled" else None
-    return [ev for ev in events if id(ev) not in superseded], carried
+        return _Status(events)
+    newest, older = status[-1], status[:-1]
+    superseded = {id(ev) for ev in older}
+    parks = [ev for ev in older if ev.kind == "scheduled"]
+    handoff = newest.kind in _HANDOFF_KINDS
+    carried = parks[-1] if parks and handoff else None
+    # Files staged by superseded handoffs ride the surviving handoff; a newest park sends none.
+    artifacts = tuple(
+        (ev.id, tuple(paths)) for ev in older
+        if handoff and ev.kind in _HANDOFF_KINDS and (paths := (ev.payload or {}).get("artifacts"))
+    )
+    return _Status([ev for ev in events if id(ev) not in superseded], carried, artifacts)
+
+
+def _drop_delivered(status: _Status, delivered: Optional[str]) -> _Status:
+    """Silence a newest park, or a carried one, whose result this destination already has."""
+    def result(ev):
+        return (ev.payload or {}).get("result")
+    events = [ev for ev in status.events
+              if not (ev.kind == "scheduled" and _same_result(result(ev), delivered))]
+    carried = status.carried if status.carried and not _same_result(result(status.carried), delivered) else None
+    return dataclass_replace(status, events=events, carried=carried)
 
 
 def diagnostic_event(ev) -> bool:
@@ -416,11 +430,13 @@ class _Collector:
                   if not (ev.kind == "crashed" and (ev.payload or {}).get("infrastructure") is True)
                   and reportable_event(ev)]
         delivered = _delivered_result(conn, sub) if events else None
-        events = _new_results(events, delivered)
         result_events = [ev for ev in events if ev.kind == "scheduled"]
-        events, carried = _latest_status(events)
+        status = _drop_delivered(_latest_status(events), delivered)
+        events, carried = status.events, status.carried
         if not events:
             return None
+        # The result this claim newly brings to the topic, if any.
+        new_result = next((ev for ev in events if ev.kind == "scheduled"), None) or carried
         task = self.kb.get_task(conn, sub["task_id"])
         logger.debug("kanban notifier: claimed %d event(s) for %s on board %s cursor %s→%s",
                      len(events), sub["task_id"], slug, old_cursor, cursor)
@@ -428,11 +444,13 @@ class _Collector:
         asker = owner is None or owner == (sub["platform"], sub["chat_id"], sub.get("thread_id") or "")
         # The newest result this claim delivers, else the one this destination already has: a later
         # handoff repeating it is not news.
-        sent = (result_events[-1].payload or {}).get("result") if result_events else delivered
+        sent = (new_result.payload or {}).get("result") if new_result else delivered
         return {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task, "board": slug,
                 "summaries": _run_summaries(self.kb, conn, events), "asker": asker,
-                "reported_result": None if result_events else delivered, "sent_result": sent,
+                "reported_result": None if new_result else delivered, "sent_result": sent,
                 "carried_result": (carried.payload or {}).get("result") if carried else None,
+                "carried_event_id": carried.id if carried else None,
+                "carried_artifacts": status.artifacts,
                 "result_event_id": result_events[-1].id if result_events else None}
 
     def _open_board(self, slug: str, connections: contextlib.ExitStack) -> Optional[tuple]:
@@ -606,7 +624,10 @@ def _cap_handoff(text: str, n) -> str:
 
 def _carry_result(n, handoff: str, wake_handoff: Optional[str]) -> tuple:
     """Put a result park superseded in the same claim (``_latest_status``) ahead of the handoff
-    that replaced it: in the ping preview, and whole (every line, proof included) in the wake."""
+    that replaced it: in the ping preview, and whole (every line, proof included) in the wake.
+
+    A park this topic was already pinged for (its wake then failed and the claim was rewound) keeps
+    the whole result for the pending wake but adds nothing to the newer ping."""
     carried = n.d.get("carried_result")
     if not carried:
         return handoff, wake_handoff
@@ -615,7 +636,13 @@ def _carry_result(n, handoff: str, wake_handoff: Optional[str]) -> tuple:
         wake_handoff = _cap_handoff(f"{carried}\n\n{wake_handoff}", n)
     else:
         wake_handoff = _cap_handoff(carried, n)
+    if _already_pinged(n, n.d.get("carried_event_id")):
+        return handoff, wake_handoff
     return f"\n{carried[:200]}{handoff}", wake_handoff
+
+
+def _already_pinged(n, event_id: Optional[int]) -> bool:
+    return bool(event_id) and event_id <= int(n.sub.get("last_ping_event_id") or 0)
 
 
 def _fmt_completed(ev, n) -> tuple:
@@ -982,10 +1009,18 @@ class _KanbanNotification:
         # handoff time. Retry exposure matches ``completed`` (the sub cursor is
         # rewound only when a send failed).
         if ev.kind in ("completed", "review_requested"):
+            payload = getattr(ev, "payload", None)
+            # Files staged by handoffs this claim superseded (``_latest_status``) ride the surviving
+            # one, unless their own ping already went out and uploaded them.
+            inherited = [p for event_id, paths in self.d.get("carried_artifacts") or ()
+                         if not _already_pinged(self, event_id) for p in paths]
+            if inherited:
+                payload = dict(payload or {})
+                payload["artifacts"] = [*inherited, *(payload.get("artifacts") or [])]
             try:
                 await self.runner._deliver_kanban_artifacts(
                     adapter=adapter, chat_id=sub["chat_id"], metadata=metadata,
-                    event_payload=getattr(ev, "payload", None), task=self.task,
+                    event_payload=payload, task=self.task,
                 )
             except Exception as art_exc:
                 logger.debug("kanban notifier: artifact delivery for %s failed: %s", self.task_id, art_exc)

@@ -1,4 +1,5 @@
 import asyncio
+import os
 
 
 import pytest
@@ -1149,10 +1150,106 @@ def test_latest_status_keeps_a_park_after_an_earlier_completion():
     """A reopened card that parks after an earlier completion reads as not done, not both."""
     from types import SimpleNamespace as NS
     from gateway.kanban_watchers_notifier import _latest_status
-    done = NS(kind="completed", payload={"summary": "old"})
-    diag = NS(kind="crashed", payload={})
-    park = NS(kind="scheduled", payload={"result": VERIFIED})
-    events, carried = _latest_status([done, diag, park])
-    assert events == [diag, park] and carried is None
-    events, carried = _latest_status([park, diag, done])
-    assert events == [diag, done] and carried is park
+    done = NS(id=1, kind="completed", payload={"summary": "old"})
+    diag = NS(id=2, kind="crashed", payload={})
+    park = NS(id=3, kind="scheduled", payload={"result": VERIFIED})
+    status = _latest_status([done, diag, park])
+    assert status.events == [diag, park] and status.carried is None
+    status = _latest_status([park, diag, done])
+    assert status.events == [diag, done] and status.carried is park
+
+
+def _review_then_reopen(tid, summary="PR ready.", metadata=None):
+    conn = kbc.connect()
+    try:
+        kb.claim_task(conn, tid)
+        run_id = kb.get_task(conn, tid).current_run_id
+        assert kb.request_review(conn, tid, summary=summary, metadata=metadata, expected_run_id=run_id) is True
+        assert kb.reopen_review_task(conn, tid) is True
+    finally:
+        conn.close()
+
+
+def test_repeated_result_park_after_a_reopened_review_reads_as_parked(tmp_path, monkeypatch):
+    """Status is chosen in event order before a repeated result is silenced: the card is parked
+    again, so the topic is never told it is ready for review."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "reopen-repeat.db"))
+    kb.init_db()
+    tid = _parked_task(delivery_mode="notify+wake")
+    _park(tid, result=VERIFIED)
+    _review_then_reopen(tid)
+    _park(tid, result=VERIFIED)
+    adapter = _tick(monkeypatch)
+    assert len(adapter.sent) == 1 and "ready for review" not in adapter.sent[0]["text"]
+    assert "not done yet" in adapter.sent[0]["text"]
+    assert "handed off for review" not in _wake_text(adapter)
+
+    # Same chain when the result was delivered on an earlier tick: nothing new, so silence.
+    _review_then_reopen(tid)
+    _park(tid, result=VERIFIED)
+    adapter = _tick(monkeypatch)
+    assert adapter.sent == [] and adapter.handled == []
+
+
+def test_wake_rejected_then_completion_does_not_repost_the_result(tmp_path, monkeypatch):
+    """notify+wake: the park's ping went out but its wake was refused. The retry, now coalesced with
+    a completion, still wakes with the whole result but does not ping it a second time."""
+    from gateway.wake import WakeNotAccepted
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "wake-reject.db"))
+    kb.init_db()
+    tid = _parked_task(delivery_mode="notify+wake")
+    _park(tid, result=PROOF_RESULT)
+
+    class RefusingAdapter(RecordingAdapter):
+        async def handle_message(self, event):
+            raise WakeNotAccepted("queue full")
+
+    refusing = RefusingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(refusing)))
+    assert len(refusing.sent) == 1 and "Installation verified" in refusing.sent[0]["text"]
+
+    _complete(tid, "Merged.")
+    adapter = _tick(monkeypatch)
+    assert len(adapter.sent) == 1 and "Installation verified" not in adapter.sent[0]["text"]
+    assert "Merged." in adapter.sent[0]["text"]
+    wake = _wake_text(adapter)
+    assert "https://example.invalid/report/42" in wake and "Merged." in wake
+    conn = kbc.connect()
+    try:
+        assert kbn.list_notify_subs(conn, tid)[0]["last_result_event_id"] > 0
+    finally:
+        conn.close()
+
+
+def test_superseded_review_artifacts_ride_the_completion(tmp_path, monkeypatch):
+    """A review handoff staging files, approved before the notifier polls, still uploads them."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "review-artifacts.db"))
+    kb.init_db()
+    report = tmp_path / "report.pdf"
+    report.write_bytes(b"%PDF-1.4\n")
+    tid = _parked_task(delivery_mode="notify")
+    conn = kbc.connect()
+    try:
+        kb.claim_task(conn, tid)
+        run_id = kb.get_task(conn, tid).current_run_id
+        assert kb.request_review(conn, tid, summary="Report ready.", expected_run_id=run_id,
+                                 metadata={"artifacts": [str(report)]}) is True
+    finally:
+        conn.close()
+    _complete(tid, "Approved.")
+
+    uploads = []
+
+    class ArtifactAdapter(RecordingAdapter):
+        def extract_local_files(self, text):
+            return [], text
+
+        async def send_document(self, chat_id, file_path, metadata=None):
+            uploads.append(os.path.basename(file_path))
+
+    adapter = ArtifactAdapter()
+    monkeypatch.setattr("gateway.platforms.base.BasePlatformAdapter.filter_local_delivery_paths",
+                        staticmethod(lambda paths: paths))
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    assert len(adapter.sent) == 1 and "ready for review" not in adapter.sent[0]["text"]
+    assert uploads == ["report.pdf"]
