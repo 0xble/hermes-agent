@@ -791,10 +791,6 @@ class SessionAuthority:
             if row['status'] == 'queued' and (committed := getattr(event, '_on_commit', None)) is not None:
                 committed()  # a queued slash command's ack follows its commit (``_queue_command_turn``)
             mark_producer_admission(self, event, row)
-        self._refresh_committed(ref, row['admission_id'])
-        return self._receipt(row)
-
-    def _refresh_committed(self, ref, admission_id):
         try:
             self._publish_pending(ref)
         except sqlite3.OperationalError as exc:
@@ -803,7 +799,8 @@ class SessionAuthority:
             # The row is committed and its drain still gets scheduled: only this viewer refresh of
             # the queue is skipped, never the input itself (#6594).
             logging.getLogger(__name__).warning('Admitted input %s not published to viewers: %s',
-                                                admission_id, exc)
+                                                row['admission_id'], exc)
+        return self._receipt(row)
 
     def _schedule_admitted(self, ref, _receipt=None):
         # tracked_write's ``after``: in the admitting caller's own step (see tracked_write).
@@ -1026,6 +1023,16 @@ class SessionAuthority:
                 self.cancel_obligations.discard(admission_id)
             self._publish_pending(ref)
         return row
+
+    def _refresh_committed(self, ref, admission_id):
+        # A cancellation or requeue already committed. A locked viewer read cannot
+        # prevent waiter settlement or keep the next FIFO from being scheduled.
+        try:
+            self._publish_pending(ref)
+        except sqlite3.OperationalError as exc:
+            if not is_sqlite_lock_error(exc):
+                raise
+            logging.getLogger(__name__).warning('Queue refresh deferred for %s: %s', admission_id, exc)
 
     def _settle_cancelled(self, ref, admission_id, outcome='cancelled'):
         # The only place a queued row becomes terminal: every observer kind that waits on
