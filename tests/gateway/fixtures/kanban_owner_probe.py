@@ -169,11 +169,18 @@ def main():
                     dispatch._recent_worker_exits.clear()
                     swept = dispatch.dispatch_once(conn, board='owned', max_spawn=0)
                     if mode in {'crash', 'timeout'}:
-                        # Wait through the real loss transition. Neither the launcher's death nor
-                        # the owner's loss note can resolve whether effects happened before EOF.
-                        from hermes_cli.kanban_owner_recovery import _admission_row, _owner_receipt
-                        marker = _owner_receipt(conn, tid)
-                        wait_for(lambda: (_admission_row(marker) or (None,))[0] == 'unknown')
+                        # EOF alone never settles the attempt. The owner fences the lost turn unknown,
+                        # then resolves this unattended card admission terminal/interrupted (not
+                        # replayed); only that settlement lets a sweep release the run. The hold on
+                        # an unresolved unknown is covered deterministically in the reclaim tests.
+                        # Settlement can win before the first sweep, which then already releases the
+                        # run, so read this exact run's marker rather than the task's current run.
+                        from hermes_cli.kanban_owner_recovery import _admission_row
+                        marker = json.loads(conn.execute(
+                            "SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' "
+                            "ORDER BY id DESC LIMIT 1", (tid, params['run_id'])).fetchone()[0])
+                        wait_for(lambda: _admission_row(marker) == ('terminal', 'interrupted'))
+                        receipt['admission'] = list(_admission_row(marker))
                         dispatch.dispatch_once(conn, board='owned', max_spawn=0)
                     task = kb.get_task(conn, tid)
                     assert task is not None
@@ -188,9 +195,9 @@ def main():
                         assert receipt['client_exit'] == ('rate_limited', kb.KANBAN_RATE_LIMIT_EXIT_CODE), receipt
                         assert receipt['cooldown'] == 'rate_limit_cooldown', receipt
                     elif mode in {'crash', 'timeout'}:
-                        assert task.status == 'running' and task.current_run_id == params['run_id'], receipt
-                        assert task.consecutive_failures == 0 and run['outcome'] is None, receipt
-                        assert len(clients) == 1, receipt
+                        # Released once for the next claim; this probe never spawns a second launcher.
+                        assert task.status == 'ready' and run['status'] != 'running', receipt
+                        assert run['outcome'] in {'crashed', 'timed_out'} and len(clients) == 1, receipt
             finally:
                 subprocess.Popen = original_popen
             if peer.mode != 'complete':

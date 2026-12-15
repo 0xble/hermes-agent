@@ -417,9 +417,9 @@ async def _run_attempt(connection, params, request_id):
 
 
 def _marker_has_admission(connection, context, sid, request_id):
-    """Raise unless the run has no owner marker yet, or its marker names this session and an
-    exact durable admission (live or retired) exists for it."""
-    from hermes_state_runtime import find_session_admission
+    """Raise unless the run has no owner marker and this session has never admitted anything,
+    or its marker names this session and an exact durable admission (live or retired) exists."""
+    from hermes_state_runtime import find_session_admission, list_session_admissions
     from hermes_state_terminal import retry_terminal_admission
     try:
         with closing(sqlite3.connect(Path(context['db']).as_uri() + '?mode=ro', uri=True)) as conn:
@@ -428,6 +428,10 @@ def _marker_has_admission(connection, context, sid, request_id):
     except (OSError, sqlite3.Error) as exc:
         raise RuntimeStoreError('invalid_kanban_claim') from exc
     if marker is None:
+        # The marker commits before any submission, so a committed admission without one is a
+        # board that lost it. Never re-mark or resubmit it: that would mint execution authority.
+        if list_session_admissions(connection.authority.db, session_id=sid, pending_only=False):
+            raise RuntimeStoreError('stale_kanban_claim')
         return
     if json.loads(marker[0]).get('session_id') != sid:
         raise RuntimeStoreError('stale_kanban_claim')

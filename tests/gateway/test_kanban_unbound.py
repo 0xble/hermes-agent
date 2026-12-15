@@ -502,3 +502,80 @@ async def test_claim_lost_after_wake_before_bind(tmp_path, monkeypatch, change):
         proceed.set()
         await client.close()
         owner.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('snapshot', ['before_marker', 'before_registration'])
+async def test_reconnect_after_marker_loss_never_remarks_or_resubmits(tmp_path, monkeypatch, snapshot):
+    """The board loses this run's owner marker (restored to a snapshot from before it) while the
+    owner store keeps the queued admission. The launcher's exact kanban.run reconnect must not
+    publish a new marker, submit, or schedule the FIFO: it is refused with one admission and no
+    execution, so a later bind cannot meet a freshly manufactured marker."""
+    from unittest.mock import AsyncMock
+    from gateway import run, session_local_recovery
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
+    from gateway.session_controls import AuthorityConnection
+    from gateway.session_kanban import run_task
+    from hermes_cli.kanban_db_connect import connect
+    from hermes_cli.kanban_db_dispatch import _set_worker_pid
+    from hermes_state_runtime import RuntimeStoreError, list_session_admissions
+    from tests.fakes.runtime_owner import initialize_session_authority
+
+    task, _, _, params = _claimed_card(tmp_path, monkeypatch)
+    monkeypatch.setattr(run, '_load_gateway_config', lambda: {
+        'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': []}})
+    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+    runner = SimpleNamespace(session_store=store, _session_db=store._db, adapters={}, _draining=False,
+                             _cached_agent_for=lambda route: None, _adapter_for_source=lambda source: None)
+    owner = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='fixture')
+    client = AuthorityConnection(owner, object(), {'user_id': 'owner', 'native_bootstrap': True})
+    restore = session_local_recovery.restore_local_session
+    failed = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    executed = []
+
+    def preflight(*args):
+        if not failed.is_set() and list_session_admissions(owner.db, session_id=args[1]):
+            loop.call_soon_threadsafe(failed.set)
+            raise RuntimeError('preclaim failure')
+        return restore(*args)
+
+    async def execute(authority, ref, row):
+        executed.append(row['admission_id'])
+        return 'ok'
+
+    monkeypatch.setattr('gateway.session_finite.execute_finite_admission', execute)
+    monkeypatch.setattr('gateway.session_kanban._watch_submitter', lambda *_: None)
+    other = AuthorityConnection(owner, object(), {'user_id': 'owner', 'native_bootstrap': True})
+    try:
+        with closing(connect(board='owned')) as board:
+            _set_worker_pid(board, task.id, os.getpid())
+            monkeypatch.setattr(session_local_recovery, 'restore_local_session', preflight)
+            accepted = await run_task(client, params)
+            sid, aid = accepted['session_id'], accepted['receipt']['admission_id']
+            await asyncio.wait_for(failed.wait(), 5)
+            with pytest.raises(RuntimeError, match='preclaim failure'):
+                await owner.sessions[sid].task
+            board.execute("DELETE FROM task_events WHERE kind='owner_admitted'")
+            if snapshot == 'before_registration':
+                board.execute("DELETE FROM task_events WHERE kind IN ('spawned','worker_registered')")
+                board.execute('UPDATE tasks SET worker_pid=NULL, worker_started_at=NULL')
+                board.execute('UPDATE task_runs SET worker_pid=NULL, worker_started_at=NULL')
+            board.commit()
+            submit = AsyncMock(wraps=owner.submit)
+            monkeypatch.setattr(owner, 'submit', submit)
+            # The original reply was lost: the same launcher reconnects with the exact attempt.
+            with pytest.raises(RuntimeStoreError, match='stale_kanban_claim'):
+                await run_task(other, params)
+            submit.assert_not_awaited()
+            assert not board.execute("SELECT 1 FROM task_events WHERE kind IN ('owner_admitted','worker_bound')").fetchone()
+            for _ in range(20):  # a scheduled drain would start within these loop turns
+                await asyncio.sleep(0)
+            assert owner.sessions[sid].task.done() and not executed
+            assert [r['admission_id'] for r in list_session_admissions(owner.db, session_id=sid, pending_only=False)] == [aid]
+            assert owner.db._conn.execute('SELECT COUNT(*) FROM session_admissions').fetchone()[0] == 1
+    finally:
+        await other.close()
+        await client.close()
+        owner.db.close()
