@@ -568,7 +568,10 @@ def test_notices_must_be_a_boolean():
 def _chain_config():
     return {
         "model": {"default": "gpt-6.2-sol", "provider": "custom:openai-proxy"},
-        "providers": {"openai-proxy": {"base_url": "https://proxy.invalid/v1", "api_key": "fake-key"}},
+        "providers": {
+            "openai-proxy": {"base_url": "https://proxy.invalid/v1", "api_key": "fake-key", "api_mode": "chat_completions"},
+            "claude-proxy": {"base_url": "https://claude.invalid/v1", "api_key": "fake-key", "api_mode": "anthropic_messages"},
+        },
         "fallback_providers": [
             {"model": "muse-wonder-full-1.0", "provider": "custom:openai-proxy"},
             {"model": "grok-4.7", "provider": "xai-oauth"},
@@ -609,7 +612,7 @@ _ATTENDED = AttendedResolution("claude-opus-5-5", "custom:claude-proxy", "high",
 def _chain_agent(**fields):
     return SimpleNamespace(**{
         "model": "claude-opus-5-5", "provider": "custom:claude-proxy", "api_mode": "anthropic_messages",
-        "reasoning_config": {}, "_fallback_chain": [], "_fallback_index": 0, "_fallback_activated": False,
+        "base_url": "https://claude.invalid/v1", "reasoning_config": {}, "_fallback_chain": [], "_fallback_index": 0, "_fallback_activated": False,
         "_rate_limited_until": 0, "_unavailable_fallback_keys": set(), **fields,
     })
 
@@ -767,7 +770,8 @@ def test_named_primary_is_resolved_by_its_own_definition():
     """A named provider owns endpoint, key, headers and transport, as for a hand-written entry."""
     config = {
         "model": {"default": "gpt-6.2-sol", "provider": "custom:openai-proxy"},
-        "providers": {"openai-proxy": {"base_url": "https://proxy.invalid/v1", "api_key": "fake-key"}},
+        "providers": {"openai-proxy": {"base_url": "https://proxy.invalid/v1", "api_key": "fake-key",
+                                       "api_mode": "chat_completions"}},
     }
 
     assert _primary(config) == {"model": "gpt-6.2-sol", "provider": "custom:openai-proxy"}
@@ -818,7 +822,8 @@ def test_distinct_explicit_endpoints_are_kept():
     from gateway.attended_model import attended_fallback_chain
     config = {
         "model": {"default": "gpt-6.2-sol", "provider": "custom:openai-proxy"},
-        "providers": {"openai-proxy": {"base_url": "https://proxy.invalid/v1", "api_key": "fake-key"}},
+        "providers": {"openai-proxy": {"base_url": "https://proxy.invalid/v1", "api_key": "fake-key",
+                                       "api_mode": "chat_completions"}},
     }
     backup = {"model": "gpt-6.2-sol", "provider": "custom:openai-proxy", "base_url": "https://backup.invalid/v1",
               "api_key": "fake-key"}
@@ -869,7 +874,8 @@ def test_decision_deferred_under_a_fallback_keeps_the_chain_of_the_served_route(
 
 
 @pytest.mark.parametrize("definition,env,expected", [
-    ({"base_url": "https://proxy.invalid/v1", "key_env": "FAKE_ATTENDED_KEY"}, "fake-key", True),
+    ({"base_url": "https://proxy.invalid/v1", "key_env": "FAKE_ATTENDED_KEY", "api_mode": "chat_completions"},
+     "fake-key", True),
     ({"base_url": "https://proxy.invalid/v1", "key_env": "FAKE_ATTENDED_KEY"}, None, False),
     ({"base_url": "https://proxy.invalid/v1"}, None, False),
     ({"base_url": "https://proxy.invalid/v1", "api_key": "fake-key", "key_cmd": "printf fake"}, None, False),
@@ -884,3 +890,51 @@ def test_named_primary_needs_its_own_resolved_key(monkeypatch, definition, env, 
               "providers": {"openai-proxy": definition}}
 
     assert (_primary(config) == {"model": "gpt-6.2-sol", "provider": "custom:openai-proxy"}) is expected
+
+
+def test_bare_primary_does_not_consult_live_config(monkeypatch):
+    config = _chain_config()
+    config["model"]["provider"] = "my-relay"
+    config["providers"]["my-relay"] = config["providers"].pop("openai-proxy")
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: pytest.fail("live config read"))
+    assert _primary(config) is None
+
+
+def test_named_primary_requires_reproducible_transport():
+    from agent.route_binding import resolve_route_entry_client
+    from hermes_cli.runtime_provider import frozen_runtime_config
+    config = _chain_config()
+    config["model"]["default"] = "gpt-5.4"
+    definition = config["providers"]["openai-proxy"]
+    del definition["api_mode"]
+    assert _primary(config) is None
+    definition["transport"] = "chat_completions"
+    entry = _primary(config)
+    with frozen_runtime_config(config):
+        route = resolve_route_entry_client(entry, entry["provider"], entry["model"])
+        assert route.api_mode_explicit and route.api_mode == "chat_completions"
+        assert str(route.client.base_url).rstrip("/") == definition["base_url"]
+        route.client.close()
+    config["model"]["openai_runtime"] = "codex_app_server"
+    assert _primary(config) is None
+
+
+def test_unavailable_attended_endpoint_keeps_same_model_channel_chain():
+    config = _chain_config()
+    config["fallback_providers"].append({"model": _ATTENDED.model, "provider": _ATTENDED.provider})
+    channel = {"provider": "custom", "api_mode": "anthropic_messages", "base_url": "https://channel.invalid/v1"}
+    turn, _ = _chain_turn(_ATTENDED, config, (_ATTENDED.model, channel))
+    agent = _chain_agent(**channel)
+    _boundary(turn, agent, config)
+    assert agent._fallback_chain == config["fallback_providers"]
+
+
+@pytest.mark.parametrize("credential", [{"api_key": "fake-key", "key_cmd": "printf fake"},
+                                        {"key_env": "FAKE_ATTENDED_KEY"}])
+def test_legacy_primary_is_not_synthesized(monkeypatch, credential):
+    monkeypatch.setenv("FAKE_ATTENDED_KEY", "fake-key")
+    config = _chain_config()
+    del config["providers"]["openai-proxy"]
+    config["custom_providers"] = [{"name": "openai-proxy", "base_url": "https://proxy.invalid/v1",
+                                   "api_mode": "chat_completions", **credential}]
+    assert _primary(config) is None
