@@ -32,11 +32,11 @@ A local restore can race session registration before the FIFO claims its head.
 Snapshot the registry keys, recheck live membership and let the original owner's
 receipt poll wake a failed drain once. Only the FIFO claims execution. Unresolved
 attempts raise `admission_stalled` once 5 minutes pass after the latest startup
-milestone (spawn, marker or bind) without a first heartbeat, even with live pids,
-or once a bound attempt whose launcher or interpreter died stays unsettled. A
-report never releases a claim. A bound attempt is reissued only after its exact
-`worker_result`, a terminal admission, or the owner's `worker_lost` for that
-claim followed by `unknown`; heartbeats and dead pids never settle it.
+milestone or heartbeat without binding, after binding without a first heartbeat,
+or when a bound attempt loses its launcher or interpreter and remains unsettled.
+A report never releases a claim. A bound owner attempt requires an exact
+`worker_result` or terminal admission before reissue. Neither `worker_lost`
+nor a timeout signal resolves `unknown`. Reconcile effects before manual release.
 Verify with `tests/gateway/test_kanban_unbound.py` and
 `tests/hermes_cli/test_kanban_owner_receipt_reclaim.py`. After activation compare
 owner markers, admission generations, bindings and run heartbeats on new attempts.

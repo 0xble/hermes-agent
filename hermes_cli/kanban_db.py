@@ -2401,7 +2401,7 @@ def release_stale_claims(
         with write_txn(conn):
             # Again under the write lock: an interpreter that bound since the check above
             # changes neither claim_lock nor worker_pid, so the CAS below cannot see it.
-            if owner_reclaim_blocked_after_kill(conn, row["id"], signalled=bool(termination.get("signal_delivered"))):
+            if owner_reclaim_blocked_after_kill(conn, row["id"]):
                 continue
             error, restart = reclaim_verdict(conn, row["id"], row["claim_lock"])
             retry_status = _retry_status_for_run(conn, row["id"])

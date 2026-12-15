@@ -161,6 +161,8 @@ def board(tmp_path, monkeypatch):
 def test_unbound_attempt_is_reported_once_and_never_replayed(board, status):
     from gateway import kanban_watchers_notifier as notifier
     run = board.dead_attempt(admission=(status, None) if status else None, heartbeat_age=100000)
+    board.conn.execute('UPDATE task_runs SET last_heartbeat_at=? WHERE id=?', (NOW - 600, run))
+    board.conn.commit()
     for _ in range(2):
         kbd.dispatch_once(board.conn, max_spawn=0)
     assert board.state('t_ghost')['current_run_id'] == run
@@ -168,6 +170,18 @@ def test_unbound_attempt_is_reported_once_and_never_replayed(board, status):
     assert len(events) == 1
     assert json.loads(events[0]['payload'])['admission'] == (status or 'unverified')
     assert 'admission_stalled' in notifier.TERMINAL_KINDS and 'admission_stalled' in notifier._WAKE_KINDS
+
+
+@pytest.mark.parametrize('bad', [{'claim_lock': 'wrong'}, {'pid': 0}, {'exit_code': True}])
+def test_invalid_result_cannot_hide_a_stall(board, bad):
+    run = board.dead_attempt(worker_bound=True, admission=('unknown', None))
+    task = board.state('t_ghost')
+    result = dict(pid=task['worker_pid'], claim_lock=task['claim_lock'], exit_code=1)
+    board.event('t_ghost', run, 'worker_result', result | bad, NOW)
+    board.conn.commit()
+    kbd.dispatch_once(board.conn, max_spawn=0)
+    assert board.state('t_ghost')['current_run_id'] == run
+    assert [e['kind'] for e in board.events('t_ghost')].count('admission_stalled') == 1
 
 
 def test_live_unbound_launcher_is_not_progress_and_old_heartbeat_cannot_kill_it(board):
@@ -212,7 +226,7 @@ def test_late_binding_without_settlement_never_replays(board, early_tick):
 @pytest.mark.parametrize('run_heartbeat', [False, True], ids=['startup', 'mid-run'])
 def test_late_binding_under_a_live_owner_holds_until_settled(board, run_heartbeat):
     """Launcher and interpreter dead, owner still live, admission not yet settled: no sweep may
-    replay it, heartbeat or not. The owner's loss note plus ``unknown`` is its crash verdict."""
+    replay it, heartbeat or not. A loss note cannot resolve unknown effects."""
     run = board.dead_attempt(worker_bound=True, owner_pid=os.getpid(),
                              owner_birth=worker_birth(psutil.Process()), admission=('started', None))
     if run_heartbeat:
@@ -230,7 +244,12 @@ def test_late_binding_under_a_live_owner_holds_until_settled(board, run_heartbea
     assert [p['stage'] for p in stalled] == ['unsettled' if run_heartbeat else 'bound']
     board.event('t_ghost', run, 'worker_lost', {'reason': 'EOFError', 'claim_lock': board.state('t_ghost')['claim_lock'],
                                                 'run_id': run, 'bound': True}, NOW)
-    board.conn.commit()  # _settle_lost: the note lands, then unknown
+    board.conn.commit()
+    assert kbd.detect_crashed_workers(board.conn) == []
+    assert kb.release_stale_claims(board.conn) == 0
+    assert board.state('t_ghost')['current_run_id'] == run
+    with sqlite3.connect(board.ledger) as store:
+        store.execute("UPDATE session_admissions SET status='terminal', outcome='interrupted'")
     assert kbd.detect_crashed_workers(board.conn) == ['t_ghost']
     assert board.conn.execute('SELECT outcome FROM task_runs WHERE id=?', (run,)).fetchone()[0] == 'crashed'
 
@@ -456,33 +475,35 @@ def test_a_foreign_host_interpreter_bound_after_the_gate_keeps_its_claim(board, 
     assert (row["status"], row["current_run_id"]) == ("running", run)
 
 @pytest.mark.platforms("linux", "macos")
-def test_a_timed_out_managed_run_is_booked_timed_out_not_left_for_the_crash_sweep(board):
-    """Killing a managed run's worker takes its bound interpreter down with it, and the owner
-    settles the admission ``unknown``. The under-lock re-check must not read that pause, which
-    the timeout itself caused, as an owner still in flight: the run is ``timed_out``, never left
-    running for the crash sweep to book ``crashed`` on the next tick."""
+@pytest.mark.parametrize('path', sorted(_RECLAIM_PATHS))
+def test_signal_to_live_launcher_cannot_resolve_interpreter_loss(board, path):
+    """The interpreter crashes first. Even a successful launcher kill cannot settle effects."""
     worker, interpreter = (subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
                            for _ in range(2))
     try:
         run = board.dead_attempt(
-            "t_slow", worker_pid=worker.pid, worker_fingerprint=kbd._process_fingerprint(worker.pid),
+            "t_slow", worker_pid=worker.pid, worker_fingerprint=kbd._process_fingerprint(worker.pid), heartbeat_age=7200,
             owner_pid=os.getpid(), owner_birth=worker_birth(psutil.Process()), admission=("started", None))
         board.event("t_slow", run, "worker_bound", {"pid": interpreter.pid,
                     "started_at": kbd._process_fingerprint(interpreter.pid)}, NOW)
         board.conn.execute("UPDATE tasks SET max_runtime_seconds = 1 WHERE id = 't_slow'")
         board.conn.commit()
 
-        def sigterm_ends_the_attempt(pid, sig):
-            os.kill(pid, sig)
-            interpreter.kill()  # _watch_submitter: the interpreter exits with its worker
+        def crash_then_signal(pid, sig):
+            interpreter.kill()
             interpreter.wait()
-            with sqlite3.connect(board.ledger) as store:  # the owner settles the lost turn
+            os.kill(pid, sig)
+            worker.wait()
+            with sqlite3.connect(board.ledger) as store:
                 store.execute("UPDATE session_admissions SET status = 'unknown'")
 
-        assert kbd.enforce_max_runtime(board.conn, signal_fn=sigterm_ends_the_attempt) == ["t_slow"]
-        outcome = board.conn.execute("SELECT outcome FROM task_runs WHERE id = ?", (run,)).fetchone()[0]
-        assert (board.state("t_slow")["status"], outcome) == ("ready", "timed_out")
+        paths = {'ttl': lambda: kb.release_stale_claims(board.conn, signal_fn=crash_then_signal),
+                 'stale': lambda: kbd.detect_stale_running(board.conn, stale_timeout_seconds=1, signal_fn=crash_then_signal),
+                 'runtime': lambda: kbd.enforce_max_runtime(board.conn, signal_fn=crash_then_signal)}
+        assert not paths[path]()
+        assert worker.returncode is not None and interpreter.returncode is not None
         assert kbd.detect_crashed_workers(board.conn) == []
+        assert board.state('t_slow')['current_run_id'] == run
     finally:
         for child in (worker, interpreter):
             child.kill()

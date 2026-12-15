@@ -77,7 +77,8 @@ def main():
     os.environ['HERMES_KANBAN_HOME'] = str(home)
     peer = ThreadingHTTPServer(('127.0.0.1', 0), Model)
     peer.requests = []
-    peer.mode = os.environ.get('KANBAN_PROBE_MODE', 'complete')
+    mode = os.environ.get('KANBAN_PROBE_MODE', 'complete')
+    peer.mode = mode
     peer.blocked, peer.release = threading.Event(), threading.Event()
     threading.Thread(target=peer.serve_forever, daemon=True).start()
     url = f'http://127.0.0.1:{peer.server_port}/v1'
@@ -167,14 +168,15 @@ def main():
                     receipt['client_exit'] = dispatch._classify_worker_exit(clients[0].pid)
                     dispatch._recent_worker_exits.clear()
                     swept = dispatch.dispatch_once(conn, board='owned', max_spawn=0)
-                    if peer.mode == 'crash':
-                        # A bound attempt is reissued only once its owner settles the loss (its note,
-                        # then ``unknown``); the real owner gets there on its own.
-                        def settled():
-                            dispatch.dispatch_once(conn, board='owned', max_spawn=0)
-                            return getattr(kb.get_task(conn, tid), 'status', None) != 'running'
-                        wait_for(settled)
+                    if mode in {'crash', 'timeout'}:
+                        # Wait through the real loss transition. Neither the launcher's death nor
+                        # the owner's loss note can resolve whether effects happened before EOF.
+                        from hermes_cli.kanban_owner_recovery import _admission_row, _owner_receipt
+                        marker = _owner_receipt(conn, tid)
+                        wait_for(lambda: (_admission_row(marker) or (None,))[0] == 'unknown')
+                        dispatch.dispatch_once(conn, board='owned', max_spawn=0)
                     task = kb.get_task(conn, tid)
+                    assert task is not None
                     run = dict(conn.execute('SELECT * FROM task_runs WHERE id=?', (params['run_id'],)).fetchone())
                     from gateway.session_kanban import worker_exit_code
                     assert worker_exit_code(kb.kanban_db_path(board='owned'), params | {'claim_lock': 'foreign'}) == 1
@@ -185,11 +187,10 @@ def main():
                         assert task.status == 'scheduled' and task.consecutive_failures == 0 and run['outcome'] == 'rate_limited', receipt  # parked until the cooldown, not relaunched
                         assert receipt['client_exit'] == ('rate_limited', kb.KANBAN_RATE_LIMIT_EXIT_CODE), receipt
                         assert receipt['cooldown'] == 'rate_limit_cooldown', receipt
-                    elif peer.mode == 'crash':
-                        # Killing the spawned worker ends the attempt: one crash, re-queued, as before the owner.
-                        assert task.status == 'ready' and task.consecutive_failures == 1 and run['outcome'] == 'crashed', receipt
-                    elif peer.mode == 'timeout':
-                        assert task.status == 'ready' and task.consecutive_failures == 1 and run['outcome'] == 'timed_out', receipt
+                    elif mode in {'crash', 'timeout'}:
+                        assert task.status == 'running' and task.current_run_id == params['run_id'], receipt
+                        assert task.consecutive_failures == 0 and run['outcome'] is None, receipt
+                        assert len(clients) == 1, receipt
             finally:
                 subprocess.Popen = original_popen
             if peer.mode != 'complete':

@@ -171,24 +171,22 @@ def _run_progress(conn, task_id):
     """``(run_id, heartbeat, latest milestone event id)`` of the current running run with no
     result or stall report yet. Any startup milestone or heartbeat changes the snapshot."""
     run = conn.execute(
-        "SELECT r.id, r.last_heartbeat_at, (SELECT MAX(e.id) FROM task_events e WHERE e.task_id=r.task_id "
+        "SELECT r.id, t.worker_pid, t.claim_lock, r.last_heartbeat_at, (SELECT MAX(e.id) FROM task_events e WHERE e.task_id=r.task_id "
         f"AND e.run_id=r.id AND e.kind IN {_STARTUP_MILESTONES}) AS milestone "
         "FROM tasks t JOIN task_runs r ON r.id=t.current_run_id "
         "WHERE t.id=? AND r.task_id=t.id AND t.status='running' AND r.status='running'",
         (task_id,)).fetchone()
-    if run is None or _has_execution_event(conn, task_id, ('admission_stalled', 'worker_result')):
+    if (run is None or _has_execution_event(conn, task_id, ('admission_stalled',))
+            or managed_run_exit_code(conn, task_id, run['worker_pid'], run['claim_lock']) is not None):
         return None
     return run['id'], run['last_heartbeat_at'], run['milestone']
 
 
-def _stall_stage(conn, task_id, now):
+def _stall_stage(conn, task_id, now, progress):
     """Why the current run needs its owner, or None. Startup must reach a first heartbeat within
     the grace after its latest startup milestone, whether or not its pids are alive. A run the
     unsettled-execution fence holds is reported once its last sign of life is that old."""
     from hermes_cli import kanban_db as kb
-    progress = _run_progress(conn, task_id)
-    if progress is None:
-        return None
     run_id, heartbeat_at, _ = progress
     started, milestone = conn.execute(
         "SELECT r.started_at, (SELECT MAX(e.created_at) FROM task_events e WHERE e.task_id=r.task_id "
@@ -198,9 +196,14 @@ def _stall_stage(conn, task_id, now):
     signs = [v for v in signs if v is not None]
     if not signs or now - max(signs) < STARTUP_PROGRESS_GRACE_SECONDS:
         return None
-    if heartbeat_at is None:
-        return 'bound' if _has_execution_event(conn, task_id, ('worker_bound',)) else 'unbound'
-    return 'unsettled' if unsettled_execution(conn, task_id) else None
+    if not _has_execution_event(conn, task_id, ('worker_bound',)):
+        return 'unbound'
+    heartbeat = kb._to_epoch(heartbeat_at)
+    if heartbeat is None or heartbeat < (kb._to_epoch(milestone) or 0):
+        return 'bound'
+    if (bound_interpreter_gone(conn, task_id) or _launcher_gone(conn, task_id)) and unsettled_execution(conn, task_id):
+        return 'unsettled'
+    return None
 
 
 def report_unbound_attempts(conn):
@@ -215,12 +218,14 @@ def report_unbound_attempts(conn):
         "SELECT t.id FROM tasks t JOIN task_runs r ON r.id=t.current_run_id "
         "WHERE t.status='running' AND r.status='running' AND r.task_id=t.id AND r.started_at<=? "
         "AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=t.id AND e.run_id=r.id "
-        "AND e.kind IN ('admission_stalled','worker_result'))",
+        "AND e.kind='admission_stalled')",
         (now - STARTUP_PROGRESS_GRACE_SECONDS,)).fetchall()
     for (task_id,) in candidates:
         # Owner ledgers are read before the board writer is taken, never under it.
         progress = _run_progress(conn, task_id)
-        stage = _stall_stage(conn, task_id, now)
+        if progress is None:
+            continue
+        stage = _stall_stage(conn, task_id, now, progress)
         if stage is None:
             continue
         row = _admission_row(_owner_receipt(conn, task_id))
@@ -450,13 +455,10 @@ def apply_attempt_note(conn, task_id, pid, dead, *, exit_code=None) -> None:
 def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False, terminating=False) -> bool:
     """True when a reclaim path must leave this task alone.
 
-    The pause protects the effects of an attempt that may still be in flight, and stops
-    holding the claim as soon as nothing can still be executing it. A run whose bound
-    interpreter is dead stays the crash sweep's alone (``crash_sweep=True``), so it is booked
-    ``crashed`` and re-queued once rather than ``reclaimed`` by whichever path ticks first. A
-    run that never bound one is released by any path once ``owner_attempt_provably_over``:
-    the shape that used to be unreclaimable forever, because ``bound_interpreter_gone`` was the
-    only override and it needs the ``worker_bound`` event that run never wrote.
+    Never repeat an unresolved owner execution. A timeout can stop a live pair but
+    must recheck settlement before release. The crash sweep alone books a dead
+    interpreter behind a paused, settled receipt. For unbound attempts require
+    proof that the attempt ended before overriding a pause.
     """
     # Only the crash sweep parks a failed save for reconciliation, even on an expired lease. A
     # host-local timeout may still end a submitter stuck on an unsettled receipt (``terminating``);
@@ -468,7 +470,10 @@ def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False, terminating=False
     if crash_sweep and terminal_storage_failure(conn, task_id):
         return False  # parked for reconciliation, never re-queued: safe under any receipt
     if unsettled_execution(conn, task_id):
-        return True
+        # A timeout may stop a live local pair, but it cannot authorize a new execution.
+        if not (terminating and _host_local_lock(_claim_lock(conn, task_id))
+                and not bound_interpreter_gone(conn, task_id) and not _launcher_gone(conn, task_id)):
+            return True
     if not owner_reclaim_paused(conn, task_id):
         return False
     if crash_sweep and bound_interpreter_gone(conn, task_id):
@@ -476,56 +481,25 @@ def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False, terminating=False
     return not owner_attempt_provably_over(conn, task_id)
 
 
-def _execution_settled(conn, task_id, receipt) -> bool:
-    """Whether an authority settled the exact attempt: its own result under this claim, a
-    terminal admission, or the owner's loss record for this claim after it settled ``unknown``.
-    Heartbeats and dead processes are evidence of activity, never of settlement."""
-    task = conn.execute('SELECT worker_pid, claim_lock FROM tasks WHERE id=?', (task_id,)).fetchone()
-    if task is None:
-        return False
-    if managed_run_exit_code(conn, task_id, task['worker_pid'], task['claim_lock']) is not None:
-        return True
-    admission = _admission_row(receipt)
-    if admission is None:
-        return False
-    if admission[0] == 'terminal':
-        return True
-    # ``_settle_lost`` writes the loss note first, then settles ``unknown``: the pair is the owner's
-    # verdict on a crash. ``started`` with a note is that interval, still in flight.
-    lost = _latest_run_event(conn, task_id, 'worker_lost')
-    return (admission[0] == 'unknown' and isinstance(lost.get('claim_lock'), str)
-            and lost['claim_lock'] == task['claim_lock'])
-
-
 def unsettled_execution(conn, task_id) -> bool:
-    """One decision for every sweep: a bound owner attempt that lost its launcher or interpreter
-    may have executed, so it is never reissued until it is settled (``_execution_settled``)."""
+    """Only an exact result or a terminal admission resolves a bound owner attempt.
+
+    EOF, an owner restart note and even a deliberate kill can all follow tool effects.
+    They never convert an unknown outcome into permission to repeat the work.
+    """
     receipt = _owner_receipt(conn, task_id)
     if receipt is None or not _has_execution_event(conn, task_id, ('worker_bound',)):
         return False
-    if not (bound_interpreter_gone(conn, task_id) or _launcher_gone(conn, task_id)):
-        return False  # both live: each path's own liveness rule applies (timeout may signal)
-    return not _execution_settled(conn, task_id, receipt)
+    task = conn.execute('SELECT worker_pid, claim_lock FROM tasks WHERE id=?', (task_id,)).fetchone()
+    if task and managed_run_exit_code(conn, task_id, task['worker_pid'], task['claim_lock']) is not None:
+        return False
+    admission = _admission_row(receipt)
+    return admission is None or admission[0] != 'terminal'
 
 
-def owner_reclaim_blocked_after_kill(conn, task_id, *, signalled: bool) -> bool:
-    """The under-lock re-check for a reclaim path, after its termination step.
-
-    ``signalled`` means this host delivered a signal to the verified original worker, not that it
-    tried: a kill that found the pid gone or recycled proves nothing about why the interpreter died.
-    When this host just signalled the run's worker (``signalled``), killing it takes its bound
-    interpreter down too (``_watch_submitter``) and the owner settles the admission ``unknown``:
-    a pause this path caused itself, which would leave a timed-out run for the crash sweep to
-    misbook ``crashed``. Only an interpreter still LIVE (one that bound after the first look)
-    keeps the claim. Without a local signal (a foreign-host claim) the bound interpreter's pid
-    means nothing here, so a "dead" reading is no proof and the plain gate applies.
-    """
-    blocked = owner_reclaim_blocked(conn, task_id)
-    if blocked and signalled and bound_interpreter_gone(conn, task_id):
-        blocked = False  # this path's own kill ended the bound interpreter: book it here
-    # A failed save is the crash sweep's to park, and a live bound interpreter may still be
-    # writing its result: neither is released here, whichever path killed what.
-    return blocked or terminal_storage_failure(conn, task_id) or bound_result_pending(conn, task_id)
+def owner_reclaim_blocked_after_kill(conn, task_id) -> bool:
+    """Recheck under the writer without termination privileges, even after a successful kill."""
+    return owner_reclaim_blocked(conn, task_id) or bound_result_pending(conn, task_id)
 
 
 def _claim_lock(conn, task_id):
@@ -593,18 +567,13 @@ def managed_run_exit_code(conn, task_id, worker_pid, claim_lock):
     the dispatcher's own worker, or the owner-side interpreter ``worker_bound`` recorded under
     that claim — ``session_kanban._record_worker_result`` writes the interpreter's pid, never the
     spawned submitter's ``tasks.worker_pid``."""
-    def latest(kind):
-        row = conn.execute(
-            "SELECT e.payload FROM task_events e JOIN tasks t ON t.current_run_id=e.run_id "
-            "WHERE t.id=? AND e.task_id=t.id AND e.kind=? ORDER BY e.id DESC LIMIT 1", (task_id, kind)).fetchone()
-        try:
-            payload = json.loads(row['payload']) if row else {}
-        except ValueError:
-            return {}
-        return payload if isinstance(payload, dict) else {}
-
-    result, bound = latest('worker_result'), latest('worker_bound')
-    pids = {worker_pid, *([bound.get('pid')] if bound.get('claim_lock') == claim_lock else [])}
+    result = managed_run_result(conn, task_id)
+    bound = _latest_run_event(conn, task_id, 'worker_bound')
+    if not claim_lock:
+        return None
+    pids = [worker_pid]
+    if bound.get('claim_lock') == claim_lock and type(bound.get('pid')) is int:
+        pids.append(bound['pid'])
     pid, code = result.get('pid'), result.get('exit_code')
     if type(pid) is int and pid > 0 and pid in pids and result.get('claim_lock') == claim_lock and type(code) is int:
         return code
