@@ -115,6 +115,12 @@ Retirement waits until the active turn settles before discovering obligations.
 routes, background processes and watchers, durable delegations and pending
 results, and the task ledger's exact-session assignment inbox. Active task claim
 tokens cannot be moved by assignment, so they hold retirement until settlement.
+When the topic is already gone, a requested merge without its saved destination
+and context handoff records `disposition.status=merge_receipt_missing` once and
+stays unfinished, with no send, unbind or automatic retry. At boot, only a
+matching session-relay retirement preflight whose tool transcript is intact and
+read-only is replayed in its original FIFO slot. Other interrupted unattended
+inputs stay settled as interrupted.
 Existing tasks retain their original assigner and report recipient. Self-owned
 work reports in the destination topic. Task creation and assignment use the
 ledger APIs, with exact task/context and typed-assignment readbacks before a

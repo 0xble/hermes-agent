@@ -440,6 +440,28 @@ async def _unbind(runner, source, state):
     await save(runner, source, state)
 
 
+async def _record_merge_receipt_missing(runner, source, generation, target):
+    """Surface a gone topic whose merge cannot be proven, instead of leaving it silently pending.
+    It records what was observed and changes nothing else: no phase change, send or unbind."""
+    def mark(current):
+        if (not current or current["generation"] != generation or current["phase"] in {"done", "cancelled"}
+                or (current.get("disposition") or {}).get("status") == "merge_receipt_missing"):
+            return None
+        current["disposition"] = {
+            "status": "merge_receipt_missing", "generation": generation, "chat_id": str(source.chat_id),
+            "thread_id": str(source.thread_id), "observed_at": time.time(), "phase_at_finalization": current["phase"],
+            "message": f"The topic is gone, but its merge into {target} has no saved destination and context "
+                       "receipt. It was not marked done. Verify the destination and the context transfer."}
+        return current
+
+    try:
+        marked = await _update_state(runner, source, mark)
+    except RetirementSuperseded:
+        return
+    if marked:
+        logger.warning("Topic retirement for %s needs attention: merge_receipt_missing", state_key(source))
+
+
 async def _finalize_absent(runner, source, state, bot):
     """Return whether passive recovery owns this pass, including when work blocks it."""
     from gateway.telegram_retire_work import inventory, settle_handoffs
@@ -461,6 +483,7 @@ async def _finalize_absent(runner, source, state, bot):
     # must already have a saved destination and context handoff to reconcile.
     if state.get("target") and (not state.get("merge_destination") or not any(
             record.get("item", {}).get("kind") == "context" for record in state["handoffs"].values())):
+        await _record_merge_receipt_missing(runner, source, generation, state["target"])
         return True
     await settle_handoffs(runner, source, state)
     items = await inventory(runner, source, state)
@@ -749,7 +772,8 @@ def _retryable(state):
     failed_at = float(state.get("failed_at") or 0.0)
     # Before closing_delivery_unconfirmed existed, a returned-but-unconfirmed send failed with this text.
     legacy_unconfirmed = str(state.get("error") or "").startswith("Closing reply was not fully acknowledged")
-    if (not failed_at or state.get("preparation_retry_exhausted") or state.get("delete_readback_unavailable")
+    if (not failed_at or state.get("disposition") or state.get("preparation_retry_exhausted")
+            or state.get("delete_readback_unavailable")
             or state.get("closing_receipt") or state.get("closing_delivery_unconfirmed")
             or legacy_unconfirmed):
         return False

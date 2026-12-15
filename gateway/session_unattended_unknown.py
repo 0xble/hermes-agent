@@ -9,13 +9,15 @@ or a trusted native synthetic producer descriptor without attended human activit
 Pausing on it stalls every message queued behind it until an operator notices
 (a Bot Chat sat ten hours behind one).
 
-Such a row settles through the same fenced resolution a person's Discard uses
+Except for a positively identified read-only retirement preflight at boot, such a row settles through the same fenced resolution a person's Discard uses
 (``resolve_unknown_session_input``): terminal ``interrupted``, never requeued or replayed, with a
 Hermes transcript notice committed in the same transaction. No second recovery store.
 """
 from __future__ import annotations
 
+import json
 import logging
+import re
 
 from hermes_state_keys import CRON_PRINCIPAL_ID
 
@@ -151,6 +153,109 @@ def _unattended_unknown(rows):
     return [row for row in rows if row['status'] == 'unknown' and is_unattended(row)]
 
 
+def _retirement_preflight(row):
+    payload = row['payload']
+    native = payload.get('native_text_v1') or {}
+    if not isinstance(native, dict) or not isinstance(native.get('automation'), dict):
+        return False
+    route = native.get('route')
+    source = native.get('source') or {}
+    try:
+        identity = json.loads(row['request_id'])
+    except (TypeError, ValueError):
+        return False
+    prefix = (['relay-topic', route] if native['automation'].get('relay_topic') is True
+              else ['plugin', 'session-relay', route])
+    return (isinstance(identity, list) and identity[:-1] == prefix
+            and isinstance(identity[-1], str) and identity[-1]
+            and isinstance(route, str) and isinstance(source, dict)
+            and source.get('platform') == 'telegram' and source.get('thread_id')
+            and route.endswith(f":telegram:dm:{source.get('chat_id')}:{source['thread_id']}")
+            and row['principal_id'] == 'automation:' + route
+            and native['automation'].get('identity') == row['request_id']
+            and native['automation'].get('owner') == row['target_session_id']
+            and not native.get('absorbed_synthetic')
+            and isinstance(payload.get('text'), str)
+            and re.match(r'\[inter-session note id=[^\n]+\]\n(?:📌 )?Retire: approved delete\n', payload['text'])
+            and 'telegram_topic action=retire' in payload['text'])
+
+
+def _read_only_tail(rows):
+    pending = {}
+    for role, calls, name, call_id, observed, summary in rows:
+        if observed or summary:
+            return False
+        if role == 'tool' and call_id and name and pending.pop(call_id, None) == name:
+            continue
+        if role != 'assistant' or not calls or pending:
+            return False
+        try:
+            batch = json.loads(calls)
+            if not isinstance(batch, list) or not batch:
+                return False
+            for call in batch:
+                tool = call['function']['name']
+                # skill_view is excluded: activating a skill can run its inline shell and installs.
+                if tool not in {'read_file', 'search_files', 'tool_describe', 'kanban_show'}:
+                    return False
+                if not call['id'] or call['id'] in pending:
+                    return False
+                pending[call['id']] = tool
+        except (KeyError, TypeError, ValueError):
+            return False
+    return not pending
+
+
+def _preflight_mark(conn, sid, request_id, text):
+    inputs = conn.execute("SELECT id,content,active FROM messages WHERE session_id=? "
+                          "AND role='user' AND platform_message_id=? AND observed=0 "
+                          "AND NOT COALESCE(_compressed_summary,0) ORDER BY id", (sid, request_id)).fetchall()
+    if not inputs or not inputs[-1][2] or any(row[2] for row in inputs[:-1]):
+        return None
+    # A recovered attempt keeps its inactive history. Every attempt must
+    # independently prove the same complete read-only preflight.
+    for i, (mark, content, active) in enumerate(inputs):
+        if not isinstance(content, str) or not content.endswith(text):
+            return None
+        end = None if active else inputs[i + 1][0]
+        tail = conn.execute('SELECT role,tool_calls,tool_name,tool_call_id,observed,_compressed_summary '
+                            'FROM messages WHERE session_id=? AND id>? AND (? IS NULL OR id<?) ORDER BY id',
+                            (sid, mark, end, end))
+        if not _read_only_tail(tail):
+            return None
+    return inputs[-1][0]
+
+
+def _resume_retirement(db, epoch, lost):
+    """Reclaim the original FIFO slot only for a complete, effect-free preflight."""
+    from hermes_state_messages import _SET_COUNTERS_SQL
+    from hermes_state_runtime import _admission, _canonical_chain, _epoch
+
+    def write(conn):
+        _epoch(conn, epoch)
+        row = _admission(conn, lost['admission_id'])
+        if not row or row['status'] != 'unknown' or row['generation'] != lost['generation']:
+            return False
+        owner = row['target_session_id']
+        chain = _canonical_chain(conn, owner)
+        sid = chain[-1]
+        # A copy across compaction is not proof of where execution started.
+        if any(conn.execute('SELECT 1 FROM messages WHERE session_id=? AND platform_message_id=?',
+                            (ancestor, row['request_id'])).fetchone() for ancestor in chain[:-1]):
+            return False
+        mark = _preflight_mark(conn, sid, row['request_id'], lost['payload']['text'])
+        if mark is None:
+            return False
+        conn.execute('UPDATE messages SET active=0 WHERE session_id=? AND id>=?', (sid, mark))
+        conn.execute(f'{_SET_COUNTERS_SQL} WHERE id=?', (*db._active_transcript_counts(conn, sid), sid))
+        conn.execute("UPDATE session_admissions SET status='queued',outcome=NULL,generation=NULL "
+                     "WHERE admission_id=?", (row['admission_id'],))
+        conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (owner,))
+        return True
+
+    return db._execute_write(write, session_ids=(lost['target_session_id'],), skip_result=False)
+
+
 def settle_recovered_unattended(db, epoch) -> int:
     """Boot recovery, right after ``recover_session_inputs`` fenced lost turns ``unknown`` and before
     any FIFO is scheduled: settle every unattended one. Synchronous; runs off the owner loop."""
@@ -173,6 +278,9 @@ def settle_recovered_unattended(db, epoch) -> int:
             from gateway.session_kanban import record_card_restart
             record_card_restart(db, row['target_session_id'])
         try:
+            if _retirement_preflight(row) and _resume_retirement(db, epoch, row):
+                settled += 1
+                continue
             notice = interrupted_notice(row)
             resolve_unknown_session_input(
                 db, epoch=epoch, admission_id=row['admission_id'], generation=row['generation'],

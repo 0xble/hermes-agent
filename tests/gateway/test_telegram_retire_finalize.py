@@ -472,7 +472,11 @@ async def test_waiting_absent_topic_keeps_unsettled_work(runtime, monkeypatch, b
 
     await retire.advance(r.runner, r.source)
 
-    assert await retire.load(r.runner, r.source) == r.state
+    state = await retire.load(r.runner, r.source)
+    if block == "merge":
+        # A merge without its saved destination and context receipt surfaces, unbound and unsent.
+        assert state.pop("disposition")["status"] == "merge_receipt_missing"
+    assert state == r.state
     assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is not None
     assert r.runner.session_store.peek_session_id(r.entry.session_key) == r.entry.session_id
     prepare.assert_not_awaited()
@@ -542,3 +546,31 @@ async def test_failed_retirement_of_a_replaced_conversation_is_not_retried(runti
     await retire.resume_all(r.runner)
     state = await retire.load(r.runner, r.source)
     assert state["phase"] == "failed" and state["generation"] == "gen" and not state.get("auto_retries")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["failed", "pending"])
+async def test_absent_merge_without_saved_destination_surfaces_missing_receipt(runtime, phase):
+    """471004: a gone topic whose requested merge has no saved destination pin is surfaced, not left
+    silently pending or marked done. Nothing is sent, unbound or retried, and the phase is unchanged."""
+    r = runtime
+    context = {"item": {"id": "context:next", "kind": "context"}, "receipt_id": "r1", "moved": True,
+               "address": "hermes:default/next", "destination": {"session_id": "next", "thread_id": "18"}}
+    r.state.update(phase=phase, target="Successor", handoffs={"context:next": context},
+                   error="Preparation failed", failed_at=time.time() - 3600)
+    await retire.save(r.runner, r.source, r.state)
+    for _ in range(2):
+        await retire.resume_all(r.runner)
+    state = await retire.load(r.runner, r.source)
+    assert state["phase"] == phase and state["generation"] == "gen" and not state.get("auto_retries")
+    assert state["disposition"]["status"] == "merge_receipt_missing"
+    assert state["disposition"]["generation"] == "gen" and "Successor" in state["disposition"]["message"]
+    assert state["handoffs"] == {"context:next": context}
+    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is not None
+    assert r.db.get_session(r.entry.session_id)["session_key"] == r.entry.session_key
+    observed = state["disposition"]["observed_at"]
+    await retire.resume_all(r.runner)
+    assert (await retire.load(r.runner, r.source))["disposition"]["observed_at"] == observed
+    r.adapter.send.assert_not_awaited()
+    r.bot.send_message.assert_not_awaited()
+    r.bot.delete_forum_topic.assert_not_awaited()
