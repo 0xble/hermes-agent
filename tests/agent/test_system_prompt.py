@@ -109,6 +109,27 @@ def test_kanban_guidance_fallback_requires_owned_worker_task(monkeypatch, task_i
         assert (_tool_guidance_block(agent) == KANBAN_GUIDANCE) is expected
 
 
+def test_kanban_orient_guidance_names_the_injected_context_header(monkeypatch, tmp_path):
+    """Workers skip the redundant first kanban_show only when they can recognize the injected
+    worker_context, so the guidance must name the header build_worker_context actually emits."""
+    from agent.prompt_builder import KANBAN_GUIDANCE
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+
+    assert "starts with `# Kanban task <your task id>`" in KANBAN_GUIDANCE
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="orient", assignee="default")
+        assert kb.build_worker_context(conn, tid).startswith(f"# Kanban task {tid}:")
+    finally:
+        conn.close()
+
+
 @pytest.mark.parametrize("stores", [(True, True), (False, True), (True, False), (False, False)])
 @pytest.mark.parametrize("names", [
     set(), {"memory"}, {"memory", "skill_view", "skills_list"},
