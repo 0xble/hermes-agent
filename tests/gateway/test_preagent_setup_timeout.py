@@ -622,3 +622,40 @@ async def test_restart_after_a_steer_into_an_adopted_automated_turn(tmp_path, mo
         assert ("Please resend" in (reply or "")) is (steer_kind == "person")
     finally:
         store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_a_late_steer_write_cannot_restore_a_stale_resend_verdict(tmp_path, monkeypatch):
+    """A person's steer schedules its marker write in the background; an automated in-band
+    follow-up then re-judges the marker. Even when the steer's write reaches the store last, the
+    marker keeps the follow-up's verdict, so a restart asks nobody to resend the relay."""
+    import threading
+
+    runner, store, entry, key = _marked_store(tmp_path, monkeypatch)
+    tick, agent = _loop_tick(), SimpleNamespace()
+    follow_up = _event(f"{_RELAY_FOOTER}\nstatus")
+    automated_written = threading.Event()
+    write = store.update_turn_person_input
+
+    def steer_lands_last(session_key, token, person_input):
+        if person_input:
+            automated_written.wait(timeout=5)
+        result = write(session_key, token, person_input)
+        if not person_input:
+            automated_written.set()
+        return result
+
+    store.update_turn_person_input = steer_lands_last
+    try:
+        assert await runner._mark_durable_active_turn(tick, key)
+        turn = runner._session_state(key).turn
+        turn.event, turn.agent = tick, agent
+        assert runner._fold_into_running_turn(agent, key, _event("actually check prod")) is turn
+        with turn.running_follow_up(follow_up):
+            assert await runner._rotate_durable_active_turn(key, False, _source(), follow_up, None)
+            await asyncio.gather(*list(getattr(runner, "_background_tasks", ())))
+            assert store._entries[key].active_turn_person_input is False
+            _, reply = await _restart_then_timeout(runner, store, entry, key, monkeypatch, True)
+        assert "Please resend" not in (reply or "")
+    finally:
+        store.close_all_db_handles()
