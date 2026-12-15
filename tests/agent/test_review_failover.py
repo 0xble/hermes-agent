@@ -564,7 +564,9 @@ def test_moa_entries_are_dropped_from_a_review_chain(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("task", ["review", "background_review"])
 @pytest.mark.parametrize("single", [False, True])
-def test_review_excludes_moa_alias_before_cooldown_adoption(tmp_path, monkeypatch, task, single):
+def test_review_drops_alias_only_spare_with_warning(tmp_path, monkeypatch, caplog, task, single):
+    # This runtime does not expand model aliases in fallback chains: an alias-only entry (here a MoA
+    # alias) is dropped by the chain normalizer with a warning, before cooldown adoption can pick it.
     alias = {"model": "council"}
     cfg = dict(provider="custom:openai-proxy", model="gpt-6.3-astra",
                fallback_chain=alias if single else [alias, SPARE])
@@ -580,11 +582,15 @@ def test_review_excludes_moa_alias_before_cooldown_adoption(tmp_path, monkeypatc
             return _build_child_agent(0, "review", None, [], route.creds["model"], 2, 1, parent,
                                       **_route_overrides(route))
 
+        caplog.set_level("WARNING", logger="hermes_cli.fallback_config")
         with closing(build()) as warm:
             assert arm_cooldown(route_from_agent(warm), reason=FailoverReason.overloaded)
         with closing(build()) as child:
             assert child.model == (cfg["model"] if single else SPARE["model"])
             assert [e["provider"] for e in child._fallback_chain] == ([] if single else [SPARE["provider"]])
+    # /review takes only a list as its chain; a lone mapping there is not a chain at all.
+    dropped = "model aliases are not expanded in fallback chains" in caplog.text
+    assert dropped == (not (single and task == "review"))
 
 
 @pytest.mark.parametrize("explicit", [True, False])
