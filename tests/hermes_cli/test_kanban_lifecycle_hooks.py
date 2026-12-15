@@ -121,6 +121,44 @@ def test_pre_create_policy_refuses_when_privacy_withholds_the_body(kanban_home, 
         assert conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == 0
 
 
+def test_registered_private_origin_withholds_direct_and_inherited_bodies(kanban_home, monkeypatch):
+    from agent.incognito import register_session
+    from hermes_cli.kanban_db_graph import decompose_triage_task
+
+    sid = "private-kanban-origin"
+    seen = []
+    with kbc.connect_closing() as conn:
+        root = kb.create_task(conn, title="root", triage=True, session_id=sid)
+        monkeypatch.setitem(get_plugin_manager()._hooks, "kanban_task_pre_create",
+                            [lambda body, **_: seen.append(body)])
+        register_session(sid)
+        try:
+            with pytest.raises(ValueError, match="not incognito-safe"):
+                kb.create_task(conn, title="direct", body="private", session_id=sid)
+            with pytest.raises(ValueError, match="not incognito-safe"):
+                kb.create_task(conn, title="child", body="private", creator_task_id=root)
+            with pytest.raises(ValueError, match="not incognito-safe"):
+                decompose_triage_task(conn, root, root_assignee=None,
+                                      children=[{"title": "child", "body": "private"}])
+            assert seen == []
+            assert conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == 1
+        finally:
+            register_session(sid, enabled=False)
+
+
+def test_pre_create_disposal_does_not_skip_later_veto(kanban_home, monkeypatch):
+    def dispose(**kwargs):
+        policies.remove(dispose)
+
+    policies = [dispose, lambda **_: {"action": "block", "message": "later veto"}]
+    monkeypatch.setitem(get_plugin_manager()._hooks, "kanban_task_pre_create", policies)
+    with kbc.connect_closing() as conn:
+        with pytest.raises(ValueError, match="later veto"):
+            kb.create_task(conn, title="incident")
+        assert dispose not in policies
+        assert conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == 0
+
+
 def test_cancelled_policy_on_a_loop_thread_rolls_back_decomposition(kanban_home, monkeypatch):
     import asyncio
     import contextvars

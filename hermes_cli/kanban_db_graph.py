@@ -151,7 +151,7 @@ def decompose_triage_task(
     now = int(time.time())
     with write_txn(conn):
         root_row = conn.execute(
-            "SELECT id, status, tenant, workspace_kind, workspace_path, mapping "
+            "SELECT id, status, tenant, workspace_kind, workspace_path, mapping, session_id "
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
         if root_row is None or root_row["status"] != "triage":
@@ -244,7 +244,7 @@ def _insert_decomposed_child(
     new_id = _new_task_id()
     body = child.get("body")
     body = body if isinstance(body, str) else None
-    _check_create_policy(conn, body, None, None)
+    _check_create_policy(conn, body, None, None, root_row["session_id"])
     conn.execute(
         "INSERT INTO tasks "
         "(id, title, body, assignee, status, workspace_kind, "

@@ -492,7 +492,19 @@ class PluginDispatchMixin:
         # unrelated adapter payloads into one monolithic compatibility contract.
         if hook_name != "gateway_platform_event":
             kwargs.setdefault("telemetry_schema_version", OBSERVER_SCHEMA_VERSION)
-        return self._run_hook_callbacks(hook_name, self._hooks.get(hook_name, []) if _callbacks is None else _callbacks, kwargs)
+        if _callbacks is None and hook_name == "kanban_task_pre_create":
+            # A reload or self-disposal must not silently drop a later veto. Never
+            # hold the discovery lock while calling plugin code.
+            if not self._discovery_lock.acquire(timeout=30.0):
+                raise PluginDiscoveryIncomplete("Cannot snapshot Kanban policies during plugin reload")
+            try:
+                if not self._discovered or not self._discovery_complete:
+                    raise PluginDiscoveryIncomplete("Cannot authorize creation from a partial registry")
+                _callbacks = self.iter_hook_callbacks(hook_name)
+            finally:
+                self._discovery_lock.release()
+        callbacks = self._hooks.get(hook_name, []) if _callbacks is None else _callbacks
+        return self._run_hook_callbacks(hook_name, callbacks, kwargs)
 
     def _run_hook_callbacks(self, hook_name: str, callbacks: Any, kwargs: dict[str, Any],
                             failed: Optional[list] = None) -> list[Any]:

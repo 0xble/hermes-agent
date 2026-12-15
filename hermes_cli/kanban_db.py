@@ -1213,6 +1213,7 @@ def _destination_board(conn: sqlite3.Connection, board: Optional[str]) -> str:
 
 def _check_create_policy(
     conn: sqlite3.Connection, body: Optional[str], idempotency_key: Optional[str], board: Optional[str],
+    session_id: Optional[str], creator_task_id: Optional[str] = None,
 ) -> None:
     """A refusal must propagate out of any enclosing graph or subscription transaction."""
     import asyncio
@@ -1220,7 +1221,13 @@ def _check_create_policy(
     import contextvars
     from hermes_cli.lifecycle import invoke_hook
 
-    payload = {"body": body, "idempotency_key": idempotency_key, "board": _destination_board(conn, board)}
+    # Match inherit_creator_origin before a plugin can observe the body, even off-turn.
+    if session_id is None and creator_task_id:
+        creator = conn.execute("SELECT session_id FROM tasks WHERE id = ?", (creator_task_id,)).fetchone()
+        if creator is not None:
+            session_id = creator[0]
+    payload = {"body": body, "idempotency_key": idempotency_key,
+               "board": _destination_board(conn, board), "session_id": session_id}
     ctx = contextvars.copy_context()
 
     def call() -> list[Any]:
@@ -1321,7 +1328,7 @@ def create_task(
         if existing:
             return existing
 
-    _check_create_policy(conn, body, idempotency_key, board)
+    _check_create_policy(conn, body, idempotency_key, board, session_id, creator_task_id)
     now = int(time.time())
 
     workspace_path = anchor_workspace_path(
