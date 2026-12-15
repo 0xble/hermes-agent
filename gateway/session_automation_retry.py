@@ -112,6 +112,30 @@ def exhausted_re_offer(event, result) -> bool | None:
     return not spent and provider_exhausted_unexecuted(result)
 
 
+def legacy_retry_verdict(event, result) -> bool | None:
+    """The post-turn hook's answer before its legacy one-copy retry: the FIFO's own re-offer verdict
+    for a provider-exhausted automation claim, False for any turn that may have run tools (its
+    effects may have landed, so it is never copied), else None to let the legacy retry decide."""
+    offer = exhausted_re_offer(event, result)
+    if offer is not None:
+        return offer
+    if not isinstance(result, dict):
+        return None
+    if result.get('failed') and result.get('failure_reason') in _EXHAUSTION_REASONS:
+        return None if provider_exhausted_unexecuted(result) else False
+    return False if _ran_tools(result) else None
+
+
+def _ran_tools(result: dict) -> bool:
+    messages = result.get('messages')
+    if not isinstance(messages, list):
+        return False
+    if not result.get('_messages_are_turn_suffix'):
+        offset = result.get('history_offset') or 0
+        messages = messages[offset:] if type(offset) is int and 0 <= offset <= len(messages) else messages
+    return any(isinstance(m, dict) and (m.get('role') == 'tool' or m.get('tool_calls')) for m in messages)
+
+
 async def claim_exhaustion_state(authority, row, event):
     """Stamp an automation claim with whether its one exhaustion re-offer is already spent."""
     if is_automation(row):

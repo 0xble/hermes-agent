@@ -245,3 +245,34 @@ async def test_a_human_turn_that_hits_a_rate_limit_is_never_re_offered(tmp_path,
         assert retry_state(authority.db, row['admission_id']) == {}
     finally:
         authority.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('result, requeued', [
+    ({'failed': True, 'completed': False, 'failure_retryable': True, 'failure_reason': 'server_error',
+      'history_offset': 0, 'messages': [{'role': 'user', 'content': 'x'}]}, True),
+    ({'failed': True, 'completed': False, 'failure_retryable': True, 'failure_reason': 'server_error',
+      'history_offset': 1, 'messages': [{'role': 'user', 'content': 'x'}, _TOOL_CALL, _TOOL_ROW]}, False),
+    (_receipt_226344(messages=[_TOOL_CALL, _TOOL_ROW, dict(_BOUNDARY)]), False),
+    (_receipt_226344(), True),
+])
+async def test_the_legacy_synthetic_retry_never_copies_a_turn_that_ran_tools(result, requeued, monkeypatch):
+    """An internal event outside the durable FIFO still takes the legacy one-copy retry, but only
+    when its own messages show no tool call or tool row."""
+    from unittest.mock import MagicMock
+    from gateway.config import Platform
+    from gateway.platforms.event import MessageEvent
+    from gateway.run import GatewayRunner
+
+    async def current(_runner, _event):
+        return True
+    monkeypatch.setattr('gateway.wake.automatic_event_is_current', current)
+    runner = object.__new__(GatewayRunner)
+    runner._is_goal_continuation_event = lambda event: False
+    runner._delivery_adapter_for = lambda source: object()
+    runner._session_key_for_source = lambda source: 'session-key'
+    runner._enqueue_fifo = MagicMock()
+    source = SimpleNamespace(platform=Platform.SLACK)
+    event = MessageEvent(text='background result', source=source, internal=True, metadata={})
+    assert await GatewayRunner._retry_failed_synthetic_event(runner, event, source, result) is requeued
+    assert runner._enqueue_fifo.call_count == int(requeued)
