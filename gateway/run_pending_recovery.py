@@ -249,6 +249,8 @@ def _recovered_followup_event(data, source, author_id):
         metadata=data.get("metadata") or {},
         reply_expected=data["reply_expected"] if isinstance(data.get("reply_expected"), bool) else None,
     )
+    if isinstance(merged := data.get("_merged_person_input"), bool):
+        event._merged_person_input = merged
     receipt = data.get("_attended_activity_received_at")
     if (not isinstance(receipt, (int, float)) or isinstance(receipt, bool)
             or (isinstance(receipt, float) and not math.isfinite(receipt))):

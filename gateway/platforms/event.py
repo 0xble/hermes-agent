@@ -292,6 +292,7 @@ class MessageEvent:
     # May this event resolve gateway commands / control prompts? Proactive plugin events set False
     # so untrusted payload text stays conversational. New fields append after it (positional compat).
     allow_gateway_control: bool = True
+    _merged_person_input: bool | None = field(default=None, kw_only=True, repr=False, compare=False)
     # Was this message addressed to this bot? False lets a bare silence marker stand (the adapter
     # knows the message was meant for someone else); None means unknown and keeps the visible
     # fallback, like True.

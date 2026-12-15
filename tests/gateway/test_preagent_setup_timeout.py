@@ -402,6 +402,8 @@ def _merged_round_trip(head: MessageEvent, tail: MessageEvent, mode: str) -> Mes
     from gateway.session_envelope import _adapter_event, _native_payload, restore_native
 
     if mode == "debounce":
+        from tests.gateway.test_text_batch_flush_invariants import _Adapter
+        assert _Adapter()._can_merge_text_debounce_events(head, tail)
         head.absorb_debounced_text(tail)
     else:
         merge_pending_message_event({KEY: head}, KEY, tail, merge_text=True)
@@ -416,7 +418,7 @@ def _merged_round_trip(head: MessageEvent, tail: MessageEvent, mode: str) -> Mes
 @pytest.mark.parametrize("mode", ["debounce", "pending"])
 @pytest.mark.parametrize("first,second,human", [
     (f"{_RELAY_FOOTER}\nupdate", "check this", True),
-    ("check this", f"update\n{_RELAY_FOOTER}", True),
+    ("check this", f"{_RELAY_FOOTER}\nupdate", True),
     (f"{_RELAY_FOOTER}\nupdate", f"{_RELAY_FOOTER}\nnext", False),
 ], ids=["relay_then_person", "person_then_relay", "relay_then_relay"])
 async def test_merged_timeout_preserves_authorship(monkeypatch, mode, first, second, human):
@@ -425,10 +427,48 @@ async def test_merged_timeout_preserves_authorship(monkeypatch, mode, first, sec
     person or a relay wrote it: the merge's own verdict decides, live and after restore."""
     head, tail = _event(first), _event(second)
     tail.message_id = "m2"
+    if mode == "pending" and first == "check this":
+        # A footer-last relay can join a pending slot but is ineligible for debounce.
+        tail.text = f"update\n{_RELAY_FOOTER}"
     restored = _merged_round_trip(head, tail, mode)
     for event in (head, restored):
         reply, _ = await _timed_out_setup(monkeypatch, event)
         assert ("Please resend" in (reply or "")) is human
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("human", [True, False])
+async def test_adapter_batch_timeout_follows_original_authors(monkeypatch, human):
+    from tests.gateway.test_text_batch_flush_invariants import _Adapter
+
+    adapter = _Adapter()
+    adapter.release.set()
+    adapter._enqueue_text_event(_event(f"{_RELAY_FOOTER}\nstatus" if human else f"status\n{_RELAY_FOOTER}"))
+    adapter._enqueue_text_event(_event("check this" if human else f"{_RELAY_FOOTER}\nnext"))
+    await asyncio.gather(*adapter._pending_text_batch_tasks.values())
+    batch, = adapter.dispatched
+    reply, _ = await _timed_out_setup(monkeypatch, batch)
+    assert ("Please resend" in (reply or "")) is human
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["rewrite", "shutdown"])
+async def test_mixed_timeout_keeps_person_across_event_rebuild(monkeypatch, path):
+    from dataclasses import replace
+    from gateway.platforms.base import merge_pending_message_event
+    from gateway.run_pending_recovery import _recovered_followup_event
+    from gateway.shutdown_flush import _serialise_value
+
+    if path == "rewrite":
+        event = _event(f"{_RELAY_FOOTER}\nstatus")
+        event.absorb_debounced_text(_event("check this"))
+        rebuilt = replace(event, text=event.text + "\ncontext")
+    else:
+        event = _loop_tick()
+        merge_pending_message_event({KEY: event}, KEY, _event("check this"), merge_text=True)
+        rebuilt = _recovered_followup_event(_serialise_value(event), event.source, event.source.user_id)
+    reply, _ = await _timed_out_setup(monkeypatch, rebuilt)
+    assert "Please resend" in (reply or "")
 
 
 @pytest.mark.asyncio

@@ -150,8 +150,6 @@ def _adapter_event(event, **changes):
             projected = copy(event)
         projected._native_absorbed_synthetic = _absorbed_synthetic(event)
     projected = _drop_remote_media(projected)
-    if (merged := getattr(event, '_merged_person_input', None)) is not None:
-        projected._merged_person_input = merged
     if recovery_id := getattr(event, '_hermes_recovery_id', None):
         projected._hermes_recovery_id = recovery_id
     return projected
