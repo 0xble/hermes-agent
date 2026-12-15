@@ -1820,3 +1820,159 @@ async def test_a_late_topic_binding_never_reverses_a_newer_reset(topic_gateway, 
     binding = authority.db.get_telegram_topic_binding(chat_id="42", thread_id="7")
     assert binding and binding["session_id"] == reset[0].session_id != first.session_id
     await _one_turn(authority, turns, sent)
+
+
+@pytest.mark.asyncio
+async def test_a_retry_that_ran_after_a_reset_never_runs_again_after_a_rollback(topic_gateway, monkeypatch):
+    """The note waits on A, /new moves the topic to B and the retry runs there. A failed switch then
+    restores A: A's copy of the same wake never runs a second time."""
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    store = runner.session_store
+    departed = await runner.async_session_store.get_or_create_session(source)
+    hold = _DrainHold(monkeypatch, authority)
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    a = authority.logical_owner(departed.session_id)
+    fresh = await runner.async_session_store.reset_session(departed.session_key)
+    retry = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert first.accepted and retry.accepted and retry.session_id == fresh.session_id
+    hold.release(authority.logical_owner(fresh.session_id))
+    await _one_turn(authority, turns, sent)
+    assert await asyncio.to_thread(store.restore_route, departed, expected_session_id=fresh.session_id)
+    hold.release()
+    await async_wait_until(lambda: not [row for row in _rows(authority, a) if row["status"] == "queued"],
+                           timeout=15, what="A's copy settling")
+    await _quiesce(authority)
+    assert len(turns) == 1
+    assert [row["outcome"] for row in _rows(authority, a)] == ["cancelled"]
+
+
+@pytest.mark.asyncio
+async def test_a_rollback_before_the_retarget_keeps_the_note(topic_gateway, monkeypatch):
+    """The head's route conflicted twice (/new moved the topic), then a failed switch restored A
+    before the retarget read the route. The topic names A again: the note runs there, never cancelled."""
+    from gateway import session_relay_topic
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    store = runner.session_store
+    departed = await runner.async_session_store.get_or_create_session(source)
+    hold = _DrainHold(monkeypatch, authority)
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    fresh = await runner.async_session_store.reset_session(departed.session_key)
+    original, restored = session_relay_topic.retarget, []
+
+    async def rollback_first(authority_, ref, row):
+        if not restored:
+            restored.append(await asyncio.to_thread(store.restore_route, departed,
+                                                    expected_session_id=fresh.session_id))
+        return await original(authority_, ref, row)
+
+    monkeypatch.setattr(session_relay_topic, "retarget", rollback_first)
+    hold.release()
+    await _one_turn(authority, turns, sent)
+    assert restored == [True]
+    row, = _rows(authority, authority.logical_owner(departed.session_id))
+    assert row["outcome"] == "completed" and row["admission_id"] == first.admission_id
+
+
+def _after_route_check(monkeypatch, change):
+    """Run *change* once, after the drain's route check of a relay note and before its claim."""
+    from gateway import session_envelope
+    checked, original = [], session_envelope.check_native_route
+
+    async def check_then_change(runner_, payload, *args, **kwargs):
+        result = await original(runner_, payload, *args, **kwargs)
+        if not checked and "automation" in payload.get("native_text_v1", {}):
+            checked.append(True)
+            await change()
+        return result
+
+    monkeypatch.setattr(session_envelope, "check_native_route", check_then_change)
+    return checked
+
+
+@pytest.mark.asyncio
+async def test_a_suspension_after_the_drains_check_never_runs_the_note_there(topic_gateway, monkeypatch):
+    """/stop suspends the topic's conversation after the drain checked its route and before the
+    claim: the note runs once on the topic's next conversation, never on the suspended one."""
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    departed = await runner.async_session_store.get_or_create_session(source)
+    hold = _DrainHold(monkeypatch, authority)
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert first.accepted and first.session_id == departed.session_id
+
+    async def suspend():
+        assert await asyncio.to_thread(runner.session_store.suspend_session, departed.session_key)
+    checked = _after_route_check(monkeypatch, suspend)
+    hold.release()
+    await _one_turn(authority, turns, sent)
+    assert checked
+    current = runner.session_store.lookup_by_session_key(departed.session_key)
+    assert current.session_id != departed.session_id and not current.suspended
+    assert not _rows(authority, authority.logical_owner(departed.session_id))
+    row, = _rows(authority, authority.logical_owner(current.session_id))
+    assert row["outcome"] == "completed" and row["admission_id"] == first.admission_id
+
+
+@pytest.mark.asyncio
+async def test_a_pinned_note_never_runs_after_a_reset_between_check_and_claim(topic_gateway, monkeypatch):
+    """/new lands after the drain checked a pinned note's route and before its claim: the pin never
+    runs on the departed conversation's topic. It is refused, and nothing runs."""
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    departed = await runner.async_session_store.get_or_create_session(source)
+    hold = _DrainHold(monkeypatch, authority)
+    pinned = await asyncio.to_thread(lambda: relay.inject_message(
+        "pinned", session_key=departed.session_key, expected_session_id=departed.session_id,
+        await_dispatch=True, correlation_id=CORR1).result(timeout=20))
+    assert pinned.accepted
+
+    async def reset():
+        await runner.async_session_store.reset_session(departed.session_key)
+    checked = _after_route_check(monkeypatch, reset)
+    hold.release()
+    a = authority.logical_owner(departed.session_id)
+    await async_wait_until(lambda: [row["outcome"] for row in _rows(authority, a)] == ["cancelled"],
+                           timeout=15, what="the pinned note's refusal")
+    await _quiesce(authority)
+    assert checked and turns == [] and not [item for item in sent if item[3] == 0]
+
+
+@pytest.mark.asyncio
+async def test_other_text_under_an_accepted_correlation_never_replaces_the_note(topic_gateway, monkeypatch):
+    """After /new, a retry under the same correlation ID with other text is refused: the accepted
+    note keeps its place and runs once with its own text."""
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    departed = await runner.async_session_store.get_or_create_session(source)
+    hold = _DrainHold(monkeypatch, authority)
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    fresh = await runner.async_session_store.reset_session(departed.session_key)
+    other = await asyncio.to_thread(_inject, relay, "other text", correlation_id=CORR1)
+    assert first.accepted and not other.accepted and other.reason == "admission_conflict"
+    assert not _rows(authority, authority.logical_owner(fresh.session_id))
+    hold.release()
+    await _one_turn(authority, turns, sent)
+    assert turns[0].text == "note"
+
+
+@pytest.mark.asyncio
+async def test_a_retry_of_a_cancelled_pinned_note_is_not_adopted(topic_gateway, monkeypatch):
+    """A pinned note is refused once /new moved its topic; a failed switch then restores its
+    conversation. A retry of the same wake reports the cancellation, never a false adoption."""
+    runner, _adapter, authority, relay, _desk, source, _sent, turns = topic_gateway
+    store = runner.session_store
+    departed = await runner.async_session_store.get_or_create_session(source)
+    hold = _DrainHold(monkeypatch, authority)
+
+    def pinned_inject():
+        return relay.inject_message("pinned", session_key=departed.session_key,
+                                    expected_session_id=departed.session_id, await_dispatch=True,
+                                    correlation_id=CORR1).result(timeout=20)
+    assert (await asyncio.to_thread(pinned_inject)).accepted
+    fresh = await runner.async_session_store.reset_session(departed.session_key)
+    hold.release()
+    a = authority.logical_owner(departed.session_id)
+    await async_wait_until(lambda: [row["outcome"] for row in _rows(authority, a)] == ["cancelled"],
+                           timeout=15, what="the pinned note's refusal")
+    assert await asyncio.to_thread(store.restore_route, departed, expected_session_id=fresh.session_id)
+    again = await asyncio.to_thread(pinned_inject)
+    assert not again.accepted and again.reason != "adopted"
+    await _quiesce(authority)
+    assert turns == []
