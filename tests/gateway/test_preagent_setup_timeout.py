@@ -311,3 +311,84 @@ async def test_setup_timeout_of_a_loop_tick_a_person_steered_during_setup_asks_t
             await asyncio.wait_for(authority.sessions["s"].task, 5)
     assert "Please resend" in replies["steered"]
     assert replies["unsteered"] is None, "the latch belonged to the earlier generation only"
+
+
+def _native_round_trip(tmp_path, monkeypatch, follower):
+    """A loop tick with *follower* merged into its pending slot, through the native codec the durable
+    FIFO restores it with: the absorbed inputs survive only as their projections."""
+    from gateway.platforms.base import merge_pending_message_event
+    from gateway.session_envelope import restore_native, snapshot_native
+    from tests.gateway.test_unknown_automation_settles import _runner
+    from tests.gateway.test_unknown_synthetic_settles import _codec, _producer
+
+    store, runner = _runner(tmp_path, monkeypatch, [])
+    _codec(runner)
+    try:
+        pending = {"route": _producer("loop_wakeup")}
+        merge_pending_message_event(pending, "route", follower, merge_text=True)
+        return restore_native(snapshot_native(runner, pending["route"]), runner)
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stamped", [False, True], ids=["unstamped_person", "stamped_person"])
+async def test_setup_timeout_of_a_restored_loop_tick_carrying_a_person_message_asks_to_resend(
+        tmp_path, monkeypatch, stamped):
+    from gateway.reply_latency import stamp_received
+    from tests.gateway.test_unknown_synthetic_settles import _human
+    person = _human()
+    if stamped:
+        assert stamp_received(person) is not None
+    restored = _native_round_trip(tmp_path, monkeypatch, person)
+    assert not getattr(restored, "_hermes_absorbed_events", None), "the codec keeps projections only"
+    reply, _ = await _timed_out_setup(monkeypatch, restored, restored.source)
+    assert "Please resend" in reply
+
+
+@pytest.mark.asyncio
+async def test_setup_timeout_of_a_restored_all_automation_merge_asks_nobody(tmp_path, monkeypatch):
+    from tests.gateway.test_unknown_synthetic_settles import _producer
+    restored = _native_round_trip(tmp_path, monkeypatch, _producer("goal"))
+    reply, captured = await _timed_out_setup(monkeypatch, restored, restored.source)
+    assert reply is None
+    assert captured["result"]["failed"] is True
+
+
+@pytest.mark.asyncio
+async def test_setup_timeout_of_a_leftover_steer_replayed_as_its_own_turn_asks_to_resend(monkeypatch):
+    """A person's literal leftover steer (``_carry_over_event``) parked for the next dispatch: the
+    claim it was latched for is gone, so only the event itself says a person wrote it."""
+    runner = _bare_runner()
+    runner._pinned_channel_inputs = lambda key, prompt, source, internal: (None, source)
+    runner._session_state = lambda key: SimpleNamespace(turn=SimpleNamespace(running_event=lambda: None))
+    steer = GatewayRunner._carry_over_event(runner, KEY, _source(), "/help with prod instead")
+    assert steer.allow_gateway_control is False
+    reply, _ = await _timed_out_setup(monkeypatch, steer)
+    assert "Please resend" in reply
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text,owed", [
+    (f"{_RELAY_FOOTER}\nstatus update for the topic", False),
+    ("can you check the deploy?", True),
+], ids=["header_first_relay", "person"])
+async def test_setup_timeout_after_skill_enrichment_keeps_the_ingress_verdict(monkeypatch, text, owed):
+    """A new session's auto-loaded skill is prepended to ``event.text`` before the lease wait, which
+    moves a header-first relay's header off the first line."""
+    from gateway.session_results import execution_result
+    monkeypatch.setenv("HERMES_AGENT_TIMEOUT", "0.05")
+    runner = _bare_runner()
+    event = _event(text)
+
+    async def _enrich_then_hang(event_arg, *_args, **_kwargs):
+        event_arg.text = "[IMPORTANT: The \"x\" skill is auto-loaded.]\n\nskill body\n\n" + event_arg.text
+        await asyncio.Event().wait()
+
+    runner._hmwa_resolve_session = _enrich_then_hang
+    token = execution_result.set({})
+    try:
+        reply = await GatewayRunner._handle_message_with_agent(runner, event, _source(), KEY, 1)
+    finally:
+        execution_result.reset(token)
+    assert ("Please resend" in (reply or "")) is owed

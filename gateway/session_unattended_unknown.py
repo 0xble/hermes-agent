@@ -22,7 +22,7 @@ from persistence.authority.vocabulary import CRON_PRINCIPAL_ID
 logger = logging.getLogger(__name__)
 
 
-def _trusted_synthetic_descriptor(synthetic) -> bool:
+def trusted_synthetic_descriptor(synthetic) -> bool:
     if not isinstance(synthetic, dict):
         return False
     if type(synthetic.get('internal')) is not bool:
@@ -49,9 +49,9 @@ def _synthetic_merge_veto(native) -> bool:
     # Native ingress requires proof for the head AND every absorbed input before marker shortcuts.
     trail = native.get('absorbed_synthetic')
     return ('attended_activity' in native
-            or not _trusted_synthetic_descriptor(native.get('synthetic'))
+            or not trusted_synthetic_descriptor(native.get('synthetic'))
             or not isinstance(trail, list)
-            or not all(_trusted_synthetic_descriptor(item) for item in trail))
+            or not all(trusted_synthetic_descriptor(item) for item in trail))
 
 
 def is_unattended(row) -> bool:
@@ -64,7 +64,7 @@ def is_unattended(row) -> bool:
         # the empty trail, but an explicit human receipt or non-synthetic member still vetoes.
         trail = native.get('absorbed_synthetic', [])
         return ('attended_activity' not in native and isinstance(trail, list)
-                and all(_trusted_synthetic_descriptor(item) for item in trail))
+                and all(trusted_synthetic_descriptor(item) for item in trail))
     if _synthetic_merge_veto(native):
         return False
     # A webhook delivery: the provider already got its 202 and nobody can be asked to resend it.
@@ -72,7 +72,7 @@ def is_unattended(row) -> bool:
     # ``SessionAuthority.submit(_kanban_card=...)``; a card row main minted without it still pauses.
     return ('local_automation_v1' in payload or 'kanban_card_v1' in payload
             or 'automation' in native or 'webhook_delivery' in native
-            or _trusted_synthetic_descriptor(native.get('synthetic')))
+            or trusted_synthetic_descriptor(native.get('synthetic')))
 
 
 _NAME_CHARS = 80

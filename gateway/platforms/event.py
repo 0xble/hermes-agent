@@ -68,9 +68,11 @@ def _is_relay_event(event: Any, *, transport: bool = True) -> bool:
             or _has_relay_footer(event))
 
 
-def _is_human_event(event: Any, *, relay_transport: bool = True) -> bool:
+def _is_human_event(event: Any, *, relay_transport: bool = True, literal: bool = False) -> bool:
     """Recognize positively identified human ingress, default-deny. ``relay_transport=False`` reads
-    the upstream connector (``delivered_via_upstream_relay``) as a transport, not as authorship."""
+    the upstream connector (``delivered_via_upstream_relay``) as a transport, not as authorship.
+    ``literal=True`` accepts a person's literal text (``allow_gateway_control=False`` on a
+    non-internal, non-machine event: ``run_busy._carry_over_event``'s leftover steer)."""
     if event is None or getattr(event, "internal", False):
         return False
     source = getattr(event, "source", None)
@@ -82,7 +84,7 @@ def _is_human_event(event: Any, *, relay_transport: bool = True) -> bool:
         return False
     if getattr(source, "is_bot", False):
         return False
-    if not getattr(event, "allow_gateway_control", True):
+    if not literal and not getattr(event, "allow_gateway_control", True):
         return False
     if getattr(event, "_heartbeat_session_id", None):
         return False
@@ -127,17 +129,33 @@ def turn_origin_for_event(event: Any) -> str:
 def carries_person_input(event: Any) -> bool:
     """A person wrote some of this turn's input (merged follow-ups included), so a person can resend
     it. Stricter about envelopes and looser about transport than ``turn_origin_for_event``: a relay
-    header on the first or last line marks a relay note, and the upstream connector, which carries a
-    person's Slack or Discord message too, does not by itself make one."""
+    header on the first or last line marks a relay note, the upstream connector, which carries a
+    person's Slack or Discord message too, does not by itself make one, and a person's literal
+    leftover steer counts. Read it before setup rewrites ``event.text`` (a skill scaffold)."""
     from gateway.response_filters import is_agent_origin_text
     from gateway.session_cli_turn import cli_turn
 
     for candidate in _event_chain(event):
         origin = cli_turn(getattr(candidate, "message_id", None)).get("turn_origin")
-        if origin == "user" or (origin is None and _is_human_event(candidate, relay_transport=False)
+        if origin == "user" or (origin is None and _is_human_event(candidate, relay_transport=False, literal=True)
                                 and not is_agent_origin_text(getattr(candidate, "text", ""))):
             return True
+        if _restored_merge_has_person(candidate):
+            return True
     return False
+
+
+def _restored_merge_has_person(event: Any) -> bool:
+    """A native round trip keeps the absorbed inputs only as their projections
+    (``_native_absorbed_synthetic``): a person's follow-up projects to no producer descriptor, a
+    legacy trail is unknown, and only a merged person brings a receipt to a synthetic head. The
+    same proof ``session_unattended_unknown`` requires before treating a row as nobody's."""
+    if not hasattr(event, "_native_absorbed_synthetic"):
+        return False
+    from gateway.session_unattended_unknown import trusted_synthetic_descriptor
+    trail = event._native_absorbed_synthetic
+    return (not isinstance(trail, list) or not all(trusted_synthetic_descriptor(item) for item in trail)
+            or getattr(event, "_attended_activity_received_at", None) is not None)
 
 
 def is_goal_continuation_event(event_or_text: Any) -> bool:
