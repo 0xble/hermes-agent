@@ -504,19 +504,29 @@ async def test_shutdown_requeue_preserves_spent_exhaustion_budget(tmp_path, monk
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('cancel_drain', [False, True])
-async def test_a_stop_accepted_while_the_requeue_commits_withdraws_the_re_offer(tmp_path, monkeypatch, cancel_drain):
-    _runner, authority, ref, clock, seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
-    record = retry._record_refusal
+@pytest.mark.parametrize('result', [
+    _receipt_226344(),
+    {'pre_execution_runtime_refusal': True, 'api_calls': 0, 'messages': []},
+    {'interrupted': True, 'interrupt_source': 'gateway_user_turn_preemption', 'api_calls': 0, 'messages': []},
+], ids=['exhaustion', 'refusal', 'unseen'])
+async def test_a_stop_accepted_while_the_requeue_commits_withdraws_the_re_offer(
+        tmp_path, monkeypatch, cancel_drain, result):
+    from gateway.session_contract import SessionActor
+    _runner, authority, ref, clock, seen = await _drive(tmp_path, monkeypatch, result)
+    actor = SessionActor('app-viewer', authority.profile_id, frozenset({'session:control'}), 'viewer')
+    accepted = retry._stop_accepted
     entered, release = asyncio.Event(), threading.Event()
     loop = asyncio.get_running_loop()
 
-    def block_commit(*args, **kwargs):
-        committed = record(*args, **kwargs)
-        loop.call_soon_threadsafe(entered.set)
-        assert release.wait(30)
-        return committed
+    def block_commit(*args):
+        stopped = accepted(*args)
+        if not release.is_set():
+            # Pause after the in-write check, while the started claim is still visible to Stop.
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(30)
+        return stopped
 
-    monkeypatch.setattr(retry, '_record_refusal', block_commit)
+    monkeypatch.setattr(retry, '_stop_accepted', block_commit)
     try:
         live = authority.sessions[ref.session_id]
         frames = []
@@ -524,7 +534,8 @@ async def test_a_stop_accepted_while_the_requeue_commits_withdraws_the_re_offer(
         row, _ = await authority._claim_next(ref, live)
         task = asyncio.create_task(authority._execute_claimed(ref, live, row))
         await asyncio.wait_for(entered.wait(), 30)
-        authority.pending_stops[ref.session_id] = row['generation']
+        handle = await authority.interrupt(actor, ref, row['generation'])
+        assert handle.execution_state == 'running'
         if cancel_drain:
             task.cancel()
         release.set()

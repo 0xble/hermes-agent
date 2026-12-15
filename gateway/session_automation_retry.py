@@ -87,7 +87,7 @@ async def defer_claimed_refusal(authority, ref, row, result, *, event=None):
         result.pop('failed', None)
         result.update(interrupted=True, completed=False)
         return
-    if exhausted and _stop_accepted(authority, ref, row):
+    if _stop_accepted(authority, ref, row):
         raise AutomationRuntimeDeferred()
     if unseen:
         logging.getLogger(__name__).info('Requeued unseen delegation completion admission=%s', row['admission_id'])
@@ -101,9 +101,11 @@ async def defer_claimed_refusal(authority, ref, row, result, *, event=None):
 def _close_for_deferral(authority, ref, row):
     # A deferred claim skips settlement. Close the receiving generation under the same
     # lock as steer registration, or a transfer could be left in 'steering' forever.
-    with authority.sessions[ref.session_id].event_stream.lock:
+    live = authority.sessions[ref.session_id]
+    with live.event_stream.lock:
         if _steer_reached_claim(authority, ref, row):
             return False
+        live.deferring_generation = row['generation']
         if authority.executing.get(ref.session_id) == row['generation']:
             authority.executing.pop(ref.session_id)
         return True
@@ -189,7 +191,7 @@ async def _withdraw_stopped_re_offer(authority, ref, row):
         authority._settle_cancelled(ref, admission_id, outcome='interrupted')
     else:
         authority.cancel_obligations.discard(admission_id)
-    logging.getLogger(__name__).info('Stop withdrew provider-exhausted re-offer admission=%s', admission_id)
+    logging.getLogger(__name__).info('Stop withdrew automation retry admission=%s', admission_id)
 
 
 def exhausted_re_offer(event, result) -> bool | None:
@@ -376,7 +378,7 @@ async def _commit_refusal(authority, ref, row, exhausted=None):
 
     async def after_commit(requeued):
         # Tracked with the write, even if the drain awaiting it is cancelled mid-commit.
-        if requeued and exhausted is not None and _stop_accepted(authority, ref, row):
+        if requeued and _stop_accepted(authority, ref, row):
             await _withdraw_stopped_re_offer(authority, ref, row)
         return requeued
 

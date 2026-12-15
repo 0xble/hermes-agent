@@ -72,6 +72,8 @@ class LiveSession:
     unattended_wakes: int = 0
     # Unlike pending_steers, this survives adoption until the claim decides whether to retry.
     steered_generation: int | None = None
+    # Steering closes before a retry is saved. Stop still targets that claim until it commits.
+    deferring_generation: int | None = None
     mutation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Held by the FIFO claim and by compress across its summarization (which runs outside
     # ``mutation_lock``, so admissions are not parked behind an LLM call): no turn is claimed
@@ -1192,7 +1194,10 @@ class SessionAuthority:
             # agent is called: an adoption racing the call consumes them. The agent is called outside it.
             with live.event_stream.lock:
                 adopted_generation, agent = self.adopted.get(ref.session_id, (None, None))
-                if adopted_generation != generation:
+                if live.deferring_generation == generation:
+                    self.pending_stops[ref.session_id] = generation
+                    agent = None  # the worker returned, only its pending retry needs stopping
+                elif adopted_generation != generation:
                     # Its execution returned and only the settlement is left: nothing to stop, and the route's
                     # agent may already be the NEXT turn's (own-agent runs install it before their claim).
                     returned = (live.event_stream.execution.get('execution_generation') == generation
