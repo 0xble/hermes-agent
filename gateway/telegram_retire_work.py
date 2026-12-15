@@ -74,13 +74,8 @@ class UnreportableAssignment(RuntimeError):
 
 
 async def _fyi_task_resolved(runner, source, task_id, origin_address, original_assignment_id):
-    task = await cli(runner, source, "tasks", "--json", "show", task_id)
-    status = task.get("status") if isinstance(task, dict) and task.get("id") == task_id else None
-    if status in ("completed", "cancelled"):
+    if await _task_closed(runner, source, task_id):
         return True
-    if status not in ("todo", "needs_review", "in_progress", "waiting", "blocked"):
-        raise RuntimeError(f"Task {task_id} has no exact lifecycle readback")
-
     # The CLI returns assignments in ledger order. An earlier acceptance does
     # not settle a newer offer, even though the offer changes the inbox route.
     rows = await cli(runner, source, "tasks", "--json", "assignments", task_id)
@@ -96,34 +91,62 @@ async def _fyi_task_resolved(runner, source, task_id, origin_address, original_a
     return bool(rows and rows[-1]["assigned_to"] != origin_address and (rows[-1].get("accepted_at") or "").strip())
 
 
-def kanban_owned_tasks(task_ids, *, include_done=False) -> dict[str, str]:
-    """Map ledger tasks to the Kanban card that owns them by its ``task:<uuid>`` key.
+def kanban_owned_tasks(task_ids) -> dict[str, tuple[str, str]]:
+    """Map ledger tasks to the ``(card id, card status)`` of the Kanban card keyed ``task:<uuid>``.
 
     The task ledger refuses agent ``accept``/``assign`` (kanban_required): agent-owned
     obligations move by putting them on the board, and the kanban-task-bridge settles the
-    task from that card. Such a task is no longer this topic's to hand off. An archived card
-    or an unreadable board owns nothing. A done card owns the handoff (*include_done*), but
-    while its task is still open the inventory keeps the task, so retirement waits for the
-    bridge to close it.
+    task from that card. An archived card or an unreadable board owns nothing. The board
+    resolves like the gateway's other board machine flows, so a pinned board is honored.
     """
     import sqlite3
     from contextlib import closing
     from hermes_cli import kanban_db as kb
     keys = {"task:" + str(task_id): str(task_id) for task_id in task_ids}
-    path = kb.kanban_db_path(board=kb.DEFAULT_BOARD)
+    with kb.pin_first_board_resolution():
+        path = kb.kanban_db_path(board=kb.DEFAULT_BOARD)
     if not keys or not path.exists():
         return {}
     marks = ",".join("?" * len(keys))
-    excluded = "('archived')" if include_done else "('archived', 'done')"
     try:
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
             rows = conn.execute(
-                f"SELECT idempotency_key, id FROM tasks WHERE idempotency_key IN ({marks}) "
-                f"AND status NOT IN {excluded} ORDER BY created_at", list(keys)).fetchall()
+                f"SELECT idempotency_key, id, status FROM tasks WHERE idempotency_key IN ({marks}) "
+                "AND status != 'archived' ORDER BY created_at", list(keys)).fetchall()
     except sqlite3.Error:
         logger.warning("Kanban board is unreadable; retiring-topic tasks keep their topic owner", exc_info=True)
         return {}
-    return {keys[key]: card for key, card in rows}
+    return {keys[key]: (card, status) for key, card, status in rows}
+
+
+def _bridge_pending(task_id, card):
+    return WorkInProgress(f"Task {task_id} waits for the kanban-task-bridge to close it from its done card {card}.")
+
+
+async def _task_closed(runner, source, task_id) -> bool:
+    task = await cli(runner, source, "tasks", "--json", "show", task_id)
+    status = task.get("status") if isinstance(task, dict) and task.get("id") == task_id else None
+    if status in ("completed", "cancelled"):
+        return True
+    if status not in ("todo", "needs_review", "in_progress", "waiting", "blocked"):
+        raise RuntimeError(f"Task {task_id} has no exact lifecycle readback")
+    return False
+
+
+async def _card_owned_handoffs(runner, source, state):
+    """A saved card handoff is settled only while its card still owns the task, and a done
+    card only once the ledger shows the task closed. Inbox membership is not closure."""
+    marked = {item_id: handoff for item_id, handoff in state.get("handoffs", {}).items() if handoff.get("kanban_card")}
+    if not marked:
+        return
+    cards = await asyncio.to_thread(kanban_owned_tasks, [h["item"]["id"].removeprefix("task:") for h in marked.values()])
+    for handoff in marked.values():
+        task_id = handoff["item"]["id"].removeprefix("task:")
+        card = cards.get(task_id)
+        if card is None or card[0] != handoff["kanban_card"]:
+            raise RuntimeError(f"Task {task_id} is no longer owned by Kanban card {handoff['kanban_card']}")
+        if card[1] == "done" and not await _task_closed(runner, source, task_id):
+            raise _bridge_pending(task_id, card[0])
 
 
 async def inventory(runner, source, state) -> list[dict]:
@@ -167,10 +190,15 @@ async def inventory(runner, source, state) -> list[dict]:
             raise RuntimeError("Task inventory returned an incomplete response")
         owned = await asyncio.to_thread(kanban_owned_tasks, [task["id"] for task in tasks])
         for task in tasks:
-            if str(task["id"]) not in owned:
+            card = owned.get(str(task["id"]))
+            if card is None:
                 items.append({"id": "task:" + str(task["id"]), "kind": "task", "title": task["title"], "record": task})
+            elif card[1] == "done":
+                # Still open in the ledger: nobody owns it until the bridge closes it.
+                raise _bridge_pending(task["id"], card[0])
     elif any("unassigned_task" in handoff for handoff in state.get("handoffs", {}).values()):
         raise RuntimeError("tasks is unavailable; saved task FYIs cannot be reconciled")
+    await _card_owned_handoffs(runner, source, state)
     # Saved FYIs are still obligations after a task leaves the inbox, including
     # during passive absence recovery. Only exact ledger evidence clears them.
     live_ids = {item["id"] for item in items}
@@ -539,19 +567,6 @@ async def recover_context_receipt(runner, source, state):
 
 async def settle_handoffs(runner, source, state):
     await recover_context_receipt(runner, source, state)
-    # A task handoff that never produced a receipt or an accepted assignment may be
-    # superseded by a Kanban card that took the task over. Nothing was delivered, so
-    # nothing is moved or resent: the card owns it from here.
-    unstarted = {handoff["item"]["id"].removeprefix("task:"): handoff for handoff in state["handoffs"].values()
-                 if handoff.get("item", {}).get("kind") == "task" and not handoff.get("kanban_card")
-                 and not handoff.get("receipt_id") and not handoff.get("accepted_task_id")
-                 and not handoff.get("moved") and "unassigned_task" not in handoff}
-    if unstarted:
-        owned = await asyncio.to_thread(kanban_owned_tasks, list(unstarted), include_done=True)
-        for task_id, card in owned.items():
-            unstarted[task_id]["kanban_card"] = card
-        if owned:
-            await save(runner, source, state)
     # Reconcile receipts independently of source inventory. A crash after moving
     # an item must not forget a still-unconfirmed handoff just because it moved.
     for item_id, handoff in state["handoffs"].items():
@@ -561,8 +576,45 @@ async def settle_handoffs(runner, source, state):
         await settle_handoff(runner, source, state, handoff)
 
 
+def _unstarted_task(handoff):
+    return (handoff.get("item", {}).get("kind") == "task" and not handoff.get("receipt_id")
+            and not handoff.get("accepted_task_id") and not handoff.get("moved") and "unassigned_task" not in handoff)
+
+
+async def _claimed_by_card(runner, source, state, handoff) -> bool:
+    """A task handoff that never produced a receipt or an accepted assignment is superseded
+    by a Kanban card that took the task over. Nothing was delivered, so nothing is moved or
+    sent: the card owns it from here. Only the marker is merged into the current row."""
+    from gateway.telegram_retire import RetirementSuperseded, _update_state
+    if handoff.get("kanban_card"):
+        return True
+    if not _unstarted_task(handoff):
+        return False
+    item_id = handoff["item"]["id"]
+    card = (await asyncio.to_thread(kanban_owned_tasks, [item_id.removeprefix("task:")])).get(
+        item_id.removeprefix("task:"))
+    if card is None:
+        return False
+
+    def mark(current):
+        if not current or current["generation"] != state["generation"]:
+            raise RetirementSuperseded
+        saved = current.get("handoffs", {}).get(item_id)
+        if saved is None or not _unstarted_task(saved):
+            return None
+        saved["kanban_card"] = card[0]
+        return current
+
+    if await _update_state(runner, source, mark) is None:
+        return False
+    handoff["kanban_card"] = card[0]
+    return True
+
+
 async def settle_handoff(runner, source, state, handoff):
     item, dest = handoff["item"], handoff["destination"]
+    if await _claimed_by_card(runner, source, state, handoff):
+        return
     handoff.update(await receipt(runner, source, state, item, dest))
     if handoff.get("unassigned_task"):
         handoff["fyi_confirmed"] = True

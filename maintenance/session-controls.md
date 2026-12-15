@@ -127,9 +127,12 @@ Existing tasks retain their original assigner and report recipient. Self-owned
 work reports in the destination topic. A task with a Kanban card keyed
 `task:<task id>` belongs to that card, since the ledger lets agents accept or
 assign only through Kanban. Discovery skips it, and an unsent handoff for it
-settles without a send or move. An archived card or an unreadable board leaves
-the task with the topic. A done card settles the handoff, but its still-open
-task holds retirement until the bridge closes it. Task creation and assignment use the
+settles without a send or move, including a handoff saved just before the card
+appeared. The board resolves like the gateway's other board machine flows, so a
+pinned board is honored. An archived card or an unreadable board leaves the task
+with the topic. A done card holds retirement as work still running until the
+ledger itself reads the task closed by the bridge; leaving the inbox or an
+unavailable ledger is not closure. Task creation and assignment use the
 ledger APIs, with exact task/context and typed-assignment readbacks before a
 source-origin relay. This avoids both an unreportable `assigned_by != report_to`
 row and relay's self-send refusal. Stable, bounded plain-token relay keys and
