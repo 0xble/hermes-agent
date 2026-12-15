@@ -48,7 +48,7 @@ async def _one_turn(authority, turns, sent):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("claimed", [False, True])
+@pytest.mark.parametrize("claimed", [False, True, "restart", "locked", "stop"])
 async def test_a_handoff_release_after_commit_still_delivers_the_note(topic_gateway, monkeypatch, claimed):
     """Router loss 1: the topic's route is released (a handoff moved its conversation elsewhere)
     after the note committed and before its drain ran. The note belongs to the topic: it wakes the
@@ -58,7 +58,7 @@ async def test_a_handoff_release_after_commit_still_delivers_the_note(topic_gate
     first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
     assert first.accepted and turns == [] and hold.held
     key, owner = first.session_key, authority.logical_owner(first.session_id)
-    if claimed:
+    if claimed and claimed != "restart":
         from gateway import session_ingress_context
         waiting, resume = asyncio.Event(), asyncio.Event()
         original = session_ingress_context.await_reconnecting_adapter
@@ -83,10 +83,39 @@ async def test_a_handoff_release_after_commit_still_delivers_the_note(topic_gate
     conflict = await asyncio.to_thread(_inject, relay, "changed", correlation_id=CORR1)
     assert not conflict.accepted and conflict.reason == "admission_conflict"
     assert runner.session_store.peek_session_id(key) is None
-    if claimed:
+    if claimed == "restart":
+        from gateway.run_runtime import recover_profile_native_sessions
+        authority.sessions.clear()
+        hold.held.clear()
+        await recover_profile_native_sessions(runner, authority)
+        assert hold.held
+    elif claimed:
+        if claimed == "locked":
+            import hermes_state_runtime as runtime
+            import sqlite3
+            requeue = runtime.requeue_unstarted_claim
+            attempts = []
+
+            def busy_once(*args, **kwargs):
+                attempts.append(kwargs["generation"])
+                if len(attempts) == 1:
+                    raise sqlite3.OperationalError("database is locked")
+                return requeue(*args, **kwargs)
+
+            monkeypatch.setattr(runtime, "requeue_unstarted_claim", busy_once)
+        if claimed == "stop":
+            from gateway.session_contract import SessionActor, SessionRef
+            actor = SessionActor("human", authority.profile_id, frozenset({"session:control"}), "desktop")
+            await authority.interrupt(actor, SessionRef(authority.profile_id, owner), authority.executing[owner])
         resume.set()
     hold.release()
+    if claimed == "stop":
+        await _quiesce(authority)
+        assert not turns and _rows(authority, owner)[0]["outcome"] == "interrupted"
+        return
     await _one_turn(authority, turns, sent)
+    if claimed == "locked":
+        assert len(attempts) == 2 and attempts[0] == attempts[1]
     assert turns[0].text == "note"
     current = runner.session_store.peek_session_id(key)
     assert current not in (None, first.session_id)  # never pulled back from the topic it moved to
@@ -665,6 +694,172 @@ async def test_a_retry_of_a_cancelled_pinned_note_is_not_adopted(topic_gateway, 
                            timeout=15, what="the pinned note's refusal")
     assert await asyncio.to_thread(store.restore_route, departed, expected_session_id=fresh.session_id)
     again = await asyncio.to_thread(pinned_inject)
-    assert not again.accepted and again.reason != "adopted"
+    assert not again.accepted and again.reason == "cancelled" and not again.safe_to_retry
     await _quiesce(authority)
     assert turns == []
+
+@pytest.mark.asyncio
+async def test_a_retired_turn_still_spends_its_correlation(topic_gateway):
+    from hermes_state_mutation_retirement import retire_terminal_receipts
+    runner, _, authority, relay, _, _, sent, turns = topic_gateway
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    await _one_turn(authority, turns, sent)
+    await runner.async_session_store.reset_session(first.session_key)
+    owner = authority.logical_owner(first.session_id)
+    authority.db._execute_write(lambda conn: retire_terminal_receipts(conn, [owner]))
+    retry = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    await _quiesce(authority)
+    assert not retry.accepted and not retry.safe_to_retry and len(turns) == 1
+
+
+@pytest.mark.asyncio
+async def test_transfer_schedules_even_if_old_queue_refresh_is_locked(topic_gateway, monkeypatch):
+    import sqlite3
+    runner, _, authority, relay, _, _, sent, turns = topic_gateway
+    hold = _DrainHold(monkeypatch, authority)
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    await runner.async_session_store.reset_session(first.session_key)
+    owner = authority.logical_owner(first.session_id)
+    publish = authority._publish_pending
+    faults = []
+
+    def locked(ref):
+        if ref.session_id == owner and not faults:
+            faults.append(ref)
+            raise sqlite3.OperationalError("database is locked")
+        return publish(ref)
+
+    monkeypatch.setattr(authority, "_publish_pending", locked)
+    retry = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert faults and retry.accepted and authority.logical_owner(retry.session_id) in {r.session_id for r in hold.held}
+    hold.release()
+    await _one_turn(authority, turns, sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["ended", "reconnect"])
+async def test_revalidate_after_claim(topic_gateway, monkeypatch, boundary):
+    from gateway import session_ingress_context
+    import sqlite3
+    runner, adapter, authority, relay, _, _, sent, turns = topic_gateway
+    hold = _DrainHold(monkeypatch, authority)
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    original = session_ingress_context.await_reconnecting_adapter
+    checked, absent = asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+    resolve = runner._delivery_adapter_for
+
+    def observe(origin):
+        result = resolve(origin)
+        if result is None and checked.is_set():
+            loop.call_soon_threadsafe(absent.set)
+        return result
+
+    monkeypatch.setattr(runner, "_delivery_adapter_for", observe)
+
+    async def at_dispatch(*args, **kwargs):
+        if not checked.is_set():
+            if boundary == "ended":
+                authority.db.end_session(first.session_id, "session_reset")
+                get = authority.db.get_session
+
+                def locked(sid, *args, **kwargs):
+                    monkeypatch.setattr(authority.db, "get_session", get)
+                    raise sqlite3.OperationalError("database is locked")
+
+                monkeypatch.setattr(authority.db, "get_session", locked)
+            else:
+                runner.adapters.clear()
+            checked.set()
+        await original(*args, **kwargs)
+
+    monkeypatch.setattr(session_ingress_context, "await_reconnecting_adapter", at_dispatch)
+    hold.release()
+    await asyncio.wait_for(checked.wait(), 10)
+    if boundary == "reconnect":
+        try:
+            await async_wait_until(lambda: turns or absent.is_set(), timeout=5, what="dispatch or adapter wait")
+            assert not turns
+        finally:
+            runner.adapters[adapter.platform] = adapter
+    await _one_turn(authority, turns, sent)
+    if boundary == "ended":
+        assert turns[0]._relay_execution_entry.session_id != first.session_id
+
+
+@pytest.mark.asyncio
+async def test_frozen_turn_cannot_restore_departed_permission(topic_gateway, monkeypatch):
+    from tools import approval
+    from gateway import run_turn_prepare
+    runner, _, authority, relay, _, source, sent, turns = topic_gateway
+    original = await runner.async_session_store.get_or_create_session(source)
+    original.yolo = True
+    original.is_fresh_reset = True
+    await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    await _one_turn(authority, turns, sent)
+    event = turns[0]
+    frozen = event._relay_execution_entry
+    assert frozen.yolo is True
+    assert frozen.is_fresh_reset and not original.is_fresh_reset
+    key = original.session_key
+    await runner.async_session_store.reset_session(key)
+    approval.clear_session(key)
+
+    class Prepared(Exception):
+        pass
+
+    def prepared(*args):
+        raise Prepared
+
+    monkeypatch.setattr(run_turn_prepare, "build_session_context", prepared)
+    try:
+        with pytest.raises(Prepared):
+            await runner._hmwa_prepare_turn(event, source, frozen, key, key, 1)
+        assert not approval.is_session_yolo_enabled(key)
+    finally:
+        approval.clear_session(key)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race", ["binding_lock", "joined_refusal", "delayed_reclaim"])
+async def test_retained_route_publishes_binding(topic_gateway, monkeypatch, race):
+    import sqlite3
+    from hermes_state_runtime import RuntimeStoreError
+    runner, _, authority, relay, _, source, sent, turns = topic_gateway
+    monkeypatch.setattr(runner, "_telegram_topic_mode_enabled", lambda source: True)
+    old = await runner.async_session_store.get_or_create_session(source)
+    await asyncio.to_thread(runner._record_telegram_topic_binding, source, old)
+    authority.db.end_session(old.session_id, "session_reset")
+    record = runner._record_telegram_topic_binding
+    if race == "binding_lock":
+        def locked(*args):
+            monkeypatch.setattr(runner, "_record_telegram_topic_binding", record)
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(runner, "_record_telegram_topic_binding", locked)
+    else:
+        if race == "delayed_reclaim":
+            discard = authority.db.discard_unused_session
+
+            def busy(*args, **kwargs):
+                monkeypatch.setattr(authority.db, "discard_unused_session", discard)
+                raise sqlite3.OperationalError("database is locked")
+
+            monkeypatch.setattr(authority.db, "discard_unused_session", busy)
+        admit = authority.admit_automation
+
+        async def join(*args, **kwargs):
+            monkeypatch.setattr(authority, "admit_automation", admit)
+            receipt = await asyncio.to_thread(lambda: relay.inject_message(
+                "joined", session_key=old.session_key, await_dispatch=True, correlation_id=CORR2).result(timeout=15))
+            assert receipt.accepted
+            raise RuntimeStoreError("queue_full")
+
+        monkeypatch.setattr(authority, "admit_automation", join)
+    result = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert result.accepted == (race == "binding_lock")
+    await _one_turn(authority, turns, sent)
+    await async_wait_until(lambda: not runner._telegram_topic_publication_token(source)[0],
+                           timeout=10, what="binding publication")
+    current = runner.session_store.peek_session_id(old.session_key)
+    assert current != old.session_id
+    assert authority.db.get_telegram_topic_binding(chat_id="42", thread_id="7")["session_id"] == current

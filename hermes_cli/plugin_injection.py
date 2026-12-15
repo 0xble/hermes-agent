@@ -35,7 +35,8 @@ class GatewayInjectionResult:
 
     @property
     def safe_to_retry(self) -> bool:
-        return self.refused
+        # A settled refusal of this attempt says nothing about a prior copy.
+        return self.refused and self.reason not in {'cancelled', 'duplicate', 'admission_conflict'}
 
     def __bool__(self) -> bool:
         return self.accepted

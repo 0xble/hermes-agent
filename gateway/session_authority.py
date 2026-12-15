@@ -75,6 +75,7 @@ class LiveSession:
     # ``mutation_lock``, so admissions are not parked behind an LLM call): no turn is claimed
     # under a compression that is still preparing its replacement transcript.
     claim_gate: asyncio.Lock = field(default_factory=asyncio.Lock)
+    relay_handoff: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Set by ``_schedule`` while a drain is alive. The claim commits off-loop, so input admitted
     # after its transaction read the FIFO would otherwise be stranded by a drain that exits idle.
     rescan: bool = False
@@ -790,6 +791,10 @@ class SessionAuthority:
             if row['status'] == 'queued' and (committed := getattr(event, '_on_commit', None)) is not None:
                 committed()  # a queued slash command's ack follows its commit (``_queue_command_turn``)
             mark_producer_admission(self, event, row)
+        self._refresh_committed(ref, row['admission_id'])
+        return self._receipt(row)
+
+    def _refresh_committed(self, ref, admission_id):
         try:
             self._publish_pending(ref)
         except sqlite3.OperationalError as exc:
@@ -798,8 +803,7 @@ class SessionAuthority:
             # The row is committed and its drain still gets scheduled: only this viewer refresh of
             # the queue is skipped, never the input itself (#6594).
             logging.getLogger(__name__).warning('Admitted input %s not published to viewers: %s',
-                                                row['admission_id'], exc)
-        return self._receipt(row)
+                                                admission_id, exc)
 
     def _schedule_admitted(self, ref, _receipt=None):
         # tracked_write's ``after``: in the admitting caller's own step (see tracked_write).
@@ -814,6 +818,7 @@ class SessionAuthority:
         counts = Counter(sid for sid, _, _ in bindings)
         results = {}
         for sid, available_source, adapter in bindings:
+            rows = []
             try:
                 if counts[sid] != 1:
                     raise RuntimeStoreError('admission_conflict')
@@ -859,6 +864,11 @@ class SessionAuthority:
                 self._schedule(SessionRef(self.profile_id, sid))
                 results[sid] = 'ready'
             except RuntimeStoreError as exc:
+                from gateway.session_relay_topic import recover_departed
+                if (counts[sid] == 1 and exc.reason in ('not_found', 'admission_conflict')
+                        and recover_departed(self, sid, rows, available_source, adapter)):
+                    results[sid] = 'ready'
+                    continue
                 results[sid] = exc.reason
                 if exc.reason == 'unknown_execution' and sid in self.sessions:
                     # Paused before any drain: no waiter or new message reports it to the chat. An
@@ -1023,7 +1033,7 @@ class SessionAuthority:
         # settles here, or a cancelled row that never reaches _drain blocks them forever.
         live = self.sessions[ref.session_id]
         with live.event_stream.lock:
-            self._publish_pending(ref)
+            self._refresh_committed(ref, admission_id)
             running = live.event_stream.execution
             # A queued row owns no execution generation; stamp its own identity so the
             # completion is not attributed to the turn currently running ahead of it.
@@ -1114,6 +1124,10 @@ class SessionAuthority:
 
     async def interrupt(self, actor, ref, generation):
         self.authorize(actor, ref, 'session:control')
+        async with self.sessions[ref.session_id].relay_handoff:
+            return self._interrupt_generation(ref, generation)
+
+    def _interrupt_generation(self, ref, generation):
         handle = self._handle(ref)
         if handle.execution_generation != generation:
             raise RuntimeStoreError('stale_generation')
@@ -1530,6 +1544,7 @@ class SessionAuthority:
         (``settled_unknown``); otherwise pause the FIFO and re-raise ManagedExecutionUnknown."""
         from gateway.session_finite import execute_finite_admission
         from gateway.session_automation_retry import AutomationRuntimeDeferred
+        from gateway.session_relay_topic import StoppedBeforeDispatch
         from gateway.session_managed_worker import ManagedExecutionUnknown
         try:
             try:
@@ -1545,6 +1560,8 @@ class SessionAuthority:
             finally:
                 with live.event_stream.lock:
                     self.executing.pop(ref.session_id, None)
+        except StoppedBeforeDispatch:
+            return "", "interrupted"
         except AutomationRuntimeDeferred:
             with live.event_stream.lock:
                 live.event_stream.execution = {}
@@ -1552,7 +1569,7 @@ class SessionAuthority:
             self.pending_stop_causes.pop(ref.session_id, None)
             self.pending_steers.pop(ref.session_id, None)
             self.adopted.pop(ref.session_id, None)
-            self._publish_pending(ref)
+            self._refresh_committed(ref, row['admission_id'])
             return None, 'deferred'
         except ManagedExecutionUnknown:
             with live.event_stream.lock:

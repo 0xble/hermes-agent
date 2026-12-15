@@ -948,7 +948,11 @@ class GatewayTurnPrepareMixin:
         from gateway.run import _load_gateway_config
         from tools.approval_yolo import restore_gateway_yolo
         _was_auto_reset, _is_new_session = await self._hmwa_open_session(session_entry, session_key, source)
-        restore_gateway_yolo(session_key, session_entry.yolo)
+        if getattr(event, "_relay_execution_entry", None) is session_entry:
+            from gateway.session_relay_topic import restore_route_permissions
+            await asyncio.to_thread(restore_route_permissions, self.session_store, session_entry)
+        else:
+            restore_gateway_yolo(session_key, session_entry.yolo)
         context = build_session_context(source, self.config, session_entry, event)
         # Session context variables for tools (task-local, concurrency-safe)
         _session_env_tokens = self._set_session_env(context)
