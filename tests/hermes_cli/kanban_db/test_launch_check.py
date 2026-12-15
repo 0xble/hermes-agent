@@ -624,3 +624,38 @@ def test_truncated_proxy_response_parks_through_the_dispatcher(kanban_home, monk
         assert spawned == []
         assert _get(conn, tid).status == "scheduled"
         assert [t for t, _ in result.launch_parked] == [tid]
+
+
+@pytest.mark.parametrize(("model_newer", "eligible"), [(True, True), (False, False)])
+def test_newest_unified_reading_wins_between_model_and_credential(model_newer, eligible):
+    """Claude's unified windows are account-wide: the newest reading decides, whichever key holds it."""
+    model = "claude-sonnet-5-5"
+    low = _claude("a", week=0.9)["quota"]   # 10% weekly left: below the 35% floor
+    ok = _claude("a", week=0.1)["quota"]
+    newer, older = NOW - 60, NOW - 3600
+    model_reading = dict(ok, observed_at=newer if model_newer else older)
+    account_reading = dict(low, observed_at=older if model_newer else newer)
+    cred = {"provider": "claude", "label": "a", "quota": account_reading,
+            "model_quotas": {model: model_reading}}
+    verdict = klc.judge_pool([cred], "claude", model, "P2", klc.settings(_config()), NOW)
+    assert verdict.usable is eligible
+    # The mirror image: the account-wide reading is the healthy one.
+    mirrored = {"provider": "claude", "label": "a", "quota": dict(ok, observed_at=account_reading["observed_at"]),
+                "model_quotas": {model: dict(low, observed_at=model_reading["observed_at"])}}
+    verdict = klc.judge_pool([mirrored], "claude", model, "P2", klc.settings(_config()), NOW)
+    assert verdict.usable is (not eligible)
+
+
+def test_malformed_cpa_url_parks_through_the_dispatcher(kanban_home, monkeypatch):
+    """A cpa_url urllib cannot build a request from is unreadable state, not a launch-anyway error."""
+    monkeypatch.setattr(klc, "_CPA_CACHE", {"at": 0.0, "files": None, "url": "", "failed_at": 0.0})
+    monkeypatch.setattr(klc, "_cpa_key", lambda _cfg: "k")
+    config = _config(cpa_url="http://[::1")  # urllib refuses to build a request from it
+    monkeypatch.setattr(kbd, "_assignee_scope", _scope(config))
+    spawned = []
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="claude only", assignee="default")
+        result = kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: spawned.append(a))
+        assert spawned == []
+        assert _get(conn, tid).status == "scheduled"
+        assert [t for t, _ in result.launch_parked] == [tid]

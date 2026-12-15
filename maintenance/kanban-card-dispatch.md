@@ -109,12 +109,13 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
   before the weekly reset) and the 5-hour share held back for chats, day and night. A reserve-pool
   credential without a fresh, valid reading of both the weekly and the 5-hour window (finite
   utilization in 0..1, each reset still ahead), or unreadable proxy state, counts as exhausted for
-  cards only; its siblings are judged on their own. Every dispatcher-admitted card turn, its retries,
-  fallbacks, auxiliaries and delegates send the `background` request class and
-  `X-Hermes-Kanban-Card: <card id>` whether or not `kanban.background_request_class` pacing is on
-  (`kanban_card_scope` in `agent/proxy_request_class.py`), so the proxy can tell card work from chat
-  delegates and cron; an operator prompt on a live card session stays `interactive` with no card
-  header. Floors compare exact decimals, so a reading exactly at a floor launches and one just under
+  cards only; its siblings are judged on their own. When credential-wide and model-specific readings
+  differ, the newer one decides, since Claude's unified windows are account-wide. Every
+  dispatcher-admitted card turn, its retries, fallbacks, auxiliaries and delegates send
+  `X-Hermes-Kanban-Card: <card id>` (`kanban_card_scope` in `agent/proxy_request_class.py`), so the
+  proxy can tell card work from chat delegates and cron. Their request class, which drives proxy
+  pacing, stays `kanban.background_request_class`'s decision. An operator prompt on a live card
+  session, and the blocking auxiliaries of a turn a person steers, carry no card header. Floors compare exact decimals, so a reading exactly at a floor launches and one just under
   does not. A malformed or overflowing credential row excludes only itself. A released pin reads
   proxy state for its mapping chain even when the pin itself needed none. Brian set these floors on 2026-12-13
   (Kanban card `t_e309f141`); GPT has no card reserve. P4 launches only on

@@ -2,6 +2,8 @@
 import json
 import os
 
+import pytest
+
 from agent import kanban_turn_recovery as rec
 from gateway import session_kanban
 from hermes_cli import kanban_db as kb
@@ -25,6 +27,7 @@ class _Agent:
 
     def __init__(self, results):
         self.results, self.calls, self.authors, self.classes = list(results), [], [], []
+        self.cards = []
         self._session_db = self
 
     def get_messages_as_conversation(self, _sid):
@@ -40,7 +43,9 @@ class _Agent:
         self.api_mode = "chat_completions"
         self.provider = "custom:openai-proxy"
         self.base_url = "https://proxy.example.test/v1"
-        self.classes.append(apply_turn_request_class(self, {})["extra_headers"][HEADER])
+        headers = apply_turn_request_class(self, {})["extra_headers"]
+        self.classes.append(headers[HEADER])
+        self.cards.append(headers.get("X-Hermes-Kanban-Card"))
         return self.results.pop(0)
 
 
@@ -142,7 +147,8 @@ def test_unprovable_claim_denies_retry_and_goal_continuation(tmp_path, monkeypat
         result = session_kanban.run_worker_turns(agent, frame, [])
 
     assert result["failed"] and len(agent.calls) == 1 and goal_calls == []
-    assert agent.classes == ["background"]  # card work stays under the proxy floor even unpaced
+    assert agent.classes == ["interactive"]  # pacing is off
+    assert agent.cards == [context["task_id"]]  # card work stays under the proxy floor even unpaced
     assert session_kanban.worker_exit_code(path, context) == kb.KANBAN_RATE_LIMIT_EXIT_CODE
 
 
@@ -199,16 +205,18 @@ def test_a_watcher_already_past_its_wait_never_ends_an_interpreter_writing_its_r
     assert not watcher.is_alive() and exits == [] and session_kanban.worker_result(path, context)["terminal_storage_failure"] is True
 
 
-def test_card_turns_are_background_without_the_pacing_opt_in(tmp_path, monkeypatch):
-    # The Claude card floors live at the proxy's pre-send check, which holds background traffic only.
-    # A dispatcher-admitted card turn must therefore go out background even with pacing left off.
-    _, _, frame = _claimed_frame(tmp_path, monkeypatch, background=False)
+@pytest.mark.parametrize("paced", [False, True])
+def test_card_turns_carry_the_card_with_pacing_off_or_on(tmp_path, monkeypatch, paced):
+    # The proxy's Kanban reserve keys on the card header, so every dispatcher-admitted card turn
+    # carries it. Pacing (the background class) stays the operator's opt-in.
+    _, context, frame = _claimed_frame(tmp_path, monkeypatch, background=paced)
     agent = _Agent([dict(FAILED), {"completed": True, "final_response": "done"}])
 
     with _proxy_config():
         session_kanban.run_worker_turns(agent, frame, [])
 
-    assert agent.classes == ["background", "background"]
+    assert agent.classes == ["background" if paced else "interactive"] * 2
+    assert agent.cards == [context["task_id"]] * 2
 
 
 def test_operator_prompt_without_pacing_opt_in_stays_interactive(tmp_path, monkeypatch):

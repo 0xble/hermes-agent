@@ -205,9 +205,10 @@ def _fetch_cpa_files(cfg: Mapping[str, Any], url: str) -> Optional[list[dict[str
     key = _cpa_key(cfg)
     if not key:
         return None
-    request = urllib.request.Request(url + "/v0/management/auth-files",
-                                     headers={"Authorization": "Bearer " + key})
     try:
+        # Inside the guard: a malformed cpa_url fails here, and that is unreadable state too.
+        request = urllib.request.Request(url + "/v0/management/auth-files",
+                                         headers={"Authorization": "Bearer " + key})
         with urllib.request.urlopen(request, timeout=5) as response:
             body = json.loads(response.read() or b"{}")
     except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError, TimeoutError):
@@ -324,6 +325,19 @@ def _reading_fresh(source: Optional[Mapping[str, Any]], cfg: Mapping[str, Any], 
     return observed is not None and observed <= now + 300 and (max_age <= 0 or now - observed <= max_age)
 
 
+def _newest_reading(cred: Mapping[str, Any], model: str) -> Optional[Mapping[str, Any]]:
+    """The newer of the model's own reading and the credential-wide one. Claude's unified windows
+    are account-wide, so whichever was observed last is the account's current state; a reading
+    with no valid timestamp loses to one that has it."""
+    quotas = cred.get("model_quotas")
+    candidates = [quotas.get(model) if isinstance(quotas, Mapping) else None, cred.get("quota")]
+    readings = [c for c in candidates
+                if isinstance(c, Mapping) and isinstance(c.get("signals"), Mapping) and c.get("signals")]
+    if not readings:
+        return None
+    return max(readings, key=lambda r: _epoch(r.get("observed_at")) or float("-inf"))
+
+
 def judge_pool(files: Sequence[Mapping[str, Any]], pool: str, model: str, level: str,
                cfg: Mapping[str, Any], now: float, *, night: bool = False) -> PoolVerdict:
     """Whether 1 credential of ``pool`` has usage this level may spend on ``model``."""
@@ -344,14 +358,8 @@ def judge_pool(files: Sequence[Mapping[str, Any]], pool: str, model: str, level:
                 continue
             if retry is None and cred.get("unavailable"):
                 continue
-        quotas = cred.get("model_quotas")
-        entry = quotas.get(model) if isinstance(quotas, Mapping) else None
-        source = entry if isinstance(entry, Mapping) else None
-        signals = (entry or {}).get("signals") if isinstance(entry, Mapping) else None
-        if not isinstance(signals, Mapping) or not signals:
-            quota = cred.get("quota")
-            source = quota if isinstance(quota, Mapping) else None
-            signals = quota.get("signals") if isinstance(quota, Mapping) else None
+        source = _newest_reading(cred, model)
+        signals = source.get("signals") if source is not None else None
         windows = _windows(signals if isinstance(signals, Mapping) else {}, now)
         if reserve_pool:
             # Floors cannot be checked without a fresh, valid reading of BOTH the weekly and the

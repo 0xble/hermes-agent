@@ -471,39 +471,44 @@ def test_origin_contract_on_wire_and_redirect(labels, expected):
     assert sent == [("proxy.example.test", expected), ("elsewhere.example.test", None)]
 
 
-def test_card_scope_marks_turns_delegates_and_auxiliaries_background(monkeypatch):
+@pytest.mark.parametrize("paced", [False, True])
+def test_card_scope_attributes_turns_delegates_and_auxiliaries(monkeypatch, paced):
+    """The card header rides on every unattended card request; the class stays the pacing opt-in's."""
     import contextvars
     import threading
 
-    from agent.proxy_request_class import apply_aux_request_class, bind_aux_request_origin, kanban_card_scope
+    from agent.proxy_request_class import apply_aux_request_class, bind_aux_request_turn, kanban_card_scope
 
     monkeypatch.setenv("HERMES_TURN_ORIGIN", "user")
-    chat = SimpleNamespace(api_mode="chat_completions", provider=NAMED, base_url=PROXY, _turn_provenance="user")
+    origin = "kanban" if paced else "user"
+    worker = SimpleNamespace(api_mode="chat_completions", provider=NAMED, base_url=PROXY, _turn_provenance=origin)
     client = SimpleNamespace(base_url=PROXY)
+    request_class = "background" if paced else "interactive"
     with frozen_runtime_config(_config()):
-        # Outside a card: a chat turn and its auxiliaries stay interactive.
-        assert apply_turn_request_class(chat, {})["extra_headers"] == {HEADER: "interactive"}
-        with bind_aux_request_origin("user"):
-            assert apply_aux_request_class(client, {}, NAMED, "chat_completions", "web_extract")["extra_headers"] == {
-                HEADER: "interactive"}
+        # Outside a card nothing names one.
+        assert apply_turn_request_class(worker, {})["extra_headers"] == {HEADER: request_class}
         with kanban_card_scope("t_card"):
-            card = {HEADER: "background", "X-Hermes-Kanban-Card": "t_card"}
-            assert apply_turn_request_class(chat, {})["extra_headers"] == card
-            with bind_aux_request_origin("user"):
+            card = {HEADER: request_class, "X-Hermes-Kanban-Card": "t_card"}
+            assert apply_turn_request_class(worker, {})["extra_headers"] == card
+            with bind_aux_request_turn(worker):
                 assert apply_aux_request_class(client, {}, NAMED, "chat_completions", "web_extract")[
                     "extra_headers"] == card
-            # A delegate runs in a copied context on another thread and keeps the card's class.
+            # A delegate runs in a copied context on another thread and keeps the card attribution.
             seen = []
             context = contextvars.copy_context()
             thread = threading.Thread(target=context.run, args=(lambda: seen.append(
-                apply_turn_request_class(chat, {})["extra_headers"][HEADER]),))
+                apply_turn_request_class(worker, {})["extra_headers"]),))
             thread.start()
             thread.join()
-            assert seen == ["background"]
-            # A person steering the card's session is waiting on that answer.
-            steered = SimpleNamespace(**vars(chat), _turn_user_intervened=True)
+            assert seen == [card]
+            # A person steering the card's session is waiting on that answer: chat, no card floor.
+            steered = SimpleNamespace(**vars(worker), _turn_user_intervened=True)
             assert apply_turn_request_class(steered, {})["extra_headers"] == {HEADER: "interactive"}
-        assert apply_turn_request_class(chat, {})["extra_headers"] == {HEADER: "interactive"}
+            with bind_aux_request_turn(steered):
+                assert apply_aux_request_class(client, {}, NAMED, "chat_completions", "web_extract")[
+                    "extra_headers"] == {HEADER: "interactive"}
+        assert apply_turn_request_class(worker, {})["extra_headers"] == {HEADER: request_class}
+
 
 def test_card_header_separates_card_work_from_other_background(monkeypatch):
     """``background`` alone also covers chat delegates and cron; only card work names its card."""

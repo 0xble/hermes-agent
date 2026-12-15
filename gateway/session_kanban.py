@@ -483,8 +483,8 @@ def _run_worker_turns(agent, frame, history, owner_stopped=lambda: False):
         enabled = context.get('background_request_class') is True and request.get('kanban_card_v1') is True
         from agent.proxy_request_class import kanban_card_scope
         card = context.get('task_id') if request.get('kanban_card_v1') is True else None
-        # Card floors do not wait for the pacing opt-in: every dispatcher-admitted card turn is
-        # attributed to its card on the wire, and its delegates inherit that.
+        # The card floor does not wait for the pacing opt-in: every dispatcher-admitted card turn is
+        # attributed to its card on the wire, and its delegates inherit that. Pacing stays opt-in.
         with turn_origin_scope('kanban') if enabled else contextlib.nullcontext(), \
                 kanban_card_scope(card) if card else contextlib.nullcontext():
             result = _run_task_turns(agent, frame, history, context)

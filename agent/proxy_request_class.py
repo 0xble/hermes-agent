@@ -25,9 +25,10 @@ _KANBAN_CARD: ContextVar[str | None] = ContextVar("kanban_card", default=None)
 
 @contextmanager
 def kanban_card_scope(task_id: str):
-    """Mark every proxy request in this context as work for card ``task_id``: each send, retry and
-    fallback goes out ``background``, so the proxy's pre-send floor applies to it. Delegates copy the
-    context, so a card's children carry it too; chats, their delegates and cron never enter it."""
+    """Attribute every unattended proxy request in this context to card ``task_id``: each send,
+    retry, fallback and auxiliary call carries the card header the proxy's Kanban reserve keys on.
+    Delegates copy the context, so a card's children carry it too; chats, their delegates and cron
+    never enter it. The request class, and so proxy pacing, stays the pacing opt-in's decision."""
     token = _KANBAN_CARD.set(str(task_id) or None)
     try:
         yield
@@ -53,9 +54,32 @@ def bind_aux_request_origin(origin: str):
     return bind_aux_request_class(_class_for_origin(origin))
 
 
+class _TurnClass:
+    """The active turn's class and card attribution, resolved at each auxiliary call."""
+
+    def __init__(self, agent: Any):
+        self.agent = agent
+
+    def __call__(self) -> str:
+        return turn_request_class(self.agent)
+
+    def card(self) -> str | None:
+        return turn_card(self.agent)
+
+
 def bind_aux_request_turn(agent: Any):
     """Resolve the active turn's class at each auxiliary call, not at turn start."""
-    return bind_aux_request_class(lambda: turn_request_class(agent))
+    return bind_aux_request_class(_TurnClass(agent))
+
+
+def _person_steering(agent: Any) -> bool:
+    return bool(getattr(agent, "_turn_user_intervened", False)) or getattr(agent, "_turn_origin", None) == "side_question"
+
+
+def turn_card(agent: Any) -> str | None:
+    """The card this turn's requests work for, or None while a person steers it: that is chat."""
+    card = _KANBAN_CARD.get()
+    return None if card is None or _person_steering(agent) else card
 
 
 def turn_request_class(agent: Any) -> str:
@@ -65,13 +89,9 @@ def turn_request_class(agent: Any) -> str:
     fork = getattr(agent, "_turn_origin", None)
     if fork == "side_question":
         return "interactive"
-    if _KANBAN_CARD.get():
-        # Card work, P0 included, is background however the turn was started: the proxy's floors
-        # protect Brian's chats from it.
-        return "background"
     if fork == "background_review" or getattr(agent, "is_subagent", False) or getattr(agent, "_delegate_depth", 0):
         return "background"
-    # Every Kanban card, P0 included, is background: the proxy's floors protect Brian's chats.
+    # Card turns are background only under the pacing opt-in (turn_origin_scope('kanban')).
     return _class_for_origin(getattr(agent, "_turn_provenance", None))
 
 
@@ -134,14 +154,12 @@ def _enabled_for_route(provider: str, base_url: str) -> bool:
         return False
 
 
-def _with_class(kwargs: dict, request_class: str) -> dict:
-    """Set the class, and the card header when this context does unattended work for a Kanban card.
-    A person steering a card's session is chat, so an interactive request never carries it."""
+def _with_class(kwargs: dict, request_class: str, card: str | None) -> dict:
+    """Set the class, and the card header when the request is unattended work for a Kanban card."""
     owned = {name.lower() for name in _PROXY_HEADERS}
     headers = {k: v for k, v in (kwargs.get("extra_headers") or {}).items() if k.lower() not in owned}
     headers[HEADER] = request_class
-    card = _KANBAN_CARD.get()
-    if card and request_class == "background":
+    if card:
         headers[CARD_HEADER] = card
     return {**kwargs, "extra_headers": headers}
 
@@ -155,7 +173,7 @@ def apply_turn_request_class(agent: Any, kwargs: dict) -> dict:
             if _enabled_for_route(provider, str(agent.base_url or "")):
                 from agent.kanban_defer import apply_retry_owner
                 from agent.quota_routing import with_execution_id
-                return apply_retry_owner(agent, with_execution_id(agent, _with_class(kwargs, turn_request_class(agent))))
+                return apply_retry_owner(agent, with_execution_id(agent, _with_class(kwargs, turn_request_class(agent), turn_card(agent))))
     except Exception:
         logger.debug("Skipping primary request class", exc_info=True)
     return kwargs
@@ -168,17 +186,15 @@ def apply_aux_request_class(client: Any, kwargs: dict, provider: str, api_mode: 
         if _enabled_for_route(provider, str(getattr(client, "base_url", "") or "")):
             # Deferred titles can inherit the turn context but do not block its reply.
             if task == "title_generation":
-                return _with_class(kwargs, "background")
+                return _with_class(kwargs, "background", _KANBAN_CARD.get())
             bound = _AUX_REQUEST_CLASS.get()
-            if callable(bound):
-                # The live turn's class already marks card work background and honors a person
-                # steering that turn, whose blocking auxiliaries must not wait behind the card floor.
-                request_class = bound()
-            elif _KANBAN_CARD.get():
-                request_class = "background"
+            card = _KANBAN_CARD.get()
+            if isinstance(bound, _TurnClass):
+                # A person steering the turn makes its blocking auxiliaries chat: no card floor.
+                request_class, card = bound(), bound.card()
             else:
-                request_class = bound
-            return _with_class(kwargs, request_class or ("background" if task in _BACKGROUND_TASKS else "interactive"))
+                request_class = bound() if callable(bound) else bound
+            return _with_class(kwargs, request_class or ("background" if task in _BACKGROUND_TASKS else "interactive"), card)
     except Exception:
         logger.debug("Skipping auxiliary request class", exc_info=True)
     return kwargs
