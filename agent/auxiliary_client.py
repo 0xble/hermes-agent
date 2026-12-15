@@ -1646,7 +1646,7 @@ class _AnthropicCompletionsAdapter:
         if temperature is not None:
             from agent.anthropic_adapter import _forbids_sampling_params
             if not _forbids_sampling_params(model):
-                anthropic_kwargs["temperature"] = temperature
+                anthropic_kwargs.setdefault("temperature", temperature)
         # Per-request HTTP headers (OpenCode session affinity); Messages create/stream accept them too.
         if isinstance(kwargs.get("extra_headers"), dict) and kwargs["extra_headers"]:
             anthropic_kwargs["extra_headers"] = {

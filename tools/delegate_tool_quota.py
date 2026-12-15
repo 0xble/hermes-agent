@@ -52,6 +52,23 @@ def resolve_pin(route: Any, target: qr.Route, parent_agent: Any) -> Any:
     return replace(route, creds=resolved.creds, routing_cfg=resolved.routing_cfg, reasoning_effort=target.reasoning_effort)
 
 
+def _admission_identity(route: Any, parent: Any, config: Mapping[str, Any]) -> Any:
+    """Classify review inheritance without binding new credentials or replacing the review policy."""
+    if not route.routing_cfg.get("_review_chain"):
+        return route
+    creds = route.creds
+    model = creds.get("model") or getattr(parent, "model", None)
+    provider = creds.get("provider") or getattr(parent, "provider", None)
+    requested = creds.get("requested_provider")
+    if not (creds.get("provider") or creds.get("base_url") or creds.get("acp_command")):
+        requested = getattr(parent, "requested_provider", None)
+    # A named endpoint can resolve to generic `custom`. Prefer its own quota
+    # rule, but do not drop an applicable runtime-provider rule if none exists.
+    if requested and qr.route_for(requested, model, config):
+        provider = requested
+    return replace(route, creds={**creds, "provider": provider, "model": model})
+
+
 def admit_child(parent_agent: Any, task: Mapping[str, Any], index: int, route: Any,
                 deleg_id: Optional[str]) -> tuple[Any, dict[str, Any]]:
     """``(route, builder kwargs)`` for one child; unchanged when quota routing is off or pinned."""
@@ -63,7 +80,8 @@ def admit_child(parent_agent: Any, task: Mapping[str, Any], index: int, route: A
     role = _role(task, route)
     if explicit:
         return route, {}
-    chain = _chain(route, task, config)
+    identity = _admission_identity(route, parent_agent, config)
+    chain = _chain(identity, task, config)
     parent_key = _parent_key(parent_agent)
     key = (*parent_key, deleg_id, str(index)) if parent_key and deleg_id else ()
     db = getattr(parent_agent, "_session_db", None)
@@ -81,7 +99,8 @@ def admit_child(parent_agent: Any, task: Mapping[str, Any], index: int, route: A
         if target is None:
             return route, ({"child_session_db": store} if store is not None else {})
         pin = qr.agent_pin(admitted, config, key)
-        route = resolve_pin(route, target, parent_agent)
+        if (identity.creds.get("provider"), identity.creds.get("model")) != (target.provider, target.model):
+            route = resolve_pin(route, target, parent_agent)
     except BaseException:
         if store is not None:
             store.close()

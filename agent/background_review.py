@@ -1013,7 +1013,7 @@ def _detach_fork_compression(review_agent: Any, *, full_snapshot: bool = False) 
         review_agent._review_defer_compaction_before_first_response = True
 
 
-def _fit_spare_history(history: list[dict], budget: int) -> list[dict]:
+def _fit_spare_history(history: list[dict], budget: int) -> list[dict] | None:
     # Generic preflight deliberately waits for real usage on an unfamiliar route.
     # Bound the cold replay itself, keeping whole recent turns, never orphan tool results.
     from agent.model_metadata import estimate_messages_tokens_rough
@@ -1028,47 +1028,54 @@ def _fit_spare_history(history: list[dict], budget: int) -> list[dict]:
             break
         if history[i].get("role") == "user":
             keep = i
-    earlier = _digest_text(history[:keep])
+    # A routed fork may already have summarized the latest user request.
+    # Do not clip that entire synthetic turn to a single 300-character excerpt.
+    first = history[0].get("content") if history else None
+    if isinstance(first, str) and first.startswith("[Earlier conversation digest"):
+        earlier = first + "\n" + _digest_text(history[1:keep])
+    else:
+        earlier = _digest_text(history[:keep])
     marker = "[Earlier conversation digest, shortened for fallback]\n"
     summary = {"role": "user", "content": marker}
     room = budget // 2 - estimate_messages_tokens_rough([summary])
     if room <= 0:
-        raise ValueError("Background review fallback has no context left for conversation history")
+        return None
     summary["content"] += earlier[-room:]
     return [summary] + history[keep:]
 
 
 def prepare_review_fallback(
     agent: Any, messages: list[dict], user_idx: int | None, active_system_prompt: str | None,
-) -> None:
-    if not agent._fallback_activated:
-        return
-    # A refusal or tool round on an earlier route counts as a response, but
-    # doesn't warm this spare. Fit once per route, not once per turn.
+) -> str | None:
+    from agent.conversation_loop import _sync_failover_system_message
+    from agent.error_classifier import FailoverReason
+    from agent.model_metadata import estimate_request_tokens_rough
+
+    if not agent._fallback_activated or user_idx is None:
+        return active_system_prompt
     route = (agent._fallback_index, agent.provider, agent.model)
     if getattr(agent, "_review_prepared_route", None) == route:
-        return
-    # A spare cannot reuse the parent's prefix. Let preflight enforce its context
-    # window even before the first response, without enabling a failed compressor.
+        return active_system_prompt
     agent._review_defer_compaction_before_first_response = False
-    if user_idx is None or user_idx <= 0:
-        agent._review_prepared_route = route
-        return
     history = messages[:user_idx]
     if getattr(agent, "_review_full_snapshot", False):
         history = _digest_history(history)
-        agent._review_full_snapshot = False
-    from agent.model_metadata import estimate_request_tokens_rough
-
-    # Reserve the same output runway as the review budget. Only the inherited
-    # transcript is expendable, not the task, system instructions or tool schemas.
-    system = "\n\n".join(filter(None, (active_system_prompt, agent.ephemeral_system_prompt)))
-    fixed = estimate_request_tokens_rough(
-        [*(agent.prefill_messages or []), *messages[user_idx:]], system_prompt=system, tools=agent.tools,
-    )
-    available = _context_derived_review_input_budget(agent) - fixed
-    messages[:user_idx] = _fit_spare_history(history, available)
-    agent._review_prepared_route = route
+    # Each candidate owns its system prompt and context window. Never trim the
+    # task or commit a partial replay before a route can accommodate both.
+    while True:
+        system = "\n\n".join(filter(None, (active_system_prompt, agent.ephemeral_system_prompt)))
+        fixed = estimate_request_tokens_rough(
+            [*(agent.prefill_messages or []), *messages[user_idx:]], system_prompt=system, tools=agent.tools,
+        )
+        fitted = _fit_spare_history(history, _context_derived_review_input_budget(agent) - fixed)
+        if fitted is not None:
+            messages[:user_idx] = fitted
+            agent._review_full_snapshot = False
+            agent._review_prepared_route = (agent._fallback_index, agent.provider, agent.model)
+            return active_system_prompt
+        if not agent._has_pending_fallback() or not agent._try_activate_fallback(reason=FailoverReason.context_overflow):
+            raise ValueError("Background review fallback has no context left for conversation history")
+        active_system_prompt = _sync_failover_system_message(agent, None, active_system_prompt)
 
 
 def _routed_reasoning_config(task_cfg: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
