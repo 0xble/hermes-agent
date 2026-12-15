@@ -384,6 +384,37 @@ def test_a_dead_launcher_with_a_live_bound_interpreter_holds_until_settled(board
     assert [e['kind'] for e in board.events('t_ghost')].count('admission_stalled') == 1
 
 
+@pytest.mark.parametrize('bound_age', [0, 8, 400], ids=['at-bind', '8s-after-bind', 'wedged'])
+def test_expired_claim_between_first_bind_and_first_heartbeat_keeps_the_live_worker(board, bound_age):
+    """The previous run's task heartbeat must not judge a freshly bound live worker of the next claim."""
+    board.ready('t_ghost')
+    board.conn.execute('UPDATE tasks SET last_heartbeat_at=? WHERE id=?', (NOW - 100000, 't_ghost'))
+    board.conn.commit()
+    task = kb.claim_task(board.conn, 't_ghost')
+    assert task is not None
+    run, lock, pid = task.current_run_id, task.claim_lock, os.getpid()
+    fingerprint = kbd._process_fingerprint(pid)
+    board.conn.execute('UPDATE tasks SET worker_pid=?, worker_started_at=?, claim_expires=? WHERE id=?',
+                       (pid, fingerprint, NOW - 60, 't_ghost'))
+    board.conn.execute('UPDATE task_runs SET claim_expires=?, worker_pid=?, started_at=? WHERE id=?',
+                       (NOW - 60, pid, NOW - bound_age - 3, run))
+    board.event('t_ghost', run, 'spawned', {'pid': pid, 'started_at': fingerprint}, NOW - bound_age - 2)
+    board.event('t_ghost', run, 'owner_admitted', {'db': str(board.ledger), 'session_id': 'sess-1', 'pid': pid,
+                'birth': worker_birth(psutil.Process()), 'request_id': 'r'}, NOW - bound_age - 1)
+    with sqlite3.connect(board.ledger) as store:
+        store.execute("INSERT INTO session_admissions VALUES ('sess-1', 'r', 'started', NULL)")
+    board.event('t_ghost', run, 'worker_bound', {'pid': pid, 'claim_lock': lock, 'started_at': fingerprint},
+                NOW - bound_age)
+    board.conn.commit()
+    assert kb.release_stale_claims(board.conn, signal_fn=lambda *_: pytest.fail('signalled')) == 0
+    kbd.dispatch_once(board.conn, max_spawn=0)
+    row = board.state('t_ghost')
+    assert (row['status'], row['current_run_id'], row['claim_lock']) == ('running', run, lock)
+    kinds = [e['kind'] for e in board.events('t_ghost')]
+    assert 'reclaimed' not in kinds and 'reclaim_deferred' not in kinds and kinds.count('claimed') == 1
+    assert kinds.count('admission_stalled') == int(bound_age > kanban_owner_recovery.STARTUP_PROGRESS_GRACE_SECONDS)
+
+
 def test_new_claim_resets_only_the_previous_attempt_heartbeat(board):
     board.ready('t_fresh')
     board.conn.execute('UPDATE tasks SET last_heartbeat_at=1')
