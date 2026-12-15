@@ -36,6 +36,8 @@ import time
 import uuid
 from contextlib import ExitStack, contextmanager
 from typing import Any, Dict, List, Optional, Tuple
+
+from agent.promise_stop import FOLLOWUP_TIMING_FALLBACK
 from agent.subagents.auto_resume import waiting_on_resume
 
 logger = logging.getLogger(__name__)
@@ -1560,7 +1562,6 @@ def retry_note(plan: Optional[dict[str, Any]]) -> str:
 
 
 def build_retry_notice(record: dict[str, Any]) -> str:
-    from agent.promise_stop import FOLLOWUP_TIMING_FALLBACK
     from agent.completion_notices.rendering import PROCESS_NOTIFICATION_END
     did = record["delegation_id"]
     attempt = record["retry_attempt"] + 1
