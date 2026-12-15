@@ -182,6 +182,7 @@ def test_large_upgrade_admission_neither_scans_nor_waits_for_writer(tmp_path):
         assert writer.in_transaction
 
 
+@pytest.mark.platforms("linux", "macos", "windows")
 def test_large_upgrade_defers_and_offline_build_refuses_any_holder(tmp_path, caplog):
     path = tmp_path / "state.db"
     _legacy_store(path, 2200)

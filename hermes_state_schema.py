@@ -32,7 +32,7 @@ from hermes_state_common import (
 )
 from hermes_state_fts import (_drop_orphan_fts_shadow_tables, base_index_recognised, base_source_view_is_stale,
                               drop_retired_cjk_index, fts_layout_current)
-from hermes_state_holders import _read_proc_argv, foreign_state_db_holders
+from hermes_state_holders import _read_proc_argv, offline_state_db_holders
 from hermes_state_search import _delete_meta, _meta_row
 from hermes_state_errors import is_sqlite_lock_error
 from hermes_state_titles import next_title_in_lineage
@@ -188,26 +188,6 @@ def schema_read_probe_statements() -> tuple:
     return _READ_PROBE_STATEMENTS
 
 
-def _reply_anchor_index_holders(path: Path) -> list[str]:
-    """Every holder of *path* or its WAL/SHM sidecar, this process included; an unreadable scan is one."""
-    from hermes_state_dbfile import inodes_with_other_descriptors
-    from hermes_state_holders import in_process_state_db_holders
-
-    identities = set()
-    for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
-        with contextlib.suppress(FileNotFoundError):
-            st = os.stat(candidate)
-            identities.add((st.st_dev, st.st_ino))
-    own = inodes_with_other_descriptors(identities)
-    holders = [f"pid {pid}: {target}" for pid, target in foreign_state_db_holders(path)]
-    holders += [description for _, description in in_process_state_db_holders(path)]
-    if own is None:
-        holders.append("this process: descriptor table unreadable")
-    elif own:
-        holders.append(f"this process: {len(own)} open descriptor(s) on the database or its sidecars")
-    return holders
-
-
 def build_reply_anchor_index(db_path: Path, *, budget_seconds: float = 600) -> None:
     """Offline upgrade for populated stores. SQLite commits the entire index or none of it.
 
@@ -219,7 +199,7 @@ def build_reply_anchor_index(db_path: Path, *, budget_seconds: float = 600) -> N
 
     path = Path(db_path).resolve()
     with offline_file_access(path, what="index reply anchors in"):
-        holders = _reply_anchor_index_holders(path)
+        holders = offline_state_db_holders(path)
         if holders:
             raise RuntimeError(f"Close all state database holders before indexing reply anchors in {path}: "
                                + "; ".join(holders))

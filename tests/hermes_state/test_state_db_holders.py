@@ -160,6 +160,9 @@ def test_windows_restart_manager_scan_sizes_then_excludes_self(monkeypatch, tmp_
     assert calls[0] == ("register", 2, sorted(str(p) for p in (db_path, tmp_path / "state.db-wal")))
     assert calls[-1] == "end"
 
+    offline = hermes_state_holders._windows_restart_manager_holders(db_path, include_self=True)
+    assert [pid for pid, _ in offline] == [os.getpid(), 4242]
+
     _Api.RmStartSession = _Fn(lambda *_args: 5)
     with pytest.raises(OSError):
         hermes_state_holders._windows_restart_manager_holders(db_path)
