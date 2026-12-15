@@ -101,6 +101,8 @@ def _adapter(platform):
 class _BoundaryAgent(StatusOutputMixin):
     def __init__(self, callback):
         self.model, self.provider, self.api_mode = "default", "nous", "chat_completions"
+        # The live endpoint is part of the route a boundary compares against.
+        self.base_url = "https://test.invalid"
         self.status_callback = callback
         self.log_prefix = ""
         self._vprint = MagicMock()

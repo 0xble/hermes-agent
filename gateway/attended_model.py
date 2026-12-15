@@ -405,7 +405,7 @@ def _configured_primary_entry(config: Mapping[str, Any]) -> dict[str, Any] | Non
             or any(model_cfg.get(key) for key in ROUTE_BINDING_KEYS)):
         return None
     definition = _get_named_custom_provider(provider, config=dict(config), resolve_credentials=False)
-    if definition is None or not _swap_reproduces(definition):
+    if definition is None or not _swap_reproduces(definition, provider, model):
         return None
     return {"model": model, "provider": provider}
 
@@ -422,15 +422,33 @@ def _binds_named_definition(provider: str) -> bool:
         *_EXPLICIT_PROVIDER_BRANCHES, *_LOCAL_SERVER_ALIASES, "moa", "main", "azure-foundry")
 
 
-def _swap_reproduces(definition: Mapping[str, Any]) -> bool:
+def _swap_reproduces(definition: Mapping[str, Any], provider: str, model: str) -> bool:
     """Whether the fallback swap installs everything this named definition needs. The swap keeps
     only the cleaned URL, credential and headers, so URL query parameters are lost, and a
-    ``codex_responses`` client exposes neither a command credential nor custom headers."""
+    ``codex_responses`` client exposes neither a command credential nor custom headers. The mode is
+    the effective one: a definition without ``api_mode`` gets it from its OpenCode family and model,
+    or from its host, exactly as the runtime and fallback resolvers derive it."""
     from urllib.parse import urlsplit
-    if urlsplit(str(definition.get("base_url") or "")).query:
+    url = str(definition.get("base_url") or "")
+    if urlsplit(url).query:
         return False
-    mode = str(definition.get("api_mode") or "").strip()
-    return not (mode == "codex_responses" and (definition.get("key_cmd") or definition.get("extra_headers")))
+    if not (definition.get("key_cmd") or definition.get("extra_headers")):
+        return True
+    return _effective_api_mode(definition, provider, model, url) != "codex_responses"
+
+
+def _effective_api_mode(definition: Mapping[str, Any], provider: str, model: str, url: str) -> str:
+    from hermes_cli.models import normalize_opencode_model_id, opencode_model_api_mode
+    from hermes_cli.runtime_provider import _detect_api_mode_for_url
+    from hermes_cli.runtime_provider_custom import _opencode_family_for_custom
+    declared = str(definition.get("api_mode") or "").strip()
+    if declared:
+        return declared
+    family = next((found for name in (provider, provider.split(":", 1)[-1])
+                   if (found := _opencode_family_for_custom(name, url)) is not None), None)
+    if family is not None:
+        return opencode_model_api_mode(family, normalize_opencode_model_id(provider, model))
+    return _detect_api_mode_for_url(url) or ""
 
 
 def attended_fallback_chain(

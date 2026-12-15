@@ -862,3 +862,92 @@ def test_same_model_proxies_at_different_endpoints_are_switched():
 
     switch.assert_called_once()
     assert switch.call_args.args[4] == "https://default.invalid/v1"
+
+
+def test_switch_back_resolves_the_runtime_from_the_boundary_snapshot_only():
+    """The real default-route resolver reads the snapshot the boundary froze, not config.yaml again."""
+    from hermes_cli.runtime_provider import frozen_runtime_config
+    from gateway.run_config_loaders import resolve_default_runtime_agent_kwargs
+    config = {"model": {"default": "gpt-6.2-sol", "provider": "custom:openai-proxy"},
+              "providers": {"openai-proxy": {"base_url": "https://snapshot.invalid/v1", "api_key": "fake-key"}}}
+
+    def _no_second_read(*_a, **_k):
+        raise AssertionError("the boundary uses its own config snapshot")
+    with patch("gateway.run._load_gateway_config", side_effect=_no_second_read), \
+            patch("hermes_cli.config.load_config", side_effect=_no_second_read), \
+            frozen_runtime_config(config):
+        runtime = resolve_default_runtime_agent_kwargs()
+
+    assert runtime["base_url"].rstrip("/") == "https://snapshot.invalid/v1"
+
+
+def test_reused_agent_switched_back_in_place_is_switched_to_the_attended_route_again():
+    """A cached agent's turn-start desired key is not the route it serves after an in-place switch-back."""
+    config = _chain_config()
+    turn, _ = _chain_turn(_ATTENDED, config, ("claude-opus-5-5", {
+        "provider": "custom:claude-proxy", "api_mode": "anthropic_messages"}))
+    default = AttendedResolution("gpt-6.2-sol", "custom:openai-proxy", "xhigh", "default", False)
+    # Switched back in place to P; the next message's wiring records the newly desired A.
+    agent = _chain_agent(model="gpt-6.2-sol", provider="custom:openai-proxy", api_mode="chat_completions",
+                         _gateway_attended_applied_key=default.decision_key,
+                         _gateway_attended_decision_key=_ATTENDED.decision_key)
+
+    switch = _boundary(turn, agent, config)
+
+    switch.assert_called_once()
+    assert switch.call_args.args[1:3] == ("claude-opus-5-5", "custom:claude-proxy")
+    assert _routes(agent._fallback_chain) == _PREFIXED
+
+
+def test_failed_reconciliation_after_a_fallback_is_retried_on_the_next_boundary():
+    config = _chain_config()
+    turn, _ = _chain_turn(_ATTENDED, config, ("claude-opus-5-5", {
+        "provider": "custom:claude-proxy", "api_mode": "anthropic_messages"}))
+    default = AttendedResolution("gpt-6.2-sol", "custom:openai-proxy", "xhigh", "default", False)
+    agent = _chain_agent(model="muse-wonder-full-1.0", provider="custom:openai-proxy", api_mode="chat_completions",
+                         _fallback_activated=True, _gateway_attended_decision_key=default.decision_key)
+    _boundary(turn, agent, config)
+    agent.model, agent.provider, agent._fallback_activated = "gpt-6.2-sol", "custom:openai-proxy", False
+
+    with patch("gateway.run._load_gateway_config", return_value=config), \
+            patch("agent.agent_runtime_helpers.switch_model", side_effect=RuntimeError("transient")):
+        turn._apply_attended_before_api_call(agent, commit=True)
+    switch = _boundary(turn, agent, config)
+
+    switch.assert_called_once()
+    assert switch.call_args.args[1:3] == ("claude-opus-5-5", "custom:claude-proxy")
+    assert _routes(agent._fallback_chain) == _PREFIXED
+
+
+def test_named_accounts_on_one_proxy_are_switched_and_the_owner_is_kept():
+    """Same URL, model and mode, different named owners: the credential binding differs."""
+    config = _chain_config()
+    idle = AttendedResolution("gpt-6.2-sol", "custom:openai-proxy", "xhigh", "default", False, switched_back=True)
+    turn, runner = _chain_turn(idle, config, ("gpt-6.2-sol", {
+        "provider": "custom", "requested_provider": "custom:openai-proxy", "api_mode": "chat_completions",
+        "base_url": "https://proxy.invalid/v1", "api_key": "fake-default"}))
+    runner._log_attended_decision = lambda *_a, **_k: None
+    agent = _chain_agent(model="gpt-6.2-sol", provider="custom", requested_provider="custom:attended-account",
+                         api_mode="chat_completions", base_url="https://proxy.invalid/v1",
+                         _gateway_attended_decision_key=_ATTENDED.decision_key,
+                         _gateway_attended_decision=_ATTENDED, _gateway_attended_chain_decision=_ATTENDED)
+
+    with patch("gateway.attended_model.attended_request_context_too_large", return_value=False):
+        switch = _boundary(turn, agent, config)
+
+    switch.assert_called_once()
+    assert switch.call_args.args[3] == "fake-default"
+    assert agent.requested_provider == "custom:openai-proxy"
+
+
+@pytest.mark.parametrize("extra", [{"key_cmd": "printf fake"}, {"api_key": "fake-key", "extra_headers": {"X-P": "f"}}],
+                         ids=["command-key", "headers"])
+def test_inferred_responses_route_with_unreproducible_auth_is_left_out(extra):
+    """An OpenCode-family name derives ``codex_responses`` for a GPT model without declaring it."""
+    from gateway.attended_model import attended_fallback_chain
+    fallback = [{"model": "grok-4.7", "provider": "xai-oauth"}]
+    config = {"model": {"default": "gpt-5.5", "provider": "custom:opencode-go-bridge"},
+              "providers": {"opencode-go-bridge": {"base_url": "https://bridge.invalid/v1", **extra}},
+              "fallback_providers": fallback}
+
+    assert attended_fallback_chain(fallback, _ATTENDED, config) == fallback

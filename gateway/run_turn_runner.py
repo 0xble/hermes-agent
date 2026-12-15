@@ -682,7 +682,8 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         """Apply a changed desired route at the real request boundary, never on fallback retries."""
         runner = self._runner
         ctx = self._ctx
-        from gateway.run_turn_runner_attended import skip_attended_switch
+        from gateway.run_turn_runner_attended import (
+            keep_route_owner, resolve_boundary_runtime, route_owner as _route_owner, skip_attended_switch)
         if skip_attended_switch(self, agent, commit):
             return
         def _handoff(*, conversation=None, runner_state=None):
@@ -711,7 +712,10 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
             if decision is None:
                 return
             previous_decision = getattr(agent, "_gateway_attended_decision", None)
-            previous_key = getattr(agent, "_gateway_attended_decision_key", None)
+            # The route a boundary last committed on this agent, not the turn-start desired key: a
+            # reused agent can serve another route than the decision its turn started with.
+            previous_key = getattr(agent, "_gateway_attended_applied_key",
+                                   getattr(agent, "_gateway_attended_decision_key", None))
             # The pre-preflight callback resolves and applies active/explicit route changes so
             # request assembly and the first preflight gate see the destination model. The resolver
             # suppresses idle switch-back when ``allow_switch_back`` is false; only the post-preflight
@@ -730,39 +734,22 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                     mark_route(ctx.session_key, decision.reason == "attended")
 
             if getattr(agent, "_fallback_activated", False) or getattr(agent, "_provider_fallback_active", False):
-                # Desired, not applied: the live primary is still the old route. The first boundary
-                # back on the primary must reconcile it instead of trusting the equal key.
-                agent._gateway_attended_decision_deferred = desired_key != previous_key or bool(
-                    getattr(agent, "_gateway_attended_decision_deferred", False))
+                # Desired, not applied: the live primary is still the route last committed, which
+                # the first boundary back on the primary reconciles against.
+                agent._gateway_attended_applied_key = previous_key
                 agent._gateway_attended_decision_key = desired_key
                 return
-            deferred = bool(getattr(agent, "_gateway_attended_decision_deferred", False))
-            agent._gateway_attended_decision_deferred = False
-            if desired_key == previous_key and not deferred:
+            if desired_key == previous_key:
                 self._apply_attended_fallback_chain(agent, decision, boundary_config)
+                agent._gateway_attended_applied_key = desired_key
                 _persist_committed_route_marker()
                 return
 
-            if decision.switched_back:
-                snapshot = getattr(runner, "_snapshot_session_runtime_state", None)
-                if callable(snapshot):
-                    _override, _last_model, _ = snapshot(ctx.session_key)
-                    _override = (assignment or {}).get("override", _override)
-                    model, runtime, _notice, _cache_model = runner._load_session_agent_runtime(
-                        runner=runner, source=ctx.source, skey=ctx.session_key, user_config=boundary_config,
-                        config=getattr(runner, "config", None), override=_override,
-                        last_model=_last_model, attended_route=None,
-                    )
-                else:
-                    model, runtime = runner._resolve_session_agent_runtime(
-                        source=ctx.source, session_key=ctx.session_key, user_config=boundary_config,
-                        assignment=assignment,
-                    )
-            else:
-                model, runtime = runner._resolve_session_agent_runtime(
-                    source=ctx.source, session_key=ctx.session_key, user_config=boundary_config,
-                    assignment=assignment,
-                )
+            from contextlib import nullcontext
+            from hermes_cli.runtime_provider import frozen_runtime_config
+            # Fail-open ``{}`` is no snapshot: then the resolvers keep reading config.yaml.
+            with frozen_runtime_config(boundary_config) if boundary_config else nullcontext():
+                model, runtime = resolve_boundary_runtime(self, decision, boundary_config, assignment)
             from gateway.attended_model import attended_request_context_too_large
             if commit and decision.switched_back and attended_request_context_too_large(
                 agent, loop_state, model=model, runtime=runtime,
@@ -795,12 +782,13 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                     runner_state={"_last_attended_decision": decision},
                 )
             current_route = (
-                getattr(agent, "model", ""), getattr(agent, "provider", ""), getattr(agent, "api_mode", ""),
-                str(getattr(agent, "base_url", "") or "").rstrip("/"),
+                getattr(agent, "model", ""), _route_owner(getattr(agent, "provider", ""), getattr(agent, "requested_provider", "")),
+                getattr(agent, "api_mode", ""), str(getattr(agent, "base_url", "") or "").rstrip("/"),
             )
-            # The endpoint is part of the destination: two named proxies both resolve to provider
-            # ``custom`` and can serve the same model in the same mode.
-            destination_route = (model, runtime.get("provider", ""), runtime.get("api_mode", ""),
+            # The endpoint and the named owner are part of the destination: named proxies all resolve
+            # to provider ``custom``, and two of them can share a URL, model and mode with different keys.
+            destination_provider = _route_owner(runtime.get("provider", ""), runtime.get("requested_provider", ""))
+            destination_route = (model, destination_provider, runtime.get("api_mode", ""),
                                  str(runtime.get("base_url", "") or current_route[3]).rstrip("/"))
             unavailable_emitted = False
             if decision.reason == "attended" and destination_route == current_route:
@@ -816,6 +804,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                     agent, model, runtime.get("provider", agent.provider), runtime.get("api_key", ""),
                     runtime.get("base_url", ""), runtime.get("api_mode", ""), runtime.get("capabilities"),
                 )
+                keep_route_owner(agent, destination_provider)
                 if decision.switched_back and previous_decision is not None:
                     from hermes_cli.observability.request_usage_ledger import note_attended_switch
                     note_attended_switch(runner, ctx, agent, previous_decision, model)
@@ -832,7 +821,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                 )
             self._apply_attended_fallback_chain(agent, decision, boundary_config)
             _persist_committed_route_marker()
-            agent._gateway_attended_decision_key = desired_key
+            agent._gateway_attended_decision_key = agent._gateway_attended_applied_key = desired_key
             if ctx.session_key:
                 _handoff(conversation={"last_resolved_model": model})
             notices = parse_attended_config(ctx.user_config or {}).notices
