@@ -153,11 +153,12 @@ def _load_review_credentials_cfg() -> Optional[dict[str, Any]]:
     # Delegation normalizes the child-owned chain. Keep [] distinct from inheritance.
     if isinstance(review.get("fallback_chain"), list):
         cfg["fallback_providers"] = review["fallback_chain"]
+        cfg["_review_chain"] = True
     if review.get("reasoning_effort") not in (None, ""):
         cfg["reasoning_effort"] = review["reasoning_effort"]
     if not (cfg["provider"] or cfg["model"] or cfg["base_url"]):
         # No review primary: the delegation route stays, with only these policy keys applied over it.
-        policy = {k: cfg[k] for k in ("fallback_providers", "reasoning_effort") if k in cfg}
+        policy = {k: cfg[k] for k in ("fallback_providers", "reasoning_effort", "_review_chain") if k in cfg}
         return {**policy, "_policy_only": True} if policy else None
     return cfg
 

@@ -518,6 +518,50 @@ def test_moa_entries_are_dropped_from_a_review_chain(tmp_path, monkeypatch):
         assert [e["provider"] for e in child._fallback_chain] == [SPARE["provider"]]
 
 
+@pytest.mark.parametrize("task", ["review", "background_review"])
+@pytest.mark.parametrize("single", [False, True])
+def test_review_excludes_moa_alias_before_cooldown_adoption(tmp_path, monkeypatch, task, single):
+    alias = {"model": "council"}
+    cfg = dict(provider="custom:openai-proxy", model="gpt-6.3-astra",
+               fallback_chain=alias if single else [alias, SPARE])
+    _offline_home(tmp_path, monkeypatch, {"moa": _MOA, "auxiliary": {task: cfg},
+                  "model_aliases": {"council": {"provider": "moa", "model": "review"}}})
+    with closing(_parent()) as parent:
+        def build():
+            if task == "background_review":
+                return build_cache_parity_fork(parent, cfg, max_iterations=2)[0]
+            review = _load_review_credentials_cfg()
+            assert review is not None
+            route = route_for_config(review, parent)
+            return _build_child_agent(0, "review", None, [], route.creds["model"], 2, 1, parent,
+                                      **_route_overrides(route))
+
+        with closing(build()) as warm:
+            assert arm_cooldown(route_from_agent(warm), reason=FailoverReason.overloaded)
+        with closing(build()) as child:
+            assert child.model == (cfg["model"] if single else SPARE["model"])
+            assert [e["provider"] for e in child._fallback_chain] == ([] if single else [SPARE["provider"]])
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_slash_review_moa_primary_has_no_spare(tmp_path, monkeypatch, explicit):
+    from tools import delegate_tool_config
+
+    moa = dict(provider="moa", model="review")
+    cfg = {"fallback_chain": [SPARE], **(moa if explicit else {})}
+    _offline_home(tmp_path, monkeypatch, {"moa": _MOA, "auxiliary": {"review": cfg}})
+    with closing(_parent(**moa, base_url="moa://local", api_key="moa-virtual-provider")) as parent:
+        routes, err = _routes_for([{"goal": "review"}], delegate_tool_config._load_config(),
+                                  _load_review_credentials_cfg(), parent)
+        assert not err and not routes[0].error
+        route = routes[0]
+        with closing(_build_child_agent(0, "review", None, [], route.creds["model"], 2, 1, parent,
+                                        **_route_overrides(route))) as child:
+            assert child.provider == "moa"
+            assert not child._try_activate_fallback(FailoverReason.overloaded)
+            assert not child._fallback_chain
+
+
 def test_exhausted_moa_review_summary_sends_no_advisor_requests(tmp_path, monkeypatch):
     """The iteration-limit summary is gated before MoA preparation, which already fans out."""
     from types import SimpleNamespace

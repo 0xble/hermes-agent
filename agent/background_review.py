@@ -1090,20 +1090,6 @@ def _routed_reasoning_config(task_cfg: Optional[dict[str, Any]]) -> Optional[dic
     return parsed
 
 
-def _review_chain_without_moa(chain: list, primary_provider: str) -> list:
-    """A review fork's chain never involves MoA. Advisors bill during preparation, outside the
-    response that carries usage, so a MoA route can leave spend unbilled when the review fails over
-    and its input budget would admit a spare it should not. A MoA primary keeps no chain; MoA
-    entries are dropped from any other chain."""
-    if primary_provider.strip().lower() == "moa":
-        logger.warning("background_review fallback_chain ignored: a MoA review primary does not fail over")
-        return []
-    kept = [e for e in chain if not (isinstance(e, dict) and str(e.get("provider") or "").strip().lower() == "moa")]
-    if len(kept) != len(chain):
-        logger.warning("background_review fallback_chain: MoA entries are not review spares and were dropped")
-    return kept
-
-
 def _fork_init_kwargs(agent: Any, rt: dict[str, Any], routed: bool, max_iterations: int,
                       task_cfg: Optional[dict[str, Any]] = None, *, write_origin: str = "background_review") -> dict[str, Any]:
     """AIAgent constructor kwargs for the review fork. skip_memory=True: an external memory plugin
@@ -1121,11 +1107,10 @@ def _fork_init_kwargs(agent: Any, rt: dict[str, Any], routed: bool, max_iteratio
         "disabled_toolsets": getattr(agent, "disabled_toolsets", None), "skip_memory": True,
     }
     chain = _background_review_task_config(task_cfg).get("fallback_chain") if write_origin == "background_review" else None
-    if isinstance(chain, list) and chain:
-        chain = _review_chain_without_moa(chain, str(kwargs["provider"] or ""))
     if chain:
-        from hermes_cli.fallback_config import scoped_fallback_chain
-        kwargs["fallback_model"] = scoped_fallback_chain(None, chain, pinned=True, owner="background_review")
+        from hermes_cli.fallback_config import review_fallback_chain, scoped_fallback_chain
+        normalized = scoped_fallback_chain(None, chain, pinned=True, owner="background_review")
+        kwargs["fallback_model"] = review_fallback_chain(normalized, kwargs["provider"])
         kwargs["fallback_chain_owned"] = True
     if isinstance(rt.get("max_tokens"), int):
         kwargs["max_tokens"] = rt["max_tokens"]
