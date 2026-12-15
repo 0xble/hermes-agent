@@ -184,12 +184,19 @@ def _retirement_preflight(row):
 
 def _read_only_tail(rows):
     pending = {}
-    completed = False
-    for role, calls, name, call_id, observed, summary in rows:
-        if observed or summary:
+    completed = set()
+    for role, calls, name, call_id, observed, summary, disposition, active, compacted, slot, stamp in rows:
+        if observed or summary or disposition is not None:
             return False
-        if role == 'tool' and call_id and name and pending.pop(call_id, None) == name:
-            completed = True
+        if role == 'tool':
+            key = (slot, stamp, name, call_id)
+            # In-place pruning archives the prior body in the same display slot.
+            # Only skip an exact twin of a result already proven in this attempt.
+            if not active and compacted and slot is not None and key in completed:
+                continue
+            if not call_id or not name or pending.pop(call_id, None) != name:
+                return False
+            completed.add(key)
             continue
         if role != 'assistant' or not calls or pending:
             return False
@@ -209,7 +216,7 @@ def _read_only_tail(rows):
             return False
     # Projected runtimes can execute a whole turn before flushing any tools.
     # A user row alone therefore proves nothing about external effects.
-    return completed and not pending
+    return bool(completed) and not pending
 
 
 def _preflight_mark(conn, sid, request_id, text):
@@ -224,7 +231,8 @@ def _preflight_mark(conn, sid, request_id, text):
         if not isinstance(content, str) or not content.endswith(text):
             return None
         end = None if active else inputs[i + 1][0]
-        tail = conn.execute('SELECT role,tool_calls,tool_name,tool_call_id,observed,_compressed_summary '
+        tail = conn.execute('SELECT role,tool_calls,tool_name,tool_call_id,observed,_compressed_summary,'
+                            'effect_disposition,active,compacted,display_order,timestamp '
                             'FROM messages WHERE session_id=? AND id>? AND (? IS NULL OR id<?) ORDER BY id',
                             (sid, mark, end, end))
         if not _read_only_tail(tail):

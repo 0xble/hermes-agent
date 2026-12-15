@@ -127,3 +127,25 @@ async def test_no_replay_without_exact_read_only_tail(tmp_path, monkeypatch, too
         assert next(r for r in rows if r['admission_id'] == head)['outcome'] == 'interrupted'
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('result', ['none', 'unknown', 'pruned'])
+async def test_repeated_restart_requires_real_completed_reads(tmp_path, monkeypatch, result):
+    db, authority, head, follower = await _restart(tmp_path, monkeypatch, [], ['read_file'])
+    try:
+        claimed = claim_session_input(db, epoch=authority.epoch, session_id='s')
+        assert claimed and claimed['admission_id'] == head
+        _lost_relay_turn(db, claimed['request_id'], ['search_files'] if result == 'unknown' else [])
+        db.append_message('s', 'assistant', '', tool_calls=[{
+            'id': 'read', 'type': 'function', 'function': {'name': 'read_file', 'arguments': '{}'}}])
+        db.append_message('s', 'tool', 'result', tool_name='read_file', tool_call_id='read',
+                          effect_disposition=None if result == 'pruned' else result)
+        if result == 'pruned':
+            original = {'role': 'tool', 'content': 'result', 'tool_name': 'read_file', 'tool_call_id': 'read'}
+            assert db.rewrite_pruned_rows('s', [(original, {**original, 'content': 'stub'})]) == 1
+        third = await initialize_session_authority(authority.runner, profile_id='p', instance_id='owner-3')
+        next_row = claim_session_input(db, epoch=third.epoch, session_id='s')
+        assert next_row and next_row['admission_id'] == (head if result == 'pruned' else follower)
+    finally:
+        db.close()

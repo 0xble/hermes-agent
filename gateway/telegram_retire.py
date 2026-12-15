@@ -95,7 +95,7 @@ async def _retry_preparation_refusal(runner, source, state, exc, delay):
     """Only the current waiting generation can spend a preparation retry."""
     def transition(current):
         if (not current or current["generation"] != state["generation"] or current["phase"] != "waiting"
-                or current["session_id"] != state["session_id"]
+                or _missing_merge_receipt(current) or current["session_id"] != state["session_id"]
                 or current.get("preparation_retry_at", 0) > time.time()):
             return None
         attempts = int(current.get("transient_retries") or 0)
@@ -198,10 +198,14 @@ async def _update_state(runner, source, update, *, effect=None):
     return await db._execute_write(write)
 
 
+def _accepts_preparation(state, generation):
+    return (state and state["generation"] == generation and state["phase"] in {"pending", "waiting"}
+            and not _missing_merge_receipt(state))
+
+
 async def save(runner, source, state, *, force=False, expected_generation="", retry_of=""):
     def transition(current):
-        if expected_generation and (not current or current["generation"] != expected_generation
-                                    or current["phase"] not in {"pending", "waiting"}):
+        if expected_generation and not _accepts_preparation(current, expected_generation):
             raise TopicRequestError("Retirement preparation was superseded. No topic was changed.")
         if not force and current and current["generation"] != state["generation"]:
             raise RetirementSuperseded
@@ -210,7 +214,9 @@ async def save(runner, source, state, *, force=False, expected_generation="", re
             raise RetirementSuperseded
         # Activity may have read the failed row just before the absence probe committed.
         if current and current["generation"] == state["generation"] and _missing_merge_receipt(current):
-            return {**state, "disposition": current["disposition"]}
+            if state.get("user_active_at"):
+                current["user_active_at"] = state["user_active_at"]
+            return current
         return state
 
     await _update_state(runner, source, transition)
@@ -269,7 +275,7 @@ async def request(runner, source, *, target=None, now=False, cancel=False, owner
         if existing and existing["phase"] != "done":
             existing["phase"] = "cancelled"
             existing["generation"] = uuid.uuid4().hex
-            await save(runner, source, existing, force=True)
+            await save(runner, source, existing, force=True, expected_generation=generation)
         return {"action": "cancel_retire", "status": "cancelled", "thread_id": str(source.thread_id)}
     if existing and existing["phase"] in {"deleting", "delete_unresolved", "done"}:
         return {"action": "retire", "status": existing["phase"], "thread_id": str(source.thread_id)}
@@ -326,8 +332,7 @@ async def intercept(runner, event):
     """Called before both adapter queuing and runner dispatch. None means continue."""
     state = await load(runner, event.source)
     preparation = (getattr(event, "metadata", None) or {}).get("retirement_generation")
-    if event.internal and preparation and (not state or state["generation"] != preparation
-                                           or state["phase"] not in {"pending", "waiting"}):
+    if event.internal and preparation and not _accepts_preparation(state, preparation):
         return ""
     if state and state["phase"] == "failed" and not event.internal and not state.get("user_active_at"):
         # Working in the topic again after a failure means it stays: no automatic retry.
@@ -717,7 +722,7 @@ async def advance(runner, source):
 
 async def _record_failure(runner, source, generation, exc):
     def transition(current):
-        if not current or current["generation"] != generation or current["phase"] not in {
+        if not current or current["generation"] != generation or _missing_merge_receipt(current) or current["phase"] not in {
                 "pending", "waiting", "deleting"}:
             return None  # A decision or another executor already settled this attempt.
         current.update(phase="delete_unresolved" if current["phase"] == "deleting" else "failed",

@@ -594,3 +594,26 @@ async def test_missing_merge_holds_across_activity_and_probe_failures(runtime, p
     assert state["disposition"] == marker and state["phase"] == phase
     probe.assert_not_awaited()
     r.adapter.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("callback", ["admit", "refuse", "decide", "cancel"])
+async def test_missing_merge_fences_queued_preparation(runtime, callback):
+    r = runtime
+    r.state.update(target="Successor", phase="waiting", preparation={"items": []})
+    await retire.save(r.runner, r.source, r.state)
+    event = SimpleNamespace(source=r.source, internal=True, metadata={
+        "gateway_session_id": r.entry.session_id, "retirement_generation": "gen"})
+    await retire.resume_all(r.runner)
+    held = await retire.load(r.runner, r.source)
+    assert held["disposition"]["status"] == "merge_receipt_missing"
+    if callback == "admit":
+        assert await retire.intercept(r.runner, event) == ""
+    elif callback == "refuse":
+        await retire.record_preparation_refusal(r.runner, event, "busy")
+    else:
+        with pytest.raises(retire.TopicRequestError, match="superseded"):
+            await retire.request(r.runner, r.source, generation="gen", reason="changed", cancel=callback == "cancel")
+    assert await retire.load(r.runner, r.source) == held
+    await retire.request(r.runner, r.source, cancel=True)
+    assert (await retire.load(r.runner, r.source))["phase"] == "cancelled"
