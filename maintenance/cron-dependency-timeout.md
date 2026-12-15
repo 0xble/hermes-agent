@@ -31,7 +31,11 @@ A recurring job whose agent reported such a 503 status from its configured loopb
 in a turn whose tool tally shows no dispatched tool, is re-run on the bounded model-unreachable ladder (5, 15, 30
 minutes) in `cron/unreachable_retry.py`, and its failure notice waits for the ladder. The route's
 status decides: a structured status code wins, else the outermost explicit status field, so a
-wrapped upstream 503 under another status or a 503 inside an ID alerts. The turn may already have
+wrapped upstream 503 under another status or a 503 inside an ID alerts. A bare leading code
+counts only with a separator or its own standard reason phrase (`502 Bad Gateway: ...`). An
+agent-reported failure with an explicit status takes this gate even when its text carries DNS or
+network wording, and only an agent-reported failure with no status falls back to the transport
+class. The turn may already have
 made model calls, so a re-run can spend model tokens again but cannot repeat a tool. A 503 that
 wraps an upstream credit or billing wall, a turn that ran any tool, a turn on a runtime whose
 tools bypass the tally (the codex app-server, including a codex turn that failed over), and jobs the ladder already
@@ -55,4 +59,6 @@ Contract tests: `tests/cron/test_dependency_timeout.py`,
   `tests/cron/test_unreachable_retry.py::test_a_503_not_reported_by_the_agent_route_is_not_rerun`,
   `tests/cron/test_unreachable_retry.py::test_retry_requires_loopback_and_explicit_503`,
   `tests/cron/test_unreachable_retry.py::test_structured_status_outranks_status_text`,
-  `tests/cron/test_unreachable_retry.py::test_runtime_without_tool_tally_is_not_rerun`.
+  `tests/cron/test_unreachable_retry.py::test_runtime_without_tool_tally_is_not_rerun`,
+  `tests/cron/test_unreachable_retry.py::test_agent_reported_http_status_with_network_text_takes_the_503_gate`,
+  `tests/cron/test_unreachable_retry.py::test_agent_reported_network_failure_without_status_keeps_transport_retry`.

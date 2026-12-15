@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import re
 from datetime import datetime
+from http import HTTPStatus
 from typing import Any, Dict, Optional
 
 from cron import extra_fire
@@ -87,16 +88,24 @@ def is_model_unreachable_failure(exc: BaseException, agent: Any = None) -> bool:
     return _is_transient_provider_resolve_error(exc)
 
 
+# Each code with its own standard reason phrase (``502 bad gateway``, ``503 service
+# unavailable``), so a bare leading ``502 Bad Gateway: ...`` is read as the outer status while
+# a count such as ``503 accepted requests`` is not.
+_CODE_WITH_REASON = "|".join(
+    rf"{status.value}(?=\s+{re.escape(status.phrase.lower())}\b)" for status in HTTPStatus)
+
 # An explicit status field (matched on lowercased text): ``HTTP n``, an ``HTTP/1.1 n`` status
 # line, ``Error code: n``, ``status: n`` / ``status=n`` / ``status_code=n``, or a bare leading
-# code followed by a status separator (``503: ...``, ``503 - ...``, ``503 service unavailable``).
-# A separator is required after ``status`` and after a bare leading code, so an ID such as
-# ``status503-abc`` or ``503-abc``, or a count such as ``503 requests rejected``, is not a status.
+# code followed by a status separator (``503: ...``, ``503 - ...``) or its standard reason phrase
+# (``502 bad gateway``). A separator is required after ``status`` and after a bare leading code,
+# so an ID such as ``status503-abc`` or ``503-abc``, or a count such as ``503 requests rejected``,
+# is not a status.
 _STATUS_FIELD = re.compile(
     r"\bhttp(?:/\d(?:\.\d)?)?\s+(\d{3})\b"
     r"|\berror code:\s*(\d{3})\b"
     r"|\bstatus(?:[ _]code)?(?:\s*[:=]\s*|\s+)(\d{3})\b"
-    r"|^\s*(\d{3})(?=\s*:|\s+-\s|\s+service unavailable\b)")
+    r"|^\s*(\d{3})(?=\s*:|\s+-\s)"
+    rf"|^\s*({_CODE_WITH_REASON})")
 
 
 def _route_status(exc: BaseException, text: str) -> Optional[int]:
@@ -170,6 +179,25 @@ def is_session_storage_busy_failure(result: Any) -> bool:
             and not result.get("tool_calls_attempted"))
 
 
+def _model_route_retryable(job: dict[str, Any], exc: BaseException, agent: Any, result: Any) -> bool:
+    """The model-unreachable class. A failure the agent reported from its own route passes the
+    restrictive gate first: an untallied runtime, a dispatched tool or a billing wall never
+    re-runs, and an explicit HTTP status decides by status alone, so network text inside it
+    (``HTTP 503: ... (last upstream error: Name or service not known)``) cannot reach the
+    transport branch. Only an agent-reported failure with no status falls back to it."""
+    if getattr(exc, "agent_reported", False) is not True:
+        return is_model_unreachable_failure(exc, agent)
+    if not _tool_tally_trustworthy(agent, job):
+        return False
+    if isinstance(result, dict) and (
+            result.get("tool_calls_attempted") or result.get("failure_reason") == "billing"):
+        return False
+    if _route_status(exc, str(exc).lower()) is not None:
+        base_url = getattr(agent, "base_url", None) or job.get("base_url")
+        return is_model_route_unavailable_failure(exc, result, base_url)
+    return is_model_unreachable_failure(exc, agent)
+
+
 def flag_transient_retry_failure(
     job: dict[str, Any], exc: BaseException, agent: Any = None, result: Any = None,
 ) -> Optional[str]:
@@ -188,10 +216,7 @@ def flag_transient_retry_failure(
     if (job.get("script") or job.get("monitor_script") or job.get("monitor_url")
             or job.get("manual_run_prompt") or extra_fire.is_extra(job)):
         return None
-    base_url = getattr(agent, "base_url", None) or job.get("base_url")
-    if (is_model_unreachable_failure(exc, agent)
-            or (_tool_tally_trustworthy(agent, job)
-                and is_model_route_unavailable_failure(exc, result, base_url))):
+    if _model_route_retryable(job, exc, agent, result):
         job["_model_unreachable"] = True
         return MODEL_UNREACHABLE_CAUSE
     if is_session_storage_busy_failure(result):

@@ -246,6 +246,10 @@ def test_agent_reported_model_route_503_is_rerun_only_before_any_tool(message, r
     # A leading ID or count is not a bare status code.
     ("http://localhost:8317", None, "503-abc: servers overloaded", False),
     ("http://localhost:8317", None, "503 requests rejected: servers overloaded", False),
+    # A bare leading code with its own reason phrase is the outer status.
+    ("http://localhost:8317", None, "502 Bad Gateway: upstream returned HTTP 503: servers overloaded", False),
+    ("http://localhost:8317", None, "503 Service Unavailable: servers overloaded", True),
+    ("http://localhost:8317", None, "503 Bad Gateway: servers overloaded", False),
 ])
 def test_retry_requires_loopback_and_explicit_503(agent_url, job_url, message, expected):
     from types import SimpleNamespace
@@ -295,4 +299,37 @@ def test_structured_status_outranks_status_text(status_code, expected):
     exc.status_code = status_code
     agent = SimpleNamespace(base_url="http://127.0.0.1:8317/v1", session_api_calls=1)
     cause = ur.flag_transient_retry_failure({}, exc, agent, {"failed": True})
+    assert (cause == ur.MODEL_UNREACHABLE_CAUSE) is expected
+
+
+_DNS_503 = "HTTP 503: auth_unavailable (last upstream error: Name or service not known)"
+
+
+@pytest.mark.parametrize("agent_url,api_mode,result,expected", [
+    # Network text inside an explicit HTTP status cannot bypass the 503 gate.
+    ("https://provider.example/v1", "chat_completions", {}, False),
+    ("http://127.0.0.1:8317/v1", "chat_completions", {"failure_reason": "billing"}, False),
+    ("http://127.0.0.1:8317/v1", "codex_app_server", {}, False),
+    ("http://127.0.0.1:8317/v1", "chat_completions", {"tool_calls_attempted": 1}, False),
+    ("http://127.0.0.1:8317/v1", "chat_completions", {}, True),
+])
+def test_agent_reported_http_status_with_network_text_takes_the_503_gate(
+        agent_url, api_mode, result, expected):
+    from types import SimpleNamespace
+    from cron.dependency_timeout import agent_reported_failure
+
+    agent = SimpleNamespace(base_url=agent_url, session_api_calls=0, api_mode=api_mode)
+    cause = ur.flag_transient_retry_failure(
+        {}, agent_reported_failure(_DNS_503), agent, {"failed": True, **result})
+    assert (cause == ur.MODEL_UNREACHABLE_CAUSE) is expected
+
+
+@pytest.mark.parametrize("api_mode,expected", [("chat_completions", True), ("codex_app_server", False)])
+def test_agent_reported_network_failure_without_status_keeps_transport_retry(api_mode, expected):
+    from types import SimpleNamespace
+    from cron.dependency_timeout import agent_reported_failure
+
+    agent = SimpleNamespace(base_url="https://provider.example/v1", session_api_calls=0, api_mode=api_mode)
+    cause = ur.flag_transient_retry_failure(
+        {}, agent_reported_failure("Connection error: Name or service not known"), agent, {"failed": True})
     assert (cause == ur.MODEL_UNREACHABLE_CAUSE) is expected
