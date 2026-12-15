@@ -223,7 +223,7 @@ class TestNoteInSummary:
             mode="vision", width=8, height=8, png_b64=_PNG_B64,
             elements=[], app="screen",
             window_title="Full screen (composited)",
-            png_bytes_len=len(base64.b64decode(_PNG_B64)),
+            png_bytes_len=len(base64.b64decode(_PNG_B64)), labels_verified=True,
             note="full-screen capture has no interactable elements; "
                  "call capture(app='desktop') for the desktop shell",
         )

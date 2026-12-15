@@ -145,3 +145,17 @@ def test_uppercase_source_identifiers(flag, text):
 @pytest.mark.parametrize('flag', ['file_read', 'code_file'])
 def test_lowercase_digit_seed_in_source(flag):
     assert 'efgh' not in redact.redact_sensitive_text('secret=abcdefgh234567ab', **{flag: True})
+
+
+@pytest.mark.parametrize('scrub', [redact.redact_sensitive_text, redact.redact_derived_text])
+@pytest.mark.parametrize('text', ['TOTP: ABCDEFGH234567AB[1]', 'Setup key: ABCDEFGH234567AB(see note)',
+                                  'secret=ABCDEFGH234567AB.', 'authenticator ABCDEFGH234567AB.Next'])
+def test_prose_punctuation_ends_seed(monkeypatch, scrub, text):
+    monkeypatch.setattr(redact, '_redact_enabled', lambda: False)
+    for result in (scrub(text), json.loads(scrub(json.dumps({'text': text})))['text']):
+        assert 'EFGH' not in result, result
+
+
+def test_prose_punctuation_frame_cue():
+    from agent.redact_enrollment import enrollment_frame
+    assert enrollment_frame('TOTP: ABCDEFGH234567AB[1]')

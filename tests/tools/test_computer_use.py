@@ -222,7 +222,7 @@ class TestCaptureResponse:
                     mode=mode, width=1024, height=768,
                     png_b64=fake_png, elements=[],
                     app="Safari", window_title="example.com",
-                    png_bytes_len=100,
+                    png_bytes_len=100, labels_verified=True,
                 )
             # unused
             def click(self, **kw): ...
@@ -1744,7 +1744,7 @@ class TestImageMimeTypePropagation:
             width=100, height=100,
             png_b64="anything-not-a-real-jpeg-prefix-but-mime-says-jpeg",
             image_mime_type="image/jpeg",
-            png_bytes_len=10,
+            png_bytes_len=10, labels_verified=True,
         )
         with patch("tools.computer_use.tool._should_route_through_aux_vision",
                    return_value=False):
@@ -2374,7 +2374,7 @@ class TestCaptureScreenshotPersistence:
             height=8,
             png_b64=self._PNG_B64,
             image_mime_type="image/png",
-            png_bytes_len=len(base64.b64decode(self._PNG_B64)),
+            png_bytes_len=len(base64.b64decode(self._PNG_B64)), labels_verified=True,
         )
 
     def test_multimodal_capture_exposes_shareable_screenshot(

@@ -22,7 +22,7 @@ from tools.computer_use.cua_backend_parse import (
     _positive_int, _split_tree_text, _windows_from_tool_result, _z_index_uninformative,
 )
 
-from tools.computer_use.vault_guard import check_inventory
+from tools.computer_use.vault_guard import WINDOW_ROLES as _WINDOW_ROLES, check_inventory, check_rows
 
 logger = logging.getLogger("tools.computer_use.cua_backend")
 
@@ -91,6 +91,14 @@ def _select_capture_target(windows: list[dict[str, Any]], *, app_requested: bool
                 return hit[0]
     return pool[0] if pool else windows[0]
 
+def _visible_rows(out: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every reported window row, targetable or not, frontmost first. X11 popups with a null PID are kept here: the
+    owner guard and enrollment classification must see what is on screen, not only what can be targeted."""
+    rows = [{"app_name": str(w.get("app_name") or w.get("app") or w.get("owner") or ""), "title": str(w.get("title") or ""),
+             "z_index": z if isinstance((z := w.get("z_index")), (int, float)) and not isinstance(z, bool) else 0}
+            for w in _windows_from_tool_result(out) if isinstance(w, dict) and w.get("is_on_screen") is not False]
+    return sorted(rows, key=lambda w: w["z_index"], reverse=True)
+
 def _sorted_windows(out: dict[str, Any]) -> list[dict[str, Any]]:
     """Normalised list_windows rows, ``z_index`` DESCENDING (frontmost first = default capture/focus target)."""
     return sorted(_ingest_windows(_windows_from_tool_result(out)), key=lambda w: w["z_index"], reverse=True)
@@ -118,9 +126,6 @@ def _png_metrics(png_b64: str, width: int, height: int) -> tuple[int, int, int]:
 
 def _is_desktop_window(w: dict[str, Any], names: tuple[str, ...] = _DESKTOP_WINDOW_NAMES) -> bool:
     return any(name in f"{w.get('app_name', '')} {w.get('title', '')}".lower() for name in names)
-
-
-_WINDOW_ROLES = {"axwindow", "window", "frame", "axapplication", "application"}
 
 
 def _labels(out: dict[str, Any]) -> list[str]:
@@ -201,11 +206,15 @@ class _CaptureMixin:
         return cli_out if cli_out is not None and not empty(cli_out) else out
 
     def list_windows(self) -> list[dict[str, Any]]:
-        """Visible windows frontmost-first, re-fetching over the CLI transport when MCP returns nothing."""
-        return _sorted_windows(self._fetch_or_refetch(
+        """Visible windows frontmost-first, re-fetching over the CLI transport when MCP returns nothing. Every read
+        checks the raw rows, untargetable ones included, so no caller sees an inventory with 1Password in front."""
+        out = self._fetch_or_refetch(
             "list_windows", {"on_screen_only": True, "session": self._session_id}, 20.0, "list_windows",
             lambda out: not _sorted_windows(out),
-            "cua-driver list_windows returned no windows over MCP; re-fetching via CLI transport"))
+            "cua-driver list_windows returned no windows over MCP; re-fetching via CLI transport")
+        self._visible = _visible_rows(out)
+        check_rows(self._visible)
+        return _sorted_windows(out)
 
     def _match_windows_for_app(self, windows: list[dict[str, Any]], app: str) -> list[dict[str, Any]]:
         """Resolve ``app=``: exact window names, then exact list_apps aliases (Linux ``list_windows`` can
@@ -399,7 +408,15 @@ class _CaptureMixin:
         return CaptureResult(mode=mode, width=width, height=height, png_b64=png_b64, elements=elements, app=app_name,
                              window_title=window_title, png_bytes_len=png_bytes_len, image_mime_type=image_mime_type,
                              ax_max_elements=0 if mode == "vision" else self._gws_args().get("max_elements", 0),
-                             note=note)
+                             note=note, labels_verified=bool(png_b64 and labels))
+
+    def _visible_after(self, rows: list[dict[str, Any]]) -> list[str]:
+        """Check a full-screen inventory read and return every visible title. The raw rows that read recorded are
+        preferred, so untargetable windows count too; the targetable rows stand in when no raw rows were recorded."""
+        visible, self._visible = getattr(self, "_visible", None), None
+        check_inventory(rows, full=True)
+        check_rows(visible or rows, full=True)
+        return [str(w.get("title") or "") for w in (visible or rows)]
 
     def _capture_full_screen(self, mode: str) -> CaptureResult:
         """Composited PrtScn-style grab via `get_desktop_state` (the shell window would only show wallpaper + icons).
@@ -408,8 +425,9 @@ class _CaptureMixin:
 
         """
         self._clear_active_target()
-        # Every visible window is in the composite, so every owner is checked before any capture call.
-        check_inventory(self.list_windows(), full=True)
+        # Every visible window is in the composite, so every owner is checked before any capture call, and every
+        # title seen before and after the grab is classified with the frame.
+        before = self._visible_after(self.list_windows())
         previous_scope: Optional[str] = None
         try:
             sc = self._session.call_tool("get_config", {"session": self._session_id}, timeout=10.0).get("structuredContent")
@@ -430,9 +448,7 @@ class _CaptureMixin:
                     logger.debug("cua-driver restore capture_scope failed: %s", e)
         # The composite shows every visible window, so a fresh inventory is checked again and its titles classified
         # with the result's text. Like a window frame, pixels leave only with real content labels.
-        rows = self.list_windows()
-        check_inventory(rows, full=True)
-        titles = "\n".join(str(w.get("title") or "") for w in rows)
+        titles = "\n".join([*before, *self._visible_after(self.list_windows())])
         from agent.redact_enrollment import enrollment_frame
         labels = _labels(out)
         if enrollment_frame("\n".join([_cue_text(out), titles, *labels])):
@@ -447,7 +463,7 @@ class _CaptureMixin:
                                                     int(sc.get("screenshot_height") or sc.get("screen_height") or 0))
         return CaptureResult(mode="vision", width=width, height=height, png_b64=png_b64, app="screen",
                              window_title="Full screen (composited)", png_bytes_len=png_bytes_len,
-                             image_mime_type=image_mime_type, note=_FULL_SCREEN_NOTE)
+                             image_mime_type=image_mime_type, note=_FULL_SCREEN_NOTE, labels_verified=True)
 
     def list_apps(self) -> list[dict[str, Any]]:
         out = self._session.call_tool("list_apps", {"session": self._session_id})

@@ -43,7 +43,7 @@ def _png_b64(seed: int) -> str:
 def _cap(seed: int = 1, app: str = "kate", title: str = "notes") -> CaptureResult:
     return CaptureResult(
         mode="som", width=64, height=64, png_b64=_png_b64(seed),
-        elements=[], app=app, window_title=title,
+        elements=[], app=app, window_title=title, labels_verified=True,
     )
 
 

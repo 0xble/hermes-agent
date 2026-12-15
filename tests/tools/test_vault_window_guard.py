@@ -424,3 +424,111 @@ def test_exact_target_owner_from_latest_inventory(monkeypatch, rows):
     except VaultWindowError:
         return
     assert cap.png_b64 is None
+
+
+# Round 7: the shared capture boundary, changing full-screen inventories, untargetable rows and listing.
+
+class _PixelBackend(NoopBackend):
+    def __init__(self, cap):
+        super().__init__()
+        self._cap = cap
+
+    def capture(self, **kw):
+        return self._cap
+
+
+def _run_capture(monkeypatch, cap):
+    from tools.bot_desktop import runtime
+    backend = _PixelBackend(cap)
+    leaked = []
+    monkeypatch.setattr(runtime, 'ensure_started_for_tool', lambda: None)
+    monkeypatch.setattr(tool, '_request_approval', lambda *_: None)
+    monkeypatch.setattr(tool, '_backend_for_call', lambda *_: nullcontext(backend))
+    monkeypatch.setattr(tool, '_should_route_through_aux_vision', lambda: False)
+    monkeypatch.setattr(tool, '_persist_capture_image', lambda c: leaked.append(c) or None)
+    return tool.handle_computer_use({'action': 'capture', 'mode': 'vision'}), leaked
+
+
+def test_shared_boundary_withholds_unverified_pixels(monkeypatch):
+    from tools.computer_use.backend import CaptureResult
+    out, leaked = _run_capture(monkeypatch, CaptureResult(mode='vision', width=8, height=8, png_b64='AAAA',
+                                                          elements=[], app='Plugin', window_title='Notes'))
+    assert not isinstance(out, dict) and 'withheld' in out and not leaked
+
+
+def test_shared_boundary_refuses_resolved_vault_owner(monkeypatch):
+    from tools.computer_use.backend import CaptureResult
+    out, leaked = _run_capture(monkeypatch, CaptureResult(mode='vision', width=8, height=8, png_b64='AAAA',
+                                                          app='1Password', window_title='Vault', labels_verified=True))
+    assert json.loads(out)['code'] == 'vault_window' and not leaked
+
+
+def test_followup_boundary_refuses_resolved_vault_owner():
+    from tools.computer_use.backend import ActionResult, CaptureResult
+    from tools.computer_use.tool import _maybe_follow_capture
+
+    class Backend:
+        _last_app = 'Editor'
+        _last_target = {'pid': 1, 'window_id': 2}
+        def list_windows(self):
+            return [{'app_name': 'Editor', 'pid': 1, 'window_id': 2}]
+        def capture(self, **kw):
+            return CaptureResult(mode='vision', width=8, height=8, png_b64='AAAA', app='1Password',
+                                 labels_verified=True)
+
+    out = json.loads(_maybe_follow_capture(Backend(), ActionResult(ok=True, action='click'), True))
+    assert out['capture_after']['code'] == 'vault_window'
+
+
+def test_full_screen_keeps_pre_capture_titles(monkeypatch):
+    backend = _full_screen_backend(monkeypatch, ['Docs'], {
+        'images': ['AAAA'], 'structuredContent': {'elements': [{'role': 'AXButton', 'label': 'Save'}]}})
+    _sequence(monkeypatch, backend, [
+        [{**_EDITOR, 'title': '2FA setup \u2014 Scan QR code'}], [_EDITOR]])
+    cap = backend.capture(mode='vision', app='screen')
+    assert cap.png_b64 is None and 'enrollment' in cap.window_title
+
+
+def _raw_backend(monkeypatch, raw):
+    from tools.computer_use.cua_backend import CuaDriverBackend
+    backend = object.__new__(CuaDriverBackend)
+    backend._clear_active_target()
+    monkeypatch.setattr(backend, '_session_id', 's', raising=False)
+    monkeypatch.setattr(backend, '_fetch_or_refetch', lambda *a, **k: {'structuredContent': {'windows': raw}})
+    return backend
+
+
+def test_null_pid_vault_row_is_seen(monkeypatch):
+    from tools.computer_use.vault_guard import VaultWindowError
+    backend = _raw_backend(monkeypatch, [
+        {'app_name': '1Password', 'pid': None, 'window_id': 5, 'z_index': 3, 'title': 'Vault'},
+        {'app_name': 'Editor', 'pid': 1, 'window_id': 2, 'z_index': 1, 'title': 'Notes'}])
+    with pytest.raises(VaultWindowError):
+        backend.list_windows()
+
+
+def test_null_pid_background_row_is_tolerated(monkeypatch):
+    backend = _raw_backend(monkeypatch, [
+        {'app_name': 'Editor', 'pid': 1, 'window_id': 2, 'z_index': 3, 'title': 'Notes'},
+        {'app_name': '', 'pid': None, 'window_id': 5, 'z_index': 1, 'title': 'panel'}])
+    assert [w['app_name'] for w in backend.list_windows()] == ['Editor']
+
+
+def test_full_screen_sees_null_pid_vault_row(monkeypatch):
+    from tools.computer_use.vault_guard import VaultWindowError
+    backend = _raw_backend(monkeypatch, [
+        {'app_name': 'Editor', 'pid': 1, 'window_id': 2, 'z_index': 3, 'title': 'Notes'},
+        {'app_name': '1Password', 'pid': None, 'window_id': 5, 'z_index': 1, 'title': 'Vault'}])
+    monkeypatch.setattr(backend, '_call_capture_tool', lambda *_: pytest.fail('captured pixels'))
+    with pytest.raises(VaultWindowError):
+        backend.capture(mode='vision', app='screen')
+
+
+def test_list_windows_checks_returned_inventory(monkeypatch):
+    from tools.bot_desktop import runtime
+    backend = NoopBackend()
+    _sequence(monkeypatch, backend, [[_EDITOR], [_VAULT, _EDITOR]])
+    monkeypatch.setattr(runtime, 'ensure_started_for_tool', lambda: None)
+    monkeypatch.setattr(tool, '_backend_for_call', lambda *_: nullcontext(backend))
+    out = json.loads(tool.handle_computer_use({'action': 'list_windows'}))
+    assert out['code'] == 'vault_window' and 'windows' not in out

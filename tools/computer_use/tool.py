@@ -8,13 +8,14 @@ from __future__ import annotations
 import atexit
 import base64
 import contextlib
+import dataclasses
 import hashlib
 import json
 import logging
 import os
 import re
 
-from tools.computer_use.vault_guard import REFUSAL, VaultWindowError, guard_desktop, vault_app
+from tools.computer_use.vault_guard import REFUSAL, WINDOW_ROLES, VaultWindowError, check_rows, guard_desktop, vault_app
 import sys
 import threading
 import uuid
@@ -460,7 +461,10 @@ def _do_capture(backend, action, args, fence=lambda: None, session_id=None, **_)
     return _capture_response(cap, session_id=session_id)
 
 def _do_listing(backend, action, args, key, **_):
-    return json.dumps({key: (items := getattr(backend, action)()), "count": len(items)})
+    items = getattr(backend, action)()
+    if key == "windows":  # the inventory returned, not the one guard_desktop read earlier, is what gets serialized
+        check_rows(items)
+    return json.dumps({key: items, "count": len(items)})
 
 def _summarize_click(action: str, args: dict[str, Any], fg: str) -> str:
     where = (f" element #{args['element']}" if args.get("element") is not None
@@ -716,6 +720,15 @@ def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEME
                         *(e.label or "" for e in cap.elements)])
     if enrollment_frame(labels):
         return json.dumps({"error": "Authenticator enrollment hidden. Hand setup to the user."})
+    # Every backend crosses this boundary: the resolved owner is checked, and pixels leave only with evidence that
+    # the window's content labels were read, carried by the backend or present in the elements.
+    if vault_app(cap.app):
+        raise VaultWindowError(REFUSAL)
+    if cap.png_b64 and not cap.labels_verified and not any(
+            (e.label or "").strip() and (e.role or "").strip().lower() not in WINDOW_ROLES for e in cap.elements):
+        cap = dataclasses.replace(cap, png_b64=None, image_mime_type=None, png_bytes_len=0,
+                                  note="<screenshot withheld: the window exposed no accessibility labels, so it could "
+                                       "not be checked for authenticator enrollment; the pixels stay hidden>")
     v = _capture_view(cap, max_elements)
     lines = _capture_summary_lines(v)
     summary, extra = "\n".join(lines), None  # multimodal/aux paths use this; text paths append notes and rebuild
@@ -758,6 +771,10 @@ def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEME
                      "elements_file — read_file/search_files it, or pass app= to narrow scope)")
     return _text_capture_payload(v, "\n".join(lines), extra)
 
+def _vault_follow_up(res: ActionResult) -> str:
+    # The action already completed; only its follow-up frame is refused. Do not repeat the action.
+    return json.dumps({**_action_payload(res), "capture_after": {"ok": False, "code": "vault_window", "error": REFUSAL}})
+
 def _maybe_follow_capture(backend: ComputerUseBackend, res: ActionResult, do_capture: bool,
                           fence: Callable[[], None] = lambda: None, session_id: Optional[str] = None) -> Any:
     # No follow-up capture after a failed action: a normal-looking screenshot would suggest success.
@@ -771,14 +788,15 @@ def _maybe_follow_capture(backend: ComputerUseBackend, res: ActionResult, do_cap
         cap = backend.capture(mode=_capture_after_mode(), **(exact if None not in exact.values()
                                                             else {"app": getattr(backend, "_last_app", None)}))
     except VaultWindowError:
-        # The action already completed; only its follow-up frame is refused. Do not repeat the action.
-        return json.dumps({**_action_payload(res), "capture_after": {"ok": False, "code": "vault_window",
-                                                                      "error": REFUSAL}})
+        return _vault_follow_up(res)
     except Exception as e:
         logger.warning("follow-up capture failed: %s", e)
         return _text_response(res)
     fence()  # a frame taken after a takeover never reaches the dedup cache nor the model
-    resp, payload = _capture_response(cap, session_id=session_id), _action_payload(res)
+    try:
+        resp, payload = _capture_response(cap, session_id=session_id), _action_payload(res)
+    except VaultWindowError:
+        return _vault_follow_up(res)
     if isinstance(resp, dict) and resp.get("_multimodal"):
         # Keep the evidence/verdict contract visible alongside the image — it governs whether input may repeat.
         resp["content"][0]["text"] = resp["text_summary"] = json.dumps(payload) + "\n\n" + resp["text_summary"]

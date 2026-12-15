@@ -13,9 +13,10 @@ _FLAGS = re.I | re.ASCII
 # text is a value or an identifier.
 _MIXED = r"[a-z2-7]{16,}=*"
 _ANY = r"(?:[a-z2-7]{4}(?:[ -][a-z2-7]{4}){3,}|[a-z2-7]{16,})=*"
-# A seed ends at a non-identifier character. A directly following call, index or attribute access marks
-# a source expression instead.
-_END = r"(?![a-z0-9_(\[]|\.[a-z_])"
+# A seed ends at a non-identifier character. Only in source text does a directly following call, index or
+# attribute access mark an expression instead; prose and frame labels keep punctuation as a boundary.
+_END_PROSE = r"(?![a-z0-9_])"
+_END_SOURCE = r"(?![a-z0-9_(\[]|\.[a-z_])"
 # Serialized text: a complete escape (\n, \t, \uff1a) is a boundary, and a span never starts inside one,
 # so masking keeps every escape intact and the JSON valid.
 _IN_ESCAPE = r"(?<!\\)(?<!\\u)(?<!\\u[0-9a-f])(?<!\\u[0-9a-f]{2})(?<!\\u[0-9a-f]{3})"
@@ -27,14 +28,15 @@ _NAME = _START + r"secret\s*=(?!=)\s*"
 # A quoted literal is a value, whatever its case; the closing quote bounds it.
 _PARAM_QUOTED = re.compile(_NAME + r"\\*[\"']((?:[a-z2-7]{4}[ -]){3,}[a-z2-7]{4}=*|" + _MIXED + r")(?=\\*[\"'])",
                            _FLAGS)
-_PARAM_BARE = re.compile(_NAME + r"(?!\\*[\"'])(" + _ANY + r")" + _END, _FLAGS)
+_PARAM_BARE = {end: re.compile(_NAME + r"(?!\\*[\"'])(" + _ANY + r")" + end, _FLAGS) for end in (_END_PROSE, _END_SOURCE)}
 # Opaque values only in URL query parameters, never source expressions such as secret=secret.
 _QUERY = re.compile(r"(?<=[?&])secret=([^&\s\"'`<>,;#\\]+)", _FLAGS)
 _CONTEXT = re.compile(r"setup[\s_-]*key|authenticator|totp|2fa", re.I)
-_BASE32 = re.compile(r"(?:" + _AFTER_ESCAPE + r"|" + _IN_ESCAPE + r"(?<![a-z2-7]))(" + _ANY + r")" + _END, _FLAGS)
+_BASE32 = {end: re.compile(r"(?:" + _AFTER_ESCAPE + r"|" + _IN_ESCAPE + r"(?<![a-z2-7]))(" + _ANY + r")" + end, _FLAGS)
+           for end in (_END_PROSE, _END_SOURCE)}
 # Directly labelled keys accept mixed case.
-_LABELLED = re.compile(r"(?:setup|secret|totp|authenticator)[\s_-]*(?:key|secret|seed)" + _SEP + r"\\*[\"']?("
-                       + _ANY + r")" + _END, _FLAGS)
+_LABELLED = {end: re.compile(r"(?:setup|secret|totp|authenticator)[\s_-]*(?:key|secret|seed)" + _SEP + r"\\*[\"']?("
+                             + _ANY + r")" + end, _FLAGS) for end in (_END_PROSE, _END_SOURCE)}
 _STRONG_CUE = re.compile(r"setup[\s_-]*key|authenticator", re.I)
 _FACTOR = re.compile(r"2fa|totp|two[\s_-]*factor", re.I)
 _ENROLL = re.compile(r"qr|scan|enroll|seed|setup|secret", re.I)
@@ -56,19 +58,20 @@ def _value_spans(pattern: re.Pattern, text: str, source: bool, near_context: boo
 def enrollment_frame(labels: str) -> bool:
     """Whole-frame cue presence, so separate labels, metadata or Markdown never hide enrollment."""
     return bool(_STRONG_CUE.search(labels) or _URI.search(labels) or _QUERY.search(labels)
-                or _PARAM_QUOTED.search(labels) or _PARAM_BARE.search(labels)
+                or _PARAM_QUOTED.search(labels) or _PARAM_BARE[_END_PROSE].search(labels)
                 or (_FACTOR.search(labels) and _ENROLL.search(labels))
-                or bool(_value_spans(_LABELLED, labels, False))
-                or (_CONTEXT.search(labels) is not None and bool(_value_spans(_BASE32, labels, False))))
+                or bool(_value_spans(_LABELLED[_END_PROSE], labels, False))
+                or (_CONTEXT.search(labels) is not None and bool(_value_spans(_BASE32[_END_PROSE], labels, False))))
 
 
 def _spans(text: str, source: bool) -> list[tuple[int, int]]:
     spans = [m.span() for m in _URI.finditer(text)]
     for pattern in (_PARAM_QUOTED, _QUERY):
         spans += [m.span(1) for m in pattern.finditer(text)]
-    spans += _value_spans(_PARAM_BARE, text, source) + _value_spans(_LABELLED, text, source)
+    end = _END_SOURCE if source else _END_PROSE
+    spans += _value_spans(_PARAM_BARE[end], text, source) + _value_spans(_LABELLED[end], text, source)
     if _CONTEXT.search(text):
-        spans += _value_spans(_BASE32, text, source, near_context=True)
+        spans += _value_spans(_BASE32[end], text, source, near_context=True)
     return sorted(spans)
 
 
