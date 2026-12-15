@@ -39,6 +39,10 @@ def _cprint(text: str) -> None:
 def _git(args, cwd, timeout: float = 10, *, tree_timeout: bool = False,
          on_tree_success: Optional[Callable[[], None]] = None, **kwargs):
     """Run captured UTF-8 Git; *tree_timeout* also bounds checkout descendants."""
+    if on_tree_success is not None and not tree_timeout:
+        # Only the tree path can see this child's own exit status; dropping the
+        # callback silently would lose the ownership receipt cleanup relies on.
+        raise ValueError("on_tree_success requires tree_timeout=True")
     if args[:1] == ["worktree"]:
         # Match add's repository env for lock/unlock and session re-lock calls,
         # without changing unrelated user-facing Git output or the caller's env.
@@ -159,12 +163,15 @@ def _cleanup_failed_worktree_add(repo_root: str, wt_path: Path, branch_name: str
                 pass
         # Target this registration even if its directory is gone. A repository-wide
         # prune would also discard temporarily moved, restorable worktrees.
-        _git_quiet(["worktree", "remove", "--force", str(wt_path)], repo_root, timeout=15,
-                   stdin=subprocess.DEVNULL, env=noninteractive_git_env())
+        remove = ["worktree", "remove", "--force", str(wt_path)]
+        _git_quiet(remove, repo_root, timeout=15, stdin=subprocess.DEVNULL, env=noninteractive_git_env())
         if wt_path.exists():
             if not _unlock_owned_worktree(repo_root, str(wt_path), timeout=15, failed_add=True):
                 return  # Git may have refused removal because another tool just locked it.
             shutil.rmtree(wt_path, ignore_errors=True)
+            # The first remove failed or timed out, so its registration survives the rmtree
+            # and keeps the branch checked out. Git removes a registration whose dir is gone.
+            _git_quiet(remove, repo_root, timeout=15, stdin=subprocess.DEVNULL, env=noninteractive_git_env())
         # A ref update runs the repository's reference-transaction hook (core.hooksPath).
         if branch_created and not branch_existed:
             _git_quiet(["branch", "-D", branch_name], repo_root, timeout=15,

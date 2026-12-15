@@ -123,6 +123,32 @@ class TestCleanupFailedWorktreeAdd:
         assert result.returncode == 0, f"retry failed: {result.stderr}"
 
     @pytest.mark.platforms("posix")
+    def test_remove_timeout_still_frees_registration_and_branch(self, repo, monkeypatch):
+        """A remove that times out falls back to rmtree; the retry must not hit a stale registration."""
+        from hermes_cli import worktree_ops as ops
+
+        wt = self._simulate_timed_out_add(repo)
+        branch = "hermes/hermes-dead00"
+        git = ops._git
+        removes = []
+
+        def first_remove_times_out(args, cwd, **kwargs):
+            if args[:2] == ["worktree", "remove"]:
+                removes.append(args)
+                if len(removes) == 1:
+                    raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            return git(args, cwd, **kwargs)
+
+        monkeypatch.setattr(ops, "_git", first_remove_times_out)
+        ops._cleanup_failed_worktree_add(str(repo), wt, branch)
+
+        assert not wt.exists()
+        assert wt.name not in _git(repo, "worktree", "list", "--porcelain").stdout
+        assert not _git(repo, "branch", "--list", branch).stdout.strip()
+        retry = _git(repo, "worktree", "add", str(wt), "-b", branch, check=False)
+        assert retry.returncode == 0, f"retry failed: {retry.stderr}"
+
+    @pytest.mark.platforms("posix")
     def test_abandoned_initializing_add_is_swept_only_when_idle_and_old(self, repo):
         from hermes_cli.worktree_sweep import execute_plan, plan_sweep
 
