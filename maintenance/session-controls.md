@@ -124,7 +124,12 @@ and context handoff records `disposition.status=merge_receipt_missing` once and
 stays unfinished, with no send, unbind or automatic retry. A delayed preparation cannot
 override that hold, even when cancelling without an explicit generation.
 Existing tasks retain their original assigner and report recipient. Self-owned
-work reports in the destination topic. Task creation and assignment use the
+work reports in the destination topic. A task with a Kanban card keyed
+`task:<task id>` belongs to that card, since the ledger lets agents accept or
+assign only through Kanban. Discovery skips it, and an unsent handoff for it
+settles without a send or move. An archived card or an unreadable board leaves
+the task with the topic. A done card settles the handoff, but its still-open
+task holds retirement until the bridge closes it. Task creation and assignment use the
 ledger APIs, with exact task/context and typed-assignment readbacks before a
 source-origin relay. This avoids both an unreportable `assigned_by != report_to`
 row and relay's self-send refusal. Stable, bounded plain-token relay keys and

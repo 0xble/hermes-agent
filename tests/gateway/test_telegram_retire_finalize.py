@@ -761,3 +761,61 @@ async def test_in_band_drain_drops_a_preparation_queued_before_the_hold(runtime,
     assert hooks[0][1] == "on_processing_start"
     assert hooks[-1][1:] == ("on_processing_complete", ProcessingOutcome.SUCCESS)
     r.adapter.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("card", ["running", "done_task_open", "done_task_closed", "archived", "none"])
+async def test_absent_topic_hands_an_unsent_task_to_its_kanban_card(runtime, monkeypatch, tmp_path, card):
+    """A task the ledger only lets agents move by Kanban card settles from that card, sending nothing."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    r = runtime
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "board"))
+    monkeypatch.delenv("HERMES_KANBAN_DB", raising=False)
+    task = {"id": "4192554e", "title": "Ship alert copy", "number": 5357}
+    r.state.update(phase="pending", handoffs={"task:4192554e": {
+        "item": {"id": "task:4192554e", "kind": "task", "title": task["title"], "record": task},
+        "destination": {"session_id": "owner"}, "moved": False}})
+    ledger_open = card in {"running", "done_task_open", "archived", "none"}
+
+    async def cli(_runner, _source, *args, **kwargs):
+        if args[0] == "tasks" and "inbox" in args:
+            return [task] if ledger_open else []
+        return []
+
+    monkeypatch.setattr(work, "locate_command", lambda _: SimpleNamespace(command=("tasks",)))
+    monkeypatch.setattr(work, "cli", AsyncMock(side_effect=cli))
+    receipt = AsyncMock(side_effect=work.HandoffPending("kanban_required"))
+    transfer = AsyncMock()
+    monkeypatch.setattr(work, "receipt", receipt)
+    monkeypatch.setattr(work, "transfer", transfer)
+    if card != "none":
+        kb.init_db()
+        with connect_closing() as conn:
+            card_id = kb.create_task(conn, title="#5357 Ship alert copy", assignee="default",
+                                     idempotency_key="task:4192554e")
+            if card.startswith("done"):
+                kb.complete_task(conn, card_id, summary="Shipped")
+            elif card == "archived":
+                kb.archive_task(conn, card_id)
+    await retire.save(r.runner, r.source, r.state)
+
+    await retire.advance(r.runner, r.source)
+
+    state = await retire.load(r.runner, r.source)
+    handoff = state["handoffs"]["task:4192554e"]
+    if card in {"archived", "none"}:
+        assert "kanban_card" not in handoff and state["phase"] == "pending"
+        receipt.assert_awaited_once()
+    else:
+        assert handoff["kanban_card"] == card_id and not handoff["moved"]
+        receipt.assert_not_awaited()
+        if card == "done_task_open":
+            assert state["phase"] == "pending"  # The bridge has not closed the task yet.
+        else:
+            assert state["phase"] == "done"
+            assert state["disposition"]["status"] == "absent_at_finalization"
+    transfer.assert_not_awaited()
+    r.adapter.send.assert_not_awaited()
+    r.bot.send_message.assert_not_awaited()
+    r.bot.delete_forum_topic.assert_not_awaited()

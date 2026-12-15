@@ -96,6 +96,36 @@ async def _fyi_task_resolved(runner, source, task_id, origin_address, original_a
     return bool(rows and rows[-1]["assigned_to"] != origin_address and (rows[-1].get("accepted_at") or "").strip())
 
 
+def kanban_owned_tasks(task_ids, *, include_done=False) -> dict[str, str]:
+    """Map ledger tasks to the Kanban card that owns them by its ``task:<uuid>`` key.
+
+    The task ledger refuses agent ``accept``/``assign`` (kanban_required): agent-owned
+    obligations move by putting them on the board, and the kanban-task-bridge settles the
+    task from that card. Such a task is no longer this topic's to hand off. An archived card
+    or an unreadable board owns nothing. A done card owns the handoff (*include_done*), but
+    while its task is still open the inventory keeps the task, so retirement waits for the
+    bridge to close it.
+    """
+    import sqlite3
+    from contextlib import closing
+    from hermes_cli import kanban_db as kb
+    keys = {"task:" + str(task_id): str(task_id) for task_id in task_ids}
+    path = kb.kanban_db_path(board=kb.DEFAULT_BOARD)
+    if not keys or not path.exists():
+        return {}
+    marks = ",".join("?" * len(keys))
+    excluded = "('archived')" if include_done else "('archived', 'done')"
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
+            rows = conn.execute(
+                f"SELECT idempotency_key, id FROM tasks WHERE idempotency_key IN ({marks}) "
+                f"AND status NOT IN {excluded} ORDER BY created_at", list(keys)).fetchall()
+    except sqlite3.Error:
+        logger.warning("Kanban board is unreadable; retiring-topic tasks keep their topic owner", exc_info=True)
+        return {}
+    return {keys[key]: card for key, card in rows}
+
+
 async def inventory(runner, source, state) -> list[dict]:
     from cron.jobs import list_jobs, is_terminal_job
     from tools.async_delegation import retirement_inventory
@@ -135,8 +165,10 @@ async def inventory(runner, source, state) -> list[dict]:
         tasks = await cli(runner, source, "tasks", "--json", "inbox", "--session", origin_address)
         if not isinstance(tasks, list):
             raise RuntimeError("Task inventory returned an incomplete response")
+        owned = await asyncio.to_thread(kanban_owned_tasks, [task["id"] for task in tasks])
         for task in tasks:
-            items.append({"id": "task:" + str(task["id"]), "kind": "task", "title": task["title"], "record": task})
+            if str(task["id"]) not in owned:
+                items.append({"id": "task:" + str(task["id"]), "kind": "task", "title": task["title"], "record": task})
     elif any("unassigned_task" in handoff for handoff in state.get("handoffs", {}).values()):
         raise RuntimeError("tasks is unavailable; saved task FYIs cannot be reconciled")
     # Saved FYIs are still obligations after a task leaves the inbox, including
@@ -507,10 +539,23 @@ async def recover_context_receipt(runner, source, state):
 
 async def settle_handoffs(runner, source, state):
     await recover_context_receipt(runner, source, state)
+    # A task handoff that never produced a receipt or an accepted assignment may be
+    # superseded by a Kanban card that took the task over. Nothing was delivered, so
+    # nothing is moved or resent: the card owns it from here.
+    unstarted = {handoff["item"]["id"].removeprefix("task:"): handoff for handoff in state["handoffs"].values()
+                 if handoff.get("item", {}).get("kind") == "task" and not handoff.get("kanban_card")
+                 and not handoff.get("receipt_id") and not handoff.get("accepted_task_id")
+                 and not handoff.get("moved") and "unassigned_task" not in handoff}
+    if unstarted:
+        owned = await asyncio.to_thread(kanban_owned_tasks, list(unstarted), include_done=True)
+        for task_id, card in owned.items():
+            unstarted[task_id]["kanban_card"] = card
+        if owned:
+            await save(runner, source, state)
     # Reconcile receipts independently of source inventory. A crash after moving
     # an item must not forget a still-unconfirmed handoff just because it moved.
     for item_id, handoff in state["handoffs"].items():
-        if handoff.get("fyi_confirmed") or (
+        if handoff.get("fyi_confirmed") or handoff.get("kanban_card") or (
                 (handoff.get("receipt_id") or handoff.get("accepted_task_id")) and handoff.get("moved")):
             continue
         await settle_handoff(runner, source, state, handoff)
