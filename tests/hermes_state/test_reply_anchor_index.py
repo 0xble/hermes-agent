@@ -10,7 +10,7 @@ import pytest
 
 from hermes_state import SessionDB
 from hermes_state_mutation_retirement import RETIRED_PREFIX
-from hermes_state_schema import build_reply_anchor_index
+from hermes_state_schema import _ensure_small_reply_anchor_index, build_reply_anchor_index
 
 
 NAME = "hx-0123456789abcdef"
@@ -137,6 +137,27 @@ def test_compression_tail_copy_binds_the_continuation(store):
     assert row[0] == uid
 
 
+@pytest.mark.parametrize("message_id, chat", [
+    ("0", "42"), ("00", "42"), ("000123", "42"), ("１２３", "42"),
+    ("123", "0"), ("123", "-0"), ("123", "00"), ("123", "-042"),
+])
+def test_noncanonical_receipts_deny_even_without_session_chat(store, message_id, chat):
+    db, path = store
+    db.create_session("legacy", "telegram")
+    _anchored(db, "legacy", message_id=message_id, chat=chat)
+    assert _bind(path) is None
+
+
+@pytest.mark.parametrize("uid", [None, "", "  "])
+def test_compression_copies_need_a_shared_identity(store, uid):
+    db, path = store
+    _rotate_with_receipt_in_tail(db)
+    assert db._conn is not None
+    updated = db._conn.execute("UPDATE messages SET message_uid = ? WHERE platform_message_id = '123'", (uid,))
+    assert updated.rowcount == 2
+    assert _bind(path) is None
+
+
 def test_copy_outside_the_compression_chain_denies(store):
     db, path = store
     _rotate_with_receipt_in_tail(db)
@@ -147,6 +168,17 @@ def test_copy_outside_the_compression_chain_denies(store):
         "SELECT 'reset', role, timestamp, platform_message_id, display_metadata, message_uid FROM messages "
         "WHERE session_id = 'child' AND platform_message_id IS NOT NULL")
     assert _bind(path) is None
+
+
+def test_large_upgrade_admission_neither_scans_nor_waits_for_writer(tmp_path):
+    path = tmp_path / "state.db"
+    _legacy_store(path, 2200)
+    with closing(sqlite3.connect(path)) as writer, closing(sqlite3.connect(path, timeout=0)) as startup:
+        writer.execute("BEGIN IMMEDIATE")
+        startup.set_progress_handler(lambda: 1, 1000)
+        _ensure_small_reply_anchor_index(startup.cursor(), path)
+        assert not startup.in_transaction
+        assert writer.in_transaction
 
 
 def test_large_upgrade_defers_and_offline_build_refuses_any_holder(tmp_path, caplog):

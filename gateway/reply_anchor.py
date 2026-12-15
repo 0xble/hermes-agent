@@ -11,7 +11,8 @@ import re
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 _ANCHOR_RE = re.compile(r"hx-[0-9a-f]{16}")
-_TELEGRAM_CHAT_RE = re.compile(r"-?[0-9]+")
+_TELEGRAM_CHAT_RE = re.compile(r"-?[1-9][0-9]*")
+_TELEGRAM_MESSAGE_RE = re.compile(r"[1-9][0-9]*")
 
 # Most candidate rows a lookup reads. Each compression hop that carries a receipted row forward adds
 # one copy, so a real lineage stays far below this. A lookup that reaches it denies.
@@ -41,7 +42,7 @@ def _receipt(name: str, row: Mapping[str, Any]) -> Optional[tuple[Any, str, str]
     message_id = row["platform_message_id"]
     if not isinstance(chat, str) or _TELEGRAM_CHAT_RE.fullmatch(chat) is None:
         return None
-    if not isinstance(message_id, str) or not (message_id.isascii() and message_id.isdecimal()):
+    if not isinstance(message_id, str) or _TELEGRAM_MESSAGE_RE.fullmatch(message_id) is None:
         return None
     if not row["session_exists"] or row["session_source"] != "telegram" or row["session_chat"] not in (None, chat):
         return None
@@ -71,6 +72,9 @@ def bind_reply_anchor(
     receipt = receipts.pop() if len(receipts) == 1 else None
     if receipt is None:
         return None
+    uid, message_id, chat = receipt
+    if len(candidates) > 1 and not (isinstance(uid, str) and uid.strip()):
+        return None
     sessions = [row["session_id"] for row in candidates]
     if len(set(sessions)) != len(sessions):
         return None
@@ -80,6 +84,5 @@ def bind_reply_anchor(
     if len(newest) != 1:
         return None
     row = newest[0]
-    _, message_id, chat = receipt
     return {"anchor": name, "session_id": row["session_id"], "message_row_id": row["id"],
             "chat_id": chat, "platform_message_id": message_id}
