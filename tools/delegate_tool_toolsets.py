@@ -200,12 +200,14 @@ def _denied_on_branch(cfg: dict, identity: str, model: str, selected: dict) -> b
 
     from agent.model_metadata import strip_codex_context_variant_suffix
     from agent.models_dev import _explicit_model_override, _load_model_overrides
+    from hermes_cli.model_normalize import normalize_model_for_provider
 
-    # A picker variant uses the base model on the wire. Check both declarations,
-    # but never promote a fill-gap _default to an explicit denial.
-    models = {model}
+    # Route binding normalizes the configured ID before the provider handles picker
+    # variants. Keep denials on the original, normalized and wire IDs alike.
+    models = {model, normalize_model_for_provider(model, identity)}
     if branch == "openai-codex":
-        models.add(strip_codex_context_variant_suffix(model))
+        models.add(normalize_model_for_provider(model, branch))
+        models |= {strip_codex_context_variant_suffix(slug) for slug in models}
 
     def denied(entry: dict) -> bool:
         return any(_model_supports_vision_override(entry.get("models"), slug) is False for slug in models)

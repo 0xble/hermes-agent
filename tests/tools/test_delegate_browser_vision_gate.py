@@ -394,6 +394,16 @@ def test_codex_picker_variant_respects_the_wire_models_text_only_override():
     _assert_route_sees(cfg, {"provider": "openai-codex", "model": "gpt-5.6-sol-900k"}, False, fallback=True)
 
 
+@pytest.mark.parametrize("slug", ["openai/gpt-5.6-sol-900k", "openai:gpt-5.6-sol", "openai-codex/gpt-5.6-sol"])
+def test_vendor_prefixed_fallback_respects_the_wire_models_text_only_override(slug):
+    cfg = {"model_overrides": {"openai-codex": {"_default": {"supports_vision": True}}}}
+    route = {"provider": "openai-codex", "model": slug}
+    with patch("agent.models_dev.get_model_capabilities", return_value=SimpleNamespace(supports_vision=True)):
+        _assert_route_sees(cfg, route, True, fallback=True)
+        cfg["model_overrides"]["codex"] = {"gpt-5.6-sol": {"supports_vision": False}}
+        _assert_route_sees(cfg, route, False, fallback=True)
+
+
 def test_another_dedicated_branch_denial_does_not_deny_an_unrelated_fallback():
     # Only spellings of the same branch collapse: openrouter's text-only declaration says nothing about Codex.
     cfg = {"model": {"default": "gpt-5.4", "provider": "openrouter", "supports_vision": False},
