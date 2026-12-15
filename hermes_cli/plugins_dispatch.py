@@ -82,6 +82,13 @@ _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE = (
 )
 
 
+def _fail_closed_block_message(hook_name: str, reason: str) -> str:
+    """Block text for a policy callback that timed out or was skipped, named for its hook."""
+    if hook_name == "pre_tool_call" and reason in {"callback_timeout", "callback_already_running"}:
+        return _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE
+    return f"{hook_name} plugin callback refused: {reason}. The action was not authorized."
+
+
 class PluginDiscoveryIncomplete(RuntimeError):
     """The policy registry is not ready; callers must not authorize delivery."""
 
@@ -545,12 +552,8 @@ class PluginDispatchMixin:
                         if failed is not None:
                             failed.append(cb)
                         if cb_fail_closed:  # policy hook: fail closed with a block directive
-                            message = (_PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE
-                                       if hook_name == "pre_tool_call" and ret.reason in {
-                                           "callback_timeout", "callback_already_running"} else
-                                       f"{hook_name} plugin callback refused: {ret.reason}. "
-                                       "This tool call was not authorized.")
-                            results.append({"action": "block", "message": message})
+                            results.append({"action": "block",
+                                            "message": _fail_closed_block_message(hook_name, ret.reason)})
                         continue
                 else:
                     ret = self._invoke_hook_callback(cb, kwargs)
@@ -901,7 +904,8 @@ class PluginDispatchMixin:
             except TimeoutError:
                 logger.warning("Hook '%s' callback %s timed out after %.0fs", hook_name, callback_name, timeout)
                 if fail_closed:  # policy hook: fail closed with a block directive
-                    results.append({"action": "block", "message": _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE})
+                    results.append({"action": "block",
+                                    "message": _fail_closed_block_message(hook_name, "callback_timeout")})
             except (Exception, SystemExit) as exc:
                 # Same isolation + failure contract as the sync path (#111922 warn-once, #109624
                 # a raising policy guard fails closed).

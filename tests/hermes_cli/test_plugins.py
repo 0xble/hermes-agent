@@ -2774,3 +2774,20 @@ class TestAsyncHookOnCallerLoop:
             results = asyncio.run(mgr.ainvoke_hook("pre_gateway_dispatch", event="e", gateway="g"))
         assert results == [{"seen": "e"}, {"seen_async": "e"}]
         assert "async plugin blew up" in caplog.text
+
+    def test_timed_out_async_kanban_policy_refuses_with_its_own_hook_name(self, monkeypatch):
+        """A timed-out async ``kanban_task_pre_create`` policy vetoes the card and names its hook,
+        not ``pre_tool_call``'s tool-retry guidance."""
+        import asyncio
+
+        monkeypatch.setattr("hermes_cli.plugins._resolve_hook_callback_timeout", lambda: 0.1)
+
+        async def hung_policy(**_kw):
+            await asyncio.Event().wait()
+
+        mgr = PluginManager()
+        mgr._hooks["kanban_task_pre_create"] = [hung_policy]
+        results = asyncio.run(mgr.ainvoke_hook("kanban_task_pre_create", body="Done when: x"))
+        assert len(results) == 1 and results[0]["action"] == "block"
+        assert results[0]["message"].startswith("kanban_task_pre_create plugin callback refused")
+        assert "tool call" not in results[0]["message"]

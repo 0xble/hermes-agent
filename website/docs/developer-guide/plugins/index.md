@@ -1628,11 +1628,11 @@ Each hook is documented in full on the **[Event Hooks reference](../../user-guid
 | `kanban_task_completed` | A kanban task completes (worker process) | `task_id, board, assignee, run_id, profile_name, summary: str \| None` | ignored |
 | `kanban_task_blocked` | A kanban task is blocked (worker process) | `task_id, board, assignee, run_id, profile_name, reason: str \| None` | ignored |
 
-Most hooks are fire-and-forget observers — their return values are ignored. The exceptions are `pre_llm_call`, which can inject context into the conversation or block the turn before it reaches the model, and `pre_tool_call`, which can return a block/approve directive.
+Most hooks are fire-and-forget observers — their return values are ignored. The exceptions are `pre_llm_call`, which can inject context into the conversation or block the turn before it reaches the model, `pre_tool_call`, which can return a block/approve directive, and `kanban_task_pre_create`, which can veto a card creation.
 
-All callbacks should accept `**kwargs` for forward compatibility. If a hook callback crashes, it's logged and skipped. Other hooks and the agent continue normally.
+All callbacks should accept `**kwargs` for forward compatibility. If an observer callback crashes, it's logged and skipped. Other hooks and the agent continue normally. Policy hooks (`pre_tool_call`, `kanban_task_pre_create`) fail closed instead: a crash or timeout blocks the action.
 
-The pre-create policy can run inside a write transaction. Keep it fast and do not write to the board. Callback errors and timeouts veto creation. An existing idempotency key returns the original card without invoking this hook.
+`kanban_task_pre_create` accepts Python plugin callbacks only; shell-hook registrations are refused. The pre-create policy can run inside a write transaction. Keep it fast and do not write to the board. Callback errors and timeouts veto creation. An existing idempotency key returns the original card without invoking this hook.
 
 The kanban observer hooks fire **after** the board DB change commits, so a callback always sees durable state and can never hold the SQLite write lock. Because kanban workers run as separate `hermes -p <profile> chat -q` subprocesses, `kanban_task_claimed` fires in the **dispatcher** process while `kanban_task_completed` / `kanban_task_blocked` fire in the **worker** process — hook in the dispatcher to observe every transition centrally, or in the worker for per-task in-session context.
 
