@@ -318,10 +318,11 @@ async def _run_attempt(connection, params, request_id):
             raise RuntimeStoreError('permission_denied')
         # A surviving marker is lookup-only: with no durable admission behind it, refuse
         # before restoring, attaching or firing open hooks.
-        await asyncio.to_thread(_marker_has_admission, connection, context, sid, request_id)
+        marked = await asyncio.to_thread(_marker_has_admission, connection, context, sid, request_id)
         from gateway.session_local_recovery import restore_local_session_settled
         ref = await restore_local_session_settled(authority, sid)  # store lock: off the loop
     else:
+        marked = False
         policy, private = build_kanban_policy(connection, params, _load_gateway_config())
         # The creation commit (state.db writer) and the store restore run off the loop.
         ref = await create_local_session_async(authority, connection.actor, {'request_id': request_id},
@@ -334,6 +335,7 @@ async def _run_attempt(connection, params, request_id):
     import os
     import psutil
     from hermes_cli.process_identity import worker_birth
+    from hermes_state_runtime import list_session_admissions
     context = json.loads(policy.kanban_json)
 
     def admit_claim():
@@ -352,6 +354,10 @@ async def _run_attempt(connection, params, request_id):
                 # be between resume and submit, or the claim may already have closed.
                 return None
             else:
+                # A marker seen before restore that is gone now, or any admission without one,
+                # is a board that lost it: never re-mark, which would mint execution authority.
+                if marked or list_session_admissions(authority.db, session_id=ref.session_id, pending_only=False):
+                    raise RuntimeStoreError('stale_kanban_claim')
                 if not _live_claim(conn, context):
                     raise RuntimeStoreError('stale_kanban_claim')
                 marker_payload = {'db': owner_db, 'session_id': ref.session_id, 'request_id': request_id,
@@ -418,7 +424,8 @@ async def _run_attempt(connection, params, request_id):
 
 def _marker_has_admission(connection, context, sid, request_id):
     """Raise unless the run has no owner marker and this session has never admitted anything,
-    or its marker names this session and an exact durable admission (live or retired) exists."""
+    or its marker names this session and an exact durable admission (live or retired) exists.
+    Returns whether a marker was seen, so the writer recheck refuses if it has since vanished."""
     from hermes_state_runtime import find_session_admission, list_session_admissions
     from hermes_state_terminal import retry_terminal_admission
     try:
@@ -432,17 +439,18 @@ def _marker_has_admission(connection, context, sid, request_id):
         # board that lost it. Never re-mark or resubmit it: that would mint execution authority.
         if list_session_admissions(connection.authority.db, session_id=sid, pending_only=False):
             raise RuntimeStoreError('stale_kanban_claim')
-        return
+        return False
     if json.loads(marker[0]).get('session_id') != sid:
         raise RuntimeStoreError('stale_kanban_claim')
     authority = connection.authority
     identity = dict(principal_id=connection.actor.subject, session_id=sid, request_id=request_id)
     if find_session_admission(authority.db, **identity) is not None:
-        return
+        return True
     card = {k: context[k] for k in ('board', 'task_id', 'run_id')}
     payload = {'text': f'work kanban task {context["task_id"]}', 'finite': True, 'kanban_card_v1': card}
     if retry_terminal_admission(authority.db, **identity, epoch=authority.epoch, payload=payload) is None:
         raise RuntimeStoreError('stale_kanban_claim')
+    return True
 
 
 def _retired_attempt(connection, params, request_id, sid):
