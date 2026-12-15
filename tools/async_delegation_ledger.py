@@ -10,6 +10,8 @@ import threading
 from typing import Any, Callable, Optional
 from pathlib import Path
 
+from tools import delegation_resume
+
 
 logger = logging.getLogger('agent.subagents.background')
 
@@ -399,29 +401,26 @@ def _attach_retry_note(evt: dict[str, Any]) -> None:
         return
     provisional_note = evt.get("retry_note")
     try:
-        from tools.delegation_resume import (
-            is_user_cancel_reason, retry_note, retry_status, retry_will_run, schedule_retry,
-        )
         delegation_id = evt["delegation_id"]
-        plan = schedule_retry(delegation_id)
+        plan = delegation_resume.schedule_retry(delegation_id)
         if plan is None:
-            record = retry_status(delegation_id)
+            record = delegation_resume.retry_status(delegation_id)
             if record and record["retry_state"] in {"scheduled", "terminal"}:
                 plan = {"retry_state": record["retry_state"], "reason": record["retry_reason"],
                         "due_at": record["retry_due_at"], "attempt": record["retry_attempt"] + 1,
                         "delegation_id": delegation_id, "cut_reason": record["event"].get("cut_reason")}
-        if note := retry_note(plan):
+        if note := delegation_resume.retry_note(plan):
             evt["retry_note"] = note
         if plan is not None:
-            evt["retry_scheduled"] = retry_will_run(plan)
+            evt["retry_scheduled"] = delegation_resume.retry_will_run(plan)
         elif plan is None:
             # A user stop invalidates any already-serialized promise.  For legacy
             # CLI/TUI/scalar cuts there is no gateway retry plan, so retain the
             # explicit one-shot resume instruction seeded by the producer.
-            record = retry_status(delegation_id)
+            record = delegation_resume.retry_status(delegation_id)
             stopped = bool(record and record["retry_state"] == "cancelled")
             if stopped or (record and record["event"].get("cut_reason") and
-                           is_user_cancel_reason(record["event"].get("cut_reason"))):
+                           delegation_resume.is_user_cancel_reason(record["event"].get("cut_reason"))):
                 evt.pop("retry_note", None)
                 evt.pop("retry_scheduled", None)
             elif provisional_note:
