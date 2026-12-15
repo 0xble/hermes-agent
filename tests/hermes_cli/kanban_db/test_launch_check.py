@@ -646,6 +646,31 @@ def test_newest_unified_reading_wins_between_model_and_credential(model_newer, e
     assert verdict.usable is (not eligible)
 
 
+@pytest.mark.parametrize("empty_is_model", [True, False])
+@pytest.mark.parametrize("empty", [{}, {"bad": "x"}])
+def test_newest_unreadable_claude_snapshot_is_not_skipped_for_an_older_healthy_one(empty_is_model, empty):
+    """The latest account state is unreadable, so the card must not launch on an older healthy reading."""
+    model = "claude-sonnet-5-5"
+    healthy = dict(_claude("a", week=0.1)["quota"], observed_at=NOW - 3600)
+    latest = {"observed_at": NOW - 60, "signals": empty}
+    cred = {"provider": "claude", "label": "a",
+            "quota": healthy if empty_is_model else latest,
+            "model_quotas": {model: latest if empty_is_model else healthy}}
+    verdict = klc.judge_pool([cred], "claude", model, "P2", klc.settings(_config()), NOW)
+    assert verdict.usable is False
+
+
+def test_non_claude_pools_keep_model_specific_precedence():
+    """Codex windows are not one account-wide reading: the model's own walled reading still decides."""
+    model = "gpt-6.2-sol"
+    walled = dict(_codex("c", week=1.0)["quota"], observed_at=NOW - 3600)
+    healthy = dict(_codex("c", week=0.1)["quota"], observed_at=NOW - 60)
+    cred = {"provider": "codex", "label": "c", "quota": healthy, "model_quotas": {model: walled}}
+    assert klc.judge_pool([cred], "codex", model, "P2", klc.settings(_config()), NOW).usable is False
+    cred = {"provider": "codex", "label": "c", "quota": walled, "model_quotas": {model: healthy}}
+    assert klc.judge_pool([cred], "codex", model, "P2", klc.settings(_config()), NOW).usable is True
+
+
 def test_malformed_cpa_url_parks_through_the_dispatcher(kanban_home, monkeypatch):
     """A cpa_url urllib cannot build a request from is unreadable state, not a launch-anyway error."""
     monkeypatch.setattr(klc, "_CPA_CACHE", {"at": 0.0, "files": None, "url": "", "failed_at": 0.0})

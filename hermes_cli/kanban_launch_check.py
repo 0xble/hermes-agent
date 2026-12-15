@@ -325,17 +325,30 @@ def _reading_fresh(source: Optional[Mapping[str, Any]], cfg: Mapping[str, Any], 
     return observed is not None and observed <= now + 300 and (max_age <= 0 or now - observed <= max_age)
 
 
-def _newest_reading(cred: Mapping[str, Any], model: str) -> Optional[Mapping[str, Any]]:
-    """The newer of the model's own reading and the credential-wide one. Claude's unified windows
-    are account-wide, so whichever was observed last is the account's current state; a reading
-    with no valid timestamp loses to one that has it."""
+# Pools whose usage windows are account-wide, so any model's newest reading is the account's state.
+ACCOUNT_WIDE_POOLS = frozenset({"claude"})
+
+
+def _has_signals(reading: Any) -> bool:
+    return isinstance(reading, Mapping) and isinstance(reading.get("signals"), Mapping) and bool(reading["signals"])
+
+
+def _newest_reading(cred: Mapping[str, Any], model: str, pool: str) -> Optional[Mapping[str, Any]]:
+    """The reading that describes this credential's current state for ``model``.
+
+    Claude's unified windows are account-wide, so the most recently observed snapshot decides
+    even when its signals are empty or malformed; the caller then rejects it rather than falling
+    back to an older healthy one. A snapshot with no valid timestamp loses to one that has it.
+    Other pools keep model-specific precedence: the model's own reading, else the credential's."""
     quotas = cred.get("model_quotas")
-    candidates = [quotas.get(model) if isinstance(quotas, Mapping) else None, cred.get("quota")]
-    readings = [c for c in candidates
-                if isinstance(c, Mapping) and isinstance(c.get("signals"), Mapping) and c.get("signals")]
-    if not readings:
+    own = quotas.get(model) if isinstance(quotas, Mapping) else None
+    shared = cred.get("quota")
+    if pool not in ACCOUNT_WIDE_POOLS:
+        return own if _has_signals(own) else shared if _has_signals(shared) else None
+    snapshots = [r for r in (own, shared) if isinstance(r, Mapping) and r]
+    if not snapshots:
         return None
-    return max(readings, key=lambda r: _epoch(r.get("observed_at")) or float("-inf"))
+    return max(snapshots, key=lambda r: _epoch(r.get("observed_at")) or float("-inf"))
 
 
 def judge_pool(files: Sequence[Mapping[str, Any]], pool: str, model: str, level: str,
@@ -358,7 +371,7 @@ def judge_pool(files: Sequence[Mapping[str, Any]], pool: str, model: str, level:
                 continue
             if retry is None and cred.get("unavailable"):
                 continue
-        source = _newest_reading(cred, model)
+        source = _newest_reading(cred, model, pool)
         signals = source.get("signals") if source is not None else None
         windows = _windows(signals if isinstance(signals, Mapping) else {}, now)
         if reserve_pool:
