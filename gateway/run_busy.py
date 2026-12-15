@@ -1740,6 +1740,10 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
         silent_relay = is_agent_origin_text(steer_text) and event.reply_expected is not True
         if silent_relay:
             event.reply_expected = False
+        if is_agent_origin_text(steer_text):
+            # The relay header follows "/steer ", so the event's own text no longer reads as a relay
+            # note: record that no person wrote it before the fold judges who can resend the turn.
+            event._merged_person_input = False
         if self._needs_separate_reply(quick_key, running_agent, event):
             return await _queue_fallback(t("gateway.queue.queued"))
         try:

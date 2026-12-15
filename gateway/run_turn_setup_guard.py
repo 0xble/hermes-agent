@@ -125,8 +125,10 @@ async def run_preagent_setup(runner, event, source, quick_key: str, run_generati
     answers for itself."""
     # Who wrote the input is read before setup rewrites it (a new session's skill scaffold is
     # prepended to ``event.text``, burying a relay header that must stay on its first line).
+    # A person's session.steer latched for this claim before its event reached the turn slot is
+    # delivered at adoption, past every other check: it makes the turn theirs from the start.
     from gateway.platforms.event import carries_person_input
-    person_input = carries_person_input(event)
+    person_input = carries_person_input(event) or _person_steer_latched(runner, quick_key)
     # The active-turn marker is written after enrichment. Keep the same input verdict for recovery.
     event._merged_person_input = person_input
     try:

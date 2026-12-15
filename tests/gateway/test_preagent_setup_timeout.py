@@ -659,3 +659,133 @@ async def test_a_late_steer_write_cannot_restore_a_stale_resend_verdict(tmp_path
         assert "Please resend" not in (reply or "")
     finally:
         store.close_all_db_handles()
+
+
+class _SteerReceiver:
+    """A running agent whose steer reports acceptance only (the legacy control shape)."""
+
+    def steer(self, text, *, human=True):
+        return True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("crash", [True, False], ids=["crash", "drain"])
+@pytest.mark.parametrize("steer_kind", ["person", "relay"])
+async def test_restart_after_a_slash_steer_into_an_automated_turn(tmp_path, monkeypatch, crash, steer_kind):
+    """The real ``/steer`` command path: a relay's header follows the slash command, so only the
+    stripped payload reads as a relay note. It leaves the loop tick automation through a restart."""
+    from gateway.config import GatewayConfig
+    runner, store, entry, key = _marked_store(tmp_path, monkeypatch)
+    runner.config = GatewayConfig()
+    runner._release_clarify_owning_turn = AsyncMock()
+    runner._steer_active_subagents = lambda agent, text, human=True: False
+    runner._agent_has_active_subagents = lambda agent: False
+    tick, agent = _loop_tick(), _SteerReceiver()
+    payload = "actually check prod" if steer_kind == "person" else f"{_RELAY_FOOTER}\nnote"
+    steer = _event(f"/steer {payload}")
+    try:
+        assert await runner._mark_durable_active_turn(tick, key)
+        turn = runner._session_state(key).turn
+        turn.event, turn.agent = tick, agent
+        ack = await runner._busy_steer_command(steer, key, _source())
+        assert (ack is None) is (steer_kind == "relay"), ack  # accepted: a person's gets the ack, a relay's none
+        await asyncio.gather(*list(getattr(runner, "_background_tasks", ())))
+        assert store._entries[key].active_turn_person_input is (steer_kind == "person")
+        _, reply = await _restart_then_timeout(runner, store, entry, key, monkeypatch, crash)
+        assert ("Please resend" in (reply or "")) is (steer_kind == "person")
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opener_kind,follow_up_kind", [("person", "relay"), ("loop", "person")])
+async def test_a_crash_after_the_pre_drain_mark_keeps_the_in_band_follow_ups_verdict(
+        tmp_path, monkeypatch, opener_kind, follow_up_kind):
+    """The running turn is marked for resume before the drain; an in-band follow-up then runs
+    under the same marker and the process dies before the second pass. Crash recovery keeps that
+    same-turn resume marker, so it must carry the follow-up's verdict, not the opener's."""
+    from gateway.session import SessionEntry
+    runner, store, entry, key = _marked_store(tmp_path, monkeypatch)
+    opener = _event("deploy status?") if opener_kind == "person" else _loop_tick()
+    follow_up = _event(f"{_RELAY_FOOTER}\nstatus") if follow_up_kind == "relay" else _event("are you there?")
+    try:
+        assert await runner._mark_durable_active_turn(opener, key)
+        turn = runner._session_state(key).turn
+        turn.event = opener
+        runner._restart_requested = True
+        runner._restart_resume_skipped = lambda session_key: False
+        runner._running_agents = {key: object()}
+        assert await runner._mark_running_sessions_resume_pending("drain") == [key]
+        with turn.running_follow_up(follow_up):
+            assert await runner._rotate_durable_active_turn(key, False, _source(), follow_up, None)
+            store.recover_interrupted_turns()  # killed during the drain: the next boot recovers
+        saved = SessionEntry.from_dict(entry.to_dict())
+        assert saved.resume_pending
+        resumed = runner._build_startup_resume_event(
+            _source(), saved.resume_turn_id, human=saved.resume_human, person_input=saved.resume_person_input,
+        )
+        assert runner._quiet_turn_progress(resumed) is (opener_kind != "person")
+        reply, _ = await _timed_out_setup(monkeypatch, resumed)
+        assert ("Please resend" in (reply or "")) is (follow_up_kind == "person")
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_a_person_steer_latched_before_the_turn_event_survives_adoption_and_restart(tmp_path, monkeypatch):
+    """A person's session.steer latched for the claim before its inbound event reached the turn
+    slot: setup succeeds, adoption delivers the steer, then the process crashes. The marker written
+    during setup already makes the loop tick the person's to resend."""
+    from gateway import session_finite
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionEntry, SessionStore
+    from gateway.session_busy_controls import correct
+    from tests.gateway.test_session_authority_cancel_settlement import ACTOR, REF, _authority, _submit
+
+    db, authority = _authority(tmp_path, monkeypatch)
+    runner = _bare_runner()
+    monkeypatch.setattr(runner, "session_authority", authority, raising=False)
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    runner.session_store = store
+    runner._reply_is_private = lambda event: False
+    entry = store.get_or_create_session(_source())
+    key = entry.session_key
+    verdicts = {}
+
+    async def _resolve_and_mark(event, source):
+        # Turn prepare marks the turn once it holds the lease; the test ends setup there.
+        assert await runner._mark_durable_active_turn(event, key)
+
+    runner._hmwa_resolve_session = _resolve_and_mark
+
+    async def execute(authority, ref, row):
+        generation = authority._handle(REF).execution_generation
+        if row["request_id"] == "steered":
+            steered = await correct(SimpleNamespace(authority=authority, actor=ACTOR), REF,
+                                    {"session_id": "s", "text": "actually stop and check prod",
+                                     "execution_generation": generation}, verb="steer")
+            assert steered["status"] == "queued"
+        tick = _loop_tick()
+        await GatewayRunner._handle_message_with_agent(runner, tick, tick.source, "route", 1)
+        authority.adopt_agent("s", generation, SimpleNamespace(steer=lambda text, human=True: True))
+        verdicts[row["request_id"]] = store._entries[key].active_turn_person_input
+        return "done"
+    monkeypatch.setattr(session_finite, "execute_finite_admission", execute)
+
+    try:
+        with db:
+            await _submit(authority, "steered")
+            await asyncio.wait_for(authority.sessions["s"].task, 5)
+            assert verdicts["steered"] is True
+            assert store.recover_interrupted_turns() == 1
+            saved = SessionEntry.from_dict(entry.to_dict())
+            resumed = runner._build_startup_resume_event(
+                _source(), saved.resume_turn_id, human=saved.resume_human, person_input=saved.resume_person_input,
+            )
+            reply, _ = await _timed_out_setup(monkeypatch, resumed)
+            assert "Please resend" in reply
+            await _submit(authority, "unsteered")
+            await asyncio.wait_for(authority.sessions["s"].task, 5)
+            assert verdicts["unsteered"] is False, "the latch belonged to the earlier generation only"
+    finally:
+        store.close_all_db_handles()

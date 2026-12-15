@@ -332,18 +332,29 @@ class SessionLifecycleMixin:
     def update_turn_person_input(self, session_key: str, token: Optional[str], person_input: bool) -> bool:
         """Re-judge who can resend the turn *token* owns (an in-band hand-off, a person's steer),
         leaving its ownership, start time and attended-progress flag as they were."""
+        def _resume_marked(entry: SessionEntry) -> bool:
+            # A shutdown pre-marked this same turn for resume before draining; crash recovery keeps
+            # that marker's verdict, so it follows the re-judgement too.
+            return bool(entry.resume_pending and entry.resume_turn_id == token)
+
         def _prepare(entry: SessionEntry):
             if not token or entry.active_turn_token != token:
                 return ("abort", None, None)
-            if entry.active_turn_person_input is person_input:
+            resume = _resume_marked(entry)
+            if entry.active_turn_person_input is person_input and (
+                    not resume or entry.resume_person_input is person_input):
                 return ("noop", None, None)
             candidate = entry.to_dict()
             candidate["active_turn_person_input"] = person_input
+            if resume:
+                candidate["resume_person_input"] = person_input
             return ("write", candidate, None)
 
         def _publish(current: SessionEntry, _state) -> bool:
             if current.active_turn_token != token:
                 return False
+            if _resume_marked(current):
+                current.resume_person_input = person_input
             current.active_turn_person_input = person_input
             return True
 
