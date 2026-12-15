@@ -167,7 +167,8 @@ async def test_concurrent_polls_rearm_one_real_drain_that_starts_the_fire_exactl
     live = authority.sessions[receipt['session_id']]
 
     polls = await asyncio.gather(*(session_cron.operation(authority, 'status', receipt) for _ in range(3)))
-    assert {poll['status'] for poll in polls} == {'queued'}
+    # A poll whose read lands after the re-armed claim validly sees it started.
+    assert 'queued' in {poll['status'] for poll in polls} <= {'queued', 'started'}
     await async_wait_until(lambda: starts, what='the re-armed drain starts the fire')
     rearmed = live.task
     status = await session_cron.operation(authority, 'status', receipt)
