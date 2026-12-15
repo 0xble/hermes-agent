@@ -111,6 +111,10 @@ def pending_oneshot(job: dict) -> bool:
         return False
     if not jobs.is_job_runnable(job) or jobs.is_terminal_job(job) or job.get("fire_claim") or job.get("run_claim"):
         return False
+    # trigger_job replaces next_run_at before the claim restores any saved slot.
+    # Until then we cannot count this manual dispatch as an independent wake.
+    if job.get("manual_run_at") is not None and job["manual_run_at"] == job.get("next_run_at"):
+        return False
     repeat = job.get("repeat")
     if not isinstance(repeat, dict) or repeat.get("times") != 1 or repeat.get("completed", 0) != 0:
         return False

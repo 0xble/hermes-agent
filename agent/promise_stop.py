@@ -92,14 +92,16 @@ def _cron_job_delivers_here(job_id: str) -> bool:
     # origin can be redirected to the home thread or top level.
     try:
         from cron.scheduler_delivery import _resolve_delivery_targets
-        targets = _resolve_delivery_targets(job)
+        from cron.scheduler_delivery_sessions import preserves_delivery_surface
+
+        return any(
+            tuple(str(t.get(k) or "") for k in ("platform", "chat_id", "thread_id")) == route
+            and preserves_delivery_surface(job, t)
+            for t in _resolve_delivery_targets(job) if isinstance(t, dict)
+        )
     except Exception:
         logger.warning("Promise guard could not resolve cron job %s delivery", job_id, exc_info=True)
         return False
-    return any(
-        tuple(str(t.get(k) or "") for k in ("platform", "chat_id", "thread_id")) == route
-        for t in targets if isinstance(t, dict)
-    )
 
 
 @dataclass
@@ -163,10 +165,9 @@ def _is_handle(name: str, arguments: dict, result: dict, seen: _WakeEvidence) ->
     if name in ("goal_set", "loop_set"):
         # Scan newest first. A committed control can end this lifecycle without
         # returning a state (pause/finish), but must not cancel other wakes.
-        if (name in seen.controls or action in {"status", "subgoal_add"}
-                or result.get("action", action) != action):
+        if name in seen.controls or action == "subgoal_add" or result.get("action", action) != action:
             return False
-        if result.get("persisted") is not True and result.get("status") != "applied":
+        if action != "status" and result.get("persisted") is not True and result.get("status") != "applied":
             return False
         if arguments.get("target"):
             # Session controls resolve both bare and qualified addresses before
@@ -185,6 +186,12 @@ def _is_handle(name: str, arguments: dict, result: dict, seen: _WakeEvidence) ->
                     target = target.partition("/")[2]
             if not requester or target != requester:
                 return False
+        if action == "status":
+            # An inactive or cleared readback invalidates older receipts. An
+            # active readback alone cannot establish that this turn armed it.
+            if "state" in result and _object(result["state"]).get("status") != "active":
+                seen.controls.add(name)
+            return False
         seen.controls.add(name)
         return (
             action in _GOAL_LOOP_WAKE_ACTIONS

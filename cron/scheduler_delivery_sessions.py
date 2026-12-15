@@ -114,6 +114,34 @@ def _target_mirror_eligible(
     return False
 
 
+def preserves_delivery_surface(job: dict, target: dict) -> bool:
+    """Require a stable destination without opening a thread or probing a live adapter."""
+    from cron.scheduler_delivery import _fresh_thread_overrides_origin_topic, _origin_thread_is
+    from gateway.config import Platform, load_gateway_config
+    from gateway.relay import relay_fronted_platforms
+
+    name, thread = target["platform"], target.get("thread_id")
+    origin = _target_matches_origin(_resolve_origin(job) or {}, name, target["chat_id"], thread)
+    mirror = _cron_mirror_delivery_enabled(job) and _target_mirror_eligible(
+        job, target, global_mirror=True, origin_match=origin)
+    if not thread:
+        return not mirror  # a continuable delivery may open a new thread
+    if not origin and not mirror:
+        return True
+    # Either transport may be live at send time. A flat origin can be seeded
+    # even with mirroring off, and adapter fallback may still prefer a thread.
+    configs = load_gateway_config().platforms
+    candidates = [configs.get(Platform(name.lower()))]
+    if name.lower() in relay_fronted_platforms():
+        candidates.append(configs.get(Platform.RELAY))
+    for config in candidates:
+        if _resolve_cron_surface_mode(config, name) == "in_channel":
+            return False
+        if mirror and origin and _origin_thread_is(job, thread) and _fresh_thread_overrides_origin_topic(config):
+            return False
+    return True
+
+
 def _inchannel_seed_allowed(*, is_dm: bool, user_id: Optional[str]) -> bool:
     """Whether the flat in_channel seed may run. Group keys are user-isolated
     (``…:group:<chat_id>:<user_id>``): seeding without a real user_id creates an orphan session no

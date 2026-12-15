@@ -186,6 +186,66 @@ def test_reused_cron_uses_persisted_destination_not_requested_name(monkeypatch, 
     readback.assert_called_once_with("resolved")
 
 
+@pytest.mark.parametrize("name", ["loop_set", "goal_set"])
+@pytest.mark.parametrize("state", [None, {"status": "paused"}, {"status": "done"}])
+def test_inactive_readback_only_invalidates_older_local_evidence(name, state):
+    active = {"success": True, "persisted": True, "state": {"status": "active"}}
+    start = (name, {"action": "set"}, active)
+    other = ("loop_set" if name == "goal_set" else "goal_set", {"action": "set"}, active)
+    read = (name, {"action": "status"}, {"success": True, "action": "status", "state": state})
+    current = (name, read[1], {**read[2], "state": active["state"]})
+    assert _gate(_agent(), _turn(start, read), IO_DEC3_PROMISE).continue_turn
+    assert not _gate(_agent(), _turn(read, start), IO_DEC3_PROMISE).continue_turn
+    assert not _gate(_agent(), _turn(other, start, read), IO_DEC3_PROMISE).continue_turn
+    assert not _gate(_agent(), _turn(start, current), IO_DEC3_PROMISE).continue_turn
+    assert _gate(_agent(), _turn(current), IO_DEC3_PROMISE).continue_turn
+    assert not _gate(_agent(), _turn(start, (name, {**read[1], "target": "elsewhere"}, read[2])),
+                     IO_DEC3_PROMISE).continue_turn
+
+
+@pytest.fixture
+def listed_origin(monkeypatch):
+    from cron import jobs
+
+    job = {"id": "listed", "schedule": {"kind": "once"}, "enabled": True, "deliver": "origin",
+           "origin": {"platform": "slack", "chat_id": "C0BN2V5734G", "thread_id": "1733000000.000001"},
+           "next_run_at": "2026-12-04T01:06:00Z", "repeat": {"times": 1, "completed": 0}}
+    monkeypatch.setattr(jobs, "get_raw_job", {job["id"]: job}.get)
+    check = ("cronjob_manage", {"action": "list", "job_id": job["id"]},
+             {"success": True, "jobs": [{"job_id": job["id"]}]})
+    return job, check
+
+
+@pytest.mark.parametrize("saved", [None, "2026-12-04T00:59:59Z", "2026-12-04T01:06:00Z"])
+def test_manual_run_before_claim_is_not_a_scheduled_wake(listed_origin, saved):
+    from cron import extra_fire, jobs
+
+    job, check = listed_origin
+    now = jobs._hermes_now().isoformat()
+    job.update(manual_run_at=now, next_run_at=now)
+    job[extra_fire.RESTORE_KEY] = saved
+    assert _gate(_agent(), _turn(check), IO_DEC3_PROMISE).continue_turn
+
+
+@pytest.mark.parametrize("relay,extra,attach,blocked", [
+    (False, {"cron_continuable_surface": "in_channel"}, False, True),
+    (True, {"slack": {"cron_continuable_surface": "in_channel"}}, False, True),
+    (False, {"cron_fresh_thread_per_run": True}, True, True),
+    (False, {"cron_fresh_thread_per_run": True}, False, False),
+    (False, {"cron_continuable_surface": "thread"}, True, False),
+])
+def test_exact_id_requires_stable_delivery_surface(monkeypatch, listed_origin, relay, extra, attach, blocked):
+    from gateway.config import GatewayConfig, Platform, PlatformConfig
+
+    job, check = listed_origin
+    job["attach_to_session"] = attach
+    config = GatewayConfig(platforms={Platform.RELAY if relay else Platform.SLACK:
+                                      PlatformConfig(enabled=True, extra=extra)})
+    monkeypatch.setattr("gateway.config.load_gateway_config", lambda: config)
+    monkeypatch.setattr("gateway.relay.relay_fronted_platforms", lambda: {"slack"} if relay else set())
+    assert _gate(_agent(), _turn(check), IO_DEC3_PROMISE).continue_turn is blocked
+
+
 @pytest.mark.parametrize("claim", ["fire_claim", "run_claim"])
 def test_claimed_one_shot_cannot_cover_its_own_dispatch(monkeypatch, claim):
     from cron import jobs

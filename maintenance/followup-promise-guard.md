@@ -20,7 +20,8 @@ handle from this turn:
 
 Check the final state, not just the original create receipt. The scheduler
 owns eligibility in `cron/jobs_oneshot.py`. A recurring job with a budget of
-1 run is not a one-shot. A claimed or started occurrence cannot detect its
+1 run is not a one-shot. A queued manual dispatch cannot stand in for the
+scheduled slot it temporarily replaced. A claimed or started occurrence cannot detect its
 own stall. An expired occurrence will be held as missed even if a listing
 still shows it as enabled. Check the stored record before display formatting
 can hide a pause marker. The profile scheduler must not be known inactive.
@@ -38,7 +39,11 @@ turn. An edit or resume only notifies the provider on a best-effort basis.
 Neither clears a reported registration failure or proves the new trigger.
 An independent registered check can still cover the promise.
 
-A later local pause, finish, clear or completion supersedes an earlier
+A resolved address alone is insufficient when the delivery policy can flatten
+an origin thread or open a different one. Check native and relay surfaces.
+
+A status read cannot establish a wake. A later inactive readback, local
+pause, finish, clear or completion supersedes an earlier
 active receipt for that lifecycle, not an independent wake. Compare the
 resolved target and requester on an applied control. An explicit address
 can still refer to this session.
