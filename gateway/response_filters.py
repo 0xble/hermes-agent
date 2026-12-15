@@ -182,16 +182,21 @@ def leftover_steer_verdict(text: str, agent: Any = None) -> Optional[bool]:
     part is judged alone."""
     parts = getattr(agent, "_steer_leftover_parts", None)
     if isinstance(parts, list) and parts and "\n".join(str(getattr(part, "text", "")) for part in parts) == text:
-        return any(_steer_part_person_input(part.text, getattr(part, "human", True)) for part in parts)
+        return any(_steer_part_person_input(part.text, getattr(part, "human", True), getattr(part, "person_input", None))
+                   for part in parts)
     if len(_STEER_ORIGIN_RE.split(text or "")) == 1:
         return None
     return _steer_part_person_input(text, True)
 
 
-def _steer_part_person_input(text: str, human: Any) -> bool:
-    """A person wrote some of this steer: a plain one when its submitter said so (``human``), else a
-    wrapped part whose origin is no bot post and whose own text (shared-session sender label dropped)
-    is no relay note. Text before the first wrapper is the person's literal input."""
+def _steer_part_person_input(text: str, human: Any, person_input: Any = None) -> bool:
+    """A person wrote some of this steer: the submitting event's recorded verdict (``person_input``)
+    when there is one, since an adapter batch's joined body no longer shows its relay headers on an
+    edge; else a plain one when its submitter said so (``human``), or a wrapped part whose origin is
+    no bot post and whose own text (shared-session sender label dropped) is no relay note. Text
+    before the first wrapper is the person's literal input."""
+    if isinstance(person_input, bool):
+        return person_input
     pieces = _STEER_ORIGIN_RE.split(text or "")
     if len(pieces) == 1:
         return human is not False

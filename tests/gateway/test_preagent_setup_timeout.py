@@ -941,3 +941,85 @@ async def test_restart_after_a_wrapped_relay_and_a_person_steer_run_in_band(tmp_
         assert "Please resend" in (reply or "")
     finally:
         store.close_all_db_handles()
+
+
+def _buffered_leftover(runner, *kinds: str):
+    """Undelivered steers in the agent's real buffer, as the turn hands them back: ``person`` and
+    ``relay``/``footer_relay`` go through the busy path's origin wrapper, ``plain_bot`` is an
+    unwrapped automation ``session.steer`` (``human=False``)."""
+    agent = _SteerBuffer()
+    for kind in kinds:
+        if kind == "plain_bot":
+            assert agent.steer("check the queue", human=False)
+        else:
+            assert agent.steer(_leftover_steer(runner, kind), human=True)
+    return agent, agent._drain_leftover_steer()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kinds", [("relay",), ("plain_bot",), ("person", "footer_relay"), ("person",)],
+                         ids=["relay", "plain_bot", "person+footer_relay", "person"])
+async def test_setup_timeout_of_a_leftover_steer_spooled_by_a_drain_follows_its_submitters(
+        tmp_path, monkeypatch, kinds):
+    """A drain spools a leftover steer that has no other pending input as a fresh event; the
+    shutdown path must stamp who wrote it while the agent still holds the submissions, or recovery
+    in a DM reads the wrapped text as the owner's (or a footer-last relay as automation)."""
+    import json
+    from gateway.run_pending_recovery import _recovered_followup_event
+    from tests.gateway.test_shutdown_followup_restart import _setup
+
+    runner, adapter, entry, source = _setup(tmp_path, monkeypatch)
+    agent, leftover = _buffered_leftover(runner, *kinds)
+    runner._session_state(entry.session_key).turn.agent = agent
+    runner._draining = True
+    monkeypatch.setattr("gateway.run._dequeue_pending_event", lambda adapter, key: None)
+    runner._promote_queued_event = lambda key, adapter, event: event
+    assert await runner._run_agent_drain_pending(
+        {"final_response": "done", "pending_steer": leftover}, adapter, source, entry.session_key) == (None, None)
+    [spool] = list((tmp_path / "pending_messages").glob("*.json"))
+    data = json.loads(spool.read_text())["data"]
+    recovered = _recovered_followup_event(data, source, source.user_id)
+    reply, _ = await _timed_out_setup(monkeypatch, recovered, source)
+    assert ("Please resend" in (reply or "")) is ("person" in kinds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["replay", "fifo"])
+@pytest.mark.parametrize("first,second,human", [
+    (f"status\n{_RELAY_FOOTER}", f"{_RELAY_FOOTER}\nnext", False),
+    (f"{_RELAY_FOOTER}\nstatus", "check this", True),
+], ids=["relay_batch", "relay_then_person_batch"])
+async def test_setup_timeout_of_an_undelivered_adapter_batch_steer_follows_the_batch(
+        monkeypatch, path, first, second, human):
+    """An adapter batch records its authors before joining, which moves each relay header off an
+    edge. Steered into a busy turn with ``human=True`` (pacing) and handed back undelivered, the
+    batch keeps that verdict, not one read from the joined body's edges."""
+    from tests.gateway.test_text_batch_flush_invariants import _Adapter
+
+    adapter = _Adapter()
+    adapter.release.set()
+    adapter._enqueue_text_event(_event(first))
+    adapter._enqueue_text_event(_event(second))
+    await asyncio.gather(*adapter._pending_text_batch_tasks.values())
+    batch, = adapter.dispatched
+    runner = _bare_runner()
+    from gateway.config import GatewayConfig
+    runner.config = GatewayConfig()
+    agent = _SteerBuffer()
+    monkeypatch.setattr(runner, "_needs_separate_reply", lambda key, agent, event: False, raising=False)
+    assert GatewayRunner._try_agent_verb(runner, agent, "steer", batch.text, KEY, event=batch)
+    leftover = agent._drain_leftover_steer()
+    state = SimpleNamespace(turn=SimpleNamespace(running_event=lambda: None, agent=agent))
+    monkeypatch.setattr(runner, "_pinned_channel_inputs", lambda key, prompt, source, internal: (None, source), raising=False)
+    monkeypatch.setattr(runner, "_session_state", lambda key: state, raising=False)
+    if path == "replay":
+        event = GatewayRunner._carry_over_event(runner, KEY, _source(), leftover)
+    else:
+        from gateway.run_turn_pending import _drain_leftover_steer
+        queued = []
+        monkeypatch.setattr(runner, "_enqueue_fifo", lambda key, event, adapter: queued.append(event), raising=False)
+        _drain_leftover_steer(runner, {"pending_steer": leftover}, object(), _source(), KEY, None, "queued",
+                              logger=SimpleNamespace(debug=lambda *a, **k: None))
+        (event,) = queued
+    reply, _ = await _timed_out_setup(monkeypatch, event)
+    assert ("Please resend" in (reply or "")) is human

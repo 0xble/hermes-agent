@@ -4,10 +4,13 @@ import contextvars
 import inspect
 
 
-def _call_with_steer_delivery(method, text: str, on_delivered=None, *, human: bool = True) -> bool:
-    """Native controls report insertion; legacy controls expose acceptance only."""
+def _call_with_steer_delivery(method, text: str, on_delivered=None, *, human: bool = True, person_input=None) -> bool:
+    """Native controls report insertion; legacy controls expose acceptance only. *person_input* is the
+    submitting event's authorship verdict, kept apart from the ``human`` pacing flag."""
     parameters = inspect.signature(method).parameters
     kwargs = {}
+    if person_input is not None and "person_input" in parameters:
+        kwargs["person_input"] = person_input
     if on_delivered is not None and "on_delivered" in parameters:
         kwargs["on_delivered"] = on_delivered
     if "human" in parameters:

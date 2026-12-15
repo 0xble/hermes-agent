@@ -21,7 +21,7 @@ from agent.i18n import t
 from agent.session_activity import format_iteration_progress
 from gateway.compression_probe import UnreadableLockEpisodes
 from gateway.config import Platform
-from gateway.platforms.event import MessageEvent, MessageType, turn_origin_for_event
+from gateway.platforms.event import MessageEvent, MessageType, carries_person_input, turn_origin_for_event
 from gateway.response_filters import (
     STEER_ORIGIN_CLOSE,
     STEER_ORIGIN_OPEN,
@@ -347,7 +347,6 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
             if opener is None or not private or await self._private_turn_may_start(session_key, opener):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                 if opener is not None and not private:
                     # Who can resend follows the input about to run; ownership stays the opener's.
-                    from gateway.platforms.event import carries_person_input
                     await self._retarget_resend_authorship(opener, carries_person_input(follow_up))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                 return True
             for event, verdict in held:
@@ -576,11 +575,11 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
         return accepted
 
     def _steer_running_agent(
-        self, running_agent: Any, text: str, *, on_delivered=None, human: bool = True,
+        self, running_agent: Any, text: str, *, on_delivered=None, human: bool = True, person_input=None,
     ) -> bool:
         """``running_agent.steer(text)`` plus fan-out to its active subagents (see
         :meth:`_steer_active_subagents`); True when the parent or any child queued it."""
-        accepted = _call_with_steer_delivery(running_agent.steer, text, on_delivered, human=human)
+        accepted = _call_with_steer_delivery(running_agent.steer, text, on_delivered, human=human, person_input=person_input)
         child_accepted = bool(self._steer_active_subagents(running_agent, text, human=human))
         if child_accepted and not accepted and on_delivered is not None:
             # Child-only acceptance: the parent never owns the text, so its callback will not fire.
@@ -1011,9 +1010,11 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
                 functools.partial(self._fold_into_running_turn, running_agent, session_key, event)
                 if event is not None else None
             )
+            # Pacing stays human; who wrote it (an adapter batch's joined relays) travels separately.
+            authorship = {"person_input": carries_person_input(event) if event is not None else None}
             if verb == "steer":
-                return self._steer_running_agent(running_agent, call_text, on_delivered=on_delivered, human=True)
-            return _call_with_steer_delivery(getattr(running_agent, verb), call_text, on_delivered, human=True)
+                return self._steer_running_agent(running_agent, call_text, on_delivered=on_delivered, human=True, **authorship)
+            return _call_with_steer_delivery(getattr(running_agent, verb), call_text, on_delivered, human=True, **authorship)
         except Exception as exc:
             logger.warning("Gateway %s failed for session %s: %s", verb, session_key, exc)
             return False
@@ -1055,7 +1056,6 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
         running = turn.running_event()  # a drained queued follow-up's event, else the opener's
         if running is not None:
             running.clear_turn_origin()  # a person's input joined it: no longer only a Hermes wake's
-        from gateway.platforms.event import carries_person_input
         if carries_person_input(event):  # a relay's /steer stays automation for the resend verdict
             self._person_joined_running_turn(session_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         if running is not None and running is not event:
@@ -1752,7 +1752,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
             accepted = self._steer_running_agent(
                 running_agent, self._steer_text_with_origin(steer_text, event),
                 on_delivered=functools.partial(self._fold_into_running_turn, running_agent, quick_key, event),
-                human=True,
+                human=True, person_input=carries_person_input(event),
             )
         except Exception as exc:
             logger.warning("Steer failed for session %s: %s", quick_key, exc)

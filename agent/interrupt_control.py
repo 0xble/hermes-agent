@@ -164,13 +164,15 @@ def _ic_slot(agent, lock_attr: str, slot: str):
 class SteerPart(NamedTuple):
     """One buffered steer. ``ticket`` names one submission (a gateway transfer); ``voice`` is the mode the
     surface said it was spoken in (agent/voice_turn_route.py ``VOICE_ASIDE_MODES``), None when typed;
-    ``human`` is the submitter's ``steer(human=...)``, kept per submission because a leftover hand-back
+    ``human`` is the submitter's ``steer(human=...)`` (pacing) and ``person_input`` the submitting event's
+    own authorship verdict when the surface recorded one, kept per submission because a leftover hand-back
     joins the parts' text (gateway.response_filters.leftover_steer_verdict)."""
     ticket: Any
     text: str
     voice: Optional[str] = None
     on_delivered: Optional[Callable[[], None]] = None
     human: bool = True
+    person_input: Optional[bool] = None
 
 
 def _steer_parts(agent) -> list[SteerPart]:
@@ -448,7 +450,7 @@ class InterruptControlMixin:
 
     def steer(
         self, text: str, *, ticket=None, on_delivered: Optional[Callable[[], None]] = None,
-        human: bool = True, voice: Optional[str] = None,
+        human: bool = True, voice: Optional[str] = None, person_input: Optional[bool] = None,
     ) -> bool:
         """Queue text for delivery as its own user row after the current tool batch finishes (no
         interrupt); multiple calls concatenate with newlines. ``human`` identifies a real user
@@ -460,12 +462,12 @@ class InterruptControlMixin:
             # A consumer must see the intervention flag before it can drain the human text.
             if human:
                 self._turn_user_intervened = True
-            _set_steer_parts(self, _steer_parts(self) + [SteerPart(ticket, cleaned, voice, on_delivered, human)])
+            _set_steer_parts(self, _steer_parts(self) + [SteerPart(ticket, cleaned, voice, on_delivered, human, person_input)])
         return True
 
     def redirect(
         self, text: str, *, on_delivered: Optional[Callable[[], None]] = None,
-        human: bool = True, voice: Optional[str] = None,
+        human: bool = True, voice: Optional[str] = None, person_input: Optional[bool] = None,
     ) -> bool:
         """Redirect the active turn without converting it into a new task: during a model request only that
         request is cancelled (completed messages kept, partial reasoning becomes assistant context, the
@@ -502,6 +504,8 @@ class InterruptControlMixin:
                 options["on_delivered"] = on_delivered
             if voice is not None:
                 options["voice"] = voice
+            if person_input is not None:
+                options["person_input"] = person_input
             accepted = self.steer(cleaned, **options)
             if accepted:
                 tracker = getattr(self, "_tool_worker_threads", None)
