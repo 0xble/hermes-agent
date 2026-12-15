@@ -668,19 +668,70 @@ async def test_tool_fences_the_running_follow_up_not_the_chain_opener(runtime, r
 
 
 @pytest.mark.asyncio
-async def test_held_row_refuses_late_input_quietly_and_drops_queued_preparation(runtime):
+@pytest.mark.parametrize("phase", ["waiting", "pending", "failed"])
+async def test_held_row_refuses_late_input_quietly_in_every_phase(runtime, phase):
     from gateway.platforms.base import MessageEvent
+
+    r = runtime
+    r.state.update(target="Successor", phase=phase, preparation={"items": []}, auto_retries=5)
+    await retire.save(r.runner, r.source, r.state)
+    user = MessageEvent(text="late message", source=r.source)
+    # Positive control: an ordinary failure admits the user so the agent can retry or cancel.
+    assert await retire.intercept(r.runner, user) == (None if phase == "failed" else retire.NOTICE)
+    await retire.resume_all(r.runner)
+    held = await retire.load(r.runner, r.source)
+    assert held["disposition"]["status"] == "merge_receipt_missing" and held["phase"] == phase
+    assert await retire.intercept(r.runner, user) == ""
+    assert await retire.load(r.runner, r.source) == held
+    r.adapter.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", [True, False])
+async def test_in_band_drain_drops_a_preparation_queued_before_the_hold(runtime, held, monkeypatch):
+    """The in-band follow-up drain bypasses admission: it must recheck the queued preparation."""
+    from gateway import run_turn_followup_ack as ack
+    from gateway.platforms.base import MessageEvent, ProcessingOutcome
+    from gateway.run_turn import GatewayTurnMixin
+    from gateway.session_state import TurnState
+    from gateway.turn_context import TurnContext
 
     r = runtime
     r.state.update(target="Successor", phase="waiting", preparation={"items": []})
     await retire.save(r.runner, r.source, r.state)
-    user = MessageEvent(text="late message", source=r.source)
-    preparation = MessageEvent(text="prepare", source=r.source, internal=True,
+    preparation = MessageEvent(text="prepare", source=r.source, internal=True, message_id="m1",
                                metadata={"retirement_generation": "gen"})
-    assert await retire.intercept(r.runner, user) == retire.NOTICE
-    await retire.resume_all(r.runner)
-    assert (await retire.load(r.runner, r.source))["disposition"]["status"] == "merge_receipt_missing"
-    assert await retire.intercept(r.runner, user) == ""
-    assert not await retire.preparation_is_current(r.runner, preparation)
-    assert await retire.preparation_is_current(r.runner, user)
+    if held:
+        await retire.resume_all(r.runner)
+        assert (await retire.load(r.runner, r.source))["disposition"]["status"] == "merge_receipt_missing"
+    hooks = []
+
+    async def hook(adapter, event, name, *args):
+        hooks.append((event, name, *args))
+
+    async def in_executor(fn, *args):
+        return fn(*args)
+
+    monkeypatch.setattr(ack, "_run_followup_processing_hook", hook)
+    turn = TurnState(event=preparation)
+    runner = r.runner
+    runner._MAX_INTERRUPT_DEPTH = 5
+    runner._session_state = lambda _: SimpleNamespace(turn=turn, conversation=SimpleNamespace())
+    runner._run_in_executor_with_context = in_executor
+    runner._prepare_profile_scoped_inbound_message_text = AsyncMock(side_effect=lambda **kw: kw["event"].text)
+    runner._reply_anchor_for_event = lambda event: None
+    runner._pinned_channel_inputs = lambda key, prompt, source, **kw: (prompt, source)
+    runner._persist_prompt_pins = AsyncMock()
+    runner._intake_adapter_for = lambda source: r.adapter
+    runner._quiet_turn_progress = lambda event: True
+    runner._refresh_agent_cache_message_count = AsyncMock()
+    runner._post_turn_goal_identity = lambda event, **_: {}
+    runner._run_agent = AsyncMock(return_value={"final_response": "", "messages": []})
+    ctx = TurnContext(source=r.source, session_key=r.entry.session_key, session_id=r.entry.session_id,
+                      run_generation=1, history=[])
+    await GatewayTurnMixin._run_agent_queued_followup(
+        runner, ctx, r.adapter, preparation.text, preparation, "", {"interrupted": True, "messages": []}, None)
+    assert runner._run_agent.await_count == (0 if held else 1)
+    assert hooks[0][1] == "on_processing_start"
+    assert hooks[-1][1:] == ("on_processing_complete", ProcessingOutcome.SUCCESS)
     r.adapter.send.assert_not_awaited()

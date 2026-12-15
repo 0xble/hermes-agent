@@ -334,6 +334,10 @@ async def intercept(runner, event):
     preparation = (getattr(event, "metadata", None) or {}).get("retirement_generation")
     if event.internal and preparation and not _accepts_preparation(state, preparation):
         return ""
+    if state and not event.internal and _missing_merge_receipt(state):
+        # A held row's topic is confirmed gone, whatever its phase: refuse late input
+        # without posting into it or admitting a turn. Cancellation stays on the tool.
+        return ""
     if state and state["phase"] == "failed" and not event.internal and not state.get("user_active_at"):
         # Working in the topic again after a failure means it stays: no automatic retry.
         state["user_active_at"] = time.time()
@@ -348,8 +352,7 @@ async def intercept(runner, event):
         # Already-owned completion work may settle while retirement waits. The
         # admission fence is for new user work, not a way to discard results.
         return None
-    # A held row's topic is confirmed gone: refuse late input without posting into it.
-    return "" if _missing_merge_receipt(state) else NOTICE
+    return NOTICE
 
 
 async def preparation_is_current(runner, event) -> bool:
