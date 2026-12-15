@@ -660,6 +660,32 @@ def test_newest_unreadable_claude_snapshot_is_not_skipped_for_an_older_healthy_o
     assert verdict.usable is False
 
 
+def test_newest_reading_of_any_claude_model_decides():
+    """A newer walled reading stored under another Claude model still describes the account."""
+    model = "claude-sonnet-5-5"
+    healthy = dict(_claude("a", week=0.1)["quota"], observed_at=NOW - 3600)
+    walled = dict(_claude("a", week=0.9)["quota"], observed_at=NOW - 60)
+    cred = {"provider": "claude", "label": "a", "quota": healthy,
+            "model_quotas": {model: healthy, "claude-opus-5-5": walled}}
+    assert klc.judge_pool([cred], "claude", model, "P2", klc.settings(_config()), NOW).usable is False
+
+
+@pytest.mark.parametrize("window", ["week", "five"])
+def test_over_full_claude_reading_excludes_only_that_credential(window):
+    """An over-full reading is malformed for floors, not a missing window; a valid sibling launches."""
+    bad = _claude("a", **{"week": 0.1, window: 1.2} if window == "five" else {"week": 1.2})
+    good = _claude("b", week=0.1)
+    cfg = klc.settings(_config())
+    assert klc.judge_pool([bad], "claude", "claude-sonnet-5-5", "P2", cfg, NOW).usable is False
+    assert klc.judge_pool([bad, good], "claude", "claude-sonnet-5-5", "P2", cfg, NOW).usable is True
+
+
+def test_over_full_codex_reading_is_exhausted():
+    model = "gpt-6.2-sol"
+    cred = _codex("c", week=1.2)
+    assert klc.judge_pool([cred], "codex", model, "P2", klc.settings(_config()), NOW).usable is False
+
+
 def test_non_claude_pools_keep_model_specific_precedence():
     """Codex windows are not one account-wide reading: the model's own walled reading still decides."""
     model = "gpt-6.2-sol"

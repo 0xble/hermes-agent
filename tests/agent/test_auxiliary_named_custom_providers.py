@@ -309,6 +309,25 @@ class TestProvidersDictApiModeAnthropicMessages:
         )
         assert async_model == "claude-opus-4-7"
 
+    def test_anthropic_entry_headers_cannot_name_a_card(self, tmp_path, monkeypatch):
+        """Entry headers merged by with_options are a fresh client: the proxy-only headers are
+        stripped again, so a configured card or class header never reaches the wire."""
+        from agent.proxy_request_class import CARD_HEADER, HEADER
+        monkeypatch.setenv("MYRELAY_API_KEY", "sk-test")
+        _write_config(tmp_path, {"providers": {"myrelay": {
+            "name": "myrelay", "base_url": "https://example-relay.test/anthropic",
+            "key_env": "MYRELAY_API_KEY", "api_mode": "anthropic_messages",
+            "default_model": "claude-opus-4-7",
+            "extra_headers": {"X-Gateway-Token": "gw-1", CARD_HEADER: "t_configured", HEADER: "interactive"},
+        }}})
+        from agent.auxiliary_client import AnthropicAuxiliaryClient, resolve_provider_client
+        client, _ = resolve_provider_client("myrelay", async_mode=False)
+        assert isinstance(client, AnthropicAuxiliaryClient)
+        sdk_headers = {k.lower(): v for k, v in client._real_client._custom_headers.items()}
+        assert sdk_headers.get("x-gateway-token") == "gw-1"
+        assert CARD_HEADER.lower() not in sdk_headers
+        assert HEADER.lower() not in sdk_headers
+
 
 
 

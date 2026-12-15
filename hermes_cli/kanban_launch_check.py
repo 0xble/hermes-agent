@@ -253,13 +253,14 @@ def _float(value: Any) -> Optional[float]:
 
 
 def _fraction(value: Any, scale: float = 1.0) -> Optional[float]:
-    """A used share in [0, 1], or None when missing or out of range. A negative or over-full
-    reading is malformed, never extra capacity."""
+    """A used share, or None when missing or negative. A negative reading is malformed, never
+    extra capacity. An over-full reading is kept, so a non-reserve pool treats it as exhausted;
+    reserve pools reject it as malformed in ``judge_pool``."""
     used = _float(value)
     if used is None:
         return None
     used /= scale
-    return used if 0.0 <= used <= 1.0 else None
+    return used if used >= 0.0 else None
 
 
 def _windows(signals: Mapping[str, Any], now: float) -> list[tuple[str, float, Optional[float]]]:
@@ -336,16 +337,18 @@ def _has_signals(reading: Any) -> bool:
 def _newest_reading(cred: Mapping[str, Any], model: str, pool: str) -> Optional[Mapping[str, Any]]:
     """The reading that describes this credential's current state for ``model``.
 
-    Claude's unified windows are account-wide, so the most recently observed snapshot decides
-    even when its signals are empty or malformed; the caller then rejects it rather than falling
-    back to an older healthy one. A snapshot with no valid timestamp loses to one that has it.
-    Other pools keep model-specific precedence: the model's own reading, else the credential's."""
+    Claude's unified windows are account-wide, so the most recently observed snapshot across the
+    credential's shared reading and EVERY model's reading decides, even when its signals are
+    empty or malformed; the caller then rejects it rather than falling back to an older healthy
+    one. A snapshot with no valid timestamp loses to one that has it. Other pools keep
+    model-specific precedence: the model's own reading, else the credential's."""
     quotas = cred.get("model_quotas")
     own = quotas.get(model) if isinstance(quotas, Mapping) else None
     shared = cred.get("quota")
     if pool not in ACCOUNT_WIDE_POOLS:
         return own if _has_signals(own) else shared if _has_signals(shared) else None
-    snapshots = [r for r in (own, shared) if isinstance(r, Mapping) and r]
+    every = [shared, *(quotas.values() if isinstance(quotas, Mapping) else ())]
+    snapshots = [r for r in every if isinstance(r, Mapping) and r]
     if not snapshots:
         return None
     return max(snapshots, key=lambda r: _epoch(r.get("observed_at")) or float("-inf"))
@@ -378,7 +381,7 @@ def judge_pool(files: Sequence[Mapping[str, Any]], pool: str, model: str, level:
             # Floors cannot be checked without a fresh, valid reading of BOTH the weekly and the
             # 5-hour window, each with a reset still ahead. Anything less excludes only this
             # credential; its siblings are judged on their own readings.
-            if not _reading_fresh(source, cfg, now) or not all(
+            if not _reading_fresh(source, cfg, now) or any(used > 1.0 for _, used, _ in windows) or not all(
                     any(w == name and reset is not None and reset > now for w, _, reset in windows)
                     for name in ("week", "5h")):
                 continue

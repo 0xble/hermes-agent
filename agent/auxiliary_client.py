@@ -5276,6 +5276,10 @@ def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResul
                 # Same entry headers as the two OpenAI-wire arms; ``with_options`` merges onto the
                 # beta/credential-Omit headers the builder installed (#109595).
                 real_client = real_client.with_options(default_headers=entry_headers)
+                # with_options builds a new client from the merged headers; strip the proxy-only
+                # ones again so only the request class and card scope ever set them.
+                from agent.proxy_request_class import protect_request_class_redirects
+                protect_request_class_redirects(real_client)
         except ImportError:
             logger.warning("Named custom provider %r declares api_mode=anthropic_messages but the anthropic SDK "
                            "is not installed — falling back to OpenAI-wire.", provider)
