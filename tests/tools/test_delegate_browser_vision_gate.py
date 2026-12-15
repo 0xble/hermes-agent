@@ -353,3 +353,19 @@ def test_urlless_fallback_on_a_dedicated_branch_needs_endpoint_independent_visio
            "providers": {provider: {"base_url": "https://proxy.invalid/B",
                                     "models": {"chat": {"supports_vision": not main_sees}}}}}
     _assert_route_sees(cfg, {"provider": provider, "model": "chat"}, False, fallback=True)
+
+
+@pytest.mark.parametrize("denial", ["main", "entry"])
+@pytest.mark.parametrize("provider, main_url", [("openrouter", "https://openrouter.ai/api/v1"),
+                                                ("custom", "https://proxy.invalid/A")])
+def test_text_only_declaration_still_denies_a_urlless_fallback_on_a_dedicated_branch(provider, main_url, denial):
+    # The endpoint is unknown, so it may be the declared text-only one: positive lower-priority metadata
+    # (a model_overrides default the catalog lookup returns) must not re-grant the browser.
+    cfg = {"model": {"default": "chat", "provider": provider, "base_url": main_url},
+           "providers": {provider: {"base_url": "https://proxy.invalid/B"}},
+           "model_overrides": {provider: {"_default": {"supports_vision": True}}}}
+    if denial == "main":
+        cfg["model"]["supports_vision"] = False
+    else:
+        cfg["providers"][provider]["models"] = {"chat": {"supports_vision": False}}
+    _assert_route_sees(cfg, {"provider": provider, "model": "chat"}, False, fallback=True)

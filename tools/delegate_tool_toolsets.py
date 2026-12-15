@@ -138,6 +138,7 @@ def _vision_route_config(cfg: dict, identity: str, model: str, base_url: str, *,
     """Expose only the selected provider's evidence, never a namesake or an unrelated endpoint. A fallback without
     its own URL resolves through its provider entry (``resolve_provider_client``), so it lands at the entry's
     endpoint before the main route's."""
+    from agent.image_routing import _coerce_capability_bool, _model_supports_vision_override
     from hermes_cli.providers import get_provider
     from hermes_cli.route_identity import normalize_route_base_url
     from hermes_cli.runtime_provider_custom import _entry_url, named_custom_provider_config_path
@@ -170,6 +171,11 @@ def _vision_route_config(cfg: dict, identity: str, model: str, base_url: str, *,
 
     # The main flag and the provider entry each describe one endpoint, so each applies only where the route lands.
     if base_url and not (at_target(main_endpoint) or at_target(entry_endpoint)):
+        return None
+    # An unknown endpoint could be the one a text-only declaration describes, so any such denial still holds:
+    # stripping it would let lower-priority metadata (a catalog default) re-grant the browser.
+    if target is None and False in (_coerce_capability_bool(main.get("supports_vision")) if is_main else None,
+                                    _model_supports_vision_override(entry.get("models"), model)):
         return None
     if is_main and target != "" and not at_target(main_endpoint):
         scoped = {**scoped, "model": {k: v for k, v in main.items() if k not in ("supports_vision", "provider")}}
