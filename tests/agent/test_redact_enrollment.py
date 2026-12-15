@@ -36,6 +36,14 @@ def test_serialized_and_grouped(monkeypatch, scrub):
     assert 'ABCDEFGH' not in json.loads(scrub(json.dumps({'text': 'secret="ABCDEFGH234567AB"'})))['text']
 
 
+@pytest.mark.parametrize('flag', ['file_read', 'code_file'])
+def test_source_expressions(flag):
+    text = 'dict(parent.scope, **child, secret=secret) if secret == expected else None'
+    result = (redact.redact_sensitive_text(text, file_read=True) if flag == 'file_read'
+              else redact.redact_sensitive_text(text, code_file=True))
+    assert result == text
+
+
 def test_registered_value_first(monkeypatch):
     monkeypatch.setattr(redact, '_redact_enabled', lambda: False)
     value = 'firstpart;remainingpart'
@@ -47,7 +55,8 @@ def test_registered_value_first(monkeypatch):
 
 
 @pytest.mark.parametrize('scrub', [redact.redact_sensitive_text, redact.redact_derived_text])
-@pytest.mark.parametrize('template', ['Setup key:\n{}', 'secret="{}"', 'secret={}', 'TOTP:\t{}'])
+@pytest.mark.parametrize('template', ['Setup key:\n{}', 'secret="{}"', 'secret={}', 'TOTP:\t{}',
+    'Enrollment\nsecret={}', 'otpauth://totp/example?secret={}&issuer=demo'])
 def test_escape_boundaries(monkeypatch, scrub, template):
     monkeypatch.setattr(redact, '_redact_enabled', lambda: False)
     for seed in ('ABCD EFGH 2345 67AB', 'ABCDEFGH234567AB'):

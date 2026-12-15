@@ -148,23 +148,28 @@ def test_unknown_inventory(desktop, action):
 
 
 @pytest.mark.parametrize('action', ['capture', 'click'])
-@pytest.mark.parametrize('label', ['Setup key', 'Scan with your authenticator'])
+@pytest.mark.parametrize('label', ['Setup key', 'Scan with your authenticator', '2FA', 'TOTP'])
 def test_qr_label_only(desktop, action, monkeypatch, label):
     from tools.computer_use.backend import CaptureResult, UIElement
     desktop.capture = lambda **kw: CaptureResult('som', 900, 600, 'AAAA', [
-        UIElement(1, 'label', label)])
+        UIElement(1, 'label', label), UIElement(2, 'label', 'Scan QR code')])
     monkeypatch.setattr(tool, '_capture_view', lambda *_: pytest.fail('exposed QR'))
     assert 'enrollment' in tool.handle_computer_use({'action': action, 'coordinate': [2, 2], 'capture_after': True})
 
 
-def test_vision_tree_before_discard(monkeypatch):
+@pytest.mark.parametrize('elements', [
+    [{'label': 'Setup key'}],
+    [{'label': '2FA', 'metadata': '.' * 200}, {'label': 'Scan QR code'}],
+    'Scan QR code\n# 2FA',
+])
+def test_vision_tree_before_discard(monkeypatch, elements):
     from types import SimpleNamespace
     from tools.computer_use.cua_backend import CuaDriverBackend
     backend = object.__new__(CuaDriverBackend)
     monkeypatch.setattr(backend, '_session', SimpleNamespace(capabilities_discovered=True, _has_tool=lambda _: False), raising=False)
     monkeypatch.setattr(backend, '_gws_args', lambda: {})
     monkeypatch.setattr(backend, '_call_capture_tool', lambda *_: {
-        'images': ['AAAA'], 'structuredContent': {'elements': [{'label': 'Setup key'}]}})
+        'images': ['AAAA'], 'structuredContent': {'elements': elements}})
     assert backend._capture_vision()[0] is None
 
 
