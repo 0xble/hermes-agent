@@ -392,3 +392,101 @@ async def test_retired_attempt_retry_only_reads_its_receipt(tmp_path, monkeypatc
     finally:
         await client.close()
         owner.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['none', 'launcher_exited', 'UPDATE task_runs SET claim_expires=1',
+                                    'UPDATE tasks SET claim_expires=1',
+                                    "UPDATE tasks SET status='ready',current_run_id=NULL"])
+async def test_claim_lost_after_wake_before_bind(tmp_path, monkeypatch, change):
+    """A poll wakes the failed drain after a successful eligibility read. If the launcher exits,
+    a lease expires or the dispatcher reclaims before the recovered worker binds, the real bind
+    refuses: no worker_bound event, no execution and no replacement admission."""
+    from dataclasses import asdict
+    from gateway import run, session_local_recovery
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
+    from gateway.session_contract import SessionRef
+    from gateway.session_controls import AuthorityConnection
+    from gateway.session_kanban import bind_worker_context, run_task
+    from gateway.session_policy import restore_policy
+    from hermes_cli.kanban_db_connect import connect
+    from hermes_cli.kanban_db_dispatch import _set_worker_pid
+    from hermes_state_local import local_receipt
+    from hermes_state_runtime import RuntimeStoreError, list_session_admissions
+    from tests.fakes.runtime_owner import initialize_session_authority
+
+    task, _, _, params = _claimed_card(tmp_path, monkeypatch)
+    monkeypatch.setattr(run, '_load_gateway_config', lambda: {
+        'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': []}})
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(os, 'environ', dict(os.environ))
+    store = SessionStore(tmp_path / 'sessions', GatewayConfig())
+    runner = SimpleNamespace(session_store=store, _session_db=store._db, adapters={}, _draining=False,
+                             _cached_agent_for=lambda route: None, _adapter_for_source=lambda source: None)
+    owner = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='fixture')
+    client = AuthorityConnection(owner, object(), {'user_id': 'owner', 'native_bootstrap': True})
+    restore = session_local_recovery.restore_local_session
+    failed, woken, proceed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    loop = asyncio.get_running_loop()
+    bound, executed = [], []
+
+    def preflight(*args):
+        if not failed.is_set() and list_session_admissions(owner.db, session_id=args[1]):
+            loop.call_soon_threadsafe(failed.set)
+            raise RuntimeError('preclaim failure')
+        return restore(*args)
+
+    async def execute(authority, ref, row):
+        woken.set()
+        await proceed.wait()
+        frame = {'policy': asdict(restore_policy(local_receipt(authority.db, ref.session_id)['policy']))}
+        try:
+            await asyncio.to_thread(bind_worker_context, frame)
+        except RuntimeStoreError as exc:
+            bound.append(str(exc))
+            raise
+        bound.append('bound')
+        executed.append(row['admission_id'])
+        return 'ok'
+
+    monkeypatch.setattr('gateway.session_finite.execute_finite_admission', execute)
+    monkeypatch.setattr('gateway.session_kanban._watch_submitter', lambda *_: None)
+    try:
+        with closing(connect(board='owned')) as board:
+            _set_worker_pid(board, task.id, os.getpid())
+            monkeypatch.setattr(session_local_recovery, 'restore_local_session', preflight)
+            accepted = await run_task(client, params)
+            sid, aid = accepted['session_id'], accepted['receipt']['admission_id']
+            ref, live = SessionRef(owner.profile_id, sid), owner.sessions[sid]
+            await asyncio.wait_for(failed.wait(), 5)
+            with pytest.raises(RuntimeError, match='preclaim failure'):
+                await live.task
+            # The eligibility read succeeds against an intact claim and wakes the FIFO once.
+            await client.receipt(ref, {'admission_id': aid})
+            await asyncio.wait_for(woken.wait(), 5)
+            assert live.kanban_recovery == aid
+            if change == 'launcher_exited':
+                monkeypatch.setattr('hermes_cli.kanban_db_dispatch._worker_alive', lambda *_: False)
+            elif change != 'none':
+                board.execute(change)
+                board.commit()
+            proceed.set()
+            if change == 'none':
+                await live.task
+                assert bound == ['bound'] and executed == [aid]
+            else:
+                # The owner books the refused turn; only the bind's refusal matters here.
+                await asyncio.gather(live.task, return_exceptions=True)
+                assert bound == ['stale_kanban_claim'] and not executed
+                assert not board.execute("SELECT 1 FROM task_events WHERE kind='worker_bound'").fetchone()
+                # A later poll cannot wake it a second time.
+                await client.receipt(ref, {'admission_id': aid})
+                assert bound == ['stale_kanban_claim']
+            rows = list_session_admissions(owner.db, session_id=sid, pending_only=False)
+            assert [r['admission_id'] for r in rows] == [aid]
+            assert owner.db._conn.execute('SELECT COUNT(*) FROM session_admissions').fetchone()[0] == 1
+    finally:
+        proceed.set()
+        await client.close()
+        owner.db.close()
