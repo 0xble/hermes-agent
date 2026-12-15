@@ -174,12 +174,28 @@ _STEER_ORIGIN_RE = re.compile(re.escape(STEER_ORIGIN_OPEN) + r"(\{[^\n]*\})\n" +
 _SHARED_SENDER_LABEL_RE = re.compile(r"\[[^\[\]\n]*\] ")  # label_shared_sender's prefix
 
 
-def leftover_steer_person_input(text: str) -> bool:
-    """A person wrote some of this leftover steer: a part whose origin is no bot post and whose
-    own text (shared-session sender label dropped) is no relay note. Unwrapped text, such as
-    interrupt text, is the person's literal input."""
+def leftover_steer_verdict(text: str, agent: Any = None) -> Optional[bool]:
+    """Whether a person wrote some of this leftover steer, judged per submission: True or False, or
+    None for bare text (interrupt text), which the event's own fields judge. *agent*'s last leftover
+    drain keeps each part's text and ``human`` flag (``_steer_leftover_parts``), so a plain
+    ``session.steer`` joined after a wrapped relay stays the person's. Without it, each origin-wrapped
+    part is judged alone."""
+    parts = getattr(agent, "_steer_leftover_parts", None)
+    if isinstance(parts, list) and parts and "\n".join(str(getattr(part, "text", "")) for part in parts) == text:
+        return any(_steer_part_person_input(part.text, getattr(part, "human", True)) for part in parts)
+    if len(_STEER_ORIGIN_RE.split(text or "")) == 1:
+        return None
+    return _steer_part_person_input(text, True)
+
+
+def _steer_part_person_input(text: str, human: Any) -> bool:
+    """A person wrote some of this steer: a plain one when its submitter said so (``human``), else a
+    wrapped part whose origin is no bot post and whose own text (shared-session sender label dropped)
+    is no relay note. Text before the first wrapper is the person's literal input."""
     pieces = _STEER_ORIGIN_RE.split(text or "")
-    if len(pieces) == 1 or pieces[0].strip():
+    if len(pieces) == 1:
+        return human is not False
+    if pieces[0].strip():
         return True
     for origin, body in zip(pieces[1::2], pieces[2::2]):
         try:

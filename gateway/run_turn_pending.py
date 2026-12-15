@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from gateway.response_filters import leftover_steer_person_input
+from gateway.response_filters import leftover_steer_verdict
 
 
 def _drain_leftover_steer(
@@ -48,8 +48,8 @@ def _drain_leftover_steer(
             steer_event = MessageEvent(
                 text=leftover_steer, source=steer_source, channel_prompt=steer_prompt,
             )
-            if not leftover_steer_person_input(leftover_steer):
-                steer_event._merged_person_input = False
+            turn = self._session_state(session_key).turn if session_key else None
+            steer_event._merged_person_input = leftover_steer_verdict(leftover_steer, getattr(turn, "agent", None))
             if session_key:
                 self._enqueue_fifo(session_key, steer_event, adapter)
             logger.debug(

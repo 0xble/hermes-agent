@@ -28,7 +28,7 @@ from gateway.response_filters import (
     apply_agent_origin_reply_expectation,
     is_agent_origin_text,
     is_passive_fyi_relay_event,
-    leftover_steer_person_input,
+    leftover_steer_verdict,
 )
 from gateway.session import SessionSource
 from gateway.session_identity import receiving_bridge_home
@@ -116,13 +116,13 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
         ``1`` is never run as a command or taken as a prompt reply when the drain replays it.
         """
         prompt, pinned_source = self._pinned_channel_inputs(session_key, None, source, internal=True)
-        running = self._session_state(session_key).turn.running_event()
+        turn = self._session_state(session_key).turn
+        running = turn.running_event()
         actor = running if getattr(running, "user_id", None) is not None else getattr(running, "source", None)
         event = MessageEvent(text=text, source=pinned_source, channel_prompt=prompt, allow_gateway_control=False,
                              user_id=getattr(actor, "user_id", None), user_name=getattr(actor, "user_name", None))
-        if not leftover_steer_person_input(text):
-            # Undelivered relay steers: the origin wrapper buries their header, so record the verdict.
-            event._merged_person_input = False
+        # Joined steers bury a relay's header and move another off an edge: record who wrote them.
+        event._merged_person_input = leftover_steer_verdict(text, getattr(turn, "agent", None))
         return event
 
     def _requeue_event_at_front(self, session_key: str, event: MessageEvent, adapter: Any) -> None:

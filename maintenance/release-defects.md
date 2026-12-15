@@ -1635,6 +1635,10 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
   fields say, so existing fingerprints are unchanged. A row admitted before that falls back to its
   restored absorbed trail, read with `session_unattended_unknown`'s proof: a producer's
   automation row never absorbed a merge.
+- A leftover steer comes back as the joined text of its submissions, which buries or moves relay
+  headers. `agent/interrupt_control.py::SteerPart` keeps each submission's `human` flag, and both
+  replay constructors record `gateway/response_filters.py::leftover_steer_verdict` from those
+  parts (or, without them, from each origin-wrapped part).
 - Guards: `tests/gateway/test_preagent_setup_timeout.py`, including the relay-note and loop-tick
   incidents, a header-first relay on the owner's account, connector-delivered person and relay
   messages, merged and resumed person turns, and a loop tick steered by a person during setup.

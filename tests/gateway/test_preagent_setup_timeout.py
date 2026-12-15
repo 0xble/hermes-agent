@@ -795,13 +795,14 @@ def _leftover_steer(runner, *kinds: str) -> str:
     ``_steer_text_with_origin``, joined by newlines (``_drain_leftover_steer``)."""
     from gateway.config import GatewayConfig
     runner.config = GatewayConfig()
-    texts = {"person": "actually check prod", "relay": f"{_RELAY_FOOTER}\nnote"}
+    texts = {"person": "actually check prod", "relay": f"{_RELAY_FOOTER}\nnote", "footer_relay": f"status\n{_RELAY_FOOTER}"}
     return "\n".join(runner._steer_text_with_origin(texts[kind], _event()) for kind in kinds)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kinds", [("relay",), ("person",), ("relay", "person"), ("relay", "relay")],
-                         ids=["relay", "person", "relay+person", "relay+relay"])
+@pytest.mark.parametrize("kinds", [("relay",), ("person",), ("relay", "person"), ("relay", "relay"),
+                                   ("person", "footer_relay"), ("footer_relay",)],
+                         ids=["relay", "person", "relay+person", "relay+relay", "person+footer_relay", "footer_relay"])
 async def test_setup_timeout_of_an_undelivered_steer_replayed_as_its_own_turn(monkeypatch, kinds):
     """A steer that arrived after the last tool batch comes back as ``pending_steer``, wrapped in its
     gateway origin block, which buries a relay's header. Replayed as its own turn it is the person's
@@ -817,7 +818,8 @@ async def test_setup_timeout_of_an_undelivered_steer_replayed_as_its_own_turn(mo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("crash", [True, False], ids=["crash", "drain"])
-@pytest.mark.parametrize("kinds", [("relay",), ("relay", "person")], ids=["relay", "relay+person"])
+@pytest.mark.parametrize("kinds", [("relay",), ("relay", "person"), ("person", "footer_relay")],
+                         ids=["relay", "relay+person", "person+footer_relay"])
 async def test_restart_after_an_undelivered_steer_runs_in_band(tmp_path, monkeypatch, crash, kinds):
     """The leftover steer runs in-band under the loop tick's marker: the marker follows its author."""
     runner, store, entry, key = _marked_store(tmp_path, monkeypatch)
@@ -869,5 +871,73 @@ async def test_shutdown_between_rotation_and_follow_up_scope_keeps_the_follow_up
         reply, _ = await _timed_out_setup(monkeypatch, resumed)
         assert runner._quiet_turn_progress(resumed) is (opener_kind != "person")
         assert ("Please resend" in (reply or "")) is (follow_up_kind == "person")
+    finally:
+        store.close_all_db_handles()
+
+
+class _SteerBuffer:
+    """The agent's real steer buffer and leftover drain (``InterruptControlMixin``)."""
+
+    def __new__(cls):
+        import threading
+        from agent.interrupt_control import InterruptControlMixin
+        agent = type("_Buffered", (InterruptControlMixin,), {})()
+        agent._pending_steer, agent._pending_steer_lock = None, threading.Lock()
+        return agent
+
+
+def _wrapped_relay_then_plain_steer(runner, plain_human: bool):
+    """A relay /steer (wrapped by the busy path, which submits it with ``human=True``) and a plain
+    ``session.steer`` (unwrapped), both undelivered: the turn hands them back joined."""
+    agent = _SteerBuffer()
+    assert agent.steer(_leftover_steer(runner, "relay"), human=True)
+    assert agent.steer("actually check prod", human=plain_human)
+    return agent, agent._drain_leftover_steer()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["replay", "fifo"])
+@pytest.mark.parametrize("plain_human", [True, False], ids=["person", "automation"])
+async def test_setup_timeout_of_a_wrapped_relay_and_a_plain_steer_follows_each_submitter(monkeypatch, path, plain_human):
+    """The plain steer joins the relay's wrapped body, whose first line still reads as a relay note:
+    only the submissions say whether a person wrote some of it."""
+    runner = _bare_runner()
+    agent, leftover = _wrapped_relay_then_plain_steer(runner, plain_human)
+    state = SimpleNamespace(turn=SimpleNamespace(running_event=lambda: None, agent=agent))
+    monkeypatch.setattr(runner, "_pinned_channel_inputs", lambda key, prompt, source, internal: (None, source), raising=False)
+    monkeypatch.setattr(runner, "_session_state", lambda key: state, raising=False)
+    if path == "replay":
+        event = GatewayRunner._carry_over_event(runner, KEY, _source(), leftover)
+    else:
+        from gateway.run_turn_pending import _drain_leftover_steer
+        queued = []
+        monkeypatch.setattr(runner, "_enqueue_fifo", lambda key, event, adapter: queued.append(event), raising=False)
+        _drain_leftover_steer(runner, {"pending_steer": leftover}, object(), _source(), KEY, None, "queued",
+                              logger=SimpleNamespace(debug=lambda *a, **k: None))
+        (event,) = queued
+    reply, _ = await _timed_out_setup(monkeypatch, event)
+    assert ("Please resend" in (reply or "")) is plain_human
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("crash", [True, False], ids=["crash", "drain"])
+async def test_restart_after_a_wrapped_relay_and_a_person_steer_run_in_band(tmp_path, monkeypatch, crash):
+    """Run in-band under a loop tick's marker, the joined leftover keeps the person's verdict: the
+    rotation must not overwrite it with the relay's."""
+    runner, store, entry, key = _marked_store(tmp_path, monkeypatch)
+    monkeypatch.setattr(runner, "_pinned_channel_inputs", lambda key, prompt, source, internal: (None, source), raising=False)
+    tick = _loop_tick()
+    try:
+        assert await runner._mark_durable_active_turn(tick, key)
+        turn = runner._session_state(key).turn
+        turn.event = tick
+        turn.agent, leftover_text = _wrapped_relay_then_plain_steer(runner, True)
+        leftover = runner._carry_over_event(key, _source(), leftover_text)
+        with turn.running_follow_up(leftover):
+            assert await runner._rotate_durable_active_turn(key, False, _source(), leftover, None)
+            assert store._entries[key].active_turn_person_input is True
+            turn.agent = None
+            _, reply = await _restart_then_timeout(runner, store, entry, key, monkeypatch, crash)
+        assert "Please resend" in (reply or "")
     finally:
         store.close_all_db_handles()

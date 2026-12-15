@@ -163,11 +163,14 @@ def _ic_slot(agent, lock_attr: str, slot: str):
 
 class SteerPart(NamedTuple):
     """One buffered steer. ``ticket`` names one submission (a gateway transfer); ``voice`` is the mode the
-    surface said it was spoken in (agent/voice_turn_route.py ``VOICE_ASIDE_MODES``), None when typed."""
+    surface said it was spoken in (agent/voice_turn_route.py ``VOICE_ASIDE_MODES``), None when typed;
+    ``human`` is the submitter's ``steer(human=...)``, kept per submission because a leftover hand-back
+    joins the parts' text (gateway.response_filters.leftover_steer_verdict)."""
     ticket: Any
     text: str
     voice: Optional[str] = None
     on_delivered: Optional[Callable[[], None]] = None
+    human: bool = True
 
 
 def _steer_parts(agent) -> list[SteerPart]:
@@ -457,7 +460,7 @@ class InterruptControlMixin:
             # A consumer must see the intervention flag before it can drain the human text.
             if human:
                 self._turn_user_intervened = True
-            _set_steer_parts(self, _steer_parts(self) + [SteerPart(ticket, cleaned, voice, on_delivered)])
+            _set_steer_parts(self, _steer_parts(self) + [SteerPart(ticket, cleaned, voice, on_delivered, human)])
         return True
 
     def redirect(
@@ -575,6 +578,7 @@ class InterruptControlMixin:
             _set_steer_parts(self, [part for part in parts if part.ticket is not None])
         leftover = [part for part in parts if part.ticket is None]
         self._steer_leftover_voices = [part.voice for part in leftover]  # voice_turn_route.note_leftover_aside
+        self._steer_leftover_parts = leftover  # who wrote each part (gateway.response_filters.leftover_steer_verdict)
         return "\n".join(part.text for part in leftover) or None
 
     def withdraw_steer(self, ticket) -> bool:
