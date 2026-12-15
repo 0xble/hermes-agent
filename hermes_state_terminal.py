@@ -98,6 +98,27 @@ def _cut_parts(message, keep):
     return parts
 
 
+def _drop_oversized_groups(messages, capped, reply, value):
+    # Structural data alone exceeded the budget. Shed the group atomically,
+    # projecting any summary it carries into a standalone handoff.
+    from agent.context_compressor import is_compaction_summary_message
+    omit = set()
+    for i, item in enumerate(capped):
+        if item is None and isinstance(messages[i], dict):
+            omit.update(_call_group(messages, i))
+    if omit:
+        for i in omit:
+            m = messages[i]
+            if i == reply:
+                capped[i] = _closing_row(m, value['final_response'])
+            elif is_compaction_summary_message(m):
+                capped[i] = {'role': 'assistant', '_compressed_summary': True, 'content': _bounded_text(m)}
+            else:
+                capped[i] = None
+        capped = [m for i, m in enumerate(capped) if i not in omit or m is not None]
+    return capped
+
+
 def cap_result(result, *, content_cap=MESSAGE_CONTENT_CAP, roles=None, reasoning_cap=MESSAGE_CONTENT_CAP):
     """Shorten every over-long message ``content``, string or the text parts of a list (only roles
     in *roles* when given), and the
@@ -154,24 +175,7 @@ def cap_result(result, *, content_cap=MESSAGE_CONTENT_CAP, roles=None, reasoning
                 message = bounded
             capped.append(message)
         if changed:
-            # Structural data alone exceeded the budget. Shed the group atomically,
-            # projecting any summary it carries into a standalone handoff.
-            from agent.context_compressor import is_compaction_summary_message
-            omit = set()
-            for i, item in enumerate(capped):
-                if item is None and isinstance(messages[i], dict):
-                    omit.update(_call_group(messages, i))
-            if omit:
-                for i in omit:
-                    m = messages[i]
-                    if i == reply:
-                        capped[i] = _closing_row(m, value['final_response'])
-                    elif is_compaction_summary_message(m):
-                        capped[i] = {'role': 'assistant', '_compressed_summary': True, 'content': _bounded_text(m)}
-                    else:
-                        capped[i] = None
-                capped = [m for i, m in enumerate(capped) if i not in omit or m is not None]
-            changes['messages'] = capped
+            changes['messages'] = _drop_oversized_groups(messages, capped, reply, value)
     if not changes:
         return result
     value = dict(value, **changes)
