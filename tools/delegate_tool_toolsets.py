@@ -158,41 +158,37 @@ def _vision_route_config(cfg: dict, identity: str, model: str, base_url: str, *,
     # The main route's endpoint is the alias-resolved one, or the selected provider's own when the route names none.
     main_endpoint = (_main_route(cfg, cfg["model"])[2] or entry_endpoint) if is_main else ""
     if base_url:
-        target = base_url
+        target: Optional[str] = base_url
     elif fallback:
         target = _urlless_fallback_endpoint(identity, entry_endpoint, main_endpoint)
     else:
         target = main_endpoint or entry_endpoint
 
     def at_target(url: str) -> bool:
-        return bool(url) and normalize_route_base_url(url) == normalize_route_base_url(target)
+        # An unknown endpoint (None) matches no declaration, so only endpoint-independent evidence remains.
+        return bool(url) and target is not None and normalize_route_base_url(url) == normalize_route_base_url(target)
 
     # The main flag and the provider entry each describe one endpoint, so each applies only where the route lands.
     if base_url and not (at_target(main_endpoint) or at_target(entry_endpoint)):
         return None
-    if is_main and target and not at_target(main_endpoint):
+    if is_main and target != "" and not at_target(main_endpoint):
         scoped = {**scoped, "model": {k: v for k, v in main.items() if k not in ("supports_vision", "provider")}}
     if entry_endpoint and not at_target(entry_endpoint):
         entry = {}
     return {**scoped, "providers": {identity: entry}, "custom_providers": []}
 
 
-def _urlless_fallback_endpoint(identity: str, entry_endpoint: str, main_endpoint: str) -> str:
-    """Where a fallback with no URL lands, by the branch ``resolve_provider_client`` takes for it. A provider with a
-    dedicated branch (OpenRouter, Nous, Codex, xAI OAuth, bare ``custom``) never reads a ``providers:`` entry's URL,
-    so it runs at its built-in endpoint (``custom``: the main one). Any other provider resolves through its named
-    entry first."""
+def _urlless_fallback_endpoint(identity: str, entry_endpoint: str, main_endpoint: str) -> Optional[str]:
+    """Where a fallback with no URL lands, by the branch ``resolve_provider_client`` takes for it, or None when
+    config cannot tell. A provider without a dedicated branch resolves through its named entry first. A dedicated
+    branch (OpenRouter, Nous, Codex, xAI OAuth, bare ``custom``) picks its endpoint at call time from pool rows,
+    env overrides or the custom resolver, so no configured endpoint's evidence can be trusted for it."""
     from agent.auxiliary_client import _EXPLICIT_PROVIDER_BRANCHES, _LOCAL_SERVER_ALIASES, _normalize_aux_provider
-    from hermes_cli.providers import get_provider
 
     name = str(identity or "").strip().lower()
     if _normalize_aux_provider(name) not in _EXPLICIT_PROVIDER_BRANCHES or name.removeprefix("custom:") in _LOCAL_SERVER_ALIASES:
         return entry_endpoint or main_endpoint
-    builtin = ""
-    if name not in ("custom", "local"):
-        with contextlib.suppress(Exception):
-            builtin = getattr(get_provider(name, allow_network=False), "base_url", None) or ""
-    return builtin or main_endpoint
+    return None
 
 
 def gate_browser_on_vision(
