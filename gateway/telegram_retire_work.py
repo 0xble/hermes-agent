@@ -96,27 +96,36 @@ def kanban_owned_tasks(task_ids) -> dict[str, tuple[str, str]]:
 
     The task ledger refuses agent ``accept``/``assign`` (kanban_required): agent-owned
     obligations move by putting them on the board, and the kanban-task-bridge settles the
-    task from that card. An archived card or an unreadable board owns nothing. The board
-    resolves like the gateway's other board machine flows, so a pinned board is honored.
+    task from that card. Every live board is read, resolved like the gateway's other board
+    machine flows, so a pinned board is honored. An archived card or an unreadable board
+    owns nothing. When a task has several live cards, an unfinished one owns it.
     """
     import sqlite3
     from contextlib import closing
+    from gateway.kanban_watchers_common import _list_boards
     from hermes_cli import kanban_db as kb
     keys = {"task:" + str(task_id): str(task_id) for task_id in task_ids}
+    if not keys:
+        return {}
     with kb.pin_first_board_resolution():
-        path = kb.kanban_db_path(board=kb.DEFAULT_BOARD)
-    if not keys or not path.exists():
-        return {}
-    marks = ",".join("?" * len(keys))
-    try:
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
-            rows = conn.execute(
-                f"SELECT idempotency_key, id, status FROM tasks WHERE idempotency_key IN ({marks}) "
-                "AND status != 'archived' ORDER BY created_at", list(keys)).fetchall()
-    except sqlite3.Error:
-        logger.warning("Kanban board is unreadable; retiring-topic tasks keep their topic owner", exc_info=True)
-        return {}
-    return {keys[key]: (card, status) for key, card, status in rows}
+        paths = [kb.kanban_db_path(meta.get("slug") or kb.DEFAULT_BOARD) for meta in _list_boards(kb)]
+    marks, owned, seen = ",".join("?" * len(keys)), {}, set()
+    for path in paths:
+        try:
+            if not path.exists() or (resolved := path.resolve()) in seen:
+                continue
+            seen.add(resolved)
+            with closing(sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True, timeout=5)) as conn:
+                rows = conn.execute(
+                    f"SELECT idempotency_key, id, status FROM tasks WHERE idempotency_key IN ({marks}) "
+                    "AND status != 'archived' ORDER BY created_at", list(keys)).fetchall()
+        except (sqlite3.Error, OSError):
+            logger.warning("A Kanban board is unreadable; its cards own no retiring-topic task", exc_info=True)
+            continue
+        for key, card, status in rows:
+            if owned.get(keys[key], (None, "done"))[1] == "done":
+                owned[keys[key]] = (card, status)
+    return owned
 
 
 def _bridge_pending(task_id, card):
@@ -131,6 +140,32 @@ async def _task_closed(runner, source, task_id) -> bool:
     if status not in ("todo", "needs_review", "in_progress", "waiting", "blocked"):
         raise RuntimeError(f"Task {task_id} has no exact lifecycle readback")
     return False
+
+
+async def _ledger_inventory(runner, source, state, origin_address) -> list[dict]:
+    claims = await cli(runner, source, "tasks", "--json", "claims", "--session", origin_address)
+    if not isinstance(claims, list):
+        raise RuntimeError("Task claim inventory returned an incomplete response")
+    if claims:
+        raise WorkInProgress("Active task execution must settle before its topic retires. No claim token was reassigned.")
+    # A saved handoff left unstarted because a card owned its task stays an
+    # obligation whether or not the task is still in this inbox.
+    for handoff in state.get("handoffs", {}).values():
+        if _unstarted_task(handoff):
+            await _require_card_owner(runner, source, handoff["item"]["id"].removeprefix("task:"))
+    tasks = await cli(runner, source, "tasks", "--json", "inbox", "--session", origin_address)
+    if not isinstance(tasks, list):
+        raise RuntimeError("Task inventory returned an incomplete response")
+    owned = await asyncio.to_thread(kanban_owned_tasks, [task["id"] for task in tasks])
+    items = []
+    for task in tasks:
+        card = owned.get(str(task["id"]))
+        if card is None:
+            items.append({"id": "task:" + str(task["id"]), "kind": "task", "title": task["title"], "record": task})
+        elif card[1] == "done" and not await _task_closed(runner, source, str(task["id"])):
+            # The card's run ended but the bridge has not closed the task yet.
+            raise _bridge_pending(task["id"], card[0])
+    return items
 
 
 async def inventory(runner, source, state) -> list[dict]:
@@ -164,24 +199,9 @@ async def inventory(runner, source, state) -> list[dict]:
         items.append({"id": "delegation:" + delegation["delegation_id"], "kind": "delegation",
                       "title": delegation.get("goal") or "Background delegation", "record": delegation})
     if locate_command("tasks").command:
-        claims = await cli(runner, source, "tasks", "--json", "claims", "--session", origin_address)
-        if not isinstance(claims, list):
-            raise RuntimeError("Task claim inventory returned an incomplete response")
-        if claims:
-            raise WorkInProgress("Active task execution must settle before its topic retires. No claim token was reassigned.")
-        tasks = await cli(runner, source, "tasks", "--json", "inbox", "--session", origin_address)
-        if not isinstance(tasks, list):
-            raise RuntimeError("Task inventory returned an incomplete response")
-        owned = await asyncio.to_thread(kanban_owned_tasks, [task["id"] for task in tasks])
-        for task in tasks:
-            card = owned.get(str(task["id"]))
-            if card is None:
-                items.append({"id": "task:" + str(task["id"]), "kind": "task", "title": task["title"], "record": task})
-            elif card[1] == "done" and not await _task_closed(runner, source, str(task["id"])):
-                # The card's run ended but the bridge has not closed the task yet.
-                raise _bridge_pending(task["id"], card[0])
-    elif any("unassigned_task" in handoff for handoff in state.get("handoffs", {}).values()):
-        raise RuntimeError("tasks is unavailable; saved task FYIs cannot be reconciled")
+        items.extend(await _ledger_inventory(runner, source, state, origin_address))
+    elif any("unassigned_task" in handoff or _unstarted_task(handoff) for handoff in state.get("handoffs", {}).values()):
+        raise RuntimeError("tasks is unavailable; saved task handoffs cannot be reconciled")
     # Saved FYIs are still obligations after a task leaves the inbox, including
     # during passive absence recovery. Only exact ledger evidence clears them.
     live_ids = {item["id"] for item in items}
@@ -581,6 +601,15 @@ async def _owned_by_card(runner, source, handoff) -> bool:
     if card[1] == "done" and not await _task_closed(runner, source, task_id):
         raise _bridge_pending(task_id, card[0])
     return True
+
+
+async def _require_card_owner(runner, source, task_id):
+    """Hold retirement unless the card that left this handoff unstarted still owns its task."""
+    card = (await asyncio.to_thread(kanban_owned_tasks, [task_id])).get(task_id)
+    if card is None:
+        raise WorkInProgress(f"Task {task_id} lost its Kanban card owner; its handoff settles on the next pass.")
+    if card[1] == "done" and not await _task_closed(runner, source, task_id):
+        raise _bridge_pending(task_id, card[0])
 
 
 async def settle_handoff(runner, source, state, handoff):

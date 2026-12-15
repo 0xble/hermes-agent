@@ -130,9 +130,12 @@ assign only through Kanban. Discovery skips it, and a handoff for it that never
 produced a receipt or acceptance settles without a send or move. Ownership is
 read from the board on every pass and never stored on the retirement row, so an
 archived card returns the task to the topic and a replacement card takes over.
-The board resolves like the gateway's other board machine flows, so a pinned
-board is honored, and an unreadable board owns nothing. A done card holds
-retirement as work still running until the ledger itself reads the task closed.
+Every live board is read, resolved like the gateway's other board machine flows,
+so a pinned board is honored, and an unreadable board owns nothing. A handoff
+left unstarted for a card is rechecked at every inventory, inside or outside the
+inbox: if the card is gone, or the task ledger cannot be read, retirement waits. A
+done card holds retirement as work still running until the ledger itself reads the
+task closed.
 Task creation and assignment use the
 ledger APIs, with exact task/context and typed-assignment readbacks before a
 source-origin relay. This avoids both an unreportable `assigned_by != report_to`

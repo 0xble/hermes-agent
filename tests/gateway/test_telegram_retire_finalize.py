@@ -763,11 +763,11 @@ async def test_in_band_drain_drops_a_preparation_queued_before_the_hold(runtime,
     r.adapter.send.assert_not_awaited()
 
 
-def _seed_card(card, key="task:4192554e"):
+def _seed_card(card, key="task:4192554e", board=None):
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
-    kb.init_db()
-    with connect_closing() as conn:
+    kb.init_db(board=board)
+    with connect_closing(board=board) as conn:
         card_id = kb.create_task(conn, title="#5357 Ship alert copy", assignee="default", idempotency_key=key)
         if card.startswith("done"):
             kb.complete_task(conn, card_id, summary="Shipped")
@@ -958,5 +958,79 @@ async def test_replacement_card_owns_the_task_after_the_first_is_archived(runtim
     state = await retire.load(r.runner, r.source)
     assert state["phase"] == "done" and state["disposition"]["status"] == "absent_at_finalization"
     assert not state["handoffs"]["task:4192554e"]["moved"]
+    receipt.assert_not_awaited()
+    transfer.assert_not_awaited()
+
+
+def test_card_on_a_named_board_owns_the_task(board):
+    """Cards created on any live board own their task, not only cards on the default board."""
+    from hermes_cli import kanban_db as kb
+    kb.create_board("ops")
+    kb.init_db()
+    card_id = _seed_card("running", board="ops")
+
+    assert work.kanban_owned_tasks(["4192554e"])["4192554e"][0] == card_id
+
+
+def test_an_inaccessible_board_owns_nothing_and_others_still_count(monkeypatch, board):
+    """A board path the filesystem refuses is skipped like an unreadable DB, not raised."""
+    from hermes_cli import kanban_db as kb
+    kb.create_board("ops")
+    card_id = _seed_card("running")
+    real = kb.kanban_db_path
+
+    class Refused(type(real())):
+        def exists(self, *args, **kwargs):
+            raise PermissionError("parent not searchable")
+
+    monkeypatch.setattr(kb, "kanban_db_path", lambda board=None: Refused(real(board)) if board == "ops" else real(board))
+
+    assert work.kanban_owned_tasks(["4192554e"])["4192554e"][0] == card_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["done", "archived"])
+async def test_saved_card_owned_task_is_rechecked_after_settlement(runtime, monkeypatch, board, change):
+    """A card that finishes or is archived between settlement and inventory still holds retirement."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    r = runtime
+    _saved_task_handoff(r)
+    receipt, transfer = _ledger(monkeypatch, inbox=False, status="todo")
+    card_id = _seed_card("running")
+    real = work.settle_handoffs
+
+    async def settle_then_change(*args, **kwargs):
+        await real(*args, **kwargs)
+        with connect_closing() as conn:
+            if change == "done":
+                kb.complete_task(conn, card_id, summary="Shipped")
+            else:
+                kb.archive_task(conn, card_id)
+    monkeypatch.setattr(work, "settle_handoffs", settle_then_change)
+    await retire.save(r.runner, r.source, r.state)
+
+    await retire.advance(r.runner, r.source)
+
+    state = await retire.load(r.runner, r.source)
+    assert state["phase"] == "pending" and "disposition" not in state
+    receipt.assert_not_awaited()
+    transfer.assert_not_awaited()
+    r.bot.delete_forum_topic.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_running_card_without_a_ledger_cli_holds_retirement(runtime, monkeypatch, board):
+    """Skipping a saved task for its card still needs a readable claim inventory."""
+    r = runtime
+    _saved_task_handoff(r)
+    receipt, transfer = _ledger(monkeypatch, inbox=False, status="todo", available=False)
+    _seed_card("running")
+    await retire.save(r.runner, r.source, r.state)
+
+    await retire.advance(r.runner, r.source)
+
+    state = await retire.load(r.runner, r.source)
+    assert state["phase"] == "pending" and "disposition" not in state
     receipt.assert_not_awaited()
     transfer.assert_not_awaited()
