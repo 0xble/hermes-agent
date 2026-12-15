@@ -116,7 +116,13 @@ def test_kanban_orient_guidance_names_the_injected_context_header(monkeypatch, t
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
 
-    assert "starts with `# Kanban task <your task id>`" in KANBAN_GUIDANCE
+    from tools.kanban_tools_schemas import KANBAN_SHOW_SCHEMA
+
+    # Skill-bearing and review workers get preloaded skills before the context, so the
+    # guidance must not require the header to open the message.
+    assert "contains a `# Kanban task <your task id>` section (after any preloaded skills)" in KANBAN_GUIDANCE
+    assert "starts with `# Kanban task" not in KANBAN_GUIDANCE
+    assert "``# Kanban task`` context" in KANBAN_SHOW_SCHEMA["description"]
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))

@@ -123,7 +123,7 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
   separate efforts. Keep the fork behavior until both are covered upstream.
   Regression: `tests/hermes_cli/test_kanban_completion_contract_fix.py`.
 - The worker lifecycle guidance starts a worker from the `build_worker_context()` text already in
-  its first message and calls `kanban_show()` first only when that text is absent, later only to
+  its first message (after any preloaded skills) and calls `kanban_show()` first only when that text is absent, later only to
   recheck state that changed since spawn. In 1 day of default-board runs (2026-12-12 to 12-13 PT),
   3,180 of 3,842 workers spent their first call re-reading the same context (median 23k chars,
   about 6.4 worker-hours of latency). The guidance names the header the renderer emits, so the two
