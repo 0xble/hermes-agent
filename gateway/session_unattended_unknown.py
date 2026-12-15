@@ -164,9 +164,11 @@ def _retirement_preflight(row):
         identity = json.loads(row['request_id'])
     except (TypeError, ValueError):
         return False
-    prefix = (['relay-topic', route] if native['automation'].get('relay_topic') is True
-              else ['plugin', 'session-relay', route])
-    return (isinstance(identity, list) and identity[:-1] == prefix
+    # A keyed follow-up on a relay-opened topic still uses the private lane.
+    prefixes = [['plugin', 'session-relay', route]]
+    if native['automation'].get('relay_topic') is True:
+        prefixes.append(['relay-topic', route])
+    return (isinstance(identity, list) and identity[:-1] in prefixes
             and isinstance(identity[-1], str) and identity[-1]
             and isinstance(route, str) and isinstance(source, dict)
             and source.get('platform') == 'telegram' and source.get('thread_id')
@@ -182,10 +184,12 @@ def _retirement_preflight(row):
 
 def _read_only_tail(rows):
     pending = {}
+    completed = False
     for role, calls, name, call_id, observed, summary in rows:
         if observed or summary:
             return False
         if role == 'tool' and call_id and name and pending.pop(call_id, None) == name:
+            completed = True
             continue
         if role != 'assistant' or not calls or pending:
             return False
@@ -203,7 +207,9 @@ def _read_only_tail(rows):
                 pending[call['id']] = tool
         except (KeyError, TypeError, ValueError):
             return False
-    return not pending
+    # Projected runtimes can execute a whole turn before flushing any tools.
+    # A user row alone therefore proves nothing about external effects.
+    return completed and not pending
 
 
 def _preflight_mark(conn, sid, request_id, text):

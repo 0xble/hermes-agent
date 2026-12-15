@@ -208,6 +208,9 @@ async def save(runner, source, state, *, force=False, expected_generation="", re
         if retry_of and (not current or current["generation"] != retry_of or current["phase"] != "failed"
                          or current.get("user_active_at") or not _retryable(current)):
             raise RetirementSuperseded
+        # Activity may have read the failed row just before the absence probe committed.
+        if current and current["generation"] == state["generation"] and _missing_merge_receipt(current):
+            return {**state, "disposition": current["disposition"]}
         return state
 
     await _update_state(runner, source, transition)
@@ -440,12 +443,16 @@ async def _unbind(runner, source, state):
     await save(runner, source, state)
 
 
+def _missing_merge_receipt(state):
+    return (state.get("disposition") or {}).get("status") == "merge_receipt_missing"
+
+
 async def _record_merge_receipt_missing(runner, source, generation, target):
     """Surface a gone topic whose merge cannot be proven, instead of leaving it silently pending.
     It records what was observed and changes nothing else: no phase change, send or unbind."""
     def mark(current):
         if (not current or current["generation"] != generation or current["phase"] in {"done", "cancelled"}
-                or (current.get("disposition") or {}).get("status") == "merge_receipt_missing"):
+                or _missing_merge_receipt(current)):
             return None
         current["disposition"] = {
             "status": "merge_receipt_missing", "generation": generation, "chat_id": str(source.chat_id),
@@ -601,7 +608,7 @@ async def advance(runner, source):
         return
     async with lock:
         state = await _current(runner, source, state["generation"])
-        if not state:
+        if not state or _missing_merge_receipt(state):
             return
         generation = state["generation"]
         if state["phase"] == "waiting" and time.time() < state.get("preparation_retry_at", 0):
@@ -747,7 +754,7 @@ async def _post_failure_notice(runner, source, state, recovery):
 
     def claim(current):
         if (not current or current["generation"] != state["generation"] or current["phase"] != state["phase"]
-                or current.get("failure_notice_claimed")):
+                or _missing_merge_receipt(current) or current.get("failure_notice_claimed")):
             return None
         # Claim before sending: a crash or lost reply cannot justify another post.
         current["failure_notice_claimed"] = True

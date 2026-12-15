@@ -38,14 +38,14 @@ async def _relay_head(authority, _actor, _ref, identity):
     return row['admission_id']
 
 
-def _lost_relay_turn(db, identity, tool_names):
+def _lost_relay_turn(db, identity, tool_names, sid='s'):
     """Persist the lost turn: its input row, then one call+result per tool."""
-    db.append_message('s', 'user', NOTE, platform_message_id=identity)
+    db.append_message(sid, 'user', NOTE, platform_message_id=identity)
     for name in tool_names:
         call_id = uuid.uuid4().hex
-        db.append_message('s', 'assistant', '', tool_calls=[
+        db.append_message(sid, 'assistant', '', tool_calls=[
             {'id': call_id, 'type': 'function', 'function': {'name': name, 'arguments': '{}'}}])
-        db.append_message('s', 'tool', 'result', tool_name=name, tool_call_id=call_id)
+        db.append_message(sid, 'tool', 'result', tool_name=name, tool_call_id=call_id)
 
 
 async def _restart(tmp_path, monkeypatch, executed, tools, *, identity=None, tail=None, rotation=None):
@@ -69,7 +69,7 @@ async def _restart(tmp_path, monkeypatch, executed, tools, *, identity=None, tai
         db.end_session('s', 'compression')
         db.create_session('tip', source='telegram', parent_session_id='s')
         if rotation == 'before':
-            db.append_message('tip', 'user', NOTE, platform_message_id=identity)
+            _lost_relay_turn(db, identity, ['read_file'], 'tip')
         else:
             db.append_message('tip', 'assistant', '', tool_calls=[{
                 'id': 'effect', 'type': 'function', 'function': {'name': 'telegram_topic', 'arguments': '{}'}}])
@@ -84,7 +84,7 @@ async def _restart(tmp_path, monkeypatch, executed, tools, *, identity=None, tai
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('tools', [[], ['read_file'], ['kanban_show', 'search_files', 'tool_describe']])
+@pytest.mark.parametrize('tools', [['read_file'], ['kanban_show', 'search_files', 'tool_describe']])
 async def test_retire_reclaims_same_fifo_head_after_restart(tmp_path, monkeypatch, tools):
     db, authority, head, follower = await _restart(tmp_path, monkeypatch, [], tools)
     try:
@@ -117,7 +117,7 @@ async def test_only_replay_preflight_proven_on_current_tip(tmp_path, monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('tools,tail', [(['telegram_topic'], None), (['terminal'], None), (['skill_view'], None),
-                                        (['browser_console'], None), ([], 'later input'), (None, None)])
+                                        (['browser_console'], None), ([], None), ([], 'later input'), (None, None)])
 async def test_no_replay_without_exact_read_only_tail(tmp_path, monkeypatch, tools, tail):
     db, authority, head, follower = await _restart(tmp_path, monkeypatch, [], tools, tail=tail)
     try:

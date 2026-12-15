@@ -574,3 +574,23 @@ async def test_absent_merge_without_saved_destination_surfaces_missing_receipt(r
     r.adapter.send.assert_not_awaited()
     r.bot.send_message.assert_not_awaited()
     r.bot.delete_forum_topic.assert_not_awaited()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["pending", "failed"])
+async def test_missing_merge_holds_across_activity_and_probe_failures(runtime, phase, monkeypatch):
+    r = runtime
+    r.state.update(target="Successor", phase=phase, auto_retries=2)
+    await retire.save(r.runner, r.source, r.state)
+    stale = await retire.load(r.runner, r.source)
+    await retire.resume_all(r.runner)
+    marker = (await retire.load(r.runner, r.source))["disposition"]
+    if phase == "failed":
+        stale["user_active_at"] = time.time()
+        await retire.save(r.runner, r.source, stale)
+    probe = AsyncMock(side_effect=TimeoutError("probe timed out"))
+    monkeypatch.setattr(retire, "_probe_deleted", probe)
+    await retire.resume_all(r.runner)
+    state = await retire.load(r.runner, r.source)
+    assert state["disposition"] == marker and state["phase"] == phase
+    probe.assert_not_awaited()
+    r.adapter.send.assert_not_awaited()

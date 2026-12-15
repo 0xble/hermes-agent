@@ -118,8 +118,9 @@ tokens cannot be moved by assignment, so they hold retirement until settlement.
 When the topic is already gone, a requested merge without its saved destination
 and context handoff records `disposition.status=merge_receipt_missing` once and
 stays unfinished, with no send, unbind or automatic retry. At boot, only a
-matching session-relay retirement preflight whose tool transcript is intact and
-read-only is replayed in its original FIFO slot. Other interrupted unattended
+matching session-relay retirement preflight with at least 1 completed read and
+no other work in each attempt is replayed in its original FIFO slot. A user row
+alone cannot rule out an effect before transcript projection. Other unattended
 inputs stay settled as interrupted.
 Existing tasks retain their original assigner and report recipient. Self-owned
 work reports in the destination topic. Task creation and assignment use the
