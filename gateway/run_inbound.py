@@ -2819,8 +2819,10 @@ class GatewayInboundMixin(
         if self._reply_is_private(event):
             return False
         try:
+            from gateway.platforms.event import carries_person_input
             token = await self.async_session_store.mark_turn_active(
-                session_key, human=bool(getattr(self, "_is_attended_turn_event", lambda _event: not event.internal)(event))
+                session_key, human=bool(getattr(self, "_is_attended_turn_event", lambda _event: not event.internal)(event)),
+                person_input=carries_person_input(event),
             )
         except Exception as exc:
             logger.warning("Could not persist active-turn marker for %s: %s", session_key, exc)

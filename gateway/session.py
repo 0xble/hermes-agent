@@ -576,6 +576,10 @@ class SessionEntry:
     active_turn_token: Optional[str] = None
     active_turn_started_at: Optional[datetime] = None
     active_turn_human: bool = True
+    # Restart activity and resend eligibility can differ, e.g. a loop with a person's follow-up.
+    # A missing verdict on an older marker falls back to its attended flag.
+    active_turn_person_input: Optional[bool] = None
+    resume_person_input: Optional[bool] = None
     # Zero-cut handover ownership; omitted from legacy JSON when unset so flag-off routing stays byte-identical.
     active_turn_owner_pid: Optional[int] = None
     active_turn_owner_slot: Optional[str] = None
@@ -631,6 +635,7 @@ class SessionEntry:
         "resume_turn_id", "resume_predecessor_turn_id", "resume_human", "restart_note_message_id",
         "restart_note_marker_token",
         "restart_note_turn_id", "restart_note_reconcile_attempts", "restart_notes", "active_turn_human",
+        "active_turn_person_input", "resume_person_input",
         "yolo",
     )
     _RESET_FIELDS = (

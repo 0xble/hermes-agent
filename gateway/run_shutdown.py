@@ -860,6 +860,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
     async def _mark_running_sessions_resume_pending(self, log_prefix: str) -> list:
         """Bulk-mark running turns durably; return all interruption candidates for notes."""
         from gateway.run import _AGENT_PENDING_SENTINEL
+        from gateway.platforms.event import carries_person_input
         reason = "restart_timeout" if self._restart_requested else "shutdown_timeout"
         markers = []
         # Pre-mark sessions as resume_pending BEFORE the drain wait. If the process is killed by the service
@@ -874,7 +875,12 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                 _human = bool(_event is not None and getattr(self, "_is_attended_turn_event", lambda _event: not _event.internal)(_event))
                 _entry = getattr(self.session_store, "_entries", {}).get(_sk)
                 _turn_id = getattr(_entry, "active_turn_token", None)
-                markers.append((_sk, _turn_id, _human))
+                marker = (_sk, _turn_id, _human)
+                # A draining turn may have released its event before the second marker pass.
+                person_input = carries_person_input(_event) if _event is not None else getattr(
+                    _entry, "active_turn_person_input", None,
+                )
+                markers.append((*marker, person_input) if type(person_input) is bool and person_input != _human else marker)
         # One awaited durable write still finishes before the drain (or interruption).
         # The timeout pass returns existing markers for notes without re-saving them.
         if markers:
@@ -882,7 +888,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                 await self.async_session_store.mark_resume_pending_many(markers, reason)
                 # As with the single-entry path, a cut turn is still a note candidate
                 # when its route was removed/suspended and no resume flag was written.
-                return [key for key, _turn_id, _human in markers]
+                return [marker[0] for marker in markers]
         return []
 
     def _restart_notification_allowed(self, platform: Platform) -> bool:

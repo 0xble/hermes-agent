@@ -231,6 +231,49 @@ async def test_setup_timeout_of_an_automated_turn_carrying_a_person_message_asks
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("crash", [True, False], ids=["crash", "drain"])
+@pytest.mark.parametrize("kind", ["relay", "mixed", "literal"])
+async def test_restart_preserves_resend_authorship_separately_from_progress(tmp_path, monkeypatch, crash, kind):
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionEntry, SessionStore
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    runner = _bare_runner()
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    runner.session_store = store
+    runner._reply_is_private = lambda event: False
+    entry = store.get_or_create_session(_source())
+    key = entry.session_key
+    event = _event(f"{_RELAY_FOOTER}\nstatus")
+    if kind == "mixed":
+        event = _loop_tick()
+        event.remember_merged_authorship(_event())
+    elif kind == "literal":
+        event = _event("/help with prod instead")
+        event.allow_gateway_control = False
+    try:
+        assert await runner._mark_durable_active_turn(event, key)
+        if crash:
+            assert store.recover_interrupted_turns() == 1
+        else:
+            runner._restart_requested = True
+            runner._restart_resume_skipped = lambda session_key: False
+            runner._running_agents = {key: object()}
+            runner._session_state(key).turn.event = event
+            assert await runner._mark_running_sessions_resume_pending("drain") == [key]
+        saved = SessionEntry.from_dict(entry.to_dict())
+        assert saved.resume_pending
+        resumed = runner._build_startup_resume_event(
+            _source(), saved.resume_turn_id, human=saved.resume_human, person_input=saved.resume_person_input,
+        )
+        assert runner._quiet_turn_progress(resumed) is (kind != "relay")
+        reply, _ = await _timed_out_setup(monkeypatch, resumed)
+        assert ("Please resend" in (reply or "")) is (kind != "relay")
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_setup_timeout_of_a_resumed_person_turn_asks_to_resend(monkeypatch):
     """The restart auto-resume of a person's interrupted turn is internal but still theirs."""
     resumed = MessageEvent(text="", message_type=MessageType.TEXT, source=_source(), internal=True)

@@ -126,7 +126,9 @@ async def run_preagent_setup(runner, event, source, quick_key: str, run_generati
     # Who wrote the input is read before setup rewrites it (a new session's skill scaffold is
     # prepended to ``event.text``, burying a relay header that must stay on its first line).
     from gateway.platforms.event import carries_person_input
-    person_input = getattr(event, "_resume_human", False) is True or carries_person_input(event)
+    person_input = carries_person_input(event)
+    # The active-turn marker is written after enrichment. Keep the same input verdict for recovery.
+    event._merged_person_input = person_input
     try:
         async with preagent_setup_guard(runner, quick_key):
             resolved = await runner._hmwa_resolve_session(event, source)

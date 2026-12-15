@@ -135,7 +135,9 @@ def carries_person_input(event: Any) -> bool:
     joining text moves a header off an edge; read it before setup rewrites ``event.text``."""
     for candidate in _event_chain(event):
         merged = getattr(candidate, "_merged_person_input", None)
-        if merged is True or (merged is None and unflagged_person_input(candidate)):
+        if merged is True or (merged is None and (
+            getattr(candidate, "_resume_human", False) is True or unflagged_person_input(candidate)
+        )):
             return True
     return False
 
