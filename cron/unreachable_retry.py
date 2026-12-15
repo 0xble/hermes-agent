@@ -94,7 +94,7 @@ def is_model_route_unavailable_failure(exc: BaseException, result: Any) -> bool:
     credit or billing wall is not transient and alerts at once."""
     if getattr(exc, "agent_reported", False) is not True or not isinstance(result, dict):
         return False
-    if result.get("tool_calls_attempted"):
+    if result.get("tool_calls_attempted") or result.get("failure_reason") == "billing":
         return False
     from agent.error_classifier_rules import _BILLING_PATTERNS
     from cron.dependency_timeout import _proxy_unavailable_detail

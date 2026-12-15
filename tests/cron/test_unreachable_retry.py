@@ -205,6 +205,9 @@ def test_ladder_reruns_do_not_spend_extra_repeat_budget(tmp_cron_home, monkeypat
      "server_is_overloaded: Our servers are currently overloaded.)", {}, True),
     # A tool already ran in this turn: a re-run could repeat its side effect.
     ("HTTP 503: servers overloaded", {"tool_calls_attempted": 2, "tool_calls_refused": 0}, False),
+    ("HTTP 503: auth_unavailable: no auth available (last upstream error: usage_limit_reached: "
+     "The usage limit has been reached)", {"failure_reason": "billing"}, False),
+    ("HTTP 503: servers overloaded", {"failure_reason": "billing"}, False),
     # A credit wall behind the 503 is not transient; it alerts at once.
     ("HTTP 503: auth_unavailable: no auth available (last upstream error: Your credit balance "
      "is too low to access the Anthropic API.)", {}, False),
