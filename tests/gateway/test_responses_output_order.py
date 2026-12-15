@@ -117,3 +117,45 @@ async def test_late_stream_observer_receives_defined_output_indices(api, owner):
         finally:
             release.set()
             await asyncio.gather(*pending, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_streamed_items_survive_a_capped_result_and_eviction(api, owner):
+    """A turn whose stored result is capped (oversized call arguments, row pressure) still lists
+    every streamed item in the terminal output, live and after body eviction."""
+    calls = [f'c{n}' for n in range(30)]
+    async def handle(event):
+        from gateway.session_api_turn import publish_api_tool_event
+        from gateway.session_results import execution_result
+        sid = event.source.chat_id
+        generation = owner.sessions[sid].event_stream.execution['execution_generation']
+        for call in calls:
+            publish_api_tool_event(owner, sid, generation, 'tool.start', call, 'write_file', {'path': call})
+            publish_api_tool_event(owner, sid, generation, 'tool.complete', call, 'write_file', {'path': call}, 'ok')
+        execution_result.get()['result'] = {'final_response': 'answer', 'messages': [
+            {'role': 'user', 'content': 'work'},
+            *[row for call in calls for row in (
+                {'role': 'assistant', 'content': '', 'tool_calls': [{'id': call, 'type': 'function', 'function': {
+                    'name': 'write_file', 'arguments': json.dumps({'content': 'x' * 40_000})}}]},
+                {'role': 'tool', 'tool_call_id': call, 'content': 'y' * 60_000})],
+            {'role': 'assistant', 'content': 'answer'}]}
+        return 'answer'
+    owner.runner._handle_message = handle
+    app = web.Application()
+    app.router.add_post('/v1/responses', api._handle_responses)
+    headers, body = {'Idempotency-Key': 'capped'}, {'input': 'work', 'stream': True}
+    async with TestClient(TestServer(app)) as client:
+        response = await client.post('/v1/responses', json=body, headers=headers)
+        frames = [json.loads(line[6:]) for line in (await response.text()).splitlines() if line.startswith('data: ')]
+        final = frames[-1]['response']
+        streamed = {frame['item']['id']: frame['output_index'] for frame in frames
+                    if frame['type'] == 'response.output_item.added'}
+        assert streamed
+        for item_id, index in streamed.items():
+            assert final['output'][index]['id'] == item_id
+        assert [i['call_id'] for i in final['output'] if i['type'] == 'function_call'] == calls
+        store = api._current_response_store()
+        store._max_size = 1
+        store.put('evict', {'response': {}})
+        retry = await client.post('/v1/responses', json={**body, 'stream': False}, headers=headers)
+        assert await retry.json() == final

@@ -12,12 +12,19 @@ and `persisted_turn`, not the transcript.
 
 - Both settlement writers call `write_result` on the settlement transaction. The stored copy
   budgets 32 KiB per replay message and targets 256 KiB for the serialized row. Oversized
-  tool arguments cost the whole call group. Compressed history can reference the admitted
-  upload instead of repeating it. That row is matched on its image parts, because execution
-  decorates the admitted text with attachment hints. A closing assistant message matching the
-  final reply, or the model text that gateway MEDIA tags decorate, is never shortened. When needed, the writer reduces tool output to 4 KiB, drops the
-  decorated user-row copy, then drops older tool-call groups together. Chained Responses can see
-  a shorter transcript. For compressed turns the leading user/system run and every compaction
+  tool arguments are replaced by a marker, keeping the call's id and name. Compressed history
+  references the admitted upload, whatever its size, instead of repeating it. That row is the
+  validated `current_turn_user_idx`, else the newest user row carrying the admitted image
+  parts, because execution decorates the admitted text with attachment hints. The index itself
+  is not stored, since capping can split or shed rows. A closing assistant message matching the
+  final reply, or the model text that gateway MEDIA tags decorate, is never shortened. When
+  needed, the writer reduces tool output to 4 KiB, drops the decorated user-row copy, then sheds
+  older rows. Chained Responses can see a shorter transcript.
+- The terminal Responses output is rebuilt from this row, so this turn's calls, results and
+  reasoning are never removed under pressure. They become skeletons (id, call_id, name, an
+  omitted-payload marker, a short reasoning stub), and the output keeps every item ID and index
+  the stream announced. Only when the skeletons alone overrun the row does the answer and its
+  recovery fields win. For compressed turns the leading user/system run and every compaction
   summary row (wherever the compressor placed it, with its call group) are retained, in bounded
   text form if necessary.
 - When replay cannot fit, shed optional reasoning and transcript data. Recovery fields stay
@@ -31,7 +38,10 @@ and `persisted_turn`, not the transcript.
   in the same transaction makes interruption safe. Retired results keep their own tombstone clock.
 - The pass must be admitted by `maintenance.deletion_window` and by the fixed
   `RESULT_STRIP_WINDOW` (00:00-01:15 America/Los_Angeles, set by Brian on 2026-12-08), both
-  rechecked as each batch acquires the writer, including retries after writer contention. `PrunePacer` and
+  rechecked as each batch acquires the writer, including retries after writer contention.
+  The default `deletion_window` (02:00-05:00 local) never overlaps it on a Pacific-time host,
+  so expiry never drains there. Activation requires a profile whose window overlaps, such as
+  `maintenance.deletion_window: 00:00-01:15`. `PrunePacer` and
   `run_prune_write` bound the batch size and yield to foreground writers.
 
 ## Reference envelopes in two steps

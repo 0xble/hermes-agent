@@ -416,8 +416,11 @@ def test_the_last_resort_row_keeps_session_usage_and_a_tool_row_summary():
     row['session_usage'] = {'total': 7}
     value = stored_result(row, user_message='q', stored_at=100.0)
     assert value['session_usage'] == {'total': 7}
-    assert any(m.get('content') == 'TOOL-ROW-SUMMARY' for m in value['result']['messages'])
-    assert not any(m.get('role') == 'tool' for m in value['result']['messages'])
+    messages = value['result']['messages']
+    assert any(m.get('content') == 'TOOL-ROW-SUMMARY' for m in messages)
+    # The tool rows left are output skeletons: no payload, every result beside its call.
+    assert all(m['content'] == '[output omitted]' for m in messages if m.get('role') == 'tool')
+    _assert_every_tool_has_its_call(messages)
 
 
 def test_a_short_summary_merged_into_an_oversized_carrier_row_keeps_the_summary_text():
@@ -441,7 +444,8 @@ def test_a_compressed_row_over_the_cap_still_replays_the_closing_reply():
     value = stored_result(row, user_message='q', stored_at=100.0)
     decoded = load_result(json.dumps(value))
     history = APIServerAdapter._build_response_conversation_history([], 'q', decoded['result'], REPLY)
-    assert history[-1] == {'role': 'assistant', 'content': REPLY}
+    assert {k: history[-1][k] for k in ('role', 'content')} == {'role': 'assistant', 'content': REPLY}
+    assert len(history[-1].get('reasoning', '')) <= 512
     assert any(m.get('content') == 'SUMMARY-OF-REWRITTEN-PREFIX' for m in history)
 
 
@@ -493,7 +497,8 @@ def test_a_short_closing_reply_with_oversized_reasoning_sidecars_stays_under_the
     decoded = load_result(json.dumps(value))
     assert decoded['result']['final_response'] == REPLY
     history = APIServerAdapter._build_response_conversation_history([], 'q', decoded['result'], REPLY)
-    assert history[-1] == {'role': 'assistant', 'content': REPLY}
+    assert {k: history[-1][k] for k in ('role', 'content')} == {'role': 'assistant', 'content': REPLY}
+    assert len(history[-1].get('reasoning', '')) <= 512
     assert any(m.get('content') == 'SUMMARY-OF-REWRITTEN-PREFIX' for m in history)
 
 
@@ -645,10 +650,11 @@ def test_an_oversized_leading_summary_keeps_the_live_ask(form, last_resort):
     assert _row_size(value) <= RESULT_ROW_CAP
     result = load_result(json.dumps(value))['result']
     if last_resort:
-        # The projection ran: transcript reduced to handoff, live ask and a role/content reply.
-        assert not any(m.get('role') == 'tool' for m in result['messages'])
-        assert result['messages'][-1] == {'role': 'assistant', 'content': REPLY}
-        assert result['_messages_dropped'] > 0
+        # The projection ran: transcript reduced to handoff, live ask, output skeletons and the reply.
+        assert all(m['content'] == '[output omitted]' for m in result['messages'] if m.get('role') == 'tool')
+        assert {k: result['messages'][-1][k] for k in ('role', 'content')} == {'role': 'assistant', 'content': REPLY}
+        # Pinned system rows only shrink to bounded text inside the projection.
+        assert all(len(m['content']) <= 4096 for m in result['messages'] if m.get('role') == 'system')
     else:
         stored = result['messages'][0]
         assert len(json.dumps(stored['content'], ensure_ascii=False).encode('utf-8')) <= MESSAGE_CONTENT_CAP + 64
@@ -656,7 +662,7 @@ def test_an_oversized_leading_summary_keeps_the_live_ask(form, last_resort):
     history = APIServerAdapter._build_response_conversation_history([], 'LIVE-ASK', result, REPLY)
     assert any(m.get('role') == 'user' and 'LIVE-ASK' in str(m.get('content')) for m in history)
     assert any('S' * 100 in str(m.get('content')) for m in history)
-    assert history[-1] == {'role': 'assistant', 'content': REPLY}
+    assert {k: history[-1][k] for k in ('role', 'content')} == {'role': 'assistant', 'content': REPLY}
 
 
 @pytest.mark.parametrize('short_content', [False, True])
@@ -814,7 +820,8 @@ def test_a_media_tagged_reply_survives_the_last_resort(references):
     assert _row_size(value) <= RESULT_ROW_CAP
     decoded = load_result(json.dumps(value))['result']
     assert decoded['final_response'] == reply
-    assert decoded['messages'][-1] == {'role': 'assistant', 'content': model}
+    assert decoded['messages'][-1]['content'] == model
+    assert set(decoded['messages'][-1]) <= {'role', 'content', 'reasoning'}
 
 
 def test_retiring_a_legacy_unstamped_cron_row_keeps_the_legacy_encoding(tmp_path, references):
@@ -860,3 +867,84 @@ def test_the_admitted_image_anchor_matches_the_decorated_execution_input(handoff
     assert any(m['role'] == 'user' and m['content'] == admitted for m in history)
     if handoff:
         assert any('HANDOFF' in str(m['content']) for m in history)
+
+
+def _image(size):
+    return {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + 'iVBORw0K' * (size // 8)}}
+
+
+def test_a_sub_cap_live_image_row_keeps_its_admitted_anchor_under_row_pressure():
+    from gateway.platforms.api_server import APIServerAdapter
+    admitted = [{'type': 'text', 'text': 'what is this'}, _image(24_000)]
+    decorated = [{'type': 'text', 'text': 'what is this\n[attached: img.png]'}, admitted[1]]
+    answer = 'a reply ' * 25_000
+    messages = [{'role': 'system', 'content': 's' * 30_000} for _ in range(8)]
+    messages += [{'role': 'user', 'content': decorated}, {'role': 'assistant', 'content': answer}]
+    row = stored_result(_result(messages, final_response=answer, _compressed=True), user_message=admitted, stored_at=1)
+    assert _row_size(row) <= RESULT_ROW_CAP
+    result = load_result(json.dumps(row))['result']
+    history = APIServerAdapter._build_response_conversation_history([], admitted, result, answer)
+    assert any(m['role'] == 'user' and m['content'] == admitted for m in history)
+
+
+def test_the_media_anchor_replaces_the_current_row_not_an_identical_historical_one():
+    image = _image(40_000)
+    admitted = [{'type': 'text', 'text': 'what is this'}, image]
+    decorated = [{'type': 'text', 'text': 'what is this\n[attached: img.png]'}, image]
+    messages = [{'role': 'user', 'content': admitted}, {'role': 'assistant', 'content': 'earlier answer'},
+                {'role': 'user', 'content': decorated}, {'role': 'assistant', 'content': REPLY}]
+    row = stored_result(_result(messages, _compressed=True, current_turn_user_idx=2),
+                        user_message=admitted, stored_at=1)
+    stored = load_result(json.dumps(row))['result']['messages']
+    anchors = [i for i, m in enumerate(stored) if m.get('_admitted_input')]
+    assert anchors == [2]
+    assert not stored[0].get('_admitted_input')
+
+
+def test_a_stale_current_turn_index_is_not_stored_after_rows_are_split():
+    from agent.context_compressor import _SUMMARY_END_MARKER
+    admitted = [_image(40_000)]
+    prefix = [{'type': 'text', 'text': 'HANDOFF\n\n' + _SUMMARY_END_MARKER + '\n\n'}]
+    messages = [{'role': 'user', 'content': prefix + admitted, '_compressed_summary': True},
+                {'role': 'assistant', 'content': REPLY}]
+    row = stored_result(_result(messages, _compressed=True, current_turn_user_idx=0), user_message=admitted, stored_at=1)
+    result = load_result(json.dumps(row))['result']
+    assert len(result['messages']) == 3
+    assert 'current_turn_user_idx' not in result
+
+
+def _identity(items):
+    return [(i['type'], i.get('call_id'), i.get('name')) for i in items]
+
+
+@pytest.mark.parametrize('pressure', [False, True])
+def test_capping_keeps_this_turns_output_item_identities(pressure):
+    from gateway.platforms.api_server import APIServerAdapter
+    from gateway.platforms.api_server_turn_boundary import response_turn_start_index
+    big_args = json.dumps({'content': 'x' * 40_000})
+    messages = [{'role': 'user', 'content': 'q'},
+                {'role': 'assistant', 'content': '', 'reasoning': 'think ' * 8_000, 'tool_calls': [
+                    {'id': 'a', 'type': 'function', 'function': {'name': 'write_file', 'arguments': big_args}}]},
+                {'role': 'tool', 'tool_call_id': 'a', 'content': 'ok'},
+                {'role': 'assistant', 'content': '', 'reasoning': 'more', 'tool_calls': [
+                    {'id': 'b', 'type': 'function', 'function': {'name': 'read_file', 'arguments': '{}'}}]},
+                {'role': 'tool', 'tool_call_id': 'b', 'content': 'y' * (100_000 if pressure else 10)}]
+    if pressure:
+        for n in range(40):
+            messages += [{'role': 'assistant', 'content': '', 'tool_calls': [
+                {'id': f'c{n}', 'type': 'function', 'function': {'name': 'grep', 'arguments': '{}'}}]},
+                {'role': 'tool', 'tool_call_id': f'c{n}', 'content': 'z' * 60_000}]
+    messages.append({'role': 'assistant', 'content': REPLY})
+    original = _result(messages)['result']
+    expected = _identity(APIServerAdapter._extract_output_items(
+        original, response_turn_start_index([], 'q', original), response_id='resp_x'))
+    row = stored_result(_result(messages), user_message='q', stored_at=1)
+    assert _row_size(row) <= RESULT_ROW_CAP
+    result = load_result(json.dumps(row))['result']
+    items = APIServerAdapter._extract_output_items(
+        result, response_turn_start_index([], 'q', result), response_id='resp_x')
+    assert _identity(items) == expected
+    full = APIServerAdapter._extract_output_items(
+        original, response_turn_start_index([], 'q', original), response_id='resp_x')
+    assert [i['id'] for i in items] == [i['id'] for i in full]
+    _assert_every_tool_has_its_call(result['messages'])

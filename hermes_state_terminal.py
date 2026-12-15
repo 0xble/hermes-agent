@@ -98,32 +98,11 @@ def _cut_parts(message, keep):
     return parts
 
 
-def _drop_oversized_groups(messages, capped, reply, value):
-    # Structural data alone exceeded the budget. Shed the group atomically,
-    # projecting any summary it carries into a standalone handoff.
-    from agent.context_compressor import is_compaction_summary_message
-    omit = set()
-    for i, item in enumerate(capped):
-        if item is None and isinstance(messages[i], dict):
-            omit.update(_call_group(messages, i))
-    if omit:
-        for i in omit:
-            m = messages[i]
-            if i == reply:
-                capped[i] = _closing_row(m, _reply_texts(value))
-            elif is_compaction_summary_message(m):
-                capped[i] = {'role': 'assistant', '_compressed_summary': True, 'content': _bounded_text(m)}
-            else:
-                capped[i] = None
-        capped = [m for i, m in enumerate(capped) if i not in omit or m is not None]
-    return capped
-
-
 def cap_result(result, *, content_cap=MESSAGE_CONTENT_CAP, roles=None, reasoning_cap=MESSAGE_CONTENT_CAP):
     """Shorten every over-long message ``content``, string or the text parts of a list (only roles
     in *roles* when given), and the
     ``last_reasoning`` string of a ``{'result': ..., 'usage': ...}`` row, including results already
-    marked as a turn suffix. Oversized call structure costs the entire call group. The
+    marked as a turn suffix. Oversized call arguments are replaced by a marker, never the call. The
     closing assistant message that carries ``final_response`` is never shortened: encode_result
     stores it once by reference, so the exact reply survives in chained Responses history.
 
@@ -175,7 +154,7 @@ def cap_result(result, *, content_cap=MESSAGE_CONTENT_CAP, roles=None, reasoning
                 message = bounded
             capped.append(message)
         if changed:
-            changes['messages'] = _drop_oversized_groups(messages, capped, reply, value)
+            changes['messages'] = capped
     if not changes:
         return result
     value = dict(value, **changes)
@@ -217,26 +196,52 @@ def _size(value):
     return len(_json(value).encode('utf-8', errors='replace'))
 
 
-def _reference_live_media(result, user_message):
-    """Compressed history replaces the request. Keep its position, not another inline upload."""
+def _live_media_row(messages, index, images):
+    """``(handoff, live)`` of the user row at *index* when its live view carries exactly the
+    admitted *images*, else None."""
     from agent.context_compressor import split_user_originated_turn
-    from agent.turn_context import reanchor_current_turn_user_idx
+    if not (type(index) is int and 0 <= index < len(messages) and _role(messages[index]) == 'user'):
+        return None
+    handoff, live = split_user_originated_turn(messages[index])
+    # Execution decorates the admitted parts (restore_api_images adds attachment hints and, for an
+    # image-only request, a question), so the row is matched on the admitted images themselves.
+    return (handoff, live) if live and _image_parts(live.get('content')) == images else None
+
+
+def _reference_live_media(result, user_message):
+    """Compressed history replaces the request. Keep its position, not another inline upload.
+
+    Every size is anchored: a small image row would otherwise lose its pixels to the bounded text
+    of the last resort. The validated ``current_turn_user_idx`` wins, else the newest user row
+    carrying the admitted images, so an identical historical upload is never the one replaced."""
     value = result.get('result')
     if not (isinstance(value, dict) and value.get('_compressed') and isinstance(user_message, list)
             and isinstance(messages := value.get('messages'), list)):
         return result
-    index = reanchor_current_turn_user_idx(messages, user_message)
-    if index < 0 or _size(messages[index]) <= MESSAGE_CONTENT_CAP:
-        return result
-    handoff, live = split_user_originated_turn(messages[index])
-    # Execution decorates the admitted parts (restore_api_images adds attachment hints and, for an
-    # image-only request, a question), so the row is matched on the admitted images themselves.
     images = _image_parts(user_message)
-    if not (live and images and _image_parts(live.get('content')) == images):
+    if not images:
         return result
+    index = value.get('current_turn_user_idx')
+    split = _live_media_row(messages, index, images)
+    if split is None:
+        index = next((i for i in range(len(messages) - 1, -1, -1)
+                      if _live_media_row(messages, i, images) is not None), -1)
+        if index < 0:
+            return result
+        split = _live_media_row(messages, index, images)
+    handoff = split[0]
     anchor = {'role': 'user', 'content': '[admitted input]', '_admitted_input': True}
     replacement = [handoff, anchor] if handoff else [anchor]
     return dict(result, result=dict(value, messages=messages[:index] + replacement + messages[index + 1:]))
+
+
+def _without_turn_index(result):
+    """The media anchor has used ``current_turn_user_idx``. Capping can split or shed rows, so a
+    stored index could name the wrong row; readers reanchor on content instead."""
+    value = result.get('result')
+    if isinstance(value, dict) and 'current_turn_user_idx' in value:
+        return dict(result, result={k: v for k, v in value.items() if k != 'current_turn_user_idx'})
+    return result
 
 
 def _image_parts(content):
@@ -251,29 +256,79 @@ def _replay_row(message, texts, cap):
     measured = {**message, **dict.fromkeys(refs)}
     if _size(measured) <= cap:
         return message
-    # Keep protocol structure. Never slice JSON arguments into invalid calls.
-    row = {k: v for k, v in measured.items() if k in (
-        'role', 'content', 'tool_calls', 'tool_call_id', '_compressed_summary', '_admitted_input', 'display_kind')}
+    # Keep protocol structure and output identity: every call keeps its id and name, and a
+    # reasoning row keeps a short stub, so the Responses output rebuilt from this row lists the
+    # same items the live stream announced. Arguments are never sliced into invalid JSON.
+    row = {k: v for k, v in measured.items() if k in _REPLAY_KEYS}
+    if stub := _reasoning_stub(message.get('reasoning')):
+        row['reasoning'] = stub
     content = row.get('content')
     if isinstance(content, list):
         from agent.context_compressor import _part_text
         row['content'] = [part for part in content if isinstance(_part_text(part), str)]
         if not row['content']:
             row['content'] = '[media omitted]'
-    if _size({**row, 'content': ''}) > cap:
-        return None
+    if isinstance(row.get('tool_calls'), list) and _size({**row, 'content': ''}) > cap:
+        row['tool_calls'] = [_call_stub(call) for call in row['tool_calls']]
     budget = cap
-    while _size(row) > cap:
+    while _size(row) > cap and budget:
         budget //= 2
-        if not budget:
-            return None
         if isinstance(row.get('content'), list):
             row['content'] = _cut_parts(row, budget)
         elif isinstance(row.get('content'), str):
             row['content'] = _cut_content(row, budget)
         else:
-            return None
+            break
     return {**row, **refs}
+
+
+_REPLAY_KEYS = ('role', 'content', 'tool_calls', 'tool_call_id', '_compressed_summary', '_admitted_input',
+                'display_kind')
+REASONING_STUB = 256
+_OMITTED_ARGUMENTS = '{"_omitted": true}'
+_OMITTED_OUTPUT = '[output omitted]'
+
+
+def _reasoning_stub(reasoning, keep=REASONING_STUB):
+    if not (isinstance(reasoning, str) and reasoning.strip()):
+        return None
+    return _cut(reasoning, keep) or '[reasoning omitted]'
+
+
+def _call_stub(call):
+    """The call's identity (id, type, function name) with its arguments replaced by a marker."""
+    if not isinstance(call, dict):
+        return call
+    function = call.get('function')
+    if not isinstance(function, dict) or len(str(function.get('arguments', ''))) <= REASONING_STUB:
+        return call
+    return {**call, 'function': {**function, 'arguments': _OMITTED_ARGUMENTS}}
+
+
+def _identity_row(message):
+    """Whether *message* yields a Responses output item: a call, a call result or reasoning."""
+    return (_role(message) == 'tool'
+            or (_role(message) == 'assistant' and (message.get('tool_calls') or _reasoning_stub(message.get('reasoning')))))
+
+
+def _skeleton_row(message, text_cap):
+    """The output identity of one of this turn's rows, every payload omitted. A compaction
+    summary it carries keeps its bounded text."""
+    from agent.context_compressor import is_compaction_summary_message
+    summary = _bounded_text(message, text_cap) if is_compaction_summary_message(message) else None
+    if _role(message) == 'tool':
+        row = {'role': 'tool', 'tool_call_id': message.get('tool_call_id'), 'content': summary or _OMITTED_OUTPUT}
+    else:
+        row = {'role': 'assistant', 'content': summary or ''}
+        if message.get('tool_calls'):
+            row['tool_calls'] = [{**c, 'function': {**c['function'], 'arguments': _OMITTED_ARGUMENTS}}
+                                 if isinstance(c, dict) and isinstance(c.get('function'), dict) else c
+                                 for c in message['tool_calls']]
+        if stub := _reasoning_stub(message.get('reasoning'), min(REASONING_STUB, text_cap)):
+            row['reasoning'] = stub
+    if summary:
+        row['_compressed_summary'] = True
+    return row
 
 
 def _row_bytes(value, stored_at):
@@ -287,7 +342,7 @@ def stored_result(result, *, user_message, stored_at):
     then whole call groups, retaining the compaction summary of a compressed transcript.
     """
     compact = compact_result(result, user_message=user_message)
-    compact = cap_result(_reference_live_media(compact, user_message))
+    compact = cap_result(_without_turn_index(_reference_live_media(compact, user_message)))
     value = encode_result(compact)
     if _row_bytes(value, stored_at) <= RESULT_ROW_CAP:
         return {**value, 'stored_at': stored_at}
@@ -342,36 +397,54 @@ def _bound_transcript(compact, stored_at, user_message=None):
     inner.pop('_turn_user_row', None)
     messages = list(inner.get('messages') or [])
     pinned = _summary_rows(messages) if inner.get('_compressed') else set()
+    start = 0
     if not inner.get('_messages_are_turn_suffix'):
         # A whole transcript keeps this turn's user row: the API reanchors the turn boundary on it,
         # and without it a pinned historical call group would read as this turn's output.
         from agent.turn_context import reanchor_current_turn_user_idx
         if (anchor := reanchor_current_turn_user_idx(messages, user_message)) >= 0:
-            pinned = pinned | {anchor}
+            pinned, start = pinned | {anchor}, anchor + 1
     # The closing reply row stores its text by reference (content null), so keeping it is free and a
     # chained Responses turn still replays the answer the user received.
     reply = _reply_index(inner)
     if reply is not None:
         pinned = pinned | {reply}
     pinned.update(i for i, m in enumerate(messages) if _role(m) == 'user' and m.get('_admitted_input'))
+    # This turn's calls, results and reasoning are output items the live stream already announced,
+    # and the terminal Responses output is rebuilt from this row. Under pressure they keep their
+    # identity with every payload omitted, never disappear.
+    identity = {i for i in range(start, len(messages)) if i != reply and _identity_row(messages[i])}
     order = [i for i in range(len(messages)) if i not in pinned]
+    rows = dict(enumerate(messages))
     value = encode_result(dict(compact, result=inner))
     dropped = 0
     while order and _row_bytes(value, stored_at) > RESULT_ROW_CAP:
-        # Drop the oldest half of the unpinned rows, extended so no tool result outlives its call.
+        # Shed the oldest half of the unpinned rows, extended so no tool result outlives its call.
         cut = max(1, len(order) // 2)
         while cut < len(order) and isinstance(messages[order[cut]], dict) and messages[order[cut]].get('role') == 'tool':
             cut += 1
-        order, dropped = order[cut:], dropped + cut
-        keep = pinned.union(order)
-        inner = dict(inner, messages=[m for i, m in enumerate(messages) if i in keep], _messages_dropped=dropped)
+        for i in order[:cut]:
+            if i in identity:
+                rows[i] = _skeleton_row(messages[i], TOOL_CONTENT_FLOOR)
+            else:
+                del rows[i]
+                dropped += 1
+        order = order[cut:]
+        inner = dict(inner, messages=[rows[i] for i in sorted(rows)],
+                     **({'_messages_dropped': dropped} if dropped else {}))
         value = encode_result(dict(compact, result=inner))
     if _row_bytes(value, stored_at) > RESULT_ROW_CAP:
-        kept = [messages[i] for i in sorted(pinned - {reply})]
+        # A result row keeps its skeleton only beside its call: an orphan summary carrier becomes
+        # an assistant handoff, as before.
+        calls = {c.get('id') for i in identity if _role(messages[i]) == 'assistant'
+                 for c in messages[i].get('tool_calls') or () if isinstance(c, dict)}
+        kept = [(i, messages[i], i in identity and (_role(messages[i]) != 'tool'
+                                                   or messages[i].get('tool_call_id') in calls))
+                for i in sorted((pinned | identity) - {reply})]
         reply_row = messages[reply] if reply is not None else None
         # Shrink the optional handoff rows and reasoning together until the row fits, then drop
         # them. When the recovery fields and reply alone exceed the cap, shedding them gains
-        # nothing, so they keep their bound.
+        # nothing, so they keep their bound. Output identities are kept like the reply.
         bare = encode_result(_retry_outcome(compact, inner, [], reply_row, len(messages), 0))
         text_cap = TOOL_CONTENT_FLOOR
         while True:
@@ -380,6 +453,10 @@ def _bound_transcript(compact, stored_at, user_message=None):
                     or _row_bytes(value, stored_at) <= RESULT_ROW_CAP):
                 break
             text_cap = text_cap // 2 if text_cap >= 128 else 0
+        if _row_bytes(value, stored_at) > RESULT_ROW_CAP and _row_bytes(bare, stored_at) <= RESULT_ROW_CAP:
+            # Thousands of calls in one turn: even their skeletons overrun the row. The reply and
+            # recovery fields win; the terminal output then lists only the answer.
+            value = bare
     return {**value, 'stored_at': stored_at}
 
 
@@ -399,8 +476,13 @@ def _bounded_text(message, keep=TOOL_CONTENT_FLOOR):
 def _closing_row(message, texts):
     content, api = message.get('content'), message.get('api_content')
     if api in texts and content not in texts:
-        return {'role': 'assistant', 'content': '', 'api_content': api}
-    return {'role': 'assistant', 'content': content if content in texts else texts[0]}
+        row = {'role': 'assistant', 'content': '', 'api_content': api}
+    else:
+        row = {'role': 'assistant', 'content': content if content in texts else texts[0]}
+    # The reasoning item announced before the answer keeps its place in the rebuilt output.
+    if stub := _reasoning_stub(message.get('reasoning')):
+        row['reasoning'] = stub
+    return row
 
 
 def _retry_outcome(compact, inner, summary_rows, reply_row, total, text_cap=TOOL_CONTENT_FLOOR):
@@ -408,26 +490,27 @@ def _retry_outcome(compact, inner, summary_rows, reply_row, total, text_cap=TOOL
     (cron_result, interrupt_message, error...), plus each compaction summary and the reasoning
     shortened to *text_cap* bytes (dropped at 0)."""
     from agent.context_compressor import is_compaction_summary_message, split_user_originated_turn
-    if not text_cap:
-        summary_rows = [m for m in summary_rows if _role(m) == 'user' and m.get('_admitted_input')]
-    rows = []
-    for m in summary_rows:
+    summary = []
+    for _, m, skeleton in summary_rows:
         if not isinstance(m, dict):
             continue
+        if skeleton:
+            summary.append(_skeleton_row(m, text_cap))
+            continue
+        if not (text_cap or (_role(m) == 'user' and m.get('_admitted_input'))):
+            continue
+        rows = [m]
         if m.get('role') == 'user' and is_compaction_summary_message(m):
             # A user carrier can hold the live ask beside the handoff. Keep both, as the compressor
             # splits them, so the turn boundary and the request survive the projection.
-            handoff, live = split_user_originated_turn(m)
-            rows += [r for r in (handoff, live) if r is not None]
-        else:
-            rows.append(m)
-    # A tool-role row that carries a summary keeps its text as an assistant row: its calls are gone.
-    summary = [m if m.get('_admitted_input') else {'role': 'assistant' if m['role'] == 'tool' else m['role'], 'content': text,
-                **({'_compressed_summary': True} if m.get('_compressed_summary') else {})}
-               for m in rows
-               if (m.get('role') in ('user', 'assistant', 'system')
-                   or (m.get('role') == 'tool' and is_compaction_summary_message(m)))
-               and (m.get('_admitted_input') or (text := _bounded_text(m, text_cap)))]
+            rows = [r for r in split_user_originated_turn(m) if r is not None]
+        # A tool-role row that carries a summary keeps its text as an assistant row: its calls are gone.
+        summary += [r if r.get('_admitted_input') else {'role': 'assistant' if r['role'] == 'tool' else r['role'], 'content': text,
+                    **({'_compressed_summary': True} if r.get('_compressed_summary') else {})}
+                    for r in rows
+                    if (r.get('role') in ('user', 'assistant', 'system')
+                        or (r.get('role') == 'tool' and is_compaction_summary_message(r)))
+                    and (r.get('_admitted_input') or (text := _bounded_text(r, text_cap)))]
     minimal = {k: v for k, v in inner.items() if k != 'messages'}
     if isinstance(minimal.get('last_reasoning'), str):
         if short := _cut(minimal['last_reasoning'], text_cap):
@@ -435,8 +518,8 @@ def _retry_outcome(compact, inner, summary_rows, reply_row, total, text_cap=TOOL
         else:
             del minimal['last_reasoning']
     minimal['_messages_dropped'] = max(0, total - len(summary) - (reply_row is not None))
-    # The closing reply keeps only role and content: encode_result stores that content by
-    # reference, while reasoning and provider replay sidecars would defeat the row budget.
+    # The closing reply keeps role, content and a short reasoning stub: encode_result stores the
+    # content by reference, while full reasoning and provider replay sidecars would defeat the budget.
     reply = [_closing_row(reply_row, _reply_texts(inner))] if reply_row is not None else []
     minimal['messages'] = summary + reply
     # Keep sibling top-level fields (session_usage...) that settlement recovery republishes.
