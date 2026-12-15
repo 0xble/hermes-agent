@@ -1638,3 +1638,35 @@ async def test_an_ended_topic_wake_drops_live_permissions_and_rebinds_the_topic(
         assert binding and binding["session_id"] == first.session_id
     finally:
         approval.clear_session(key)
+
+
+@pytest.mark.asyncio
+async def test_a_route_change_after_the_drains_check_and_before_its_claim_keeps_the_note(topic_gateway, monkeypatch):
+    """The drain checked the topic still routes to its conversation; /new lands before the claim
+    commits. The claim refuses rather than start the note on the departed conversation, and the note
+    then moves to the topic's new conversation and runs there once."""
+    from gateway import session_envelope
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    departed = await runner.async_session_store.get_or_create_session(source)
+    hold = _DrainHold(monkeypatch, authority)
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert first.accepted and first.session_id == departed.session_id and turns == []
+    checked, original = [], session_envelope.check_native_route
+
+    async def check_then_reset(runner_, payload, *args, **kwargs):
+        result = await original(runner_, payload, *args, **kwargs)
+        if not checked and (payload.get("native_text_v1") or {}).get("automation", {}).get("follows_topic"):
+            checked.append(True)
+            await runner.async_session_store.reset_session(departed.session_key)
+        return result
+
+    monkeypatch.setattr(session_envelope, "check_native_route", check_then_reset)
+    hold.release()
+    await _one_turn(authority, turns, sent)
+    assert checked
+    current = runner.session_store.peek_session_id(departed.session_key)
+    assert current != departed.session_id
+    assert _topic_key(runner, turns[0].source) == departed.session_key
+    assert not _rows(authority, authority.logical_owner(departed.session_id))
+    row, = _rows(authority, authority.logical_owner(current))
+    assert row["outcome"] == "completed" and row["admission_id"] == first.admission_id
