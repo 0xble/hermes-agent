@@ -2278,9 +2278,14 @@ def create_job(
     return job
 
 
+def get_raw_job(job_id: str) -> Optional[dict[str, Any]]:
+    """Return the stored record before display normalization can hide a pause marker."""
+    return next((job for job in load_jobs() if job.get("id") == job_id), None)
+
+
 def get_job(job_id: str) -> Optional[dict[str, Any]]:
-    """Get a job by ID."""
-    job = next((j for j in load_jobs() if j["id"] == job_id), None)
+    """Get a job by ID for display."""
+    job = get_raw_job(job_id)
     return _normalize_job_record(job) if job is not None else None
 
 

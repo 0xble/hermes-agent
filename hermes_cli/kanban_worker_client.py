@@ -8,7 +8,7 @@ except ModuleNotFoundError as exc:
         raise
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import sqlite3
@@ -40,6 +40,9 @@ def admission_answer_budget():
 class _Claim:
     """What the owner has said about this attempt, carried across connections."""
     answered: float  # monotonic time of the owner's last answer
+    # Last check of the bound turn's own result. Kept across connections, so a run of short-lived
+    # connections that each answer ``started`` cannot postpone the check forever.
+    storage_checked: float = field(default_factory=lambda: time.monotonic() - STORAGE_RESULT_CHECK_S)
     session_id: Optional[str] = None
     admission_id: Optional[str] = None
 
@@ -125,6 +128,8 @@ async def _discard(events):
 
 # Every poll is an RPC the owner serves on its loop: N workers at 5/s is the load that stalls a busy host.
 RECEIPT_POLL_S = 1.0
+# How often a still-open receipt is checked against the bound turn's own result (a board read).
+STORAGE_RESULT_CHECK_S = 10.0
 
 
 async def _await_receipt(client, params, board_db, claim):
@@ -148,6 +153,12 @@ async def _await_receipt(client, params, board_db, claim):
     claim.answered = time.monotonic()
     while receipt['status'] not in {'terminal', 'unknown'}:
         await asyncio.sleep(RECEIPT_POLL_S)
+        if time.monotonic() - claim.storage_checked >= STORAGE_RESULT_CHECK_S:
+            claim.storage_checked = time.monotonic()
+            # The storage outage that failed the turn's save can keep the owner from settling it,
+            # so the receipt stays open forever. The bound turn's own typed result ends the wait.
+            if (await asyncio.to_thread(_bound_result, params, board_db)).get('terminal_storage_failure') is True:
+                return {**receipt, 'status': 'unknown'}
         receipt = await _receipt(client, claim)
         claim.answered = time.monotonic()
     return receipt

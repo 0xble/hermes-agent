@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any
+from typing import Any, Callable
 
 logger = logging.getLogger("gateway.run")
 _REASON = "gateway user turn preemption"
@@ -111,11 +111,11 @@ async def preempt_machine_holder(runner: Any, event: Any, quick_key: str, holder
         await runner._send_busy_ack_reply(event, adapter, notice)
 
 
-async def _authority_preemption(
+async def preempt_queued_machine_turn(
     runner: Any, event: Any, source: Any, quick_key: str, state: Any, turn: Any, generation: int,
-    running_agent: Any, running_event: Any,
+    running_agent: Any, running_event: Any, *, ack: bool, queued: Callable[[], bool],
 ) -> None:
-    """Authority path: the FIFO row is admitted; cut the machine turn without delaying it."""
+    """Yield only after the adapter slot or durable FIFO owns the whole event."""
     from gateway.run import _AGENT_PENDING_SENTINEL
     from gateway.run_turn_lease_wait import lease_wait_max_seconds
     adapter = runner._delivery_adapter_for(source)
@@ -124,7 +124,9 @@ async def _authority_preemption(
     pending = running_agent is _AGENT_PENDING_SENTINEL
 
     def owns_target() -> bool:
-        return (turn.running_event() is running_event
+        return (queued() and not runner._voice_cancelled(event)
+                and runner._peek_session_state(quick_key) is state and state.turn is turn
+                and turn.running_event() is running_event
                 and int(runner._current_session_run_generation(quick_key)) == int(generation)
                 and runner._human_preempts_autonomous_turn(event, state))
 
@@ -135,7 +137,7 @@ async def _authority_preemption(
 
     if pending and await _wait_for_events([turn.agent_published_event, turn.turn_ended_event], lease_wait_max_seconds()):
         # Never published within the bound: behave exactly as plain queue mode (no interrupt, one ack).
-        if owns_target():
+        if ack and owns_target():
             await runner._busy_interrupt_and_ack(event, quick_key, adapter, state, running_agent, outcome("queue"))
         return
 
@@ -152,45 +154,72 @@ async def _authority_preemption(
     agent = current()
     if agent is None:
         return
-    subagents = bool(runner._agent_has_active_subagents(agent))
-    compression = bool(await runner._session_has_compression_in_flight(quick_key))
-    if current() is not agent:
-        return
-    if subagents or compression:
-        await runner._busy_interrupt_and_ack(event, quick_key, adapter, state, agent, outcome("queue", subagents, compression))
-        return
+
+    def should_ack() -> bool:
+        return ack and (not runner._pending_event_audio_paths(event) or runner._busy_steer_ack_enabled(event, quick_key))
+
+    # Even a soft interrupt signals tool workers. Wait off the receive path and
+    # check ownership again after every await, including the compression probe.
+    while True:
+        compression = bool(await runner._session_has_compression_in_flight(quick_key))
+        if current() is not agent or runner._draining or getattr(agent, "_interrupt_requested", False) is True:
+            return
+        subagents = bool(runner._agent_has_active_subagents(agent))
+        if subagents or compression:
+            if should_ack():
+                await runner._busy_interrupt_and_ack(
+                    event, quick_key, adapter, state, agent, outcome("queue", subagents, compression))
+            return
+        if getattr(agent, "_executing_tools", False) is not True:
+            break
+        while getattr(agent, "_executing_tools", False) is True:
+            await asyncio.sleep(0.1)
+            if current() is not agent or runner._draining or runner._agent_has_active_subagents(agent):
+                return
     try:
         stamp_preemption_target(agent, getattr(turn, "ctx", None))
         agent.interrupt(None, tool_reason=_REASON)
     except Exception:
-        logger.debug("Authority machine-turn preemption failed", exc_info=True)
+        logger.debug("Queued machine-turn preemption failed", exc_info=True)
+        return
+    if not should_ack():
         return
     preempted = outcome("interrupt")
     preempted.machine_preempted = True  # type: ignore[attr-defined]
     await runner._busy_interrupt_and_ack(event, quick_key, adapter, state, agent, preempted)
 
 
-def schedule_authority_machine_preemption(
+def schedule_machine_preemption(
     runner: Any, event: Any, source: Any, quick_key: str, state: Any, turn: Any, generation: int,
-    running_agent: Any,
+    running_agent: Any, *, admitted: bool = False, ack: bool = True,
 ) -> None:
-    """Cut the machine turn once the person's row is durably queued, as one tracked background task.
+    """Classic slots are already admitted. Durable rows must wait for commit.
 
     Never before the commit: the cut turn's drain claims the next FIFO head, and a person's row still
     in flight (a held writer, a slow capture) is not there yet, so the queued goal continuations
     behind the cut one would run first. Admission itself never waits on this.
     """
     running_event = turn.running_event()
-    earlier = getattr(event, "_on_commit", None)
 
-    def on_commit() -> None:
-        if earlier is not None:
-            earlier()
-        task = asyncio.create_task(_authority_preemption(
-            runner, event, source, quick_key, state, turn, generation, running_agent, running_event))
+    def launch(queued) -> asyncio.Task:
+        task = asyncio.create_task(preempt_queued_machine_turn(
+            runner, event, source, quick_key, state, turn, generation, running_agent, running_event,
+            ack=ack, queued=queued))
         retain = getattr(runner, "_retain_background_task", None)
         if callable(retain):
             retain(task)
         else:
             task.add_done_callback(lambda done: done.cancelled() or done.exception())
-    event._on_commit = on_commit
+        return task
+
+    if admitted:
+        adapter = runner._delivery_adapter_for(source)
+
+        def in_fifo():
+            head = getattr(adapter, '_pending_messages', {}).get(quick_key)
+            target = getattr(event, '_hermes_absorbed_into', event)
+            return target is head or any(item is target for item in (runner._overflow_queue(quick_key) or ()))
+
+        launch(in_fifo)
+        return
+    event._preempt_on_admission = launch

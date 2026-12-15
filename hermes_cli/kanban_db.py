@@ -2371,9 +2371,9 @@ def release_stale_claims(
         "  AND claim_expires < ?", (now,),
     ).fetchall()
     from hermes_cli.kanban_owner_recovery import (owner_reclaim_blocked, owner_reclaim_blocked_after_kill,
-                                                 reclaim_verdict, wait_for_bound_exit)
+                                                 reclaim_verdict, wait_for_bound_result)
     for row in stale:
-        if owner_reclaim_blocked(conn, row["id"]):
+        if owner_reclaim_blocked(conn, row["id"], terminating=True):
             continue
         host_local = (row["claim_lock"] or "").startswith(host_prefix)
         hb = _to_epoch(row["last_heartbeat_at"])
@@ -2397,7 +2397,7 @@ def release_stale_claims(
             )
             continue
         if termination.get("termination_attempted"):
-            wait_for_bound_exit(conn, row["id"])
+            wait_for_bound_result(conn, row["id"])
         with write_txn(conn):
             # Again under the write lock: an interpreter that bound since the check above
             # changes neither claim_lock nor worker_pid, so the CAS below cannot see it.

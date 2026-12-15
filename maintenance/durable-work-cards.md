@@ -2,21 +2,17 @@
 
 Fork patch identity: `durable-work-cards`.
 
-Deliberate fork-only patch, chosen by Brian on 2026-11-27. Background delegations end with the
-gateway, so `delegate_task`'s guidance sends durable work to a Kanban card keyed to its task
-instead of cron or a background terminal. The fork's "How Work Flows" instructions carry the
-same rule; the tool description must not contradict them.
+Background delegates can disappear with the gateway. Keep the tool descriptions consistent
+with How Work Flows: a slow command does not by itself need a new owner. A queued ticket
+provides independent recovery but may wait for capacity.
 
 ## Required behavior
 
-- The `delegate_task` description says: work someone would have to remember to redo if it were
-  lost (anything that changes the world, runs over about 20 minutes, or must not be dropped)
-  goes to a Kanban card keyed to its task (`kanban_create` with `idempotency_key: "task:<id>"`
-  and `goal_mode=true`); a scheduled job goes to `cronjob`.
-- The `kanban_create` description invites any session, not only orchestrator workers, to start
-  durable work there instead of a background delegate. Upstream frames it as a worker fan-out
-  tool, which topics read as not meant for them.
-- Quick, disposable work whose result only matters to the conversation stays a delegate.
+- Both descriptions keep bounded changes and their verification with the current owner.
+  A slow check can run as a background process without handing off the outcome.
+- Any session can use `kanban_create` for an independent owner and durable recovery. Check
+  for existing work first, use `goal_mode=true` and key a whole-task delivery to its task.
+  Keep disposable parallel work with delegates and scheduled jobs with `cronjob`.
 - The `kanban_create` description also asks for `Done when:` and `Proof:` lines in the body, which
   the card's claim requires.
 - Children cannot create, edit or close Kanban cards or send a relay that needs a card ID, so the

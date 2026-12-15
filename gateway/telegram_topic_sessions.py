@@ -267,7 +267,8 @@ async def _apply_session_settings(
             model_effective_when = "next_turn"
         elif isinstance(model, tuple) and model and model[0] == "role":
             role = model[1]
-            await runner._set_session_model_role(entry.session_key, role)
+            async with runner._model_switch_lock():
+                await runner._set_session_model_role(entry.session_key, role)
             model_status = "queued" if runner._is_session_running(entry.session_key) else "applied"
             model_effective_when = "next_turn"
         else:

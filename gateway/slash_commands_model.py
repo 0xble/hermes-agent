@@ -262,6 +262,7 @@ class GatewayModelCommandsMixin:
             f"{'This override applies to the next turn only. ' if one_turn else ''}"
             f"Adjust your self-identification accordingly.]"
         )
+        self._record_model_selection(ctx.session_key)
         self._bump_session_model_override_epoch(ctx.session_key)
         self._session_model_overrides[ctx.session_key] = {
             "model": result.new_model, "provider": result.target_provider, "api_key": result.api_key,
@@ -764,7 +765,8 @@ class GatewayModelCommandsMixin:
                 return t("gateway.model.switch_cancelled", model=ctx.current_model or t("gateway.shared.unknown_value"))
             # "once" and "always" both proceed — selection guards have no persistent opt-out.
             if commit is not None:
-                return await commit()
+                async with self._model_switch_lock():
+                    return await commit()
             return await self._commit_model_switch(result, ctx, source=ctx.source)
 
         _p = self._typed_command_prefix_for(event.source.platform)
@@ -916,6 +918,7 @@ class GatewayModelCommandsMixin:
 
     def _apply_role_memory(self, session_key: str, role: Optional[str]) -> None:
         state = self._session_state(session_key)
+        self._record_model_selection(session_key)
         state.conversation.model_role = role
         if role:
             state.conversation.model_override = None
@@ -962,11 +965,83 @@ class GatewayModelCommandsMixin:
                 self._evict_cached_agent(session_key)
         return len(keys)
 
+    async def _busy_model_reset(self, event, session_key, source):
+        """Validate before acknowledgement. Only a waiting Telegram turn can change its route."""
+        from gateway.config import Platform
+        from hermes_cli.model_switch import parse_model_switch_args
+        request = parse_model_switch_args(event.get_command_args())
+        if request.errors:
+            return request.error_messages()[0]
+        if request.is_all or request.is_global or source.platform != Platform.TELEGRAM:
+            return None
+        if getattr(event, "_deferred_session_key", None) is not None:
+            return None  # A parked event keeps its original order and generation.
+        state = self._peek_session_state(session_key)
+        epoch = state.conversation.model_selection_epoch if state else 0
+        if request.target or request.explicit_provider:
+            event.metadata["deferred_model_epoch"] = epoch
+        if not request.is_reset:
+            return None
+        agent = getattr(getattr(state, "turn", None), "agent", None)
+        signal = getattr(agent, "_attended_model_reset", None)
+        from gateway.run_turn_runner_attended import attended_switch_exempt
+        # Admission and enqueue must be synchronous with the busy check. The turn
+        # can finish and drain its queue while another chat holds the switch lock.
+        if (
+            signal is None or attended_switch_exempt(self, source, session_key, agent)
+            or getattr(agent, "_attended_model_reset_applied", False) is True
+            or (getattr(agent, "_attended_waiting", False) is not True and signal.is_set() is not True)
+        ):
+            return None
+        adapter = self._delivery_adapter_for(source)
+        pending = getattr(adapter, "_deferred_commands", {}).get(session_key, ())
+        for _, _, item in reversed(pending):
+            if item.get_command() != "model":
+                continue
+            pick = parse_model_switch_args(item.get_command_args())
+            if pick.errors or not (pick.target or pick.explicit_provider):
+                continue
+            if pick.is_reset and item.metadata.get("deferred_model_epoch") == epoch:
+                signal.set()
+                return "The reset is already queued after the model change."
+            if adapter.defer_command_until_idle(session_key, event) is None:
+                return "The command queue is full. Try /model reset again after the turn ends."
+            signal.set()
+            return "Retrying on the session default. The reset will follow the queued model change."
+        return await self._reset_waiting_model(session_key, source, state, agent, signal, epoch)
+
+    async def _reset_waiting_model(self, session_key, source, state, agent, signal, epoch):
+        from gateway.run_turn_runner_attended import attended_switch_exempt
+        async with self._model_switch_lock():
+            if self._peek_session_state(session_key) is not state or state.turn.agent is not agent or (
+                agent._attended_model_reset is not signal or attended_switch_exempt(self, source, session_key, agent)
+            ):
+                return "The turn changed. Use /model reset to clear the current selection."
+            if signal.is_set() and getattr(agent, "_attended_reset_epoch", None) == state.conversation.model_selection_epoch:
+                return t("gateway.model.reset_done")
+            if epoch != state.conversation.model_selection_epoch:
+                return "Skipped the reset because the session model changed."
+            await self._clear_session_model_pick_and_role(session_key)
+            agent._attended_reset_epoch = state.conversation.model_selection_epoch
+            signal.set()
+        return t("gateway.model.reset_done")
+
     async def _handle_model_command(self, event: MessageEvent) -> Optional[str]:
         """Handle /model command — switch model. Taken under the switch lock BEFORE the first await so
         concurrent commands commit in issue order (see ``_model_switch_lock``)."""
         async with self._model_switch_lock():
-            return await self._handle_model_command_locked(event)
+            # A predecessor in this FIFO cannot supersede a later queued reset.
+            # Mark only its own task and session, never a callback or another topic.
+            self._deferred_model_owner = (asyncio.current_task(), getattr(event, "_deferred_session_key", None))
+            try:
+                return await self._handle_model_command_locked(event)
+            finally:
+                self._deferred_model_owner = None
+
+    def _record_model_selection(self, session_key: str) -> None:
+        owner = getattr(self, "_deferred_model_owner", None)
+        if owner is None or owner != (asyncio.current_task(), session_key):
+            self._session_state(session_key).conversation.model_selection_epoch += 1
 
     async def _handle_model_role_command(self, event, request, source, session_key, profile_home):
         from gateway.run import _load_gateway_config
@@ -1042,8 +1117,11 @@ class GatewayModelCommandsMixin:
                          failures=len(failures), detail=detail)
             count = await self._reset_all_session_overrides()
             return ContextNotice(t("gateway.model.reset_all_done", count=count))
+        epoch = event.metadata.get("deferred_model_epoch")
+        if epoch is not None and epoch != self._session_state(session_key).conversation.model_selection_epoch:
+            return "Skipped the queued model command because the session model changed."
         from gateway.session_setting_commands import local_authority_live
-        if (local_authority_live(self, source)[1] is None and not request.explicit_provider
+        if (not request.is_reset and local_authority_live(self, source)[1] is None and not request.explicit_provider
                 and alias_name(request.target, _load_gateway_config() if profile_home is None
                                else _load_gateway_config(profile_home / "config.yaml"))):
             return await self._handle_model_role_command(event, request, source, session_key, profile_home)
@@ -1059,7 +1137,7 @@ class GatewayModelCommandsMixin:
             if store is not None:
                 with contextlib.suppress(Exception):
                     role_set = bool(await asyncio.to_thread(store.get_model_role, session_key))
-        if request.target.strip().lower() == "reset" and not request.explicit_provider:
+        if request.is_reset:
             await self._rehydrate_session_model_override_async(session_key)
         if request.target.strip().lower() == "reset" and not request.explicit_provider and (
             attended_enabled or role_set or pick_ttl or model_pick_deadline(conversation.model_override)

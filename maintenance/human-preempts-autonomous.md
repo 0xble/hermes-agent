@@ -21,7 +21,14 @@ classification.
   foreground terminal command yields to the background registry, and nothing is
   killed. When redirect declines (between a model response and its tool batch)
   the message is steered instead, so it reaches the model at the next tool
-  boundary. Voice is transcribed and steered. Photos and documents still queue.
+  boundary. When a person sends media during automation, queue the original
+  event before transcription and ask the machine turn to yield. A redirect
+  buffer cannot recover the recording, sender and caption on shutdown.
+  Let an active tool batch finish and recheck the turn after compression probes. Do not interrupt
+  delegation, a successor or a turn that a person has taken over.
+  Once the machine turn yields, keep ordinary follow-ups in FIFO order until the
+  next turn takes over, even during transcription after dequeue.
+  Explicit steering during a human turn still accepts complete voice transcripts.
 - The running turn answers incorporated typed input. Its reply expectation moves
   only when a steer is inserted into model history. Input buffered after the last
   boundary becomes a human successor without changing the predecessor's silence
@@ -69,6 +76,9 @@ exercise delivery through the adapter after the durable queue drains.
 - Evidence (2026-11-15): under the session authority, "check now" was admitted
   behind a 68-call goal turn and waited 12 minutes with no reply. Steering it in
   instead was reverted: a restart would have lost it.
+- Upstream `16f2d5e1526f` transcribes busy voice but does not distinguish
+  a machine turn from a human turn. Exercise the voice path with
+  `scripts/run_tests.sh tests/gateway/test_authority_busy_preempt_parity.py -k voice`.
 - Upstream has no equivalent; upstream defaults to `interrupt`, which applies to
   every turn. Retire this when upstream distinguishes autonomous turns in busy
   admission.

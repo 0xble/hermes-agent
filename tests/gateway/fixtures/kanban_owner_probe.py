@@ -113,7 +113,7 @@ def main():
         child = original_popen(*args, **kwargs)
         if 'hermes_cli.kanban_worker_client' in args[0]:
             clients.append(child)
-            if peer.mode in {'timeout', 'crash'}:
+            if peer.mode == 'timeout':
                 assert peer.blocked.wait(55), 'managed worker did not reach loopback'
                 with closing(connect(board='owned')) as snapshot:
                     bound = snapshot.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='worker_bound' "
@@ -153,10 +153,12 @@ def main():
                     elif peer.mode == 'crash':
                         import signal
                         # Windows has no SIGKILL; os.kill there is TerminateProcess for any signal.
+                        bound = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='worker_bound' "
+                                             "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
                         os.kill(active.worker_pid, getattr(signal, 'SIGKILL', signal.SIGTERM))
-                        # Release the model only once the bound interpreter followed its launcher, so
-                        # the attempt cannot finish and record its own result in between.
-                        wait_for(lambda: not kb._pid_alive(receipt['managed_pid']))
+                        # Hold the model until the bound interpreter's submitter watcher ends it. A turn
+                        # released first can finish and record its own result, which the sweep keeps.
+                        wait_for(lambda: not kb._pid_alive(json.loads(bound[0])['pid']))
                     peer.release.set()
                     if peer.mode != 'timeout':
                         wait_for(lambda: not kb._pid_alive(active.worker_pid))
@@ -166,14 +168,12 @@ def main():
                     dispatch._recent_worker_exits.clear()
                     swept = dispatch.dispatch_once(conn, board='owned', max_spawn=0)
                     if peer.mode == 'crash':
-                        # A bound attempt is reissued only after its owner settles the loss (note,
-                        # then ``unknown``); the real owner must get there on its own.
-                        sweeps = [swept]
+                        # A bound attempt is reissued only once its owner settles the loss (its note,
+                        # then ``unknown``); the real owner gets there on its own.
                         def settled():
-                            sweeps.append(dispatch.dispatch_once(conn, board='owned', max_spawn=0))
+                            dispatch.dispatch_once(conn, board='owned', max_spawn=0)
                             return getattr(kb.get_task(conn, tid), 'status', None) != 'running'
                         wait_for(settled)
-                        receipt['crash_sweeps'] = len(sweeps)
                     task = kb.get_task(conn, tid)
                     run = dict(conn.execute('SELECT * FROM task_runs WHERE id=?', (params['run_id'],)).fetchone())
                     from gateway.session_kanban import worker_exit_code

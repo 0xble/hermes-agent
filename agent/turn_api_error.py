@@ -512,7 +512,7 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
         if w is None:
             return None
         active_system_prompt = w.get("active_system_prompt", active_system_prompt)
-        if w["action"] == "continue":
+        if "active_system_prompt" in w:  # Both in-place and rebuilt retries reopen the chain.
             retry_count = compression_attempts = 0
         elif w["action"] == "return":
             _settle_primary_exit()

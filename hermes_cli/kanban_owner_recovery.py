@@ -438,7 +438,7 @@ def apply_attempt_note(conn, task_id, pid, dead, *, exit_code=None) -> None:
     dead.error_text = f"{head} [{note}]{sep}{output}"
 
 
-def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False) -> bool:
+def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False, terminating=False) -> bool:
     """True when a reclaim path must leave this task alone.
 
     The pause protects the effects of an attempt that may still be in flight, and stops
@@ -449,6 +449,15 @@ def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False) -> bool:
     the shape that used to be unreclaimable forever, because ``bound_interpreter_gone`` was the
     only override and it needs the ``worker_bound`` event that run never wrote.
     """
+    # Only the crash sweep parks a failed save for reconciliation, even on an expired lease. A
+    # host-local timeout may still end a submitter stuck on an unsettled receipt (``terminating``);
+    # its post-kill re-check keeps the claim, so the crash sweep parks the run, never releases it.
+    if not crash_sweep and terminal_storage_failure(conn, task_id):
+        return not (terminating and _host_local_lock(_claim_lock(conn, task_id)))
+    if crash_sweep and bound_result_pending(conn, task_id):
+        return True
+    if crash_sweep and terminal_storage_failure(conn, task_id):
+        return False  # parked for reconciliation, never re-queued: safe under any receipt
     if unsettled_execution(conn, task_id):
         return True
     if not owner_reclaim_paused(conn, task_id):
@@ -490,17 +499,6 @@ def unsettled_execution(conn, task_id) -> bool:
     return not _execution_settled(conn, task_id, receipt)
 
 
-def wait_for_bound_exit(conn, task_id, attempts=10, delay=0.5):
-    """After this host signalled a run's launcher, give its bound interpreter ~5 s to follow it
-    (``_watch_submitter`` polls each second). Outside the write transaction, like the kill wait."""
-    if not _has_execution_event(conn, task_id, ('worker_bound',)):
-        return
-    for _ in range(attempts):
-        if bound_interpreter_gone(conn, task_id):
-            return
-        time.sleep(delay)
-
-
 def owner_reclaim_blocked_after_kill(conn, task_id, *, signalled: bool) -> bool:
     """The under-lock re-check for a reclaim path, after its termination step.
 
@@ -511,9 +509,68 @@ def owner_reclaim_blocked_after_kill(conn, task_id, *, signalled: bool) -> bool:
     keeps the claim. Without a local signal (a foreign-host claim) the bound interpreter's pid
     means nothing here, so a "dead" reading is no proof and the plain gate applies.
     """
-    if signalled and bound_interpreter_gone(conn, task_id):
+    blocked = owner_reclaim_blocked(conn, task_id)
+    if blocked and signalled and bound_interpreter_gone(conn, task_id):
+        blocked = False  # this path's own kill ended the bound interpreter: book it here
+    # A failed save is the crash sweep's to park, and a live bound interpreter may still be
+    # writing its result: neither is released here, whichever path killed what.
+    return blocked or terminal_storage_failure(conn, task_id) or bound_result_pending(conn, task_id)
+
+
+def _claim_lock(conn, task_id):
+    row = conn.execute('SELECT claim_lock FROM tasks WHERE id=?', (task_id,)).fetchone()
+    return row['claim_lock'] if row is not None else None
+
+
+def terminal_storage_failure(conn, task_id):
+    """Only the bound turn's typed failure, never a cleanup error, log tail or missing reply.
+
+    This is durable evidence that replay is unsafe, so any host may recognize it. Only the
+    claim's own host may judge its pids and dispose of the run.
+    """
+    result = _latest_run_event(conn, task_id, 'worker_result')
+    if (result.get('terminal_storage_failure') is not True
+            or type(result.get('exit_code')) is not int or result['exit_code'] != 1):
         return False
-    return owner_reclaim_blocked(conn, task_id)
+    bound = _latest_run_event(conn, task_id, 'worker_bound')
+    lock = _claim_lock(conn, task_id)
+    return (type(result.get('pid')) is int and result['pid'] > 0
+            and type(bound.get('pid')) is int and bound['pid'] == result['pid']
+            and lock is not None and bound.get('claim_lock') == result.get('claim_lock') == lock)
+
+
+def bound_result_pending(conn, task_id):
+    """True while this host's bound interpreter is alive and has not recorded its result.
+
+    The interpreter stops watching its submitter once its turns end, before its result write
+    takes the board lock, so a dead submitter is no proof that the attempt's verdict is in.
+    """
+    if not _host_local_lock(_claim_lock(conn, task_id)):
+        return False
+    bound = _latest_run_event(conn, task_id, 'worker_bound')
+    if type(bound.get('pid')) is not int or bound['pid'] <= 0:
+        return False
+    if _latest_run_event(conn, task_id, 'worker_result').get('pid') == bound['pid']:
+        return False
+    from hermes_cli.kanban_db_dispatch import _worker_alive
+    return _worker_alive(bound['pid'], bound.get('started_at'))
+
+
+def wait_for_bound_result(conn, task_id, attempts=10, delay=0.5):
+    """After a termination, give the bound interpreter ~5 s to exit or record its result.
+
+    Called outside the write transaction, so the interpreter's own result write can land.
+    """
+    for _ in range(attempts):
+        if not bound_result_pending(conn, task_id):
+            return
+        time.sleep(delay)
+
+
+def managed_run_result(conn, task_id):
+    """The current run's latest ``worker_result`` payload. Callers first prove it is this run's
+    own with :func:`managed_run_exit_code`."""
+    return _latest_run_event(conn, task_id, 'worker_result')
 
 
 def managed_run_exit_code(conn, task_id, worker_pid, claim_lock):

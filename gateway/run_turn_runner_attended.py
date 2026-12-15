@@ -2,7 +2,49 @@
 from __future__ import annotations
 
 
-def attended_switch_exempt(runner, ctx, agent) -> bool:
+def skip_attended_switch(turn, agent, commit):
+    """A pending reset takes precedence over a pin, but never over another route owner."""
+    signal = getattr(agent, "_attended_model_reset", None)
+    if attended_switch_exempt(turn._runner, turn._ctx.source, turn._ctx.session_key, agent):
+        if signal is not None:
+            signal.clear()
+        return True
+    if not commit and signal is not None and signal.is_set() is True and not agent._attended_model_reset_applied:
+        apply_wait_reset(turn, agent)
+        return True
+    return isinstance(getattr(agent, "_pinned_fallback_model", None), str)
+
+
+def apply_wait_reset(turn, agent):
+    """Resolve the reset on the owning thread before request assembly, never on the gateway loop."""
+    from agent.agent_runtime_helpers import switch_model
+    from gateway.run import _load_gateway_config
+    from hermes_cli.fallback_config import get_fallback_chain
+
+    runner, ctx = turn._runner, turn._ctx
+    home = runner._resolve_profile_home_for_source(ctx.source) if runner.config.multiplex_profiles else None
+    config = _load_gateway_config(home / "config.yaml") if home else _load_gateway_config()
+    assignment = dict(turn._model_assignment or {}, model_role=None, override=None, had_override=False,
+                      scope="session", model_scope="session")
+    model, runtime = runner._resolve_session_agent_runtime(
+        source=ctx.source, session_key=ctx.session_key, user_config=config, assignment=assignment, record_notice=False,
+    )
+    effort = runner._resolve_session_reasoning_config(
+        source=ctx.source, session_key=ctx.session_key, model=model, user_config=config, assignment=assignment,
+    )
+    switch_model(agent, model, runtime.get("provider", agent.provider), runtime.get("api_key", ""),
+                 runtime.get("base_url", ""), runtime.get("api_mode", ""), runtime.get("capabilities"))
+    agent._pinned_fallback_model = model if runtime.get("model_pinned") else None
+    runner._apply_fallback_chain_to_agent(agent, get_fallback_chain(config))
+    agent.reasoning_config = effort
+    agent.reasoning_override = assignment.get("reasoning_override")
+    agent._pre_fallback_reasoning_override = None
+    agent._gateway_attended_decision_key = None
+    turn._model_assignment = assignment
+    agent._attended_model_reset_applied = True
+
+
+def attended_switch_exempt(runner, source, session_key, agent) -> bool:
     """Return True when the attended route must not rewrite this agent's request.
 
     Each owner below resolves its own route, and attended chat state must never replace it:
@@ -11,8 +53,8 @@ def attended_switch_exempt(runner, ctx, agent) -> bool:
     about to be replaced.
     """
     from gateway.session_policy import policy_for_source
-    if policy_for_source(runner, ctx.source) is not None:
+    if policy_for_source(runner, source) is not None:
         return True
     if getattr(agent, "is_subagent", False) or getattr(agent, "_is_auxiliary", False):
         return True
-    return ctx.session_key in (getattr(runner, "_bulk_reset_pending_sessions", set()) or set())
+    return session_key in (getattr(runner, "_bulk_reset_pending_sessions", set()) or set())

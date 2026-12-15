@@ -696,9 +696,9 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         "  AND t.worker_pid IS NOT NULL"
     ).fetchall()
     from hermes_cli.kanban_owner_recovery import (owner_reclaim_blocked, owner_reclaim_blocked_after_kill,
-                                                 owner_restart_metadata, wait_for_bound_exit)
+                                                 owner_restart_metadata, wait_for_bound_result)
     for row in rows:
-        if owner_reclaim_blocked(conn, row["id"]):
+        if owner_reclaim_blocked(conn, row["id"], terminating=True):
             continue
         lock = row["claim_lock"] or ""
         if not lock.startswith(host_prefix):
@@ -731,7 +731,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
             _poll_worker_exit(pid, started_at)
             if _worker_alive(pid, started_at):
                 killed = _sigkill(kill, pid)
-            wait_for_bound_exit(conn, tid)
+        wait_for_bound_result(conn, tid)
 
         error = f"elapsed {int(elapsed)}s > limit {limit}s"
         with _kb.write_txn(conn):
@@ -816,9 +816,9 @@ def detect_stale_running(
     ).fetchall()
 
     from hermes_cli.kanban_owner_recovery import (owner_reclaim_blocked, owner_reclaim_blocked_after_kill,
-                                                 wait_for_bound_exit)
+                                                 wait_for_bound_result)
     for row in rows:
-        if owner_reclaim_blocked(conn, row["id"]):
+        if owner_reclaim_blocked(conn, row["id"], terminating=True):
             continue
         if row["active_started_at"] is None:
             continue
@@ -846,8 +846,7 @@ def detect_stale_running(
                 reason="heartbeat_stale_worker_alive",
             )
             continue
-        if termination.get("termination_attempted"):
-            wait_for_bound_exit(conn, tid)
+        wait_for_bound_result(conn, tid)
 
         with _kb.write_txn(conn):
             # Again under the write lock, after the termination wait (see enforce_max_runtime).
@@ -1145,16 +1144,19 @@ class _DeadWorker:
 
 def _classify_dead_worker(
     pid: int, claimer: Optional[str], exit_code=None, *, task_id: Optional[str] = None, board: Optional[str] = None,
+    exact_output: Optional[str] = None,
 ) -> _DeadWorker:
     """Map a dead worker's reaped exit status to its reclaim bookkeeping.
 
     A clean exit or a crash carries the worker's own last output (``worker_output``
     in the event payload, appended to the error text) so the board and the retry
     worker see WHY instead of a bare label; a rate-limited requeue does not need it.
+    ``exact_output`` is a managed run's own recorded output. The per-task log is append-only
+    across attempts, so its tail is read only when the run has no exact result.
     """
     dead = _classify_dead_worker_exit(pid, claimer, exit_code, task_id=task_id, board=board)
     if task_id and not dead.rate_limited:
-        worker_output = _worker_final_output(task_id, board=board)
+        worker_output = _worker_final_output(task_id, board=board) if exact_output is None else exact_output
         if worker_output:
             dead.error_text += f"{WORKER_OUTPUT_SEP}{worker_output!r}"
             dead.event_payload["worker_output"] = worker_output
@@ -1264,7 +1266,8 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = _kb._host_prefix()
-        from hermes_cli.kanban_owner_recovery import apply_attempt_note, managed_run_exit_code, owner_reclaim_blocked
+        from hermes_cli.kanban_owner_recovery import (apply_attempt_note, managed_run_exit_code, managed_run_result,
+                                                     owner_reclaim_blocked, terminal_storage_failure)
         for row in rows:
             lock = row["claim_lock"] or ""
             if not lock.startswith(host_prefix):
@@ -1284,10 +1287,23 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             pid = int(row["worker_pid"])
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
-            dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
+            # Every classifier below matches the worker output in ``dead.error_text``, so an exact
+            # managed result supplies its own output, never an earlier attempt's log tail.
+            exact_output = None if exit_code is None else str(managed_run_result(conn, row["id"]).get("last_output") or "")
+            dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board,
+                                         exact_output=exact_output)
             apply_attempt_note(conn, row["id"], pid, dead, exit_code=exit_code)
-            _mark_storage_transient(conn, row["id"], dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
+            # Losing persistence proves the host failed, not that the turn had no effects.
+            # Park atomically with release so no dispatcher can claim it in between.
+            if exit_code == 1 and terminal_storage_failure(conn, row["id"]):
+                dead.infrastructure = True
+                dead.error_text = "Worker storage unavailable. Reconcile possible tool effects before retrying."
+                dead.event_payload.update(infrastructure=True, terminal_storage_failure=True)
+                dead.event_payload["source_status"] = retry_status
+                retry_status = "blocked"
+            else:
+                _mark_storage_transient(conn, row["id"], dead)
             dead.event_payload["retry_status"] = retry_status
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
@@ -1305,6 +1321,9 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 metadata=dict(dead.event_payload),
             )
             _kb._append_event(conn, row["id"], dead.event_kind, dead.event_payload, run_id=run_id)
+            if retry_status == "blocked":
+                _kb._append_event(conn, row["id"], "blocked", {
+                    "reason": dead.error_text, "source_status": dead.event_payload["source_status"]}, run_id=run_id)
             sweep.exited_hook_payloads.append({
                 "task_id": row["id"],
                 "assignee": row["assignee"],

@@ -1,5 +1,6 @@
 """A messaging reply that promises a later update must leave something that will wake the agent."""
 import json
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -48,7 +49,12 @@ def _slack_session(monkeypatch):
     monkeypatch.setattr(turn_stop_gates, "_verify_on_stop_nudge", lambda agent: None)
     monkeypatch.setattr(turn_stop_gates, "_kanban_stop_nudge", lambda agent, messages: None)
     monkeypatch.delenv("HERMES_PLATFORM", raising=False)
-    tokens = set_session_vars(platform="slack", chat_id="C0BN2V5734G", thread_id="1733000000.000001")
+    from cron import jobs
+
+    now = datetime(2026, 12, 4, 1, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(jobs, "_hermes_now", lambda: now)
+    monkeypatch.setattr("hermes_cli.cron._builtin_gateway_liveness", lambda: True)
+    tokens = set_session_vars(platform="slack", chat_id="C0BN2V5734G", thread_id="1733000000.000001", session_id="s")
     yield
     clear_session_vars(tokens)
 
@@ -72,17 +78,12 @@ def test_io_dec3_unbacked_followup_promise_is_held_then_replaced(monkeypatch):
 
 
 @pytest.mark.parametrize("handle", [
-    ("delegate_task", {}, {"status": "dispatched", "mode": "background", "delegation_id": "d1"}),
-    ("delegate_task", {}, {"status": "queued", "mode": "background", "delegation_id": "d2"}),
-    ("delegate_task", {}, {"status": "partial", "mode": "background", "units": [{"delegation_id": "d3"}], "error": "capacity"}),
-    ("cronjob_manage", {"action": "run"}, {"success": True, "job": {"execution_mode": "background", "delegation_id": "d4"}}),
-    ("terminal", {}, {"session_id": "p1", "notify_on_complete": True}),
-    ("kanban_create", {"title": "check"}, {"ok": True, "task_id": "t_1", "status": "running", "subscribed": True}),
+    ("loop_set", {"action": "replace"}, {"success": True, "action": "replace", "persisted": True, "state": {"status": "active"}}),
     ("loop_set", {"action": "set"}, {"success": True, "action": "set", "persisted": True, "state": {"status": "active"}}),
     ("goal_set", {"action": "set"}, {"success": True, "action": "set", "persisted": True, "state": {"status": "active"}}),
     ("goal_set", {"action": "wait"}, {"success": True, "action": "wait", "persisted": True, "state": {"status": "active"}}),
 ])
-def test_io_dec3_promise_backed_by_a_same_turn_handle_passes(handle):
+def test_io_dec3_promise_backed_by_a_same_turn_scheduled_wake_passes(handle):
     messages = _turn(handle)
     # Stop-gate rows aren't new human turns. A real user turn ends the handle window.
     messages.append({"role": "user", "_late_lsp_note": True, "content": "Check your edits."})
@@ -96,6 +97,8 @@ def test_io_dec3_promise_backed_by_a_same_turn_handle_passes(handle):
     ("kanban_create", {}, {"ok": False, "error": "unknown assignee"}),
     ("loop_set", {"action": "status"}, {"success": True, "action": "status", "state": {"status": "active"}}),
     ("loop_set", {"action": "set"}, {"success": True, "action": "set", "persisted": False}),
+    ("loop_set", {"action": "set"}, {"success": True, "persisted": True}),
+    ("goal_set", {"action": "resume", "target": "hermes:default/other"}, {"success": True, "persisted": True, "state": {"status": "active"}}),
     ("goal_set", {"action": "complete"}, {"success": True, "action": "complete", "persisted": True, "state": {"status": "done"}}),
     ("goal_set", {"action": "set"}, {"success": True, "action": "set", "persisted": True, "state": {"status": "paused"}}),
 ])
@@ -143,13 +146,265 @@ def test_deferred_cron_requires_a_one_shot_readback_in_this_thread(monkeypatch, 
 
     readback = MagicMock(return_value={
         "deliver": deliver, "origin": {"platform": "slack", "chat_id": "C0BN2V5734G", "thread_id": thread},
-        "enabled": enabled, "next_run_at": "2026-12-04T01:06:00Z", "repeat": {"times": times, "completed": 0},
+        "id": "j1", "schedule": {"kind": "once"}, "enabled": enabled,
+        "next_run_at": "2026-12-04T01:06:00Z", "repeat": {"times": times, "completed": 0},
     })
-    monkeypatch.setattr(jobs, "get_job", readback)
+    monkeypatch.setattr(jobs, "get_raw_job", readback)
     args = {"calls": json.dumps({"name": "cronjob_manage", "arguments": {"action": "create"}})}
     handle = ("tool_call", args, {"success": True, "job_id": "j1"})
     assert _gate(_agent(), _turn(handle), IO_DEC3_PROMISE).continue_turn is not allowed
     readback.assert_called_once_with("j1")
+
+
+@pytest.mark.parametrize("callback", [
+    ("delegate_task", {}, {"status": "dispatched", "mode": "background", "delegation_id": "d1"}),
+    ("delegate_task", {}, {"status": "queued", "mode": "background", "delegation_id": "d2"}),
+    ("delegate_task", {}, {"status": "partial", "mode": "background", "units": [{"delegation_id": "d3"}], "error": "capacity"}),
+    ("cronjob_manage", {"action": "run"}, {"success": True, "job": {"execution_mode": "background", "delegation_id": "d4"}}),
+    ("terminal", {}, {"session_id": "p1", "notify_on_complete": True}),
+    ("kanban_create", {"title": "check"}, {"ok": True, "task_id": "t_1", "status": "running", "subscribed": True}),
+])
+def test_completion_alone_cannot_find_a_stall(callback, monkeypatch):
+    from agent import promise_stop
+    monkeypatch.setattr(promise_stop, "_cron_job_delivers_here", lambda job: job == "here")
+    check = ("cronjob_manage", {"action": "create"}, {"success": True, "job_id": "here"})
+    elsewhere = ("cronjob_manage", {"action": "create"}, {"success": True, "job_id": "other"})
+    for rounds in [(callback,), (callback, elsewhere), (elsewhere, callback)]:
+        assert _gate(_agent(), _turn(*rounds), IO_DEC3_PROMISE).continue_turn
+    for rounds in [(check, callback), (callback, check)]:
+        assert not _gate(_agent(), _turn(*rounds), IO_DEC3_PROMISE).continue_turn
+
+
+@pytest.mark.parametrize("action", ["resume", "update"])
+def test_reused_cron_uses_persisted_destination_not_requested_name(monkeypatch, action):
+    from agent import promise_stop
+    readback = MagicMock(return_value=True)
+    monkeypatch.setattr(promise_stop, "_cron_job_delivers_here", readback)
+    handle = ("cronjob_manage", {"action": action, "job_id": "name"},
+              {"success": True, "job": {"job_id": "resolved"}})
+    assert not _gate(_agent(), _turn(handle), IO_DEC3_PROMISE).continue_turn
+    readback.assert_called_once_with("resolved")
+
+
+@pytest.mark.parametrize("claim", ["fire_claim", "run_claim"])
+def test_claimed_one_shot_cannot_cover_its_own_dispatch(monkeypatch, claim):
+    from cron import jobs
+
+    pending = {"id": "backup", "schedule": {"kind": "once"}, "deliver": "origin", "enabled": True, "next_run_at": "2026-12-04T01:06:00Z",
+               "origin": {"platform": "slack", "chat_id": "C0BN2V5734G", "thread_id": "1733000000.000001"},
+               "repeat": {"times": 1, "completed": 0}}
+    claimed = {**pending, "id": "running", claim: {"at": pending["next_run_at"], "by": "worker"}}
+    monkeypatch.setattr(jobs, "get_raw_job", {"running": claimed, "backup": pending}.get)
+    resume = ("cronjob_manage", {"action": "resume"}, {"success": True, "job": {"job_id": "running"}})
+    run = ("cronjob_manage", {"action": "run"}, {"success": True, "job": {"job_id": "running"}})
+    backup = ("cronjob_manage", {"action": "create"}, {"success": True, "job_id": "backup"})
+    assert _gate(_agent(), _turn(resume, run), IO_DEC3_PROMISE).continue_turn
+    assert not _gate(_agent(), _turn(backup, resume, run), IO_DEC3_PROMISE).continue_turn
+
+
+@pytest.mark.parametrize("name,action", [("loop_set", "pause"), ("loop_set", "finish"),
+                                         ("goal_set", "pause"), ("goal_set", "complete")])
+def test_only_the_surviving_local_lifecycle_can_cover_a_promise(name, action):
+    active = {"success": True, "persisted": True, "state": {"status": "active"}}
+    start = (name, {"action": "set"}, active)
+    other = ("loop_set" if name == "goal_set" else "goal_set", {"action": "set"}, active)
+    end = (name, {"action": action}, {"success": True, "action": action, "status": "applied"})
+    if action == "complete":
+        end[2].update(persisted=True, state={"status": "done"})
+    assert _gate(_agent(), _turn(start, end), IO_DEC3_PROMISE).continue_turn
+    assert not _gate(_agent(), _turn(other, start, end), IO_DEC3_PROMISE).continue_turn
+    assert not _gate(_agent(), _turn(start, end, start), IO_DEC3_PROMISE).continue_turn
+    for ignored in [(name, end[1], {"success": False}), (name, {**end[1], "target": "elsewhere"}, end[2]),
+                    (name, end[1], {"success": True, "status": "approval_requested"})]:
+        assert not _gate(_agent(), _turn(start, ignored), IO_DEC3_PROMISE).continue_turn
+
+
+@pytest.mark.parametrize("name,action", [("goal_set", "pause"), ("loop_set", "pause"), ("loop_set", "stop")])
+@pytest.mark.parametrize("with_record", [True, False])
+@pytest.mark.parametrize("target", ["s", "hermes:default/s", "hermes:default/elsewhere"])
+def test_applied_controls_use_resolved_session_identity(name, action, with_record, target):
+    active = (name, {"action": "set"}, {"success": True, "persisted": True, "state": {"status": "active"}})
+    sid = target.split("/")[-1]
+    result = {"success": True, "action": action, "status": "applied"}
+    if with_record:
+        result["record"] = {"target_session_id": sid, "requester_session_id": "s"}
+    control = (name, {"action": action, "target": target}, result)
+    assert _gate(_agent(), _turn(active, control), IO_DEC3_PROMISE).continue_turn is (sid == "s")
+
+
+@pytest.mark.parametrize("late,override,accepted", [
+    (120, None, True), (121, None, False), (180, 180, True), (181, 180, False), (None, None, False),
+])
+def test_listed_one_shot_must_still_be_dispatchable(monkeypatch, late, override, accepted):
+    from cron import jobs
+
+    now = jobs._hermes_now()
+    backup = {"id": "backup", "deliver": "origin", "enabled": True, "next_run_at": (now + timedelta(minutes=5)).isoformat(),
+              "origin": {"platform": "slack", "chat_id": "C0BN2V5734G", "thread_id": "1733000000.000001"},
+              "schedule": {"kind": "once"}, "repeat": {"times": 1, "completed": 0}}
+    due = (now - timedelta(seconds=late)).isoformat() if late is not None else "invalid"
+    listed = {**backup, "id": "old", "next_run_at": due, "max_catch_up_lateness_seconds": override}
+    monkeypatch.setattr(jobs, "get_raw_job", {"old": listed, "backup": backup}.get)
+    check = ("cronjob_manage", {"action": "list", "job_id": "old"},
+             {"success": True, "jobs": [{"job_id": "old"}]})
+    create = ("cronjob_manage", {"action": "create"}, {"success": True, "job_id": "backup"})
+    assert _gate(_agent(), _turn(check), IO_DEC3_PROMISE).continue_turn is not accepted
+    assert not _gate(_agent(), _turn(create, check), IO_DEC3_PROMISE).continue_turn
+
+
+@pytest.mark.parametrize("schedule", [
+    {"kind": "cron", "expr": "0 9 * * *"}, {"kind": "interval", "minutes": 60}, {}, None,
+])
+def test_one_run_budget_does_not_prove_a_one_shot(monkeypatch, schedule):
+    from cron import jobs
+
+    due = (jobs._hermes_now() - timedelta(seconds=1)).isoformat()
+    listed = {"id": "daily", "deliver": "origin", "enabled": True, "next_run_at": due,
+              "origin": {"platform": "slack", "chat_id": "C0BN2V5734G", "thread_id": "1733000000.000001"},
+              "schedule": schedule, "repeat": {"times": 1, "completed": 0}, "max_catch_up_lateness_seconds": 0}
+    backup = {**listed, "id": "backup", "schedule": {"kind": "once", "run_at": due}}
+    monkeypatch.setattr(jobs, "get_raw_job", {"daily": listed, "backup": backup}.get)
+    check = ("cronjob_manage", {"action": "list", "job_id": "daily"},
+             {"success": True, "jobs": [{"job_id": "daily"}]})
+    create = ("cronjob_manage", {"action": "create"}, {"success": True, "job_id": "backup"})
+    assert _gate(_agent(), _turn(check), IO_DEC3_PROMISE).continue_turn
+    assert not _gate(_agent(), _turn(create, check), IO_DEC3_PROMISE).continue_turn
+
+
+@pytest.mark.parametrize("state", ["completed", "missed", "error", "started"])
+def test_consumed_or_terminal_arm_cannot_back_a_promise(monkeypatch, state):
+    from cron import jobs, jobs_oneshot
+
+    job = {"id": "once", "schedule": {"kind": "once"}, "enabled": True, "state": "scheduled",
+           "next_run_at": jobs._hermes_now().isoformat(), "repeat": {"times": 1, "completed": 0},
+           "deliver": "origin", "origin": {"platform": "slack", "chat_id": "C0BN2V5734G", "thread_id": "1733000000.000001"}}
+    if state != "started":
+        job["state"] = state
+    monkeypatch.setattr(jobs, "get_raw_job", lambda job_id: job)
+    monkeypatch.setattr(jobs_oneshot, "occurrence_started", lambda job, *, now: state == "started")
+    check = ("cronjob_manage", {"action": "resume"}, {"success": True, "job": {"job_id": "once"}})
+    assert _gate(_agent(), _turn(check), IO_DEC3_PROMISE).continue_turn
+
+
+def _scheduled_check(job_id):
+    return {
+        "id": job_id, "schedule": {"kind": "once"}, "enabled": True, "state": "scheduled",
+        "next_run_at": "2026-12-04T01:06:00Z", "repeat": {"times": 1, "completed": 0},
+        "deliver": "origin", "origin": {"platform": "slack", "chat_id": "C0BN2V5734G",
+                                        "thread_id": "1733000000.000001"},
+    }
+
+
+@pytest.mark.parametrize("marker", [{"state": "paused"}, {"paused_at": "2026-12-04T00:59:00Z"}])
+def test_pause_marker_is_checked_before_display_normalization(monkeypatch, marker):
+    from cron import jobs
+
+    paused = {**_scheduled_check("paused"), **marker}
+    monkeypatch.setattr(jobs, "load_jobs", lambda: [paused.copy(), _scheduled_check("backup")])
+    displayed = jobs.get_job("paused")
+    assert displayed is not None and displayed["state"] == "scheduled"
+    assert not jobs.is_job_runnable(paused)
+    check = ("cronjob_manage", {"action": "list", "job_id": "paused"},
+             {"success": True, "jobs": [{"job_id": "paused"}]})
+    backup = ("cronjob_manage", {"action": "create"}, {"success": True, "job_id": "backup"})
+    assert _gate(_agent(), _turn(check), IO_DEC3_PROMISE).continue_turn
+    assert not _gate(_agent(), _turn(backup, check), IO_DEC3_PROMISE).continue_turn
+
+
+@pytest.mark.parametrize("action", ["create", "resume", "update", "list"])
+@pytest.mark.parametrize("readiness,reported,accepted", [
+    (False, True, False), (None, False, False), (None, None, True), (True, True, True), (True, False, True),
+])
+def test_final_scheduler_readiness_applies_across_cron_receipts(monkeypatch, action, readiness, reported, accepted):
+    from cron import jobs
+    from hermes_cli import cron
+
+    monkeypatch.setattr(jobs, "load_jobs", lambda: [_scheduled_check("check")])
+    monkeypatch.setattr(cron, "_builtin_gateway_liveness", lambda: readiness)
+    ref = {"job_id": "check"}
+    result = {"create": ref, "resume": {"job": ref}, "update": {"job": ref}, "list": {"jobs": [ref]}}[action]
+    earlier = ("cronjob_manage", {"action": action, **ref}, {"success": True, **result})
+    listed = ("cronjob_manage", {"action": "list", **ref},
+              {"success": True, "jobs": [ref], "gateway_running": reported})
+    local = ("goal_set", {"action": "set"}, {"success": True, "persisted": True, "state": {"status": "active"}})
+    assert _gate(_agent(), _turn(earlier, listed), IO_DEC3_PROMISE).continue_turn is not accepted
+    assert _gate(_agent(), _turn(listed, earlier), IO_DEC3_PROMISE).continue_turn is not accepted
+    assert not _gate(_agent(), _turn(local, earlier, listed), IO_DEC3_PROMISE).continue_turn
+    if readiness is False:
+        assert _gate(_agent(), _turn(earlier), IO_DEC3_PROMISE).continue_turn
+
+
+@pytest.mark.parametrize("provider", ["builtin", "external"])
+def test_saved_job_does_not_prove_registration(monkeypatch, provider):
+    from cron import jobs
+    from cron.scheduler import CronSchedulerRegistrationError
+    from hermes_cli import cron
+
+    monkeypatch.setattr(cron, "_active_cron_provider_name", lambda: provider)
+    monkeypatch.setattr(jobs, "load_jobs", lambda: [_scheduled_check("saved"), _scheduled_check("backup")])
+    failure = CronSchedulerRegistrationError(_scheduled_check("saved"), RuntimeError()).to_dict()
+    failed = ("cronjob_manage", {"action": "create"}, {"success": False, **failure})
+    ref = {"job_id": "saved"}
+    listed = ("cronjob_manage", {"action": "list", **ref}, {"success": True, "jobs": [ref], "gateway_running": True})
+    backup = ("cronjob_manage", {"action": "create"},
+              {"success": True, "job_id": "backup", "job": {"job_id": "backup", "enabled": True}})
+    assert _gate(_agent(), _turn(failed, listed), IO_DEC3_PROMISE).continue_turn
+    for rounds in [(backup, failed, listed), (failed, listed, backup)]:
+        assert not _gate(_agent(), _turn(*rounds), IO_DEC3_PROMISE).continue_turn
+    # A successful local edit only sends a best-effort notification to the provider.
+    edit = ("cronjob_manage", {"action": "update", **ref}, {"success": True, "job": ref})
+    assert _gate(_agent(), _turn(failed, edit, listed), IO_DEC3_PROMISE).continue_turn
+    confirmed = ("cronjob_manage", edit[1], {**edit[2], "scheduler_registered": True})
+    assert not _gate(_agent(), _turn(failed, confirmed, listed), IO_DEC3_PROMISE).continue_turn
+    assert _gate(_agent(), _turn(confirmed, failed, listed), IO_DEC3_PROMISE).continue_turn
+
+
+@pytest.mark.parametrize("action", ["list", "resume", "update"])
+def test_external_trigger_requires_positive_evidence_for_current_schedule(monkeypatch, action):
+    from cron import jobs
+    from hermes_cli import cron
+
+    monkeypatch.setattr(cron, "_active_cron_provider_name", lambda: "external")
+    monkeypatch.setattr(jobs, "load_jobs", lambda: [_scheduled_check("check")])
+    ref = {"job_id": "check"}
+    view = {"jobs": [ref]} if action == "list" else {"job": ref}
+    local = ("cronjob_manage", {"action": action, **ref}, {"success": True, **view})
+    created = ("cronjob_manage", {"action": "create"}, {"success": True, **ref, "job": {**ref, "enabled": True}})
+    paused = ("cronjob_manage", {"action": "create", "paused": True},
+              {"success": True, **ref, "job": {**ref, "enabled": False}})
+    assert _gate(_agent(), _turn(local), IO_DEC3_PROMISE).continue_turn
+    assert _gate(_agent(), _turn(paused, local), IO_DEC3_PROMISE).continue_turn
+    assert _gate(_agent(), _turn(created, local), IO_DEC3_PROMISE).continue_turn is (action != "list")
+
+
+def test_local_controls_supersede_earlier_calls_in_the_same_batch():
+    from agent.promise_stop import turn_has_wake_handle
+
+    entries = [{"name": "loop_set", "arguments": {"action": action}} for action in ("set", "finish")]
+    replies = [{"success": True, "persisted": True, "state": {"status": "active"}},
+               {"success": True, "status": "applied", "loop_status": "finished"}]
+    batch = {"results": [{"index": i, "name": "loop_set", "response": reply} for i, reply in enumerate(replies)]}
+    assert not turn_has_wake_handle(_turn(("tool_call", {"calls": entries}, batch)))
+    rows = _turn(*[(entry["name"], entry["arguments"], reply) for entry, reply in zip(entries, replies)])
+    rows[1]["tool_calls"].extend(rows.pop(3)["tool_calls"])
+    assert not turn_has_wake_handle(rows)
+
+
+def test_only_explicitly_verified_existing_job_counts(monkeypatch):
+    from agent import promise_stop
+
+    readback = MagicMock(return_value=True)
+    monkeypatch.setattr(promise_stop, "_cron_job_delivers_here", readback)
+    listed = {"success": True, "jobs": [{"job_id": "backup"}]}
+    for args in ({}, {"job_id": "missing"}):
+        handle = ("cronjob_manage", {"action": "list", **args}, listed)
+        assert _gate(_agent(), _turn(handle), IO_DEC3_PROMISE).continue_turn
+    readback.assert_not_called()
+    check = ("cronjob_manage", {"action": "list", "job_id": "backup"}, listed)
+    assert not _gate(_agent(), _turn(check), IO_DEC3_PROMISE).continue_turn
+    readback.assert_called_once_with("backup")
+    readback.return_value = False
+    assert _gate(_agent(), _turn(check), IO_DEC3_PROMISE).continue_turn
 
 
 def test_failed_or_unrelated_tool_result_is_not_a_handle():
@@ -159,7 +414,7 @@ def test_failed_or_unrelated_tool_result_is_not_a_handle():
 
 
 def test_anchored_turn_ignores_an_earlier_turn_handle_behind_scaffolding_text():
-    messages = _turn(("delegate_task", {}, {"status": "dispatched", "mode": "background", "delegation_id": "d1"}))
+    messages = _turn(("loop_set", {"action": "set"}, {"success": True, "persisted": True, "state": {"status": "active"}}))
     messages.append({"role": "user", "content": "[IMPORTANT: Background process proc_x finished. Any update?]"})
     agent = _agent()
     agent._persist_user_message_idx = len(messages) - 1
@@ -167,7 +422,7 @@ def test_anchored_turn_ignores_an_earlier_turn_handle_behind_scaffolding_text():
 
 
 def test_compression_reanchor_past_the_user_row_keeps_this_turns_handle():
-    messages = _turn(("delegate_task", {}, {"status": "dispatched", "mode": "background", "delegation_id": "d1"}))
+    messages = _turn(("loop_set", {"action": "set"}, {"success": True, "persisted": True, "state": {"status": "active"}}))
     agent = _agent()
     # Mid-turn compression adopts a durable parent and re-anchors at the tail, not at a user row.
     agent._persist_user_message_idx = len(messages) - 1
@@ -196,7 +451,7 @@ def test_unreadable_cron_store_takes_the_bounded_recovery_path(monkeypatch):
     def broken(job_id):
         raise RuntimeError("Cron database corrupted and unrepairable")
 
-    monkeypatch.setattr(jobs, "get_job", broken)
+    monkeypatch.setattr(jobs, "get_raw_job", broken)
     handle = ("cronjob_manage", {"action": "create"}, {"success": True, "job_id": "j1"})
     assert _gate(_agent(), _turn(handle), IO_DEC3_PROMISE).continue_turn
 
@@ -204,9 +459,10 @@ def test_unreadable_cron_store_takes_the_bounded_recovery_path(monkeypatch):
 def test_cron_route_uses_the_scheduler_resolved_destination(monkeypatch):
     from cron import jobs, scheduler_delivery
 
-    monkeypatch.setattr(jobs, "get_job", lambda job_id: {
+    monkeypatch.setattr(jobs, "get_raw_job", lambda job_id: {
         "deliver": "origin", "origin": {"platform": "slack", "chat_id": "C0BN2V5734G", "thread_id": "1733000000.000001"},
-        "enabled": True, "next_run_at": "2026-12-04T01:06:00Z", "repeat": {"times": 1, "completed": 0},
+        "id": job_id, "schedule": {"kind": "once"}, "enabled": True,
+        "next_run_at": "2026-12-04T01:06:00Z", "repeat": {"times": 1, "completed": 0},
     })
     # Slack home-channel origins are redirected to the home thread (or top level).
     monkeypatch.setattr(scheduler_delivery, "_get_home_target_chat_id", lambda platform: "C0BN2V5734G")

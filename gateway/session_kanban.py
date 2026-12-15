@@ -534,6 +534,9 @@ def bind_worker_context(frame):
 
 
 _TURNS_DONE = threading.Event()
+# Held while the watcher decides to exit and while the turn enters its result phase, so a watcher
+# already past its wait cannot end the interpreter once the result is being written.
+_RESULT_PHASE = threading.Lock()
 
 
 def _watch_submitter(db, run_id):
@@ -552,7 +555,10 @@ def _watch_submitter(db, run_id):
                 except sqlite3.Error:
                     continue
                 if row and row[0] and row[0] != os.getpid() and not _worker_alive(row[0], row[1]):
-                    os._exit(1)
+                    with _RESULT_PHASE:
+                        if not _TURNS_DONE.is_set():
+                            os._exit(1)
+                    return
     threading.Thread(target=watch, name='kanban-submitter-watch', daemon=True).start()
 
 
@@ -610,6 +616,7 @@ def _run_worker_turns(agent, frame, history, owner_stopped=lambda: False):
     from gateway.session_context import turn_origin_scope
     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
     code, last_output = 1, ''
+    storage_failure = False
     try:
         # Do not change proxy pacing until the operator opts in. Only a dispatcher admission is
         # the card's work; it supplies the origin for the whole run, including continuations.
@@ -632,10 +639,17 @@ def _run_worker_turns(agent, frame, history, owner_stopped=lambda: False):
                 _record_checkpoint(context, agent, result, code)
         return result
     except Exception as exc:
+        # Capture the turn's exception before store.close() can mask a card failure.
+        storage_failure = _is_terminal_storage_failure(exc)
         code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
         raise
     finally:
-        _record_worker_result(context, code, last_output)
+        _record_worker_result(context, code, last_output, storage_failure=storage_failure)
+
+
+def _is_terminal_storage_failure(exc):
+    from agent.runtime_session_store import WorkerPersistenceError
+    return type(exc) is WorkerPersistenceError and exc.args == ('storage_unavailable',)
 
 
 def _record_checkpoint(context, agent, result, code):
@@ -675,8 +689,9 @@ def record_start_failure(frame, exc):
     _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc)), '')
 
 
-def _record_worker_result(context, code, last_output):
-    _TURNS_DONE.set()
+def _record_worker_result(context, code, last_output, *, storage_failure=False):
+    with _RESULT_PHASE:
+        _TURNS_DONE.set()
     import os
     from hermes_cli.kanban_db_connect import connect_closing
     from hermes_cli import kanban_db as kb
@@ -686,7 +701,8 @@ def _record_worker_result(context, code, last_output):
             # result in the immutable attempt event stream instead.
             kb._append_event(conn, context['task_id'], 'worker_result',
                 {'pid': os.getpid(), 'claim_lock': context['claim_lock'], 'exit_code': code,
-                 'last_output': last_output}, run_id=context['run_id'])
+                 'last_output': last_output, **({'terminal_storage_failure': True} if storage_failure else {})},
+                run_id=context['run_id'])
 
 
 def record_worker_loss(policy, reason, *, pid=None, bound=False, restart=False, drain_stop=False):
@@ -845,13 +861,24 @@ def _run_task_turns(agent, frame, history, context):
     def block(reason):
         with connect_closing() as conn:
             kb.block_task(conn, context['task_id'], reason=reason, expected_run_id=context['run_id'])
+    storage_failures = []
+
     def turn(prompt):
         nonlocal result
-        result = agent.run_conversation(prompt, conversation_history=agent._session_db.get_messages_as_conversation(agent.session_id),
-                                        turn_author=KANBAN_TURN_AUTHOR)
+        try:
+            result = agent.run_conversation(prompt, conversation_history=agent._session_db.get_messages_as_conversation(agent.session_id),
+                                            turn_author=KANBAN_TURN_AUTHOR)
+        except Exception as exc:
+            if _is_terminal_storage_failure(exc):
+                storage_failures.append(exc)
+            raise
         return result.get('final_response', '')
     from hermes_cli.turn_exit import apply_goal_loop_outcome
     goal_result = run_kanban_goal_loop(task_id=context['task_id'], goal_text=context['goal_text'], run_turn=turn,
         task_status_fn=status, block_fn=block, max_turns=context['goal_max_turns'] or DEFAULT_MAX_TURNS,
         first_response=result.get('final_response', ''))
+    if storage_failures:
+        # The goal loop stops on any continuation error. A failed save after tool effects is
+        # this attempt's terminal outcome, never the earlier turn's clean exit.
+        raise storage_failures[0]
     return apply_goal_loop_outcome(result, goal_result)
