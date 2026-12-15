@@ -117,6 +117,10 @@ def _is_desktop_window(w: dict[str, Any], names: tuple[str, ...] = _DESKTOP_WIND
     return any(name in f"{w.get('app_name', '')} {w.get('title', '')}".lower() for name in names)
 
 
+def _has_metadata(out: dict[str, Any]) -> bool:
+    return bool((out.get("structuredContent") or {}).get("elements") or str(out.get("data") or "").strip())
+
+
 def _enrollment_result(out: dict[str, Any]) -> bool:
     # Inspect metadata before vision discards the tree. Never scan encoded image bytes.
     from agent.redact_enrollment import enrollment_frame
@@ -280,6 +284,12 @@ class _CaptureMixin:
             if _enrollment_result(out):
                 return None, None, [], "Authenticator enrollment hidden"
             png_b64, image_mime_type = _image_from_tool_result(out)
+            if png_b64 and not _has_metadata(out):
+                # An image-only screenshot carries no enrollment evidence: read the window's labels first.
+                gws_out = self._call_capture_tool("get_window_state", self._gws_args())
+                if _enrollment_result(gws_out):
+                    return None, None, [], "Authenticator enrollment hidden"
+                window_title = _tree_and_title(gws_out)[1]
         if not png_b64:
             # "Unknown tool: screenshot" or an empty image part -> get_window_state. The title is cheap
             # and useful; `elements` stays empty by contract.
@@ -346,8 +356,12 @@ class _CaptureMixin:
         # to the frontmost window.
         if app or not self._last_app:
             self._last_app = app_name or app or ""
+        from agent.redact_enrollment import enrollment_frame
+        if enrollment_frame(str(target.get("title") or "")):  # discovery metadata, before any pixels
+            return self._failed_capture(mode, "Authenticator enrollment hidden")
         png_b64, image_mime_type, elements, window_title = (
             self._capture_vision() if mode == "vision" else self._capture_window_state())
+        window_title = window_title or str(target.get("title") or "")
         png_bytes_len, width, height = _png_metrics(png_b64, 0, 0) if png_b64 else (0, 0, 0)
         return CaptureResult(mode=mode, width=width, height=height, png_b64=png_b64, elements=elements, app=app_name,
                              window_title=window_title, png_bytes_len=png_bytes_len, image_mime_type=image_mime_type,

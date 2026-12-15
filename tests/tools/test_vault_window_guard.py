@@ -179,3 +179,52 @@ def test_followup_inventory_fence(desktop):
         raise RuntimeError('lost lease')
     tool._maybe_follow_capture(desktop, ActionResult(ok=True, action='click'), True, takeover)
     assert not desktop.calls
+
+def test_image_only_screenshot_lane(monkeypatch):
+    from types import SimpleNamespace
+    from tools.computer_use.cua_backend import CuaDriverBackend
+    backend = object.__new__(CuaDriverBackend)
+    monkeypatch.setattr(backend, '_session', SimpleNamespace(capabilities_discovered=True, _has_tool=lambda _: True), raising=False)
+    monkeypatch.setattr(backend, '_gws_args', lambda: {})
+    monkeypatch.setattr(backend, '_active_window_id', 2, raising=False)
+    monkeypatch.setattr(backend, '_session_id', 's', raising=False)
+    calls = {'screenshot': {'images': ['AAAA']},
+             'get_window_state': {'structuredContent': {'elements': [{'label': '2FA'}, {'label': 'Scan QR code'}]}}}
+    monkeypatch.setattr(backend, '_call_capture_tool', lambda name, _args: calls[name])
+    assert backend._capture_vision()[0] is None
+
+
+def test_discovery_title_before_pixels(monkeypatch):
+    from tools.computer_use.cua_backend import CuaDriverBackend
+    backend = object.__new__(CuaDriverBackend)
+    backend._clear_active_target()
+    monkeypatch.setattr(backend, '_resolve_capture_windows', lambda *a: [
+        {'app_name': 'Browser', 'pid': 1, 'window_id': 2, 'title': '2FA setup \u2014 Scan QR code', 'z_index': 1, 'off_screen': False}])
+    monkeypatch.setattr(backend, '_capture_vision', lambda: pytest.fail('captured pixels'))
+    cap = backend.capture(mode='vision')
+    assert cap.png_b64 is None and 'enrollment' in cap.window_title
+
+
+@pytest.mark.parametrize('action', ['capture', 'click'])
+def test_query_label_frame(desktop, action, monkeypatch):
+    from tools.computer_use.backend import CaptureResult, UIElement
+    desktop.capture = lambda **kw: CaptureResult('som', 900, 600, 'AAAA', [
+        UIElement(1, 'link', 'https://example.test/setup?secret=x9_opaque')])
+    monkeypatch.setattr(tool, '_capture_view', lambda *_: pytest.fail('exposed frame'))
+    result = tool.handle_computer_use({'action': action, 'coordinate': [2, 2], 'capture_after': True})
+    assert 'x9_opaque' not in result and 'enrollment' in result
+
+
+def test_followup_vault_refusal_reported():
+    from tools.computer_use.backend import ActionResult
+
+    class Backend:
+        _last_app = 'Editor'
+        _last_target = {'pid': 1, 'window_id': 2}
+
+        def list_windows(self):
+            return [{'app_name': '1Password', 'pid': 1, 'window_id': 2}]
+
+    result = json.loads(tool._maybe_follow_capture(cast(Any, Backend()), ActionResult(ok=True, action='click'), True))
+    assert result['ok'] is True and result['capture_after']['code'] == 'vault_window'
+    assert 'onepass' in result['capture_after']['error']

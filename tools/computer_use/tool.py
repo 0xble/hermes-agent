@@ -770,6 +770,10 @@ def _maybe_follow_capture(backend: ComputerUseBackend, res: ActionResult, do_cap
         fence()
         cap = backend.capture(mode=_capture_after_mode(), **(exact if None not in exact.values()
                                                             else {"app": getattr(backend, "_last_app", None)}))
+    except VaultWindowError:
+        # The action already completed; only its follow-up frame is refused. Do not repeat the action.
+        return json.dumps({**_action_payload(res), "capture_after": {"ok": False, "code": "vault_window",
+                                                                      "error": REFUSAL}})
     except Exception as e:
         logger.warning("follow-up capture failed: %s", e)
         return _text_response(res)

@@ -63,3 +63,20 @@ def test_escape_boundaries(monkeypatch, scrub, template):
         text = template.format(seed)
         for result in (scrub(text), json.loads(scrub(json.dumps({'text': text})))['text']):
             assert 'ABCD' not in result and '67AB' not in result
+
+@pytest.mark.parametrize('scrub', [redact.redact_sensitive_text, redact.redact_derived_text])
+@pytest.mark.parametrize('punct', ['\uff1a', '\u2014', '\u00a0'])
+def test_unicode_escape_boundaries(monkeypatch, scrub, punct):
+    monkeypatch.setattr(redact, '_redact_enabled', lambda: False)
+    for seed in ('ABCD EFGH 2345 67AB', 'ABCDEFGH234567AB'):
+        serialized = json.dumps({'text': f'TOTP{punct}{seed}'})
+        result = scrub(serialized)
+        assert json.loads(result)['text'] == f'TOTP{punct}[REDACTED]'
+
+
+@pytest.mark.parametrize('flag', ['file_read', 'code_file'])
+def test_long_source_identifier(flag):
+    text = 'dict(secret=authenticationToken, other=1)'
+    result = (redact.redact_sensitive_text(text, file_read=True) if flag == 'file_read'
+              else redact.redact_sensitive_text(text, code_file=True))
+    assert result == text
