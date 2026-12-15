@@ -14,6 +14,7 @@ Two behaviors:
 
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -122,9 +123,10 @@ class TestCleanupFailedWorktreeAdd:
         )
         assert result.returncode == 0, f"retry failed: {result.stderr}"
 
+    @pytest.mark.parametrize("dir_removed", [False, True], ids=["before-delete", "after-delete"])
     @pytest.mark.platforms("posix")
-    def test_remove_timeout_still_frees_registration_and_branch(self, repo, monkeypatch):
-        """A remove that times out falls back to rmtree; the retry must not hit a stale registration."""
+    def test_remove_timeout_still_frees_registration_and_branch(self, repo, monkeypatch, dir_removed):
+        """A remove that times out, before or after deleting the directory, must not strand its registration."""
         from hermes_cli import worktree_ops as ops
 
         wt = self._simulate_timed_out_add(repo)
@@ -136,6 +138,8 @@ class TestCleanupFailedWorktreeAdd:
             if args[:2] == ["worktree", "remove"]:
                 removes.append(args)
                 if len(removes) == 1:
+                    if dir_removed:
+                        shutil.rmtree(wt)
                     raise subprocess.TimeoutExpired(args, kwargs["timeout"])
             return git(args, cwd, **kwargs)
 
@@ -548,6 +552,18 @@ class TestCleanupFailedWorktreeAdd:
         assert not wt.exists()
         held.rename(original)
         assert _git(original, "branch", "--show-current").stdout.strip() == "held"
+
+    def test_failed_add_preserves_worktree_moved_from_the_same_path(self, repo):
+        from hermes_cli import worktree_ops as ops
+
+        wt = repo / ".worktrees" / "failed"
+        _git(repo, "worktree", "add", "-b", "held", str(wt))
+        held = wt.rename(repo.parent / "hold")
+        assert ops._worktree_add(str(repo), wt, "hermes/failed", "HEAD", "HEAD") is None
+        assert not wt.exists()
+        assert not _git(repo, "branch", "--list", "hermes/failed").stdout.strip()
+        held.rename(wt)
+        assert _git(wt, "branch", "--show-current").stdout.strip() == "held"
 
     def test_branch_timeout_preserves_concurrent_same_base_branch(self, repo, monkeypatch):
         from hermes_cli import worktree_ops as ops

@@ -163,14 +163,22 @@ def _cleanup_failed_worktree_add(repo_root: str, wt_path: Path, branch_name: str
                 pass
         # Target this registration even if its directory is gone. A repository-wide
         # prune would also discard temporarily moved, restorable worktrees.
+        # _worktree_add refuses a path another worktree is registered at, so any
+        # registration here is this attempt's, even once its directory is gone.
         remove = ["worktree", "remove", "--force", str(wt_path)]
-        _git_quiet(remove, repo_root, timeout=15, stdin=subprocess.DEVNULL, env=noninteractive_git_env())
-        if wt_path.exists():
-            if not _unlock_owned_worktree(repo_root, str(wt_path), timeout=15, failed_add=True):
-                return  # Git may have refused removal because another tool just locked it.
-            shutil.rmtree(wt_path, ignore_errors=True)
-            # The first remove failed or timed out, so its registration survives the rmtree
-            # and keeps the branch checked out. Git removes a registration whose dir is gone.
+        try:
+            removed = _git(remove, repo_root, timeout=15, stdin=subprocess.DEVNULL,
+                           env=noninteractive_git_env()).returncode == 0
+        except (subprocess.SubprocessError, OSError) as e:
+            logger.debug("failed-add worktree remove: %s", e)
+            removed = False
+        if not removed:
+            if wt_path.exists():
+                if not _unlock_owned_worktree(repo_root, str(wt_path), timeout=15, failed_add=True):
+                    return  # Git may have refused removal because another tool just locked it.
+                shutil.rmtree(wt_path, ignore_errors=True)
+            # A refused or interrupted remove can leave the registration, which keeps the
+            # branch checked out. Git removes a registration whose directory is gone.
             _git_quiet(remove, repo_root, timeout=15, stdin=subprocess.DEVNULL, env=noninteractive_git_env())
         # A ref update runs the repository's reference-transaction hook (core.hooksPath).
         if branch_created and not branch_existed:
@@ -396,6 +404,16 @@ def _print_worktree_add_error(reason: str) -> None:
     _cprint(f"\033[31m✗ Failed to create worktree: {reason}\033[0m")
 
 
+def _worktree_registered_at(repo_root: str, wt_path: Path, env: dict) -> bool:
+    """Whether any registration, including one whose directory is missing, names *wt_path*."""
+    listing = _git(["worktree", "list", "--porcelain"], repo_root, stdin=subprocess.DEVNULL, env=env)
+    if listing.returncode != 0:
+        raise RuntimeError(f"cannot list worktrees to reserve {wt_path}")
+    target = os.path.normcase(os.path.realpath(wt_path))
+    return any(os.path.normcase(os.path.realpath(_normalize_git_bash_path(line[len("worktree "):]))) == target
+               for line in listing.stdout.splitlines() if line.startswith("worktree "))
+
+
 def _worktree_add(repo_root: str, wt_path: Path, branch_name: str, base_ref: str, base_label: str,
                   *, on_error: Callable[[str], None] = _print_worktree_add_error):
     """``git worktree add`` with a local-HEAD retry -> ``(base_ref, base_label)``, or None on failure.
@@ -432,6 +450,9 @@ def _worktree_add(repo_root: str, wt_path: Path, branch_name: str, base_ref: str
         branch_existed = probe.returncode == 0
         if branch_existed:
             raise FileExistsError(f"branch already exists: {branch_name}; choose a different worktree name")
+        if _worktree_registered_at(repo_root, wt_path, env):
+            # A moved-away worktree can stay registered here; cleanup must never claim it.
+            raise FileExistsError(f"another worktree is registered at {wt_path}; choose a different worktree name")
         # Atomically reserve even the unlocked interval before Git installs its
         # initializing lock. A losing named launch must never clean this path.
         wt_path.mkdir(parents=True)
