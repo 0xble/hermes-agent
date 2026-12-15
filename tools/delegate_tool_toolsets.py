@@ -138,7 +138,6 @@ def _vision_route_config(cfg: dict, identity: str, model: str, base_url: str, *,
     """Expose only the selected provider's evidence, never a namesake or an unrelated endpoint. A fallback without
     its own URL resolves through its provider entry (``resolve_provider_client``), so it lands at the entry's
     endpoint before the main route's."""
-    from agent.image_routing import _coerce_capability_bool, _model_supports_vision_override
     from hermes_cli.providers import get_provider
     from hermes_cli.route_identity import normalize_route_base_url
     from hermes_cli.runtime_provider_custom import _entry_url, named_custom_provider_config_path
@@ -174,14 +173,40 @@ def _vision_route_config(cfg: dict, identity: str, model: str, base_url: str, *,
         return None
     # An unknown endpoint could be the one a text-only declaration describes, so any such denial still holds:
     # stripping it would let lower-priority metadata (a catalog default) re-grant the browser.
-    if target is None and False in (_coerce_capability_bool(main.get("supports_vision")) if is_main else None,
-                                    _model_supports_vision_override(entry.get("models"), model)):
+    if target is None and _denied_on_branch(cfg, identity, model, entry):
         return None
     if is_main and target != "" and not at_target(main_endpoint):
         scoped = {**scoped, "model": {k: v for k, v in main.items() if k not in ("supports_vision", "provider")}}
     if entry_endpoint and not at_target(entry_endpoint):
         entry = {}
     return {**scoped, "providers": {identity: entry}, "custom_providers": []}
+
+
+def _denied_on_branch(cfg: dict, identity: str, model: str, selected: dict) -> bool:
+    """Whether a text-only declaration covers the dedicated branch a URL-less fallback runs on, under any configured
+    spelling of that branch (``codex`` and ``openai-codex`` are one route). Other providers never collapse."""
+    from agent.auxiliary_client import _LOCAL_SERVER_ALIASES, _normalize_aux_provider
+    from agent.image_routing import _coerce_capability_bool, _model_supports_vision_override
+
+    def built_in_branch(name: object) -> str:
+        # Mirror resolve_provider_client: a local-server alias name is a named provider, not a branch spelling.
+        key = _provider_key(name)
+        return "" if not key or key.removeprefix("custom:") in _LOCAL_SERVER_ALIASES else _normalize_aux_provider(key)
+
+    branch = built_in_branch(identity)
+
+    def same(name: object) -> bool:
+        return _provider_key(name) == _provider_key(identity) or bool(branch) and built_in_branch(name) == branch
+
+    if _model_supports_vision_override(selected.get("models"), model) is False:
+        return True
+    main = cfg.get("model") or {}
+    if isinstance(main, dict) and _coerce_capability_bool(main.get("supports_vision")) is False:
+        main_model, main_provider, _ = _main_route(cfg, main)
+        if main_model == model and same(main_provider):
+            return True
+    return any(same(name) and isinstance(entry, dict) and _model_supports_vision_override(entry.get("models"), model) is False
+               for name, entry in (cfg.get("providers") or {}).items())
 
 
 def _urlless_fallback_endpoint(identity: str, entry_endpoint: str, main_endpoint: str) -> Optional[str]:

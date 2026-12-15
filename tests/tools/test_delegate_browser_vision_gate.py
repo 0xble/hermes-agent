@@ -369,3 +369,26 @@ def test_text_only_declaration_still_denies_a_urlless_fallback_on_a_dedicated_br
     else:
         cfg["providers"][provider]["models"] = {"chat": {"supports_vision": False}}
     _assert_route_sees(cfg, {"provider": provider, "model": "chat"}, False, fallback=True)
+
+
+@pytest.mark.parametrize("denial", ["main", "entry"])
+@pytest.mark.parametrize("spelled, canonical", [("codex", "openai-codex"), ("openai-codex", "codex")])
+def test_text_only_declaration_binds_across_a_dedicated_branch_alias(spelled, canonical, denial):
+    # ``codex`` runs on the openai-codex branch, so a denial under either spelling describes the same route.
+    cfg = {"model": {"default": "chat", "provider": canonical},
+           "providers": {canonical: {}},
+           "model_overrides": {spelled: {"gpt-5.4": {"supports_vision": True}},
+                               canonical: {"gpt-5.4": {"supports_vision": True}}}}
+    if denial == "main":
+        cfg["model"].update(default="gpt-5.4", supports_vision=False)
+    else:
+        cfg["providers"][canonical]["models"] = {"gpt-5.4": {"supports_vision": False}}
+    _assert_route_sees(cfg, {"provider": spelled, "model": "gpt-5.4"}, False, fallback=True)
+
+
+def test_another_dedicated_branch_denial_does_not_deny_an_unrelated_fallback():
+    # Only spellings of the same branch collapse: openrouter's text-only declaration says nothing about Codex.
+    cfg = {"model": {"default": "gpt-5.4", "provider": "openrouter", "supports_vision": False},
+           "providers": {"openrouter": {"models": {"gpt-5.4": {"supports_vision": False}}}},
+           "model_overrides": {"codex": {"gpt-5.4": {"supports_vision": True}}}}
+    _assert_route_sees(cfg, {"provider": "codex", "model": "gpt-5.4"}, True, fallback=True)
