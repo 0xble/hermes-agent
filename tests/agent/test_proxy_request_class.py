@@ -478,10 +478,11 @@ def test_card_scope_marks_turns_delegates_and_auxiliaries_background(monkeypatch
             assert apply_aux_request_class(client, {}, NAMED, "chat_completions", "web_extract")["extra_headers"] == {
                 HEADER: "interactive"}
         with kanban_card_scope("t_card"):
-            assert apply_turn_request_class(chat, {})["extra_headers"] == {HEADER: "background"}
+            card = {HEADER: "background", "X-Hermes-Kanban-Card": "t_card"}
+            assert apply_turn_request_class(chat, {})["extra_headers"] == card
             with bind_aux_request_origin("user"):
                 assert apply_aux_request_class(client, {}, NAMED, "chat_completions", "web_extract")[
-                    "extra_headers"] == {HEADER: "background"}
+                    "extra_headers"] == card
             # A delegate runs in a copied context on another thread and keeps the card's class.
             seen = []
             context = contextvars.copy_context()
@@ -494,3 +495,32 @@ def test_card_scope_marks_turns_delegates_and_auxiliaries_background(monkeypatch
             steered = SimpleNamespace(**vars(chat), _turn_user_intervened=True)
             assert apply_turn_request_class(steered, {})["extra_headers"] == {HEADER: "interactive"}
         assert apply_turn_request_class(chat, {})["extra_headers"] == {HEADER: "interactive"}
+
+def test_card_header_separates_card_work_from_other_background(monkeypatch):
+    """``background`` alone also covers chat delegates and cron; only card work names its card."""
+    from agent.proxy_request_class import CARD_HEADER, apply_aux_request_class, kanban_card_scope
+
+    monkeypatch.setenv("HERMES_TURN_ORIGIN", "user")
+    client = SimpleNamespace(base_url=PROXY)
+    chat_delegate = SimpleNamespace(api_mode="chat_completions", provider=NAMED, base_url=PROXY,
+                                    _turn_provenance="user", is_subagent=True)
+    cron = SimpleNamespace(api_mode="chat_completions", provider=NAMED, base_url=PROXY, _turn_provenance="cron")
+    card = SimpleNamespace(api_mode="chat_completions", provider=NAMED, base_url=PROXY, _turn_provenance="kanban")
+    with frozen_runtime_config(_config()):
+        assert apply_turn_request_class(chat_delegate, {})["extra_headers"] == {HEADER: "background"}
+        assert apply_turn_request_class(cron, {})["extra_headers"] == {HEADER: "background"}
+        assert apply_aux_request_class(client, {}, NAMED, "chat_completions", "compression")[
+            "extra_headers"] == {HEADER: "background"}
+        with kanban_card_scope("t_card"):
+            expected = {HEADER: "background", CARD_HEADER: "t_card"}
+            assert apply_turn_request_class(card, {})["extra_headers"] == expected
+            assert apply_turn_request_class(chat_delegate, {})["extra_headers"] == expected
+            assert apply_aux_request_class(client, {}, NAMED, "chat_completions", "title_generation")[
+                "extra_headers"] == expected
+            # A caller-supplied card header never survives: the scope alone decides it.
+            spoofed = {"extra_headers": {CARD_HEADER.lower(): "t_other"}}
+            assert apply_turn_request_class(card, spoofed)["extra_headers"] == expected
+            steered = SimpleNamespace(**vars(card), _turn_user_intervened=True)
+            assert apply_turn_request_class(steered, {})["extra_headers"] == {HEADER: "interactive"}
+        spoofed = {"extra_headers": {CARD_HEADER: "t_other"}}
+        assert apply_turn_request_class(cron, spoofed)["extra_headers"] == {HEADER: "background"}

@@ -11,6 +11,10 @@ from typing import Any
 import httpx
 
 HEADER = "X-Hermes-Request-Class"
+# Names the Kanban card a request works for. ``background`` alone also covers chat delegates and
+# unrelated cron, so the proxy's card-only floor keys on this header, never on the class.
+CARD_HEADER = "X-Hermes-Kanban-Card"
+_PROXY_HEADERS = (HEADER, CARD_HEADER)
 _HTTP_MODES = {"chat_completions", "codex_responses", "anthropic_messages"}
 logger = logging.getLogger(__name__)
 _BACKGROUND_ORIGINS = ("cron", "relay", "process", "goal_loop", "kanban")
@@ -72,13 +76,15 @@ def turn_request_class(agent: Any) -> str:
 
 
 def _strip_on_redirect(request: httpx.Request) -> None:
-    if HEADER not in request.headers:
+    present = [name for name in _PROXY_HEADERS if name in request.headers]
+    if not present:
         return
     # httpx carries extensions across redirects, but builds fresh headers for each hop.
-    # A proxy's HTTP redirect must not forward this header to a different URL.
+    # A proxy's HTTP redirect must not forward these headers to a different URL.
     original = request.extensions.setdefault("hermes_request_class_url", request.url)
     if request.url != original:
-        del request.headers[HEADER]
+        for name in present:
+            del request.headers[name]
 
 
 async def _async_strip_on_redirect(request: httpx.Request) -> None:
@@ -123,8 +129,15 @@ def _enabled_for_route(provider: str, base_url: str) -> bool:
 
 
 def _with_class(kwargs: dict, request_class: str) -> dict:
-    headers = {k: v for k, v in (kwargs.get("extra_headers") or {}).items() if k.lower() != HEADER.lower()}
-    return {**kwargs, "extra_headers": {**headers, HEADER: request_class}}
+    """Set the class, and the card header when this context does unattended work for a Kanban card.
+    A person steering a card's session is chat, so an interactive request never carries it."""
+    owned = {name.lower() for name in _PROXY_HEADERS}
+    headers = {k: v for k, v in (kwargs.get("extra_headers") or {}).items() if k.lower() not in owned}
+    headers[HEADER] = request_class
+    card = _KANBAN_CARD.get()
+    if card and request_class == "background":
+        headers[CARD_HEADER] = card
+    return {**kwargs, "extra_headers": headers}
 
 
 def apply_turn_request_class(agent: Any, kwargs: dict) -> dict:

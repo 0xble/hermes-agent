@@ -222,6 +222,8 @@ def _epoch(value: Any) -> Optional[float]:
         return None
     try:
         out = float(value)
+    except OverflowError:
+        return None
     except (TypeError, ValueError):
         try:
             out = datetime.fromisoformat(str(value)).timestamp()
@@ -236,7 +238,7 @@ def _float(value: Any) -> Optional[float]:
         return None
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return out if math.isfinite(out) else None
 
@@ -300,9 +302,11 @@ def is_reserve_pool(cfg: Mapping[str, Any], pool: Optional[str]) -> bool:
     return pool is not None and pool in reserve_pools
 
 
-def _basis_points(fraction: float) -> int:
-    # Compare shares in whole basis points, so 1.0 - 0.65 meets a 35% floor exactly.
-    return round(fraction * 10000)
+def _below_floor(used: float, reserve: float) -> bool:
+    """Whether ``used`` leaves less than ``reserve`` of the window. Exact decimal arithmetic on the
+    readings' shortest repr, so 0.65 used meets a 35% floor and 0.65004 does not."""
+    from decimal import Decimal
+    return Decimal(1) - Decimal(repr(used)) < Decimal(repr(reserve))
 
 
 def _reading_fresh(source: Optional[Mapping[str, Any]], cfg: Mapping[str, Any], now: float) -> bool:
@@ -320,6 +324,8 @@ def judge_pool(files: Sequence[Mapping[str, Any]], pool: str, model: str, level:
     seen = 0
     expiring_hours = float(cfg.get("expiring_hours") or 0) * 3600
     for cred in files:
+        if not isinstance(cred, Mapping):
+            continue  # a malformed row is no credential; its siblings are judged on their own
         if str(cred.get("provider") or "") != pool or cred.get("disabled"):
             continue
         seen += 1
@@ -350,7 +356,7 @@ def judge_pool(files: Sequence[Mapping[str, Any]], pool: str, model: str, level:
         usable, expiring, blocked_until = True, False, None
         for window, used, reset in windows:
             reserve = _reserve(cfg, window, reset, now) if reserve_pool else 0.0
-            if _basis_points(1.0 - used) < _basis_points(reserve) or used >= 1.0:
+            if _below_floor(used, reserve) or used >= 1.0:
                 usable = False
                 if reset is not None and reset > now:
                     blocked_until = max(blocked_until or 0.0, reset)
@@ -501,6 +507,9 @@ def check(task: Any, config: Mapping[str, Any], *, priority: Optional[int] = Non
             logger.warning("kanban launch check: mapping chain unreadable for %s",
                            getattr(task, "id", "?"), exc_info=True)
             fallback = []
+        if not needs_cpa and any(pool_for_model(cfg, r.model) for r in fallback):
+            # The pin's chain never asked for proxy state; the mapping chain does. Unread is not unreadable.
+            files = read_cpa_files(cfg, now=now)
         fallback_judged = [_route_verdict(r, level, cfg, now, files, night) for r in fallback]
         if any(item["usable"] for item in fallback_judged):
             return Verdict(True, level, reason=f"pinned {routes[0].model} walled; "

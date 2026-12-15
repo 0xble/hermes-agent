@@ -114,6 +114,9 @@ STUDIO = {"reserve_percent": 35, "final_reserve_percent": 10, "five_hour_reserve
     (0.91, 0.0, NOW + 12 * 3600, False),   # final 24 h: 9%
     (0.10, 0.70, NOW + 5 * 86400, True),   # exactly 30% of 5 h left
     (0.10, 0.71, NOW + 5 * 86400, False),  # 29%
+    (0.65004, 0.0, NOW + 5 * 86400, False),  # 34.996% weekly left: just under
+    (0.90004, 0.0, NOW + 12 * 3600, False),  # final 24 h: 9.996%
+    (0.10, 0.70004, NOW + 5 * 86400, False),  # 29.996% of 5 h
 ])
 def test_studio_floor_boundaries_for_every_priority(kanban_home, cpa, priority, week, five, week_reset, launch):
     cpa["files"] = [_claude("a", week=week, five=five, week_reset=week_reset)]
@@ -554,3 +557,34 @@ def test_malformed_claude_reading_excludes_only_that_credential(kanban_home, cpa
     cpa["files"] = [bad, _claude("good", week=0.2)]
     verdict = klc.judge_pool(cpa["files"], "claude", "claude-sonnet-5-5", "P3", klc.settings(_config()), NOW)
     assert verdict.usable and "good" in verdict.detail
+
+@pytest.mark.parametrize("rows", [[None], ["text"], [7], [[]]])
+def test_non_mapping_credential_rows_deny_claude_without_raising(kanban_home, cpa, rows):
+    cpa["files"] = rows
+    assert klc.check(_task(200), _config(), now=NOW).launch is False
+    cpa["files"] = [*rows, _claude("good", week=0.2)]
+    assert klc.check(_task(200), _config(), now=NOW).launch is True
+
+
+@pytest.mark.parametrize("key", ["Anthropic-Ratelimit-Unified-7d-Reset", "Anthropic-Ratelimit-Unified-5h-Utilization"])
+def test_oversized_integer_reading_excludes_only_that_credential(kanban_home, cpa, key):
+    bad = _claude("bad", week=0.1)
+    _signals(bad)[key] = 10 ** 400  # float() overflows: never a fail-open exception
+    cpa["files"] = [bad]
+    assert klc.check(_task(200), _config(), now=NOW).launch is False
+    cpa["files"] = [bad, _claude("good", week=0.2)]
+    assert klc.check(_task(200), _config(), now=NOW).launch is True
+
+
+def test_released_pin_reads_proxy_state_for_its_claude_mapping_chain(kanban_home, monkeypatch):
+    """A MiniMax pin's chain needs no proxy reading; the Claude chain it falls back to does."""
+    from agent.shared_primary_cooldown import arm_cooldown
+    arm_cooldown(("custom", "http://127.0.0.1:7/v1", "minimax-m4"), reason="rate_limit",
+                 reset_at=NOW + 4 * 3600)
+    reads = []
+    monkeypatch.setattr(klc, "read_cpa_files", lambda *_a, **_k: reads.append(1) or [_claude("a", week=0.2)])
+    config = _pinned_config()
+    config["model"] = {"default": "claude-sonnet-5-5", "provider": "custom", "base_url": CPA}
+    verdict = klc.check(_task(0, model_override="@mm"), config, now=NOW)
+    assert (verdict.launch, verdict.release_pin) == (True, True)
+    assert reads == [1]
