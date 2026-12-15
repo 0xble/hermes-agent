@@ -30,8 +30,8 @@ latest explicit readiness result from this turn. An inactive scheduler does
 not invalidate an independent local goal or loop.
 
 To verify an existing one-shot without editing it, pass its exact `job_id`
-with `action=list`. Only the matching ID is formatted, so an unrelated job
-cannot crowd the receipt out of context. The guard checks the returned ID,
+with `action=list`. The scheduler filters by ID before normalizing jobs or
+looking up executions, so unrelated jobs cannot crowd the receipt out of context. The guard checks the returned ID,
 then verifies eligibility and delivery against the stored job. For an external
 scheduler, a local listing does not prove registration. Require a successful
 enabled create or explicit registration confirmation for that job in this
@@ -41,6 +41,8 @@ An independent registered check can still cover the promise.
 
 A resolved address alone is insufficient when the delivery policy can flatten
 an origin thread or open a different one. Check native and relay surfaces.
+Use the sender’s flat-session rule: a mirrored non-origin Slack group thread
+without a seedable user keeps its thread even in `in_channel` mode.
 
 A status read cannot establish a wake. A later inactive readback, local
 pause, finish, clear or completion supersedes an earlier

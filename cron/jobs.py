@@ -2342,9 +2342,10 @@ def job_running_state(job: dict[str, Any], **lookup: Any) -> dict:
             "run_started_at": claim.get("started_at", claim.get("at")) if live else None}
 
 
-def list_jobs(include_disabled: bool = False) -> list[dict[str, Any]]:
-    """List all jobs, optionally including disabled ones."""
-    jobs = [_normalize_job_record(j) for j in load_jobs()]
+def list_jobs(include_disabled: bool = False, *, job_id: Optional[str] = None) -> list[dict[str, Any]]:
+    """Filter by exact ID before display normalization and execution lookups."""
+    jobs = [_normalize_job_record(j) for j in load_jobs()
+            if job_id is None or j.get("id") == job_id]
     if not include_disabled:
         jobs = [j for j in jobs if j.get("enabled", True)]
     ids = [job.get("id", "") for job in jobs]

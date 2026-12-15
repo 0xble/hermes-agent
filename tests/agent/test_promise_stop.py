@@ -1,6 +1,6 @@
 """A messaging reply that promises a later update must leave something that will wake the agent."""
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -51,7 +51,7 @@ def _slack_session(monkeypatch):
     monkeypatch.delenv("HERMES_PLATFORM", raising=False)
     from cron import jobs
 
-    now = datetime(2026, 12, 4, 1, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 4, 1, 0, tzinfo=UTC)
     monkeypatch.setattr(jobs, "_hermes_now", lambda: now)
     monkeypatch.setattr("hermes_cli.cron._builtin_gateway_liveness", lambda: True)
     tokens = set_session_vars(platform="slack", chat_id="C0BN2V5734G", thread_id="1733000000.000001", session_id="s")
@@ -244,6 +244,23 @@ def test_exact_id_requires_stable_delivery_surface(monkeypatch, listed_origin, r
     monkeypatch.setattr("gateway.config.load_gateway_config", lambda: config)
     monkeypatch.setattr("gateway.relay.relay_fronted_platforms", lambda: {"slack"} if relay else set())
     assert _gate(_agent(), _turn(check), IO_DEC3_PROMISE).continue_turn is blocked
+
+
+@pytest.mark.parametrize("chat_id,blocked", [("C0BN2V5734G", False), ("D1234567890", True)])
+def test_mirrored_explicit_thread_needs_a_seed_to_flatten(monkeypatch, listed_origin, chat_id, blocked):
+    from gateway.config import GatewayConfig, Platform, PlatformConfig
+
+    job, check = listed_origin
+    thread = job.pop("origin")["thread_id"]
+    job.update(deliver=f"slack:{chat_id}:{thread}", attach_to_session=True)
+    config = GatewayConfig(platforms={Platform.SLACK: PlatformConfig(
+        enabled=True, extra={"cron_continuable_surface": "in_channel"})})
+    monkeypatch.setattr("gateway.config.load_gateway_config", lambda: config)
+    tokens = set_session_vars(platform="slack", chat_id=chat_id, thread_id=thread, session_id="s")
+    try:
+        assert _gate(_agent(), _turn(check), IO_DEC3_PROMISE).continue_turn is blocked
+    finally:
+        clear_session_vars(tokens)
 
 
 @pytest.mark.parametrize("claim", ["fire_claim", "run_claim"])

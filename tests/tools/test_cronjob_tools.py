@@ -273,13 +273,22 @@ class TestUnifiedCronjobTool:
         target = {"id": "backup", "name": "real", "enabled": True}
         paused = {"id": "paused", "enabled": False}
         catalog = [*unrelated, target, paused]
-        monkeypatch.setattr(cronjob_tools, "list_jobs", lambda include_disabled: [
-            j for j in catalog if include_disabled or j.get("enabled", True)])
+        from cron import executions, jobs
+
+        monkeypatch.setattr(jobs, "load_jobs", lambda: catalog)
+        queried = []
+
+        def latest(ids):
+            queried.append(ids)
+            return {"backup": {"status": "completed"}}
+
+        monkeypatch.setattr(executions, "latest_executions", latest)
+        monkeypatch.setattr(executions, "live_executions", lambda ids: {})
         formatted = []
         original = cronjob_tools._format_job
 
         def track(job):
-            formatted.append(job["id"])
+            formatted.append((job["id"], job["latest_execution"]))
             return original(job)
 
         monkeypatch.setattr(cronjob_tools, "_format_job", track)
@@ -287,7 +296,8 @@ class TestUnifiedCronjobTool:
         assert isinstance(raw, str) and len(raw) < 4096
         result = json.loads(raw)
         assert result["count"] == 1 and result["jobs"][0]["job_id"] == "backup"
-        assert formatted == ["backup"]
+        assert queried == [["backup"]]
+        assert formatted == [("backup", {"status": "completed"})]
         assert json.loads(cronjob(action="list", job_id="real"))["jobs"] == []
         assert json.loads(cronjob(action="list", job_id="paused"))["jobs"] == []
         assert json.loads(cronjob(action="list", job_id="paused", include_disabled=True))["count"] == 1

@@ -1548,16 +1548,8 @@ def _prepare_target_delivery(
     # Resolved for ANY origin match (not just mirror-enabled): the in_channel seed needs it too.
     origin_user_id = origin.get("user_id") if origin_target else None
 
-    # DM shape for BOTH the flatten gate and seed chat_type (Slack DM ids start with "D").
-    origin_chat_type = str(origin.get("chat_type") or "").lower()
-    is_dm_target = origin_chat_type == "dm" or (
-        not origin_chat_type and str(chat_id).startswith("D"))
-
-    # in_channel gate shared by thread-flatten and flat seed — they MUST match or brief and
-    # session land in different places. Origin qualifies unconditionally; others only when the
-    # seed can create a resolvable session (_inchannel_seed_allowed).
-    inchannel_continuable = origin_target or (
-        mirror_this_target and _inchannel_seed_allowed(is_dm=is_dm_target, user_id=origin_user_id))
+    is_dm_target, inchannel_continuable = _inchannel_routing(
+        origin, chat_id, origin_target=origin_target, mirror=mirror_this_target)
 
     # Plugin platform names create dynamic members via Platform._missing_().
     try:
@@ -1889,7 +1881,8 @@ def _queue_for_live_reconnect(*args, **kwargs):
 
 from cron.scheduler_delivery_sessions import (
     _resolve_cron_surface_mode, _resolve_origin, _cron_mirror_delivery_enabled, _target_matches_origin,
-    _target_mirror_eligible, _inchannel_seed_allowed, _redact_cron_payload, _cron_display_name,
+    _target_mirror_eligible, _inchannel_routing, _inchannel_seed_allowed,
+    _redact_cron_payload, _cron_display_name,
     _cron_mirror_message, _maybe_mirror_cron_delivery, _open_continuable_cron_thread,
     _seed_cron_session, _seed_cron_thread_session, _seed_cron_channel_session,
 )

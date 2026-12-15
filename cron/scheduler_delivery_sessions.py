@@ -114,6 +114,14 @@ def _target_mirror_eligible(
     return False
 
 
+def _inchannel_routing(origin: dict, chat_id: str, *, origin_target: bool, mirror: bool) -> tuple[bool, bool]:
+    """Return DM shape and whether delivery can seed a flat, continuable session."""
+    chat_type = str(origin.get("chat_type") or "").lower()
+    is_dm = chat_type == "dm" or (not chat_type and str(chat_id).startswith("D"))
+    # Only origin targets inherit a user. A non-origin group seed would be orphaned.
+    return is_dm, origin_target or (mirror and _inchannel_seed_allowed(is_dm=is_dm, user_id=None))
+
+
 def preserves_delivery_surface(job: dict, target: dict) -> bool:
     """Require a stable destination without opening a thread or probing a live adapter."""
     from cron.scheduler_delivery import _fresh_thread_overrides_origin_topic, _origin_thread_is
@@ -121,12 +129,14 @@ def preserves_delivery_surface(job: dict, target: dict) -> bool:
     from gateway.relay import relay_fronted_platforms
 
     name, thread = target["platform"], target.get("thread_id")
-    origin = _target_matches_origin(_resolve_origin(job) or {}, name, target["chat_id"], thread)
+    origin = _resolve_origin(job) or {}
+    origin_target = _target_matches_origin(origin, name, target["chat_id"], thread)
     mirror = _cron_mirror_delivery_enabled(job) and _target_mirror_eligible(
-        job, target, global_mirror=True, origin_match=origin)
+        job, target, global_mirror=True, origin_match=origin_target)
     if not thread:
         return not mirror  # a continuable delivery may open a new thread
-    if not origin and not mirror:
+    _, continuable = _inchannel_routing(origin, target["chat_id"], origin_target=origin_target, mirror=mirror)
+    if not continuable:
         return True
     # Either transport may be live at send time. A flat origin can be seeded
     # even with mirroring off, and adapter fallback may still prefer a thread.
@@ -137,7 +147,7 @@ def preserves_delivery_surface(job: dict, target: dict) -> bool:
     for config in candidates:
         if _resolve_cron_surface_mode(config, name) == "in_channel":
             return False
-        if mirror and origin and _origin_thread_is(job, thread) and _fresh_thread_overrides_origin_topic(config):
+        if mirror and origin_target and _origin_thread_is(job, thread) and _fresh_thread_overrides_origin_topic(config):
             return False
     return True
 
