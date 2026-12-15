@@ -392,3 +392,67 @@ async def test_setup_timeout_after_skill_enrichment_keeps_the_ingress_verdict(mo
     finally:
         execution_result.reset(token)
     assert ("Please resend" in (reply or "")) is owed
+
+
+def _merged_round_trip(head: MessageEvent, tail: MessageEvent, mode: str) -> MessageEvent:
+    """*tail* merged into *head* by a queue-mode debounce or a pending slot, then frozen, admitted
+    and restored through the native codec the durable FIFO uses."""
+    from copy import copy
+    from gateway.platforms.base import merge_pending_message_event
+    from gateway.session_envelope import _adapter_event, _native_payload, restore_native
+
+    if mode == "debounce":
+        head.absorb_debounced_text(tail)
+    else:
+        merge_pending_message_event({KEY: head}, KEY, tail, merge_text=True)
+    runner = _bare_runner()
+    runner.session_store = SimpleNamespace(_generate_session_key=lambda source: KEY)
+    encoded = dict(head.source.to_dict(), is_bot=False)
+    frozen = _adapter_event(head, source=copy(head.source))
+    return restore_native(_native_payload(runner, frozen, None, encoded_source=encoded))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["debounce", "pending"])
+@pytest.mark.parametrize("first,second,human", [
+    (f"{_RELAY_FOOTER}\nupdate", "check this", True),
+    ("check this", f"update\n{_RELAY_FOOTER}", True),
+    (f"{_RELAY_FOOTER}\nupdate", f"{_RELAY_FOOTER}\nnext", False),
+], ids=["relay_then_person", "person_then_relay", "relay_then_relay"])
+async def test_merged_timeout_preserves_authorship(monkeypatch, mode, first, second, human):
+    """Joining text moves a header-first relay's header off an edge (or a person's text off the
+    last line), and the codec projects an unstamped follower to no producer descriptor whether a
+    person or a relay wrote it: the merge's own verdict decides, live and after restore."""
+    head, tail = _event(first), _event(second)
+    tail.message_id = "m2"
+    restored = _merged_round_trip(head, tail, mode)
+    for event in (head, restored):
+        reply, _ = await _timed_out_setup(monkeypatch, event)
+        assert ("Please resend" in (reply or "")) is human
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trail", ["omitted", "unknown"])
+async def test_setup_timeout_of_a_legacy_automation_row_without_a_trail(tmp_path, monkeypatch, trail):
+    """A producer's automation row never absorbs a native merge, so an older build's row that
+    omitted the empty trail is nobody's (``is_unattended``); a native row's absent trail stays
+    unknown and may hold a person."""
+    from gateway.session_envelope import restore_native, snapshot_native
+    from tests.gateway.test_unknown_automation_settles import _runner
+    from tests.gateway.test_unknown_synthetic_settles import _codec, _producer
+
+    store, runner = _runner(tmp_path, monkeypatch, [])
+    _codec(runner)
+    try:
+        payload = snapshot_native(runner, _producer("loop_wakeup"))
+    finally:
+        store.close_all_db_handles()
+    envelope = payload["native_text_v1"]
+    envelope.pop("absorbed_synthetic", None)
+    if trail == "omitted":
+        envelope["automation"] = {"identity": '["loop-tick","k","t-1"]', "owner": "s"}
+    restored = restore_native(payload)
+    assert getattr(restored, "_native_absorbed_synthetic", "absent") is None
+    reply, captured = await _timed_out_setup(monkeypatch, restored, restored.source)
+    assert ("Please resend" in (reply or "")) is (trail == "unknown")
+    assert captured["result"]["failed"] is True

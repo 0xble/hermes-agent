@@ -131,29 +131,43 @@ def carries_person_input(event: Any) -> bool:
     it. Stricter about envelopes and looser about transport than ``turn_origin_for_event``: a relay
     header on the first or last line marks a relay note, the upstream connector, which carries a
     person's Slack or Discord message too, does not by itself make one, and a person's literal
-    leftover steer counts. Read it before setup rewrites ``event.text`` (a skill scaffold)."""
-    from gateway.response_filters import is_agent_origin_text
-    from gateway.session_cli_turn import cli_turn
-
+    leftover steer counts. A merge records its verdict (``remember_merged_authorship``) before
+    joining text moves a header off an edge; read it before setup rewrites ``event.text``."""
     for candidate in _event_chain(event):
-        origin = cli_turn(getattr(candidate, "message_id", None)).get("turn_origin")
-        if origin == "user" or (origin is None and _is_human_event(candidate, relay_transport=False, literal=True)
-                                and not is_agent_origin_text(getattr(candidate, "text", ""))):
-            return True
-        if _restored_merge_has_person(candidate):
+        merged = getattr(candidate, "_merged_person_input", None)
+        if merged is True or (merged is None and unflagged_person_input(candidate)):
             return True
     return False
 
 
+def unflagged_person_input(event: Any) -> bool:
+    """What *event*'s own fields say without a recorded merge verdict: its text and sender, or,
+    for a row admitted before merges recorded one, its restored absorbed trail."""
+    return person_authored_event(event) or _restored_merge_has_person(event)
+
+
+def person_authored_event(event: Any) -> bool:
+    """A person wrote this single event, from the fields available after native restoration."""
+    from gateway.response_filters import is_agent_origin_text
+    from gateway.session_cli_turn import cli_turn
+
+    origin = cli_turn(getattr(event, "message_id", None)).get("turn_origin")
+    return origin == "user" or (origin is None and _is_human_event(event, relay_transport=False, literal=True)
+                                and not is_agent_origin_text(getattr(event, "text", "")))
+
+
 def _restored_merge_has_person(event: Any) -> bool:
     """A native round trip keeps the absorbed inputs only as their projections
-    (``_native_absorbed_synthetic``): a person's follow-up projects to no producer descriptor, a
-    legacy trail is unknown, and only a merged person brings a receipt to a synthetic head. The
-    same proof ``session_unattended_unknown`` requires before treating a row as nobody's."""
+    (``_native_absorbed_synthetic``): a person's follow-up projects to no producer descriptor, an
+    unknown legacy trail may hold one, and only a merged person brings a receipt to a synthetic
+    head. The same proof ``session_unattended_unknown`` requires before treating a row as nobody's,
+    including its reading of a producer's legacy row, which never absorbed a merge, as empty."""
     if not hasattr(event, "_native_absorbed_synthetic"):
         return False
     from gateway.session_unattended_unknown import trusted_synthetic_descriptor
     trail = event._native_absorbed_synthetic
+    if trail is None and getattr(event, "_restored_automation_row", False):
+        trail = []
     return (not isinstance(trail, list) or not all(trusted_synthetic_descriptor(item) for item in trail)
             or getattr(event, "_attended_activity_received_at", None) is not None)
 
@@ -464,8 +478,14 @@ class MessageEvent:
         (self.reply_to_message_id, self.reply_to_text, self.reply_to_author_id,
          self.reply_to_author_name, self.reply_to_is_own_message) = other.reply_context()
 
+    def remember_merged_authorship(self, other: "MessageEvent") -> None:
+        """Record whether a person wrote any of the merged input before joining text moves a relay
+        header onto or off an edge, or a projection loses a relay's provenance."""
+        self._merged_person_input = carries_person_input(self) or carries_person_input(other)
+
     def absorb_debounced_text(self, other: "MessageEvent") -> None:
         """This held (debounced) turn now carries *other*'s text as well."""
+        self.remember_merged_authorship(other)
         if other.text:
             self.text = f"{self.text}\n{other.text}" if self.text else other.text
         self.allow_gateway_control = self.allow_gateway_control and other.allow_gateway_control

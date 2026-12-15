@@ -1628,8 +1628,17 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
   (`is_agent_origin_text`), and treats the upstream connector's `delivered_via_upstream_relay` as
   a transport, since it also carries a person's Slack or Discord message. `turn_origin_for_event`
   is unchanged.
+- A merge records its own verdict (`MessageEvent.remember_merged_authorship`, set by
+  `merge_pending_message_event` and `absorb_debounced_text`) before joining text moves a header
+  off an edge. `gateway/session_envelope.py` carries it through freezing and, as
+  `merged_person_input`, through the durable FIFO only when it differs from what the restored
+  fields say, so existing fingerprints are unchanged. A row admitted before that falls back to its
+  restored absorbed trail, read with `session_unattended_unknown`'s proof: a producer's
+  automation row never absorbed a merge.
 - Guards: `tests/gateway/test_preagent_setup_timeout.py`, including the relay-note and loop-tick
   incidents, a header-first relay on the owner's account, connector-delivered person and relay
   messages, merged and resumed person turns, and a loop tick steered by a person during setup.
+  It also covers debounce and pending-slot merges of relay and person text before and after a
+  native round trip, and legacy automation rows without a trail.
 - Upstream-origin: upstream `run_turn_setup_guard.py` (PR #153667) has the same bot-only check
   at `9a8f5e4f4c97`. Retire when upstream gates the notice on human origin.
