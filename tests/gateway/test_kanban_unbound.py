@@ -120,10 +120,17 @@ async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
             for statement in board_changes.get(state, ()):
                 board.execute(statement)
             if state == 'missing':
+                from gateway.session_controls import AuthorityConnection
                 from hermes_state_runtime import RuntimeStoreError
                 owner.db._execute_write(lambda c: c.execute('DELETE FROM session_admissions'))
+                fresh = AuthorityConnection(owner, object(), {'user_id': 'owner', 'native_bootstrap': True})
+                monkeypatch.setattr('gateway.session_local_recovery.restore_local_session_settled',
+                                    lambda *a, **k: pytest.fail('restored behind a marker with no admission'))
+                monkeypatch.setattr(fresh, 'resume', lambda *a, **k: pytest.fail('attached behind a marker with no admission'))
                 with pytest.raises(RuntimeStoreError, match='stale_kanban_claim'):
-                    await run_task(client, params)
+                    await run_task(fresh, params)
+                assert not fresh.subscriptions
+                await fresh.close()
                 assert not list_session_admissions(owner.db, session_id=sid, pending_only=False)
                 assert not observed
                 return
@@ -276,6 +283,56 @@ def test_claim_lost_before_bind(tmp_path, monkeypatch, change):
         with pytest.raises(RuntimeStoreError, match='stale_kanban_claim'):
             bind_worker_context({'policy': asdict(policy)})
         assert not board.execute("SELECT 1 FROM task_events WHERE kind='worker_bound'").fetchone()
+
+
+@pytest.mark.parametrize('evidence', ['worker_bound', 'worker_result', 'worker_lost'])
+def test_an_already_executed_run_never_binds_again(tmp_path, monkeypatch, evidence):
+    """A queued owner snapshot restored over a surviving bound run must not start a second
+    execution of that attempt, even with a live lease and launcher."""
+    from dataclasses import asdict
+    from gateway.session_kanban import bind_worker_context, build_kanban_policy
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+    from hermes_cli.kanban_db_dispatch import _set_worker_pid
+    from hermes_state_runtime import RuntimeStoreError
+    _, _, connection, params = _claimed_card(tmp_path, monkeypatch)
+    policy, _ = build_kanban_policy(connection, params, {
+        'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': []}})
+    monkeypatch.setattr('gateway.session_kanban._watch_submitter', lambda *_: None)
+    with closing(connect(board='owned')) as board:
+        _set_worker_pid(board, params['task_id'], os.getpid())
+        with kb.write_txn(board):
+            kb._append_event(board, params['task_id'], evidence, {'pid': 1, 'claim_lock': params['claim_lock']},
+                             run_id=params['run_id'])
+        with pytest.raises(RuntimeStoreError, match='stale_kanban_claim'):
+            bind_worker_context({'policy': asdict(policy)})
+        kinds = [r[0] for r in board.execute("SELECT kind FROM task_events WHERE kind IN "
+                                             "('worker_bound','worker_result','worker_lost')")]
+        assert kinds == [evidence]
+
+
+@pytest.mark.parametrize('change', ["UPDATE task_runs SET claim_expires=1", "UPDATE tasks SET claim_expires=1",
+                                    "UPDATE task_runs SET claim_expires='bad'", "UPDATE tasks SET claim_expires=NULL"])
+def test_an_expired_claim_gets_no_fresh_policy(tmp_path, monkeypatch, change):
+    """A slow launcher arriving after either lease expired reserves no quota, builds no context
+    and writes nothing to the board."""
+    from gateway.session_kanban import build_kanban_policy
+    from hermes_cli.kanban_db_connect import connect
+    from hermes_state_runtime import RuntimeStoreError
+    _, _, connection, params = _claimed_card(tmp_path, monkeypatch)
+    monkeypatch.setattr('hermes_cli.kanban_db.build_worker_context', lambda *_: pytest.fail('fresh context'))
+    monkeypatch.setattr('gateway.session_kanban._admit_kanban', lambda *a, **k: pytest.fail('quota reserved'))
+    with closing(connect(board='owned')) as board:
+        board.execute(change)
+        board.commit()
+        before = board.execute('SELECT COUNT(*), MAX(id) FROM task_events').fetchone()
+        status = board.execute('SELECT status FROM tasks').fetchone()
+        # The board-read wrapper reports every refusal there as invalid_kanban_claim (as empty_store).
+        with pytest.raises(RuntimeStoreError, match='invalid_kanban_claim'):
+            build_kanban_policy(connection, params, {
+                'model': {'default': 'loop-model', 'provider': 'custom'}, 'platform_toolsets': {'cli': []}})
+        assert board.execute('SELECT COUNT(*), MAX(id) FROM task_events').fetchone() == before
+        assert board.execute('SELECT status FROM tasks').fetchone() == status
 
 @pytest.mark.asyncio
 async def test_retired_attempt_retry_only_reads_its_receipt(tmp_path, monkeypatch):

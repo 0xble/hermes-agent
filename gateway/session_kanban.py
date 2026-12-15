@@ -32,9 +32,12 @@ def build_kanban_policy(connection, params, config):
             conn.row_factory = sqlite3.Row
             task = kb.get_task(conn, params['task_id'])
             run = conn.execute('SELECT * FROM task_runs WHERE id=?', (params['run_id'],)).fetchone()
+            # An expired lease fences fresh policy too: a slow launcher must not reserve quota,
+            # block the card or create a session for a claim it no longer holds.
             if (task is None or run is None or task.status != 'running' or run['status'] != 'running'
                     or task.current_run_id != params['run_id'] or run['task_id'] != task.id
-                    or task.claim_lock != params['claim_lock'] or run['claim_lock'] != task.claim_lock):
+                    or task.claim_lock != params['claim_lock'] or run['claim_lock'] != task.claim_lock
+                    or not _live_claim(conn, params)):
                 raise RuntimeStoreError('stale_kanban_claim')
             if not task.assignee or Path(resolve_profile_env(task.assignee)).resolve() != Path(authority.profile_id).resolve():
                 raise RuntimeStoreError('profile_mismatch')
@@ -313,6 +316,9 @@ async def _run_attempt(connection, params, request_id):
         if (not connection.native_owner or set(params) not in ({'board', 'task_id', 'run_id', 'claim_lock'}, {'board', 'task_id', 'run_id', 'claim_lock', 'db'})
                 or any(params[k] != context.get(k) for k in params)):
             raise RuntimeStoreError('permission_denied')
+        # A surviving marker is lookup-only: with no durable admission behind it, refuse
+        # before restoring, attaching or firing open hooks.
+        await asyncio.to_thread(_marker_has_admission, connection, context, sid, request_id)
         from gateway.session_local_recovery import restore_local_session_settled
         ref = await restore_local_session_settled(authority, sid)  # store lock: off the loop
     else:
@@ -408,6 +414,31 @@ async def _run_attempt(connection, params, request_id):
         if receipt.status == 'queued' and receipt.execution_generation is None:
             await wake_stranded_card(connection, ref, receipt)
     return {'session_id': ref.session_id, 'receipt': asdict(receipt)}
+
+
+def _marker_has_admission(connection, context, sid, request_id):
+    """Raise unless the run has no owner marker yet, or its marker names this session and an
+    exact durable admission (live or retired) exists for it."""
+    from hermes_state_runtime import find_session_admission
+    from hermes_state_terminal import retry_terminal_admission
+    try:
+        with closing(sqlite3.connect(Path(context['db']).as_uri() + '?mode=ro', uri=True)) as conn:
+            marker = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' "
+                                  "ORDER BY id DESC LIMIT 1", (context['task_id'], context['run_id'])).fetchone()
+    except (OSError, sqlite3.Error) as exc:
+        raise RuntimeStoreError('invalid_kanban_claim') from exc
+    if marker is None:
+        return
+    if json.loads(marker[0]).get('session_id') != sid:
+        raise RuntimeStoreError('stale_kanban_claim')
+    authority = connection.authority
+    identity = dict(principal_id=connection.actor.subject, session_id=sid, request_id=request_id)
+    if find_session_admission(authority.db, **identity) is not None:
+        return
+    card = {k: context[k] for k in ('board', 'task_id', 'run_id')}
+    payload = {'text': f'work kanban task {context["task_id"]}', 'finite': True, 'kanban_card_v1': card}
+    if retry_terminal_admission(authority.db, **identity, epoch=authority.epoch, payload=payload) is None:
+        raise RuntimeStoreError('stale_kanban_claim')
 
 
 def _retired_attempt(connection, params, request_id, sid):
@@ -553,6 +584,11 @@ def bind_worker_context(frame):
         with kb.write_txn(conn):
             claim = _live_claim(conn, context)
             if not claim or not _launcher_matches(conn, context, claim):
+                raise RuntimeStoreError('stale_kanban_claim')
+            # One run executes at most once. A restored queued admission whose run already
+            # bound may have performed effects with no result: never bind it again.
+            from hermes_cli.kanban_owner_recovery import _has_execution_event
+            if _has_execution_event(conn, context['task_id'], ('worker_bound', 'worker_result', 'worker_lost')):
                 raise RuntimeStoreError('stale_kanban_claim')
             # The dispatcher's spawned worker stays the run's pid (reclaim, timeout and operator
             # kills target it; ``_watch_submitter`` ties this interpreter's life to it). The bound
