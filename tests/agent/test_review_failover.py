@@ -439,3 +439,136 @@ def test_review_cli_none_disables_inherited_reasoning(tmp_path, monkeypatch):
 def test_unconfigured_review_takes_the_plain_delegation_route(tmp_path, monkeypatch):
     _offline_home(tmp_path, monkeypatch, {})
     assert _load_review_credentials_cfg() is None
+
+
+_MOA = {"default_preset": "review", "presets": {"review": {
+    "reference_models": [{"provider": "custom:openai-proxy", "model": "advisor"}],
+    "aggregator": {"provider": "custom:openai-proxy", "model": "aggregator"}}}}
+
+
+def _moa_review_fork(tmp_path, monkeypatch, cfg, aggregator, max_iterations=4):
+    """A cache-parity review fork whose primary is an in-process MoA preset; advisors bill 30k
+    input per fan-out and ``aggregator(kwargs)`` answers (or raises) the acting request."""
+    from types import SimpleNamespace
+
+    _offline_home(tmp_path, monkeypatch, {"moa": _MOA, "auxiliary": {"background_review": cfg}})
+    tasks = []
+
+    def call_llm(**kw):
+        tasks.append(kw["task"])
+        if kw["task"] == "moa_reference":
+            message = SimpleNamespace(role="assistant", content="advice", tool_calls=None)
+            # Both usage shapes: the advisor slot normalizes with its own provider's api_mode.
+            usage = SimpleNamespace(prompt_tokens=30000, input_tokens=30000, completion_tokens=1, output_tokens=1,
+                                    total_tokens=30001)
+            return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")], model="advisor",
+                                   usage=usage)
+        return aggregator(kw)
+
+    monkeypatch.setattr("agent.moa_loop.call_llm", call_llm)
+    parent = _parent(provider="moa", model="review", base_url="moa://local", api_key="moa-virtual-provider")
+    child, _, _ = build_cache_parity_fork(parent, cfg, max_iterations=max_iterations)
+    calls = []
+
+    def request(kwargs, **unused):
+        calls.append(child.model)
+        if child.provider == "moa":
+            return child.client.chat.completions.create(**kwargs)
+        return SimpleNamespace(id="r", model=child.model, stop_reason="end_turn", type="message",
+                               content=[SimpleNamespace(type="text", text="Reviewed.")], usage=None)
+
+    monkeypatch.setattr(child, "_interruptible_api_call", request)
+    monkeypatch.setattr(child, "_interruptible_streaming_api_call", request)
+    monkeypatch.setattr("agent.turn_api_error.interruptible_backoff_sleep", lambda *a, **kw: None)
+    return parent, child, calls, tasks
+
+
+def _parent_rows(parent, child):
+    from agent.background_review import _record_review_usage_to_parent, _snapshot_review_usage
+
+    class Ledger:
+        rows = []
+
+        def record_auxiliary_usage(self, session_id, **row):
+            self.rows.append(row)
+
+    parent._session_db = Ledger()
+    _record_review_usage_to_parent(parent, _snapshot_review_usage(child))
+    return {row["model"]: row for row in Ledger.rows}
+
+
+@pytest.mark.parametrize("aggregator_failure", ["raises", "usage_less_refusal"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_moa_advisor_spend_is_settled_before_the_review_leaves_the_moa_route(
+        tmp_path, monkeypatch, aggregator_failure, explicit):
+    """Advisors bill during preparation; an aggregator that raises or omits usage must not let
+    that spend vanish when the review fails over to a 32k spare."""
+    from types import SimpleNamespace
+
+    class Overloaded(RuntimeError):
+        status_code = 503
+
+    def aggregator(kw):
+        if aggregator_failure == "raises":
+            raise Overloaded("503 Service Unavailable: overloaded")
+        message = SimpleNamespace(role="assistant", content="", tool_calls=None)
+        return SimpleNamespace(id="f", model="aggregator", usage=None,
+                               choices=[SimpleNamespace(message=message, finish_reason="content_filter")])
+
+    cfg = {"fallback_chain": [SPARE], **({"max_input_tokens": 50000} if explicit else {})}
+    parent, child, calls, tasks = _moa_review_fork(tmp_path, monkeypatch, cfg, aggregator)
+    monkeypatch.setattr("agent.model_metadata.get_model_context_length",
+                        lambda model, **kw: 32000 if model == SPARE["model"] else 256000)
+    with closing(parent), closing(child):
+        result = child.run_conversation(user_message="Check", conversation_history=[])
+        assert tasks.count("moa_reference") == 1
+        assert child.session_input_tokens == 30000 and child._fallback_activated
+        rows = _parent_rows(parent, child)
+        assert rows["review"]["input_tokens"] == 30000
+        assert (SPARE["model"] in calls) is explicit, calls
+        assert (result["final_response"] == "Reviewed.") is explicit
+
+
+def test_exhausted_moa_review_summary_sends_no_advisor_requests(tmp_path, monkeypatch):
+    """The iteration-limit summary is gated before MoA preparation, which already fans out."""
+    from types import SimpleNamespace
+
+    def aggregator(kw):
+        call = SimpleNamespace(id="c1", type="function", function=SimpleNamespace(name="read_file", arguments="{}"))
+        message = SimpleNamespace(role="assistant", content=None, tool_calls=[call])
+        return SimpleNamespace(id="t", model="aggregator", choices=[SimpleNamespace(message=message, finish_reason="tool_calls")],
+                               usage=SimpleNamespace(prompt_tokens=1000, input_tokens=1000, completion_tokens=1,
+                                                     output_tokens=1, total_tokens=1001))
+
+    cfg = {"fallback_chain": [], "max_input_tokens": 20000}
+    parent, child, _calls, tasks = _moa_review_fork(tmp_path, monkeypatch, cfg, aggregator, max_iterations=1)
+
+    def execute(message, messages, *args, **kw):
+        messages.append(dict(role="tool", tool_call_id=message.tool_calls[0].id, content="ok"))
+
+    with closing(parent), closing(child):
+        monkeypatch.setattr(child, "_execute_tool_calls", execute)
+        child.run_conversation(user_message="Check", conversation_history=[])
+        # The tool round exhausted the budget; the summary must not fan out or aggregate.
+        assert child.session_input_tokens == 31000
+        assert tasks == ["moa_reference", "moa_aggregator"], tasks
+
+
+@pytest.mark.parametrize("usage", [None, 500])
+def test_iteration_summary_bills_only_spent_responses(usage):
+    """Summaries share check_api_response's rule: an invalid response is spent only when it
+    reports usage, and then it is billed exactly once."""
+    from types import SimpleNamespace
+    from agent.chat_completion_helpers import _summary_text
+
+    agent = _parent(api_mode="codex_responses")
+    agent._route_usage = {}
+    failed = SimpleNamespace(id="x", status="failed", output=[], output_text="", error=None, model=agent.model,
+                             usage=SimpleNamespace(input_tokens=usage, output_tokens=1, total_tokens=usage + 1)
+                             if usage else None)
+    with closing(agent):
+        with pytest.raises(RuntimeError):  # normalization rejects it; handle_max_iterations reports the failure
+            _summary_text(agent, failed, 0.0)
+        assert agent.session_api_calls == (1 if usage else 0)
+        assert agent.session_input_tokens == (usage or 0)
+        assert sum(r["api_calls"] for r in agent._route_usage.values()) == (1 if usage else 0)

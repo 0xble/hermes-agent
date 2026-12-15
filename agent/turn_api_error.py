@@ -103,6 +103,11 @@ def handle_api_error(
             _provider_overflow_recovery_pending=_provider_overflow_recovery_pending, result=result,
         )
 
+    # A MoA aggregator that raised leaves its advisors' spend pending; bill it to the MoA
+    # route before any recovery below can switch routes.
+    from agent.turn_usage import settle_moa_reference_usage
+    settle_moa_reference_usage(agent)
+
     # Stop spinner silently — retry status is buffered and only flushed when every
     # retry+fallback is exhausted.
     if thinking_spinner:

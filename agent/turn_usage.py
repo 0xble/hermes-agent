@@ -120,18 +120,65 @@ def _note_response_usage(agent: Any, usage: Any = None) -> None:
         note_response(agent, usage)
 
 
-def _fold_route_usage(agent: Any, usage: Any = None, cost_usd: Any = None) -> None:
+def _fold_route_usage(agent: Any, usage: Any = None, cost_usd: Any = None, *, api_calls: int = 1) -> None:
     """Per-serving-route usage for agents that opt in with ``_route_usage = {}`` (cache-parity forks, whose
     parent attributes their spend per model). The session counters stay aggregate for budgets."""
     routes = getattr(agent, "_route_usage", None)
     if not isinstance(routes, dict):
         return
     row = routes.setdefault((agent.model, agent.provider, agent.base_url), {"api_calls": 0})
-    row["api_calls"] += 1
+    row["api_calls"] += api_calls
     for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens"):
         row[key] = row.get(key, 0) + int(getattr(usage, key, 0) or 0)
     if cost_usd is not None:
         row["estimated_cost_usd"] = (row.get("estimated_cost_usd") or 0.0) + float(cost_usd)
+
+
+def settle_moa_reference_usage(agent: Any) -> None:
+    """Bill MoA advisor spend still pending on the facade to the MoA route. Advisors bill during
+    preparation, but ``bill_response`` folds them only into a usage-bearing aggregator response:
+    a usage-less or failed aggregator, or a switch off the MoA route, must not drop that spend from
+    the session counters (review budgets read them) or the route's usage row. Idempotent: the
+    facade's pending totals are consumed."""
+    client = getattr(agent, "client", None)
+    consume = getattr(client, "consume_reference_usage", None)
+    if not callable(consume):
+        return
+    try:
+        usage, cost = consume()
+    except Exception:
+        logger.debug("MoA reference usage settlement failed", exc_info=True)
+        return
+    if not usage or not (usage.total_tokens or cost):
+        return
+    agent.session_prompt_tokens += usage.prompt_tokens
+    agent.session_completion_tokens += usage.output_tokens
+    agent.session_total_tokens += usage.total_tokens
+    agent.session_input_tokens += usage.input_tokens
+    agent.session_output_tokens += usage.output_tokens
+    agent.session_cache_read_tokens += usage.cache_read_tokens
+    agent.session_cache_write_tokens += usage.cache_write_tokens
+    agent.session_reasoning_tokens += usage.reasoning_tokens
+    cost_usd = float(cost) if isinstance(cost, (int, float)) else None
+    if cost_usd is not None:
+        agent.session_estimated_cost_usd += cost_usd
+    # Advisor requests are not acting-route API calls: tokens only.
+    _fold_route_usage(agent, usage, cost_usd, api_calls=0)
+    if agent._session_db and agent.session_id:
+        try:
+            if not agent._session_db_created:
+                agent._ensure_db_session()
+            agent._session_db.queue_token_counts(
+                agent.session_id, source=_agent_session_source(agent),
+                input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
+                cache_read_tokens=usage.cache_read_tokens, cache_write_tokens=usage.cache_write_tokens,
+                reasoning_tokens=usage.reasoning_tokens, estimated_cost_usd=cost_usd,
+                cost_status="estimated" if cost_usd is not None else None,
+                billing_provider=agent.provider, billing_base_url=agent.base_url, model=agent.model,
+                api_call_count=0, task=getattr(agent, "_turn_route_task", "") or "",
+            )
+        except Exception:  # silent loss here undercounts analytics
+            logger.debug("MoA advisor token persistence failed (session=%s)", agent.session_id, exc_info=True)
 
 
 @dataclass
@@ -198,6 +245,7 @@ def bill_response(agent: Any, response: Any, *, api_duration: float) -> BilledUs
         )
         _note_response_usage(agent, None)
         _fold_route_usage(agent)
+        settle_moa_reference_usage(agent)
         return None
 
     canonical_usage = with_served_service_tier(

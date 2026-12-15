@@ -2496,7 +2496,8 @@ def _managed_summary_call(agent, api_request_id: str, request, callback, *, retr
 
 def _summary_text(agent, response, started: float, **normalize_kwargs) -> str:
     shim = is_router_timeout_shim(response)
-    if getattr(response, "usage", None) or not shim:
+    from agent.turn_recovery import validate_response_shape
+    if getattr(response, "usage", None) or not validate_response_shape(agent, response)[0]:
         # Same rule as the loop's check_api_response: a usage-bearing or valid response is spent,
         # so review budgets and per-route accounting see summary attempts too.
         from agent.turn_usage import bill_response
@@ -2603,18 +2604,20 @@ def handle_max_iterations(agent, messages: list, api_call_count: int, *, tool_ca
     )
 
     try:
-        api_messages = _iteration_summary_api_messages(agent, messages)
-        build_attempt = _SUMMARY_ATTEMPT_BUILDERS.get(agent.api_mode, _chat_summary_attempt)
-        attempt = build_attempt(agent, api_messages, summary_api_request_id)
-
         # Iteration summaries retry once if empty; caps allow only one completion.
         final_response = empty_response
+        attempt = None
         from agent.conversation_loop import _review_input_budget_exhausted
         for retry_count in ((0,) if tool_cap else (0, 1)):
             if _review_input_budget_exhausted(agent):
                 # The summary is another provider request; a review fork's aggregate budget
-                # gates it like every loop iteration and in-loop re-send.
+                # gates it like every loop iteration and in-loop re-send. Checked before the
+                # attempt is built: building a MoA attempt already runs the advisor fan-out.
                 break
+            if attempt is None:
+                api_messages = _iteration_summary_api_messages(agent, messages)
+                build_attempt = _SUMMARY_ATTEMPT_BUILDERS.get(agent.api_mode, _chat_summary_attempt)
+                attempt = build_attempt(agent, api_messages, summary_api_request_id)
             text = attempt(retry_count)
             if not text:
                 continue
@@ -2638,6 +2641,9 @@ def handle_max_iterations(agent, messages: list, api_call_count: int, *, tool_ca
         from agent.turn_failure_copy import site_copy
         final_response = empty_response if tool_cap else site_copy("max_iterations_no_summary", limit=agent.max_iterations)
     finally:
+        # A MoA summary whose aggregator raised or omitted usage leaves advisor spend pending.
+        from agent.turn_usage import settle_moa_reference_usage
+        settle_moa_reference_usage(agent)
         from agent import relay_llm
         relay_llm.complete_logical_call(summary_api_request_id, outcome=summary_call_outcome)
         if tool_cap:

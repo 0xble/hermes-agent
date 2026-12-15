@@ -138,7 +138,7 @@ def test_iteration_summary_path_hands_the_sdk_only_the_placeholder(monkeypatch):
     seen = _capture_sdk_create(monkeypatch)
     client = _Recorder().client
     body = {"model": "m", "messages": [{"role": "user", "content": "x" * 4096}], "tools": _wire_body()["tools"]}
-    transport = types.SimpleNamespace(normalize_response=lambda response, **kw: types.SimpleNamespace(content="ok", tool_calls=None))
+    transport = types.SimpleNamespace(validate_response=lambda response: True, normalize_response=lambda response, **kw: types.SimpleNamespace(content="ok", tool_calls=None))
     agent = types.SimpleNamespace(
         provider="p", model="m", api_mode="chat_completions", _force_ascii_payload=False, session_api_calls=0,
         _build_api_kwargs=lambda messages: dict(body),
