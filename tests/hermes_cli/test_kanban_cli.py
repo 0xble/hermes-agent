@@ -41,6 +41,53 @@ def kanban_home(tmp_path, monkeypatch):
 
 
 
+def test_cancel_and_reopen_preserve_history_and_hold_dependents(kanban_home):
+    with kbc.connect_closing() as conn:
+        parent = kb.create_task(conn, title="Old", assignee="alice", idempotency_key="old")
+        child = kb.create_task(conn, title="Ship", assignee="alice", parents=[parent])
+        survivor = kb.create_task(conn, title="Replacement", assignee="alice")
+        assert kb.schedule_task(conn, parent, reason="wait")
+    result = kc.run_slash(f'cancel {parent} --reason "duplicate of current work" --replacement {survivor}')
+    assert child in result
+    with kbc.connect_closing() as conn:
+        task = kb.get_task(conn, parent)
+        assert task is not None and task.status == "cancelled" and task.completed_at is None
+        assert kb.create_task(conn, title="Old", assignee="alice", idempotency_key="old") == parent
+        assert not kb.unblock_task(conn, parent)
+        assert not kb.archive_task(conn, parent)
+        assert not kb.complete_task(conn, parent, summary="late result", force=True)
+        assert kb.claim_task(conn, parent) is None
+        assert kb.claim_task(conn, child) is None
+        assert kb.complete_task(conn, survivor, summary="ok", force=True)
+        kb.recompute_ready(conn)
+        assert kb._task_status(conn, child) == "todo"
+        with pytest.raises(ValueError):
+            kb.cancel_task(conn, parent, reason="repeat")
+    kc.run_slash(f'reopen {parent} --reason "needed again"')
+    with kbc.connect_closing() as conn:
+        assert kb._task_status(conn, parent) == "triage"
+        events = kb.list_events(conn, parent)
+        assert [e.kind for e in events if e.kind in ("cancelled", "reopened", "completed")] == ["cancelled", "reopened"]
+        event = next(e for e in events if e.kind == "cancelled")
+        assert event.payload is not None
+        assert event.payload["replacement"] == survivor
+        assert event.payload["reason"] == "duplicate of current work"
+        assert kb._task_status(conn, child) == "todo"
+
+
+def test_cancel_refuses_live_work_and_invalid_evidence(kanban_home):
+    with kbc.connect_closing() as conn:
+        task = kb.create_task(conn, title="Held", assignee="alice")
+        for reason, target in [(" ", None), ("duplicate", task), ("duplicate", "missing")]:
+            with pytest.raises(ValueError):
+                kb.cancel_task(conn, task, reason=reason, replacement=target)
+        assert kb.claim_task(conn, task)
+        with pytest.raises(ValueError):
+            kb.cancel_task(conn, task, reason="obsolete")
+        assert kb._task_status(conn, task) == "running"
+        assert not any(e.kind == "cancelled" for e in kb.list_events(conn, task))
+
+
 def test_kanban_list_json_includes_session_id(kanban_home):
     """JSON output exposes `session_id` so external clients (Scarf, web
     dashboards) don't need a side query to filter by chat session."""

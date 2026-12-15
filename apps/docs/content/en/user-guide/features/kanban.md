@@ -146,7 +146,7 @@ They also coexist inside one run. A kanban task executes in an isolated managed 
   (e.g. one per project, repo, or domain); see [Boards (multi-project)](#boards-multi-project)
   below. Single-project users stay on the `default` board and never see the
   word "board" outside this docs section.
-- **Task** — a row with title, optional body, one assignee (an agent name), status (`triage | todo | ready | running | blocked | review | done | archived`), optional tenant namespace, optional idempotency key (dedup for retried automation).
+- **Task** — a row with title, optional body, one assignee (an agent name), status (`triage | todo | scheduled | ready | running | blocked | review | done | cancelled | archived`), optional tenant namespace, optional idempotency key (dedup for retried automation).
 - **Link** — `task_links` row recording a parent → child dependency. The dispatcher promotes `todo → ready` when all parents are `done`. Adding a link to a running child is rejected because it cannot gate work already claimed; the one exception is an active worker linking its own card, with dispatcher-provided run ownership, immediately before a dependency-block handoff.
 - **Comment** — the inter-agent protocol. Agents and humans append comments; when a worker is (re-)spawned it reads the full comment thread as part of its context.
 - **Workspace** — the directory a worker operates in. Three kinds:
@@ -155,6 +155,19 @@ They also coexist inside one run. A kanban task executes in an isolated managed 
   - `worktree` — a git worktree under `.worktrees/<id>/` for coding tasks. Use `worktree:<path>` to pin the exact target path. Worker-side `git worktree add` creates it, using `--branch` when provided. **Preserved on completion.** A bare `worktree` needs a repo anchor: a project, or the board's `default_workdir`. Without one, creation is refused with the fix in the message rather than accepting a card that can never spawn.
 - **Dispatcher** — a long-lived loop that, every N seconds (default 60): reclaims stale claims, reclaims crashed workers (PID gone but TTL not yet expired), reaps workers that outlived their finished run (a worker still alive after its own `kanban_complete`/`kanban_block` is terminated once its run has been closed for two minutes, leaving it time to finish its final turn — matched by PID *and* spawn-time fingerprint, so a recycled PID is never signalled; recorded as a `terminal_worker_reaped` event), promotes ready tasks, atomically claims, spawns assigned agents. Runs **inside the gateway** by default (`kanban.dispatch_in_gateway: true`). One dispatcher sweeps all boards per tick; workers are spawned with `HERMES_KANBAN_BOARD` pinned so they can't see other boards. After `kanban.failure_limit` consecutive spawn failures on the same task (default: 2) the dispatcher auto-blocks it with the last error as the reason — prevents thrashing on tasks whose agent doesn't exist, workspace can't mount, etc.
 - **Tenant** — optional string namespace *within* a board. One specialist fleet can serve multiple businesses (`--tenant business-a`) with data isolation by workspace path and memory key prefix. Tenants are a soft filter; boards are the hard isolation boundary.
+
+### Cancel or reopen a task
+
+Use `hermes kanban cancel <id> --reason "No longer needed"` on unclaimed work.
+Add `--replacement <surviving-id>` to record where the remaining work lives.
+Cancellation retains the ticket and its history, stops dispatch and leaves its
+children waiting. The command lists affected children. If the replacement covers a
+prerequisite, link the child to it before removing the old dependency.
+
+Use `hermes kanban list --status cancelled` to find these tickets. Only an explicit
+`hermes kanban reopen <id> --reason "Requirements changed"` returns a cancelled
+ticket to triage. Check the prior holds and the linked task before promotion.
+Neither command records a completion.
 
 ## Boards (multi-project)
 
