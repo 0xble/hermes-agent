@@ -422,6 +422,8 @@ def pending_event_spans(
         "WHERE e.kind IN (" + ",".join("?" * len(kind_list)) + ") "
         # A proven infrastructure loss never reaches a wake (the notifier drops it at claim).
         "AND NOT (e.kind = 'crashed' AND COALESCE(json_extract(e.payload, '$.infrastructure'), 0) = 1) "
+        # Only a park carrying a verified result wakes (``reportable_event``); plain parks are retries.
+        "AND NOT (e.kind = 'scheduled' AND json_extract(e.payload, '$.result') IS NULL) "
         "GROUP BY s.task_id, s.platform, s.chat_id, s.thread_id",
         kind_list,
     ).fetchall()

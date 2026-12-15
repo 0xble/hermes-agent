@@ -47,10 +47,17 @@ def _pin_first():
 # "status" covers dashboard drag-drop and `_set_status_direct()`.
 # ``review_requested`` wakes the origin like a block but is not one;
 # the task is not archived so later review cycles keep notifying.
-TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested")
+# ``scheduled`` is claimed so the cursor moves past parks, but only a park carrying a verified
+# ``result`` is delivered (see ``reportable_event``); a plain park is retry bookkeeping.
+TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested", "scheduled")
 # Kinds that hand a decision back to the origin, which must take a turn.
 # status/archived/unblocked are bookkeeping.
-_WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "review_requested", "changes_requested", "block_loop_detected")
+_WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "review_requested", "changes_requested", "block_loop_detected", "scheduled")
+
+
+def reportable_event(ev) -> bool:
+    """A park reaches the owner only with a verified result; every other claimed kind keeps its rule."""
+    return ev.kind != "scheduled" or bool((ev.payload or {}).get("result"))
 
 
 def diagnostic_event(ev) -> bool:
@@ -354,7 +361,8 @@ class _Collector:
         # cursor already moved past it, so dropping it here keeps it off the ticket's alert path
         # while the run keeps its outcome and metadata for audit.
         events = [ev for ev in events
-                  if not (ev.kind == "crashed" and (ev.payload or {}).get("infrastructure") is True)]
+                  if not (ev.kind == "crashed" and (ev.payload or {}).get("infrastructure") is True)
+                  and reportable_event(ev)]
         if not events:
             return None
         task = self.kb.get_task(conn, sub["task_id"])
@@ -362,8 +370,12 @@ class _Collector:
                      len(events), sub["task_id"], slug, old_cursor, cursor)
         owner = _kbn().ask_owner_key(conn, sub["task_id"])
         asker = owner is None or owner == (sub["platform"], sub["chat_id"], sub.get("thread_id") or "")
+        reported = None
+        if not any(ev.kind == "scheduled" for ev in events):
+            from hermes_cli.kanban_db_schedule import last_reported_result
+            reported = last_reported_result(conn, sub["task_id"])
         return {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task, "board": slug,
-                "summaries": _run_summaries(self.kb, conn, events), "asker": asker}
+                "summaries": _run_summaries(self.kb, conn, events), "asker": asker, "reported_result": reported}
 
     def _open_board(self, slug: str, connections: contextlib.ExitStack) -> Optional[tuple]:
         """Open one subscribed board for the read and claim passes of this tick."""
@@ -538,6 +550,14 @@ def _fmt_review_requested(ev, n) -> tuple:
     return t("gateway.kanban.ping.review_requested", head=n.head, title=n.title, handoff=handoff), wake_handoff, None
 
 
+def _fmt_scheduled(ev, n) -> tuple:
+    # Only reached for a park carrying a verified result (``reportable_event``). The park's
+    # ``reason`` is worker continuation context and is never shown.
+    result = str(_payload(ev, "result"))
+    msg = t("gateway.kanban.ping.scheduled_result", head=n.head, title=n.title, handoff=f"\n{result[:200]}")
+    return msg, _full_handoff(ev, n, result), None
+
+
 def _fmt_changes_requested(ev, n) -> tuple:
     payload = ev.payload or {}
     reason = _safe_review_reason(payload.get("reason"))
@@ -604,6 +624,7 @@ _EVENT_FORMATTERS: dict[str, Callable[[Any, _KanbanNotification], tuple]] = {
     "timed_out": _fmt_timed_out,
     "status": lambda ev, n: (t("gateway.kanban.ping.status", head=n.head, status=_payload(ev, "status") or ""), None, None),
     "review_requested": _fmt_review_requested,
+    "scheduled": _fmt_scheduled,
     "changes_requested": _fmt_changes_requested,
     "block_loop_detected": _fmt_block_loop_detected,
 }
@@ -721,6 +742,10 @@ class _KanbanNotification:
         )
         if self.wake_review_detail:
             body += "\n" + t("gateway.kanban.wake.review_detail", reason=self.wake_review_detail)
+        reported = self.d.get("reported_result")
+        if reported and self.wake_kinds & {"completed", "review_requested"}:
+            # The topic already got this card's result while review was pending; only news is news.
+            body += "\n" + t("gateway.kanban.wake.result_already_reported", result=_first_line(reported, 300))
         self.wake_part = _WakePart(
             task_id=sub["task_id"], body=body, handoff=self.wake_handoff or "",
             quiet=(sub.get("delivery_mode") or "") == "wake",

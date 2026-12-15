@@ -228,6 +228,13 @@ KANBAN_SCHEDULE_SCHEMA = _schema(
             "Optional ISO8601 wake deadline, e.g. 2026-10-14T09:30:00+03:00; "
             "a stamp without an offset is in the configured Hermes timezone."
         )),
+        "result": _prop("string", (
+            "Optional. A verified result the person waiting on this card can use now, "
+            "while review, CI or merge is still pending: say what is verified and what is "
+            "still pending, in plain words, without internal paths. It wakes the card's "
+            "owning topic once. Repeating the same result on later parks is ignored, so "
+            "routine retries stay quiet. Leave it out when nothing new is verified."
+        )),
     },
     [],
 )

@@ -882,3 +882,116 @@ def test_kanban_notifier_skips_infrastructure_loss_but_reports_crash(tmp_path, m
     adapter = RecordingAdapter()
     asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
     assert len(adapter.sent) == 1
+
+
+# --- #8132: a verified result reaches the owner while review is still pending ---
+
+VERIFIED = "Installed in all 3 clients and verified by fresh probes. Review and merge still pending."
+
+
+def _parked_task(delivery_mode="wake"):
+    conn = kbc.connect()
+    try:
+        tid = kb.create_task(conn, title="ship the thing", assignee="worker",
+                             session_id="agent:main:telegram:dm:chat-1")
+        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1",
+                           chat_type="dm", delivery_mode=delivery_mode)
+        return tid
+    finally:
+        conn.close()
+
+
+def _park(tid, *, result=None, reason="Await review of https://example.invalid/pr/7 receipt /Users/x/r.json"):
+    conn = kbc.connect()
+    try:
+        kb.claim_task(conn, tid)
+        run_id = kb.get_task(conn, tid).current_run_id
+        assert kb.schedule_task(conn, tid, reason=reason, expected_run_id=run_id,
+                                until="2999-01-01T00:00:00+00:00", result=result)
+        # The dispatcher wakes the park; model that without waiting for the deadline.
+        kb.unblock_task(conn, tid)
+    finally:
+        conn.close()
+
+
+def _tick(monkeypatch):
+    adapter = RecordingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
+    return adapter
+
+
+def test_park_with_a_verified_result_wakes_the_owner_once(tmp_path, monkeypatch):
+    """Regression for t_a594da27: install verified, then reviewer retries parked for hours."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "scheduled-result.db"))
+    kb.init_db()
+    tid = _parked_task()
+
+    _park(tid, result=VERIFIED)
+    wake = _wake_text(_tick(monkeypatch))
+    assert tid in wake and VERIFIED in wake
+    assert "not done" in wake, "a pending review must not read as completion"
+    assert "/Users/x" not in wake, "the park reason is continuation context, never delivered"
+
+    # Idle retries: plain parks and parks repeating the same result stay silent.
+    _park(tid)
+    _park(tid, result=VERIFIED)
+    _park(tid, result="  " + VERIFIED.replace(" ", "  ") + " ")
+    assert _tick(monkeypatch).handled == []
+
+
+def test_plain_park_stays_silent(tmp_path, monkeypatch):
+    """Ordinary no-op control: parking for CI or review with nothing verified wakes nobody."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "scheduled-plain.db"))
+    kb.init_db()
+    tid = _parked_task(delivery_mode="notify+wake")
+    _park(tid)
+    adapter = _tick(monkeypatch)
+    assert adapter.handled == [] and adapter.sent == []
+    conn = kbc.connect()
+    try:
+        assert _unseen_terminal_events(tid) == []
+        cursor, events = kbn.unseen_events_for_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
+        assert not [e for e in events if e.kind == "scheduled"], "the silent park is still claimed"
+    finally:
+        conn.close()
+
+
+def test_changed_result_is_reported_again(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "scheduled-changed.db"))
+    kb.init_db()
+    tid = _parked_task()
+    _park(tid, result=VERIFIED)
+    _tick(monkeypatch)
+    _park(tid, result="Merged; reinstall verified. Nothing pending.")
+    assert "Merged; reinstall verified" in _wake_text(_tick(monkeypatch))
+
+
+def test_completion_after_a_reported_result_tells_the_owner_it_was_already_sent(tmp_path, monkeypatch):
+    """A later unchanged completion must not make the topic repeat the result."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "scheduled-complete.db"))
+    kb.init_db()
+    tid = _parked_task()
+    _park(tid, result=VERIFIED)
+    _tick(monkeypatch)
+    conn = kbc.connect()
+    try:
+        kb.claim_task(conn, tid)
+        kb.complete_task(conn, tid, summary="Merged and installed.")
+    finally:
+        conn.close()
+    wake = _wake_text(_tick(monkeypatch))
+    assert "already sent" in wake and VERIFIED in wake and "NO_REPLY" in wake
+
+
+def test_completion_without_a_reported_result_is_unchanged(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "scheduled-none.db"))
+    kb.init_db()
+    tid = _parked_task()
+    _park(tid)
+    conn = kbc.connect()
+    try:
+        kb.claim_task(conn, tid)
+        kb.complete_task(conn, tid, summary="Merged and installed.")
+    finally:
+        conn.close()
+    assert "already sent" not in _wake_text(_tick(monkeypatch))

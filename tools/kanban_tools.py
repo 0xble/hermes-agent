@@ -921,6 +921,9 @@ def _handle_schedule(args: dict, **kw) -> str:
     reason = _redact(raw_reason.strip()) if raw_reason and raw_reason.strip() else None
     until = args.get("until")
     _check(until is None or isinstance(until, str), "until must be a string")
+    raw_result = args.get("result")
+    _check(raw_result is None or isinstance(raw_result, str), "result must be a string")
+    result = _redact(raw_result.strip()) if raw_result and raw_result.strip() else None
     from hermes_cli.kanban_db_schedule import resolve_deadline
     with _board(args.get("board")) as (kb, conn):
         # An open-ended park would let a goal_mode worker leave the loop without
@@ -942,7 +945,8 @@ def _handle_schedule(args: dict, **kw) -> str:
                    f"in {sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)}.")
         try:
             ok = kb.schedule_task(
-                conn, tid, reason=reason, expected_run_id=_worker_run_id(tid), until=until)
+                conn, tid, reason=reason, expected_run_id=_worker_run_id(tid), until=until,
+                result=result)
         except ValueError as e:
             raise _Reject(str(e)) from e
         _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked)")
