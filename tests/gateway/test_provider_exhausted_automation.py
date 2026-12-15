@@ -897,3 +897,147 @@ async def test_a_preempted_unseen_delegation_is_still_re_offered(tmp_path, monke
         assert get_session_admission(authority.db, admission_id=row['admission_id'])['status'] == 'queued'
     finally:
         authority.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('trail', [[None], None, [{'internal': True, 'metadata': {}}]],
+                         ids=['restored-human', 'unknown-legacy', 'untrusted'])
+async def test_the_legacy_copy_never_replays_a_restored_absorbed_human_message(monkeypatch, trail):
+    """After the native envelope round trip the merge trail lives in ``_native_absorbed_synthetic``,
+    not live ``_hermes_absorbed_events``: a person's input there still vetoes the copy."""
+    from gateway.config import Platform
+    from gateway.platforms.event import MessageEvent
+    from gateway.run import GatewayRunner
+    runner = _legacy_runner(monkeypatch)
+    source = SimpleNamespace(platform=Platform.SLACK)
+    event = MessageEvent(text='background result\na person asked', source=source, internal=True,
+                         metadata={'notification_origin': 'process_registry_synthetic'})
+    event._native_absorbed_synthetic = trail
+    assert await GatewayRunner._retry_failed_synthetic_event(runner, event, source, dict(_SERVER_ERROR)) is False
+    assert runner._enqueue_fifo.call_count == 0
+
+
+def test_a_trusted_restored_trail_is_not_mistaken_for_a_person():
+    trusted = {'internal': True, 'metadata': {'notification_origin': 'delegation_result'}}
+    event = SimpleNamespace(metadata={}, _native_absorbed_synthetic=[trusted])
+    assert retry._absorbed_unproven(event) is False
+
+
+@pytest.mark.asyncio
+async def test_a_zero_call_exhaustion_does_not_bypass_the_proof_as_an_unseen_completion(tmp_path, monkeypatch):
+    zero = {'failed': True, 'failure_reason': 'rate_limit', 'api_calls': 0, 'messages': [], 'final_response': ''}
+    assert retry.unseen_completion(zero) is False
+    _runner, authority, ref, _clock, seen = await _drive(tmp_path, monkeypatch, zero)
+    try:
+        live = authority.sessions[ref.session_id]
+        row, _ = await authority._claim_next(ref, live)
+        _, outcome = await authority._execute_claimed(ref, live, row)
+        assert outcome != 'deferred'
+        assert retry_state(authority.db, row['admission_id']) == {}
+        assert seen == []
+    finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_stop_still_interrupts_a_claim_that_read_the_clock_first(tmp_path, monkeypatch):
+    """The drain claimed the due re-offer before the mark: the exact-generation interrupt runs in the
+    Stop's tracked task, so cancelling the Stop caller mid-write cannot skip it."""
+    from gateway.session_contract import SessionActor
+    from gateway.session_runtime_workers import mutation_tasks
+    _runner, authority, ref, clock, _seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
+    actor = SessionActor('messaging-control', authority.profile_id,
+                         frozenset({'session:submit', 'session:control'}), 'busy-command')
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    mark, interrupted = retry._stop_pending_re_offers, []
+
+    def slow(*args):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(30)
+        return mark(*args)
+
+    async def record(_authority, _ref, _actor, generation):
+        interrupted.append(generation)
+
+    try:
+        live = authority.sessions[ref.session_id]
+        row, _ = await authority._claim_next(ref, live)
+        assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
+        clock.now = retry_state(authority.db, row['admission_id'])['due_at']
+        claimed, _ = await authority._claim_next(ref, live)
+        monkeypatch.setattr(retry, '_stop_pending_re_offers', slow)
+        monkeypatch.setattr(retry, '_interrupt_claimed', record)
+        task = asyncio.create_task(retry.stop_exhausted_re_offers(authority, ref, actor))
+        await asyncio.wait_for(entered.wait(), 30)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.gather(*mutation_tasks(authority))
+        assert interrupted == [claimed['generation']]
+        assert retry_state(authority.db, row['admission_id'])['stopped'] is True
+    finally:
+        release.set()
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_mark_survives_repeated_storage_failures(tmp_path, monkeypatch):
+    """The requeue committed; the Stop's own mark then fails transiently, more than once. The fence
+    keeps retrying, so the committed re-offer never stays runnable."""
+    import sqlite3
+    from gateway.session_runtime_workers import mutation_tasks
+    _runner, authority, ref, clock, seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
+    write, failures = retry._durable_write, []
+
+    def flaky(authority_, fn):
+        if len(failures) < 3:
+            failures.append(True)
+            raise sqlite3.OperationalError('database is locked')
+        return write(authority_, fn)
+
+    monkeypatch.setattr(retry, '_WRITE_RETRY_MIN_S', 0.0)
+    monkeypatch.setattr(retry, '_WRITE_RETRY_MAX_S', 0.0)
+    try:
+        live = authority.sessions[ref.session_id]
+        row, _ = await authority._claim_next(ref, live)
+        assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
+        monkeypatch.setattr(retry, '_durable_write', flaky)
+        await retry.stop_deferring_claim(authority, row['admission_id'])
+        await asyncio.gather(*mutation_tasks(authority))
+        assert len(failures) == 3
+        assert retry_state(authority.db, row['admission_id'])['stopped'] is True
+        clock.now += 3600
+        await authority._drain(ref)
+        settled = get_session_admission(authority.db, admission_id=row['admission_id'])
+        assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
+        assert seen == []
+    finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_claim_releases_its_post_delivery_cleanup(tmp_path, monkeypatch):
+    """The deferred generation sends nothing: its cleanup fires now, not after a later generation
+    of the same admission overwrote its slots."""
+    from gateway import session_ingress
+    _runner, authority, ref, _clock, _seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
+    fired = []
+    owner = SimpleNamespace(claim_post_delivery=lambda *a: None)
+
+    async def fire(session_key, generation):
+        fired.append((session_key, generation))
+    owner._fire_post_delivery_callback = fire
+    try:
+        live = authority.sessions[ref.session_id]
+        row, _ = await authority._claim_next(ref, live)
+        session_ingress._registry(authority, 'post_deliveries')[row['admission_id']] = (owner, 'k', 1)
+        session_ingress._registry(authority, 'waiter_post_deliveries')[row['admission_id']] = (owner, 'k', 2)
+        assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
+        await asyncio.sleep(0)
+        assert sorted(fired) == [('k', 1), ('k', 2)]
+        assert row['admission_id'] not in session_ingress._registry(authority, 'post_deliveries')
+        assert row['admission_id'] not in session_ingress._registry(authority, 'waiter_post_deliveries')
+    finally:
+        authority.db.close()

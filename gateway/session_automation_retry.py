@@ -197,49 +197,73 @@ def _mark_stopped(conn, admission_id):
                  'ON CONFLICT(key) DO UPDATE SET value=excluded.value', (_PREFIX + admission_id, json.dumps(state)))
 
 
-def _stop_pending_re_offers(authority, session_id):
+def _stop_pending_re_offers(conn, epoch, session_id):
     """Mark every pending re-offer of the session stopped; return the generations already claimed."""
-    def write(conn):
-        _epoch(conn, authority.epoch)
-        rows = conn.execute(
-            "SELECT a.admission_id, a.status, a.generation, m.value FROM session_admissions a "
-            "JOIN state_meta m ON m.key = ? || a.admission_id "
-            "WHERE a.target_session_id=? AND a.status IN ('queued','started')", (_PREFIX, session_id)).fetchall()
-        claimed = []
-        for admission_id, status, generation, value in rows:
-            if not json.loads(value).get('exhausted'):
-                continue
-            _mark_stopped(conn, admission_id)
-            if status == 'started':
-                claimed.append(generation)
-        return claimed
+    _epoch(conn, epoch)
+    rows = conn.execute(
+        "SELECT a.admission_id, a.status, a.generation, m.value FROM session_admissions a "
+        "JOIN state_meta m ON m.key = ? || a.admission_id "
+        "WHERE a.target_session_id=? AND a.status IN ('queued','started')", (_PREFIX, session_id)).fetchall()
+    claimed = []
+    for admission_id, status, generation, value in rows:
+        if not json.loads(value).get('exhausted'):
+            continue
+        _mark_stopped(conn, admission_id)
+        if status == 'started':
+            claimed.append(generation)
+    return claimed
+
+
+def _durable_write(authority, write):
     return authority.db._execute_write(write)
+
+
+async def _fence_stop(authority, write, then=None):
+    """A Stop's durable mark and its loop-side follow-up as 1 tracked, shielded task. The mark is
+    retried through transient storage failure, during shutdown too (retirement joins the task): an
+    accepted Stop never leaves a runnable retry behind. The write is idempotent."""
+    from gateway.session_runtime_workers import track_mutation
+
+    async def run():
+        backoff = 0.0
+        while True:
+            try:
+                result = await asyncio.to_thread(_durable_write, authority, write)
+                break
+            except (OSError, sqlite3.OperationalError) as exc:
+                backoff = min(max(backoff * 2, _WRITE_RETRY_MIN_S), _WRITE_RETRY_MAX_S)
+                logging.getLogger(__name__).warning(
+                    'Stop of an automation retry not recorded (%r); retrying in %.1fs', exc, backoff)
+                await asyncio.sleep(backoff)
+        return await then(result) if then is not None else result
+
+    return await asyncio.shield(track_mutation(authority, run()))
 
 
 async def stop_exhausted_re_offers(authority, ref, actor):
     """A stopped route may be idle because a prior turn is waiting for the provider: its re-offer
-    never runs. A re-offer already claimed is also interrupted by its exact generation."""
-    from gateway.session_runtime_workers import tracked_write
+    never runs. A re-offer already claimed is also interrupted by its exact generation, inside the
+    same tracked task, so a cancelled Stop caller still reaches a claim that read the clock first."""
+    def write(conn):
+        return _stop_pending_re_offers(conn, authority.epoch, ref.session_id)
 
-    def due_now(claimed):
+    async def interrupt_claimed(claimed):
         authority._schedule(ref)  # a marked re-offer is due now and settles interrupted at its claim
+        for generation in claimed:
+            await _interrupt_claimed(authority, ref, actor, generation)
         return claimed
 
-    claimed = await tracked_write(authority, lambda: _stop_pending_re_offers(authority, ref.session_id), then=due_now)
-    for generation in claimed:
-        await _interrupt_claimed(authority, ref, actor, generation)
+    await _fence_stop(authority, write, then=interrupt_claimed)
 
 
 async def stop_deferring_claim(authority, admission_id):
     """A Stop accepted while a claim's deferral is committing: mark the claim's retry clock stopped,
     whichever of this write and the requeue lands first."""
-    from gateway.session_runtime_workers import tracked_write
-
     def write(conn):
         _epoch(conn, authority.epoch)
         if _admission(conn, admission_id)['status'] in ('queued', 'started'):
             _mark_stopped(conn, admission_id)
-    await tracked_write(authority, lambda: authority.db._execute_write(write))
+    await _fence_stop(authority, write)
 
 
 async def _interrupt_claimed(authority, ref, actor, generation):
@@ -276,13 +300,34 @@ def legacy_retry_verdict(event, result) -> bool | None:
         return offer  # the FIFO re-offers its own admission, never the absorbed inputs
     if getattr(event, '_exhausted_reoffer_spent', None):
         return False  # the FIFO already spent this admission's one re-offer
-    if turn_origin_for_event(event) == 'user':
+    if turn_origin_for_event(event) == 'user' or _absorbed_unproven(event):
         return False  # the input absorbed a person's message: a copy would replay it
     if not isinstance(result, dict) or not _proven_unexecuted(result):
         return False  # tools may have run, or the evidence cannot say: never copied
     if result.get('failure_reason') in _EXHAUSTION_REASONS and not provider_exhausted_unexecuted(result):
         return False  # the same exactly-one-failed-call proof the FIFO re-offer requires
     return None
+
+
+def _absorbed_unproven(event) -> bool:
+    """A merge trail restored from the native envelope (``_native_absorbed_synthetic``) that is not
+    all trusted synthetic producers: a person's input (``None``), an unknown legacy history, or an
+    attended receipt. Live ``_hermes_absorbed_events`` are classified by ``turn_origin_for_event``."""
+    from gateway.session_unattended_unknown import _trusted_synthetic_descriptor
+    pending, seen = [event], set()
+    while pending:
+        candidate = pending.pop()
+        if id(candidate) in seen:
+            continue
+        seen.add(id(candidate))
+        if getattr(candidate, '_attended_activity_received_at', None) is not None:
+            return True
+        if hasattr(candidate, '_native_absorbed_synthetic'):
+            trail = candidate._native_absorbed_synthetic
+            if not isinstance(trail, list) or not all(_trusted_synthetic_descriptor(item) for item in trail):
+                return True
+        pending.extend(getattr(candidate, '_hermes_absorbed_events', ()) or ())
+    return False
 
 
 def _turn_suffix(result: dict):
@@ -409,6 +454,9 @@ def unseen_completion(result: object) -> bool:
     """
     if (not isinstance(result, dict) or _chained(result)
             or result.get('api_calls') != 0 or not _turn_unexecuted(result)):
+        return False
+    if result.get('failure_reason') in _EXHAUSTION_REASONS:
+        # A missing call count normalizes to 0: only the exhaustion proof may re-offer this, once.
         return False
     if result.get('interrupted'):
         # User-turn preemption can produce a runtime placeholder, not a model answer.

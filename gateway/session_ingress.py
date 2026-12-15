@@ -425,6 +425,21 @@ async def fire_post_delivery(authority, admission_id):
         await run_post_delivery_callback(callback, _POST_DELIVERY_CALLBACK_TIMEOUT_SECONDS)
 
 
+async def release_deferred_post_delivery(authority, admission_id):
+    """A claim returned to its FIFO unrun sends no reply: fire every post-delivery slot it took,
+    including one handed to a still-pending waiter, before the next generation claims new ones."""
+    post_delivery = _registry(authority, 'waiter_post_deliveries').pop(admission_id, None)
+    if post_delivery is not None:
+        _fire_post_delivery(post_delivery)
+    native = admission_id in authority.native_waiters
+    authority.native_waiters.discard(admission_id)  # the slot is fired here, not handed back
+    try:
+        await fire_post_delivery(authority, admission_id)
+    finally:
+        if native:
+            authority.native_waiters.add(admission_id)
+
+
 async def _release_turn_marker(authority, event):
     if getattr(event, '_gateway_active_turn_token', None):
         await authority.runner._clear_durable_active_turn(event)

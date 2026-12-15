@@ -1604,6 +1604,10 @@ class SessionAuthority:
             self.pending_stop_causes.pop(ref.session_id, None)
             self.pending_steers.pop(ref.session_id, None)
             self.adopted.pop(ref.session_id, None)
+            # The deferred generation sends nothing: release its post-delivery cleanup now, or the
+            # same admission's next generation overwrites the slots before they fire.
+            from gateway.session_ingress import release_deferred_post_delivery
+            await release_deferred_post_delivery(self, row['admission_id'])
             self._publish_pending(ref)
             return None, 'deferred'
         except ManagedExecutionUnknown:
