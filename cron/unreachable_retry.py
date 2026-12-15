@@ -7,8 +7,8 @@ for example right after the computer wakes behind a VPN."
 The classes are deliberately narrow:
 
 * model-unreachable: a transient network/DNS failure with zero completed API calls, or a
-  503 (overloaded / no auth available) the agent reported from its model route in a turn
-  that dispatched no tool;
+  503 (overloaded / no auth available) the agent reported from its configured loopback
+  model proxy in a turn that dispatched no tool;
 * session-storage-busy: the turn failed closed on a locked session store before any
   tool call or tool result in the current turn (#138160).
 
@@ -25,6 +25,7 @@ run that gets past the transient gate — success or not — resets the ladder. 
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime
 from typing import Any, Dict, Optional
 
@@ -84,15 +85,24 @@ def is_model_unreachable_failure(exc: BaseException, agent: Any = None) -> bool:
     return _is_transient_provider_resolve_error(exc)
 
 
-def is_model_route_unavailable_failure(exc: BaseException, result: Any) -> bool:
+_STATUS_503 = re.compile(r"(?:^|\bhttp\s+|\berror code:\s*|\bstatus(?:\s+code)?:?\s*)503\b")
+
+
+def is_model_route_unavailable_failure(exc: BaseException, result: Any, base_url: Any = None) -> bool:
     """True for a 503 (overloaded or no auth available) the agent reported from its own model
     route after its retries, in a turn that dispatched no tool.
 
     ``agent_reported`` (``cron.dependency_timeout.agent_reported_failure``) is the proof the 503
     came from the model route, not a tool or the job's own code. The turn's tool tally is the
-    proof nothing ran, so the re-run cannot repeat a side effect. A 503 that wraps an upstream
-    credit or billing wall is not transient and alerts at once."""
+    proof nothing ran, so the re-run cannot repeat a side effect. Only the configured loopback
+    model proxy qualifies: a direct remote provider's 503 alerts as before. The status must be
+    503 itself, not a 503 inside a request ID. A 503 that wraps an upstream credit or billing wall
+    is not transient and alerts at once."""
     if getattr(exc, "agent_reported", False) is not True or not isinstance(result, dict):
+        return False
+    from cron.dependency_timeout import model_proxy_endpoint
+
+    if model_proxy_endpoint(base_url) is None:
         return False
     if result.get("tool_calls_attempted") or result.get("failure_reason") == "billing":
         return False
@@ -100,6 +110,8 @@ def is_model_route_unavailable_failure(exc: BaseException, result: Any) -> bool:
     from cron.dependency_timeout import _proxy_unavailable_detail
 
     text = str(exc).lower()
+    if getattr(exc, "status_code", None) != 503 and not _STATUS_503.search(text):
+        return False
     return bool(_proxy_unavailable_detail(exc)) and not any(p in text for p in _BILLING_PATTERNS)
 
 
@@ -136,7 +148,9 @@ def flag_transient_retry_failure(
     if (job.get("script") or job.get("monitor_script") or job.get("monitor_url")
             or job.get("manual_run_prompt") or extra_fire.is_extra(job)):
         return None
-    if is_model_unreachable_failure(exc, agent) or is_model_route_unavailable_failure(exc, result):
+    base_url = getattr(agent, "base_url", None) or job.get("base_url")
+    if (is_model_unreachable_failure(exc, agent)
+            or is_model_route_unavailable_failure(exc, result, base_url)):
         job["_model_unreachable"] = True
         return MODEL_UNREACHABLE_CAUSE
     if is_session_storage_busy_failure(result):

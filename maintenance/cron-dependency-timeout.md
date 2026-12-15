@@ -27,8 +27,8 @@ the outage. No single job's recovery resolves the shared row, so an open one tha
 failure for `DEPENDENCY_OUTAGE_GAP_SECONDS` re-opens as `detected` on the next failure and pages
 again as a new outage.
 
-A recurring job whose agent reported such a 503 from its own model route, in a turn whose tool
-tally shows no dispatched tool, is re-run on the bounded model-unreachable ladder (5, 15, 30
+A recurring job whose agent reported such a 503 status from its configured loopback model proxy,
+in a turn whose tool tally shows no dispatched tool, is re-run on the bounded model-unreachable ladder (5, 15, 30
 minutes) in `cron/unreachable_retry.py`, and its failure notice waits for the ladder. A 503 that
 wraps an upstream credit or billing wall, a turn that ran any tool, and jobs the ladder already
 excludes (pre-run script, monitor source, scoped manual run, run-now) keep the immediate alert.
@@ -48,4 +48,5 @@ shared dependency outage into one incident. Roll back by reverting this logical 
 
 Contract tests: `tests/cron/test_dependency_timeout.py`,
   `tests/cron/test_unreachable_retry.py::test_agent_reported_model_route_503_is_rerun_only_before_any_tool`,
-  `tests/cron/test_unreachable_retry.py::test_a_503_not_reported_by_the_agent_route_is_not_rerun`.
+  `tests/cron/test_unreachable_retry.py::test_a_503_not_reported_by_the_agent_route_is_not_rerun`,
+  `tests/cron/test_unreachable_retry.py::test_retry_requires_loopback_and_explicit_503`.

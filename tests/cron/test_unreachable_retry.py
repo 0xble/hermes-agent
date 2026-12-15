@@ -218,14 +218,32 @@ def test_agent_reported_model_route_503_is_rerun_only_before_any_tool(message, r
     from cron.dependency_timeout import agent_reported_failure
 
     job = {"id": "payroll-check", "schedule": {"kind": "cron", "expr": "0 8 * * *"}}
+    job["base_url"] = "http://127.0.0.1:8317/v1"
     cause = ur.flag_transient_retry_failure(job, agent_reported_failure(message), None,
                                             {"failed": True, **result})
     assert (cause == ur.MODEL_UNREACHABLE_CAUSE) is flagged
     assert bool(job.get("_model_unreachable")) is flagged
 
 
+@pytest.mark.parametrize("agent_url,job_url,message,expected", [
+    (None, None, "HTTP 503: servers overloaded", False),
+    ("https://provider.example/v1", "http://localhost:8317", "HTTP 503: servers overloaded", False),
+    ("http://localhost:8317", None, "HTTP 529: overloaded (request id: req_503abc)", False),
+    ("http://localhost:8317", None, "HTTP 503: servers overloaded", True),
+])
+def test_retry_requires_loopback_and_explicit_503(agent_url, job_url, message, expected):
+    from types import SimpleNamespace
+    from cron.dependency_timeout import agent_reported_failure
+
+    agent = SimpleNamespace(base_url=agent_url, session_api_calls=1)
+    cause = ur.flag_transient_retry_failure(
+        {"base_url": job_url}, agent_reported_failure(message), agent, {"failed": True})
+    assert (cause == ur.MODEL_UNREACHABLE_CAUSE) is expected
+
+
 def test_a_503_not_reported_by_the_agent_route_is_not_rerun():
     """A bare 503 from a tool or the job's own code carries no model-route provenance."""
     job = {"id": "payroll-check", "schedule": {"kind": "cron", "expr": "0 8 * * *"}}
+    job["base_url"] = "http://127.0.0.1:8317/v1"
     assert ur.flag_transient_retry_failure(
         job, RuntimeError("HTTP 503: servers overloaded"), None, {"failed": True}) is None
