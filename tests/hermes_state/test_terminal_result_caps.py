@@ -283,11 +283,25 @@ def test_a_long_cron_answer_keeps_every_recovery_field_when_the_transcript_is_sh
         'cron_result': cron_result, 'cron_job_flags': {'quota_hold': True}, 'completed': True, 'failed': False,
         'interrupted': True, 'interrupt_message': 'Gateway restarting', '_messages_are_turn_suffix': True,
     }, 'usage': {}}, user_message='q', stored_at=100.0)
+    assert _row_size(value) <= RESULT_ROW_CAP
+    assert json.dumps(value).count('a' * 1000) == len(answer) // 1000
     decoded = load_result(json.dumps(value))['result']
     assert decoded['final_response'] == answer
     assert decoded['cron_result'] == cron_result
     assert decoded['cron_job_flags'] == {'quota_hold': True}
     assert decoded['interrupt_message'] == 'Gateway restarting'
+
+
+def test_a_distinct_cron_answer_is_stored_as_is():
+    value = stored_result({'result': {'final_response': 'a', 'cron_result': [False, 'out', 'b', 'boom'],
+                                      'messages': []}, 'usage': {}}, user_message='q', stored_at=100.0)
+    assert value['result']['cron_result'] == [False, 'out', 'b', 'boom']
+    assert load_result(json.dumps(value))['result']['cron_result'] == [False, 'out', 'b', 'boom']
+
+
+def test_a_legacy_row_with_an_inline_cron_answer_reads_unchanged():
+    legacy = {'result': {'final_response': 'a', 'cron_result': [True, '', 'a', None], 'messages': []}, 'usage': {}}
+    assert load_result(json.dumps(legacy)) == legacy
 
 
 def test_the_compressor_assistant_summary_after_a_protected_head_survives_the_row_cap():
@@ -570,13 +584,21 @@ def test_an_oversized_leading_summary_keeps_the_live_ask(form, last_resort):
     else:
         content = [{'type': 'text', 'text': handoff}, {'type': 'text', 'text': 'LIVE-ASK'}]
     carrier = {'role': 'user', 'content': content, '_compressed_summary': True}
-    snapshot = [carrier] + (_tool_messages(20, 100_000)[1:] if last_resort
-                            else [{'role': 'assistant', 'content': REPLY}])
+    # A closing reasoning sidecar past the row cap keeps the pinned rows over budget, so the
+    # last-resort variant reaches the projection rather than fitting after the tool pass.
+    closing = ({'role': 'assistant', 'content': REPLY, 'reasoning': 'r' * RESULT_ROW_CAP} if last_resort
+               else {'role': 'assistant', 'content': REPLY})
+    snapshot = [carrier] + (_tool_messages(20, 100_000)[1:-1] if last_resort else []) + [closing]
     value = stored_result(_result(snapshot, _compressed=True, _messages_are_turn_suffix=True),
                           user_message='LIVE-ASK', stored_at=100.0)
     assert _row_size(value) <= RESULT_ROW_CAP
     result = load_result(json.dumps(value))['result']
-    if not last_resort:
+    if last_resort:
+        # The projection ran: transcript reduced to handoff, live ask and a role/content reply.
+        assert not any(m.get('role') == 'tool' for m in result['messages'])
+        assert result['messages'][-1] == {'role': 'assistant', 'content': REPLY}
+        assert result['_messages_dropped'] > 0
+    else:
         stored = result['messages'][0]
         assert len(json.dumps(stored['content'], ensure_ascii=False).encode('utf-8')) <= MESSAGE_CONTENT_CAP + 64
         assert 'LIVE-ASK' in str(user_originated_turn_view(stored)['content'])
@@ -584,6 +606,32 @@ def test_an_oversized_leading_summary_keeps_the_live_ask(form, last_resort):
     assert any(m.get('role') == 'user' and 'LIVE-ASK' in str(m.get('content')) for m in history)
     assert any('S' * 100 in str(m.get('content')) for m in history)
     assert history[-1] == {'role': 'assistant', 'content': REPLY}
+
+
+@pytest.mark.parametrize('short_content', [False, True])
+def test_a_compressed_snapshot_does_not_keep_an_oversized_api_content_sidecar(short_content):
+    from agent.turn_context import substitute_api_content
+    ask = 'q' if short_content else 'u' * 80 * 1024
+    user = {'role': 'user', 'content': ask, 'api_content': 'memory ' + 'm' * 81 * 1024 + ask}
+    snapshot = [{'role': 'user', 'content': 'SUMMARY', '_compressed_summary': True},
+                {'role': 'assistant', 'content': 'ok'}, user, {'role': 'assistant', 'content': REPLY}]
+    value = stored_result(_result(snapshot, _compressed=True, _messages_are_turn_suffix=True),
+                          user_message=ask, stored_at=100.0)
+    assert _row_size(value) <= 2 * MESSAGE_CONTENT_CAP
+    stored = load_result(json.dumps(value))['result']['messages'][2]
+    assert 'api_content' not in stored
+    replay = dict(stored)
+    substitute_api_content(replay)
+    assert replay['content'] == stored['content']
+
+
+def test_a_short_api_content_sidecar_on_unchanged_content_is_kept():
+    user = {'role': 'user', 'content': 'q', 'api_content': 'memory q'}
+    snapshot = [{'role': 'user', 'content': 'SUMMARY', '_compressed_summary': True}, user,
+                {'role': 'assistant', 'content': REPLY}]
+    value = stored_result(_result(snapshot, _compressed=True, _messages_are_turn_suffix=True),
+                          user_message='q', stored_at=100.0)
+    assert value['result']['messages'][1] == user
 
 
 def test_an_oversized_turn_user_row_is_not_stored_uncut():

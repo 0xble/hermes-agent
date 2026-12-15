@@ -128,7 +128,8 @@ def cap_result(result, *, content_cap=MESSAGE_CONTENT_CAP, roles=None, reasoning
         capped, changed = [], False
         for index, message in enumerate(messages):
             content = message.get('content') if isinstance(message, dict) else None
-            if index == reply or not (roles is None or message.get('role') in roles):
+            in_scope = roles is None or (isinstance(message, dict) and message.get('role') in roles)
+            if index == reply or not in_scope:
                 short = content
             elif isinstance(content, str):
                 short = _cut_content(message, content_cap)
@@ -137,7 +138,15 @@ def cap_result(result, *, content_cap=MESSAGE_CONTENT_CAP, roles=None, reasoning
             else:
                 short = content
             if short is not content and short != content:
-                message = dict(message, content=short)
+                # Model prep swaps api_content back in on replay, so a sidecar left beside
+                # rewritten content would resend what the cut removed.
+                message = {k: v for k, v in message.items() if k != 'api_content'}
+                message['content'] = short
+                changed = True
+            elif in_scope and isinstance(message, dict) and _over(message.get('api_content'), content_cap):
+                # An oversized sidecar is optional (replay falls back to content), so it is shed
+                # even when the visible content is short.
+                message = {k: v for k, v in message.items() if k != 'api_content'}
                 changed = True
             capped.append(message)
         if changed:
@@ -148,6 +157,10 @@ def cap_result(result, *, content_cap=MESSAGE_CONTENT_CAP, roles=None, reasoning
     if '_turn_user_row' in changes:
         del value['_turn_user_row']
     return dict(result, result=value)
+
+
+def _over(value, cap):
+    return isinstance(value, str) and len(value[:cap + 1].encode('utf-8', errors='replace')) > cap
 
 
 def _reply_index(value):
@@ -387,24 +400,36 @@ _STORED = '_stored'
 
 def encode_result(result):
     """The stored row keeps the reply once. When the turn's closing assistant message carries
-    exactly ``final_response``, its ``content`` is stored as null and the row gets
-    ``_stored: {v: 1, reply_ref: <that message's index>}``. Retirement drops ``messages`` and
-    keeps ``final_response``, so a deleted session's exact retry still has its reply. A result
+    exactly ``final_response``, its ``content`` is stored as null and the envelope gets
+    ``reply_ref: <that message's index>``. When a cron settlement's ``cron_result[2]`` equals
+    ``final_response``, it is stored as null and the envelope gets ``cron_ref: true``. The row
+    carries ``_stored: {v: 1, ...}`` only when one of them applies. Retirement drops ``messages``
+    and keeps ``final_response``, so a deleted session's exact retry still has its reply. A result
     that already has ``_stored`` is stored whole with that value escaped as ``{v: 1, raw: ...}``."""
     if not isinstance(result, dict):
         return result
     if _STORED in result:
         return {**result, _STORED: {'v': 1, 'raw': result[_STORED]}}
     value = result.get('result')
-    if not isinstance(value, dict) or not isinstance(value.get('messages'), list):
+    if not isinstance(value, dict):
         return result
-    reply, messages = value.get('final_response'), list(value['messages'])
-    last = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], dict)
-                 and messages[i].get('role') == 'assistant'), None)
-    if not (isinstance(reply, str) and reply and last is not None and messages[last].get('content') == reply):
+    reply = value.get('final_response')
+    if not (isinstance(reply, str) and reply):
         return result
-    messages[last] = {**messages[last], 'content': None}
-    return {**result, 'result': {**value, 'messages': messages}, _STORED: {'v': 1, 'reply_ref': last}}
+    changes, envelope = {}, {}
+    if isinstance(value.get('messages'), list):
+        messages = list(value['messages'])
+        last = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], dict)
+                     and messages[i].get('role') == 'assistant'), None)
+        if last is not None and messages[last].get('content') == reply:
+            messages[last] = {**messages[last], 'content': None}
+            changes['messages'], envelope['reply_ref'] = messages, last
+    cron = value.get('cron_result')
+    if isinstance(cron, list) and len(cron) == 4 and cron[2] == reply:
+        changes['cron_result'], envelope['cron_ref'] = [cron[0], cron[1], None, cron[3]], True
+    if not envelope:
+        return result
+    return {**result, 'result': {**value, **changes}, _STORED: {'v': 1, **envelope}}
 
 
 def load_result(text):
@@ -419,14 +444,24 @@ def load_result(text):
     if envelope.keys() == {'v', 'raw'} and type(envelope['v']) is int and envelope['v'] == 1:
         result[_STORED] = envelope['raw']
         return result
-    value, ref = result.get('result'), envelope.get('reply_ref')
-    messages = value.get('messages') if isinstance(value, dict) else None
-    if not (envelope.keys() == {'v', 'reply_ref'} and type(envelope['v']) is int and envelope['v'] == 1
-            and type(ref) is int and isinstance(messages, list) and 0 <= ref < len(messages)
-            and isinstance(value.get('final_response'), str) and isinstance(messages[ref], dict)
-            and messages[ref].get('role') == 'assistant' and messages[ref].get('content', 0) is None):
+    value = result.get('result')
+    keys = envelope.keys() - {'v'}
+    if not (keys and keys <= {'reply_ref', 'cron_ref'} and type(envelope.get('v')) is int and envelope['v'] == 1
+            and isinstance(value, dict) and isinstance(reply := value.get('final_response'), str)):
         return result
-    messages[ref] = {k: value['final_response'] if k == 'content' else v for k, v in messages[ref].items()}
+    ref, messages, cron = envelope.get('reply_ref'), value.get('messages'), value.get('cron_result')
+    if 'reply_ref' in keys and not (
+            type(ref) is int and isinstance(messages, list) and 0 <= ref < len(messages)
+            and isinstance(messages[ref], dict) and messages[ref].get('role') == 'assistant'
+            and messages[ref].get('content', 0) is None):
+        return result
+    if 'cron_ref' in keys and not (envelope['cron_ref'] is True and isinstance(cron, list)
+                                   and len(cron) == 4 and cron[2] is None):
+        return result
+    if 'reply_ref' in keys:
+        messages[ref] = {k: reply if k == 'content' else v for k, v in messages[ref].items()}
+    if 'cron_ref' in keys:
+        cron[2] = reply
     del result[_STORED]
     return result
 
