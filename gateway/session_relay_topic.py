@@ -183,8 +183,8 @@ def _move_write(authority, row, old_owner, new_owner, new_session_id):
     same admission (id, seq, correlation), its target, lineage, owner and digest re-keyed.
     'moved', 'gone' (claimed or settled meanwhile), 'duplicate' (the same wake is live on the new
     conversation, so this copy retires and that one runs) or 'full' (the new conversation's FIFO is
-    at its cap: nothing changed, retry once it drains). A copy of the wake cancelled there unrun
-    never counts: its identity is freed and this one moves."""
+    at its cap: nothing changed, retry once it drains). A copy of the wake settled there in any way,
+    cancelled included, settles this one too."""
     from copy import deepcopy
     from hermes_state_keys import admission_fingerprint
     from hermes_state_runtime import ADMISSION_QUEUE_MAX, _epoch
@@ -202,9 +202,6 @@ def _move_write(authority, row, old_owner, new_owner, new_session_id):
                                 'AND target_session_id=? AND request_id=?',
                                 (row['principal_id'], new_owner, identity)).fetchone()
             if twin is None:
-                continue
-            if (twin[1], twin[2]) == ('terminal', 'cancelled'):
-                _retire_identity(conn, twin[0])
                 continue
             conn.execute("UPDATE session_admissions SET status='terminal',outcome='cancelled' "
                          "WHERE admission_id=? AND status='queued'", (row['admission_id'],))
@@ -270,14 +267,17 @@ def relay_identity(request_id):
 
 
 def relay_note(row):
-    """Whether *row* is this relay's note into a topic, pinned or not, on either lane."""
-    return bool(topic_note(row)) and relay_identity(row['request_id'])
+    """Whether *row* is this relay's note into a topic, pinned or not, on either lane. Only a note
+    admission could treat as one (``_topic``): a note that came over upstream Relay or role
+    authorization keeps its connector's provenance and the ordinary execution path."""
+    envelope = (row.get('payload') or {}).get('native_text_v1') or {}
+    provenance = envelope.get('provenance')
+    return (bool(topic_note(row)) and relay_identity(row['request_id'])
+            and not (isinstance(provenance, dict) and 'relay' in provenance) and 'reauthorize' not in envelope)
 
 
-# A copy of the wake that never ran: cancelled with no claim generation. Every transition that clears
-# a claimed generation proves the claim ran nothing first: ``requeue_unstarted_claim`` (pre-handler, or
-# a shutdown before the first model call), ``_requeue_transfer`` (the steer never reached the agent) and
-# a proven pre-execution refusal (``session_automation_retry``). A copy that may have run keeps it.
+# A copy of the wake settled as cancelled with no claim generation. Not proof it never ran: a requeue
+# clears the generation of a claim it handed back. It only names the refusal a retry reports.
 _UNRUN = "status='terminal' AND outcome='cancelled' AND generation IS NULL"
 
 
@@ -323,14 +323,15 @@ def _retired(conn, principal, identities):
 
 
 def _ran_elsewhere(conn, row):
-    """Whether another copy of *row*'s wake (either lane's identity, any conversation) was claimed:
-    a wake runs once, so this copy must not."""
+    """Whether another copy of *row*'s wake (either lane's identity, any conversation) left the queue:
+    a wake runs once, so this copy must not. A cancelled copy counts too: nothing durable proves a
+    copy that was once claimed never ran, so its cancellation settles the wake."""
     identities = (row['request_id'], _other_identity(row['request_id']))
     if _retired(conn, row['principal_id'], identities):
         return True
     return conn.execute(
-        f"SELECT 1 FROM session_admissions WHERE principal_id=? AND request_id IN (?,?) AND admission_id!=? "
-        f"AND status!='queued' AND NOT ({_UNRUN}) LIMIT 1",
+        "SELECT 1 FROM session_admissions WHERE principal_id=? AND request_id IN (?,?) AND admission_id!=? "
+        "AND status!='queued' LIMIT 1",
         (row['principal_id'], *identities, row['admission_id'])).fetchone() is not None
 
 
@@ -427,17 +428,45 @@ def _resolve_execution(authority, ref, row):
             if exc.reason != 'not_found' or not adapter_slot_empty(runner, envelope):
                 raise
             adapter = None
+        if adapter is not None and not _authorized(runner, event.source, adapter):
+            # A slot that emptied since the read above is a reconnect in flight, not a verdict.
+            if runner._delivery_adapter_for(event.source) is not None:
+                raise RuntimeStoreError('permission_denied')
+            adapter = None
         if adapter is None:
             if authority.retiring or runner._draining:
                 return None  # preserve the queued obligation for the next owner
             raise NoteDeferred(ref.session_id)
-        if not _authorized(runner, event.source, adapter):
-            raise RuntimeStoreError('permission_denied')
         event._relay_execution_entry = copy(entry)
         # Only the frozen entry will consume these in turn preparation.
         entry.was_auto_reset = entry.is_fresh_reset = False
         entry.auto_reset_reason = None
         return event
+
+
+async def _hand_back(authority, ref, live, row):
+    """Give the claimed, never-dispatched *row* back to its FIFO place. The only write that removes
+    the claim, serialized with a Stop's generation check, so an accepted Stop always wins. A held
+    writer retries while this owner still holds the claim: a claim left ``started`` would read as
+    possibly run to the next owner. False when the claim is no longer this owner's."""
+    from functools import partial
+    from gateway.session_automation_retry import _stop_accepted
+    from gateway.session_runtime_workers import tracked_write
+    from hermes_state_runtime import requeue_unstarted_claim
+
+    delay = 0.25
+    while True:
+        async with live.relay_handoff:
+            if _stop_accepted(authority, ref, row):
+                raise StoppedBeforeDispatch()
+            try:
+                return await tracked_write(authority, partial(
+                    requeue_unstarted_claim, authority.db, epoch=authority.epoch,
+                    admission_id=row['admission_id'], generation=row['generation']))
+            except (OSError, sqlite3.OperationalError) as exc:
+                logger.warning('Hand-back of relay claim %s deferred by storage (%r)', row['admission_id'], exc)
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 5.0)
 
 
 async def restore_for_execution(authority, ref, row):
@@ -446,14 +475,13 @@ async def restore_for_execution(authority, ref, row):
     from gateway.session_automation_retry import AutomationRuntimeDeferred, _stop_accepted
     from gateway.session_envelope import restore_native
     from gateway.session_runtime_workers import tracked_write
-    from hermes_state_runtime import requeue_unstarted_claim
 
     if not relay_note(row):
         return restore_native(row['payload'], authority.runner)
     live = authority.sessions[ref.session_id]
-    generation = row['generation']
     delay = 0.25
     while True:
+        event = False
         try:
             if _stop_accepted(authority, ref, row):
                 raise StoppedBeforeDispatch()
@@ -462,27 +490,19 @@ async def restore_for_execution(authority, ref, row):
                 if _stop_accepted(authority, ref, row):
                     raise StoppedBeforeDispatch()
                 return event
-            # Serialize a Stop's generation check with the only write that can remove that claim.
-            async with live.relay_handoff:
-                if _stop_accepted(authority, ref, row):
-                    raise StoppedBeforeDispatch()
-                if not await tracked_write(authority, partial(requeue_unstarted_claim, authority.db,
-                        epoch=authority.epoch, admission_id=row['admission_id'], generation=generation)):
-                    raise RuntimeStoreError('stale_generation')
-            raise AutomationRuntimeDeferred()
         except NoteDeferred:
             logger.debug('Waiting for relay delivery adapter for %s', row['admission_id'])
         except (OSError, sqlite3.OperationalError) as exc:
-            if authority._drain_stopping(ref, live):
-                # The generation never reached the handler: hand it back queued so the next owner
-                # replays it, instead of leaving a started claim recovery can only call unknown.
-                try:
-                    await tracked_write(authority, partial(requeue_unstarted_claim, authority.db,
-                        epoch=authority.epoch, admission_id=row['admission_id'], generation=generation))
-                except (OSError, sqlite3.OperationalError):
-                    logger.warning('Relay claim %s left for recovery to fence', row['admission_id'])
-                raise AutomationRuntimeDeferred() from exc
-            logger.warning('Storage unavailable before relay dispatch %s (%r), retrying', row['admission_id'], exc)
+            if not authority._drain_stopping(ref, live):
+                logger.warning('Storage unavailable before relay dispatch %s (%r), retrying', row['admission_id'], exc)
+                event = False
+            else:
+                event = None
+        if event is None:
+            # The route left this FIFO, or this owner is stopping: the note never reached a handler.
+            if not await _hand_back(authority, ref, live, row):
+                raise RuntimeStoreError('stale_generation')
+            raise AutomationRuntimeDeferred()
         await asyncio.sleep(delay)
         delay = min(delay * 2, 5.0)
 
@@ -967,7 +987,13 @@ async def _admit(runner, authority, adapter, source, key, entry, content, plugin
         if getattr(exc, 'field', None) in STALE_TARGET:
             raise TopicEnded(key) from exc
         if getattr(exc, 'field', None) == 'human_first':
-            return await _keyed_lane(runner, key, content, plugin_home, entry)
+            # A human turn committed on this route: it is theirs now, whatever the note's lane does.
+            if created:
+                await bind_kept(runner, source, entry)
+            accepted = await _keyed_lane(runner, key, content, plugin_home, entry)
+            if delivery.receipt is None and not accepted:
+                await settle_failure(authority, delivery, key, entry.session_id, content, 'not_routed')
+            return accepted
         if not isinstance(exc, RuntimeStoreError) and not lock_refusal(exc):
             raise  # an arbitrary storage failure may follow a commit: indeterminate, route kept
         # Nothing committed unless the same wake already did (settled from the ledger). The route

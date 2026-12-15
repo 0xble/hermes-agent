@@ -73,7 +73,8 @@ async def requeue_shutdown_unstarted(authority, ref, live, row):
         transfers = tuple(_transfers(authority, live, row) or ())
         requeued = await asyncio.shield(track_mutation(authority, asyncio.to_thread(
             requeue_unstarted_claim, authority.db, epoch=authority.epoch, admission_id=admission_id,
-            generation=row['generation'], transfers=transfers, transcript_mark=row.get('transcript_mark'))))
+            generation=row['generation'], transfers=transfers, transcript_mark=row.get('transcript_mark'),
+            no_model_call=True)))
     except (OSError, sqlite3.Error, RuntimeStoreError):
         logger.warning('Requeue of shutdown-interrupted admission %s failed; settling it', admission_id, exc_info=True)
         return False

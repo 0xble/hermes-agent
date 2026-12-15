@@ -1048,10 +1048,10 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         with suppress(Exception):
             from gateway.channel_directory import build_channel_directory
             await build_channel_directory(self.adapters)
-        # A late Relay connection must retry the durable FIFO, not only legacy resume_pending rows.
-        if platform == Platform.RELAY:
-            from gateway.session_native_recovery_routes import recover_after_late_connection
-            await recover_after_late_connection(self)
+        # A late connection must retry the durable FIFO, not only legacy resume_pending rows: a
+        # restart while this platform was down left its queued native rows unbound.
+        from gateway.session_native_recovery_routes import recover_after_late_connection
+        await recover_after_late_connection(self)
         # A spool held while this adapter was offline must be reclaimed before its
         # interrupted session resumes, then replayed after the resumed answer.
         self._start_reconnect_spool_recovery(platform)

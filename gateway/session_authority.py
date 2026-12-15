@@ -1426,8 +1426,14 @@ class SessionAuthority:
             # an absent adapter is not a permission verdict.
             return 'automation_wait'
         from gateway.session_envelope import check_native_route
-        await check_native_route(self.runner, first['payload'], self.physical_target(ref), live.source,
-                                 self.runner._adapter_for_source(live.source))
+        try:
+            await check_native_route(self.runner, first['payload'], self.physical_target(ref), live.source,
+                                     self.runner._adapter_for_source(live.source))
+        except RuntimeStoreError:
+            # The slot can empty across the route check's own awaits: still a reconnect, not a verdict.
+            if delivery_pending(self.runner, first):
+                return 'automation_wait'
+            raise
         # Cancellation may advance FIFO while the connector is awaited.
         # Never let the successor inherit this row's fresh verdict.
         current = await asyncio.to_thread(get_session_admission, self.db, admission_id=first['admission_id'])

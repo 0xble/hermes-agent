@@ -32,6 +32,7 @@ import asyncio
 import dataclasses
 from datetime import datetime, timedelta
 import logging
+import sqlite3
 
 _SLOT = 'detached'
 logger = logging.getLogger(__name__)
@@ -184,7 +185,18 @@ def watch_routes(runner, store) -> None:
             task = track_mutation(authority, publish_from_loop())
             task.add_done_callback(report_failure)
         elif not loop.is_closed():
-            owner = authority.logical_owner(session_id)
+            try:
+                owner = authority.logical_owner(session_id)
+            except sqlite3.Error as exc:
+                # The route is already published: a held reader must not escape into the writer that
+                # published it. The loop reads the owner again and names the lane.
+                logger.warning("Route %s owner read deferred to the loop (%r)", route, exc)
+
+                def publish_later():
+                    from gateway.session_runtime_workers import track_mutation
+                    track_mutation(authority, publish_from_loop()).add_done_callback(report_failure)
+                loop.call_soon_threadsafe(publish_later)
+                return
             loop.call_soon_threadsafe(name, owner)
     store.route_named = route_named
 

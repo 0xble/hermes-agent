@@ -149,3 +149,37 @@ def test_requeue_keeps_rows_a_bare_input_turn_could_not_have_written(tmp_path):
                                    generation=claimed['generation'], transcript_mark=claimed['transcript_mark'])
     assert get_session_admission(db, admission_id=claimed['admission_id'])['status'] == 'queued'
     assert len(db.get_messages(sid)) == 2
+
+
+def _fresh_relay_shutdown(tmp_path, *, no_model_call, closer_kind=None, tool_calls=None):
+    """A fresh conversation's first turn: the gateway's session_meta row, the note, the gateway's
+    plain interrupted closer. Returns the transcript a replay would see."""
+    from hermes_state import SessionDB
+    from hermes_state_runtime import admit_session_input, claim_session_input, requeue_unstarted_claim
+    from tests.fakes.runtime_owner import begin_runtime_epoch
+    db = SessionDB(tmp_path / "state.db")
+    sid = "s-relay"
+    db.create_session(sid, source="telegram")
+    epoch = begin_runtime_epoch(db, instance_id="gw-1")
+    row = admit_session_input(db, epoch=epoch, principal_id="automation:k", session_id=sid,
+                              request_id="r1", payload={"text": "note"})
+    claim = claim_session_input(db, epoch=epoch, session_id=sid)
+    assert claim["admission_id"] == row["admission_id"]
+    db.append_message(sid, "session_meta", None)
+    db.append_message(sid, "user", "note")
+    db.append_message(sid, "assistant", "Interrupted.", display_kind=closer_kind, tool_calls=tool_calls)
+    assert requeue_unstarted_claim(db, epoch=epoch, admission_id=row["admission_id"],
+                                   generation=claim["generation"], transcript_mark=0, no_model_call=no_model_call)
+    return [m["role"] for m in db.get_messages(sid)]
+
+
+def test_a_proven_model_free_shutdown_archives_the_fresh_turn_so_replay_writes_it_once(tmp_path):
+    assert _fresh_relay_shutdown(tmp_path, no_model_call=True) == []
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"no_model_call": False},
+    {"no_model_call": True, "tool_calls": [{"id": "t1", "function": {"name": "x", "arguments": "{}"}}]},
+])
+def test_any_other_shape_keeps_the_transcript(tmp_path, kwargs):
+    assert _fresh_relay_shutdown(tmp_path, **kwargs) == ["session_meta", "user", "assistant"]
