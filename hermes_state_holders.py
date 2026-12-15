@@ -431,6 +431,7 @@ def offline_state_db_holders(path: Path) -> list[str]:
         try:
             processes = _windows_restart_manager_holders(path, include_self=True)
         except Exception as exc:
+            logger.exception("Could not verify exclusive access to %s before offline maintenance", path)
             return [f"Windows Restart Manager scan failed: {exc}"]
         return ["this process" if pid == os.getpid() else f"pid {pid}: {target}"
                 for pid, target in processes]
