@@ -117,26 +117,27 @@ def _is_desktop_window(w: dict[str, Any], names: tuple[str, ...] = _DESKTOP_WIND
     return any(name in f"{w.get('app_name', '')} {w.get('title', '')}".lower() for name in names)
 
 
-def _has_labels(out: dict[str, Any]) -> bool:
-    """Usable window evidence: accessibility elements or a parseable tree, never a bare status string."""
-    return bool((out.get("structuredContent") or {}).get("elements") or _tree_and_title(out)[0].strip())
+def _labels(out: dict[str, Any]) -> list[str]:
+    """Nonblank accessibility element labels. Containers without labels, window titles and status text are not
+    evidence that the window's content was inspected."""
+    raw = (out.get("structuredContent") or {}).get("elements")
+    labels = [str(e.get("label") or "").strip() for e in raw if isinstance(e, dict)] if isinstance(raw, list) else []
+    tree = _tree_and_title(out)[0]
+    labels += [e.label.strip() for e in _parse_elements_from_tree(tree)] if tree else []
+    return [label for label in labels if label]
+
+
+def _cue_text(out: dict[str, Any]) -> str:
+    """Every text field of a capture result, for classification only. Never the encoded image bytes."""
+    return str((out.get("structuredContent") or {}).get("elements") or "") + "\n" + str(out.get("data") or "")
 
 
 _ENROLLMENT_HIDDEN = "Authenticator enrollment hidden"
 _NO_LABELS_HIDDEN = ("<screenshot withheld: the window exposed no accessibility labels, so it could not be checked "
-                     "for authenticator enrollment; try capture(mode='som')>")
+                     "for authenticator enrollment; the pixels stay hidden>")
 
 
-def _enrollment_result(out: dict[str, Any]) -> bool:
-    # Inspect metadata before vision discards the tree. Never scan encoded image bytes.
-    from agent.redact_enrollment import enrollment_frame
-    sc = out.get("structuredContent") or {}
-    return enrollment_frame(str(sc.get("elements") or "") + "\n" + str(out.get("data") or ""))
-
-
-def _enrollment_titles(titles: str) -> bool:
-    from agent.redact_enrollment import enrollment_frame
-    return enrollment_frame(titles)
+_NOT_IN_INVENTORY = "<capture target pid/window_id is not an identified window in the current window inventory>"
 
 
 class _CaptureMixin:
@@ -246,13 +247,16 @@ class _CaptureMixin:
                 return self._failed_capture(mode, "<capture targeting requires both pid and window_id>")
             if (target_pid := _positive_int(pid)) is None or (target_window_id := _positive_int(window_id)) is None:
                 return self._failed_capture(mode, "<capture targeting requires positive integer pid and window_id>")
-            # Keep the discovered title so enrollment classification sees it before any pixels. The vault guard
-            # already required this inventory, so a discovery failure refuses instead of capturing blind.
+            # The latest inventory decides the owner and title, never the caller's app label, so the owner check
+            # and enrollment classification see the real window. An unknown or ownerless pair is not captured.
             with self._disarming():
                 rows = self.list_windows()
-            known = next((w for w in rows if w.get("pid") == target_pid and w.get("window_id") == target_window_id), {})
-            return [{"app_name": app or known.get("app_name") or "", "exact": True, "pid": target_pid,
-                     "window_id": target_window_id, "off_screen": False, "title": known.get("title") or "", "z_index": 0}]
+            known = next((w for w in rows if str(w.get("pid")) == str(target_pid)
+                          and str(w.get("window_id")) == str(target_window_id)), None)
+            if known is None or not str(known.get("app_name") or "").strip():
+                return self._failed_capture(mode, _NOT_IN_INVENTORY)
+            return [{"app_name": known["app_name"], "pid": target_pid, "window_id": target_window_id,
+                     "off_screen": False, "title": known.get("title") or "", "z_index": 0}]
         with self._disarming():
             windows = self.list_windows()
         if not windows:
@@ -292,39 +296,29 @@ class _CaptureMixin:
         """Pixels only, ``elements`` always empty: ``(png_b64, mime, [], window_title)``. Drivers advertising the
         cheaper standalone ``screenshot`` tool use it; current drivers folded PNG capture into ``get_window_state``
         (tree DISCARDED here). Before discovery ran we still try ``screenshot`` first and fall back, so the path
-        self-heals on any driver version."""
-        png_b64, image_mime_type, window_title = None, None, ""
+        self-heals on any driver version. Every result consulted is kept in ``_frame_outs`` so ``capture`` can
+        classify the whole frame and require real labels before releasing pixels."""
+        png_b64, image_mime_type, window_title, outs = None, None, "", []
         if self._session._has_tool("screenshot") or not self._session.capabilities_discovered:
-            out = self._call_capture_tool("screenshot", {
-                "window_id": self._active_window_id, "format": "jpeg", "quality": 85, "session": self._session_id})
-            if _enrollment_result(out):
-                return None, None, [], _ENROLLMENT_HIDDEN
-            png_b64, image_mime_type = _image_from_tool_result(out)
-            if png_b64 and not _has_labels(out):
-                # A screenshot without labels carries no enrollment evidence: read the window's labels first,
-                # and release no pixels when the window exposes none.
-                gws_out = self._call_capture_tool("get_window_state", self._gws_args())
-                if _enrollment_result(gws_out):
-                    return None, None, [], _ENROLLMENT_HIDDEN
-                if not _has_labels(gws_out):
-                    return None, None, [], _NO_LABELS_HIDDEN
-                window_title = _tree_and_title(gws_out)[1]
+            outs.append(self._call_capture_tool("screenshot", {
+                "window_id": self._active_window_id, "format": "jpeg", "quality": 85, "session": self._session_id}))
+            png_b64, image_mime_type = _image_from_tool_result(outs[-1])
+        if not png_b64 or not _labels(outs[-1]):
+            # "Unknown tool: screenshot", an empty image part, or a screenshot without labels -> get_window_state
+            # for the image and the window's labels. `elements` stays empty by contract.
+            outs.append(gws_out := self._call_capture_tool("get_window_state", self._gws_args()))
+            window_title = _tree_and_title(gws_out)[1]
+            if not png_b64:
+                png_b64, image_mime_type = _image_from_tool_result(gws_out)
         if not png_b64:
-            # "Unknown tool: screenshot" or an empty image part -> get_window_state. The title is cheap
-            # and useful; `elements` stays empty by contract.
-            gws_out = self._call_capture_tool("get_window_state", self._gws_args())
-            if _enrollment_result(gws_out):
-                return None, None, [], _ENROLLMENT_HIDDEN
-            (png_b64, image_mime_type), (_, window_title) = _image_from_tool_result(gws_out), _tree_and_title(gws_out)
-        if not png_b64:
-            cli_out = self._cli_refetch(
+            outs.append(cli_out := self._cli_refetch(
                 "get_window_state", self._gws_args(), 30.0, "vision screenshot",
                 "cua-driver vision capture returned no image over MCP (window_id=%s); re-fetching via CLI transport",
-                self._active_window_id) or {}
-            if _enrollment_result(cli_out):
-                return None, None, [], _ENROLLMENT_HIDDEN
+                self._active_window_id) or {})
+            window_title = window_title or _tree_and_title(cli_out)[1]
             if cli_out.get("images"):
                 png_b64, image_mime_type = cli_out["images"][0], "image/png"
+        self._frame_outs = outs
         return png_b64, image_mime_type, [], window_title
 
     def _capture_window_state(self) -> tuple[Optional[str], Optional[str], list[UIElement], str]:
@@ -335,9 +329,7 @@ class _CaptureMixin:
             "get_window_state", self._gws_args(), 30.0, "get_window_state", _gws_is_empty,
             "cua-driver get_window_state returned an empty result over MCP (pid=%s window_id=%s); re-fetching via CLI "
             "transport", self._active_pid, self._active_window_id)
-        if _enrollment_result(gws_out):
-            self._snapshot_tokens = {}
-            return None, None, [], _ENROLLMENT_HIDDEN
+        self._frame_outs = [gws_out]
         tree, window_title = _tree_and_title(gws_out)
         # Prefer the canonical structuredContent.elements (real frames); the markdown regex fallback yields
         # (0,0,0,0) bounds.
@@ -376,15 +368,27 @@ class _CaptureMixin:
         if app or not self._last_app:
             self._last_app = app_name or app or ""
         from agent.redact_enrollment import enrollment_frame
-        if enrollment_frame(str(target.get("title") or "")):  # discovery metadata, before any pixels
+        discovered = str(target.get("title") or "")
+        if enrollment_frame(discovered):  # discovery metadata, before any pixels
             return self._failed_capture(mode, _ENROLLMENT_HIDDEN)
+        self._frame_outs: list[dict[str, Any]] = []
         png_b64, image_mime_type, elements, window_title = (
             self._capture_vision() if mode == "vision" else self._capture_window_state())
-        window_title = window_title or str(target.get("title") or "")
+        # One frame, one decision: discovery metadata and every capture result are classified together on every
+        # transport, and pixels leave only when real accessibility labels were read for this window.
+        labels = [label for out in self._frame_outs for label in _labels(out)]
+        if enrollment_frame("\n".join([discovered, window_title, *labels, *map(_cue_text, self._frame_outs)])):
+            self._snapshot_tokens = {}
+            return self._failed_capture(mode, _ENROLLMENT_HIDDEN)
+        note = ""
+        if png_b64 and not labels:
+            png_b64, image_mime_type, note = None, None, _NO_LABELS_HIDDEN
+        window_title = window_title or discovered
         png_bytes_len, width, height = _png_metrics(png_b64, 0, 0) if png_b64 else (0, 0, 0)
         return CaptureResult(mode=mode, width=width, height=height, png_b64=png_b64, elements=elements, app=app_name,
                              window_title=window_title, png_bytes_len=png_bytes_len, image_mime_type=image_mime_type,
-                             ax_max_elements=0 if mode == "vision" else self._gws_args().get("max_elements", 0))
+                             ax_max_elements=0 if mode == "vision" else self._gws_args().get("max_elements", 0),
+                             note=note)
 
     def _capture_full_screen(self, mode: str) -> CaptureResult:
         """Composited PrtScn-style grab via `get_desktop_state` (the shell window would only show wallpaper + icons).
@@ -413,7 +417,8 @@ class _CaptureMixin:
                     logger.debug("cua-driver restore capture_scope failed: %s", e)
         # The composite shows every visible window, so classify their discovered titles as well.
         titles = "\n".join(str(w.get("title") or "") for w in self.list_windows())
-        if _enrollment_result(out) or _enrollment_titles(titles):
+        from agent.redact_enrollment import enrollment_frame
+        if enrollment_frame(_cue_text(out) + "\n" + titles):
             return self._failed_capture(mode, _ENROLLMENT_HIDDEN)
         png_b64, image_mime_type = _image_from_tool_result(out)
         if not png_b64:

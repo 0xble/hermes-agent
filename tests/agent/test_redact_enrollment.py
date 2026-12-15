@@ -102,3 +102,20 @@ def test_single_case_source_expressions(flag, text):
 def test_source_literals_still_masked(flag):
     for text in ('secret="abcdefgh234567ab"', 'secret=ABCDEFGH234567AB', 'TOTP: abcdefgh234567ab'):
         assert 'efgh' not in redact.redact_sensitive_text(text, **{flag: True}).lower()
+
+@pytest.mark.parametrize('scrub', [redact.redact_sensitive_text, redact.redact_derived_text])
+@pytest.mark.parametrize('text', ['TOTP: AbCdEfGh234567Ab', '2FA AbCdEfGh234567Ab', 'authenticator AbCd EfGh 2345 67Ab',
+                                  'TOTP secret: AbCdEfGh234567Ab'])
+def test_mixed_case_contextual_seed(monkeypatch, scrub, text):
+    monkeypatch.setattr(redact, '_redact_enabled', lambda: False)
+    for result in (scrub(text), json.loads(scrub(json.dumps({'text': text})))['text']):
+        assert 'EfGh' not in result and '67Ab' not in result, result
+
+
+@pytest.mark.parametrize('flag', ['file_read', 'code_file'])
+@pytest.mark.parametrize('text', ['dict(totp_secret=authenticationtoken)', 'totp = dict(secret=authenticationtoken)',
+                                  'totp_seed = loadAuthenticatorSecretValue', 'TOTP uses authenticationTokenValue'])
+def test_contextual_source_identifiers(flag, text):
+    result = (redact.redact_sensitive_text(text, file_read=True) if flag == 'file_read'
+              else redact.redact_sensitive_text(text, code_file=True))
+    assert result == text

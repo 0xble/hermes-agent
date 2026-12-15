@@ -1289,7 +1289,7 @@ class TestCaptureEmptyResultClipFallback:
         cli_calls = []
         def cli_call(name, args, timeout):
             cli_calls.append(name)
-            return {"data": "5 elements\n- [0] AXButton 'OK'", "images": [png_b64],
+            return {"data": '5 elements\n- [0] AXButton "OK"', "images": [png_b64],
                     "structuredContent": {"element_count": 5}, "isError": False}
         sess._call_tool_via_cli.side_effect = cli_call
 
@@ -1884,9 +1884,11 @@ class TestStructuredElementsConsumption:
                 return {"data": "", "images": [], "image_mime_types": [],
                         "structuredContent": windows_payload, "isError": False}
             if name == "get_window_state":
+                # Pixels are released only with real accessibility labels for the window.
                 return {"data": "", "images": [png_b64],
                         "image_mime_types": ["image/png"],
-                        "structuredContent": None, "isError": False}
+                        "structuredContent": {"elements": [{"element_index": 1, "role": "AXButton", "label": "OK"}]},
+                        "isError": False}
             if name == "screenshot":
                 raise AssertionError("driver dropped screenshot; must not be called")
             return {"data": "", "images": [], "image_mime_types": [],

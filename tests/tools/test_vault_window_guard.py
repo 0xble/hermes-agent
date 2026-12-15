@@ -170,7 +170,7 @@ def test_vision_tree_before_discard(monkeypatch, elements):
     monkeypatch.setattr(backend, '_gws_args', lambda: {})
     monkeypatch.setattr(backend, '_call_capture_tool', lambda *_: {
         'images': ['AAAA'], 'structuredContent': {'elements': elements}})
-    assert backend._capture_vision()[0] is None
+    assert _vision(monkeypatch, backend) is None
 
 
 def test_followup_inventory_fence(desktop):
@@ -191,7 +191,7 @@ def test_image_only_screenshot_lane(monkeypatch):
     calls = {'screenshot': {'images': ['AAAA']},
              'get_window_state': {'structuredContent': {'elements': [{'label': '2FA'}, {'label': 'Scan QR code'}]}}}
     monkeypatch.setattr(backend, '_call_capture_tool', lambda name, _args: calls[name])
-    assert backend._capture_vision()[0] is None
+    assert _vision(monkeypatch, backend) is None
 
 
 def test_discovery_title_before_pixels(monkeypatch):
@@ -249,13 +249,13 @@ def _vision_backend(monkeypatch, calls):
 def test_screenshot_status_text_is_not_evidence(monkeypatch, gws):
     backend = _vision_backend(monkeypatch, {'screenshot': {'images': ['AAAA'], 'data': 'Screenshot captured'},
                                             'get_window_state': gws})
-    assert backend._capture_vision()[0] is None
+    assert _vision(monkeypatch, backend) is None
 
 
 def test_screenshot_released_with_clean_labels(monkeypatch):
     backend = _vision_backend(monkeypatch, {'screenshot': {'images': ['AAAA'], 'data': 'Screenshot captured'},
                                             'get_window_state': {'structuredContent': {'elements': [{'label': 'Save'}]}}})
-    assert backend._capture_vision()[0] == 'AAAA'
+    assert _vision(monkeypatch, backend) == 'AAAA'
 
 
 def _full_screen_backend(monkeypatch, titles):
@@ -290,3 +290,82 @@ def test_exact_target_keeps_discovered_title(monkeypatch):
     monkeypatch.setattr(backend, '_capture_vision', lambda: pytest.fail('captured pixels'))
     cap = backend.capture(mode='vision', pid=1, window_id=2)
     assert cap.png_b64 is None and 'enrollment' in cap.window_title
+
+def _vision(monkeypatch, backend):
+    """Run the real capture() decision around the backend's vision transport."""
+    backend._clear_active_target()
+    monkeypatch.setattr(backend, '_resolve_capture_windows', lambda *a: [
+        {'app_name': 'Browser', 'pid': 1, 'window_id': 2, 'title': '', 'z_index': 1, 'off_screen': False}])
+    return backend.capture(mode='vision').png_b64
+
+
+@pytest.mark.parametrize('calls', [
+    # screenshot unavailable: get_window_state image without labels, unlabeled container, two status lines
+    {'get_window_state': {'images': ['AAAA']}},
+    {'get_window_state': {'images': ['AAAA'], 'structuredContent': {'elements': [{'element_index': 1, 'role': 'AXGroup'}]}}},
+    {'get_window_state': {'images': ['AAAA'], 'data': 'Window state\nstatus ok'}},
+])
+def test_every_transport_needs_labels(monkeypatch, calls):
+    from types import SimpleNamespace
+    from tools.computer_use.cua_backend import CuaDriverBackend
+    backend = object.__new__(CuaDriverBackend)
+    monkeypatch.setattr(backend, '_session', SimpleNamespace(capabilities_discovered=True, _has_tool=lambda _: False,
+                                                             _call_tool_via_cli=lambda *a: {'images': ['AAAA']}),
+                        raising=False)
+    monkeypatch.setattr(backend, '_gws_args', lambda: {})
+    monkeypatch.setattr(backend, '_call_capture_tool', lambda name, _args: calls[name])
+    assert _vision(monkeypatch, backend) is None
+
+
+def test_cli_fallback_needs_labels(monkeypatch):
+    from types import SimpleNamespace
+    from tools.computer_use.cua_backend import CuaDriverBackend
+    backend = object.__new__(CuaDriverBackend)
+    monkeypatch.setattr(backend, '_session', SimpleNamespace(capabilities_discovered=True, _has_tool=lambda _: False,
+                                                             _call_tool_via_cli=lambda *a: {'images': ['AAAA']}),
+                        raising=False)
+    monkeypatch.setattr(backend, '_gws_args', lambda: {})
+    monkeypatch.setattr(backend, '_active_window_id', 2, raising=False)
+    monkeypatch.setattr(backend, '_call_capture_tool', lambda *_: {})
+    assert _vision(monkeypatch, backend) is None
+
+
+def test_som_lane_needs_labels(monkeypatch):
+    from tools.computer_use.cua_backend import CuaDriverBackend
+    backend = object.__new__(CuaDriverBackend)
+    monkeypatch.setattr(backend, '_gws_args', lambda: {})
+    monkeypatch.setattr(backend, '_fetch_or_refetch', lambda *a, **k: {
+        'images': ['AAAA'], 'structuredContent': {'elements': [{'element_index': 1, 'role': 'AXGroup'}]}})
+    backend._clear_active_target()
+    monkeypatch.setattr(backend, '_resolve_capture_windows', lambda *a: [
+        {'app_name': 'Browser', 'pid': 1, 'window_id': 2, 'title': '', 'z_index': 1, 'off_screen': False}])
+    assert backend.capture(mode='som').png_b64 is None
+
+
+def test_title_and_labels_classified_together(monkeypatch):
+    backend = _vision_backend(monkeypatch, {'screenshot': {'images': ['AAAA']},
+                                            'get_window_state': {'structuredContent': {'elements': [
+                                                {'label': 'Scan QR code'}]}}})
+    backend._clear_active_target()
+    monkeypatch.setattr(backend, '_resolve_capture_windows', lambda *a: [
+        {'app_name': 'Browser', 'pid': 1, 'window_id': 2, 'title': '2FA', 'z_index': 1, 'off_screen': False}])
+    assert backend.capture(mode='vision').png_b64 is None
+
+
+@pytest.mark.parametrize('rows', [
+    [],  # pair missing from the latest inventory
+    [{'app_name': '', 'pid': 1, 'window_id': 2, 'title': '', 'z_index': 1, 'off_screen': False}],
+    [{'app_name': '1Password', 'pid': 1, 'window_id': 2, 'title': '', 'z_index': 1, 'off_screen': False}],
+])
+def test_exact_target_owner_from_latest_inventory(monkeypatch, rows):
+    from tools.computer_use.cua_backend import CuaDriverBackend
+    from tools.computer_use.vault_guard import VaultWindowError
+    backend = object.__new__(CuaDriverBackend)
+    backend._clear_active_target()
+    monkeypatch.setattr(backend, 'list_windows', lambda: rows)
+    monkeypatch.setattr(backend, '_capture_vision', lambda: pytest.fail('captured pixels'))
+    try:
+        cap = backend.capture(mode='vision', app='Editor', pid=1, window_id=2)
+    except VaultWindowError:
+        return
+    assert cap.png_b64 is None

@@ -17,6 +17,9 @@ def _cased(chars: str) -> str:
 _UPPER = _cased("[A-Z2-7]")
 _SEED = r"(?-i:" + _UPPER + "|" + _cased("[a-z2-7]") + r")=*"
 _MIXED = r"[a-z2-7]{16,}=*"
+# Contextual and labelled values may be any case. Single-case alternatives come first so a grouped seed does not
+# absorb an adjoining prose word; _literal then decides whether an unquoted match is a value or an identifier.
+_ANY = _SEED + r"|" + _cased("[a-z2-7]") + r"=*"
 # A seed ends at a non-identifier character. A directly following call, index or attribute access marks
 # a source expression instead.
 _END = r"(?![a-z0-9_(\[]|\.[a-z_])"
@@ -37,13 +40,30 @@ _PARAM_BARE_SOURCE = re.compile(_NAME + r"(?!\\*[\"'])((?-i:" + _UPPER + r")=*)"
 # Opaque values only in URL query parameters, never source expressions such as secret=secret.
 _QUERY = re.compile(r"(?<=[?&])secret=([^&\s\"'`<>,;#\\]+)", _FLAGS)
 _CONTEXT = re.compile(r"setup[\s_-]*key|authenticator|totp|2fa", re.I)
-_BASE32 = re.compile(r"(?:" + _AFTER_ESCAPE + r"|" + _IN_ESCAPE + r"(?<![a-z2-7]))(" + _SEED + r")" + _END, _FLAGS)
+_BASE32 = re.compile(r"(?:" + _AFTER_ESCAPE + r"|" + _IN_ESCAPE + r"(?<![a-z2-7]))(" + _ANY + r")" + _END, _FLAGS)
 # Directly labelled keys accept mixed case.
 _LABELLED = re.compile(r"(?:setup|secret|totp|authenticator)[\s_-]*(?:key|secret|seed)" + _SEP + r"\\*[\"']?("
-                       + _MIXED + r")" + _END, _FLAGS)
+                       + _ANY + r")" + _END, _FLAGS)
 _STRONG_CUE = re.compile(r"setup[\s_-]*key|authenticator", re.I)
 _FACTOR = re.compile(r"2fa|totp|two[\s_-]*factor", re.I)
 _ENROLL = re.compile(r"qr|scan|enroll|seed|setup|secret", re.I)
+
+
+def _literal(text: str, start: int, end: int, source: bool) -> bool:
+    """A quoted value is a literal. Unquoted, a mixed-case value needs a Base32 digit, since camelCase identifiers
+    rarely carry 2-7, and in source text a lowercase value without one is an identifier, as for ``secret=``."""
+    if start and text[start - 1] in "\"'":
+        return True
+    value = text[start:end]
+    digit = re.search(r"[2-7]", value) is not None
+    if value != value.upper() and value != value.lower():
+        return digit
+    return digit or not (source and value == value.lower())
+
+
+def _value_spans(pattern: re.Pattern, text: str, source: bool, near_context: bool = False) -> list[tuple[int, int]]:
+    return [m.span(1) for m in pattern.finditer(text) if _literal(text, *m.span(1), source)
+            and (not near_context or _CONTEXT.search(text, max(0, m.start() - 160), m.end() + 160))]
 
 
 def enrollment_frame(labels: str) -> bool:
@@ -51,16 +71,17 @@ def enrollment_frame(labels: str) -> bool:
     return bool(_STRONG_CUE.search(labels) or _URI.search(labels) or _QUERY.search(labels)
                 or _PARAM_QUOTED.search(labels) or _PARAM_BARE.search(labels)
                 or (_FACTOR.search(labels) and _ENROLL.search(labels))
-                or (_CONTEXT.search(labels) and _BASE32.search(labels)))
+                or bool(_value_spans(_LABELLED, labels, False))
+                or (_CONTEXT.search(labels) is not None and bool(_value_spans(_BASE32, labels, False))))
 
 
 def _spans(text: str, source: bool) -> list[tuple[int, int]]:
     spans = [m.span() for m in _URI.finditer(text)]
-    for pattern in (_PARAM_QUOTED, _PARAM_BARE_SOURCE if source else _PARAM_BARE, _QUERY, _LABELLED):
+    for pattern in (_PARAM_QUOTED, _PARAM_BARE_SOURCE if source else _PARAM_BARE, _QUERY):
         spans += [m.span(1) for m in pattern.finditer(text)]
+    spans += _value_spans(_LABELLED, text, source)
     if _CONTEXT.search(text):
-        spans += [m.span(1) for m in _BASE32.finditer(text)
-                  if _CONTEXT.search(text, max(0, m.start() - 160), m.end() + 160)]
+        spans += _value_spans(_BASE32, text, source, near_context=True)
     return sorted(spans)
 
 
