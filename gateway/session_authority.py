@@ -1465,12 +1465,30 @@ class SessionAuthority:
                             conflicted = head
                             continue
                         if head is not None:
-                            # An unpinned topic note belongs to its topic: it moves to the topic's
-                            # current conversation instead (session_relay_topic.retarget).
-                            from gateway.session_relay_topic import retarget
-                            if await retarget(self, ref, head_row):
+                            # A topic note belongs to its topic: an unpinned one moves to the topic's
+                            # current conversation, a pinned one is refused rather than strand its
+                            # successors (session_relay_topic.retarget).
+                            from gateway.session_relay_topic import NoteDeferred, Retarget, retarget
+                            try:
+                                verdict = await retarget(self, ref, head_row)
+                            except NoteDeferred:
+                                # The topic's conversation is at its queue cap: wait like a held
+                                # writer, never past it and never refusing the note.
+                                if self._drain_stopping(ref, live):
+                                    return None
+                                backoff = min(max(backoff * 2, _CLAIM_RETRY_MIN_S), _CLAIM_RETRY_MAX_S)
+                                await asyncio.sleep(backoff)
                                 conflicted = None
                                 continue
+                            if verdict is Retarget.MOVED:
+                                conflicted = None
+                                continue
+                            if verdict is Retarget.REFUSE:
+                                refusing = head, 'session_mismatch'
+                                refused = await self._refuse_head(ref, *refusing)
+                                refusing = None
+                                if refused:
+                                    continue
                         if head is not None and exc.reason == 'admission_conflict':
                             refusing = head, exc.reason
                             refused = await self._refuse_head(ref, *refusing)

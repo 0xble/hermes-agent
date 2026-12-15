@@ -145,14 +145,23 @@ def _other_identity(request_id):
     return json.dumps(['relay-topic', identity[2], identity[3]], separators=(',', ':'))
 
 
+def _retire_identity(conn, admission_id):
+    """Free a copy's (principal, target, request) identity once it can no longer run, so the live copy
+    of the same wake may later move onto its conversation. The suffix keeps the original readable."""
+    conn.execute("UPDATE session_admissions SET request_id=request_id || '~' || admission_id "
+                 "WHERE admission_id=?", (admission_id,))
+
+
 def _move_write(authority, row, old_owner, new_owner, new_session_id):
     """Move the queued note *row* from *old_owner*'s FIFO to *new_owner*'s in one transaction: the
-    same admission (id, request, seq, correlation), its target, lineage, owner and digest re-keyed.
-    'moved', 'gone' (claimed or settled meanwhile), or 'duplicate' (the same wake already
-    committed on the new conversation, so this copy retires and that one runs)."""
+    same admission (id, seq, correlation), its target, lineage, owner and digest re-keyed.
+    'moved', 'gone' (claimed or settled meanwhile), 'duplicate' (the same wake is live on the new
+    conversation, so this copy retires and that one runs) or 'full' (the new conversation's FIFO is
+    at its cap: nothing changed, retry once it drains). A copy of the wake cancelled there unrun
+    never counts: its identity is freed and this one moves."""
     from copy import deepcopy
     from hermes_state_keys import admission_fingerprint
-    from hermes_state_runtime import _epoch
+    from hermes_state_runtime import ADMISSION_QUEUE_MAX, _epoch
 
     def write(conn):
         _epoch(conn, authority.epoch)
@@ -163,11 +172,22 @@ def _move_write(authority, row, old_owner, new_owner, new_session_id):
         if current is None or current[0] != 'queued' or current[1] != old_owner:
             return 'gone'
         for identity in (row['request_id'], _other_identity(row['request_id'])):
-            if conn.execute('SELECT 1 FROM session_admissions WHERE principal_id=? AND target_session_id=? '
-                            'AND request_id=?', (row['principal_id'], new_owner, identity)).fetchone():
-                conn.execute("UPDATE session_admissions SET status='terminal',outcome='cancelled' "
-                             "WHERE admission_id=? AND status='queued'", (row['admission_id'],))
-                return 'duplicate'
+            twin = conn.execute('SELECT admission_id, status, outcome FROM session_admissions WHERE principal_id=? '
+                                'AND target_session_id=? AND request_id=?',
+                                (row['principal_id'], new_owner, identity)).fetchone()
+            if twin is None:
+                continue
+            if (twin[1], twin[2]) == ('terminal', 'cancelled'):
+                _retire_identity(conn, twin[0])
+                continue
+            conn.execute("UPDATE session_admissions SET status='terminal',outcome='cancelled' "
+                         "WHERE admission_id=? AND status='queued'", (row['admission_id'],))
+            _retire_identity(conn, row['admission_id'])
+            return 'duplicate'
+        queued = conn.execute("SELECT COUNT(*) FROM session_admissions WHERE target_session_id=? AND status='queued'",
+                              (new_owner,)).fetchone()[0]
+        if queued >= ADMISSION_QUEUE_MAX:
+            return 'full'
         payload = deepcopy(row['payload'])
         payload['native_text_v1']['automation']['owner'] = new_owner
         digest = admission_fingerprint(canonical_target=new_owner, payload={'input': payload, 'intent': row['intent']})
@@ -180,13 +200,30 @@ def _move_write(authority, row, old_owner, new_owner, new_session_id):
     return authority.db._execute_write(write, session_ids=(old_owner, new_owner))
 
 
+def topic_note(row):
+    """Whether *row* is a session-relay note into a Telegram DM topic: its principal is the topic's
+    route and its identity a wake's, pinned or not."""
+    envelope = (row.get('payload') or {}).get('native_text_v1') or {}
+    return row['principal_id'] == 'automation:' + str(envelope.get('route')) and str(row['request_id']).startswith('[')
+
+
 def follows(row):
     """Whether the queued *row* is an unpinned topic note: it belongs to its topic, not to the
     conversation the topic routed to when it was accepted."""
-    envelope = (row.get('payload') or {}).get('native_text_v1') or {}
-    automation = envelope.get('automation') or {}
-    return (automation.get('follows_topic') is True and row['principal_id'] == 'automation:' + str(envelope.get('route'))
-            and str(row['request_id']).startswith('['))
+    automation = ((row.get('payload') or {}).get('native_text_v1') or {}).get('automation') or {}
+    return automation.get('follows_topic') is True and topic_note(row)
+
+
+class NoteDeferred(Exception):
+    """The topic's current conversation cannot take the note yet (its FIFO is at the cap): nothing
+    changed, and the drain retries with its storage backoff."""
+
+
+class Retarget(Enum):
+    MOVED = 'moved'  # moved, gone, retired as a duplicate, or the route changed again: re-read
+    STAY = 'stay'    # the topic names this FIFO: the head's refusal is about something else
+    REFUSE = 'refuse'  # a pinned note whose topic left its conversation: refuse it, never move it
+    NONE = 'none'    # not a topic note
 
 
 def claim_while_routed(authority, ref, row, claim):
@@ -206,37 +243,45 @@ def claim_while_routed(authority, ref, row, claim):
 
 async def retarget(authority, ref, row):
     """The single owner of a topic note's destination: its own drain, when the topic no longer
-    routes to the FIFO holding it (a /new, a failed switch's restore, a handoff's release, an ended
-    row's recovery). Under the topic lock and the route's flight, the SAME row moves to the topic's
-    current conversation (opened if the topic has none), which then drains it. Nothing is admitted
-    twice or cancelled unrun, and a held writer raises for the drain's storage retry to repeat.
-    True when the drain should re-read its FIFO (moved, gone, a duplicate retired, or the topic
-    names this FIFO again); False leaves the drain's refusal (not a topic note)."""
-    from functools import partial
+    routes to the FIFO holding it (a /new, a failed switch's restore, a handoff's release, a
+    suspension, an ended row's recovery). Under the topic lock and the route's flight, the SAME row
+    moves to the topic's current conversation (opened if the topic has none or it is suspended),
+    which then drains it. Nothing is admitted twice or cancelled unrun. A held writer raises for the
+    drain's storage retry to repeat, and a full destination FIFO raises :class:`NoteDeferred`.
+    A pinned note never moves: once its topic left the pinned conversation it is refused, so it
+    never strands the notes behind it."""
     from gateway.session import SessionSource
     from gateway.session_authority import LiveSession
     from gateway.session_contract import SessionRef
     from gateway.session_runtime_workers import tracked_write
     from gateway.session_store_async import run_store_call
 
-    if not follows(row):
-        return False
+    if not topic_note(row):
+        return Retarget.NONE
     envelope = row['payload']['native_text_v1']
     key, runner = envelope['route'], authority.runner
     source = SessionSource.from_dict(envelope['source'])
     if _topic(source) is None or runner._session_key_for_source(source) != key:
-        return False
+        return Retarget.NONE
     store = runner.session_store
     async with _topic_lock(authority, key):
         entry = await run_store_call(store.settled_live_route, key)
-        if entry is None:
-            entry, created = await runner.async_session_store.open_route(source, touch_activity=False)
-            if created:
+        if not follows(row):
+            here = (entry is not None and not entry.suspended
+                    and await run_store_call(authority.logical_owner, entry.session_id) == ref.session_id)
+            return Retarget.STAY if here else Retarget.REFUSE
+        reopened = entry is None or entry.suspended
+        if reopened:
+            previous = entry.session_id if entry is not None else None
+            entry, _created = await runner.async_session_store.open_route(source, touch_activity=False)
+            if entry.session_id != previous:
                 await clear_boundary(runner, entry)
                 await bind_kept(runner, source, entry)
         owner = await run_store_call(authority.logical_owner, entry.session_id)
         if owner == ref.session_id:
-            return True
+            # The topic names this FIFO: re-read it once this call reopened the route, else the
+            # head's refusal is about something other than the route.
+            return Retarget.MOVED if reopened else Retarget.STAY
         if owner not in authority.sessions:
             authority.sessions[owner] = LiveSession(runner._restored_source(entry), key)
 
@@ -246,12 +291,14 @@ async def retarget(authority, ref, row):
                     return 'rebound'
                 return _move_write(authority, row, ref.session_id, owner, entry.session_id)
         outcome = await tracked_write(authority, move)
+    if outcome == 'full':
+        raise NoteDeferred(owner)
     if outcome == 'moved':
         logger.info('Topic note %s moved with route %s to %s', row['admission_id'], key, entry.session_id)
         authority._schedule(SessionRef(authority.profile_id, owner))
     elif outcome == 'duplicate':
         authority._settle_cancelled(ref, row['admission_id'])
-    return True
+    return Retarget.MOVED
 
 
 async def clear_boundary(runner, entry):
@@ -264,10 +311,19 @@ async def clear_boundary(runner, entry):
 
 async def bind_kept(runner, source, entry):
     """Once a note keeps the route this relay opened, the topic's binding names it, so a later turn
-    never heals back to an ended predecessor. A route given back is never bound."""
+    never heals back to an ended predecessor. Written in the route's flight while the route still
+    names *entry*: a /new or switch that moved the topic since owns the binding, and a route given
+    back is never bound."""
     from gateway.session_store_async import run_store_call
-    if runner._is_telegram_topic_lane(source):
-        await run_store_call(runner._record_telegram_topic_binding, source, entry)
+    if not runner._is_telegram_topic_lane(source):
+        return
+    store = runner.session_store
+
+    def bind():
+        with store.exclusive_route(entry.session_key):
+            if store.peek_session_id(entry.session_key) == entry.session_id:
+                runner._record_telegram_topic_binding(source, entry)
+    await run_store_call(bind)
 
 
 def live_session(session_id):
