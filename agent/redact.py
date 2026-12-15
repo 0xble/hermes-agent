@@ -1569,7 +1569,7 @@ def redact_sensitive_text(text: str, *, force: bool = False, code_file: bool = F
     # Vault secrets are a hard model-egress boundary: scrubbed regardless of the redact_secrets preference.
     text = redact_secret_source_values(
         redact_registered_vault_values(text, tab=vault_tab, origin=vault_origin))
-    text = redact_enrollment(text)
+    text = redact_enrollment(text, source=(code_file or file_read) and not secret_file)
     if not (force or _redact_enabled()):
         return text
     return redact_credential_shapes(text, force=force, code_file=code_file, file_read=file_read,

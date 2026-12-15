@@ -80,3 +80,25 @@ def test_long_source_identifier(flag):
     result = (redact.redact_sensitive_text(text, file_read=True) if flag == 'file_read'
               else redact.redact_sensitive_text(text, code_file=True))
     assert result == text
+
+
+@pytest.mark.parametrize('scrub', [redact.redact_sensitive_text, redact.redact_derived_text])
+@pytest.mark.parametrize('text', ['Setup key: ABCD EFGH 2345 67AB here', 'TOTP abcd efgh 2345 67ab then',
+                                  'Setup key: AbCdEfGh234567Ab', 'secret="AbCdEfGh234567Ab"'])
+def test_seed_beside_prose(monkeypatch, scrub, text):
+    monkeypatch.setattr(redact, '_redact_enabled', lambda: False)
+    for result in (scrub(text), json.loads(scrub(json.dumps({'text': text})))['text']):
+        assert not any(part in result for part in ('EFGH', 'efgh', 'EfGh')), result
+
+
+@pytest.mark.parametrize('flag', ['file_read', 'code_file'])
+@pytest.mark.parametrize('text', ['dict(secret=getauthenticationtoken())', 'x = dict(secret=tokenstoreinstance.value)',
+                                  'call(secret=lookupsecretsbyname[key])'])
+def test_single_case_source_expressions(flag, text):
+    assert redact.redact_sensitive_text(text, **{flag: True}) == text
+
+
+@pytest.mark.parametrize('flag', ['file_read', 'code_file'])
+def test_source_literals_still_masked(flag):
+    for text in ('secret="abcdefgh234567ab"', 'secret=ABCDEFGH234567AB', 'TOTP: abcdefgh234567ab'):
+        assert 'efgh' not in redact.redact_sensitive_text(text, **{flag: True}).lower()

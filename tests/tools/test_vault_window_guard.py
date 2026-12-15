@@ -228,3 +228,65 @@ def test_followup_vault_refusal_reported():
     result = json.loads(tool._maybe_follow_capture(cast(Any, Backend()), ActionResult(ok=True, action='click'), True))
     assert result['ok'] is True and result['capture_after']['code'] == 'vault_window'
     assert 'onepass' in result['capture_after']['error']
+
+
+def _vision_backend(monkeypatch, calls):
+    from types import SimpleNamespace
+    from tools.computer_use.cua_backend import CuaDriverBackend
+    backend = object.__new__(CuaDriverBackend)
+    monkeypatch.setattr(backend, '_session', SimpleNamespace(capabilities_discovered=True, _has_tool=lambda _: True), raising=False)
+    monkeypatch.setattr(backend, '_gws_args', lambda: {})
+    monkeypatch.setattr(backend, '_active_window_id', 2, raising=False)
+    monkeypatch.setattr(backend, '_session_id', 's', raising=False)
+    monkeypatch.setattr(backend, '_call_capture_tool', lambda name, _args: calls[name])
+    return backend
+
+
+@pytest.mark.parametrize('gws', [
+    {'structuredContent': {'elements': [{'label': '2FA'}, {'label': 'Scan QR code'}]}},
+    {}, {'images': ['AAAA']}, {'data': 'ok'},
+])
+def test_screenshot_status_text_is_not_evidence(monkeypatch, gws):
+    backend = _vision_backend(monkeypatch, {'screenshot': {'images': ['AAAA'], 'data': 'Screenshot captured'},
+                                            'get_window_state': gws})
+    assert backend._capture_vision()[0] is None
+
+
+def test_screenshot_released_with_clean_labels(monkeypatch):
+    backend = _vision_backend(monkeypatch, {'screenshot': {'images': ['AAAA'], 'data': 'Screenshot captured'},
+                                            'get_window_state': {'structuredContent': {'elements': [{'label': 'Save'}]}}})
+    assert backend._capture_vision()[0] == 'AAAA'
+
+
+def _full_screen_backend(monkeypatch, titles):
+    from types import SimpleNamespace
+    from tools.computer_use.cua_backend import CuaDriverBackend
+    backend = object.__new__(CuaDriverBackend)
+    backend._clear_active_target()
+    monkeypatch.setattr(backend, '_session', SimpleNamespace(call_tool=lambda *a, **k: {}), raising=False)
+    monkeypatch.setattr(backend, '_session_id', 's', raising=False)
+    monkeypatch.setattr(backend, '_call_capture_tool', lambda *_: {'images': ['AAAA']})
+    monkeypatch.setattr(backend, 'list_windows', lambda: [
+        {'app_name': 'Browser', 'pid': 1, 'window_id': 2, 'title': t, 'z_index': 1, 'off_screen': False} for t in titles])
+    return backend
+
+
+def test_full_screen_classifies_window_titles(monkeypatch):
+    cap = _full_screen_backend(monkeypatch, ['Docs', '2FA setup \u2014 Scan QR code']).capture(mode='vision', app='screen')
+    assert cap.png_b64 is None and 'enrollment' in cap.window_title
+
+
+def test_full_screen_released_with_clean_titles(monkeypatch):
+    assert _full_screen_backend(monkeypatch, ['Docs']).capture(mode='vision', app='screen').png_b64 == 'AAAA'
+
+
+def test_exact_target_keeps_discovered_title(monkeypatch):
+    from tools.computer_use.cua_backend import CuaDriverBackend
+    backend = object.__new__(CuaDriverBackend)
+    backend._clear_active_target()
+    monkeypatch.setattr(backend, 'list_windows', lambda: [
+        {'app_name': 'Browser', 'pid': 1, 'window_id': 2, 'title': '2FA setup \u2014 Scan QR code', 'z_index': 1,
+         'off_screen': False}])
+    monkeypatch.setattr(backend, '_capture_vision', lambda: pytest.fail('captured pixels'))
+    cap = backend.capture(mode='vision', pid=1, window_id=2)
+    assert cap.png_b64 is None and 'enrollment' in cap.window_title

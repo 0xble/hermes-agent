@@ -117,8 +117,14 @@ def _is_desktop_window(w: dict[str, Any], names: tuple[str, ...] = _DESKTOP_WIND
     return any(name in f"{w.get('app_name', '')} {w.get('title', '')}".lower() for name in names)
 
 
-def _has_metadata(out: dict[str, Any]) -> bool:
-    return bool((out.get("structuredContent") or {}).get("elements") or str(out.get("data") or "").strip())
+def _has_labels(out: dict[str, Any]) -> bool:
+    """Usable window evidence: accessibility elements or a parseable tree, never a bare status string."""
+    return bool((out.get("structuredContent") or {}).get("elements") or _tree_and_title(out)[0].strip())
+
+
+_ENROLLMENT_HIDDEN = "Authenticator enrollment hidden"
+_NO_LABELS_HIDDEN = ("<screenshot withheld: the window exposed no accessibility labels, so it could not be checked "
+                     "for authenticator enrollment; try capture(mode='som')>")
 
 
 def _enrollment_result(out: dict[str, Any]) -> bool:
@@ -126,6 +132,11 @@ def _enrollment_result(out: dict[str, Any]) -> bool:
     from agent.redact_enrollment import enrollment_frame
     sc = out.get("structuredContent") or {}
     return enrollment_frame(str(sc.get("elements") or "") + "\n" + str(out.get("data") or ""))
+
+
+def _enrollment_titles(titles: str) -> bool:
+    from agent.redact_enrollment import enrollment_frame
+    return enrollment_frame(titles)
 
 
 class _CaptureMixin:
@@ -235,8 +246,13 @@ class _CaptureMixin:
                 return self._failed_capture(mode, "<capture targeting requires both pid and window_id>")
             if (target_pid := _positive_int(pid)) is None or (target_window_id := _positive_int(window_id)) is None:
                 return self._failed_capture(mode, "<capture targeting requires positive integer pid and window_id>")
-            return [{"app_name": app or "", "exact": True, "pid": target_pid, "window_id": target_window_id, "off_screen": False,
-                     "title": "", "z_index": 0}]
+            # Keep the discovered title so enrollment classification sees it before any pixels. The vault guard
+            # already required this inventory, so a discovery failure refuses instead of capturing blind.
+            with self._disarming():
+                rows = self.list_windows()
+            known = next((w for w in rows if w.get("pid") == target_pid and w.get("window_id") == target_window_id), {})
+            return [{"app_name": app or known.get("app_name") or "", "exact": True, "pid": target_pid,
+                     "window_id": target_window_id, "off_screen": False, "title": known.get("title") or "", "z_index": 0}]
         with self._disarming():
             windows = self.list_windows()
         if not windows:
@@ -282,20 +298,23 @@ class _CaptureMixin:
             out = self._call_capture_tool("screenshot", {
                 "window_id": self._active_window_id, "format": "jpeg", "quality": 85, "session": self._session_id})
             if _enrollment_result(out):
-                return None, None, [], "Authenticator enrollment hidden"
+                return None, None, [], _ENROLLMENT_HIDDEN
             png_b64, image_mime_type = _image_from_tool_result(out)
-            if png_b64 and not _has_metadata(out):
-                # An image-only screenshot carries no enrollment evidence: read the window's labels first.
+            if png_b64 and not _has_labels(out):
+                # A screenshot without labels carries no enrollment evidence: read the window's labels first,
+                # and release no pixels when the window exposes none.
                 gws_out = self._call_capture_tool("get_window_state", self._gws_args())
                 if _enrollment_result(gws_out):
-                    return None, None, [], "Authenticator enrollment hidden"
+                    return None, None, [], _ENROLLMENT_HIDDEN
+                if not _has_labels(gws_out):
+                    return None, None, [], _NO_LABELS_HIDDEN
                 window_title = _tree_and_title(gws_out)[1]
         if not png_b64:
             # "Unknown tool: screenshot" or an empty image part -> get_window_state. The title is cheap
             # and useful; `elements` stays empty by contract.
             gws_out = self._call_capture_tool("get_window_state", self._gws_args())
             if _enrollment_result(gws_out):
-                return None, None, [], "Authenticator enrollment hidden"
+                return None, None, [], _ENROLLMENT_HIDDEN
             (png_b64, image_mime_type), (_, window_title) = _image_from_tool_result(gws_out), _tree_and_title(gws_out)
         if not png_b64:
             cli_out = self._cli_refetch(
@@ -303,7 +322,7 @@ class _CaptureMixin:
                 "cua-driver vision capture returned no image over MCP (window_id=%s); re-fetching via CLI transport",
                 self._active_window_id) or {}
             if _enrollment_result(cli_out):
-                return None, None, [], "Authenticator enrollment hidden"
+                return None, None, [], _ENROLLMENT_HIDDEN
             if cli_out.get("images"):
                 png_b64, image_mime_type = cli_out["images"][0], "image/png"
         return png_b64, image_mime_type, [], window_title
@@ -318,7 +337,7 @@ class _CaptureMixin:
             "transport", self._active_pid, self._active_window_id)
         if _enrollment_result(gws_out):
             self._snapshot_tokens = {}
-            return None, None, [], "Authenticator enrollment hidden"
+            return None, None, [], _ENROLLMENT_HIDDEN
         tree, window_title = _tree_and_title(gws_out)
         # Prefer the canonical structuredContent.elements (real frames); the markdown regex fallback yields
         # (0,0,0,0) bounds.
@@ -341,8 +360,8 @@ class _CaptureMixin:
         # Schema-filler ids (models zero-fill optional properties) must not read as a targeting request.
         pid, window_id = [None if _is_placeholder_id(v) else v for v in (pid, window_id)]
         exact_target = pid is not None or window_id is not None
-        # Full-screen lane bypasses enumeration entirely (also keeps screenshots working when Windows UIA
-        # enumeration hangs). app='desktop' deliberately does NOT take it: desktop icons stay clickable.
+        # Full-screen lane skips target selection and grabs the composite. app='desktop' deliberately does NOT
+        # take it: desktop icons stay clickable.
         if not exact_target and app and app.strip().lower() in _FULL_SCREEN_SENTINELS:
             return self._capture_full_screen(mode)
         windows = self._resolve_capture_windows(mode, app, pid, window_id)
@@ -358,7 +377,7 @@ class _CaptureMixin:
             self._last_app = app_name or app or ""
         from agent.redact_enrollment import enrollment_frame
         if enrollment_frame(str(target.get("title") or "")):  # discovery metadata, before any pixels
-            return self._failed_capture(mode, "Authenticator enrollment hidden")
+            return self._failed_capture(mode, _ENROLLMENT_HIDDEN)
         png_b64, image_mime_type, elements, window_title = (
             self._capture_vision() if mode == "vision" else self._capture_window_state())
         window_title = window_title or str(target.get("title") or "")
@@ -369,11 +388,9 @@ class _CaptureMixin:
 
     def _capture_full_screen(self, mode: str) -> CaptureResult:
         """Composited PrtScn-style grab via `get_desktop_state` (the shell window would only show wallpaper + icons).
-        Never enumerates, so it also works when Windows UIA hangs. Pixels only — `elements` is empty and `note` points
+        Enumerates only to classify visible window titles before releasing pixels. Pixels only — `elements` is empty and `note` points
         the model at the interactive lanes. ``capture_scope`` is switched to desktop for the call and restored afterwards.
 
-        Bonus resilience (2ndNatureAI, #60081): this lane works even when Windows UIA enumeration
-        (`list_windows` / `list_apps`) hangs (trycua/cua#2110/#2113), because it never enumerates.
         """
         self._clear_active_target()
         previous_scope: Optional[str] = None
@@ -394,8 +411,10 @@ class _CaptureMixin:
                     _set_scope(previous_scope)
                 except Exception as e:
                     logger.debug("cua-driver restore capture_scope failed: %s", e)
-        if _enrollment_result(out):
-            return self._failed_capture(mode, "Authenticator enrollment hidden")
+        # The composite shows every visible window, so classify their discovered titles as well.
+        titles = "\n".join(str(w.get("title") or "") for w in self.list_windows())
+        if _enrollment_result(out) or _enrollment_titles(titles):
+            return self._failed_capture(mode, _ENROLLMENT_HIDDEN)
         png_b64, image_mime_type = _image_from_tool_result(out)
         if not png_b64:
             return self._failed_capture(mode, _NO_DESKTOP_IMAGE_MSG)
