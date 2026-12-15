@@ -80,3 +80,61 @@ class TestCaptureAfterExactTarget:
         assert backend.capture_calls == [{
             "mode": "som", "app": None, "pid": 7675, "window_id": 42,
         }]
+
+@pytest.fixture
+def desktop(monkeypatch):
+    from tools.bot_desktop import runtime
+    backend = NoopBackend()
+    backend.list_windows = lambda: [{"app_name": "Editor", "z_index": 1}]
+    monkeypatch.setattr(runtime, "ensure_started_for_tool", lambda: None)
+    monkeypatch.setattr(tool, "_request_approval", lambda *_: None)
+    monkeypatch.setattr(tool, "_backend_for_call", lambda *_: nullcontext(backend))
+    return backend
+
+
+@pytest.mark.parametrize("owner", ["", "1Password"])
+def test_tied_or_unknown(desktop, owner):
+    desktop.list_windows = lambda: [{"app_name": "Editor", "z_index": 1}, {"app_name": owner, "z_index": 1}]
+    for args in [{"action": "capture", "app": "screen"}, {"action": "key", "keys": "a"}]:
+        assert json.loads(tool.handle_computer_use(args))["code"] == "vault_window"
+    assert not desktop.calls
+
+
+def test_placeholder(desktop):
+    tool.handle_computer_use({"action": "capture", "app": "Editor", "pid": 0, "window_id": -1})
+    assert desktop.calls[0][0] == "capture"
+
+
+@pytest.mark.parametrize("action", ["capture", "click"])
+def test_enrollment_before_vision(desktop, monkeypatch, action):
+    from tools.computer_use.backend import CaptureResult, UIElement
+    desktop.capture = lambda **kw: CaptureResult("som", 900, 600, "AAAA", [
+        UIElement(1, "label", "Setup key"), UIElement(2, "field", "ABCDEFGH234567AB")])
+    monkeypatch.setattr(tool, "_capture_view", lambda *_: pytest.fail("cached or routed frame"))
+    result = tool.handle_computer_use({"action": action, "coordinate": [2, 2], "capture_after": True})
+    assert "ABCDEFGH" not in result and "enrollment" in result
+
+def test_takeover_during_inventory(desktop, monkeypatch):
+    from types import SimpleNamespace
+    from tools.bot_desktop import lease
+    state = SimpleNamespace(epoch=1)
+    monkeypatch.setattr(lease, "assert_agent_may_act", lambda: SimpleNamespace(epoch=1))
+    monkeypatch.setattr(lease, "get", lambda: state)
+
+    def inventory():
+        state.epoch += 1
+        return [{"app_name": "Editor"}]
+
+    desktop.list_windows = inventory
+    result = tool.handle_computer_use({"action": "click", "coordinate": [2, 2]})
+    assert json.loads(result)["code"] == "human_has_control"
+    assert not desktop.calls
+
+def test_nameless_resolved_target():
+    from tools.computer_use.cua_backend import CuaDriverBackend
+    from tools.computer_use.vault_guard import VaultWindowError
+
+    backend = object.__new__(CuaDriverBackend)
+    with pytest.raises(VaultWindowError):
+        backend._set_active_target({"pid": 1, "window_id": 2, "app_name": "", "title": "1Password"})
+    assert backend._active_pid is None

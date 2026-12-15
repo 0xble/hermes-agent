@@ -22,3 +22,25 @@ def test_unrelated_text():
     from agent.redact_enrollment import redact_enrollment
     text = "ABCDEFGH234567AB " + "-" * 200 + " TOTP ABCDEFGH234567A"
     assert redact_enrollment(text) == text
+
+@pytest.mark.parametrize('scrub', [redact.redact_sensitive_text, redact.redact_derived_text])
+def test_serialized_and_grouped(monkeypatch, scrub):
+    monkeypatch.setattr(redact, '_redact_enabled', lambda: False)
+    for seed in ['ABCDEFGH234567AB', 'ABCD EFGH 2345 67AB', 'ABCD-EFGH-2345-67AB']:
+        result = json.loads(scrub(json.dumps({'text': f'Setup key: {seed}'})))
+        assert 'ABCD' not in result['text']
+        assert 'ABCD' not in scrub('TOTP ' + seed)
+    for prefix in ['secret=', 'otpauth://totp/example?secret=']:
+        result = json.loads(scrub(json.dumps({'text': f'"{prefix}ABCDEFGH234567AB"'})))
+        assert 'ABCDEFGH' not in result['text']
+    assert 'ABCDEFGH' not in json.loads(scrub(json.dumps({'text': 'secret="ABCDEFGH234567AB"'})))['text']
+
+
+def test_registered_value_first(monkeypatch):
+    monkeypatch.setattr(redact, '_redact_enabled', lambda: False)
+    value = 'firstpart;remainingpart'
+    redact.register_vault_redaction_value(value)
+    try:
+        assert 'remainingpart' not in redact.redact_sensitive_text('secret=' + value)
+    finally:
+        redact.clear_vault_redaction_values()

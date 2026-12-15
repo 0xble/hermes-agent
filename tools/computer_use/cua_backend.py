@@ -368,7 +368,9 @@ class CuaDriverBackend(_CaptureMixin, _InputMixin, ComputerUseBackend):
 
     def _set_active_target(self, target: dict[str, Any]) -> None:
         from tools.computer_use.vault_guard import REFUSAL, VaultWindowError, vault_app
-        if vault_app(target.get("app_name")):
+        # Only exact pairs have already had their owner verified by the dispatch guard.
+        owner = str(target.get("app_name") or "").strip()
+        if vault_app(owner) or (not owner and not target.get("exact")):
             self._clear_active_target()
             raise VaultWindowError(REFUSAL)
         self._active_pid = target["pid"]

@@ -378,9 +378,11 @@ def _handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
                         "Tell the user what you need and re-capture once they hand back.")
             _fence()  # input actions never receive fence=; refuse before the device op starts
             guard_desktop(backend, args, sticky=action in _INPUT_ACTIONS)
+            _fence()
             result = _dispatch(backend, action, args, fence=_fence, session_id=session_id or None)
             _fence()
-            return result
+            from agent.redact import redact_sensitive_text
+            return redact_sensitive_text(result) if isinstance(result, str) else result
     except VaultWindowError:
         return json.dumps({"ok": False, "code": "vault_window", "error": REFUSAL})
     except _bd_lease.HumanHasControl as e:
@@ -708,6 +710,12 @@ def _capture_digest(cap: CaptureResult) -> str:
 
 def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEMENTS,
                       session_id: Optional[str] = None) -> Any:
+    from agent.redact_enrollment import redact_enrollment
+    # Withhold the entire frame before any spill, deduplication or vision call.
+    labels = "\n".join([cap.app or "", cap.window_title or "", cap.note or "",
+                        *(e.label or "" for e in cap.elements)])
+    if redact_enrollment(labels) != labels:
+        return json.dumps({"error": "Authenticator enrollment hidden. Hand setup to the user."})
     v = _capture_view(cap, max_elements)
     lines = _capture_summary_lines(v)
     summary, extra = "\n".join(lines), None  # multimodal/aux paths use this; text paths append notes and rebuild

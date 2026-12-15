@@ -224,7 +224,7 @@ class _CaptureMixin:
                 return self._failed_capture(mode, "<capture targeting requires both pid and window_id>")
             if (target_pid := _positive_int(pid)) is None or (target_window_id := _positive_int(window_id)) is None:
                 return self._failed_capture(mode, "<capture targeting requires positive integer pid and window_id>")
-            return [{"app_name": app or "", "pid": target_pid, "window_id": target_window_id, "off_screen": False,
+            return [{"app_name": app or "", "exact": True, "pid": target_pid, "window_id": target_window_id, "off_screen": False,
                      "title": "", "z_index": 0}]
         with self._disarming():
             windows = self.list_windows()
