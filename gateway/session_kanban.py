@@ -322,7 +322,7 @@ async def _run_attempt(connection, params, request_id):
         from gateway.session_local_recovery import restore_local_session_settled
         ref = await restore_local_session_settled(authority, sid)  # store lock: off the loop
     else:
-        marked = False
+        marked = None  # fresh: no reconnect preflight
         policy, private = build_kanban_policy(connection, params, _load_gateway_config())
         # The creation commit (state.db writer) and the store restore run off the loop.
         ref = await create_local_session_async(authority, connection.actor, {'request_id': request_id},
@@ -354,9 +354,10 @@ async def _run_attempt(connection, params, request_id):
                 # be between resume and submit, or the claim may already have closed.
                 return None
             else:
-                # A marker seen before restore that is gone now, or any admission without one,
-                # is a board that lost it: never re-mark, which would mint execution authority.
-                if marked or list_session_admissions(authority.db, session_id=ref.session_id, pending_only=False):
+                # On reconnect, a marker seen before restore that is gone now, or any admission
+                # without one, is a board that lost it: never re-mark, which would mint authority.
+                if marked or (marked is not None and list_session_admissions(
+                        authority.db, session_id=ref.session_id, pending_only=False)):
                     raise RuntimeStoreError('stale_kanban_claim')
                 if not _live_claim(conn, context):
                     raise RuntimeStoreError('stale_kanban_claim')
