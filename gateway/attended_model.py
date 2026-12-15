@@ -378,13 +378,13 @@ def resolve_attended_model(
     )
 
 
-def _configured_primary_entry(config: Mapping[str, Any]) -> dict[str, Any] | None:
-    """The configured primary as a hand-written ``fallback_providers`` entry, or None.
+def _configured_primary_entry(config: Mapping[str, Any]) -> tuple[dict[str, Any], str] | None:
+    """The configured primary as a hand-written ``fallback_providers`` entry plus its endpoint, or None.
 
     Only a named provider (``providers:``/``custom_providers:``) that the fallback path binds through
-    its own definition becomes ``{provider, model}``: that definition alone supplies endpoint, key,
-    headers and transport, exactly as for a hand-written entry. Every other primary adds no entry,
-    so the configured chain stays as it is rather than gaining a route the fallback path would bind
+    its own definition becomes ``{provider, model}``: that definition alone supplies endpoint, key
+    and transport, exactly as for a hand-written entry. Every other primary adds no entry, so the
+    configured chain stays as it is rather than gaining a route the fallback path would bind
     differently: a direct route whose endpoint, key or ``api_mode`` lives in the ``model:`` block, an
     alias that brings its own endpoint or key, a name a built-in branch claims (``custom:openrouter``),
     an undefined or disabled name, and an unset or ``auto`` provider.
@@ -404,10 +404,10 @@ def _configured_primary_entry(config: Mapping[str, Any]) -> dict[str, Any] | Non
     if (not model or not _binds_named_definition(provider) or (alias and (alias.base_url or alias.api_key))
             or any(model_cfg.get(key) for key in ROUTE_BINDING_KEYS)):
         return None
-    definition = _get_named_custom_provider(provider, config=dict(config), resolve_credentials=False)
-    if definition is None or not _swap_reproduces(definition, provider, model):
+    definition = _get_named_custom_provider(provider, config=dict(config))
+    if definition is None or not _swap_reproduces(definition):
         return None
-    return {"model": model, "provider": provider}
+    return {"model": model, "provider": provider}, str(definition.get("base_url") or "").rstrip("/")
 
 
 def _binds_named_definition(provider: str) -> bool:
@@ -422,45 +422,37 @@ def _binds_named_definition(provider: str) -> bool:
         *_EXPLICIT_PROVIDER_BRANCHES, *_LOCAL_SERVER_ALIASES, "moa", "main", "azure-foundry")
 
 
-def _swap_reproduces(definition: Mapping[str, Any], provider: str, model: str) -> bool:
-    """Whether the fallback swap installs everything this named definition needs. The swap keeps
-    only the cleaned URL, credential and headers, so URL query parameters are lost, and a
-    ``codex_responses`` client exposes neither a command credential nor custom headers. The mode is
-    the effective one: a definition without ``api_mode`` gets it from its OpenCode family and model,
-    or from its host, exactly as the runtime and fallback resolvers derive it."""
+def _swap_reproduces(definition: Mapping[str, Any]) -> bool:
+    """Whether the fallback swap binds this named definition exactly as the primary runtime does.
+
+    It must carry its own resolved key (inline, or ``key_env`` set in this profile's scope): the
+    runtime and fallback credential ladders diverge below that (pools, host-gated environment keys).
+    A command credential, custom headers or URL query parameters are left out, since the swap
+    installs only the cleaned URL and a static key for some transports.
+    """
     from urllib.parse import urlsplit
-    url = str(definition.get("base_url") or "")
-    if urlsplit(url).query:
+    if urlsplit(str(definition.get("base_url") or "")).query:
         return False
-    if not (definition.get("key_cmd") or definition.get("extra_headers")):
-        return True
-    return _effective_api_mode(definition, provider, model, url) != "codex_responses"
-
-
-def _effective_api_mode(definition: Mapping[str, Any], provider: str, model: str, url: str) -> str:
-    from hermes_cli.models import normalize_opencode_model_id, opencode_model_api_mode
-    from hermes_cli.runtime_provider import _detect_api_mode_for_url
-    from hermes_cli.runtime_provider_custom import _opencode_family_for_custom
-    declared = str(definition.get("api_mode") or "").strip()
-    if declared:
-        return declared
-    family = next((found for name in (provider, provider.split(":", 1)[-1])
-                   if (found := _opencode_family_for_custom(name, url)) is not None), None)
-    if family is not None:
-        return opencode_model_api_mode(family, normalize_opencode_model_id(provider, model))
-    return _detect_api_mode_for_url(url) or ""
+    if definition.get("key_cmd") or definition.get("extra_headers"):
+        return False
+    return bool(str(definition.get("api_key") or "").strip())
 
 
 def attended_fallback_chain(
     chain: list[dict[str, Any]] | None, decision: Any, config: Mapping[str, Any] | None,
+    serving: tuple[str, str] | None = None,
 ) -> list[dict[str, Any]] | None:
     """Put the attended route in front of the configured route instead of in place of it.
 
-    While attended, the agent's primary is the attended model, so its fallbacks must start with the
-    configured primary and then the configured ``fallback_providers``. Any other decision keeps the
-    configured chain unchanged.
+    While the agent serves the attended model, its fallbacks start with the configured primary and
+    then the configured ``fallback_providers``. Any other decision, or an attended decision the agent
+    does not serve (an unavailable attended provider that kept the default, a switch not yet applied),
+    keeps the configured chain unchanged, so the chain always follows the live route. ``serving`` is
+    the agent's live ``(model, base_url)``.
     """
     if decision is None or getattr(decision, "reason", "") != "attended":
+        return chain
+    if serving is not None and serving[0] != decision.model:
         return chain
     from hermes_cli.fallback_config import _entry_identity
 
@@ -468,14 +460,22 @@ def attended_fallback_chain(
         # Full identity: an entry with its own explicit endpoint is a different route.
         return _entry_identity(dict(entry))
 
-    primary = _configured_primary_entry(config or {})
-    if primary is None:
+    found = _configured_primary_entry(config or {})
+    if found is None:
         return chain
+    primary, primary_url = found
+    if serving is not None and (serving[0], str(serving[1] or "").rstrip("/")) == (primary["model"], primary_url):
+        return chain  # the agent is on the configured primary itself
     attended = route({"provider": decision.provider, "model": decision.model})
     if route(primary) == attended:
         return chain
     excluded = {attended, route(primary)}
     return [primary, *(entry for entry in (chain or []) if route(entry) not in excluded)]
+
+
+def serving_route(agent: Any) -> tuple[str, str]:
+    """The agent's live ``(model, base_url)``, which ``attended_fallback_chain`` composes against."""
+    return str(getattr(agent, "model", "") or ""), str(getattr(agent, "base_url", "") or "")
 
 
 def is_genuine_user_message(event: Any) -> bool:

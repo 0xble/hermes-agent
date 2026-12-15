@@ -40,7 +40,7 @@ def apply_wait_reset(turn, agent):
     agent.reasoning_config = effort
     agent.reasoning_override = assignment.get("reasoning_override")
     agent._pre_fallback_reasoning_override = None
-    agent._gateway_attended_decision_key = agent._gateway_attended_applied_key = None
+    agent._gateway_attended_decision_key = None
     turn._model_assignment = assignment
     agent._attended_model_reset_applied = True
 
@@ -59,44 +59,3 @@ def attended_switch_exempt(runner, source, session_key, agent) -> bool:
     if getattr(agent, "is_subagent", False) or getattr(agent, "_is_auxiliary", False):
         return True
     return session_key in (getattr(runner, "_bulk_reset_pending_sessions", set()) or set())
-
-
-def route_owner(provider, requested_provider) -> str:
-    """The named owner of a route: ``custom:<name>`` for a named provider resolved to the bare
-    ``custom`` class, else the provider itself (``effective_runtime_provider``'s rule)."""
-    from hermes_cli.fallback_config import effective_runtime_provider
-    return effective_runtime_provider(
-        None, {"provider": provider or "", "requested_provider": requested_provider or ""}).lower()
-
-
-def keep_route_owner(agent, owner):
-    """``switch_model`` collapses a named owner into ``custom``; keep it on the agent and its primary
-    snapshot so the next comparison and primary restore see which account is bound."""
-    if not owner:
-        return
-    agent.requested_provider = owner
-    snapshot = getattr(agent, "_primary_runtime", None)
-    if isinstance(snapshot, dict):
-        from agent.custom_entry_pool import SNAPSHOT_OWNER_KEY, runtime_entry_owner
-        snapshot["requested_provider"] = owner
-        snapshot[SNAPSHOT_OWNER_KEY] = runtime_entry_owner(agent.provider, owner, agent.base_url)
-
-
-def resolve_boundary_runtime(turn, decision, boundary_config, assignment):
-    """The destination route, resolved from the boundary's snapshot only. The caller scopes this
-    in ``frozen_runtime_config(boundary_config)`` so provider and credential rungs read the same
-    snapshot as the decision and the chain."""
-    runner, ctx = turn._runner, turn._ctx
-    snapshot = getattr(runner, "_snapshot_session_runtime_state", None)
-    if decision.switched_back and callable(snapshot):
-        override, last_model, _ = snapshot(ctx.session_key)
-        override = (assignment or {}).get("override", override)
-        model, runtime, _notice, _cache_model = runner._load_session_agent_runtime(
-            runner=runner, source=ctx.source, skey=ctx.session_key, user_config=boundary_config,
-            config=getattr(runner, "config", None), override=override,
-            last_model=last_model, attended_route=None,
-        )
-        return model, runtime
-    return runner._resolve_session_agent_runtime(
-        source=ctx.source, session_key=ctx.session_key, user_config=boundary_config, assignment=assignment,
-    )

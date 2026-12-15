@@ -138,12 +138,7 @@ def resolve_default_runtime_agent_kwargs() -> dict:
     # Capture primary provider/model from config before the try block so we
     # can include it in the fallback notice if the primary fails (#74349).
     from hermes_cli.model_alias_runtime import resolve_default_route
-    from hermes_cli.runtime_provider import _FROZEN_RUNTIME_CONFIG
-    # A caller resolving inside ``frozen_runtime_config`` gets that snapshot for the route and its
-    # fallback walk too, so model, chain and credential come from one config read.
-    _frozen = _FROZEN_RUNTIME_CONFIG.get()
-    _route_config = _frozen if _frozen is not None else _load_gateway_config()
-    _primary_route = resolve_default_route(_route_config)
+    _primary_route = resolve_default_route(_load_gateway_config())
     if not _primary_route.model and not _primary_route.provider:
         _legacy_route = _get_model_config()
         _primary_model = str(_legacy_route.get("default") or _legacy_route.get("model") or "").strip()
@@ -153,7 +148,7 @@ def resolve_default_runtime_agent_kwargs() -> dict:
         _primary_provider = _primary_route.provider.strip()
 
     try:
-        runtime, fallback_entry = resolve_runtime_with_fallback(_route_config)
+        runtime, fallback_entry = resolve_runtime_with_fallback(_load_gateway_config())
     except Exception as exc:
         raise RuntimeError(format_runtime_provider_error(exc)) from exc
 
