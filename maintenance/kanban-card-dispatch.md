@@ -107,8 +107,12 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
   numeric priority: P0 200, P1 150, P2 50, P3 0, P4 -50. On reserve pools (Claude) every level, P0
   included, launches only while a credential keeps the weekly reserve (smaller in the final window
   before the weekly reset) and the 5-hour share held back for chats, day and night. A reserve-pool
-  credential with no fresh weekly reading, or unreadable proxy state, counts as exhausted for cards
-  only. Every card turn sends the `background` request class. Brian set these floors on 2026-12-13
+  credential without a fresh, valid reading of both the weekly and the 5-hour window (finite
+  utilization in 0..1, each reset still ahead), or unreadable proxy state, counts as exhausted for
+  cards only; its siblings are judged on their own. Every dispatcher-admitted card turn, its retries,
+  fallbacks, auxiliaries and delegates send the `background` request class whether or not
+  `kanban.background_request_class` pacing is on (`kanban_card_scope` in
+  `agent/proxy_request_class.py`); an operator prompt on a live card session stays `interactive`. Brian set these floors on 2026-12-13
   (Kanban card `t_e309f141`); GPT has no card reserve. P4 launches only on
   usage about to expire or at night. Usage comes from the shared cooldown store (429 resets,
   overload pauses) and CLIProxyAPI's management auth-files. A card with no usable model parks

@@ -29,6 +29,7 @@ import contextlib
 import fnmatch
 import json
 import logging
+import math
 import os
 import shlex
 import subprocess
@@ -62,8 +63,8 @@ DEFAULTS: dict[str, Any] = {
     "enabled": False,
     # Weekly reserve held back from every card on reserve_pools: reserve_percent until the final window before
     # the weekly reset, then final_reserve_percent. A credential at exactly the floor still launches.
-    "reserve_percent": 30,
-    "final_reserve_percent": 5,
+    "reserve_percent": 35,
+    "final_reserve_percent": 10,
     "final_window_hours": 24,
     # The 5-hour share held back for Brian's chats, from every card, day and night.
     "five_hour_reserve_percent": 30,
@@ -216,23 +217,38 @@ def _fetch_cpa_files(cfg: Mapping[str, Any], url: str) -> Optional[list[dict[str
 
 
 def _epoch(value: Any) -> Optional[float]:
-    if value in (None, ""):
+    """A finite epoch, or None. NaN, infinities and unparseable text are not timestamps."""
+    if value in (None, "") or isinstance(value, bool):
         return None
     try:
-        return float(value)
+        out = float(value)
     except (TypeError, ValueError):
-        pass
-    try:
-        return datetime.fromisoformat(str(value)).timestamp()
-    except ValueError:
-        return None
+        try:
+            out = datetime.fromisoformat(str(value)).timestamp()
+        except (ValueError, OverflowError):
+            return None
+    return out if math.isfinite(out) else None
 
 
 def _float(value: Any) -> Optional[float]:
+    """A finite number, or None."""
+    if isinstance(value, bool):
+        return None
     try:
-        return float(value)
+        out = float(value)
     except (TypeError, ValueError):
         return None
+    return out if math.isfinite(out) else None
+
+
+def _fraction(value: Any, scale: float = 1.0) -> Optional[float]:
+    """A used share in [0, 1], or None when missing or out of range. A negative or over-full
+    reading is malformed, never extra capacity."""
+    used = _float(value)
+    if used is None:
+        return None
+    used /= scale
+    return used if 0.0 <= used <= 1.0 else None
 
 
 def _windows(signals: Mapping[str, Any], now: float) -> list[tuple[str, float, Optional[float]]]:
@@ -243,11 +259,11 @@ def _windows(signals: Mapping[str, Any], now: float) -> list[tuple[str, float, O
     out: list[tuple[str, float, Optional[float]]] = []
     for window, prefix in (("week", "anthropic-ratelimit-unified-7d-"),
                            ("5h", "anthropic-ratelimit-unified-5h-")):
-        used = _float(lower.get(prefix + "utilization"))
+        used = _fraction(lower.get(prefix + "utilization"))
         if used is not None:
             out.append((window, used, _epoch(lower.get(prefix + "reset"))))
     for prefix in ("x-codex-primary-", "x-codex-secondary-"):
-        used = _float(lower.get(prefix + "used-percent"))
+        used = _fraction(lower.get(prefix + "used-percent"), 100.0)
         minutes = _float(lower.get(prefix + "window-minutes"))
         if used is None or not minutes:
             continue
@@ -255,7 +271,7 @@ def _windows(signals: Mapping[str, Any], now: float) -> list[tuple[str, float, O
         if reset is None:
             after = _float(lower.get(prefix + "reset-after-seconds"))
             reset = now + after if after else None
-        out.append(("week" if minutes >= 24 * 60 else "5h", used / 100.0, reset))
+        out.append(("week" if minutes >= 24 * 60 else "5h", used, reset))
     return out
 
 
@@ -292,7 +308,8 @@ def _basis_points(fraction: float) -> int:
 def _reading_fresh(source: Optional[Mapping[str, Any]], cfg: Mapping[str, Any], now: float) -> bool:
     observed = _epoch((source or {}).get("observed_at"))
     max_age = float(cfg.get("max_reading_age_hours") or 0) * 3600
-    return observed is not None and (max_age <= 0 or now - observed <= max_age)
+    # A reading from the future is a clock or data fault, not freshness (5 minutes of skew allowed).
+    return observed is not None and observed <= now + 300 and (max_age <= 0 or now - observed <= max_age)
 
 
 def judge_pool(files: Sequence[Mapping[str, Any]], pool: str, model: str, level: str,
@@ -323,9 +340,12 @@ def judge_pool(files: Sequence[Mapping[str, Any]], pool: str, model: str, level:
             signals = quota.get("signals") if isinstance(quota, Mapping) else None
         windows = _windows(signals if isinstance(signals, Mapping) else {}, now)
         if reserve_pool:
-            # Floors cannot be checked without a fresh weekly reading for a window that has not reset yet.
-            week = [reset for window, _, reset in windows if window == "week"]
-            if not week or not _reading_fresh(source, cfg, now) or any(r is None or r <= now for r in week):
+            # Floors cannot be checked without a fresh, valid reading of BOTH the weekly and the
+            # 5-hour window, each with a reset still ahead. Anything less excludes only this
+            # credential; its siblings are judged on their own readings.
+            if not _reading_fresh(source, cfg, now) or not all(
+                    any(w == name and reset is not None and reset > now for w, _, reset in windows)
+                    for name in ("week", "5h")):
                 continue
         usable, expiring, blocked_until = True, False, None
         for window, used, reset in windows:

@@ -460,3 +460,37 @@ def test_origin_contract_on_wire_and_redirect(labels, expected):
         protect_request_class_redirects(client)
         client.chat.completions.create(**apply_turn_request_class(agent, {"model": MODEL, "messages": MESSAGES}))
     assert sent == [("proxy.example.test", expected), ("elsewhere.example.test", None)]
+
+
+def test_card_scope_marks_turns_delegates_and_auxiliaries_background(monkeypatch):
+    import contextvars
+    import threading
+
+    from agent.proxy_request_class import apply_aux_request_class, bind_aux_request_origin, kanban_card_scope
+
+    monkeypatch.setenv("HERMES_TURN_ORIGIN", "user")
+    chat = SimpleNamespace(api_mode="chat_completions", provider=NAMED, base_url=PROXY, _turn_provenance="user")
+    client = SimpleNamespace(base_url=PROXY)
+    with frozen_runtime_config(_config()):
+        # Outside a card: a chat turn and its auxiliaries stay interactive.
+        assert apply_turn_request_class(chat, {})["extra_headers"] == {HEADER: "interactive"}
+        with bind_aux_request_origin("user"):
+            assert apply_aux_request_class(client, {}, NAMED, "chat_completions", "web_extract")["extra_headers"] == {
+                HEADER: "interactive"}
+        with kanban_card_scope("t_card"):
+            assert apply_turn_request_class(chat, {})["extra_headers"] == {HEADER: "background"}
+            with bind_aux_request_origin("user"):
+                assert apply_aux_request_class(client, {}, NAMED, "chat_completions", "web_extract")[
+                    "extra_headers"] == {HEADER: "background"}
+            # A delegate runs in a copied context on another thread and keeps the card's class.
+            seen = []
+            context = contextvars.copy_context()
+            thread = threading.Thread(target=context.run, args=(lambda: seen.append(
+                apply_turn_request_class(chat, {})["extra_headers"][HEADER]),))
+            thread.start()
+            thread.join()
+            assert seen == ["background"]
+            # A person steering the card's session is waiting on that answer.
+            steered = SimpleNamespace(**vars(chat), _turn_user_intervened=True)
+            assert apply_turn_request_class(steered, {})["extra_headers"] == {HEADER: "interactive"}
+        assert apply_turn_request_class(chat, {})["extra_headers"] == {HEADER: "interactive"}

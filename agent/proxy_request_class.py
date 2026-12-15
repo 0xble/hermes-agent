@@ -16,6 +16,19 @@ logger = logging.getLogger(__name__)
 _BACKGROUND_ORIGINS = ("cron", "relay", "process", "goal_loop", "kanban")
 _BACKGROUND_TASKS = ("compression", "goal_judge", "review")
 _AUX_REQUEST_CLASS: ContextVar[str | Callable[[], str] | None] = ContextVar("aux_request_class", default=None)
+_KANBAN_CARD: ContextVar[str | None] = ContextVar("kanban_card", default=None)
+
+
+@contextmanager
+def kanban_card_scope(task_id: str):
+    """Mark every proxy request in this context as work for card ``task_id``: each send, retry and
+    fallback goes out ``background``, so the proxy's pre-send floor applies to it. Delegates copy the
+    context, so a card's children carry it too; chats, their delegates and cron never enter it."""
+    token = _KANBAN_CARD.set(str(task_id) or None)
+    try:
+        yield
+    finally:
+        _KANBAN_CARD.reset(token)
 
 
 def _class_for_origin(origin: str | None) -> str:
@@ -48,6 +61,10 @@ def turn_request_class(agent: Any) -> str:
     fork = getattr(agent, "_turn_origin", None)
     if fork == "side_question":
         return "interactive"
+    if _KANBAN_CARD.get():
+        # Card work, P0 included, is background however the turn was started: the proxy's floors
+        # protect Brian's chats from it.
+        return "background"
     if fork == "background_review" or getattr(agent, "is_subagent", False) or getattr(agent, "_delegate_depth", 0):
         return "background"
     # Every Kanban card, P0 included, is background: the proxy's floors protect Brian's chats.
@@ -134,7 +151,7 @@ def apply_aux_request_class(client: Any, kwargs: dict, provider: str, api_mode: 
             if task == "title_generation":
                 return _with_class(kwargs, "background")
             bound = _AUX_REQUEST_CLASS.get()
-            request_class = bound() if callable(bound) else bound
+            request_class = "background" if _KANBAN_CARD.get() else (bound() if callable(bound) else bound)
             return _with_class(kwargs, request_class or ("background" if task in _BACKGROUND_TASKS else "interactive"))
     except Exception:
         logger.debug("Skipping auxiliary request class", exc_info=True)

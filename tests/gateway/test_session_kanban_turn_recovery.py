@@ -142,7 +142,7 @@ def test_unprovable_claim_denies_retry_and_goal_continuation(tmp_path, monkeypat
         result = session_kanban.run_worker_turns(agent, frame, [])
 
     assert result["failed"] and len(agent.calls) == 1 and goal_calls == []
-    assert agent.classes == ["interactive"]
+    assert agent.classes == ["background"]  # card work stays under the proxy floor even unpaced
     assert session_kanban.worker_exit_code(path, context) == kb.KANBAN_RATE_LIMIT_EXIT_CODE
 
 
@@ -197,3 +197,25 @@ def test_a_watcher_already_past_its_wait_never_ends_an_interpreter_writing_its_r
     resume.set()
     watcher.join(5)
     assert not watcher.is_alive() and exits == [] and session_kanban.worker_result(path, context)["terminal_storage_failure"] is True
+
+
+def test_card_turns_are_background_without_the_pacing_opt_in(tmp_path, monkeypatch):
+    # The Claude card floors live at the proxy's pre-send check, which holds background traffic only.
+    # A dispatcher-admitted card turn must therefore go out background even with pacing left off.
+    _, _, frame = _claimed_frame(tmp_path, monkeypatch, background=False)
+    agent = _Agent([dict(FAILED), {"completed": True, "final_response": "done"}])
+
+    with _proxy_config():
+        session_kanban.run_worker_turns(agent, frame, [])
+
+    assert agent.classes == ["background", "background"]
+
+
+def test_operator_prompt_without_pacing_opt_in_stays_interactive(tmp_path, monkeypatch):
+    _, _, frame = _claimed_frame(tmp_path, monkeypatch, background=False, card=False)
+    agent = _Agent([{"completed": True, "final_response": "ok"}])
+
+    with _proxy_config():
+        session_kanban.run_worker_turns(agent, frame, [])
+
+    assert agent.classes == ["interactive"]

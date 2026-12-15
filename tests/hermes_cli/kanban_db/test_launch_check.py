@@ -504,3 +504,53 @@ def test_dispatch_runs_a_blocker_at_its_waiting_cards_priority(kanban_home):
         blocker = kb.create_task(conn, title="blocker", assignee="default", priority=0)
         kb.create_task(conn, title="waiting", assignee="default", priority=200, parents=[blocker])
         assert [row["id"] for row in kbd._lane_rows(conn, "ready")] == [blocker, older]
+
+
+@pytest.mark.parametrize("priority", [200, 0])
+@pytest.mark.parametrize("week,week_reset,launch", [
+    (0.65, NOW + 5 * 86400, True), (0.66, NOW + 5 * 86400, False),
+    (0.90, NOW + 12 * 3600, True), (0.91, NOW + 12 * 3600, False),
+])
+def test_shipped_defaults_are_the_studio_floors(kanban_home, cpa, priority, week, week_reset, launch):
+    """No override: the defaults themselves hold 35% weekly and 10% in the final 24 hours."""
+    assert (klc.DEFAULTS["reserve_percent"], klc.DEFAULTS["final_reserve_percent"],
+            klc.DEFAULTS["five_hour_reserve_percent"]) == (35, 10, 30)
+    cpa["files"] = [_claude("a", week=week, week_reset=week_reset)]
+    assert klc.check(_task(priority), _config(), now=NOW).launch is launch
+
+
+def _signals(cred):
+    return cred["quota"]["signals"]
+
+
+def _malformed():
+    cases = []
+    for key, value in (("Anthropic-Ratelimit-Unified-7d-Utilization", "nan"),
+                       ("Anthropic-Ratelimit-Unified-7d-Utilization", "-0.5"),
+                       ("Anthropic-Ratelimit-Unified-7d-Utilization", "1.5"),
+                       ("Anthropic-Ratelimit-Unified-5h-Utilization", "NaN"),
+                       ("Anthropic-Ratelimit-Unified-5h-Utilization", "-3"),
+                       ("Anthropic-Ratelimit-Unified-7d-Reset", "inf"),
+                       ("Anthropic-Ratelimit-Unified-5h-Reset", "garbage"),
+                       ("Anthropic-Ratelimit-Unified-5h-Reset", str(int(NOW - 60)))):
+        cred = _claude("bad", week=0.1)
+        _signals(cred)[key] = value
+        cases.append(cred)
+    for missing in ("Anthropic-Ratelimit-Unified-5h-Utilization", "Anthropic-Ratelimit-Unified-5h-Reset",
+                    "Anthropic-Ratelimit-Unified-7d-Utilization"):
+        cred = _claude("bad", week=0.1)
+        del _signals(cred)[missing]
+        cases.append(cred)
+    cases.append(_claude("bad", week=0.1, observed=NOW + 3600))  # observed in the future
+    cases.append(_claude("bad", week=0.1, observed=float("nan")))
+    return cases
+
+
+@pytest.mark.parametrize("bad", _malformed())
+def test_malformed_claude_reading_excludes_only_that_credential(kanban_home, cpa, bad):
+    cpa["files"] = [bad]
+    for priority in (200, 0):
+        assert klc.check(_task(priority), _config(), now=NOW).launch is False
+    cpa["files"] = [bad, _claude("good", week=0.2)]
+    verdict = klc.judge_pool(cpa["files"], "claude", "claude-sonnet-5-5", "P3", klc.settings(_config()), NOW)
+    assert verdict.usable and "good" in verdict.detail
