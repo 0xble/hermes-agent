@@ -29,7 +29,10 @@ again as a new outage.
 
 A recurring job whose agent reported such a 503 status from its configured loopback model proxy,
 in a turn whose tool tally shows no dispatched tool, is re-run on the bounded model-unreachable ladder (5, 15, 30
-minutes) in `cron/unreachable_retry.py`, and its failure notice waits for the ladder. A 503 that
+minutes) in `cron/unreachable_retry.py`, and its failure notice waits for the ladder. The route's
+status decides: a structured status code wins, else the outermost explicit status field, so a
+wrapped upstream 503 under another status or a 503 inside an ID alerts. The turn may already have
+made model calls, so a re-run can spend model tokens again but cannot repeat a tool. A 503 that
 wraps an upstream credit or billing wall, a turn that ran any tool, and jobs the ladder already
 excludes (pre-run script, monitor source, scoped manual run, run-now) keep the immediate alert.
 Before this, one overloaded minute on the shared proxy failed a daily payroll check until the
@@ -49,4 +52,5 @@ shared dependency outage into one incident. Roll back by reverting this logical 
 Contract tests: `tests/cron/test_dependency_timeout.py`,
   `tests/cron/test_unreachable_retry.py::test_agent_reported_model_route_503_is_rerun_only_before_any_tool`,
   `tests/cron/test_unreachable_retry.py::test_a_503_not_reported_by_the_agent_route_is_not_rerun`,
-  `tests/cron/test_unreachable_retry.py::test_retry_requires_loopback_and_explicit_503`.
+  `tests/cron/test_unreachable_retry.py::test_retry_requires_loopback_and_explicit_503`,
+  `tests/cron/test_unreachable_retry.py::test_structured_status_outranks_status_text`.

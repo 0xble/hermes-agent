@@ -60,8 +60,10 @@ STATE_KEY = "unreachable_retry"
 
 
 def retry_enabled(cfg: Optional[dict] = None) -> bool:
-    """``cron.retry_unreachable`` — default ON (spend-neutral: only fires when zero
-    model calls were made)."""
+    """``cron.retry_unreachable`` — default ON. The ladder only re-runs turns that dispatched no
+    tool, so a re-run cannot repeat a side effect. A transport failure re-runs only with zero
+    completed model calls. A loopback proxy 503 may follow completed model calls, so its re-run
+    can spend model tokens again."""
     if cfg is None:
         try:
             from hermes_cli.config import load_config
@@ -85,7 +87,20 @@ def is_model_unreachable_failure(exc: BaseException, agent: Any = None) -> bool:
     return _is_transient_provider_resolve_error(exc)
 
 
-_STATUS_503 = re.compile(r"(?:^|\bhttp\s+|\berror code:\s*|\bstatus(?:\s+code)?:?\s*)503\b")
+# An explicit status field: a leading code, ``HTTP n``, ``Error code: n`` or ``status: n``. The
+# separator after ``status`` is required so an ID such as ``status503-abc`` is not a status.
+_STATUS_FIELD = re.compile(
+    r"(?:^\s*|\bhttp\s+|\berror code:\s*|\bstatus(?:\s+code)?(?::\s*|\s+))(\d{3})\b")
+
+
+def _route_status(exc: BaseException, text: str) -> Optional[int]:
+    """The model route's own status: the structured ``status_code`` when present, else the
+    first (outermost) explicit status field. ``HTTP 502: upstream returned HTTP 503`` is a 502."""
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status
+    match = _STATUS_FIELD.search(text)
+    return int(match.group(1)) if match else None
 
 
 def is_model_route_unavailable_failure(exc: BaseException, result: Any, base_url: Any = None) -> bool:
@@ -95,8 +110,9 @@ def is_model_route_unavailable_failure(exc: BaseException, result: Any, base_url
     ``agent_reported`` (``cron.dependency_timeout.agent_reported_failure``) is the proof the 503
     came from the model route, not a tool or the job's own code. The turn's tool tally is the
     proof nothing ran, so the re-run cannot repeat a side effect. Only the configured loopback
-    model proxy qualifies: a direct remote provider's 503 alerts as before. The status must be
-    503 itself, not a 503 inside a request ID. A 503 that wraps an upstream credit or billing wall
+    model proxy qualifies: a direct remote provider's 503 alerts as before. The route's own status
+    must be 503: a structured status wins, else the outermost explicit status field, so a wrapped
+    upstream 503 under another status or a 503 inside a request ID does not qualify. A 503 that wraps an upstream credit or billing wall
     is not transient and alerts at once."""
     if getattr(exc, "agent_reported", False) is not True or not isinstance(result, dict):
         return False
@@ -110,7 +126,7 @@ def is_model_route_unavailable_failure(exc: BaseException, result: Any, base_url
     from cron.dependency_timeout import _proxy_unavailable_detail
 
     text = str(exc).lower()
-    if getattr(exc, "status_code", None) != 503 and not _STATUS_503.search(text):
+    if _route_status(exc, text) != 503:
         return False
     return bool(_proxy_unavailable_detail(exc)) and not any(p in text for p in _BILLING_PATTERNS)
 
@@ -284,7 +300,7 @@ def plan_retry(job: dict[str, Any], *, cause: Any = MODEL_UNREACHABLE_CAUSE) -> 
             job.get("name", job.get("id", "?")), attempt + 1, len(delays), delay, retry_at)
     else:
         logger.info(
-            "Job '%s': model unreachable with zero API calls — automatic re-run %d/%d in %ds "
-            "(at %s)",
+            "Job '%s': model route unavailable before any tool ran — automatic re-run %d/%d "
+            "in %ds (at %s)",
             job.get("name", job.get("id", "?")), attempt + 1, len(delays), delay, retry_at)
     return True

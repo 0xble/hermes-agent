@@ -230,6 +230,12 @@ def test_agent_reported_model_route_503_is_rerun_only_before_any_tool(message, r
     ("https://provider.example/v1", "http://localhost:8317", "HTTP 503: servers overloaded", False),
     ("http://localhost:8317", None, "HTTP 529: overloaded (request id: req_503abc)", False),
     ("http://localhost:8317", None, "HTTP 503: servers overloaded", True),
+    ("http://localhost:8317", None, "Error code: 503 - servers overloaded", True),
+    # The outer status is the route's: a wrapped upstream 503 under a 502 alerts.
+    ("http://localhost:8317", None, "HTTP 502: upstream returned HTTP 503: servers overloaded", False),
+    # A status-like ID is not a status field.
+    ("http://localhost:8317", None, "HTTP 529: overloaded (request id: status503-abc)", False),
+    ("http://localhost:8317", None, "overloaded (request id: status503-abc)", False),
 ])
 def test_retry_requires_loopback_and_explicit_503(agent_url, job_url, message, expected):
     from types import SimpleNamespace
@@ -247,3 +253,15 @@ def test_a_503_not_reported_by_the_agent_route_is_not_rerun():
     job["base_url"] = "http://127.0.0.1:8317/v1"
     assert ur.flag_transient_retry_failure(
         job, RuntimeError("HTTP 503: servers overloaded"), None, {"failed": True}) is None
+
+
+@pytest.mark.parametrize("status_code,expected", [(502, False), (503, True)])
+def test_structured_status_outranks_status_text(status_code, expected):
+    from types import SimpleNamespace
+    from cron.dependency_timeout import agent_reported_failure
+
+    exc = agent_reported_failure("HTTP 503: servers overloaded")
+    exc.status_code = status_code
+    agent = SimpleNamespace(base_url="http://127.0.0.1:8317/v1", session_api_calls=1)
+    cause = ur.flag_transient_retry_failure({}, exc, agent, {"failed": True})
+    assert (cause == ur.MODEL_UNREACHABLE_CAUSE) is expected
