@@ -366,8 +366,8 @@ def _sqlite_family(base: str) -> tuple[str, str, str]:
     return (base, base + "-wal", base + "-shm")
 
 
-def _windows_restart_manager_holders(db_path: Path) -> list[tuple[int, str]]:
-    """Return foreign processes using state.db or a WAL sidecar via Windows Restart Manager."""
+def _windows_restart_manager_holders(db_path: Path, *, include_self: bool = False) -> list[tuple[int, str]]:
+    """Return processes using state.db or a WAL sidecar via Windows Restart Manager."""
     import ctypes
     from ctypes import wintypes
 
@@ -413,13 +413,44 @@ def _windows_restart_manager_holders(db_path: Path) -> list[tuple[int, str]]:
                 return [
                     (int(apps[index].process.pid), db_abspath)
                     for index in range(count.value)
-                    if int(apps[index].process.pid) != own_pid
+                    if include_self or int(apps[index].process.pid) != own_pid
                 ]
             if rc != _RM_ERROR_MORE_DATA:
                 raise OSError(rc, "RmGetList failed")
         raise RuntimeError("Restart Manager holder set kept changing")
     finally:
         end(session)
+
+
+def offline_state_db_holders(path: Path) -> list[str]:
+    """Every holder of *path* or its WAL/SHM sidecar, this process included; an unreadable scan is one."""
+    from hermes_state_dbfile import inodes_with_other_descriptors
+
+    # Restart Manager can see our own handles too. Windows has no POSIX fd table.
+    if _IS_WINDOWS:
+        try:
+            processes = _windows_restart_manager_holders(path, include_self=True)
+        except Exception as exc:
+            logger.exception("Could not verify exclusive access to %s before offline maintenance", path)
+            return [f"Windows Restart Manager scan failed: {exc}"]
+        return ["this process" if pid == os.getpid() else f"pid {pid}: {target}"
+                for pid, target in processes]
+
+    identities = set()
+    for candidate in _sqlite_family(os.fspath(path)):
+        try:
+            st = os.stat(candidate)
+        except FileNotFoundError:
+            continue
+        identities.add((st.st_dev, st.st_ino))
+    own = inodes_with_other_descriptors(identities)
+    holders = [f"pid {pid}: {target}" for pid, target in foreign_state_db_holders(path)]
+    holders += [description for _, description in in_process_state_db_holders(path)]
+    if own is None:
+        holders.append("this process: descriptor table unreadable")
+    elif own:
+        holders.append(f"this process: {len(own)} open descriptor(s) on the database or its sidecars")
+    return holders
 
 
 def foreign_state_db_holders(db_path: Path) -> list[tuple[int, str]]:
