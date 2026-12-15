@@ -1081,3 +1081,78 @@ def test_one_tick_spanning_a_result_park_and_completion_keeps_both(tmp_path, mon
         assert sub["last_result_event_id"] > 0
     finally:
         conn.close()
+
+
+PROOF_RESULT = "Installation verified in all 3 clients.\nProof: https://example.invalid/report/42"
+
+
+def test_coalesced_claim_pings_done_once_with_the_result(tmp_path, monkeypatch):
+    """notify and notify+wake: a result park superseded by completion in one claim sends one
+    "done" ping carrying the result, never a stale "not done yet" ping beside it."""
+    for mode in ("notify", "notify+wake"):
+        monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / f"coalesce-passive-{mode}.db"))
+        kb.init_db()
+        tid = _parked_task(delivery_mode=mode)
+        _park(tid, result=VERIFIED)
+        _complete(tid, "Merged.")
+        adapter = _tick(monkeypatch)
+        assert len(adapter.sent) == 1, mode
+        ping = adapter.sent[0]["text"]
+        assert "not done yet" not in ping and VERIFIED[:80] in ping and "Merged." in ping
+        if mode == "notify+wake":
+            wake = _wake_text(adapter)
+            assert "not yet sent to this topic" not in wake, "the ping already carried it"
+            assert "not done" not in wake and "already sent" not in wake
+        else:
+            assert adapter.handled == []
+
+
+def test_coalesced_wake_keeps_every_line_of_the_result(tmp_path, monkeypatch):
+    """Wake-only: the proof link on a later line of the superseded result reaches the owner."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "coalesce-multiline.db"))
+    kb.init_db()
+    tid = _parked_task()
+    _park(tid, result=PROOF_RESULT)
+    _complete(tid, "Merged.")
+    wake = _wake_text(_tick(monkeypatch))
+    assert "https://example.invalid/report/42" in wake and "Merged." in wake
+    # Settled as delivered to this topic, so a later repeat of it stays quiet.
+    conn = kbc.connect()
+    try:
+        assert kbn.list_notify_subs(conn, tid)[0]["last_result_event_id"] > 0
+    finally:
+        conn.close()
+
+
+def test_coalesced_claim_reports_only_the_newest_status(tmp_path, monkeypatch):
+    """scheduled -> review_requested -> completed in one claim reads as completed alone."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "coalesce-chain.db"))
+    kb.init_db()
+    tid = _parked_task(delivery_mode="notify+wake")
+    _park(tid, result=VERIFIED)
+    conn = kbc.connect()
+    try:
+        kb.claim_task(conn, tid)
+        run_id = kb.get_task(conn, tid).current_run_id
+        assert kb.request_review(conn, tid, summary="PR ready.", expected_run_id=run_id) is True
+    finally:
+        conn.close()
+    _complete(tid, "Approved and merged.")
+    adapter = _tick(monkeypatch)
+    assert len(adapter.sent) == 1 and "ready for review" not in adapter.sent[0]["text"]
+    wake = _wake_text(adapter)
+    assert "handed off for review" not in wake and "not done" not in wake
+    assert "Approved and merged." in wake and VERIFIED in wake
+
+
+def test_latest_status_keeps_a_park_after_an_earlier_completion():
+    """A reopened card that parks after an earlier completion reads as not done, not both."""
+    from types import SimpleNamespace as NS
+    from gateway.kanban_watchers_notifier import _latest_status
+    done = NS(kind="completed", payload={"summary": "old"})
+    diag = NS(kind="crashed", payload={})
+    park = NS(kind="scheduled", payload={"result": VERIFIED})
+    events, carried = _latest_status([done, diag, park])
+    assert events == [diag, park] and carried is None
+    events, carried = _latest_status([park, diag, done])
+    assert events == [diag, done] and carried is park

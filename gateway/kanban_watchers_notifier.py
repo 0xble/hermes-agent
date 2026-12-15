@@ -95,6 +95,23 @@ def _new_results(events: list, delivered: Optional[str]) -> list:
     return out
 
 
+# Mutually exclusive card states a claim can report; only the newest one is current.
+_STATUS_KINDS = ("scheduled", "completed", "review_requested")
+
+
+def _latest_status(events: list) -> tuple:
+    """Keep only the newest status event of a claim, so a catch-up never reports both "done" and
+    "not done". Returns ``(events, carried)``: ``carried`` is the newest result park that a later
+    handoff superseded, whose result still has to reach the topic beside that handoff."""
+    status = [ev for ev in events if ev.kind in _STATUS_KINDS]
+    if len(status) <= 1:
+        return events, None
+    superseded = {id(ev) for ev in status[:-1]}
+    parks = [ev for ev in status[:-1] if ev.kind == "scheduled"]
+    carried = parks[-1] if parks and status[-1].kind != "scheduled" else None
+    return [ev for ev in events if id(ev) not in superseded], carried
+
+
 def diagnostic_event(ev) -> bool:
     """Infrastructure attention is distinct from an explicit owner decision."""
     if ev.kind in {"crashed", "timed_out", "gave_up"}:
@@ -400,6 +417,8 @@ class _Collector:
                   and reportable_event(ev)]
         delivered = _delivered_result(conn, sub) if events else None
         events = _new_results(events, delivered)
+        result_events = [ev for ev in events if ev.kind == "scheduled"]
+        events, carried = _latest_status(events)
         if not events:
             return None
         task = self.kb.get_task(conn, sub["task_id"])
@@ -407,13 +426,13 @@ class _Collector:
                      len(events), sub["task_id"], slug, old_cursor, cursor)
         owner = _kbn().ask_owner_key(conn, sub["task_id"])
         asker = owner is None or owner == (sub["platform"], sub["chat_id"], sub.get("thread_id") or "")
-        result_events = [ev for ev in events if ev.kind == "scheduled"]
         # The newest result this claim delivers, else the one this destination already has: a later
         # handoff repeating it is not news.
         sent = (result_events[-1].payload or {}).get("result") if result_events else delivered
         return {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task, "board": slug,
                 "summaries": _run_summaries(self.kb, conn, events), "asker": asker,
                 "reported_result": None if result_events else delivered, "sent_result": sent,
+                "carried_result": (carried.payload or {}).get("result") if carried else None,
                 "result_event_id": result_events[-1].id if result_events else None}
 
     def _open_board(self, slug: str, connections: contextlib.ExitStack) -> Optional[tuple]:
@@ -578,6 +597,27 @@ def _repeats_sent_result(ev, n, summary: str) -> bool:
     return _same_result(_first_line(summary, 400), _first_line(str(sent), 400))
 
 
+def _cap_handoff(text: str, n) -> str:
+    if len(text) <= WAKE_HANDOFF_LIMIT:
+        return text
+    return text[:WAKE_HANDOFF_LIMIT] + "\n" + t(
+        "gateway.kanban.wake.handoff_truncated", limit=WAKE_HANDOFF_LIMIT, task_id=n.task_id)
+
+
+def _carry_result(n, handoff: str, wake_handoff: Optional[str]) -> tuple:
+    """Put a result park superseded in the same claim (``_latest_status``) ahead of the handoff
+    that replaced it: in the ping preview, and whole (every line, proof included) in the wake."""
+    carried = n.d.get("carried_result")
+    if not carried:
+        return handoff, wake_handoff
+    carried = str(carried)
+    if wake_handoff and not _same_result(wake_handoff, carried):
+        wake_handoff = _cap_handoff(f"{carried}\n\n{wake_handoff}", n)
+    else:
+        wake_handoff = _cap_handoff(carried, n)
+    return f"\n{carried[:200]}{handoff}", wake_handoff
+
+
 def _fmt_completed(ev, n) -> tuple:
     # Prefer the run summary from the event payload; fall back to task.result for legacy rows.
     wake_handoff = preview = None
@@ -590,6 +630,7 @@ def _fmt_completed(ev, n) -> tuple:
     if preview is not None and _repeats_sent_result(ev, n, str(payload_summary or n.task.result)):
         preview = None
     handoff = f"\n{preview}" if preview is not None else ""
+    handoff, wake_handoff = _carry_result(n, handoff, wake_handoff)
     return t("gateway.kanban.ping.completed", head=n.head, title=n.title, handoff=handoff), wake_handoff, None
 
 
@@ -604,6 +645,7 @@ def _fmt_review_requested(ev, n) -> tuple:
         if not _repeats_sent_result(ev, n, summary):
             handoff = f"\n{summary[:200]}"
         wake_handoff = _full_handoff(ev, n, summary)
+    handoff, wake_handoff = _carry_result(n, handoff, wake_handoff)
     return t("gateway.kanban.ping.review_requested", head=n.head, title=n.title, handoff=handoff), wake_handoff, None
 
 
@@ -611,7 +653,6 @@ def _fmt_scheduled(ev, n) -> tuple:
     # Only reached for a park carrying a verified result (``reportable_event``). The park's
     # ``reason`` is worker continuation context and is never shown.
     result = str(_payload(ev, "result"))
-    n.wake_result = result
     msg = t("gateway.kanban.ping.scheduled_result", head=n.head, title=n.title, handoff=f"\n{result[:200]}")
     return msg, _full_handoff(ev, n, result), None
 
@@ -724,9 +765,6 @@ class _KanbanNotification:
         # Worker handoff carried into the synthetic wake turn so the woken
         # creator doesn't re-decompose work already on the board.
         self.wake_handoff = self.wake_review_detail = self.session_key = self.synth = ""
-        # Newest pending-review result in the claim, kept apart from the shared handoff slot so a
-        # later completion in the same claim cannot overwrite it.
-        self.wake_result = ""
         self.plat: Any = None
         self.adapter: Any = None
         self.is_push_adapter = True
@@ -794,18 +832,8 @@ class _KanbanNotification:
             # subscriber registered). task.session_id may be a WORKER session
             # for child tasks; use it only for legacy rows.
             self.session_key = sub["chat_id"] or getattr(task, "session_id", None) or ""
-        # The latest status is authoritative: a result park followed by a handoff in the same claim
-        # reports the handoff, and carries the not-yet-sent result beside it.
-        status_kinds = set(self.wake_kinds)
-        unsent_result = ""
-        if "scheduled" in status_kinds and status_kinds & {"completed", "review_requested"}:
-            # Events arrive in id order, so the last of these kinds decides the status.
-            last = [ev.kind for ev in self.d["events"] if ev.kind in ("scheduled", "completed", "review_requested")][-1]
-            if last != "scheduled":
-                status_kinds.discard("scheduled")
-                unsent_result = self.wake_result
         # i18n keys: gateway.kanban.wake.<kind> for each _WAKE_KINDS entry.
-        _parts = [t(f"gateway.kanban.wake.{k}") for k in _WAKE_KINDS if k in status_kinds]
+        _parts = [t(f"gateway.kanban.wake.{k}") for k in _WAKE_KINDS if k in self.wake_kinds]
         _status = t("gateway.kanban.wake.status_joiner").join(_parts) or t("gateway.kanban.wake.status_default")
         body = t(
             "gateway.kanban.wake.message",
@@ -814,8 +842,11 @@ class _KanbanNotification:
         )
         if self.wake_review_detail:
             body += "\n" + t("gateway.kanban.wake.review_detail", reason=self.wake_review_detail)
-        if unsent_result:
-            body += "\n" + t("gateway.kanban.wake.result_unsent", result=_first_line(unsent_result, 1000))
+        carried = self.d.get("carried_result")
+        if carried and self.wake_kinds & {"completed", "review_requested"} and not (
+                self.send_passive and self.is_push_adapter):
+            # Only when no ping carried it here; the whole result is in the handoff below.
+            body += "\n" + t("gateway.kanban.wake.result_unsent", result=_first_line(str(carried), 300))
         reported = self.d.get("reported_result")
         if reported and self.wake_kinds & {"completed", "review_requested"}:
             # This topic already got the card's result while work was pending; only news is news.
@@ -1055,7 +1086,7 @@ class _KanbanNotification:
                 if not events:
                     continue
                 self.d = {**self.d, "events": events}
-                self.wake_handoff = self.wake_review_detail = self.wake_result = ""
+                self.wake_handoff = self.wake_review_detail = ""
                 for ev in events:
                     self.format_event(ev)
                 self.build_wake_text()
