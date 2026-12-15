@@ -1097,7 +1097,7 @@ class GatewayInboundMixin(
         if not paused and not reset:
             # /new carries route wakes forward. An explicit /stop also ends pending retries.
             from gateway.session_automation_retry import stop_exhausted_re_offers
-            await stop_exhausted_re_offers(authority, ref)
+            await stop_exhausted_re_offers(authority, ref, actor)
 
     def _hm_in_telegram_grace(self, event: MessageEvent, source: SessionSource, _quick_key: str) -> bool:
         """A Telegram text or voice follow-up inside the post-start grace window (it waits, never interrupts).

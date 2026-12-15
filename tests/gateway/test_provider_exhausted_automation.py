@@ -564,3 +564,230 @@ def test_a_goal_or_loop_wake_gets_no_not_run_again_note_because_its_owner_re_arm
     for producer in ('goal-continuation', 'goal-wait', 'loop-tick'):
         row = {'payload': {'local_automation_v1': {}}, 'request_id': f'["{producer}","route","x"]'}
         assert exhausted_automation_notice(_receipt_226344(), row) is None
+
+
+def test_a_zero_call_boundary_is_not_the_single_failed_call():
+    """Missing call evidence normalizes to 0: only exactly one failed call proves the 226344 shape."""
+    assert provider_exhausted_unexecuted(_receipt_226344(api_calls=0)) is False
+    assert provider_exhausted_unexecuted(_receipt_226344(user_intervened=True)) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('move', ['reset', 'shutdown'])
+async def test_stop_withdraws_a_cooldown_that_a_reset_or_shutdown_requeue_restamped(tmp_path, monkeypatch, move):
+    from gateway.run import _INTERRUPT_REASON_GATEWAY_RESTART
+    from gateway.session_automation import admit_route_wake, move_route_wakes
+    from gateway.session_results import execution_result
+    runner, authority, adapter, source, metadata = await _native_owner(tmp_path, monkeypatch, 'seed')
+    ref = SessionRef(authority.profile_id, metadata['gateway_session_id'])
+    key = metadata['gateway_session_key']
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(retry, 'time', SimpleNamespace(time=lambda: clock.now))
+    ran = []
+
+    async def seed(_event):
+        return None
+
+    async def shutdown(_event):
+        runner._draining = True
+        execution_result.get()['result'] = dict(interrupted=True, api_calls=0, messages=[],
+                                                interrupt_message=_INTERRUPT_REASON_GATEWAY_RESTART)
+
+    async def record(event):
+        ran.append(event.text)
+
+    with authority.db:
+        monkeypatch.setattr(runner, '_handle_message', seed)
+        await authority._drain(ref)
+        assert await admit_route_wake(runner, adapter, source, 'WAKE', 'kanban-wake')
+        monkeypatch.setattr(runner, '_handle_message', _always_exhausted)
+        live = authority.sessions[ref.session_id]
+        row, _ = await authority._claim_next(ref, live)
+        assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
+        if move == 'reset':
+            entry = runner.session_store.reset_session(key)
+            await move_route_wakes(runner, key, ref.session_id)
+            ref = SessionRef(authority.profile_id, entry.session_id)
+            live = authority.sessions[ref.session_id]
+        else:
+            clock.now = retry_state(authority.db, row['admission_id'])['due_at']
+            monkeypatch.setattr(runner, '_handle_message', shutdown)
+            row, _ = await authority._claim_next(ref, live)
+            assert await authority._run_claimed(ref, live, row)
+            runner._draining = False
+        waiting, = list_session_admissions(authority.db, session_id=ref.session_id)
+        assert waiting['status'] == 'queued' and waiting['owner_epoch'] is not None
+        await runner._hm_stop_owner_turn(live.route)
+        settled = get_session_admission(authority.db, admission_id=waiting['admission_id'])
+        assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
+        monkeypatch.setattr(runner, '_handle_message', record)
+        clock.now += 3600
+        await authority._drain(ref)
+        assert ran == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('race', ['before_scan', 'after_scan'])
+async def test_stop_interrupts_the_re_offer_the_drain_claimed_during_the_stop(tmp_path, monkeypatch, race):
+    from gateway.session_contract import SessionActor
+    _runner, authority, ref, clock, _seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
+    actor = SessionActor('messaging-control', authority.profile_id,
+                         frozenset({'session:submit', 'session:control'}), 'busy-command')
+    with authority.db:
+        live = authority.sessions[ref.session_id]
+        row, _ = await authority._claim_next(ref, live)
+        assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
+        queued = get_session_admission(authority.db, admission_id=row['admission_id'])
+        clock.now = retry_state(authority.db, row['admission_id'])['due_at']
+        claimed, _ = await authority._claim_next(ref, live)  # the due re-offer starts mid-Stop
+        if race == 'before_scan':
+            await retry.stop_exhausted_re_offers(authority, ref, actor)
+        else:
+            await retry._withdraw_stopped_re_offer(authority, ref, queued, actor=actor)
+        assert authority.pending_stops.get(ref.session_id) == claimed['generation']
+        assert get_session_admission(authority.db, admission_id=row['admission_id'])['status'] == 'started'
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_stop_still_publishes_the_withdrawn_re_offer_completion(tmp_path, monkeypatch):
+    from gateway.session_runtime_workers import mutation_tasks
+    from tests.gateway.test_prompt_queued_controls import _completions
+    runner, authority, ref, _clock, _seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
+    entered, release = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    interrupt = retry._interrupt_re_offer
+
+    def slow(*args):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(30)
+        return interrupt(*args)
+
+    try:
+        live = authority.sessions[ref.session_id]
+        frames = []
+        live.event_stream.observers.add(frames.append)
+        row, _ = await authority._claim_next(ref, live)
+        assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
+        monkeypatch.setattr(retry, '_interrupt_re_offer', slow)
+        task = asyncio.create_task(runner._hm_stop_owner_turn(live.route))
+        await asyncio.wait_for(entered.wait(), 30)
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.gather(*mutation_tasks(authority))
+        settled = get_session_admission(authority.db, admission_id=row['admission_id'])
+        assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
+        assert _completions(frames)[-1] == (row['admission_id'], 'interrupted')
+        assert row['admission_id'] not in authority.cancel_obligations
+    finally:
+        release.set()
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cancel_drain', [False, True])
+async def test_a_stop_after_a_committed_then_raised_requeue_still_withdraws_it(tmp_path, monkeypatch, cancel_drain):
+    import sqlite3
+    from gateway.session_runtime_workers import mutation_tasks
+    _runner, authority, ref, clock, seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
+    record, failures = retry._record_refusal, []
+    committed, release = threading.Event(), threading.Event()
+
+    def committed_then_raised(authority_, ref_, row_, **kwargs):
+        result = record(authority_, ref_, row_, **kwargs)
+        if not failures:
+            failures.append(True)
+            # The Stop lands after the in-write check; the write then reports a transient error.
+            authority_.pending_stops[ref_.session_id] = row_['generation']
+            committed.set()
+            assert release.wait(30)
+            raise sqlite3.OperationalError('disk I/O error')
+        return result
+
+    monkeypatch.setattr(retry, '_record_refusal', committed_then_raised)
+    monkeypatch.setattr(retry, '_WRITE_RETRY_MIN_S', 0.0)
+    try:
+        live = authority.sessions[ref.session_id]
+        row, _ = await authority._claim_next(ref, live)
+        task = asyncio.create_task(authority._execute_claimed(ref, live, row))
+        await asyncio.wait_for(asyncio.to_thread(committed.wait, 30), 35)
+        if cancel_drain:
+            task.cancel()
+        release.set()
+        if cancel_drain:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert await task == (None, 'deferred')
+        await asyncio.gather(*mutation_tasks(authority))
+        settled = get_session_admission(authority.db, admission_id=row['admission_id'])
+        assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
+        assert retry_state(authority.db, row['admission_id']) == {}
+        clock.now += 3600
+        await authority._drain(ref)
+        assert seen == []
+    finally:
+        release.set()
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_natively_steered_turn_is_not_re_offered(tmp_path, monkeypatch):
+    """A messaging /steer reaches the running agent directly, bypassing the authority's maps."""
+    from tests.gateway.test_prompt_queued_controls import Agent
+    _runner, authority, ref, _clock, seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
+    try:
+        live = authority.sessions[ref.session_id]
+        row, _ = await authority._claim_next(ref, live)
+        agent = Agent()
+        authority.adopt_agent(ref.session_id, row['generation'], agent)
+        agent._turn_user_intervened = True
+        _, outcome = await authority._execute_claimed(ref, live, row)
+        assert outcome != 'deferred'
+        assert retry_state(authority.db, row['admission_id']) == {}
+        assert seen == []
+    finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tail', [
+    {'api_calls': 0, 'messages': [], 'final_response': ''},  # silent, unflagged: looks unseen
+    _receipt_226344(),
+    {'pre_execution_runtime_refusal': True, 'api_calls': 0, 'messages': []},
+], ids=['silent', 'exhausted', 'refused'])
+async def test_a_chain_tail_without_goal_metadata_never_replays_the_opener(tmp_path, monkeypatch, tail):
+    """A silence-recovery continuation or a tail carrying its own inbound id has no
+    ``queued_terminal_goal_identity``: the executor capture's chain mark still vetoes every retry."""
+    from gateway.session_results import execution_result
+    _runner, authority, ref, _clock, seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
+
+    async def opener_then_tail(event):
+        if event.internal:
+            execution_result.get()['chained'] = True  # what mark_chain_followup records
+            execution_result.get()['result'] = dict(tail, queued_terminal_inbound_id='tail-1')
+
+    _runner._handle_message = opener_then_tail
+    try:
+        live = authority.sessions[ref.session_id]
+        row, _ = await authority._claim_next(ref, live)
+        _, outcome = await authority._execute_claimed(ref, live, row)
+        assert outcome != 'deferred'
+        assert retry_state(authority.db, row['admission_id']) == {}
+        assert seen == []
+        event = SimpleNamespace(metadata={}, _exhausted_reoffer_spent=False)
+        assert retry.legacy_retry_verdict(event, dict(_receipt_226344(), queued_followup=True)) is False
+    finally:
+        authority.db.close()
+
+
+def test_mark_chain_followup_marks_the_executor_capture():
+    from gateway.session_results import execution_result
+    captured = {}
+    token = execution_result.set(captured)
+    try:
+        retry.mark_chain_followup()
+    finally:
+        execution_result.reset(token)
+    assert captured == {'chained': True}

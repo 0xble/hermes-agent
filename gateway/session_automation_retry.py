@@ -21,6 +21,7 @@ _WRITE_RETRY_MIN_S, _WRITE_RETRY_MAX_S = 0.25, 5.0
 # floored at the provider's own reset (capped). A second exhaustion settles it with a recovery note.
 _EXHAUSTION_REASONS = frozenset({'rate_limit', 'upstream_rate_limit', 'billing', 'overloaded'})
 _EXHAUSTION_COOLDOWN_S, _EXHAUSTION_RESET_CAP_S = 60.0, 1800.0
+_STOPPING_WITHDRAW_ATTEMPTS = 5
 
 
 def capture_claim(row, event) -> dict:
@@ -35,12 +36,10 @@ def held_runtime_refusal(event, result):
     from gateway.platforms.event import is_goal_continuation_event
     from gateway.session_results import execution_result
     captured = execution_result.get()
-    if isinstance(result, dict) and 'queued_terminal_goal_identity' in result:
-        # The opener ran. Never replay it for a refused or interrupted tail. Only the
-        # executor capture is serializable: display routing holds live source/receipt objects.
-        if captured is not None and isinstance(captured.get('result'), dict) and (
-                result.get('pre_execution_runtime_refusal') or result.get('interrupted')
-                or result.get('failed')):
+    if _chained(result) or (captured is not None and captured.get('chained')):
+        # The opener ran. Never replay it for any tail, however silent. Only the executor
+        # capture is serializable: display routing holds live source/receipt objects.
+        if captured is not None and isinstance(captured.get('result'), dict):
             terminal = dict(captured['result'], queued_followup=True)
             terminal.pop('pre_execution_runtime_refusal', None)
             captured['terminal_result'] = terminal
@@ -58,12 +57,20 @@ async def defer_claimed_refusal(authority, ref, row, result, *, event=None):
         return
     from gateway.session_runtime_workers import tracked_write
     from gateway.run_interrupt_cause import unstarted_shutdown
-    if isinstance(result, dict) and unstarted_shutdown(result):
+    from gateway.session_results import execution_result
+    captured = execution_result.get()
+    # A follow-up ran after the opener (queued input, silence recovery): never requeue the opener,
+    # here or through shutdown recovery, which reads this same result.
+    chained = _chained(result) or (captured is not None and bool(captured.get('chained')))
+    if chained and isinstance(result, dict):
+        result['queued_followup'] = True
+    if isinstance(result, dict) and unstarted_shutdown(result) and not chained:
         return  # shutdown recovery can requeue this same admission with its spent budget
-    runtime_refusal = isinstance(result, dict) and result.get('pre_execution_runtime_refusal')
-    unseen = _unseen_delegation_result(row, result)
-    exhausted = exhausted_re_offer(event, result) is True
-    if (runtime_refusal or unseen or exhausted) and not _close_for_deferral(authority, ref, row):
+    runtime_refusal = not chained and isinstance(result, dict) and result.get('pre_execution_runtime_refusal')
+    unseen = not chained and _unseen_delegation_result(row, result)
+    exhausted = not chained and exhausted_re_offer(event, result) is True
+    if (runtime_refusal or unseen or exhausted) and not _close_for_deferral(authority, ref, row, intervened=(
+            exhausted and isinstance(result, dict) and bool(result.get('user_intervened')))):
         return  # normal settlement owns any transfers already registered
     if not (runtime_refusal or unseen or exhausted):
         # A claim does not prove execution. Keep the attempt count until the executor
@@ -98,12 +105,12 @@ async def defer_claimed_refusal(authority, ref, row, result, *, event=None):
     raise AutomationRuntimeDeferred()
 
 
-def _close_for_deferral(authority, ref, row):
+def _close_for_deferral(authority, ref, row, *, intervened=False):
     # A deferred claim skips settlement. Close the receiving generation under the same
     # lock as steer registration, or a transfer could be left in 'steering' forever.
     live = authority.sessions[ref.session_id]
     with live.event_stream.lock:
-        if _steer_reached_claim(authority, ref, row):
+        if intervened or _steer_reached_claim(authority, ref, row):
             return False
         live.deferring_generation = row['generation']
         if authority.executing.get(ref.session_id) == row['generation']:
@@ -134,20 +141,45 @@ def _steer_reached_claim(authority, ref, row) -> bool:
     generation = row['generation']
     transfers = getattr(authority, 'steer_transfers', {}).get(ref.session_id)
     latched = getattr(authority, 'pending_steers', {}).get(ref.session_id)
+    adopted_generation, agent = getattr(authority, 'adopted', {}).get(ref.session_id, (None, None))
     return bool(authority.sessions[ref.session_id].steered_generation == generation
                 or (transfers and transfers[0] == generation and transfers[1])
-                or (latched and latched[0] == generation))
+                or (latched and latched[0] == generation)
+                # A messaging /steer or busy steer reaches the running agent directly.
+                or (adopted_generation == generation and agent is not None
+                    and (getattr(agent, '_turn_user_intervened', False) is True
+                         or bool(getattr(agent, '_pending_steer', None)))))
+
+
+def _chained(result) -> bool:
+    """A chain's merged result: a follow-up executed after the opener. ``queued_terminal_inbound_id``
+    alone also carries folded reply ownership on an unchained turn, so it is not evidence; the
+    executor capture's ``chained`` mark (``mark_chain_followup``) is the authoritative signal."""
+    return isinstance(result, dict) and (bool(result.get('queued_followup'))
+                                         or 'queued_terminal_goal_identity' in result
+                                         or 'queued_terminal_display_kind' in result)
+
+
+def mark_chain_followup():
+    """Called before a follow-up runs on the same claim: the executor capture then holds the tail's
+    result, and the opener behind it has already executed."""
+    from gateway.session_results import execution_result
+    captured = execution_result.get()
+    if captured is not None:
+        captured['chained'] = True
 
 
 def _interrupt_re_offer(authority, admission_id):
-    """A Stop on the executing claim remains an interruption after the claim returns to the FIFO."""
+    """A Stop on the executing claim remains an interruption after the claim returns to the FIFO.
+    A route move or shutdown requeue may stamp the queued row's owner epoch: the queued status, no
+    generation and its durable retry clock identify it, never a NULL owner epoch."""
     def write(conn):
         _epoch(conn, authority.epoch)
         current = _admission(conn, admission_id)
         if current['status'] == 'terminal':
             return current['outcome'] == 'interrupted'  # commit followed by a storage error
-        if (current['status'] != 'queued' or current['owner_epoch'] is not None
-                or current['generation'] is not None or not refusal_held(conn, admission_id)):
+        if (current['status'] != 'queued' or current['generation'] is not None
+                or not refusal_held(conn, admission_id)):
             raise RuntimeStoreError('stale_generation')
         conn.execute("UPDATE session_admissions SET status='terminal',outcome='interrupted' WHERE admission_id=?",
                      (admission_id,))
@@ -156,35 +188,67 @@ def _interrupt_re_offer(authority, admission_id):
     return authority.db._execute_write(write)
 
 
-async def stop_exhausted_re_offers(authority, ref):
-    """A stopped route may be idle because a prior turn is waiting for the provider."""
+async def stop_exhausted_re_offers(authority, ref, actor=None):
+    """A stopped route may be idle because a prior turn is waiting for the provider. A re-offer the
+    drain claimed after the caller's running check is interrupted by its exact generation."""
     from hermes_state_runtime import list_session_admissions
 
     def waiting():
         rows = list_session_admissions(authority.db, session_id=ref.session_id)
-        return [row for row in rows if row['status'] == 'queued' and is_automation(row)
+        return [row for row in rows if row['status'] in ('queued', 'started') and is_automation(row)
                 and retry_state(authority.db, row['admission_id']).get('exhausted')]
 
     for row in await asyncio.to_thread(waiting):
-        await _withdraw_stopped_re_offer(authority, ref, row)
+        if row['status'] == 'started':
+            await _interrupt_claimed(authority, ref, actor, row['generation'])
+        else:
+            await _withdraw_stopped_re_offer(authority, ref, row, actor=actor)
 
 
-async def _withdraw_stopped_re_offer(authority, ref, row):
-    from gateway.session_runtime_workers import tracked_write
+async def _interrupt_claimed(authority, ref, actor, generation):
+    if actor is None or generation is None:
+        return
+    try:
+        await authority.interrupt(actor, ref, generation)
+    except RuntimeStoreError:
+        pass  # settled meanwhile: it already ran to its end
+
+
+async def _withdraw_stopped_re_offer(authority, ref, row, *, actor=None):
+    """The withdrawal and its observer settlement are one tracked, shielded task: a cancelled
+    caller cannot leave a committed interruption with its completion unpaid."""
+    from gateway.session_runtime_workers import track_mutation
+    return await asyncio.shield(track_mutation(authority, _withdraw(authority, ref, row, actor)))
+
+
+async def _withdraw(authority, ref, row, actor, *, attempts=None):
+    """``attempts`` bounds storage retries while the runtime drains: retirement joins this task."""
+    from hermes_state_runtime import get_session_admission
     admission_id = row['admission_id']
     authority.cancel_obligations.add(admission_id)
     backoff = 0.0
     while True:
         try:
-            interrupted = await tracked_write(authority, lambda: _interrupt_re_offer(authority, admission_id))
+            interrupted = await asyncio.to_thread(_interrupt_re_offer, authority, admission_id)
             break
         except RuntimeStoreError:
             authority.cancel_obligations.discard(admission_id)
-            logging.getLogger(__name__).warning(
-                'Stop could not withdraw re-offer admission=%s', admission_id, exc_info=True)
+            # The drain claimed it between the scan and this write: stop that exact generation.
+            current = await asyncio.to_thread(get_session_admission, authority.db, admission_id=admission_id)
+            if current is not None and current['status'] == 'started':
+                await _interrupt_claimed(authority, ref, actor, current['generation'])
+            else:
+                logging.getLogger(__name__).warning(
+                    'Stop could not withdraw re-offer admission=%s', admission_id, exc_info=True)
             return
         except (OSError, sqlite3.OperationalError):
             # The row is queued with a future due time: retry until the cancel lands, never run it.
+            if attempts is not None:
+                attempts -= 1
+                if attempts <= 0:
+                    logging.getLogger(__name__).error(
+                        'Stop could not withdraw re-offer admission=%s before shutdown', admission_id)
+                    return
             backoff = min(max(backoff * 2, _WRITE_RETRY_MIN_S), _WRITE_RETRY_MAX_S)
             await asyncio.sleep(backoff)
     if interrupted and admission_id in authority.cancel_obligations:
@@ -254,8 +318,8 @@ def _proven_unexecuted(result: dict) -> bool:
     model call, is ambiguous and fails closed."""
     from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
     if (not result.get('failed') or result.get('interrupted') or result.get('partial')
-            or result.get('_compressed') or result.get('compacted_in_place') or result.get('queued_followup')
-            or 'queued_terminal_goal_identity' in result):
+            or result.get('_compressed') or result.get('compacted_in_place') or _chained(result)
+            or result.get('user_intervened')):
         return False
     messages = _turn_suffix(result)
     api_calls = result.get('api_calls')
@@ -302,8 +366,8 @@ def provider_exhausted_unexecuted(result: object) -> bool:
     """
     if not isinstance(result, dict) or result.get('failure_reason') not in _EXHAUSTION_REASONS:
         return False
-    if not _proven_unexecuted(result):
-        return False
+    if result.get('api_calls') != 1 or not _proven_unexecuted(result):
+        return False  # exactly the one failed call; a zero count may be missing evidence
     # The exhaustion closed the turn: its boundary must be there (an empty suffix proves nothing).
     from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
     return any(m.get('display_kind') == FAILED_TURN_DISPLAY_KIND for m in _turn_suffix(result))
@@ -341,7 +405,7 @@ def unseen_completion(result: object) -> bool:
     A tool runs only after a model call, so ``api_calls == 0`` is the proof. The result's
     ``tools`` key is the agent's tool catalog, not the tools this turn ran: never read it here.
     """
-    if (not isinstance(result, dict) or result.get('queued_followup') or 'queued_terminal_goal_identity' in result
+    if (not isinstance(result, dict) or _chained(result)
             or result.get('api_calls') != 0 or not _turn_unexecuted(result)):
         return False
     if result.get('interrupted'):
@@ -374,27 +438,33 @@ async def _commit_refusal(authority, ref, row, exhausted=None):
     write can commit before reporting failure, so a retry first recognizes its own requeue instead
     of counting the attempt twice. Once the drain stops, the claim is left started for the next
     owner's recovery to fence, never settled here."""
-    from gateway.session_runtime_workers import tracked_write
+    from gateway.session_runtime_workers import track_mutation
 
-    async def after_commit(requeued):
-        # Tracked with the write, even if the drain awaiting it is cancelled mid-commit.
-        if requeued and _stop_accepted(authority, ref, row):
-            await _withdraw_stopped_re_offer(authority, ref, row)
-        return requeued
+    async def commit():
+        # The write, its storage retries and the Stop reconciliation are one tracked, shielded task:
+        # a drain cancelled mid-write, or a write that committed and then raised, still honors a
+        # Stop accepted after the in-write check.
+        backoff, retried = 0.0, False
+        while True:
+            try:
+                requeued = await asyncio.to_thread(
+                    _record_refusal, authority, ref, row, retried=retried, exhausted=exhausted)
+            except (OSError, sqlite3.OperationalError) as exc:
+                if authority._drain_stopping(ref, authority.sessions.get(ref.session_id)):
+                    if _stop_accepted(authority, ref, row):
+                        await _withdraw(authority, ref, row, None, attempts=_STOPPING_WITHDRAW_ATTEMPTS)
+                    raise AutomationRuntimeDeferred() from exc
+                backoff = min(max(backoff * 2, _WRITE_RETRY_MIN_S), _WRITE_RETRY_MAX_S)
+                logging.getLogger(__name__).warning(
+                    'Refusal of admission %s not recorded (%r); retrying in %.1fs', row['admission_id'], exc, backoff)
+                await asyncio.sleep(backoff)
+                retried = True
+                continue
+            if requeued and _stop_accepted(authority, ref, row):
+                await _withdraw(authority, ref, row, None)
+            return requeued
 
-    backoff, retried = 0.0, False
-    while True:
-        try:
-            return await tracked_write(authority, lambda retried=retried: _record_refusal(
-                authority, ref, row, retried=retried, exhausted=exhausted), then=after_commit)
-        except (OSError, sqlite3.OperationalError) as exc:
-            if authority._drain_stopping(ref, authority.sessions.get(ref.session_id)):
-                raise AutomationRuntimeDeferred() from exc
-            backoff = min(max(backoff * 2, _WRITE_RETRY_MIN_S), _WRITE_RETRY_MAX_S)
-            logging.getLogger(__name__).warning(
-                'Refusal of admission %s not recorded (%r); retrying in %.1fs', row['admission_id'], exc, backoff)
-            await asyncio.sleep(backoff)
-            retried = True
+    return await asyncio.shield(track_mutation(authority, commit()))
 
 
 def _stop_accepted(authority, ref, row):

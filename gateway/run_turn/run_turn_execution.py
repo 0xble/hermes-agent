@@ -1059,6 +1059,8 @@ class GatewayTurnExecutionMixin:
                 with actor_scope:
                     loop_completion_identity = await self._run_in_executor_with_context(
                         loop_completion.capture_loop_identity, session_id)
+                    from gateway.session_automation_retry import mark_chain_followup
+                    mark_chain_followup()  # the opener ran: its claim is never re-offered
                     followup_result = await self._run_agent(
                         message=next_message, context_prompt=turn_ctx.context_prompt, history=updated_history,
                         source=next_source, session_id=session_id, session_key=next_session_key,
