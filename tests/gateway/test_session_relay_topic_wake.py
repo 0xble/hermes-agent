@@ -2,6 +2,7 @@
 and admits the note as a trusted producer turn, posting nothing into the topic first and minting no
 connector provenance. Real GatewayRunner, TelegramAdapter and SessionAuthority."""
 import asyncio
+import contextlib
 
 import pytest
 import pytest_asyncio
@@ -1375,22 +1376,46 @@ def _route_change_at_commit(monkeypatch, runner, authority, key, change, order):
                 return commit
 
             def commit_during_change():
-                changing = threading.Thread(target=change, daemon=True)
+                # A barrier, not a poll: once the write holds the route's flight the change starts,
+                # and the write commits only after the change is blocked on that flight.
+                errors, waiting = [], threading.Event()
+                committing = threading.get_ident()
+                original = store.exclusive_route
 
-                def start_once_held():
-                    for _ in range(5000):
-                        if key in store._inflight_sessions:
-                            break
-                        threading.Event().wait(0.001)
-                    changing.start()
+                @contextlib.contextmanager
+                def barrier(route_key):
+                    if route_key != key:
+                        with original(route_key):
+                            yield
+                        return
+                    if threading.get_ident() != committing:
+                        waiting.set()
+                        with original(route_key):
+                            yield
+                        return
+                    with original(route_key):
+                        changing.start()
+                        assert waiting.wait(10), "the route change never reached the note's flight"
+                        yield
 
-                starter = threading.Thread(target=start_once_held, daemon=True)
-                starter.start()
+                def run_change():
+                    try:
+                        change()
+                    except BaseException as exc:  # surfaced on the test's thread below
+                        errors.append(exc)
+
+                changing = threading.Thread(target=run_change, daemon=True)
+                store.exclusive_route = barrier
                 try:
                     return commit()
                 finally:
-                    starter.join(10)
-                    changing.join(10)
+                    del store.exclusive_route
+                    if changing.is_alive() or changing.ident is not None:
+                        changing.join(10)
+                    assert changing.ident is not None, "the note's write never took the route's flight"
+                    assert not changing.is_alive(), "the route change never finished"
+                    if errors:
+                        raise errors[0]
             return commit_during_change
 
         kwargs["prepare"] = prepare_then_change
@@ -1459,3 +1484,157 @@ async def test_route_change_around_note_commit_never_loses_it(topic_gateway, mon
     for row in ran:
         assert "provenance" not in row["payload"].get("native_text_v1", {})
     assert not [item for item in sent if item[3] == 0]
+
+
+class _DrainHold:
+    """Holds every FIFO drain the authority would start until released, so a route change lands
+    deterministically after a note committed and before any drain looks at it."""
+
+    def __init__(self, monkeypatch, authority):
+        self.original, self.held, self.open, self.holding = authority._schedule, [], set(), True
+        monkeypatch.setattr(authority, "_schedule", self._schedule)
+
+    def _schedule(self, ref):
+        if self.holding and ref.session_id not in self.open:
+            if ref not in self.held:
+                self.held.append(ref)
+            return
+        self.original(ref)
+
+    def release(self, owner=None):
+        if owner is None:
+            self.holding = False
+        else:
+            self.open.add(owner)
+        refs = [ref for ref in self.held if owner is None or ref.session_id == owner]
+        self.held = [ref for ref in self.held if ref not in refs]
+        for ref in refs:
+            self.original(ref)
+
+
+async def _one_turn(authority, turns, sent):
+    await async_wait_until(lambda: len(turns) == 1, timeout=15, what="the note's one turn")
+    await _quiesce(authority)
+    assert len(turns) == 1 and turns[0].internal  # a trusted note, never a human turn
+    assert not [item for item in sent if item[3] == 0]
+
+
+@pytest.mark.asyncio
+async def test_a_handoff_release_after_commit_still_delivers_the_note(topic_gateway, monkeypatch):
+    """Router loss 1: the topic's route is released (a handoff moved its conversation elsewhere)
+    after the note committed and before its drain ran. The note belongs to the topic: it wakes the
+    topic's next conversation once, and never pulls the handed-off conversation back into the topic."""
+    runner, adapter, authority, relay, _desk, _source, sent, turns = topic_gateway
+    hold = _DrainHold(monkeypatch, authority)
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert first.accepted and turns == [] and hold.held
+    key, owner = first.session_key, authority.logical_owner(first.session_id)
+    # The handoff: topic 8 now routes to (and is bound to) the conversation, then topic 7 lets go.
+    elsewhere = adapter.build_source(chat_id="42", chat_type="dm", user_id="42", thread_id="8")
+    other_key = runner._session_key_for_source(elsewhere)
+    await runner.async_session_store.get_or_create_session(elsewhere)
+    moved = await asyncio.to_thread(runner.session_store.switch_session, other_key, first.session_id)
+    assert moved is not None and moved.session_id == first.session_id
+    authority.db.bind_telegram_topic(chat_id="42", thread_id="8", user_id="42", session_key=other_key,
+                                     session_id=first.session_id, move_session=True)
+    assert await asyncio.to_thread(runner.session_store.release_route, key, first.session_id)
+    hold.release()
+    await _one_turn(authority, turns, sent)
+    current = runner.session_store.peek_session_id(key)
+    assert current not in (None, first.session_id)  # never pulled back from the topic it moved to
+    assert runner.session_store.peek_session_id(other_key) == first.session_id
+    assert _topic_key(runner, turns[0].source) == key
+    assert not _rows(authority, owner)  # moved, never copied or cancelled
+    row, = _rows(authority, authority.logical_owner(current))
+    assert row["outcome"] == "completed" and row["admission_id"] == first.admission_id
+
+
+@pytest.mark.asyncio
+async def test_a_note_into_an_older_topic_follows_a_reset_after_commit(topic_gateway, monkeypatch):
+    """Router loss 2: a note into a topic an older session holds takes the keyed lane, whose
+    internal snapshot of the session is not a caller pin. /new after commit moves it, not cancels it."""
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    old = await runner.async_session_store.get_or_create_session(source)
+    authority.db.append_message(old.session_id, "user", "previous QA turn")
+    hold = _DrainHold(monkeypatch, authority)
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert first.accepted and first.session_id == old.session_id
+    fresh = await runner.async_session_store.reset_session(old.session_key)
+    hold.release()
+    await _one_turn(authority, turns, sent)
+    assert runner.session_store.peek_session_id(old.session_key) == fresh.session_id
+    assert [row["outcome"] for row in _rows(authority, authority.logical_owner(fresh.session_id))] == ["completed"]
+
+
+@pytest.mark.asyncio
+async def test_a_transient_lock_while_a_note_moves_does_not_lose_it(topic_gateway, monkeypatch):
+    """Router loss 3: each admission-ledger write the move needs meets one held writer. A held
+    writer commits nothing, so it is retried, never read as a refusal of the note."""
+    import sqlite3
+    runner, _adapter, authority, relay, _desk, _source, sent, turns = topic_gateway
+    hold = _DrainHold(monkeypatch, authority)
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert first.accepted and turns == [] and hold.held
+    await runner.async_session_store.reset_session(first.session_key)
+    db, execute, locked = authority.db, authority.db._execute_write, set()
+
+    def flaky(write, *args, **kwargs):
+        kind = getattr(write, "__qualname__", "").split(".")[0]
+        if kind in {"prepare_owned_write", "admit_session_input"} or "retarget" in kind:
+            if kind not in locked:
+                locked.add(kind)
+                raise sqlite3.OperationalError("database is locked")
+        return execute(write, *args, **kwargs)
+
+    monkeypatch.setattr(db, "_execute_write", flaky)
+    hold.release()
+    await _one_turn(authority, turns, sent)
+    assert locked
+
+
+@pytest.mark.asyncio
+async def test_a_note_moved_then_moved_back_runs_once(topic_gateway, monkeypatch):
+    """Router loss 4: the note leaves A for B (/new), then a failed switch restores A before B's
+    drain runs. The same note returns to A and runs there once; neither copy is cancelled unrun."""
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    store = runner.session_store
+    departed = await runner.async_session_store.get_or_create_session(source)
+    hold = _DrainHold(monkeypatch, authority)
+    first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+    assert first.accepted and first.session_id == departed.session_id
+    a = authority.logical_owner(departed.session_id)
+    fresh = await runner.async_session_store.reset_session(departed.session_key)
+    hold.release(a)
+    await async_wait_until(lambda: not [row for row in _rows(authority, a) if row["status"] == "queued"],
+                           timeout=15, what="the note leaving A")
+    assert await asyncio.to_thread(store.restore_route, departed, expected_session_id=fresh.session_id)
+    hold.release()
+    await _one_turn(authority, turns, sent)
+    assert store.peek_session_id(departed.session_key) == departed.session_id
+    ran = [row for sid in {a, authority.logical_owner(fresh.session_id)} for row in _rows(authority, sid)]
+    assert [row["outcome"] for row in ran if row["outcome"] != "cancelled"] == ["completed"]
+
+
+@pytest.mark.asyncio
+async def test_an_ended_topic_wake_drops_live_permissions_and_rebinds_the_topic(topic_gateway, monkeypatch):
+    """A conversation the relay opens on an ended topic inherits neither the topic's live /yolo nor
+    its binding: the binding names the new conversation, so no later turn heals back to the ended one."""
+    from tools import approval
+    runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
+    monkeypatch.setattr(runner, "_telegram_topic_mode_enabled", lambda source: True)
+    key = _topic_key(runner, source)
+    old = await runner.async_session_store.get_or_create_session(source)
+    db = authority.db
+    db.append_message(old.session_id, "user", "previous QA turn")
+    await asyncio.to_thread(runner._record_telegram_topic_binding, source, old)
+    approval.enable_session_yolo(key)
+    db.end_session(old.session_id, "session_reset")
+    try:
+        first = await asyncio.to_thread(_inject, relay, "note", correlation_id=CORR1)
+        assert first.accepted and first.session_id != old.session_id
+        await _one_turn(authority, turns, sent)
+        assert not approval.is_session_yolo_enabled(key)
+        binding = db.get_telegram_topic_binding(chat_id="42", thread_id="7")
+        assert binding and binding["session_id"] == first.session_id
+    finally:
+        approval.clear_session(key)

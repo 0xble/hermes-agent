@@ -1,6 +1,5 @@
 """Session-relay's private Telegram DM topic admission, not a connector event."""
 import asyncio
-import contextvars
 import json
 import logging
 import re
@@ -119,25 +118,11 @@ def no_twin(key, owner, other_identity):
     return guard
 
 
-_superseding = contextvars.ContextVar('relay_topic_superseding', default=None)
-
-
-def _supersede(admission_id, target):
-    """Write-transaction guard: the followed note leaves its old FIFO in the same commit that admits
-    it on the topic's current route, so it runs exactly once. Claimed or settled first: refuse."""
-    def guard(conn):
-        if conn.execute("UPDATE session_admissions SET status='terminal',outcome='cancelled' "
-                        "WHERE admission_id=? AND target_session_id=? AND status='queued'",
-                        (admission_id, target)).rowcount != 1:
-            raise RuntimeStoreError('stale_generation', field='followed')
-    return guard
-
-
 class TopicGuard:
     """Keep the concrete route stable through commit and run ledger checks inside SQLite."""
 
     def __init__(self, *checks):
-        self.checks = tuple(check for check in (*checks, _superseding.get()) if check is not None)
+        self.checks = tuple(check for check in checks if check is not None)
 
     def __call__(self, conn):
         for check in self.checks:
@@ -152,50 +137,137 @@ class TopicGuard:
             return write()
 
 
-async def follow(authority, ref, row):
-    """A queued unpinned topic note whose route changed before it ran (reset, rollback, handoff
-    release): admit it on the topic's current conversation exactly as a retry of the same wake would
-    be, under the same identity and every lane rule, and retire this row in that same commit. True
-    once it moved, or once the topic's route names this row's conversation again (recovery reopened
-    it after a release), so the drain claims it. False leaves the drain's refusal (pinned or not a
-    topic note, or the topic refuses it now)."""
-    from gateway.session import SessionSource
-    from hermes_cli.plugin_injection import InjectionDelivery
-    from hermes_state_runtime import get_session_admission
+def _other_identity(request_id):
+    """The same wake's identity on the other lane (origin ``relay-topic`` / keyed ``plugin``)."""
+    identity = json.loads(request_id)
+    if identity[0] == 'relay-topic':
+        return json.dumps(['plugin', PRODUCER, identity[1], identity[2]], separators=(',', ':'))
+    return json.dumps(['relay-topic', identity[2], identity[3]], separators=(',', ':'))
 
-    envelope = row['payload'].get('native_text_v1') or {}
+
+def _move_write(authority, row, old_owner, new_owner, new_session_id):
+    """Move the queued note *row* from *old_owner*'s FIFO to *new_owner*'s in one transaction: the
+    same admission (id, request, seq, correlation), its target, lineage, owner and digest re-keyed.
+    'moved', 'gone' (claimed or settled meanwhile), or 'duplicate' (the same wake already
+    committed on the new conversation, so this copy retires and that one runs)."""
+    from copy import deepcopy
+    from hermes_state_keys import admission_fingerprint
+    from hermes_state_runtime import _epoch
+
+    def write(conn):
+        _epoch(conn, authority.epoch)
+        if not conn.execute('SELECT 1 FROM sessions WHERE id=? AND ended_at IS NULL', (new_session_id,)).fetchone():
+            raise RuntimeStoreError('admission_conflict', field='session_ended')
+        current = conn.execute("SELECT status, target_session_id FROM session_admissions WHERE admission_id=?",
+                               (row['admission_id'],)).fetchone()
+        if current is None or current[0] != 'queued' or current[1] != old_owner:
+            return 'gone'
+        for identity in (row['request_id'], _other_identity(row['request_id'])):
+            if conn.execute('SELECT 1 FROM session_admissions WHERE principal_id=? AND target_session_id=? '
+                            'AND request_id=?', (row['principal_id'], new_owner, identity)).fetchone():
+                conn.execute("UPDATE session_admissions SET status='terminal',outcome='cancelled' "
+                             "WHERE admission_id=? AND status='queued'", (row['admission_id'],))
+                return 'duplicate'
+        payload = deepcopy(row['payload'])
+        payload['native_text_v1']['automation']['owner'] = new_owner
+        digest = admission_fingerprint(canonical_target=new_owner, payload={'input': payload, 'intent': row['intent']})
+        conn.execute("UPDATE session_admissions SET target_session_id=?,lineage_json=?,payload_json=?,payload_digest=? "
+                     "WHERE admission_id=? AND status='queued'",
+                     (new_owner, json.dumps([new_owner]), json.dumps(payload), digest, row['admission_id']))
+        for sid in (old_owner, new_owner):
+            conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (sid,))
+        return 'moved'
+    return authority.db._execute_write(write, session_ids=(old_owner, new_owner))
+
+
+def follows(row):
+    """Whether the queued *row* is an unpinned topic note: it belongs to its topic, not to the
+    conversation the topic routed to when it was accepted."""
+    envelope = (row.get('payload') or {}).get('native_text_v1') or {}
     automation = envelope.get('automation') or {}
-    if automation.get('follows_topic') is not True or row['principal_id'] != 'automation:' + str(envelope.get('route')):
+    return (automation.get('follows_topic') is True and row['principal_id'] == 'automation:' + str(envelope.get('route'))
+            and str(row['request_id']).startswith('['))
+
+
+def claim_while_routed(authority, ref, row, claim):
+    """*claim*, run in the route's flight while the topic still routes to *ref* when *row* is a
+    topic note; any other row's claim unchanged."""
+    if not follows(row):
+        return claim
+    store, key = authority.runner.session_store, row['payload']['native_text_v1']['route']
+
+    def guarded():
+        with store.exclusive_route(key):
+            if authority.logical_owner(store.peek_session_id(key)) != ref.session_id:
+                raise RuntimeStoreError('admission_conflict', field='automation_target_rebound')
+            return claim()
+    return guarded
+
+
+async def retarget(authority, ref, row):
+    """The single owner of a topic note's destination: its own drain, when the topic no longer
+    routes to the FIFO holding it (a /new, a failed switch's restore, a handoff's release, an ended
+    row's recovery). Under the topic lock and the route's flight, the SAME row moves to the topic's
+    current conversation (opened if the topic has none), which then drains it. Nothing is admitted
+    twice or cancelled unrun, and a held writer raises for the drain's storage retry to repeat.
+    True when the drain should re-read its FIFO (moved, gone, a duplicate retired, or the topic
+    names this FIFO again); False leaves the drain's refusal (not a topic note)."""
+    from functools import partial
+    from gateway.session import SessionSource
+    from gateway.session_authority import LiveSession
+    from gateway.session_contract import SessionRef
+    from gateway.session_runtime_workers import tracked_write
+    from gateway.session_store_async import run_store_call
+
+    if not follows(row):
         return False
-    try:
-        identity = json.loads(row['request_id'])
-    except ValueError:
-        return False
-    correlation = identity[-1] if isinstance(identity, list) and identity else None
+    envelope = row['payload']['native_text_v1']
+    key, runner = envelope['route'], authority.runner
     source = SessionSource.from_dict(envelope['source'])
-    runner = authority.runner
-    if not correlation_valid(correlation) or runner._session_key_for_source(source) != envelope['route']:
+    if _topic(source) is None or runner._session_key_for_source(source) != key:
         return False
-    delivery = InjectionDelivery(session_key=envelope['route'], correlation_id=correlation)
+    store = runner.session_store
+    async with _topic_lock(authority, key):
+        entry = await run_store_call(store.settled_live_route, key)
+        if entry is None:
+            entry, created = await runner.async_session_store.open_route(source, touch_activity=False)
+            if created:
+                await clear_boundary(runner, entry)
+                await bind_kept(runner, source, entry)
+        owner = await run_store_call(authority.logical_owner, entry.session_id)
+        if owner == ref.session_id:
+            return True
+        if owner not in authority.sessions:
+            authority.sessions[owner] = LiveSession(runner._restored_source(entry), key)
 
-    async def moved():
-        _superseding.set(_supersede(row['admission_id'], ref.session_id))
-        return await dispatch(runner, source, row['payload']['text'], None)
-
-    try:
-        await asyncio.create_task(delivery.observe(moved()))
-    except Exception:
-        logger.warning('Topic note %s could not follow its route', row['admission_id'], exc_info=True)
-    current = await asyncio.to_thread(get_session_admission, authority.db, admission_id=row['admission_id'])
-    if current is None:
-        return False
-    if current['status'] == 'queued':
-        receipt = delivery.receipt
-        return (receipt is not None and receipt.accepted and receipt.admission_id == row['admission_id']
-                and runner.session_store.peek_session_id(envelope['route']) == receipt.session_id)
-    authority._settle_cancelled(ref, row['admission_id'])
-    logger.info('Topic note %s followed route %s to %s', row['admission_id'], envelope['route'], delivery.session_id)
+        def move():
+            with store.exclusive_route(key):
+                if store.peek_session_id(key) != entry.session_id:
+                    return 'rebound'
+                return _move_write(authority, row, ref.session_id, owner, entry.session_id)
+        outcome = await tracked_write(authority, move)
+    if outcome == 'moved':
+        logger.info('Topic note %s moved with route %s to %s', row['admission_id'], key, entry.session_id)
+        authority._schedule(SessionRef(authority.profile_id, owner))
+    elif outcome == 'duplicate':
+        authority._settle_cancelled(ref, row['admission_id'])
     return True
+
+
+async def clear_boundary(runner, entry):
+    """A conversation this relay opened on a topic starts with none of the topic's earlier live
+    permissions: a /yolo or pending approvals keyed by the route, which a reset would have cleared."""
+    from gateway.session_store_async import run_store_call
+    runner._clear_session_boundary_security_state(entry.session_key, persist_yolo=False)
+    await run_store_call(runner._persist_boundary_yolo_clear, entry.session_key)
+
+
+async def bind_kept(runner, source, entry):
+    """Once a note keeps the route this relay opened, the topic's binding names it, so a later turn
+    never heals back to an ended predecessor. A route given back is never bound."""
+    from gateway.session_store_async import run_store_call
+    if runner._is_telegram_topic_lane(source):
+        await run_store_call(runner._record_telegram_topic_binding, source, entry)
 
 
 def live_session(session_id):
@@ -229,9 +301,14 @@ def _release_unadmitted(authority, key, session_id):
     if not store.release_untouched_route(
             key, session_id,
             reclaim=lambda: authority.db.discard_unused_session(session_id, patience_s=_RECLAIM_PATIENCE_S)):
-        return False
-    authority.sessions.pop(authority.logical_owner(session_id), None)
-    return True
+        return None
+    return authority.logical_owner(session_id)
+
+
+def _forget(authority, owner):
+    """Drop a reclaimed route's live entry: authority.sessions is the owner loop's."""
+    if owner is not None:
+        authority.sessions.pop(owner, None)
 
 
 async def _release_until_done(authority, key, session_id):
@@ -242,7 +319,7 @@ async def _release_until_done(authority, key, session_id):
     delay = 0.5
     while True:
         try:
-            await run_store_call(_release_unadmitted, authority, key, session_id)
+            _forget(authority, await run_store_call(_release_unadmitted, authority, key, session_id))
             return
         except (sqlite3.OperationalError, RouteRemovalUnconfirmed) as exc:
             if not reclaim_retryable(exc):
@@ -257,7 +334,7 @@ async def reclaim(runner, authority, key, session_id):
     tries, moves the work off the delivery's path, where it waits without a deadline."""
     from gateway.session_store_async import run_store_call
     try:
-        await run_store_call(_release_unadmitted, authority, key, session_id)
+        _forget(authority, await run_store_call(_release_unadmitted, authority, key, session_id))
         return
     except (sqlite3.OperationalError, RouteRemovalUnconfirmed) as exc:
         if not reclaim_retryable(exc):
@@ -366,8 +443,6 @@ async def dispatch(runner, source, content, plugin_home, *, scheduled=False):
 async def _dispatch_once(runner, source, content, plugin_home, *, scheduled=False):
     from hermes_cli.plugin_injection import active_delivery
 
-    from gateway.session_store_async import run_store_call
-
     delivery = active_delivery()
     if delivery is None and not scheduled:
         return False
@@ -384,25 +459,44 @@ async def _dispatch_once(runner, source, content, plugin_home, *, scheduled=Fals
             return False
         key = runner._session_key_for_source(source)
         async with _topic_lock(authority, key):
-            entry = await run_store_call(runner.session_store.settled_live_route, key)
-            created = False
-            if entry is None:
-                # Only the store operation that published the route owns it: a route a human opened
-                # meanwhile, joined in flight, or recovered from state.db is never this wake's to take back.
-                entry, created = await runner.async_session_store.open_route(source, touch_activity=False)
-            if delivery is None:
-                # The mailbox schedules without a receipt and owns retries on the keyed lane.
-                accepted = await _keyed_lane(runner, key, content, plugin_home, entry)
-                if created and not accepted:
-                    await reclaim(runner, authority, key, entry.session_id)
-                return accepted
-            if not created:
-                if (settled := await settle_held(authority, delivery, key, entry.session_id, content)) is not None:
-                    return settled
-                if await run_store_call(classify, authority, entry) not in WAKEABLE:
-                    # A human turn, or an older session, already owns this topic: keep its route.
-                    return await _keyed_lane(runner, key, content, plugin_home, entry)
-            return await _admit(runner, authority, adapter, source, key, entry, content, plugin_home, created)
+            accepted, entry, created = await _dispatch_locked(runner, authority, adapter, source, key, content,
+                                                              plugin_home, delivery)
+            if accepted and created:
+                await bind_kept(runner, source, entry)
+            return accepted
+
+
+async def _dispatch_locked(runner, authority, adapter, source, key, content, plugin_home, delivery):
+    """``(accepted, entry, created)`` for one note under the topic lock."""
+    from gateway.session_store_async import run_store_call
+    entry = await run_store_call(runner.session_store.settled_live_route, key)
+    created = False
+    if entry is None:
+        # Only the store operation that published the route owns it: a route a human opened
+        # meanwhile, joined in flight, or recovered from state.db is never this wake's to take back.
+        entry, created = await runner.async_session_store.open_route(source, touch_activity=False)
+        if created:
+            await clear_boundary(runner, entry)
+    if delivery is None:
+        # The mailbox schedules without a receipt and owns retries on the keyed lane.
+        try:
+            accepted = await _keyed_lane(runner, key, content, plugin_home, entry)
+        except Exception as exc:
+            # A held writer committed nothing: give back the route it opened, then let the
+            # mailbox retry. Any other failure may follow a commit, so the route stays.
+            if created and lock_refusal(exc):
+                await reclaim(runner, authority, key, entry.session_id)
+            raise
+        if created and not accepted:
+            await reclaim(runner, authority, key, entry.session_id)
+        return accepted, entry, created
+    if not created:
+        if (settled := await settle_held(authority, delivery, key, entry.session_id, content)) is not None:
+            return settled, entry, created
+        if await run_store_call(classify, authority, entry) not in WAKEABLE:
+            # A human turn, or an older session, already owns this topic: keep its route.
+            return await _keyed_lane(runner, key, content, plugin_home, entry), entry, created
+    return await _admit(runner, authority, adapter, source, key, entry, content, plugin_home, created), entry, created
 
 
 def committed_source(authority, entry, source):

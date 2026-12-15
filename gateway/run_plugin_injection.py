@@ -649,12 +649,14 @@ class GatewayPluginInjectionMixin:
                 return False
             entry = current_entry
 
+        # The outer topic dispatch's snapshot (``topic_locked``) is not a caller pin: its note follows the topic.
+        pinned = expected_session_id is not None and not topic_locked
         from gateway.session_identity import replace_source
         source = replace_source(self._restored_source(entry))
         if source.platform == Platform.LOCAL:
             return await self._dispatch_plugin_local_injection(
                 source, entry, content=content, plugin_id=plugin_id, plugin_home=plugin_home,
-                pinned=expected_session_id is not None)
+                pinned=pinned)
         if not self._plugin_messaging_session_owned(session_key, plugin_home=plugin_home, plugin_id=plugin_id):
             return False
         if not self._plugin_injection_authorized(source, plugin_id=plugin_id, target=f"session={session_key}"):
@@ -672,7 +674,7 @@ class GatewayPluginInjectionMixin:
                 if topic_locked:
                     raise session_relay_topic.TopicEnded(session_key)
                 return await session_relay_topic.recover_keyed(
-                    self, source, session_key, content, plugin_home, expected_session_id is not None)
+                    self, source, session_key, content, plugin_home, pinned)
 
         event = MessageEvent(
             text=content, message_type=MessageType.TEXT, source=source, internal=True,
@@ -690,7 +692,7 @@ class GatewayPluginInjectionMixin:
             async with self._plugin_injection_scope(source):
                 admitted = await self._admit_plugin_injection(
                     adapter, source, session_key=session_key, session_id=entry.session_id,
-                    content=content, plugin_id=plugin_id, pinned=expected_session_id is not None)
+                    content=content, plugin_id=plugin_id, pinned=pinned)
                 if admitted is not None:
                     return admitted
                 # True only on the adapter's admission receipt: a busy queue can refuse the event
@@ -709,7 +711,7 @@ class GatewayPluginInjectionMixin:
             if topic_locked:
                 raise
             return await session_relay_topic.recover_keyed(
-                self, source, session_key, content, plugin_home, expected_session_id is not None)
+                self, source, session_key, content, plugin_home, pinned)
         logger.info(
             "Plugin message injection dispatched: plugin=%s session=%s session_id=%s",
             plugin_id, session_key, entry.session_id,

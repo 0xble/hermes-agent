@@ -1367,11 +1367,15 @@ class SessionAuthority:
             live.rescan = False  # a _schedule from here on may not be visible to this claim's read
             # The row these checks validated, never whichever is first when the write runs: a
             # cancellation commits from a worker thread and can advance the FIFO at any point.
-            row = await tracked_write(self, partial(claim_session_input, self.db, epoch=self.epoch,
-                                                    session_id=ref.session_id, _guard=self._admission_gate(owned_work=True),
-                                                    head=first['admission_id'] if first is not None else None,
-                                                    passing=passing),
-                                      then=partial(self._stamp_claim, ref, live))
+            claim = partial(claim_session_input, self.db, epoch=self.epoch,
+                            session_id=ref.session_id, _guard=self._admission_gate(owned_work=True),
+                            head=first['admission_id'] if first is not None else None, passing=passing)
+            if first is not None:
+                # A topic note is claimed only while its topic still routes here, in the route's flight:
+                # a route change between the check above and this commit sends it back to retarget.
+                from gateway.session_relay_topic import claim_while_routed
+                claim = claim_while_routed(self, ref, first, claim)
+            row = await tracked_write(self, claim, then=partial(self._stamp_claim, ref, live))
             # Input scheduled while this claim's transaction ran may postdate its read: re-read
             # instead of letting the drain exit idle over a committed admission.
             return (False if row is None and live.rescan else row), first
@@ -1431,7 +1435,7 @@ class SessionAuthority:
     async def _claim_with_retry(self, ref, live):
         """The drain's next ``(row, first)``, waiting out transient storage and a classic turn on the
         route; None when the drain must exit (paused, or stopping with committed rows left queued)."""
-        backoff, conflicted, refusing, followed = 0.0, None, None, set()
+        backoff, conflicted, refusing = 0.0, None, None
         while True:
             # The refusal handling's own reads and writes share the claim's storage retry, which finishes
             # that exact refusal first: once its cancellation commits, the claim no longer sees the row.
@@ -1449,7 +1453,7 @@ class SessionAuthority:
                         from gateway.session_lost_chat import settle_lost_chat
                         if await settle_lost_chat(self, ref, live):
                             continue
-                    if exc.reason == 'admission_conflict':
+                    if exc.reason in ('admission_conflict', 'not_found'):
                         # A verdict on the head alone (its route or binding moved under it) that every drain
                         # repeats: pausing behind it strands the FIFO for good. Refused only once the same
                         # head conflicted twice, read after each: never a successor a cancel advanced to.
@@ -1461,12 +1465,13 @@ class SessionAuthority:
                             conflicted = head
                             continue
                         if head is not None:
-                            # An unpinned topic note follows its topic's route instead (session_relay_topic).
-                            from gateway.session_relay_topic import follow
-                            if head not in followed and await follow(self, ref, head_row):
-                                followed.add(head)
+                            # An unpinned topic note belongs to its topic: it moves to the topic's
+                            # current conversation instead (session_relay_topic.retarget).
+                            from gateway.session_relay_topic import retarget
+                            if await retarget(self, ref, head_row):
                                 conflicted = None
                                 continue
+                        if head is not None and exc.reason == 'admission_conflict':
                             refusing = head, exc.reason
                             refused = await self._refuse_head(ref, *refusing)
                             refusing = None
