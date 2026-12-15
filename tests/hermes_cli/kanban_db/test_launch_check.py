@@ -535,7 +535,9 @@ def _malformed():
                        ("Anthropic-Ratelimit-Unified-5h-Utilization", "-3"),
                        ("Anthropic-Ratelimit-Unified-7d-Reset", "inf"),
                        ("Anthropic-Ratelimit-Unified-5h-Reset", "garbage"),
-                       ("Anthropic-Ratelimit-Unified-5h-Reset", str(int(NOW - 60)))):
+                       ("Anthropic-Ratelimit-Unified-5h-Reset", str(int(NOW - 60))),
+                       ("Anthropic-Ratelimit-Unified-7d-Reset", "1e30"),
+                       ("Anthropic-Ratelimit-Unified-5h-Reset", "1e30")):
         cred = _claude("bad", week=0.1)
         _signals(cred)[key] = value
         cases.append(cred)
@@ -588,3 +590,37 @@ def test_released_pin_reads_proxy_state_for_its_claude_mapping_chain(kanban_home
     verdict = klc.check(_task(0, model_override="@mm"), config, now=NOW)
     assert (verdict.launch, verdict.release_pin) == (True, True)
     assert reads == [1]
+
+
+@pytest.mark.parametrize("error", ["incomplete", "bad_status", "oserror"])
+def test_truncated_proxy_response_parks_through_the_dispatcher(kanban_home, monkeypatch, error):
+    """A truncated or malformed management response is unreadable state: the card parks off
+    Claude instead of reaching the dispatcher's launch-anyway handler."""
+    import http.client
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def read(self):
+            if error == "incomplete":
+                raise http.client.IncompleteRead(b'{"files": [')
+            if error == "bad_status":
+                raise http.client.BadStatusLine("garbage")
+            raise ConnectionResetError("reset")
+
+    monkeypatch.setattr(klc, "_CPA_CACHE", {"at": 0.0, "files": None, "url": "", "failed_at": 0.0})
+    monkeypatch.setattr(klc, "_cpa_key", lambda _cfg: "k")
+    monkeypatch.setattr(klc.urllib.request, "urlopen", lambda *_a, **_k: Response())
+    config = _config(cpa_url="http://127.0.0.1:9")
+    monkeypatch.setattr(kbd, "_assignee_scope", _scope(config))
+    spawned = []
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="claude only", assignee="default")
+        result = kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: spawned.append(a))
+        assert spawned == []
+        assert _get(conn, tid).status == "scheduled"
+        assert [t for t, _ in result.launch_parked] == [tid]

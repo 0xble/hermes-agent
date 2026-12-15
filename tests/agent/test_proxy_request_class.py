@@ -194,15 +194,22 @@ def test_agent_turn_and_route_change_on_wire(monkeypatch):
                     ("direct.example.test", None)]
 
 
+@pytest.mark.parametrize("card", [None, "t_card"])
 @pytest.mark.parametrize("intervention", ["steer", "redirect"])
-def test_human_intervention_promotes_goal_loop_on_wire(monkeypatch, intervention):
-    from run_agent import AIAgent
+def test_human_intervention_promotes_goal_loop_on_wire(monkeypatch, intervention, card):
+    """A person steering the turn promotes its primary and blocking auxiliary calls, inside a
+    Kanban card too: those carry no card header, so the card floor never delays the reply."""
+    import contextlib
 
-    primary, auxiliary = [], []
+    from run_agent import AIAgent
+    from agent.proxy_request_class import CARD_HEADER, kanban_card_scope
+
+    primary, auxiliary, aux_cards = [], [], []
     correction = "Use the narrower scope"
 
     def handle_aux(request):
         auxiliary.append(request.headers.get(HEADER))
+        aux_cards.append(request.headers.get(CARD_HEADER))
         return _chat_response(request)
 
     def call_aux():
@@ -232,16 +239,18 @@ def test_human_intervention_promotes_goal_loop_on_wire(monkeypatch, intervention
                          skip_context_files=True, skip_memory=True, skip_background_review=True)
         monkeypatch.setattr(agent, "_disable_streaming", True, raising=False)
         try:
-            first = agent.run_conversation("Wake", turn_origin="goal_loop")
-            assert first["final_response"] == "ok"
-            assert first["user_intervened"] is True
-            call_aux()  # Outside the turn, compression gets its standalone default again.
-            assert agent.run_conversation("Wake again", turn_origin="goal_loop")["final_response"] == "ok"
+            with kanban_card_scope(card) if card else contextlib.nullcontext():
+                first = agent.run_conversation("Wake", turn_origin="goal_loop")
+                assert first["final_response"] == "ok"
+                assert first["user_intervened"] is True
+                call_aux()  # Outside the turn, compression gets its standalone default again.
+                assert agent.run_conversation("Wake again", turn_origin="goal_loop")["final_response"] == "ok"
         finally:
             agent.close()
     assert [request_class for request_class, _ in primary] == ["background", "interactive", "background"]
     assert correction.encode() in primary[1][1]
     assert auxiliary == ["background", "interactive", "background", "background"]
+    assert aux_cards == ([card, None, card, card] if card else [None] * 4)
 
 
 @pytest.mark.parametrize(("mode", "endpoint"), [("chat_completions", "chat/completions"),
@@ -524,3 +533,28 @@ def test_card_header_separates_card_work_from_other_background(monkeypatch):
             assert apply_turn_request_class(steered, {})["extra_headers"] == {HEADER: "interactive"}
         spoofed = {"extra_headers": {CARD_HEADER: "t_other"}}
         assert apply_turn_request_class(cron, spoofed)["extra_headers"] == {HEADER: "background"}
+
+def test_configured_default_card_header_never_reaches_the_wire(monkeypatch):
+    """A provider's configured default headers cannot name a card: only the card scope sets it."""
+    from agent.proxy_request_class import CARD_HEADER, apply_aux_request_class, kanban_card_scope
+
+    sent = []
+
+    def handle(request):
+        sent.append((request.headers.get(HEADER), request.headers.get(CARD_HEADER)))
+        return _chat_response(request)
+
+    client = OpenAI(api_key="test", base_url=PROXY, http_client=httpx.Client(transport=httpx.MockTransport(handle)),
+                    default_headers={CARD_HEADER: "t_configured", HEADER: "interactive", "X-Proxy-Option": "kept"})
+    protect_request_class_redirects(client)
+    assert client.default_headers.get("X-Proxy-Option") == "kept"
+    monkeypatch.setenv("HERMES_TURN_ORIGIN", "cron")
+    with frozen_runtime_config(_config()):
+        kwargs = apply_aux_request_class(client, {"model": MODEL, "messages": MESSAGES}, NAMED,
+                                         "chat_completions", "compression")
+        client.chat.completions.create(**kwargs)
+        client.chat.completions.create(model=MODEL, messages=MESSAGES)  # not an opted-in call
+        with kanban_card_scope("t_card"):
+            client.chat.completions.create(**apply_aux_request_class(
+                client, {"model": MODEL, "messages": MESSAGES}, NAMED, "chat_completions", "compression"))
+    assert sent == [("background", None), (None, None), ("background", "t_card")]

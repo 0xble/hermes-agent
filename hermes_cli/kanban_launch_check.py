@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import fnmatch
+import http.client
 import json
 import logging
 import math
@@ -209,15 +210,21 @@ def _fetch_cpa_files(cfg: Mapping[str, Any], url: str) -> Optional[list[dict[str
     try:
         with urllib.request.urlopen(request, timeout=5) as response:
             body = json.loads(response.read() or b"{}")
-    except (urllib.error.URLError, OSError, ValueError, TimeoutError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError, TimeoutError):
+        # A truncated or malformed response (IncompleteRead, BadStatusLine) is unreadable state,
+        # which keeps cards off Claude; it must never reach the dispatcher's launch-anyway handler.
         logger.debug("kanban launch check: CLIProxyAPI auth-files unreadable", exc_info=True)
         return None
     files = body.get("files") if isinstance(body, dict) else None
     return files if isinstance(files, list) else None
 
 
+_MAX_EPOCH = 253402300799.0
+
+
 def _epoch(value: Any) -> Optional[float]:
-    """A finite epoch, or None. NaN, infinities and unparseable text are not timestamps."""
+    """A finite, in-range epoch, or None. NaN, infinities, absurd magnitudes and unparseable text
+    are not timestamps."""
     if value in (None, "") or isinstance(value, bool):
         return None
     try:
@@ -229,7 +236,8 @@ def _epoch(value: Any) -> Optional[float]:
             out = datetime.fromisoformat(str(value)).timestamp()
         except (ValueError, OverflowError):
             return None
-    return out if math.isfinite(out) else None
+    # Year 9999 at most: a park deadline must fit SQLite's signed 64-bit integer.
+    return out if math.isfinite(out) and abs(out) <= _MAX_EPOCH else None
 
 
 def _float(value: Any) -> Optional[float]:

@@ -92,7 +92,13 @@ async def _async_strip_on_redirect(request: httpx.Request) -> None:
 
 
 def protect_request_class_redirects(sdk_client: Any) -> None:
-    """Keep HTTP redirect behavior intact while containing the proxy-only header."""
+    """Keep HTTP redirect behavior intact while containing the proxy-only headers, and drop them
+    from the client's configured default headers so only the request class and card scope set them."""
+    custom = getattr(sdk_client, "_custom_headers", None)
+    if isinstance(custom, dict):
+        owned = {name.lower() for name in _PROXY_HEADERS}
+        for name in [k for k in custom if isinstance(k, str) and k.lower() in owned]:
+            del custom[name]
     client = getattr(sdk_client, "_client", None)
     if client is None:
         return
@@ -164,7 +170,14 @@ def apply_aux_request_class(client: Any, kwargs: dict, provider: str, api_mode: 
             if task == "title_generation":
                 return _with_class(kwargs, "background")
             bound = _AUX_REQUEST_CLASS.get()
-            request_class = "background" if _KANBAN_CARD.get() else (bound() if callable(bound) else bound)
+            if callable(bound):
+                # The live turn's class already marks card work background and honors a person
+                # steering that turn, whose blocking auxiliaries must not wait behind the card floor.
+                request_class = bound()
+            elif _KANBAN_CARD.get():
+                request_class = "background"
+            else:
+                request_class = bound
             return _with_class(kwargs, request_class or ("background" if task in _BACKGROUND_TASKS else "interactive"))
     except Exception:
         logger.debug("Skipping auxiliary request class", exc_info=True)
