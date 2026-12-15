@@ -584,11 +584,11 @@ def test_an_oversized_leading_summary_keeps_the_live_ask(form, last_resort):
     else:
         content = [{'type': 'text', 'text': handoff}, {'type': 'text', 'text': 'LIVE-ASK'}]
     carrier = {'role': 'user', 'content': content, '_compressed_summary': True}
-    # A closing reasoning sidecar past the row cap keeps the pinned rows over budget, so the
-    # last-resort variant reaches the projection rather than fitting after the tool pass.
+    # Pinned system rows force projection even after oversized reasoning is removed.
     closing = ({'role': 'assistant', 'content': REPLY, 'reasoning': 'r' * RESULT_ROW_CAP} if last_resort
                else {'role': 'assistant', 'content': REPLY})
-    snapshot = [carrier] + (_tool_messages(20, 100_000)[1:-1] if last_resort else []) + [closing]
+    pinned = [{'role': 'system', 'content': 'p' * 30000} for _ in range(9 if last_resort else 0)]
+    snapshot = pinned + [carrier] + (_tool_messages(20, 100_000)[1:-1] if last_resort else []) + [closing]
     value = stored_result(_result(snapshot, _compressed=True, _messages_are_turn_suffix=True),
                           user_message='LIVE-ASK', stored_at=100.0)
     assert _row_size(value) <= RESULT_ROW_CAP
@@ -645,3 +645,52 @@ def test_an_oversized_turn_user_row_is_not_stored_uncut():
     history = APIServerAdapter._build_response_conversation_history([], ask, result, REPLY)
     assert any(m.get('role') == 'user' and m.get('content') == ask for m in history)
     assert history[-1] == {'role': 'assistant', 'content': REPLY}
+
+@pytest.mark.parametrize('script', [False, True])
+def test_cron_document_reuses_the_exact_answer(script):
+    answer = 'answer\r\nmore\r' * 12000
+    logged = answer.replace('\r\n', '\n').replace('\r', '\n')
+    doc = ('header\n---\n\n' + answer + '\n' if script else
+           f'prompt\n**Response Characters:** {len(logged)}\n## Response\n\n{logged}\n')
+    cron = [True, doc, answer, None]
+    row = stored_result(_result([], final_response=answer, cron_result=cron), user_message='', stored_at=1)
+    assert _row_size(row) <= RESULT_ROW_CAP
+    assert load_result(json.dumps(row))['result']['cron_result'] == cron
+
+
+def test_optional_replay_is_bounded_even_below_the_row_limit():
+    messages = _tool_messages(1, 8)
+    messages[1]['tool_calls'][0]['function'] = {'name': 'call', 'arguments': json.dumps({'x': 'x' * 60000})}
+    messages[-1]['reasoning'] = 'r' * 60000
+    messages.insert(0, {'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': 'x' * 60000}}]})
+    row = stored_result(_result(messages, _compressed=True), user_message='q', stored_at=1)
+    replay = load_result(json.dumps(row))['result']['messages']
+    assert all(_row_size(m) <= MESSAGE_CONTENT_CAP for m in replay)
+    _assert_every_tool_has_its_call(replay)
+    assert replay[-1]['content'] == REPLY
+
+
+@pytest.mark.parametrize('handoff', [False, True])
+@pytest.mark.parametrize('pressure', [False, True])
+def test_compressed_live_image_and_promoted_reply_replay(handoff, pressure):
+    from agent.context_compressor import _SUMMARY_END_MARKER
+    from agent.turn_context import substitute_api_content
+    from gateway.platforms.api_server import APIServerAdapter
+    ask = [{'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + 'a' * 80000}}]
+    prefix = [{'type': 'text', 'text': 'HANDOFF\n\n' + _SUMMARY_END_MARKER + '\n\n'}] if handoff else []
+    answer = 'a reply ' * 9000
+    messages: list[dict] = [{'role': 'system', 'content': 's' * 30000} for _ in range(8 if pressure else 0)]
+    messages += [{'role': 'user', 'content': prefix + ask, '_compressed_summary': handoff},
+                 {'role': 'assistant', 'content': '', 'api_content': answer}]
+    row = stored_result(_result(messages, final_response=answer, _compressed=True), user_message=ask, stored_at=1)
+    assert _row_size(row) <= RESULT_ROW_CAP
+    assert 'data:image' not in json.dumps(row)
+    result = load_result(json.dumps(row))['result']
+    history = APIServerAdapter._build_response_conversation_history([], ask, result, answer)
+    assert any(m['role'] == 'user' and m['content'] == ask for m in history)
+    if handoff:
+        assert any('HANDOFF' in str(m['content']) for m in history)
+    closing = history[-1].copy()
+    assert closing['content'] == ''
+    substitute_api_content(closing)
+    assert closing['content'] == answer

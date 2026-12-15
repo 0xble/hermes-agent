@@ -102,7 +102,7 @@ def cap_result(result, *, content_cap=MESSAGE_CONTENT_CAP, roles=None, reasoning
     """Shorten every over-long message ``content``, string or the text parts of a list (only roles
     in *roles* when given), and the
     ``last_reasoning`` string of a ``{'result': ..., 'usage': ...}`` row, including results already
-    marked as a turn suffix. No message is removed, so every tool call keeps its result. The
+    marked as a turn suffix. Oversized call structure costs the entire call group. The
     closing assistant message that carries ``final_response`` is never shortened: encode_result
     stores it once by reference, so the exact reply survives in chained Responses history.
 
@@ -143,13 +143,34 @@ def cap_result(result, *, content_cap=MESSAGE_CONTENT_CAP, roles=None, reasoning
                 message = {k: v for k, v in message.items() if k != 'api_content'}
                 message['content'] = short
                 changed = True
-            elif in_scope and isinstance(message, dict) and _over(message.get('api_content'), content_cap):
+            elif index != reply and in_scope and isinstance(message, dict) and _over(message.get('api_content'), content_cap):
                 # An oversized sidecar is optional (replay falls back to content), so it is shed
                 # even when the visible content is short.
                 message = {k: v for k, v in message.items() if k != 'api_content'}
                 changed = True
+            if in_scope and isinstance(message, dict):
+                bounded = _replay_row(message, value.get('final_response') if index == reply else None, content_cap)
+                changed |= bounded is not message
+                message = bounded
             capped.append(message)
         if changed:
+            # Structural data alone exceeded the budget. Shed the group atomically,
+            # projecting any summary it carries into a standalone handoff.
+            from agent.context_compressor import is_compaction_summary_message
+            omit = set()
+            for i, item in enumerate(capped):
+                if item is None and isinstance(messages[i], dict):
+                    omit.update(_call_group(messages, i))
+            if omit:
+                for i in omit:
+                    m = messages[i]
+                    if i == reply:
+                        capped[i] = _closing_row(m, value['final_response'])
+                    elif is_compaction_summary_message(m):
+                        capped[i] = {'role': 'assistant', '_compressed_summary': True, 'content': _bounded_text(m)}
+                    else:
+                        capped[i] = None
+                capped = [m for i, m in enumerate(capped) if i not in omit or m is not None]
             changes['messages'] = capped
     if not changes:
         return result
@@ -170,7 +191,61 @@ def _reply_index(value):
         return None
     last = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], dict)
                  and messages[i].get('role') == 'assistant'), None)
-    return last if last is not None and messages[last].get('content') == reply else None
+    return last if last is not None and reply in (messages[last].get('content'), messages[last].get('api_content')) else None
+
+
+def _size(value):
+    return len(_json(value).encode('utf-8', errors='replace'))
+
+
+def _reference_live_media(result, user_message):
+    """Compressed history replaces the request. Keep its position, not another inline upload."""
+    from agent.context_compressor import split_user_originated_turn
+    from agent.turn_context import reanchor_current_turn_user_idx
+    value = result.get('result')
+    if not (isinstance(value, dict) and value.get('_compressed') and isinstance(user_message, list)
+            and isinstance(messages := value.get('messages'), list)):
+        return result
+    index = reanchor_current_turn_user_idx(messages, user_message)
+    if index < 0 or _size(messages[index]) <= MESSAGE_CONTENT_CAP:
+        return result
+    handoff, live = split_user_originated_turn(messages[index])
+    if not live or live.get('content') != user_message:
+        return result
+    anchor = {'role': 'user', 'content': '[admitted input]', '_admitted_input': True}
+    replacement = [handoff, anchor] if handoff else [anchor]
+    return dict(result, result=dict(value, messages=messages[:index] + replacement + messages[index + 1:]))
+
+
+def _replay_row(message, reply, cap):
+    """Budget the serialized replay row excluding fields encoded by reference."""
+    refs = {k: v for k, v in message.items() if k in ('content', 'api_content') and reply and v == reply}
+    measured = {**message, **dict.fromkeys(refs)}
+    if _size(measured) <= cap:
+        return message
+    # Keep protocol structure. Never slice JSON arguments into invalid calls.
+    row = {k: v for k, v in measured.items() if k in (
+        'role', 'content', 'tool_calls', 'tool_call_id', '_compressed_summary', '_admitted_input', 'display_kind')}
+    content = row.get('content')
+    if isinstance(content, list):
+        from agent.context_compressor import _part_text
+        row['content'] = [part for part in content if isinstance(_part_text(part), str)]
+        if not row['content']:
+            row['content'] = '[media omitted]'
+    if _size({**row, 'content': ''}) > cap:
+        return None
+    budget = cap
+    while _size(row) > cap:
+        budget //= 2
+        if not budget:
+            return None
+        if isinstance(row.get('content'), list):
+            row['content'] = _cut_parts(row, budget)
+        elif isinstance(row.get('content'), str):
+            row['content'] = _cut_content(row, budget)
+        else:
+            return None
+    return {**row, **refs}
 
 
 def _row_bytes(value, stored_at):
@@ -183,7 +258,8 @@ def stored_result(result, *, user_message, stored_at):
     Keep the exact final reply in its canonical field. Shed oversized transcript payloads,
     then whole call groups, retaining the compaction summary of a compressed transcript.
     """
-    compact = cap_result(compact_result(result, user_message=user_message))
+    compact = compact_result(result, user_message=user_message)
+    compact = cap_result(_reference_live_media(compact, user_message))
     value = encode_result(compact)
     if _row_bytes(value, stored_at) <= RESULT_ROW_CAP:
         return {**value, 'stored_at': stored_at}
@@ -249,6 +325,7 @@ def _bound_transcript(compact, stored_at, user_message=None):
     reply = _reply_index(inner)
     if reply is not None:
         pinned = pinned | {reply}
+    pinned.update(i for i, m in enumerate(messages) if _role(m) == 'user' and m.get('_admitted_input'))
     order = [i for i in range(len(messages)) if i not in pinned]
     value = encode_result(dict(compact, result=inner))
     dropped = 0
@@ -291,13 +368,19 @@ def _bounded_text(message, keep=TOOL_CONTENT_FLOOR):
     return _cut_content(message, keep) if isinstance(content, str) else None
 
 
+def _closing_row(message, reply):
+    if message.get('api_content') == reply and message.get('content') != reply:
+        return {'role': 'assistant', 'content': '', 'api_content': reply}
+    return {'role': 'assistant', 'content': reply}
+
+
 def _retry_outcome(compact, inner, summary_rows, reply_row, total, text_cap=TOOL_CONTENT_FLOOR):
     """Last resort: every field except the transcript, which recovery and unknown-resolution read
     (cron_result, interrupt_message, error...), plus each compaction summary and the reasoning
     shortened to *text_cap* bytes (dropped at 0)."""
     from agent.context_compressor import is_compaction_summary_message, split_user_originated_turn
     if not text_cap:
-        summary_rows = []
+        summary_rows = [m for m in summary_rows if _role(m) == 'user' and m.get('_admitted_input')]
     rows = []
     for m in summary_rows:
         if not isinstance(m, dict):
@@ -310,12 +393,12 @@ def _retry_outcome(compact, inner, summary_rows, reply_row, total, text_cap=TOOL
         else:
             rows.append(m)
     # A tool-role row that carries a summary keeps its text as an assistant row: its calls are gone.
-    summary = [{'role': 'assistant' if m['role'] == 'tool' else m['role'], 'content': text,
+    summary = [m if m.get('_admitted_input') else {'role': 'assistant' if m['role'] == 'tool' else m['role'], 'content': text,
                 **({'_compressed_summary': True} if m.get('_compressed_summary') else {})}
                for m in rows
                if (m.get('role') in ('user', 'assistant', 'system')
                    or (m.get('role') == 'tool' and is_compaction_summary_message(m)))
-               and (text := _bounded_text(m, text_cap))]
+               and (m.get('_admitted_input') or (text := _bounded_text(m, text_cap)))]
     minimal = {k: v for k, v in inner.items() if k != 'messages'}
     if isinstance(minimal.get('last_reasoning'), str):
         if short := _cut(minimal['last_reasoning'], text_cap):
@@ -325,7 +408,7 @@ def _retry_outcome(compact, inner, summary_rows, reply_row, total, text_cap=TOOL
     minimal['_messages_dropped'] = max(0, total - len(summary) - (reply_row is not None))
     # The closing reply keeps only role and content: encode_result stores that content by
     # reference, while reasoning and provider replay sidecars would defeat the row budget.
-    reply = [{'role': 'assistant', 'content': reply_row.get('content')}] if reply_row is not None else []
+    reply = [_closing_row(reply_row, inner['final_response'])] if reply_row is not None else []
     minimal['messages'] = summary + reply
     # Keep sibling top-level fields (session_usage...) that settlement recovery republishes.
     return {**{k: v for k, v in compact.items() if k != 'result'}, 'result': minimal}
@@ -398,12 +481,17 @@ def compact_result(result, *, user_message=None):
 _STORED = '_stored'
 
 
+def _lf(text):
+    return text.replace('\r\n', '\n').replace('\r', '\n')
+
+
 def encode_result(result):
     """The stored row keeps the reply once. When the turn's closing assistant message carries
     exactly ``final_response``, its ``content`` is stored as null and the envelope gets
     ``reply_ref: <that message's index>``. When a cron settlement's ``cron_result[2]`` equals
     ``final_response``, it is stored as null and the envelope gets ``cron_ref: true``. The row
-    carries ``_stored: {v: 1, ...}`` only when one of them applies. Retirement drops ``messages``
+    also references promoted ``api_content`` and the raw or LF-normalized cron archive body.
+    Retirement drops ``messages``
     and keeps ``final_response``, so a deleted session's exact retry still has its reply. A result
     that already has ``_stored`` is stored whole with that value escaped as ``{v: 1, raw: ...}``."""
     if not isinstance(result, dict):
@@ -419,14 +507,25 @@ def encode_result(result):
     changes, envelope = {}, {}
     if isinstance(value.get('messages'), list):
         messages = list(value['messages'])
-        last = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], dict)
-                     and messages[i].get('role') == 'assistant'), None)
-        if last is not None and messages[last].get('content') == reply:
-            messages[last] = {**messages[last], 'content': None}
-            changes['messages'], envelope['reply_ref'] = messages, last
+        last = _reply_index(value)
+        if last is not None:
+            message = dict(messages[last])
+            for field, key in (('content', 'reply_ref'), ('api_content', 'api_ref')):
+                if message.get(field) == reply:
+                    message[field], envelope[key] = None, last
+            messages[last] = message
+            changes['messages'] = messages
     cron = value.get('cron_result')
     if isinstance(cron, list) and len(cron) == 4 and cron[2] == reply:
         changes['cron_result'], envelope['cron_ref'] = [cron[0], cron[1], None, cron[3]], True
+        # Script archives contain raw stdout. Model archives normalize line endings.
+        if isinstance(cron[1], str):
+            for mode, body in (('raw', reply), ('lf', _lf(reply))):
+                prefix, match, suffix = cron[1].rpartition(body)
+                if match:
+                    changes['cron_result'][1] = [prefix, suffix]
+                    envelope['document_ref'] = mode
+                    break
     if not envelope:
         return result
     return {**result, 'result': {**value, **changes}, _STORED: {'v': 1, **envelope}}
@@ -446,20 +545,28 @@ def load_result(text):
         return result
     value = result.get('result')
     keys = envelope.keys() - {'v'}
-    if not (keys and keys <= {'reply_ref', 'cron_ref'} and type(envelope.get('v')) is int and envelope['v'] == 1
+    if not (keys and keys <= {'reply_ref', 'api_ref', 'cron_ref', 'document_ref'} and type(envelope.get('v')) is int and envelope['v'] == 1
             and isinstance(value, dict) and isinstance(reply := value.get('final_response'), str)):
         return result
-    ref, messages, cron = envelope.get('reply_ref'), value.get('messages'), value.get('cron_result')
-    if 'reply_ref' in keys and not (
-            type(ref) is int and isinstance(messages, list) and 0 <= ref < len(messages)
-            and isinstance(messages[ref], dict) and messages[ref].get('role') == 'assistant'
-            and messages[ref].get('content', 0) is None):
-        return result
+    messages, cron = value.get('messages'), value.get('cron_result')
+    fields = {'reply_ref': 'content', 'api_ref': 'api_content'}
+    for key in keys & fields.keys():
+        ref = envelope[key]
+        if not (type(ref) is int and isinstance(messages, list) and 0 <= ref < len(messages)
+                and isinstance(messages[ref], dict) and messages[ref].get('role') == 'assistant'
+                and messages[ref].get(fields[key], 0) is None):
+            return result
     if 'cron_ref' in keys and not (envelope['cron_ref'] is True and isinstance(cron, list)
                                    and len(cron) == 4 and cron[2] is None):
         return result
-    if 'reply_ref' in keys:
-        messages[ref] = {k: reply if k == 'content' else v for k, v in messages[ref].items()}
+    if 'document_ref' in keys:
+        mode = envelope['document_ref']
+        if not ('cron_ref' in keys and mode in ('raw', 'lf') and isinstance(cron[1], list)
+                and len(cron[1]) == 2 and all(isinstance(x, str) for x in cron[1])):
+            return result
+        cron[1] = cron[1][0] + (reply if mode == 'raw' else _lf(reply)) + cron[1][1]
+    for key in keys & fields.keys():
+        messages[envelope[key]][fields[key]] = reply
     if 'cron_ref' in keys:
         cron[2] = reply
     del result[_STORED]

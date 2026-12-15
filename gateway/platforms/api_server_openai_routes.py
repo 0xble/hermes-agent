@@ -1607,7 +1607,8 @@ class OpenAICompatRoutesMixin:
                 conversation_history, user_message, result)
             # turn_start == 0: compression rewrote the transcript or agent_messages is turn-only.
             if turn_start or result.get("_compressed"):
-                history = list(agent_messages)
+                history = [current_user if isinstance(m, dict) and m.get("role") == "user"
+                           and m.get("_admitted_input") else m for m in agent_messages]
             else:
                 history = prior + [current_user] + agent_messages
         else:
