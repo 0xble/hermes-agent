@@ -138,3 +138,39 @@ def test_nameless_resolved_target():
     with pytest.raises(VaultWindowError):
         backend._set_active_target({"pid": 1, "window_id": 2, "app_name": "", "title": "1Password"})
     assert backend._active_pid is None
+
+
+@pytest.mark.parametrize('action', ['capture', 'click', 'focus_app'])
+def test_unknown_inventory(desktop, action):
+    desktop.list_windows = lambda: []
+    result = tool.handle_computer_use({'action': action, 'app': 'Editor', 'coordinate': [2, 2]})
+    assert json.loads(result)['code'] == 'vault_window' and not desktop.calls
+
+
+@pytest.mark.parametrize('action', ['capture', 'click'])
+@pytest.mark.parametrize('label', ['Setup key', 'Scan with your authenticator'])
+def test_qr_label_only(desktop, action, monkeypatch, label):
+    from tools.computer_use.backend import CaptureResult, UIElement
+    desktop.capture = lambda **kw: CaptureResult('som', 900, 600, 'AAAA', [
+        UIElement(1, 'label', label)])
+    monkeypatch.setattr(tool, '_capture_view', lambda *_: pytest.fail('exposed QR'))
+    assert 'enrollment' in tool.handle_computer_use({'action': action, 'coordinate': [2, 2], 'capture_after': True})
+
+
+def test_vision_tree_before_discard(monkeypatch):
+    from types import SimpleNamespace
+    from tools.computer_use.cua_backend import CuaDriverBackend
+    backend = object.__new__(CuaDriverBackend)
+    monkeypatch.setattr(backend, '_session', SimpleNamespace(capabilities_discovered=True, _has_tool=lambda _: False), raising=False)
+    monkeypatch.setattr(backend, '_gws_args', lambda: {})
+    monkeypatch.setattr(backend, '_call_capture_tool', lambda *_: {
+        'images': ['AAAA'], 'structuredContent': {'elements': [{'label': 'Setup key'}]}})
+    assert backend._capture_vision()[0] is None
+
+
+def test_followup_inventory_fence(desktop):
+    from tools.computer_use.backend import ActionResult
+    def takeover():
+        raise RuntimeError('lost lease')
+    tool._maybe_follow_capture(desktop, ActionResult(ok=True, action='click'), True, takeover)
+    assert not desktop.calls

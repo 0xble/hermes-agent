@@ -44,3 +44,13 @@ def test_registered_value_first(monkeypatch):
         assert 'remainingpart' not in redact.redact_sensitive_text('secret=' + value)
     finally:
         redact.clear_vault_redaction_values()
+
+
+@pytest.mark.parametrize('scrub', [redact.redact_sensitive_text, redact.redact_derived_text])
+@pytest.mark.parametrize('template', ['Setup key:\n{}', 'secret="{}"', 'secret={}', 'TOTP:\t{}'])
+def test_escape_boundaries(monkeypatch, scrub, template):
+    monkeypatch.setattr(redact, '_redact_enabled', lambda: False)
+    for seed in ('ABCD EFGH 2345 67AB', 'ABCDEFGH234567AB'):
+        text = template.format(seed)
+        for result in (scrub(text), json.loads(scrub(json.dumps({'text': text})))['text']):
+            assert 'ABCD' not in result and '67AB' not in result

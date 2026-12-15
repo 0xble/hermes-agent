@@ -117,6 +117,13 @@ def _is_desktop_window(w: dict[str, Any], names: tuple[str, ...] = _DESKTOP_WIND
     return any(name in f"{w.get('app_name', '')} {w.get('title', '')}".lower() for name in names)
 
 
+def _enrollment_result(out: dict[str, Any]) -> bool:
+    # Inspect metadata before vision discards the tree. Never scan encoded image bytes.
+    from agent.redact_enrollment import enrollment_frame
+    sc = out.get("structuredContent") or {}
+    return enrollment_frame(str(sc.get("elements") or "") + "\n" + str(out.get("data") or ""))
+
+
 class _CaptureMixin:
     """capture()/list_windows()/list_apps()/focus_app() and their window-discovery helpers."""
 
@@ -268,18 +275,25 @@ class _CaptureMixin:
         self-heals on any driver version."""
         png_b64, image_mime_type, window_title = None, None, ""
         if self._session._has_tool("screenshot") or not self._session.capabilities_discovered:
-            png_b64, image_mime_type = _image_from_tool_result(self._call_capture_tool("screenshot", {
-                "window_id": self._active_window_id, "format": "jpeg", "quality": 85, "session": self._session_id}))
+            out = self._call_capture_tool("screenshot", {
+                "window_id": self._active_window_id, "format": "jpeg", "quality": 85, "session": self._session_id})
+            if _enrollment_result(out):
+                return None, None, [], "Authenticator enrollment hidden"
+            png_b64, image_mime_type = _image_from_tool_result(out)
         if not png_b64:
             # "Unknown tool: screenshot" or an empty image part -> get_window_state. The title is cheap
             # and useful; `elements` stays empty by contract.
             gws_out = self._call_capture_tool("get_window_state", self._gws_args())
+            if _enrollment_result(gws_out):
+                return None, None, [], "Authenticator enrollment hidden"
             (png_b64, image_mime_type), (_, window_title) = _image_from_tool_result(gws_out), _tree_and_title(gws_out)
         if not png_b64:
             cli_out = self._cli_refetch(
                 "get_window_state", self._gws_args(), 30.0, "vision screenshot",
                 "cua-driver vision capture returned no image over MCP (window_id=%s); re-fetching via CLI transport",
                 self._active_window_id) or {}
+            if _enrollment_result(cli_out):
+                return None, None, [], "Authenticator enrollment hidden"
             if cli_out.get("images"):
                 png_b64, image_mime_type = cli_out["images"][0], "image/png"
         return png_b64, image_mime_type, [], window_title
@@ -292,6 +306,9 @@ class _CaptureMixin:
             "get_window_state", self._gws_args(), 30.0, "get_window_state", _gws_is_empty,
             "cua-driver get_window_state returned an empty result over MCP (pid=%s window_id=%s); re-fetching via CLI "
             "transport", self._active_pid, self._active_window_id)
+        if _enrollment_result(gws_out):
+            self._snapshot_tokens = {}
+            return None, None, [], "Authenticator enrollment hidden"
         tree, window_title = _tree_and_title(gws_out)
         # Prefer the canonical structuredContent.elements (real frames); the markdown regex fallback yields
         # (0,0,0,0) bounds.
@@ -363,6 +380,8 @@ class _CaptureMixin:
                     _set_scope(previous_scope)
                 except Exception as e:
                     logger.debug("cua-driver restore capture_scope failed: %s", e)
+        if _enrollment_result(out):
+            return self._failed_capture(mode, "Authenticator enrollment hidden")
         png_b64, image_mime_type = _image_from_tool_result(out)
         if not png_b64:
             return self._failed_capture(mode, _NO_DESKTOP_IMAGE_MSG)

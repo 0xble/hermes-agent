@@ -23,7 +23,7 @@ def guard_desktop(backend, args: dict, *, sticky: bool) -> None:
     wid = getattr(backend, "_active_window_id", args.get("window_id")) if sticky else args.get("window_id")
     pid, wid = (None if _is_placeholder_id(x) else x for x in (pid, wid))
     full = str(args.get("app", "")).strip().lower() in {"screen", "fullscreen", "full screen", "all"}
-    if full and not windows:
+    if not windows:
         raise VaultWindowError(REFUSAL)
     if pid is not None and wid is not None and not any(
             str(row.get("pid")) == str(pid) and str(row.get("window_id")) == str(wid)

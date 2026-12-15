@@ -710,11 +710,11 @@ def _capture_digest(cap: CaptureResult) -> str:
 
 def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEMENTS,
                       session_id: Optional[str] = None) -> Any:
-    from agent.redact_enrollment import redact_enrollment
+    from agent.redact_enrollment import enrollment_frame
     # Withhold the entire frame before any spill, deduplication or vision call.
     labels = "\n".join([cap.app or "", cap.window_title or "", cap.note or "",
                         *(e.label or "" for e in cap.elements)])
-    if redact_enrollment(labels) != labels:
+    if enrollment_frame(labels):
         return json.dumps({"error": "Authenticator enrollment hidden. Hand setup to the user."})
     v = _capture_view(cap, max_elements)
     lines = _capture_summary_lines(v)
@@ -764,10 +764,10 @@ def _maybe_follow_capture(backend: ComputerUseBackend, res: ActionResult, do_cap
     if not do_capture or not res.ok:
         return _text_response(res)
     try:
-        # Recapture the exact window when known: on Linux several unrelated windows may share an app name, so
-        # app-only recapture can switch targets.
+        # Recapture by ID: unrelated Linux windows may share an app name.
         exact = {k: (getattr(backend, "_last_target", None) or {}).get(k) for k in ("pid", "window_id")}
         guard_desktop(backend, exact, sticky=True)
+        fence()
         cap = backend.capture(mode=_capture_after_mode(), **(exact if None not in exact.values()
                                                             else {"app": getattr(backend, "_last_app", None)}))
     except Exception as e:
