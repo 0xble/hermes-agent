@@ -236,10 +236,14 @@ def _note_repo(baselines: dict[str, list[str]], start_main: Optional[str], cwd: 
 
 
 # ── run lifecycle ──────────────────────────────────────────────────────────
-def endpoint_identity(provider: Any, base_url: Any) -> tuple[Any, Optional[str]]:
+def endpoint_identity(provider: Any, base_url: Any, requested_provider: Any = None) -> tuple[Any, Optional[str]]:
     """``(provider, sha256 of the exact base_url)``: what a continue compares to refuse a changed backend. The URL
     itself is never stored (it can carry a key in its query or userinfo); the real one is re-resolved from the
-    task's route at continue. Exact bytes, so any change to the URL still refuses."""
+    task's route at continue. Exact bytes, so any change to the URL still refuses. A named custom provider
+    resolves to ``custom``; its name owns the key and pool, so two names sharing one URL stay distinct."""
+    named = str(requested_provider or "").strip()
+    if provider == "custom" and named.lower() not in ("", "auto", "custom"):
+        provider = named
     return provider, (hashlib.sha256(str(base_url).encode("utf-8")).hexdigest() if base_url is not None else None)
 
 
@@ -257,7 +261,7 @@ def _spec(child: Any) -> Optional[dict[str, Any]]:
         return None
     route = build.get("route")
     return {"goal": build.get("goal"), "context": build.get("context"), "toolsets": build.get("toolsets"),
-            "endpoint": list(build.get("endpoint") or ()), "model": getattr(child, "model", None),
+            "endpoint": list(build.get("endpoint") or ()), "model": build.get("model") or getattr(child, "model", None),
             "session_id": session_id, "route_request": getattr(route, "request", None),
             "quota_admission": build.get("quota_admission")}
 

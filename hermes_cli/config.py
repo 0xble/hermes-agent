@@ -3020,8 +3020,8 @@ _KNOWN_CONTAINER_TYPES = {
     "providers": "mapping",
     "model.aliases": "mapping",
     "model_aliases": "mapping",
-    # Omitted from DEFAULT_CONFIG on purpose (an empty default would clobber a user allow-list),
-    # so without these rows `config set plugins.enabled foo` stored a string every reader ignored.
+    # Empty defaults would override inherited policy. Validate these lists without seeding them.
+    "auxiliary.review.fallback_chain": "list",
     "plugins.enabled": "list",
     "plugins.disabled": "list",
     "model_catalog.excluded_providers": "list",

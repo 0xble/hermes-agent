@@ -130,7 +130,7 @@ def aux_probe_mode():
 
 from agent.credential_pool import load_pool
 from agent.credential_pool_model_cooldowns import pool_failure_reason
-from agent.auxiliary_wire import record_route_info
+from agent.auxiliary_wire import native_reasoning_config, record_route_info
 from agent.custom_entry_pool import entry_scoped_pool, pool_for_aux_provider
 from agent.message_metadata import data_use_requirement
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, get_model_context_length
@@ -1388,21 +1388,18 @@ class _CodexCompletionsAdapter:
             service_tier = extra_body.get("service_tier")
             if isinstance(service_tier, str) and service_tier.strip() and not is_xai:
                 resp_kwargs["service_tier"] = service_tier.strip()
-            reasoning_cfg = extra_body.get("reasoning")
+            reasoning_cfg = native_reasoning_config(kwargs)
             if isinstance(reasoning_cfg, dict):
-                # Shared per-model vocabulary with the main transport ("max" only where the model publishes it; "minimal"/"ultra"
-                # clamp to a listed level; ``()`` = the model takes no ``reasoning`` field at all — gpt-4o/4.1 on api.openai.com,
-                # #76255). ``enabled: False`` goes on the wire as ``effort: none`` where the vocabulary has it,
-                # since an omitted field leaves the model's default effort on (#75227).
-                from agent.reasoning_effort import clamp_effort
-                from agent.transports.codex import _codex_efforts_for_route
-                supported = _codex_efforts_for_route(model, host, is_codex_backend=route.is_codex_backend)
-                if supported and reasoning_cfg.get("enabled") is not False:
-                    # Truthy-only: Codex 400s on e.g. {"effort": null}, so falsy → default.
-                    effort = clamp_effort(reasoning_cfg.get("effort") or "medium", supported)
+                from agent.transports.codex import _resolve_reasoning
+                effort, enabled = _resolve_reasoning(model, {
+                    "provider": kwargs.get("_aux_provider") or getattr(self._client, "_hermes_aux_effective_provider", None),
+                    "base_url": host, "is_codex_backend": route.is_codex_backend,
+                    "is_xai_responses": is_xai, "reasoning_config": reasoning_cfg,
+                })
+                if enabled and effort:
                     resp_kwargs["reasoning"] = {"effort": effort, "summary": "auto"}
                     resp_kwargs["include"] = ["reasoning.encrypted_content"]
-                elif "none" in supported and not is_xai:
+                elif effort == "none" and not is_xai:
                     resp_kwargs["reasoning"] = {"effort": "none"}
         if wire_tools:
             resp_kwargs["tools"] = wire_tools
@@ -1625,10 +1622,7 @@ class _AnthropicCompletionsAdapter:
         # extra_body.reasoning; build_anthropic_kwargs translates to ``thinking``.
         reasoning_cfg = kwargs.get("_reasoning_config")
         if reasoning_cfg is None:
-            _eb = kwargs.get("extra_body")
-            _rc = _eb.get("reasoning") if isinstance(_eb, dict) else None
-            if isinstance(_rc, dict):
-                reasoning_cfg = _rc
+            reasoning_cfg = native_reasoning_config(kwargs)
         # OpenAI tool_choice (str or dict) → Anthropic-style name/mode string.
         tool_choice = kwargs.get("tool_choice")
         if isinstance(tool_choice, dict):
@@ -1652,7 +1646,7 @@ class _AnthropicCompletionsAdapter:
         if temperature is not None:
             from agent.anthropic_adapter import _forbids_sampling_params
             if not _forbids_sampling_params(model):
-                anthropic_kwargs["temperature"] = temperature
+                anthropic_kwargs.setdefault("temperature", temperature)
         # Per-request HTTP headers (OpenCode session affinity); Messages create/stream accept them too.
         if isinstance(kwargs.get("extra_headers"), dict) and kwargs["extra_headers"]:
             anthropic_kwargs["extra_headers"] = {
