@@ -38,8 +38,15 @@ def held_runtime_refusal(event, result):
     if _chained(result) or (captured is not None and captured.get('chained')):
         # The opener ran. Never replay it for any tail, however silent. Only the executor
         # capture is serializable: display routing holds live source/receipt objects.
-        if captured is not None and isinstance(captured.get('result'), dict):
-            terminal = dict(captured['result'], queued_followup=True)
+        # An owner-recorded terminal result (a timed-out tail) is authoritative: keep it, only
+        # marking it chained. The executor's ``result`` may still be the opener's success.
+        source = None
+        if captured is not None:
+            source = captured.get('terminal_result')
+            if not isinstance(source, dict):
+                source = captured.get('result')
+        if captured is not None and isinstance(source, dict):
+            terminal = dict(source, queued_followup=True)
             terminal.pop('pre_execution_runtime_refusal', None)
             captured['terminal_result'] = terminal
         return False
@@ -218,23 +225,48 @@ def _durable_write(authority, write):
     return authority.db._execute_write(write)
 
 
-async def _fence_stop(authority, write, then=None):
+def _stop_fences(authority) -> dict:
+    """Loop-side Stops whose durable mark is still being written: fence key -> outstanding count.
+    A key is a session id (every pending exhaustion re-offer of it) or an admission id."""
+    fences = getattr(authority, '_automation_retry_stop_fences', None)
+    if fences is None:
+        fences = authority._automation_retry_stop_fences = {}
+    return fences
+
+
+def _stop_fenced(authority, row, state) -> bool:
+    fences = _stop_fences(authority)
+    return (row['admission_id'] in fences
+            or (bool(state.get('exhausted')) and row.get('target_session_id') in fences))
+
+
+async def _fence_stop(authority, write, fence, then=None):
     """A Stop's durable mark and its loop-side follow-up as 1 tracked, shielded task. The mark is
     retried through transient storage failure, during shutdown too (retirement joins the task): an
-    accepted Stop never leaves a runnable retry behind. The write is idempotent."""
+    accepted Stop never leaves a runnable retry behind. The write is idempotent. Until it commits,
+    the loop-side *fence* makes every claim of the affected re-offer settle interrupted unrun
+    (``claim_exhaustion_state``), so a cooldown expiring during a retry backoff cannot run it."""
     from gateway.session_runtime_workers import track_mutation
+    fences = _stop_fences(authority)
+    fences[fence] = fences.get(fence, 0) + 1  # before any await: the claim reads it on the loop
 
     async def run():
         backoff = 0.0
-        while True:
-            try:
-                result = await asyncio.to_thread(_durable_write, authority, write)
-                break
-            except (OSError, sqlite3.OperationalError) as exc:
-                backoff = min(max(backoff * 2, _WRITE_RETRY_MIN_S), _WRITE_RETRY_MAX_S)
-                logging.getLogger(__name__).warning(
-                    'Stop of an automation retry not recorded (%r); retrying in %.1fs', exc, backoff)
-                await asyncio.sleep(backoff)
+        try:
+            while True:
+                try:
+                    result = await asyncio.to_thread(_durable_write, authority, write)
+                    break
+                except (OSError, sqlite3.OperationalError) as exc:
+                    backoff = min(max(backoff * 2, _WRITE_RETRY_MIN_S), _WRITE_RETRY_MAX_S)
+                    logging.getLogger(__name__).warning(
+                        'Stop of an automation retry not recorded (%r); retrying in %.1fs', exc, backoff)
+                    await asyncio.sleep(backoff)
+        finally:
+            if fences.get(fence, 0) <= 1:
+                fences.pop(fence, None)
+            else:
+                fences[fence] -= 1
         return await then(result) if then is not None else result
 
     return await asyncio.shield(track_mutation(authority, run()))
@@ -253,7 +285,7 @@ async def stop_exhausted_re_offers(authority, ref, actor):
             await _interrupt_claimed(authority, ref, actor, generation)
         return claimed
 
-    await _fence_stop(authority, write, then=interrupt_claimed)
+    await _fence_stop(authority, write, ref.session_id, then=interrupt_claimed)
 
 
 async def stop_deferring_claim(authority, admission_id):
@@ -263,7 +295,7 @@ async def stop_deferring_claim(authority, admission_id):
         _epoch(conn, authority.epoch)
         if _admission(conn, admission_id)['status'] in ('queued', 'started'):
             _mark_stopped(conn, admission_id)
-    await _fence_stop(authority, write)
+    await _fence_stop(authority, write, admission_id)
 
 
 async def _interrupt_claimed(authority, ref, actor, generation):
@@ -387,18 +419,32 @@ def _proven_unexecuted(result: dict) -> bool:
     return api_calls == 0 or (boundaries == 1 and api_calls == 1)
 
 
-async def claim_exhaustion_state(authority, row, event):
+async def claim_exhaustion_state(authority, ref, row, event):
     """Stamp an automation claim with whether its one exhaustion re-offer is already spent, and
-    with whether a Stop marked its retry, so the claim settles interrupted before anything runs."""
+    with whether a Stop marked (or is still marking) its retry, so the claim settles interrupted
+    before anything runs. The clock read retries through transient storage failure: an unreadable
+    clock is not an executed failure. A drain stopping meanwhile leaves the claim started for the
+    next owner's recovery, as ``_commit_refusal`` does."""
     if not is_automation(row):
         return
-    state = await asyncio.to_thread(retry_state, authority.db, row['admission_id'])
+    backoff = 0.0
+    while True:
+        try:
+            state = await asyncio.to_thread(retry_state, authority.db, row['admission_id'])
+            break
+        except (OSError, sqlite3.OperationalError) as exc:
+            if authority._drain_stopping(ref, authority.sessions.get(ref.session_id)):
+                raise AutomationRuntimeDeferred() from exc
+            backoff = min(max(backoff * 2, _WRITE_RETRY_MIN_S), _WRITE_RETRY_MAX_S)
+            logging.getLogger(__name__).warning(
+                'Retry clock of admission %s unreadable (%r); retrying in %.1fs', row['admission_id'], exc, backoff)
+            await asyncio.sleep(backoff)
     if _producer(row) == 'internal-failure-retry' or (
             (getattr(event, 'metadata', None) or {}).get('gateway_internal_retry_count', 0) >= 1):
         event._exhausted_reoffer_spent = True  # this row IS the legacy path's one copy
     elif re_offer_eligible(row):
         event._exhausted_reoffer_spent = bool(state.get('exhausted'))
-    if state.get('stopped'):
+    if state.get('stopped') or _stop_fenced(authority, row, state):
         event._automation_retry_stopped = True  # execute_admission settles it interrupted, unrun
         logging.getLogger(__name__).info('Stopped automation retry admission=%s at its claim', row['admission_id'])
 
@@ -427,9 +473,22 @@ def exhausted_automation_notice(result: object, row) -> str | None:
             and result.get('failure_reason') in _EXHAUSTION_REASONS and is_automation(row)
             and _producer(row) not in _SCHEDULER_OWNED_PRODUCERS):
         return None  # a goal or loop wake is re-armed by its own owner: no 'not run again' note
+    if _chained(result):
+        return None  # the failure is a queued tail's: its own failed-turn boundary stays
     from agent.turn_failure_copy import automation_provider_exhausted_notice
     from gateway.session_unattended_unknown import automation_name
     return automation_provider_exhausted_notice(automation_name(row))
+
+
+def stopped_retry_notice(result: object, row) -> str | None:
+    """The transcript notice for an automation retry a Stop ended before it ran again
+    (``_run_unless_stopped``), else None: its input was archived at the requeue, so without it the
+    transcript would not say why the work never ran."""
+    if not (isinstance(result, dict) and result.get('automation_retry_stopped')):
+        return None
+    from agent.turn_failure_copy import automation_retry_stopped_notice
+    from gateway.session_unattended_unknown import automation_name
+    return automation_retry_stopped_notice(automation_name(row))
 
 
 def _unseen_delegation_result(row, result):

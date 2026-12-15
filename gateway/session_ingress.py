@@ -523,7 +523,8 @@ async def _run_unless_stopped(authority, ref, row, event, captured):
     (``claim_exhaustion_state``): then it settles interrupted and never runs."""
     if getattr(event, '_automation_retry_stopped', False):
         captured['result'] = captured['terminal_result'] = {
-            'final_response': '', 'messages': [], 'interrupted': True, 'completed': False, 'api_calls': 0}
+            'final_response': '', 'messages': [], 'interrupted': True, 'completed': False, 'api_calls': 0,
+            'automation_retry_stopped': True}
         return None
     return await _handle_compression_deferred_admission(authority, ref, row, event, captured)
 
@@ -640,7 +641,7 @@ async def execute_admission(authority, ref, row):
     # (``requeue_unstarted_claim``) runs again under the next generation, not as a duplicate.
     event._outbox_admission_id = f"admission:{row['admission_id']}:{row['generation']}"
     from gateway.session_automation_retry import claim_exhaustion_state
-    await claim_exhaustion_state(authority, row, event)
+    await claim_exhaustion_state(authority, ref, row, event)
     # The claim passed the admission gate, which refuses once a drain begins: a wake claimed here was
     # receipted before any drain and is never re-sent, so a drain starting now runs it rather than
     # answering it with the drain notice and settling it completed unrun (#138123, authority route).

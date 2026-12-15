@@ -371,7 +371,7 @@ async def test_a_legacy_retry_copy_that_exhausts_is_spent_on_both_paths(request_
     monkeypatch.setattr(retry, 'retry_state', lambda _db, _admission_id: {})
     row = {'payload': {'local_automation_v1': {}}, 'request_id': request_id, 'admission_id': 'a1'}
     event = SimpleNamespace(metadata=metadata)
-    await claim_exhaustion_state(SimpleNamespace(db=None), row, event)
+    await claim_exhaustion_state(SimpleNamespace(db=None), None, row, event)
     assert event._exhausted_reoffer_spent is True
     assert legacy_retry_verdict(event, _receipt_226344()) is False
     server_error = {'failed': True, 'failure_reason': 'server_error', 'api_calls': 1,
@@ -1041,3 +1041,132 @@ async def test_a_deferred_claim_releases_its_post_delivery_cleanup(tmp_path, mon
         assert row['admission_id'] not in session_ingress._registry(authority, 'waiter_post_deliveries')
     finally:
         authority.db.close()
+
+
+def test_a_timed_out_tail_after_a_successful_opener_keeps_its_owner_recorded_failure():
+    """The owner recorded the tail's timeout; the executor's result is still the opener's success.
+    The chain mark must not replace that authoritative failure with the opener."""
+    from gateway.session_automation_retry import held_runtime_refusal
+    from gateway.session_results import execution_result
+    timeout = {'final_response': '', 'messages': [], 'failed': True, 'completed': False,
+               'error': 'The agent timed out.', 'api_calls': 1}
+    captured = {'automation_claim': True, 'chained': True,
+                'result': {'final_response': 'opener done', 'messages': [], 'api_calls': 1},
+                'terminal_result': timeout}
+    token = execution_result.set(captured)
+    try:
+        assert held_runtime_refusal(SimpleNamespace(internal=True, metadata={}), captured['result']) is False
+    finally:
+        execution_result.reset(token)
+    terminal = captured['terminal_result']
+    assert terminal['failed'] is True and terminal['error'] == 'The agent timed out.'
+    assert terminal['queued_followup'] is True
+
+
+def test_a_chained_tail_exhaustion_keeps_its_own_boundary():
+    """A tail (possibly a person's queued turn) exhausted after an automation opener succeeded:
+    no automation notice replaces the tail's own failed-turn boundary."""
+    from gateway.session_automation_retry import exhausted_automation_notice
+    row = {'payload': {'local_automation_v1': {}}, 'request_id': '["async_delegation","d",""]'}
+    assert exhausted_automation_notice(_receipt_226344(queued_followup=True), row) is None
+    assert exhausted_automation_notice(_receipt_226344(), row) is not None
+
+
+@pytest.mark.asyncio
+async def test_a_cooldown_expiring_while_the_stop_mark_retries_never_runs_the_re_offer(tmp_path, monkeypatch):
+    """The Stop's durable mark keeps failing transiently; meanwhile the cooldown expires and the
+    drain claims the still-unmarked row. The loop-side fence settles that claim interrupted unrun."""
+    import sqlite3
+    from gateway.session_contract import SessionActor
+    from gateway.session_runtime_workers import mutation_tasks
+    _runner, authority, ref, clock, seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
+    actor = SessionActor('messaging-control', authority.profile_id,
+                         frozenset({'session:submit', 'session:control'}), 'busy-command')
+    write, failing = retry._durable_write, asyncio.Event()
+    allow = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def flaky(authority_, fn):
+        if not allow.is_set():
+            loop.call_soon_threadsafe(failing.set)
+            raise sqlite3.OperationalError('database is locked')
+        return write(authority_, fn)
+
+    monkeypatch.setattr(retry, '_WRITE_RETRY_MIN_S', 0.01)
+    monkeypatch.setattr(retry, '_WRITE_RETRY_MAX_S', 0.01)
+    try:
+        live = authority.sessions[ref.session_id]
+        row, _ = await authority._claim_next(ref, live)
+        assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
+        monkeypatch.setattr(retry, '_durable_write', flaky)
+        stop = asyncio.create_task(retry.stop_exhausted_re_offers(authority, ref, actor))
+        await asyncio.wait_for(failing.wait(), 30)
+        clock.now = retry_state(authority.db, row['admission_id'])['due_at']
+        assert 'stopped' not in retry_state(authority.db, row['admission_id'])
+        await authority._drain(ref)  # crosses the deadline between failed and successful mark attempts
+        settled = get_session_admission(authority.db, admission_id=row['admission_id'])
+        assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
+        assert seen == []
+        allow.set()
+        await stop
+        await asyncio.gather(*mutation_tasks(authority))
+        assert seen == []
+        assert retry._stop_fences(authority) == {}
+    finally:
+        allow.set()
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_during_cooldown_leaves_a_named_recovery_note(tmp_path, monkeypatch):
+    """The requeue archived the input and its failed-turn boundary: the stopped retry must say why
+    the work never ran again."""
+    runner, authority, ref, _clock, seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
+    try:
+        live = authority.sessions[ref.session_id]
+        row, _ = await authority._claim_next(ref, live)
+        assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
+        await runner._hm_stop_owner_turn(live.route)
+        await authority._drain(ref)
+        settled = get_session_admission(authority.db, admission_id=row['admission_id'])
+        assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
+        assert seen == []
+        with authority.db._read_ctx() as conn:
+            tail = conn.execute("SELECT content, display_kind FROM messages WHERE content LIKE ? "
+                                "ORDER BY id DESC LIMIT 1", ('%waiting to be retried%',)).fetchone()
+        assert tail is not None and tail[1] == 'failed_turn'
+        assert 'delegation deleg-exhausted' in tail[0] and 'not run again' in tail[0]
+    finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_retry_clock_at_claim_is_retried_not_settled_failed(tmp_path, monkeypatch):
+    """A transient read failure of the retry clock after the claim commits is not an executed
+    failure: the read retries and the fresh delegation result is delivered once."""
+    import sqlite3
+    _runner, authority, ref, _clock, _seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
+    read, failures = retry.retry_state, []
+
+    def flaky(db, admission_id):
+        if not failures:
+            failures.append(True)
+            raise sqlite3.OperationalError('database is locked')
+        return read(db, admission_id)
+
+    monkeypatch.setattr(retry, '_WRITE_RETRY_MIN_S', 0.0)
+    monkeypatch.setattr(retry, '_WRITE_RETRY_MAX_S', 0.0)
+    monkeypatch.setattr(retry, 'retry_state', flaky)
+    monkeypatch.setattr(retry, 'retry_ready', lambda *_a: _true())
+    try:
+        live = authority.sessions[ref.session_id]
+        row, _ = await authority._claim_next(ref, live)
+        _response, outcome = await authority._execute_claimed(ref, live, row)
+        assert failures == [True]
+        assert outcome == 'deferred'  # the first run is the exhaustion; the claim itself did not fail
+    finally:
+        authority.db.close()
+
+
+async def _true():
+    return True
