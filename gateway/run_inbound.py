@@ -2820,9 +2820,10 @@ class GatewayInboundMixin(
             return False
         try:
             from gateway.platforms.event import carries_person_input
+            person_input = carries_person_input(event)
             token = await self.async_session_store.mark_turn_active(
                 session_key, human=bool(getattr(self, "_is_attended_turn_event", lambda _event: not event.internal)(event)),
-                person_input=carries_person_input(event),
+                person_input=person_input,
             )
         except Exception as exc:
             logger.warning("Could not persist active-turn marker for %s: %s", session_key, exc)
@@ -2833,7 +2834,41 @@ class GatewayInboundMixin(
         # metadata, transcripts, and platform payloads.
         event._gateway_active_turn_session_key = session_key
         event._gateway_active_turn_token = token
+        if not person_input and carries_person_input(event):  # a person steered in while the marker was written
+            await self._retarget_resend_authorship(event, True)
         return True
+
+    async def _retarget_resend_authorship(self, owner: Any, person_input: bool) -> None:
+        """Re-judge the resend verdict on the active-turn marker *owner* (the opener) holds, for
+        the input running under it now. Ownership and attended progress stay the opener's."""
+        token = getattr(owner, "_gateway_active_turn_token", None)
+        session_key = getattr(owner, "_gateway_active_turn_session_key", None)
+        if not token or not session_key:
+            return
+        try:
+            await self.async_session_store.update_turn_person_input(session_key, token, person_input)
+        except Exception as exc:
+            logger.warning("Could not update resend authorship for %s: %s", session_key, exc)
+
+    def _person_joined_running_turn(self, session_key: Optional[str]) -> None:
+        """A person's steer or redirect joined the running turn: a person can now resend it, through
+        a restart too. The running event records it at once; its marker follows off the caller's lock."""
+        state = self._peek_session_state(session_key) if session_key else None  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        if state is None or (running := state.turn.running_event()) is None:
+            return
+        running._merged_person_input = True
+        opener = state.turn.event
+        if not getattr(opener, "_gateway_active_turn_token", None):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # A steer applied from a worker thread: hand the durable write to the gateway loop.
+            gateway_loop = getattr(self, "_gateway_loop", None)
+            if gateway_loop is not None and not gateway_loop.is_closed():
+                asyncio.run_coroutine_threadsafe(self._retarget_resend_authorship(opener, True), gateway_loop)
+            return
+        self._retain_background_task(loop.create_task(self._retarget_resend_authorship(opener, True)))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
 
     async def _clear_durable_active_turn(self, event: MessageEvent) -> bool:
         """Best-effort CAS clear of the marker owned by *event* (3 attempts; never blocks agent/lease

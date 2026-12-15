@@ -338,6 +338,10 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
                 if event is not None:
                     event._no_restart_resume = private or running_skipped
             if opener is None or not private or await self._private_turn_may_start(session_key, opener):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                if opener is not None and not private:
+                    # Who can resend follows the input about to run; ownership stays the opener's.
+                    from gateway.platforms.event import carries_person_input
+                    await self._retarget_resend_authorship(opener, carries_person_input(follow_up))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                 return True
             for event, verdict in held:
                 event._no_restart_resume = verdict
@@ -1049,6 +1053,9 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
         running = turn.running_event()  # a drained queued follow-up's event, else the opener's
         if running is not None:
             running.clear_turn_origin()  # a person's input joined it: no longer only a Hermes wake's
+        from gateway.platforms.event import carries_person_input
+        if carries_person_input(event):  # a relay's /steer stays automation for the resend verdict
+            self._person_joined_running_turn(session_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         if running is not None and running is not event:
             running.absorb_turn_input(event)
         if turn.event is not None and turn.event is not event:

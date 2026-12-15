@@ -329,6 +329,26 @@ class SessionLifecycleMixin:
         newer turn owns it."""
         return self._persist_turn_marker(session_key, None, None, expected_token=token)
 
+    def update_turn_person_input(self, session_key: str, token: Optional[str], person_input: bool) -> bool:
+        """Re-judge who can resend the turn *token* owns (an in-band hand-off, a person's steer),
+        leaving its ownership, start time and attended-progress flag as they were."""
+        def _prepare(entry: SessionEntry):
+            if not token or entry.active_turn_token != token:
+                return ("abort", None, None)
+            if entry.active_turn_person_input is person_input:
+                return ("noop", None, None)
+            candidate = entry.to_dict()
+            candidate["active_turn_person_input"] = person_input
+            return ("write", candidate, None)
+
+        def _publish(current: SessionEntry, _state) -> bool:
+            if current.active_turn_token != token:
+                return False
+            current.active_turn_person_input = person_input
+            return True
+
+        return self._persist_entry_candidate(session_key, _prepare, _publish)
+
     def record_progress_card(self, session_key: str, chat_id: str, message_id: str) -> bool:
         """Durably note a temporary progress card as sent, owned by this process."""
         card = {"chat_id": str(chat_id), "message_id": str(message_id), "pid": os.getpid()}

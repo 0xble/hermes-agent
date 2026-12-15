@@ -876,8 +876,10 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                 _entry = getattr(self.session_store, "_entries", {}).get(_sk)
                 _turn_id = getattr(_entry, "active_turn_token", None)
                 marker = (_sk, _turn_id, _human)
-                # A draining turn may have released its event before the second marker pass.
-                person_input = carries_person_input(_event) if _event is not None else getattr(
+                # Progress stays the opener's; who can resend is the input running now (an in-band
+                # follow-up's). A draining turn may have released its event before the second pass.
+                _running = (getattr(_state.turn, "follow_up_event", None) or _event) if _event is not None else None
+                person_input = carries_person_input(_running) if _running is not None else getattr(
                     _entry, "active_turn_person_input", None,
                 )
                 markers.append((*marker, person_input) if type(person_input) is bool and person_input != _human else marker)

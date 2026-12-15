@@ -539,3 +539,86 @@ async def test_setup_timeout_of_a_legacy_automation_row_without_a_trail(tmp_path
     reply, captured = await _timed_out_setup(monkeypatch, restored, restored.source)
     assert ("Please resend" in (reply or "")) is (trail == "unknown")
     assert captured["result"]["failed"] is True
+
+
+async def _restart_then_timeout(runner, store, entry, key, monkeypatch, crash: bool):
+    """Interrupt the running turn (a crash or a drain), resume it from the stored marker, and time
+    out the resumed setup. Returns the resumed event and its reply."""
+    from gateway.session import SessionEntry
+    if crash:
+        assert store.recover_interrupted_turns() == 1
+    else:
+        runner._restart_requested = True
+        runner._restart_resume_skipped = lambda session_key: False
+        runner._running_agents = {key: object()}
+        assert await runner._mark_running_sessions_resume_pending("drain") == [key]
+    saved = SessionEntry.from_dict(entry.to_dict())
+    assert saved.resume_pending
+    resumed = runner._build_startup_resume_event(
+        _source(), saved.resume_turn_id, human=saved.resume_human, person_input=saved.resume_person_input,
+    )
+    reply, _ = await _timed_out_setup(monkeypatch, resumed)
+    return resumed, reply
+
+
+def _marked_store(tmp_path, monkeypatch):
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    runner = _bare_runner()
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    runner.session_store = store
+    runner._reply_is_private = lambda event: False
+    runner._draining = False
+    entry = store.get_or_create_session(_source())
+    return runner, store, entry, entry.session_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("crash", [True, False], ids=["crash", "drain"])
+@pytest.mark.parametrize("opener_kind,follow_up_kind", [("person", "relay"), ("loop", "person")])
+async def test_restart_resend_follows_the_running_in_band_follow_up(tmp_path, monkeypatch, crash, opener_kind, follow_up_kind):
+    """A queued follow-up runs in-band under the opener's marker: who can resend is the follow-up's
+    author, while the marker's ownership and attended progress stay the opener's."""
+    runner, store, entry, key = _marked_store(tmp_path, monkeypatch)
+    opener = _event("deploy status?") if opener_kind == "person" else _loop_tick()
+    follow_up = _event(f"{_RELAY_FOOTER}\nstatus") if follow_up_kind == "relay" else _event("are you there?")
+    try:
+        assert await runner._mark_durable_active_turn(opener, key)
+        turn = runner._session_state(key).turn
+        turn.event = opener
+        token = store._entries[key].active_turn_token
+        human = store._entries[key].active_turn_human
+        with turn.running_follow_up(follow_up):
+            assert await runner._rotate_durable_active_turn(key, False, _source(), follow_up, None)
+            assert store._entries[key].active_turn_token == token
+            assert store._entries[key].active_turn_human is human
+            resumed, reply = await _restart_then_timeout(runner, store, entry, key, monkeypatch, crash)
+        assert runner._quiet_turn_progress(resumed) is (opener_kind != "person")
+        assert ("Please resend" in (reply or "")) is (follow_up_kind == "person")
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("crash", [True, False], ids=["crash", "drain"])
+@pytest.mark.parametrize("steer_kind", ["person", "relay"])
+async def test_restart_after_a_steer_into_an_adopted_automated_turn(tmp_path, monkeypatch, crash, steer_kind):
+    """steer -> adoption -> restart -> setup timeout: a person's accepted steer makes the loop tick
+    theirs to resend; a relay's /steer leaves it automation."""
+    runner, store, entry, key = _marked_store(tmp_path, monkeypatch)
+    tick = _loop_tick()
+    agent = SimpleNamespace()
+    steer = _event("actually check prod") if steer_kind == "person" else _event(f"{_RELAY_FOOTER}\nnote")
+    try:
+        assert await runner._mark_durable_active_turn(tick, key)
+        turn = runner._session_state(key).turn
+        turn.event, turn.agent = tick, agent
+        assert runner._fold_into_running_turn(agent, key, steer) is turn
+        await asyncio.gather(*list(getattr(runner, "_background_tasks", ())))
+        assert store._entries[key].active_turn_person_input is (steer_kind == "person")
+        _, reply = await _restart_then_timeout(runner, store, entry, key, monkeypatch, crash)
+        assert ("Please resend" in (reply or "")) is (steer_kind == "person")
+    finally:
+        store.close_all_db_handles()
