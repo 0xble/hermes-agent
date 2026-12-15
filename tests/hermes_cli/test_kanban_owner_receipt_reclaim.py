@@ -565,3 +565,40 @@ def test_processes_that_exit_before_an_undelivered_signal_keep_the_fence(board, 
         for child in (worker, interpreter):
             child.kill()
             child.wait()
+
+
+@pytest.mark.platforms('linux', 'macos')
+@pytest.mark.parametrize('path', sorted(_RECLAIM_PATHS))
+def test_a_signal_accepted_by_an_exited_unreaped_worker_keeps_the_fence(board, monkeypatch, path):
+    """Both processes exit on their own after the first gate but stay unreaped: kill() succeeds on
+    the zombie without ending anything, so it is no evidence this reclaim ended the attempt."""
+    worker, interpreter = (subprocess.Popen([sys.executable, '-c', 'input()'], stdin=subprocess.PIPE)
+                           for _ in range(2))
+    try:
+        run = board.dead_attempt(
+            worker_pid=worker.pid, worker_fingerprint=kbd._process_fingerprint(worker.pid), heartbeat_age=7200,
+            owner_pid=os.getpid(), owner_birth=worker_birth(psutil.Process()), admission=('started', None))
+        board.event('t_ghost', run, 'worker_bound', {'pid': interpreter.pid,
+                    'started_at': kbd._process_fingerprint(interpreter.pid)}, NOW)
+        board.conn.execute("UPDATE tasks SET max_runtime_seconds=1 WHERE id='t_ghost'")
+        board.conn.commit()
+        for child in (worker, interpreter):  # exit on their own, left unreaped
+            assert child.stdin is not None
+            child.stdin.close()
+        deadline = time.time() + 10
+        while any(psutil.Process(c.pid).status() != psutil.STATUS_ZOMBIE for c in (worker, interpreter)):
+            assert time.time() < deadline, 'children never exited'
+            time.sleep(0.02)
+
+        monkeypatch.setattr(kanban_owner_recovery, 'owner_reclaim_blocked',
+                            lambda conn, tid, **kw: False if not kw.get('crash_sweep') and kw.get('terminating')
+                            else owner_reclaim_blocked(conn, tid, **kw))
+        paths = {'ttl': lambda: kb.release_stale_claims(board.conn, signal_fn=os.kill),
+                 'stale': lambda: kbd.detect_stale_running(board.conn, stale_timeout_seconds=1, signal_fn=os.kill),
+                 'runtime': lambda: kbd.enforce_max_runtime(board.conn, signal_fn=os.kill)}
+        assert not paths[path]()
+        assert (board.state('t_ghost')['status'], board.state('t_ghost')['current_run_id']) == ('running', run)
+    finally:
+        for child in (worker, interpreter):
+            child.kill()
+            child.wait()

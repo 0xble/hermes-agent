@@ -504,16 +504,19 @@ def _terminate_reclaimed_worker(
         info["signal_refused"] = True
         info["terminated"] = not _kb._pid_alive(pid)
         return info
-    if _kb._pid_alive(pid) and _pid_recycled(pid, started_at):
+    alive = _kb._pid_alive(pid)
+    if alive and _pid_recycled(pid, started_at):
         info["terminated"] = True
         info["pid_recycled"] = True
         return info
 
     info["termination_attempted"] = True
+    # An exited, unreaped worker still accepts kill(): only a live, identity-verified worker at the
+    # moment of signalling makes its loss this reclaim's own doing.
+    verified_live = alive and started_at is not None
     try:
         kill(int(pid), signal.SIGTERM)
-        # Delivered to the fingerprint-verified worker: its loss is this reclaim's own doing.
-        info["signal_delivered"] = True
+        info["signal_delivered"] = verified_live
     except OSError:
         # Already gone = successful termination (Windows reports an absent pid as a bare OSError, not
         # ProcessLookupError). Leaving terminated=False would make the reclaim defer forever.
@@ -726,10 +729,13 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
         # mismatch) is never signalled: the worker is already gone.
         killed = delivered = False
         kill = _kill_fn(signal_fn)
-        if kill is not None and not (_kb._pid_alive(pid) and _pid_recycled(pid, started_at)):
+        alive = _kb._pid_alive(pid)
+        if kill is not None and not (alive and _pid_recycled(pid, started_at)):
+            # A zombie accepts the signal too: delivery counts only to the live, verified worker.
+            verified_live = alive and started_at is not None
             with contextlib.suppress(ProcessLookupError, OSError):
                 kill(pid, signal.SIGTERM)
-                delivered = True
+                delivered = verified_live
             # Short polling wait — no time.sleep on the write txn.
             _poll_worker_exit(pid, started_at)
             if _worker_alive(pid, started_at):
