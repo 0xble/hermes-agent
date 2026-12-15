@@ -210,7 +210,7 @@ def _profile_author() -> str:
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "init", "create", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
     "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
-    "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
+    "schedule", "unblock", "promote", "cancel", "reopen", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review",
     "gc",
@@ -1238,6 +1238,23 @@ def _cmd_promote(args: argparse.Namespace) -> int:
     return 0 if not failed else 1
 
 
+def _cmd_disposition(args: argparse.Namespace) -> int:
+    with kbc.connect_closing() as conn:
+        try:
+            if args.kanban_action == "cancel":
+                held = kb.cancel_task(conn, args.task_id, reason=args.reason,
+                                      replacement=args.replacement, actor=_profile_author())
+                print(f"Cancelled {args.task_id}")
+                if held:
+                    print("Reconcile dependencies (not released): " + ", ".join(held))
+            else:
+                kb.reopen_cancelled_task(conn, args.task_id, reason=args.reason, actor=_profile_author())
+                print(f"Reopened {args.task_id} in triage")
+        except ValueError as exc:
+            return _err(str(exc))
+    return 0
+
+
 def _cmd_archive(args: argparse.Namespace) -> int:
     ids = list(args.task_ids or [])
     purge_ids = list(getattr(args, "purge_ids", None) or [])
@@ -1470,6 +1487,7 @@ _HANDLERS = {
     "schedule": _cmd_schedule, "unblock": _cmd_unblock,
     "request-review": _cmd_request_review, "request-changes": _cmd_request_changes,
     "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,
+    "cancel": _cmd_disposition, "reopen": _cmd_disposition,
     "archive": _cmd_archive, "tail": _cmd_tail, "dispatch": _cmd_dispatch,
     "daemon": _cmd_daemon, "watch": _cmd_watch, "stats": _cmd_stats,
     "log": _cmd_log, "runs": _cmd_runs, "heartbeat": _cmd_heartbeat,

@@ -72,7 +72,7 @@ def correct_contract(conn, task_id: str, value: str) -> bool:
         row = conn.execute(
             "SELECT status, completion_contract FROM tasks WHERE id = ?", (task_id,)
         ).fetchone()
-        if row is None or row["status"] in ("done", "archived"):
+        if row is None or row["status"] in ("done", "archived", "cancelled"):
             return False
         old_contract = row["completion_contract"] or "local-only"
         if old_contract == contract:
