@@ -173,8 +173,10 @@ def _fresh_relay_shutdown(tmp_path, *, no_model_call, closer_kind=None, tool_cal
     return [m["role"] for m in db.get_messages(sid)]
 
 
-def test_a_proven_model_free_shutdown_archives_the_fresh_turn_so_replay_writes_it_once(tmp_path):
-    assert _fresh_relay_shutdown(tmp_path, no_model_call=True) == []
+def test_a_proven_model_free_shutdown_keeps_the_input_row_and_drops_only_its_closer(tmp_path):
+    """The input row stays visible under its own id (a receipt may already name it); the replay
+    adopts it by its input owner instead of writing a second copy."""
+    assert _fresh_relay_shutdown(tmp_path, no_model_call=True) == ["session_meta", "user"]
 
 
 @pytest.mark.parametrize("kwargs", [
@@ -183,3 +185,63 @@ def test_a_proven_model_free_shutdown_archives_the_fresh_turn_so_replay_writes_i
 ])
 def test_any_other_shape_keeps_the_transcript(tmp_path, kwargs):
     assert _fresh_relay_shutdown(tmp_path, **kwargs) == ["session_meta", "user", "assistant"]
+
+
+@pytest.mark.asyncio
+async def test_the_replay_continues_the_input_row_its_stopped_attempt_wrote(monkeypatch):
+    """A receipt may already name the row the stopped attempt wrote. The successor's replay adopts
+    that row, so it stays the one visible copy with its id and timestamp; no second row is written.
+    Real turn handler and gateway persistence; only the model run is stubbed."""
+    import sqlite3
+
+    from gateway.platforms.event import MessageEvent
+    from gateway.run import GatewayRunner, _INTERRUPT_REASON_GATEWAY_RESTART
+    from gateway.run_runtime import recover_profile_native_sessions
+    from gateway.session_results import execution_result
+    from hermes_state_runtime import list_session_admissions
+    from tests.fakes.runtime_owner import initialize_session_authority
+
+    runner, adapter, sent = _setup(monkeypatch)
+    runs = []
+
+    async def run_agent(**kwargs):
+        runs.append(kwargs['message'])
+        if len(runs) == 1:
+            runner._draining = True
+            result = {'final_response': '', 'messages': [], 'agent_persisted': False, 'interrupted': True,
+                      'api_calls': 0, 'interrupt_message': _INTERRUPT_REASON_GATEWAY_RESTART,
+                      'interrupt_source': 'gateway_shutdown'}
+        else:
+            result = {'final_response': 'answered', 'messages': [], 'agent_persisted': False,
+                      'completed': True, 'api_calls': 1}
+        execution_result.get()['result'] = result
+        return result
+
+    monkeypatch.setattr(runner, '_handle_message_with_agent',
+                        GatewayRunner._handle_message_with_agent.__get__(runner, GatewayRunner))
+    monkeypatch.setattr(runner, '_run_agent', run_agent)
+    old = await initialize_session_authority(runner, profile_id='default', instance_id='old')
+    runner._wire_adapter_handlers(adapter)
+    source = adapter.build_source(chat_id='42', chat_type='dm', user_id='42', thread_id='344635')
+    event = MessageEvent(text='try again', source=source, message_id='m1', platform_update_id=7001)
+    await adapter.handle_message(event)
+    await adapter._session_tasks[adapter._event_session_key(event)]
+    sid = runner.session_store.peek_session_id(runner.session_store._generate_session_key(source))
+    await asyncio.wait_for(asyncio.shield(old.sessions[sid].task), timeout=10.0)
+
+    def inputs():
+        with sqlite3.connect(old.db.db_path) as conn:
+            return conn.execute("SELECT id, timestamp, active FROM messages WHERE session_id=? AND role='user' "
+                                "AND content='try again' ORDER BY id", (sid,)).fetchall()
+
+    acknowledged = inputs()
+    assert [active for _, _, active in acknowledged] == [1]
+    assert list_session_admissions(old.db, session_id=sid, pending_only=False)[0]['status'] == 'queued'
+
+    runner._draining = False
+    successor = await initialize_session_authority(runner, profile_id='default', instance_id='successor')
+    await recover_profile_native_sessions(runner, successor)
+    await _until(lambda: list_session_admissions(old.db, session_id=sid, pending_only=False)[0]['status'] == 'terminal')
+    await _until(lambda: 'answered' in sent)
+    assert len(runs) == 2 and sent.count('answered') == 1
+    assert inputs() == acknowledged

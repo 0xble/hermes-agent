@@ -641,6 +641,11 @@ class GatewayTurnPersistenceMixin:
             # A proxy turn ran remotely and never wrote this gateway's session DB; the pre-dispatch
             # user row went to the DB, so the assistant side must too (skip_db=False).
             agent_persisted = False
+        # A replay of a claim handed back before its first model call keeps (and adopted) the input
+        # row its first attempt wrote; a runtime that persists nothing must not write it again.
+        from agent.session_persistence import owned_input_tail
+        _user_row_present = _proxy_user_row_persisted or owned_input_tail(
+            history, prepared.persistence_owner, getattr(event, "message_id", None))
 
         if is_context_overflow_failure:
             pass  # Skip all transcript writes — don't grow a broken session
@@ -673,7 +678,7 @@ class GatewayTurnPersistenceMixin:
                 # Transient failure / hidden-reasoning incomplete: persist the user message without
                 # the provider error text (a gateway hint, not model output). Dedupe on platform
                 # message_id (Telegram retries after transient failures).
-                if _proxy_user_row_persisted:
+                if _user_row_present:
                     pass
                 elif event.message_id and await store.has_platform_message_id(sid, str(event.message_id)):
                     logger.info(
@@ -702,7 +707,7 @@ class GatewayTurnPersistenceMixin:
                     # marker labels delivery only; the transcript keeps the model's answer.
                     from gateway.stream_recovery import unmark_recovered_reply
                     response = unmark_recovered_reply(response, agent_result)
-                    if not _proxy_user_row_persisted:
+                    if not _user_row_present:
                         await store.append_to_transcript(sid, _user_row, skip_db=agent_persisted)
                     if response:
                         assistant_row = {"role": "assistant", "content": response, "timestamp": ts}
@@ -720,7 +725,7 @@ class GatewayTurnPersistenceMixin:
                     for msg in new_messages:
                         if msg.get("role") == "system":
                             continue  # rebuilt each run
-                        if _proxy_user_row_persisted and msg.get("role") == "user" and not _proxy_user_row_skipped:
+                        if _user_row_present and msg.get("role") == "user" and not _proxy_user_row_skipped:
                             _proxy_user_row_skipped = True
                             continue
                         entry = {**msg, "timestamp": ts}

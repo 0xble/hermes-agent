@@ -1308,6 +1308,9 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                 agent_history = canonicalize_replay_history(selected)
             else:
                 streaks.pop(ctx.session_key, None)
+        from agent.session_persistence import adopt_owned_input
+        adopt_owned_input(agent_history, (ctx.persist_user_display_metadata or {}).get("gateway_input_owner"),
+                          ctx.inbound_message_id, agent)
         # MEDIA paths already in history are excluded from this turn's extraction (compression-safe).
         return agent_history, observed_group_context, _collect_history_media_paths(agent_history)
 

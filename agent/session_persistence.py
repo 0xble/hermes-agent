@@ -188,6 +188,31 @@ def adopt_unanswered_turn(history: list[dict[str, Any]], query: Any, agent: Any)
     return True
 
 
+def owned_input_tail(history: list[dict[str, Any]], owner: Optional[str], platform_id: Optional[str]) -> bool:
+    """Whether the transcript ends in THIS input's unanswered row: its ``gateway_input_owner`` or its
+    inbound platform id, never equal text. A claim handed back before its first model call keeps the
+    row its first attempt wrote, which a receipt may already name."""
+    tail = history[-1] if history else None
+    if not (isinstance(tail, dict) and tail.get("role") == "user"):
+        return False
+    stamped = (tail.get("display_metadata") or {}).get("gateway_input_owner")
+    return bool((owner and stamped == owner)
+                or (platform_id and str(platform_id) in {
+                    str(tail.get(key)) for key in ("platform_message_id", "message_id") if tail.get(key)}))
+
+
+def adopt_owned_input(history: list[dict[str, Any]], owner: Optional[str], platform_id: Optional[str],
+                      agent: Any) -> bool:
+    """Re-stage that tail row as this turn's user message, so the replay continues it under its own
+    id and timestamp instead of writing a second copy; True when adopted."""
+    if not owned_input_tail(history, owner, platform_id):
+        return False
+    tail = history.pop()
+    tail[_DB_PERSISTED_MARKER] = True
+    agent._pending_cli_user_message = tail
+    return True
+
+
 # --- flush phases (module-level so the flush also works bound onto duck-typed agents) ---
 
 def _db_flush_seed_ids(agent) -> set:

@@ -495,30 +495,51 @@ def requeue_unstarted_claim(db, *, epoch: int, admission_id: str, generation: in
         for transfer in transfers or ():
             _requeue_transfer(conn, admission_id=transfer, epoch=epoch, generation=generation)
         if type(transcript_mark) is int:
-            _archive_unstarted_turn(db, conn, row['target_session_id'], transcript_mark, no_model_call)
+            (_reopen_model_free_turn if no_model_call else _archive_unstarted_turn)(
+                db, conn, row['target_session_id'], transcript_mark)
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
         return True
     return db._execute_write(write, session_ids=(_incognito_admission_ids(db, admission_id),), skip_result=False)
 
 
-def _archive_unstarted_turn(db, conn, session_id: str, mark: int, no_model_call: bool = False) -> None:
+def _unstarted_turn_rows(db, conn, session_id: str, mark: int, model_free: bool):
+    """The rows a turn leaves without a model call after ``mark``, or None when anything more
+    happened: its one input row, then at most the core closer's failed-turn boundary. ``model_free``
+    (the caller holds the turn's result proving zero model calls) also accepts the gateway's
+    ``session_meta`` bookkeeping ahead of it and its plain closer without a tool call. A compaction
+    handoff, a steer or any other row means more happened."""
     from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
     from hermes_state_local_lineage import local_physical_target
-    from hermes_state_messages import _SET_COUNTERS_SQL
     target = _canonical_chain(conn, local_physical_target(conn, session_id))[-1]
     rows = conn.execute("SELECT id, role, display_kind, observed, _compressed_summary, tool_calls FROM messages "
                         "WHERE session_id=? AND active=1 AND id>? ORDER BY id", (target, mark)).fetchall()
-    turn = rows[1:] if no_model_call and rows and rows[0][1] == 'session_meta' else rows
-    # Only the exact shape a turn leaves without a model call: its one input row, then at most the
-    # core closer's boundary (or, proven model-free, the gateway's plain closer with no tool call).
-    # A compaction handoff, a steer or any other row means more happened.
+    turn = rows[1:] if model_free and rows and rows[0][1] == 'session_meta' else rows
     if not turn or len(turn) > 2 or turn[0][1] != 'user' or turn[0][3] or turn[0][4] or (
             len(turn) == 2 and (turn[1][1] != 'assistant' or turn[1][5] or not (
-                turn[1][2] == FAILED_TURN_DISPLAY_KIND or (no_model_call and turn[1][2] is None)))):
-        return
-    ids = [r[0] for r in rows]
-    conn.execute(f"UPDATE messages SET active=0 WHERE id IN ({','.join('?' * len(ids))})", ids)
-    conn.execute(f"{_SET_COUNTERS_SQL} WHERE id = ?", (*db._active_transcript_counts(conn, target), target))
+                turn[1][2] == FAILED_TURN_DISPLAY_KIND or (model_free and turn[1][2] is None)))):
+        return None
+    return target, rows, turn
+
+
+def _deactivate(db, conn, target: str, ids) -> None:
+    from hermes_state_messages import _SET_COUNTERS_SQL
+    if ids:
+        conn.execute(f"UPDATE messages SET active=0 WHERE id IN ({','.join('?' * len(ids))})", ids)
+        conn.execute(f"{_SET_COUNTERS_SQL} WHERE id = ?", (*db._active_transcript_counts(conn, target), target))
+
+
+def _archive_unstarted_turn(db, conn, session_id: str, mark: int) -> None:
+    found = _unstarted_turn_rows(db, conn, session_id, mark, False)
+    if found is not None:
+        _deactivate(db, conn, found[0], [r[0] for r in found[1]])
+
+
+def _reopen_model_free_turn(db, conn, session_id: str, mark: int) -> None:
+    """Proven model-free: the input row stays visible under its own id and timestamp (a receipt may
+    already name it) and the replay adopts it by its identity; only the closer goes."""
+    found = _unstarted_turn_rows(db, conn, session_id, mark, True)
+    if found is not None:
+        _deactivate(db, conn, found[0], [r[0] for r in found[2][1:]])
 
 
 REPLACEMENT_PREFIX = 'gateway.queued_replacement.v1.'
