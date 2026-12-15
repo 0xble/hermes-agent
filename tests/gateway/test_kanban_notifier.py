@@ -1253,3 +1253,83 @@ def test_superseded_review_artifacts_ride_the_completion(tmp_path, monkeypatch):
     asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(adapter)))
     assert len(adapter.sent) == 1 and "ready for review" not in adapter.sent[0]["text"]
     assert uploads == ["report.pdf"]
+
+
+class _RefusingAdapter(RecordingAdapter):
+    async def handle_message(self, event):
+        from gateway.wake import WakeNotAccepted
+        raise WakeNotAccepted("queue full")
+
+
+def test_wake_rejected_then_same_result_repark_does_not_repost_it(tmp_path, monkeypatch):
+    """notify+wake: the park's ping went out, its wake was refused, and an idle re-park of the
+    same result arrived before the retry. The retry wakes with the result but pings nothing."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "wake-reject-repark.db"))
+    kb.init_db()
+    tid = _parked_task(delivery_mode="notify+wake")
+    _park(tid, result=PROOF_RESULT)
+    refusing = _RefusingAdapter()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(refusing)))
+    assert len(refusing.sent) == 1
+
+    _park(tid, result=PROOF_RESULT)
+    adapter = _tick(monkeypatch)
+    assert adapter.sent == [], "the topic already has this result"
+    assert "https://example.invalid/report/42" in _wake_text(adapter)
+    conn = kbc.connect()
+    try:
+        assert kbn.list_notify_subs(conn, tid)[0]["last_result_event_id"] > 0
+    finally:
+        conn.close()
+    _park(tid, result=PROOF_RESULT)
+    assert _tick(monkeypatch).handled == []
+
+
+def test_plain_repark_after_a_reopened_review_reads_as_parked(tmp_path, monkeypatch):
+    """A plain park is status evidence: a card that left review and parked again is never
+    reported as ready for review, and stays quiet when its result was already sent."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "reopen-plain.db"))
+    kb.init_db()
+    tid = _parked_task(delivery_mode="notify+wake")
+    _park(tid, result=VERIFIED)
+    _review_then_reopen(tid)
+    _park(tid)
+    adapter = _tick(monkeypatch)
+    assert len(adapter.sent) == 1 and "ready for review" not in adapter.sent[0]["text"]
+    assert VERIFIED[:80] in adapter.sent[0]["text"]
+    assert "handed off for review" not in _wake_text(adapter)
+
+    _review_then_reopen(tid)
+    _park(tid)
+    adapter = _tick(monkeypatch)
+    assert adapter.sent == [] and adapter.handled == []
+
+
+def test_unrelated_ping_does_not_count_as_showing_a_carried_result(tmp_path, monkeypatch):
+    """notify: scheduled(R), crash, completed in one claim. The crash ping goes out but the
+    completion ping fails; the retry still carries R, since no ping showed it yet."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "carried-crash.db"))
+    kb.init_db()
+    tid = _parked_task(delivery_mode="notify")
+    _park(tid, result=VERIFIED)
+    conn = kbc.connect()
+    try:
+        with conn:
+            kb._append_event(conn, tid, "crashed", {"error": "lost"})
+    finally:
+        conn.close()
+    _complete(tid, "Merged.")
+
+    class CompletionFails(RecordingAdapter):
+        async def send(self, chat_id, text, metadata=None):
+            if "Merged." in text:
+                raise RuntimeError("simulated send failure")
+            await super().send(chat_id, text, metadata)
+
+    first = CompletionFails()
+    asyncio.run(_run_one_notifier_tick(monkeypatch, _make_runner(first)))
+    assert len(first.sent) == 1 and "Merged." not in first.sent[0]["text"]
+
+    adapter = _tick(monkeypatch)
+    assert len(adapter.sent) == 1
+    assert "Merged." in adapter.sent[0]["text"] and VERIFIED[:80] in adapter.sent[0]["text"]

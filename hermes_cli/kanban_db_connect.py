@@ -929,6 +929,9 @@ _NOTIFY_SUB_COLUMNS = (
     # Newest ``scheduled`` result event delivered to this subscription (0 = none), so a
     # pending-review result reaches each topic once and a later unchanged one stays quiet.
     ("last_result_event_id", "last_result_event_id INTEGER NOT NULL DEFAULT 0"),
+    # Newest status event (park, review, completion) whose ping actually went out, carrying
+    # everything that event superseded; a wake retry never re-pings that content.
+    ("last_shown_event_id", "last_shown_event_id INTEGER NOT NULL DEFAULT 0"),
 )
 
 _TASK_RUN_COLUMNS = (
@@ -1141,6 +1144,7 @@ _REBUILD_SPECS = {
         " last_event_id INTEGER NOT NULL DEFAULT 0,"
         " last_ping_event_id INTEGER NOT NULL DEFAULT 0,"
         " last_result_event_id INTEGER NOT NULL DEFAULT 0,"
+        " last_shown_event_id INTEGER NOT NULL DEFAULT 0,"
         " PRIMARY KEY (task_id, platform, chat_id, thread_id))",
         ("CREATE INDEX idx_notify_task ON kanban_notify_subs(task_id)",),
     ),

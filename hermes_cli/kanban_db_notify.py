@@ -491,14 +491,20 @@ def advance_notify_cursor(
 
 def record_notify_ping(
     conn: sqlite3.Connection, *, task_id: str, platform: str, chat_id: str,
-    thread_id: Optional[str] = None, event_id: int,
+    thread_id: Optional[str] = None, event_id: int, shown: bool = False,
 ) -> None:
-    """Checkpoint a sent ping independently of the retryable wake cursor."""
+    """Checkpoint a sent ping independently of the retryable wake cursor.
+
+    ``shown`` marks a status ping (park, review, completion) whose content, and everything it
+    superseded in its claim, reached the topic; ``last_shown_event_id`` records exactly that.
+    """
     with _kb.write_txn(conn):
         conn.execute(
-            "UPDATE kanban_notify_subs SET last_ping_event_id = MAX(last_ping_event_id, ?) "
+            "UPDATE kanban_notify_subs SET last_ping_event_id = MAX(last_ping_event_id, ?), "
+            "last_shown_event_id = CASE WHEN ? THEN MAX(last_shown_event_id, ?) "
+            "ELSE last_shown_event_id END "
             + _SUB_KEY_WHERE,
-            (int(event_id), *_sub_key(task_id, platform, chat_id, thread_id)),
+            (int(event_id), int(bool(shown)), int(event_id), *_sub_key(task_id, platform, chat_id, thread_id)),
         )
 
 

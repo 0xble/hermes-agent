@@ -31,7 +31,10 @@ Contract tests: `tests/hermes_cli/test_kanban_db_schedule.py`, `tests/tools/test
   context and is never delivered. When the card later completes or enters review, a handoff that
   repeats the delivered result drops its passive preview and the wake tells the owner it was
   already sent. A result park and a later handoff claimed in one tick report the handoff status
-  and still carry the unsent result.
+  and still carry the unsent result. A plain park still counts as the card's newest status, so a
+  card that left review and parked again is never reported as in review. Each status ping that
+  actually went out is checkpointed (`last_shown_event_id`), so a refused wake retries without
+  re-pinging what that ping showed, and an unrelated ping never counts as showing it.
 
 ## Scope and retirement
 

@@ -99,21 +99,46 @@ class _Status:
 def _latest_status(events: list) -> _Status:
     """Keep only the newest status event of a claim, chosen in event order before any duplicate
     result is suppressed, so a catch-up never reports both "done" and "not done" or a handoff the
-    card has since left."""
+    card has since left.
+
+    Plain parks (no ``result``) count as status here, since the card is parked again, but are
+    never reported themselves: a newest plain park reports the newest earlier result park, if
+    any, and otherwise nothing."""
     status = [ev for ev in events if ev.kind in _STATUS_KINDS]
-    if len(status) <= 1:
+    if not status:
         return _Status(events)
     newest, older = status[-1], status[:-1]
     superseded = {id(ev) for ev in older}
-    parks = [ev for ev in older if ev.kind == "scheduled"]
+    parks = [ev for ev in older if ev.kind == "scheduled" and reportable_event(ev)]
     handoff = newest.kind in _HANDOFF_KINDS
     carried = parks[-1] if parks and handoff else None
+    if not reportable_event(newest):
+        # Parked again with nothing new: the newest earlier result park stands in for it.
+        superseded.add(id(newest))
+        if parks:
+            superseded.discard(id(parks[-1]))
     # Files staged by superseded handoffs ride the surviving handoff; a newest park sends none.
     artifacts = tuple(
         (ev.id, tuple(paths)) for ev in older
         if handoff and ev.kind in _HANDOFF_KINDS and (paths := (ev.payload or {}).get("artifacts"))
     )
     return _Status([ev for ev in events if id(ev) not in superseded], carried, artifacts)
+
+
+def _shown_result(events: list, shown_id: int) -> Optional[str]:
+    """The result an earlier, already-sent status ping of this same claim put in front of the topic.
+
+    A rewound claim (refused wake) restarts at the same cursor, so its earlier attempt saw a prefix
+    of these events and pinged that prefix's newest status: a result park, or a handoff carrying
+    the park it superseded. ``last_shown_event_id`` records which one actually went out.
+    """
+    prefix = [ev for ev in events if ev.id <= shown_id]
+    if not any(ev.kind in _STATUS_KINDS for ev in prefix):
+        return None
+    status = _latest_status(prefix)
+    shown = next((ev for ev in reversed(status.events) if ev.kind in _STATUS_KINDS), None)
+    park = shown if shown is not None and shown.kind == "scheduled" else status.carried
+    return (park.payload or {}).get("result") if park is not None else None
 
 
 def _drop_delivered(status: _Status, delivered: Optional[str]) -> _Status:
@@ -427,12 +452,14 @@ class _Collector:
         # cursor already moved past it, so dropping it here keeps it off the ticket's alert path
         # while the run keeps its outcome and metadata for audit.
         events = [ev for ev in events
-                  if not (ev.kind == "crashed" and (ev.payload or {}).get("infrastructure") is True)
-                  and reportable_event(ev)]
+                  if not (ev.kind == "crashed" and (ev.payload or {}).get("infrastructure") is True)]
+        result_events = [ev for ev in events if ev.kind == "scheduled" and reportable_event(ev)]
         delivered = _delivered_result(conn, sub) if events else None
-        result_events = [ev for ev in events if ev.kind == "scheduled"]
+        shown = _shown_result(events, int(sub.get("last_shown_event_id") or 0))
         status = _drop_delivered(_latest_status(events), delivered)
         events, carried = status.events, status.carried
+        # Plain parks were status evidence only; they never reach the topic.
+        events = [ev for ev in events if reportable_event(ev)]
         if not events:
             return None
         # The result this claim newly brings to the topic, if any.
@@ -451,6 +478,7 @@ class _Collector:
                 "carried_result": (carried.payload or {}).get("result") if carried else None,
                 "carried_event_id": carried.id if carried else None,
                 "carried_artifacts": status.artifacts,
+                "shown_result": shown,
                 "result_event_id": result_events[-1].id if result_events else None}
 
     def _open_board(self, slug: str, connections: contextlib.ExitStack) -> Optional[tuple]:
@@ -636,13 +664,17 @@ def _carry_result(n, handoff: str, wake_handoff: Optional[str]) -> tuple:
         wake_handoff = _cap_handoff(f"{carried}\n\n{wake_handoff}", n)
     else:
         wake_handoff = _cap_handoff(carried, n)
-    if _already_pinged(n, n.d.get("carried_event_id")):
+    if _already_shown(n, n.d.get("carried_event_id")) or _same_result(carried, n.d.get("shown_result")):
         return handoff, wake_handoff
     return f"\n{carried[:200]}{handoff}", wake_handoff
 
 
-def _already_pinged(n, event_id: Optional[int]) -> bool:
-    return bool(event_id) and event_id <= int(n.sub.get("last_ping_event_id") or 0)
+def _already_shown(n, event_id: Optional[int]) -> bool:
+    """True when a status ping at or after ``event_id`` went out and so carried its content.
+
+    Only status pings move ``last_shown_event_id``; an unrelated ping (a crash, a block) between
+    a superseded event and its surviving handoff proves nothing about that content."""
+    return bool(event_id) and event_id <= int(n.sub.get("last_shown_event_id") or 0)
 
 
 def _fmt_completed(ev, n) -> tuple:
@@ -1013,7 +1045,7 @@ class _KanbanNotification:
             # Files staged by handoffs this claim superseded (``_latest_status``) ride the surviving
             # one, unless their own ping already went out and uploaded them.
             inherited = [p for event_id, paths in self.d.get("carried_artifacts") or ()
-                         if not _already_pinged(self, event_id) for p in paths]
+                         if not _already_shown(self, event_id) for p in paths]
             if inherited:
                 payload = dict(payload or {})
                 payload["artifacts"] = [*inherited, *(payload.get("artifacts") or [])]
@@ -1047,12 +1079,16 @@ class _KanbanNotification:
                 continue
             if ev.id <= self.sub.get("last_ping_event_id", 0):
                 continue
+            status_ping = ev.kind in _STATUS_KINDS
+            # An earlier attempt of this claim already showed this exact result (its wake was then
+            # refused); the wake still carries it, but the topic is not sent it twice.
+            repeat = ev.kind == "scheduled" and _same_result(_payload(ev, "result"), self.d.get("shown_result"))
             try:
-                if await self._send_event(ev, msg) is False:
+                if not repeat and await self._send_event(ev, msg) is False:
                     continue
                 await _to_thread_process_service(partial(
                     self.runner._kanban_sub_op, self.board_slug, "record_notify_ping", self.sub,
-                    event_id=ev.id,
+                    event_id=ev.id, shown=status_ping,
                 ))
                 self.clear_failures()
             except Exception as exc:
