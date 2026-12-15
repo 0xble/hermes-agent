@@ -3700,32 +3700,32 @@ def invalidate_descendants_for_parent_reopen(
 # An operator must reassess the previous hold before a reopened ticket can run.
 # Comments and edits do not clear it. Check again under the write lock in case
 # cancellation and reopening both happened while the decomposer was running.
-_TRIAGE_HELD = """COALESCE((
-    SELECT kind FROM task_events WHERE task_id = tasks.id
+_TRIAGE_HOLD_ID = """(
+    SELECT CASE WHEN kind = 'reopened' THEN id END FROM task_events WHERE task_id = tasks.id
     AND kind IN ('reopened', 'specified', 'promoted_manual', 'decomposed')
     ORDER BY id DESC LIMIT 1
-) = 'reopened', 0)"""
+)"""
 
 
 def sweep_triage_ids(conn: sqlite3.Connection, tenant: Optional[str], *, limit: int = -1) -> list[str]:
     rows = conn.execute(
-        f"SELECT id FROM tasks WHERE status = 'triage' AND NOT {_TRIAGE_HELD} "
+        f"SELECT id FROM tasks WHERE status = 'triage' AND {_TRIAGE_HOLD_ID} IS NULL "
         "AND (? IS NULL OR tenant = ?) ORDER BY priority DESC, created_at ASC LIMIT ?",
         (tenant, tenant, limit),
     )
     return [row[0] for row in rows]
 
 
-def auto_triage_held(conn: sqlite3.Connection, task_id: str, author: Optional[str]) -> bool:
-    return author == "auto-decomposer" and bool(conn.execute(
-        f"SELECT 1 FROM tasks WHERE id = ? AND {_TRIAGE_HELD}", (task_id,),
-    ).fetchone())
+def triage_hold_id(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+    """The exact reopen pending reassessment, independent of audit authorship."""
+    row = conn.execute(f"SELECT {_TRIAGE_HOLD_ID} FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    return row[0] if row else None
 
 
 def specify_triage_task(
     conn: sqlite3.Connection, task_id: str, *, title: Optional[str] = None,
     body: Optional[str] = None, assignee: Optional[str] = None, author: Optional[str] = None,
-    expected: Optional[Task] = None,
+    expected: Optional[Task] = None, reviewed_reopen: Optional[int] = None,
 ) -> bool:
     """Update title/body/assignee (when given) and move ``triage -> todo`` in one
     txn; False when not in triage. Lands in ``todo`` (not ``ready``) so parent
@@ -3740,7 +3740,7 @@ def specify_triage_task(
             "SELECT title, body, assignee FROM tasks WHERE id = ? AND status = 'triage'",
             (task_id,),
         ).fetchone()
-        if existing is None or auto_triage_held(conn, task_id, author):
+        if existing is None or triage_hold_id(conn, task_id) != reviewed_reopen:
             return False
         if expected is not None and (
             existing["title"] != expected.title or existing["body"] != expected.body

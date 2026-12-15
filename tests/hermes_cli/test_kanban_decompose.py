@@ -88,7 +88,8 @@ def test_gateway_skips_reopened_triage_and_processes_fresh_work(kanban_home, mon
     with kbc.connect_closing() as conn:
         row = kb.get_task(conn, held)
         assert row is not None and row.status == "triage"
-        assert kb.specify_triage_task(conn, held, author="operator")
+        assert not kb.specify_triage_task(conn, held, author="operator")
+        assert kb.specify_triage_task(conn, held, author="operator", reviewed_reopen=kb.triage_hold_id(conn, held))
         row = kb.get_task(conn, held)
         assert row is not None and row.status == "ready"
 

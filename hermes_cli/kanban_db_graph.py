@@ -128,7 +128,7 @@ def _validate_children_graph(children: list) -> None:
 
 def decompose_triage_task(
     conn: sqlite3.Connection, task_id: str, *, root_assignee: Optional[str], children: list[dict],
-    author: Optional[str] = None, auto_promote: bool = True,
+    author: Optional[str] = None, auto_promote: bool = True, reviewed_reopen: Optional[int] = None,
 ) -> Optional[list[str]]:
     """Fan a triage task out into children and move the root to ``todo``; the root
     waits on every child and wakes (``ready``) when all are done.
@@ -140,7 +140,7 @@ def decompose_triage_task(
     """
     from hermes_cli.kanban_db import (
         _canonical_assignee, _link, _append_event, _insert_comment,
-        write_txn, recompute_ready, auto_triage_held,
+        write_txn, recompute_ready, triage_hold_id,
     )
 
     if not children:
@@ -157,7 +157,7 @@ def decompose_triage_task(
             "SELECT id, status, tenant, workspace_kind, workspace_path, mapping "
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
-        if root_row is None or root_row["status"] != "triage" or auto_triage_held(conn, task_id, author):
+        if root_row is None or root_row["status"] != "triage" or triage_hold_id(conn, task_id) != reviewed_reopen:
             return None
         # Dependency links alone do not imply lineage. The completion event is
         # committed with the graph, and survives re-triage or unlinking.

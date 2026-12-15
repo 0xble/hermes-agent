@@ -7,6 +7,7 @@ import datetime
 import json
 import threading
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -348,6 +349,40 @@ def test_run_slash_reclaim_running_task(kanban_home):
 def _kanban(argv: list[str]) -> int:
     parser = kc.build_parser(argparse.ArgumentParser().add_subparsers(dest="_top"))
     return kc.kanban_command(parser.parse_args(argv))
+
+
+@pytest.mark.parametrize("verb,reply", [
+    ("specify", {"title": "new spec"}),
+    ("decompose", {"fanout": False, "title": "single"}),
+    ("decompose", {"fanout": True, "tasks": [{"title": "child"}]}),
+])
+@pytest.mark.parametrize("bulk", [True, False])
+def test_triage_decision_cannot_outlive_reopen(kanban_home, verb, reply, bulk):
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="original", triage=True, assignee="default")
+        if not bulk:
+            kb.cancel_task(conn, tid, reason="stop")
+            kb.reopen_cancelled_task(conn, tid, reason="first review")
+
+    response = MagicMock()
+    response.choices[0].message.content = json.dumps(reply)
+
+    def reopen_during_generation(*args, **kwargs):
+        with kbc.connect_closing() as conn:
+            kb.cancel_task(conn, tid, reason="stop again")
+            kb.reopen_cancelled_task(conn, tid, reason="new review needed")
+        return response
+
+    with patch("agent.auxiliary_client.call_llm", side_effect=reopen_during_generation):
+        rc = _kanban([verb, "--all" if bulk else tid, "--author", "operator"])
+    with kbc.connect_closing() as conn:
+        assert [(t.id, t.title, t.status) for t in kb.list_tasks(conn)] == [(tid, "original", "triage")]
+        assert tid not in kb.sweep_triage_ids(conn, None)
+    assert rc == 1
+    with patch("agent.auxiliary_client.call_llm", return_value=response):
+        assert _kanban([verb, tid, "--author", "operator"]) == 0
+    with kbc.connect_closing() as conn:
+        assert any(t.status == "ready" for t in kb.list_tasks(conn))
 
 
 def test_schedule_until_sets_deadline(kanban_home):

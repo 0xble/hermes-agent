@@ -1409,13 +1409,15 @@ def _cmd_context(args: argparse.Namespace) -> int:
 def _run_triage_sweep(args: argparse.Namespace, verb: str, mod, run_one, json_key: str,
                       json_fields: tuple[str, ...], human_ok) -> int:
     """Shared driver for ``specify`` / ``decompose``: validate ids (one task id XOR ``--all``), run
-    ``run_one(tid, author=...)`` per id, print JSON or human lines, exit code."""
+    each candidate, print JSON or human lines, and return the exit code."""
     all_flag = bool(getattr(args, "all_triage", False))
     author = getattr(args, "author", None) or _profile_author()
     want_json = bool(getattr(args, "json", False))
     tenant = getattr(args, "tenant", None)
     if args.task_id and all_flag:
         return _err("kanban: pass either a task id OR --all, not both", 2)
+    # Only a named task can acknowledge an existing reopen, never a sweep.
+    reviewed_reopen = None
     if all_flag:
         ids = mod.list_triage_ids(tenant=tenant)
         if not ids:
@@ -1426,12 +1428,14 @@ def _run_triage_sweep(args: argparse.Namespace, verb: str, mod, run_one, json_ke
             return 0
     elif args.task_id:
         ids = [args.task_id]
+        with kbc.connect_closing() as conn:
+            reviewed_reopen = kb.triage_hold_id(conn, args.task_id)
     else:
         return _err(f"kanban: {verb} requires a task id or --all", 2)
 
     ok_count = 0
     for tid in ids:
-        outcome = run_one(tid, author=author)
+        outcome = run_one(tid, author=author, reviewed_reopen=reviewed_reopen)
         if outcome.ok:
             ok_count += 1
         if want_json:
