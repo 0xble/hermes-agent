@@ -950,7 +950,7 @@ def test_plain_park_stays_silent(tmp_path, monkeypatch):
     conn = kbc.connect()
     try:
         assert _unseen_terminal_events(tid) == []
-        cursor, events = kbn.unseen_events_for_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
+        _cursor, events = kbn.unseen_events_for_sub(conn, task_id=tid, platform="telegram", chat_id="chat-1")
         assert not [e for e in events if e.kind == "scheduled"], "the silent park is still claimed"
     finally:
         conn.close()
@@ -964,6 +964,9 @@ def test_changed_result_is_reported_again(tmp_path, monkeypatch):
     _tick(monkeypatch)
     _park(tid, result="Merged; reinstall verified. Nothing pending.")
     assert "Merged; reinstall verified" in _wake_text(_tick(monkeypatch))
+    # Switching back to the earlier result is a change too.
+    _park(tid, result=VERIFIED)
+    assert VERIFIED in _wake_text(_tick(monkeypatch))
 
 
 def test_completion_after_a_reported_result_tells_the_owner_it_was_already_sent(tmp_path, monkeypatch):
@@ -995,3 +998,86 @@ def test_completion_without_a_reported_result_is_unchanged(tmp_path, monkeypatch
     finally:
         conn.close()
     assert "already sent" not in _wake_text(_tick(monkeypatch))
+
+
+def _complete(tid, summary):
+    conn = kbc.connect()
+    try:
+        kb.claim_task(conn, tid)
+        kb.complete_task(conn, tid, summary=summary)
+    finally:
+        conn.close()
+
+
+def test_new_owner_after_a_split_gets_the_result_on_the_next_park(tmp_path, monkeypatch):
+    """Delivery evidence is per destination: a topic that subscribed after the first delivery
+    still receives the result on the next park, and is not told it already has it."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "scheduled-split.db"))
+    kb.init_db()
+    tid = _parked_task()
+    _park(tid, result=VERIFIED)
+    assert VERIFIED in _wake_text(_tick(monkeypatch))
+
+    conn = kbc.connect()
+    try:
+        kbn.add_notify_sub(conn, task_id=tid, platform="telegram", chat_id="chat-2",
+                           chat_type="dm", delivery_mode="notify")
+    finally:
+        conn.close()
+    _park(tid, result=VERIFIED)
+    adapter = _tick(monkeypatch)
+    assert adapter.handled == [], "the topic that already has it stays quiet"
+    assert [m["chat_id"] for m in adapter.sent] == ["chat-2"] and VERIFIED in adapter.sent[0]["text"]
+
+    _complete(tid, VERIFIED)
+    adapter = _tick(monkeypatch)
+    pings = {m["chat_id"]: m["text"] for m in adapter.sent}
+    assert VERIFIED not in pings["chat-2"], "chat-2 already got it too"
+
+
+def test_passive_completion_does_not_repost_an_already_sent_result(tmp_path, monkeypatch):
+    """notify+wake: the completion ping keeps its status line but drops a repeated preview."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "scheduled-passive.db"))
+    kb.init_db()
+    tid = _parked_task(delivery_mode="notify+wake")
+    _park(tid, result=VERIFIED)
+    adapter = _tick(monkeypatch)
+    assert len(adapter.sent) == 1 and VERIFIED in adapter.sent[0]["text"]
+
+    _complete(tid, VERIFIED)
+    adapter = _tick(monkeypatch)
+    assert len(adapter.sent) == 1 and tid in adapter.sent[0]["text"]
+    assert VERIFIED not in adapter.sent[0]["text"]
+    assert "already sent" in _wake_text(adapter)
+
+
+def test_passive_completion_with_a_new_summary_still_shows_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "scheduled-passive-new.db"))
+    kb.init_db()
+    tid = _parked_task(delivery_mode="notify")
+    _park(tid, result=VERIFIED)
+    _tick(monkeypatch)
+    _complete(tid, "Merged as abc123 and installed.")
+    adapter = _tick(monkeypatch)
+    assert "Merged as abc123" in adapter.sent[0]["text"]
+
+
+def test_one_tick_spanning_a_result_park_and_completion_keeps_both(tmp_path, monkeypatch):
+    """Catch-up after downtime: the latest status wins, and the unsent result is not lost."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "scheduled-coalesce.db"))
+    kb.init_db()
+    tid = _parked_task()
+    _park(tid, result=VERIFIED)
+    _complete(tid, "Merged.")
+    wake = _wake_text(_tick(monkeypatch))
+    assert VERIFIED in wake and "Merged." in wake
+    assert "completed" in wake and "not done" not in wake
+    assert "already sent" not in wake
+
+    # The result now counts as delivered to this topic.
+    conn = kbc.connect()
+    try:
+        sub = kbn.list_notify_subs(conn, tid)[0]
+        assert sub["last_result_event_id"] > 0
+    finally:
+        conn.close()

@@ -478,11 +478,14 @@ def advance_notify_cursor(
     chat_id: str,
     thread_id: Optional[str] = None,
     new_cursor: int,
+    result_event_id: Optional[int] = None,
 ) -> None:
+    """Settle a delivered claim; ``result_event_id`` records the pending-review result it carried."""
     with _kb.write_txn(conn):
         conn.execute(
-            "UPDATE kanban_notify_subs SET last_event_id = ? " + _SUB_KEY_WHERE,
-            (int(new_cursor), *_sub_key(task_id, platform, chat_id, thread_id)),
+            "UPDATE kanban_notify_subs SET last_event_id = ?, "
+            "last_result_event_id = MAX(last_result_event_id, ?) " + _SUB_KEY_WHERE,
+            (int(new_cursor), int(result_event_id or 0), *_sub_key(task_id, platform, chat_id, thread_id)),
         )
 
 

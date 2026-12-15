@@ -926,6 +926,9 @@ _NOTIFY_SUB_COLUMNS = (
     # (which prefers ``user_id_alt``). NULL is inert.
     ("user_id_alt", "user_id_alt TEXT"),
     ("delivery_metadata", "delivery_metadata TEXT"),
+    # Newest ``scheduled`` result event delivered to this subscription (0 = none), so a
+    # pending-review result reaches each topic once and a later unchanged one stays quiet.
+    ("last_result_event_id", "last_result_event_id INTEGER NOT NULL DEFAULT 0"),
 )
 
 _TASK_RUN_COLUMNS = (
@@ -1137,6 +1140,7 @@ _REBUILD_SPECS = {
         " delivery_metadata TEXT, created_at INTEGER NOT NULL,"
         " last_event_id INTEGER NOT NULL DEFAULT 0,"
         " last_ping_event_id INTEGER NOT NULL DEFAULT 0,"
+        " last_result_event_id INTEGER NOT NULL DEFAULT 0,"
         " PRIMARY KEY (task_id, platform, chat_id, thread_id))",
         ("CREATE INDEX idx_notify_task ON kanban_notify_subs(task_id)",),
     ),

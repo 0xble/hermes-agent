@@ -25,11 +25,13 @@ Contract tests: `tests/hermes_cli/test_kanban_db_schedule.py`, `tests/tools/test
 - `kanban_schedule` takes an optional `result`: a verified, user-facing result that is usable
   while review, CI or merge is still pending. It rides the `scheduled` event and the notifier
   delivers it to the card's subscribers, waking the owning topic once with wording that says the
-  card is not done. A park without `result`, or with the same result as the last one reported
-  (whitespace-insensitive), stays silent, so idle retries never repeat it. The park `reason` is
-  continuation context and is never delivered. When the card later completes or enters review,
-  the wake tells the owner the result was already sent, so an unchanged completion is not
-  posted twice.
+  card is not done. Delivery is tracked per subscription (`last_result_event_id`), so a topic that
+  subscribes later still receives it, and a park without `result`, or repeating the result that
+  topic already has (whitespace-insensitive), stays silent. The park `reason` is continuation
+  context and is never delivered. When the card later completes or enters review, a handoff that
+  repeats the delivered result drops its passive preview and the wake tells the owner it was
+  already sent. A result park and a later handoff claimed in one tick report the handoff status
+  and still carry the unsent result.
 
 ## Scope and retirement
 

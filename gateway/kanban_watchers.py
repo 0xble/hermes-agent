@@ -148,8 +148,9 @@ class GatewayKanbanWatchersMixin:
             finally:
                 conn.close()
 
-    def _kanban_advance(self, sub: dict, cursor: int, board: Optional[str] = None) -> None:
-        self._kanban_sub_op(board, "advance_notify_cursor", sub, new_cursor=cursor)
+    def _kanban_advance(self, sub: dict, cursor: int, board: Optional[str] = None,
+                        result_event_id: Optional[int] = None) -> None:
+        self._kanban_sub_op(board, "advance_notify_cursor", sub, new_cursor=cursor, result_event_id=result_event_id)
 
     def _kanban_unsub(self, sub: dict, board: Optional[str] = None) -> None:
         self._kanban_sub_op(board, "remove_notify_sub", sub)

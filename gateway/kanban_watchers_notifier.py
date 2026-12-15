@@ -60,6 +60,41 @@ def reportable_event(ev) -> bool:
     return ev.kind != "scheduled" or bool((ev.payload or {}).get("result"))
 
 
+def _same_result(a: Optional[str], b: Optional[str]) -> bool:
+    """Whitespace-insensitive equality; an absent side never matches."""
+    return bool(a) and bool(b) and " ".join(str(a).split()) == " ".join(str(b).split())
+
+
+def _delivered_result(conn: Any, sub: dict) -> Optional[str]:
+    """The pending-review result this subscription was last sent (``None`` when none).
+
+    Scoped to the destination: a topic that subscribed after another topic got the result has
+    ``last_result_event_id = 0`` and is treated as never having received it.
+    """
+    event_id = int(sub.get("last_result_event_id") or 0)
+    if not event_id:
+        return None
+    row = conn.execute(
+        "SELECT json_extract(payload, '$.result') FROM task_events WHERE id = ? AND task_id = ?",
+        (event_id, sub["task_id"]),
+    ).fetchone()
+    return row[0] if row and row[0] else None
+
+
+def _new_results(events: list, delivered: Optional[str]) -> list:
+    """Drop result parks that repeat the result this destination already has (or an earlier one in
+    the same claim). Returns the remaining events; plain parks are already filtered out."""
+    out, last = [], delivered
+    for ev in events:
+        if ev.kind == "scheduled":
+            result = (ev.payload or {}).get("result")
+            if _same_result(result, last):
+                continue
+            last = result
+        out.append(ev)
+    return out
+
+
 def diagnostic_event(ev) -> bool:
     """Infrastructure attention is distinct from an explicit owner decision."""
     if ev.kind in {"crashed", "timed_out", "gave_up"}:
@@ -363,6 +398,8 @@ class _Collector:
         events = [ev for ev in events
                   if not (ev.kind == "crashed" and (ev.payload or {}).get("infrastructure") is True)
                   and reportable_event(ev)]
+        delivered = _delivered_result(conn, sub) if events else None
+        events = _new_results(events, delivered)
         if not events:
             return None
         task = self.kb.get_task(conn, sub["task_id"])
@@ -370,12 +407,14 @@ class _Collector:
                      len(events), sub["task_id"], slug, old_cursor, cursor)
         owner = _kbn().ask_owner_key(conn, sub["task_id"])
         asker = owner is None or owner == (sub["platform"], sub["chat_id"], sub.get("thread_id") or "")
-        reported = None
-        if not any(ev.kind == "scheduled" for ev in events):
-            from hermes_cli.kanban_db_schedule import last_reported_result
-            reported = last_reported_result(conn, sub["task_id"])
+        result_events = [ev for ev in events if ev.kind == "scheduled"]
+        # The newest result this claim delivers, else the one this destination already has: a later
+        # handoff repeating it is not news.
+        sent = (result_events[-1].payload or {}).get("result") if result_events else delivered
         return {"sub": sub, "old_cursor": old_cursor, "cursor": cursor, "events": events, "task": task, "board": slug,
-                "summaries": _run_summaries(self.kb, conn, events), "asker": asker, "reported_result": reported}
+                "summaries": _run_summaries(self.kb, conn, events), "asker": asker,
+                "reported_result": None if result_events else delivered, "sent_result": sent,
+                "result_event_id": result_events[-1].id if result_events else None}
 
     def _open_board(self, slug: str, connections: contextlib.ExitStack) -> Optional[tuple]:
         """Open one subscribed board for the read and claim passes of this tick."""
@@ -524,6 +563,21 @@ def _full_handoff(ev, n, fallback: str) -> str:
         "gateway.kanban.wake.handoff_truncated", limit=WAKE_HANDOFF_LIMIT, task_id=n.task_id)
 
 
+def _repeats_sent_result(ev, n, summary: str) -> bool:
+    """True when a handoff only repeats the pending-review result this destination was sent.
+
+    Compares the full run summary when available, else the event's first line against the
+    result's first line, so the passive ping keeps its status line but not a duplicate preview.
+    """
+    sent = n.d.get("sent_result")
+    if not sent:
+        return False
+    full = n.summaries.get(ev.run_id)
+    if full:
+        return _same_result(full, sent)
+    return _same_result(_first_line(summary, 400), _first_line(str(sent), 400))
+
+
 def _fmt_completed(ev, n) -> tuple:
     # Prefer the run summary from the event payload; fall back to task.result for legacy rows.
     wake_handoff = preview = None
@@ -533,6 +587,8 @@ def _fmt_completed(ev, n) -> tuple:
         wake_handoff = _full_handoff(ev, n, str(payload_summary))
     elif n.task and n.task.result:
         preview, wake_handoff = _first_line(n.task.result, 160), _full_handoff(ev, n, n.task.result)
+    if preview is not None and _repeats_sent_result(ev, n, str(payload_summary or n.task.result)):
+        preview = None
     handoff = f"\n{preview}" if preview is not None else ""
     return t("gateway.kanban.ping.completed", head=n.head, title=n.title, handoff=handoff), wake_handoff, None
 
@@ -545,7 +601,8 @@ def _fmt_review_requested(ev, n) -> tuple:
     summary = _payload(ev, "summary")
     if summary:
         summary = str(summary)
-        handoff = f"\n{summary[:200]}"
+        if not _repeats_sent_result(ev, n, summary):
+            handoff = f"\n{summary[:200]}"
         wake_handoff = _full_handoff(ev, n, summary)
     return t("gateway.kanban.ping.review_requested", head=n.head, title=n.title, handoff=handoff), wake_handoff, None
 
@@ -554,6 +611,7 @@ def _fmt_scheduled(ev, n) -> tuple:
     # Only reached for a park carrying a verified result (``reportable_event``). The park's
     # ``reason`` is worker continuation context and is never shown.
     result = str(_payload(ev, "result"))
+    n.wake_result = result
     msg = t("gateway.kanban.ping.scheduled_result", head=n.head, title=n.title, handoff=f"\n{result[:200]}")
     return msg, _full_handoff(ev, n, result), None
 
@@ -666,6 +724,9 @@ class _KanbanNotification:
         # Worker handoff carried into the synthetic wake turn so the woken
         # creator doesn't re-decompose work already on the board.
         self.wake_handoff = self.wake_review_detail = self.session_key = self.synth = ""
+        # Newest pending-review result in the claim, kept apart from the shared handoff slot so a
+        # later completion in the same claim cannot overwrite it.
+        self.wake_result = ""
         self.plat: Any = None
         self.adapter: Any = None
         self.is_push_adapter = True
@@ -679,7 +740,8 @@ class _KanbanNotification:
         )
 
     async def advance(self) -> None:
-        await _to_thread_process_service(self.runner._kanban_advance, self.sub, self.d["cursor"], self.board_slug)
+        await _to_thread_process_service(
+            self.runner._kanban_advance, self.sub, self.d["cursor"], self.board_slug, self.d.get("result_event_id"))
 
     async def unsub(self) -> None:
         await _to_thread_process_service(self.runner._kanban_unsub, self.sub, self.board_slug)
@@ -732,8 +794,18 @@ class _KanbanNotification:
             # subscriber registered). task.session_id may be a WORKER session
             # for child tasks; use it only for legacy rows.
             self.session_key = sub["chat_id"] or getattr(task, "session_id", None) or ""
+        # The latest status is authoritative: a result park followed by a handoff in the same claim
+        # reports the handoff, and carries the not-yet-sent result beside it.
+        status_kinds = set(self.wake_kinds)
+        unsent_result = ""
+        if "scheduled" in status_kinds and status_kinds & {"completed", "review_requested"}:
+            # Events arrive in id order, so the last of these kinds decides the status.
+            last = [ev.kind for ev in self.d["events"] if ev.kind in ("scheduled", "completed", "review_requested")][-1]
+            if last != "scheduled":
+                status_kinds.discard("scheduled")
+                unsent_result = self.wake_result
         # i18n keys: gateway.kanban.wake.<kind> for each _WAKE_KINDS entry.
-        _parts = [t(f"gateway.kanban.wake.{k}") for k in _WAKE_KINDS if k in self.wake_kinds]
+        _parts = [t(f"gateway.kanban.wake.{k}") for k in _WAKE_KINDS if k in status_kinds]
         _status = t("gateway.kanban.wake.status_joiner").join(_parts) or t("gateway.kanban.wake.status_default")
         body = t(
             "gateway.kanban.wake.message",
@@ -742,9 +814,11 @@ class _KanbanNotification:
         )
         if self.wake_review_detail:
             body += "\n" + t("gateway.kanban.wake.review_detail", reason=self.wake_review_detail)
+        if unsent_result:
+            body += "\n" + t("gateway.kanban.wake.result_unsent", result=_first_line(unsent_result, 1000))
         reported = self.d.get("reported_result")
         if reported and self.wake_kinds & {"completed", "review_requested"}:
-            # The topic already got this card's result while review was pending; only news is news.
+            # This topic already got the card's result while work was pending; only news is news.
             body += "\n" + t("gateway.kanban.wake.result_already_reported", result=_first_line(reported, 300))
         self.wake_part = _WakePart(
             task_id=sub["task_id"], body=body, handoff=self.wake_handoff or "",
@@ -981,7 +1055,7 @@ class _KanbanNotification:
                 if not events:
                     continue
                 self.d = {**self.d, "events": events}
-                self.wake_handoff = self.wake_review_detail = ""
+                self.wake_handoff = self.wake_review_detail = self.wake_result = ""
                 for ev in events:
                     self.format_event(ev)
                 self.build_wake_text()

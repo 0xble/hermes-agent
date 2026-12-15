@@ -234,9 +234,9 @@ def schedule_task(
 
     ``result`` is a verified, user-facing result that is usable while the park
     waits (e.g. installed and verified, review still pending). It rides the
-    ``scheduled`` event so the notifier wakes the owning topic once. A result
-    identical to the last one reported on this card is dropped, so idle
-    re-parks while review or CI retries never repeat it. ``reason`` stays
+    ``scheduled`` event and the notifier delivers it once per subscribed topic:
+    a topic that already received the same result is not sent it again, so idle
+    re-parks while review or CI retries stay quiet. ``reason`` stays
     worker-to-worker continuation context and is never delivered.
 
     The deadline comes from ``until`` (ISO8601; beats the reason marker) or a
@@ -270,24 +270,10 @@ def schedule_task(
         )
         extra: dict[str, Any] = {"scheduled_until": deadline} if deadline is not None else {}
         result = (result or "").strip() or None
-        if result is not None and _normalized(result) != _normalized(last_reported_result(conn, task_id)):
+        if result is not None:
             extra["result"] = result
         _kb._append_event(conn, task_id, "scheduled", {"reason": reason, **extra}, run_id=run_id)
         return True
-
-
-def _normalized(text: Optional[str]) -> str:
-    return " ".join((text or "").split())
-
-
-def last_reported_result(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
-    """The newest verified result a park reported on *task_id* (``None`` when none)."""
-    row = conn.execute(
-        "SELECT json_extract(payload, '$.result') AS result FROM task_events "
-        "WHERE task_id = ? AND kind = 'scheduled' AND json_extract(payload, '$.result') IS NOT NULL "
-        "ORDER BY id DESC LIMIT 1", (task_id,),
-    ).fetchone()
-    return row[0] if row else None
 
 
 # ---------------------------------------------------------------------------
