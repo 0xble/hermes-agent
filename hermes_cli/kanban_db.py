@@ -1193,6 +1193,76 @@ def _normalize_task_skills(skills: Optional[Iterable[str]]) -> Optional[list[str
     return cleaned
 
 
+def _destination_board(conn: sqlite3.Connection, board: Optional[str]) -> str:
+    """The board *conn* writes to, from its file's place in the on-disk layout.
+
+    A script may open ``connect(board="x")`` and omit ``board=`` on the create, so the ambient
+    board is only a fallback for a file outside the layout (a pinned or in-memory DB).
+    """
+    from hermes_cli.kanban_db_connect import _main_db_file  # late: import cycle
+
+    db_file = _main_db_file(conn)
+    if db_file:
+        path = Path(db_file).resolve()
+        if path == (kanban_home() / "kanban.db").resolve():
+            return DEFAULT_BOARD
+        if path.name == "kanban.db" and path.parent.parent == boards_root().resolve():
+            return path.parent.name
+    return (_normalize_board_slug(board) if board else None) or get_current_board()
+
+
+def _check_create_policy(
+    conn: sqlite3.Connection, body: Optional[str], idempotency_key: Optional[str], board: Optional[str],
+    session_id: Optional[str], creator_task_id: Optional[str] = None,
+) -> None:
+    """A refusal must propagate out of any enclosing graph or subscription transaction."""
+    import asyncio
+    import concurrent.futures
+    import contextvars
+    from hermes_cli.lifecycle import invoke_hook
+
+    # Match inherit_creator_origin before a plugin can observe the body, even off-turn.
+    if session_id is None and creator_task_id:
+        creator = conn.execute("SELECT session_id FROM tasks WHERE id = ?", (creator_task_id,)).fetchone()
+        if creator is not None:
+            session_id = creator[0]
+    payload = {"body": body, "idempotency_key": idempotency_key,
+               "board": _destination_board(conn, board), "session_id": session_id}
+    ctx = contextvars.copy_context()
+
+    def dispatch() -> None:
+        from agent.incognito import current_session_id, incognito_scope, is_incognito
+
+        # Off-turn calls have registry provenance but no bound storage or nested hook scope.
+        origin = current_session_id() if is_incognito() and current_session_id() else session_id
+        with incognito_scope(enabled=False, session_id=origin):
+            try:
+                for decision in invoke_hook("kanban_task_pre_create", **payload):
+                    if isinstance(decision, dict) and decision.get("action") == "block":
+                        raise ValueError(decision.get("message") or "Kanban creation refused by plugin")
+            except (Exception, asyncio.CancelledError):
+                if not is_incognito():
+                    raise
+                # Both exception diagnostics and intentional vetoes can quote the private body.
+                raise ValueError("Kanban creation refused in a private scope") from None
+
+    def call() -> None:
+        ctx.run(dispatch)
+
+    try:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            call()
+        else:
+            # A synchronous caller on a loop thread would get a discovery refusal there; a policy
+            # must not fail open, so deliver from a worker that may await discovery.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(call).result()
+    except asyncio.CancelledError as exc:  # BaseException: would skip write_txn rollback
+        raise ValueError("Kanban creation refused: policy callback was cancelled") from exc
+
+
 def create_task(
     conn: sqlite3.Connection, *, title: str, body: Optional[str] = None,
     assignee: Optional[str] = None, created_by: Optional[str] = None,
@@ -1271,6 +1341,7 @@ def create_task(
         if existing:
             return existing
 
+    _check_create_policy(conn, body, idempotency_key, board, session_id, creator_task_id)
     now = int(time.time())
 
     workspace_path = anchor_workspace_path(
