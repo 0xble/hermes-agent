@@ -2641,9 +2641,6 @@ def handle_max_iterations(agent, messages: list, api_call_count: int, *, tool_ca
         from agent.turn_failure_copy import site_copy
         final_response = empty_response if tool_cap else site_copy("max_iterations_no_summary", limit=agent.max_iterations)
     finally:
-        # A MoA summary whose aggregator raised or omitted usage leaves advisor spend pending.
-        from agent.turn_usage import settle_moa_reference_usage
-        settle_moa_reference_usage(agent)
         from agent import relay_llm
         relay_llm.complete_logical_call(summary_api_request_id, outcome=summary_call_outcome)
         if tool_cap:

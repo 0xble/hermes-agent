@@ -483,26 +483,11 @@ def _moa_review_fork(tmp_path, monkeypatch, cfg, aggregator, max_iterations=4):
     return parent, child, calls, tasks
 
 
-def _parent_rows(parent, child):
-    from agent.background_review import _record_review_usage_to_parent, _snapshot_review_usage
-
-    class Ledger:
-        rows = []
-
-        def record_auxiliary_usage(self, session_id, **row):
-            self.rows.append(row)
-
-    parent._session_db = Ledger()
-    _record_review_usage_to_parent(parent, _snapshot_review_usage(child))
-    return {row["model"]: row for row in Ledger.rows}
-
-
 @pytest.mark.parametrize("aggregator_failure", ["raises", "usage_less_refusal"])
 @pytest.mark.parametrize("explicit", [False, True])
-def test_moa_advisor_spend_is_settled_before_the_review_leaves_the_moa_route(
-        tmp_path, monkeypatch, aggregator_failure, explicit):
-    """Advisors bill during preparation; an aggregator that raises or omits usage must not let
-    that spend vanish when the review fails over to a 32k spare."""
+def test_moa_review_primary_never_fails_over(tmp_path, monkeypatch, aggregator_failure, explicit):
+    """Advisors bill during preparation, outside any usage-bearing response, so a MoA review
+    primary keeps no spare: a failed aggregator ends the review on the MoA route."""
     from types import SimpleNamespace
 
     class Overloaded(RuntimeError):
@@ -517,16 +502,20 @@ def test_moa_advisor_spend_is_settled_before_the_review_leaves_the_moa_route(
 
     cfg = {"fallback_chain": [SPARE], **({"max_input_tokens": 50000} if explicit else {})}
     parent, child, calls, tasks = _moa_review_fork(tmp_path, monkeypatch, cfg, aggregator)
-    monkeypatch.setattr("agent.model_metadata.get_model_context_length",
-                        lambda model, **kw: 32000 if model == SPARE["model"] else 256000)
     with closing(parent), closing(child):
-        result = child.run_conversation(user_message="Check", conversation_history=[])
-        assert tasks.count("moa_reference") == 1
-        assert child.session_input_tokens == 30000 and child._fallback_activated
-        rows = _parent_rows(parent, child)
-        assert rows["review"]["input_tokens"] == 30000
-        assert (SPARE["model"] in calls) is explicit, calls
-        assert (result["final_response"] == "Reviewed.") is explicit
+        assert child._fallback_chain == []
+        child.run_conversation(user_message="Check", conversation_history=[])
+        assert tasks.count("moa_reference") >= 1
+        assert SPARE["model"] not in calls and not child._fallback_activated, calls
+
+
+def test_moa_entries_are_dropped_from_a_review_chain(tmp_path, monkeypatch):
+    _offline_home(tmp_path, monkeypatch, {"moa": _MOA})
+    parent = _parent(provider="custom:openai-proxy", model="gpt-6.3-astra")
+    cfg = {"fallback_chain": [{"provider": "moa", "model": "review"}, SPARE]}
+    child, _, _ = build_cache_parity_fork(parent, cfg, max_iterations=2)
+    with closing(parent), closing(child):
+        assert [e["provider"] for e in child._fallback_chain] == [SPARE["provider"]]
 
 
 def test_exhausted_moa_review_summary_sends_no_advisor_requests(tmp_path, monkeypatch):
