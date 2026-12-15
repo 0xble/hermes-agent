@@ -18,7 +18,7 @@ def agent_runtime(monkeypatch):
     monkeypatch.setattr(scheduler, "load_config", dict)
     monkeypatch.setattr(scheduler, "_get_session_db_timeout", lambda: 0.2)
     monkeypatch.setattr(scheduler, "_init_cron_mcp_tools", lambda *_: None)
-    monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda *_: False)
+    monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda *_, **__: False)
     monkeypatch.setattr(hermes_cli.env_loader, "load_hermes_dotenv", lambda **_: None)
     monkeypatch.setattr(
         hermes_cli.env_loader, "reset_secret_source_cache", lambda *_: None

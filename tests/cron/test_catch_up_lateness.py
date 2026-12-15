@@ -222,7 +222,7 @@ def test_provider_rearms_after_miss_and_runs_next_occurrence(store, monkeypatch,
     next_slot = jobs.get_job(job["id"])["next_run_at"]
     assert fire_at.get(job["id"]) == next_slot
     monkeypatch.setattr(jobs, "_hermes_now", lambda: datetime.fromisoformat(next_slot))
-    monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda _job: False)
+    monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda _job, **_: False)
     run = Mock(return_value=(True, "next occurrence ran", "next occurrence ran", None))
     monkeypatch.setattr(scheduler, "run_job", run)
     assert provider.fire_due(job["id"])
@@ -257,7 +257,7 @@ def test_later_normal_run_restores_early_webhook_behavior(store, monkeypatch, ma
     assert provider.claim_fire(job["id"]) is None
     next_slot = jobs.get_job(job["id"])["next_run_at"]
     monkeypatch.setattr(jobs, "_hermes_now", lambda: datetime.fromisoformat(next_slot))
-    monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda _job: False)
+    monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda _job, **_: False)
     monkeypatch.setattr(scheduler, "run_job", Mock(return_value=(True, "ran", "ran", None)))
     assert provider.fire_due(job["id"])
     assert jobs.get_job(job["id"])["repeat"]["completed"] == 1

@@ -197,6 +197,19 @@ tool or inference replay. A surviving observer alone is not proof of this contra
 
 Run `tests/cron/test_restart_safe_worker.py`, `tests/cron/test_bounded_worker_recovery.py`, `tests/cron/test_delivery_queue.py`, `tests/cron/test_hard_wall_real_path.py`, `tests/cron/test_double_fork_sweep.py` and `tests/cron/test_hard_wall_completion_race.py` on macOS, then `./bin/ci preflight` and the exact-SHA `gate`. The SQLite execution row is the sole completion fence: worker output is composed and, for gateway-queued notices, an idempotent gated queue item is admitted before the terminal result commits. The gateway cannot claim a gated item until that result commits with a matching outcome. At the cap the watchdog CAS-writes failed(timeout) only if the row remains running. A pre-committed success notice is suppressed when timeout wins, and the occurrence is never retried. When completion won, the watchdog grants a config-derived, finite post-commit allowance (up to 60s including descendant cleanup), then exits with the recorded result. An abandoned executor never disarms the cap. Once a queue receipt exists its status projects onto the execution row; an eligible delivery survives a worker exit after terminal commit and drains once. Only unprojected terminal queue receipts/tombstones are reconciled, in one indexed scan and one execution-ledger connection per drain. The E2E uses a disposable profile, script and fake `ai.hermes-test.*` identity; never touch the live gateway job. The real-path test's default synthetic watchdog cap is 10 seconds, not the production profile cap; its completion-versus-delivery fence case uses 30 seconds because it tests terminal arbitration rather than timeout ownership. The watchdog starts before `run_one_job`, so native macOS process/import/SQLite startup consumes the same budget. A 3-second test cap passed in isolation but flaked under the nightly's four-file concurrency (runs `38548768361`, `38717597758`, and `38765700954`); keep the default test budget at or above 10 seconds unless the worker startup contract changes.
 
+## Manual run context
+
+`cronjob(action='run', prompt=...)` passes its per-run context to `run_one_job` as
+`extra_prompt`. A supervised fire hands off before that context is resolved, so the handoff
+payload carries `extra_prompt` beside the job and the worker passes it back into its own
+`run_one_job`. It never enters the job record, argv or environment, so later fires and other
+profiles stay clean. A payload without the field (an older gateway) runs with no explicit
+context, and a `manual_run_prompt` stamped on the job still applies through the ordinary prompt
+resolution. Retire this with the rest of the patch once a released upstream forwards the
+context through its worker handoff.
+
+Contract tests: `tests/cron/test_manual_run_context_handoff.py`.
+
 ## Operator-selected job deadlines
 
 The `cron-restart-survival` patch also permits a persisted, CLI-only per-job

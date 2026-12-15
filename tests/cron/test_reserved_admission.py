@@ -324,7 +324,7 @@ def test_reserved_slot_survives_post_handoff_waiter_error_until_process_exit(clo
     process = _process_until_exit(exited)
     monkeypatch.setattr(scheduler, "get_execution", Mock(side_effect=RuntimeError("ledger read failed")))
 
-    def launch(item):
+    def launch(item, **_):
         with scheduler._running_lock:
             scheduler._external_worker_modes[scheduler._inflight_key(item["id"])] = "detached"
         return scheduler._wait_for_external_cron_worker(
@@ -359,7 +359,7 @@ def test_terminal_row_keeps_reserved_worker_until_process_exit(clock_home, monke
 
     monkeypatch.setattr(scheduler, "get_execution", terminal_row)
 
-    def launch(item):
+    def launch(item, **_):
         with scheduler._running_lock:
             scheduler._external_worker_modes[scheduler._inflight_key(item["id"])] = "detached"
         return scheduler._wait_for_external_cron_worker(

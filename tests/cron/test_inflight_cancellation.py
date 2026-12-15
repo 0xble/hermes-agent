@@ -21,7 +21,7 @@ def dispatch(action, **args):
 
 @pytest.fixture
 def isolated_store(tmp_path, monkeypatch):
-    monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda job: False)
+    monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda job, **_: False)
     monkeypatch.setattr(scheduler, "_RUN_CLAIM_HEARTBEAT_SECONDS", 3600)
     monkeypatch.setattr(tools.cronjob_tools, "_notify_provider_jobs_changed_safe", lambda: None)
     with jobs.use_cron_store(tmp_path):

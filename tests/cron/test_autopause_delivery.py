@@ -13,7 +13,7 @@ from tools.registry import registry
 
 @pytest.mark.parametrize("unrunnable", ["no_agent", "empty_payload"])
 def test_unrunnable_claimed_job_autopauses_and_delivers_reason(tmp_path, monkeypatch, unrunnable):
-    monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda job: False)
+    monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda job, **_: False)
     monkeypatch.setattr(scheduler, "_RUN_CLAIM_HEARTBEAT_SECONDS", 3600)
     delivered = Mock(return_value=None)
     monkeypatch.setattr(scheduler, "_deliver_result", delivered)
@@ -45,7 +45,7 @@ def test_unrunnable_claimed_job_autopauses_and_delivers_reason(tmp_path, monkeyp
 
 
 def test_run_pausing_own_job_still_delivers_once(tmp_path, monkeypatch):
-    monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda job: False)
+    monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda job, **_: False)
     monkeypatch.setattr(scheduler, "_RUN_CLAIM_HEARTBEAT_SECONDS", 3600)
     delivered = Mock(return_value=None)
     monkeypatch.setattr(scheduler, "_deliver_result", delivered)
@@ -72,7 +72,7 @@ def test_run_pausing_own_job_still_delivers_once(tmp_path, monkeypatch):
 
 
 def test_operator_pause_after_autopause_still_stops_delivery(tmp_path, monkeypatch):
-    monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda job: False)
+    monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda job, **_: False)
     monkeypatch.setattr(scheduler, "_RUN_CLAIM_HEARTBEAT_SECONDS", 3600)
     monkeypatch.setattr(tools.cronjob_tools, "_notify_provider_jobs_changed_safe", lambda: None)
     delivered = Mock(return_value=None)
@@ -101,7 +101,7 @@ def test_operator_pause_after_autopause_still_stops_delivery(tmp_path, monkeypat
 
 
 def test_autopause_heartbeat_is_run_local_and_owner_checked(tmp_path, monkeypatch):
-    monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda job: False)
+    monkeypatch.setattr(scheduler, "_launch_external_cron_worker", lambda job, **_: False)
     monkeypatch.setattr(scheduler, "_RUN_CLAIM_HEARTBEAT_SECONDS", 3600)
     monkeypatch.setattr(scheduler, "_deliver_result", Mock(return_value=None))
 
