@@ -687,6 +687,32 @@ async def test_held_row_refuses_late_input_quietly_in_every_phase(runtime, phase
 
 
 @pytest.mark.asyncio
+async def test_failed_row_input_read_before_the_hold_commits_is_refused_quietly(runtime, monkeypatch):
+    """The absence hold may commit between intercept's read and its activity save."""
+    from gateway.platforms.base import MessageEvent
+
+    r = runtime
+    r.state.update(target="Successor", phase="failed", preparation={"items": []}, auto_retries=5)
+    await retire.save(r.runner, r.source, r.state)
+    stale = await retire.load(r.runner, r.source)
+    await retire.resume_all(r.runner)
+    held = await retire.load(r.runner, r.source)
+    assert held["disposition"]["status"] == "merge_receipt_missing" and "disposition" not in stale
+    real_load = retire.load
+    reads = iter([stale])
+
+    async def interleaved(runner, source):
+        return next(reads, None) or await real_load(runner, source)
+
+    monkeypatch.setattr(retire, "load", interleaved)
+    user = MessageEvent(text="late message", source=r.source)
+    assert await retire.intercept(r.runner, user) == ""
+    after = await real_load(r.runner, r.source)
+    assert after["disposition"] == held["disposition"] and after["phase"] == "failed"
+    r.adapter.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("held", [True, False])
 async def test_in_band_drain_drops_a_preparation_queued_before_the_hold(runtime, held, monkeypatch):
     """The in-band follow-up drain bypasses admission: it must recheck the queued preparation."""

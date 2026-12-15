@@ -105,7 +105,10 @@ executor in `gateway/telegram_retire.py`. Core registers no `/retire` slash
 command, so a plugin can own that name (plugin registration skips built-in
 names). Pending retirement gates new user work but accepts already-owned
 internal completions. A `failed` or `delete_unresolved` retirement admits the
-user again, so the agent can retry or cancel it through the tool. Only an explicit user request to retire or delete this topic
+user again, so the agent can retry or cancel it through the tool. A row held as
+`merge_receipt_missing` is the exception: its topic is confirmed gone, so late
+input is refused quietly in every phase and only an operator `cancel_retire`
+clears it. Only an explicit user request to retire or delete this topic
 authorizes invocation, including a deferred request after its named conditions
 are verified and its result delivered. Finishing, inactivity, splitting or handing
 off never grants permission. `now` requires an explicit interruption request.
@@ -160,7 +163,8 @@ brief survives as a context prefix or in task history. Acceptance reads the
 ledger's `assignments.accepted_at`, post-`todo` status, append-only notes or
 exact-destination-authored updates. Recovery never edits or recreates accepted
 tasks and never sends another handoff for them. A failed retirement admits ordinary
-user messages and says to ask for a retry or cancellation.
+user messages and says to ask for a retry or cancellation, except a
+`merge_receipt_missing` hold, which refuses them quietly.
 Keyed native-task lookup reuses the existing task without another add. Its ID,
 key, title and destination creator are read back. Cron task briefs and
 legacy-brief readback share an authored-definition projection: prompt,

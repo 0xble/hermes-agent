@@ -219,7 +219,7 @@ async def save(runner, source, state, *, force=False, expected_generation="", re
             return current
         return state
 
-    await _update_state(runner, source, transition)
+    return await _update_state(runner, source, transition)
 
 
 def _carry_closing_attempt(state, previous):
@@ -342,9 +342,12 @@ async def intercept(runner, event):
         # Working in the topic again after a failure means it stays: no automatic retry.
         state["user_active_at"] = time.time()
         try:
-            await save(runner, event.source, state)
+            committed = await save(runner, event.source, state)
         except RetirementSuperseded:
-            state = await load(runner, event.source)  # an automatic retry won: judge this input against it
+            committed = await load(runner, event.source)  # an automatic retry won: judge this input against it
+        if committed and _missing_merge_receipt(committed):
+            return ""  # the absence hold committed after this snapshot was read
+        state = committed
     # A stalled retirement admits the user so the agent's telegram_topic tool can retry or cancel it.
     if not state or state["phase"] in {"cancelled", "done", "failed", "delete_unresolved"}:
         return None
