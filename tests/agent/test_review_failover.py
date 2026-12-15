@@ -271,6 +271,67 @@ def test_truncated_tool_call_retry_on_the_spare_respects_review_budget(tmp_path,
         assert result["completed"] is explicit
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_iteration_summary_on_the_spare_respects_review_budget(tmp_path, monkeypatch, explicit):
+    """The last allowed tool round on a spare is followed by the iteration-limit summary; the
+    aggregate budget gates each summary attempt, and every admitted attempt is billed once."""
+    from types import SimpleNamespace
+
+    class Overloaded(RuntimeError):
+        status_code = 503
+
+    cfg = {"fallback_chain": [SPARE], **({"max_input_tokens": 50000} if explicit else {})}
+    _offline_home(tmp_path, monkeypatch, {"auxiliary": {"background_review": cfg}})
+    calls = []
+    with closing(_parent()) as parent:
+        child, _, _ = build_cache_parity_fork(parent, cfg, max_iterations=1)
+        monkeypatch.setattr("agent.model_metadata.get_model_context_length",
+                            lambda model, **kw: 32000 if model == SPARE["model"] else 256000)
+
+        def request(kwargs, **unused):
+            calls.append(child.model)
+            if child.model == parent.model:
+                raise Overloaded("503 Service Unavailable: overloaded")
+            usage = SimpleNamespace(input_tokens=25000 if len(calls) == 2 else 1000, output_tokens=1)
+            if len(calls) == 2:
+                tool = SimpleNamespace(type="tool_use", id="t1", name="read_file", input={"path": "a"})
+                return SimpleNamespace(id="tool", model=child.model, stop_reason="tool_use", type="message",
+                                       content=[tool], usage=usage)
+            # The first summary attempt comes back empty, which would otherwise retry.
+            text = "" if len(calls) == 3 else "Summary."
+            return SimpleNamespace(id="s", model=child.model, stop_reason="end_turn", type="message",
+                                   content=[SimpleNamespace(type="text", text=text)], usage=usage)
+
+        with closing(child):
+            monkeypatch.setattr(child, "_interruptible_api_call", request)
+            monkeypatch.setattr(child, "_interruptible_streaming_api_call", request)
+            monkeypatch.setattr("agent.turn_api_error.interruptible_backoff_sleep", lambda *a, **kw: None)
+
+            def execute(message, messages, *args, **kw):
+                messages.append(dict(role="tool", tool_call_id=message.tool_calls[0].id, content="ok"))
+
+            monkeypatch.setattr(child, "_execute_tool_calls", execute)
+            result = child.run_conversation(user_message="Check", conversation_history=[])
+
+        assert calls.count(SPARE["model"]) == (3 if explicit else 1), calls
+        assert child.session_input_tokens == (27000 if explicit else 25000)
+        assert (result["final_response"] == "Summary.") is explicit
+
+        from agent.background_review import _record_review_usage_to_parent, _snapshot_review_usage
+
+        class Ledger:
+            rows = []
+
+            def record_auxiliary_usage(self, session_id, **row):
+                self.rows.append(row)
+
+        parent._session_db = Ledger()
+        _record_review_usage_to_parent(parent, _snapshot_review_usage(child))
+        spare = {row["model"]: row for row in Ledger.rows}[SPARE["model"]]
+        assert spare["api_call_count"] == (3 if explicit else 1)
+        assert spare["input_tokens"] == (27000 if explicit else 25000)
+
+
 @pytest.mark.parametrize("before_construction", [True, False])
 @pytest.mark.parametrize("with_tools", [False, True])
 def test_cold_spare_compacts_oversized_digest_before_first_request(tmp_path, monkeypatch, before_construction, with_tools):

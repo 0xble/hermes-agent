@@ -2494,8 +2494,14 @@ def _managed_summary_call(agent, api_request_id: str, request, callback, *, retr
     )
 
 
-def _summary_text(agent, response, **normalize_kwargs) -> str:
-    if is_router_timeout_shim(response):
+def _summary_text(agent, response, started: float, **normalize_kwargs) -> str:
+    shim = is_router_timeout_shim(response)
+    if getattr(response, "usage", None) or not shim:
+        # Same rule as the loop's check_api_response: a usage-bearing or valid response is spent,
+        # so review budgets and per-route accounting see summary attempts too.
+        from agent.turn_usage import bill_response
+        bill_response(agent, response, api_duration=time.time() - started)
+    if shim:
         # Router failure in a 200 envelope (#68396): an empty summary takes the retry slot.
         logger.warning("Iteration summary returned a router timeout shim; retrying")
         return ""
@@ -2518,7 +2524,8 @@ def _codex_summary_attempt(agent, api_messages: list, api_request_id: str):
         # Route through the same seam as normal Codex turns: a direct _run_codex_stream
         # bypasses the stale/TTFB watchdogs, interrupt handling and client cleanup, so an
         # unattended cron summary could wedge forever (#70943).
-        return _summary_text(agent, agent._interruptible_api_call(codex_kwargs))
+        started = time.time()
+        return _summary_text(agent, agent._interruptible_api_call(codex_kwargs), started)
     return _attempt
 
 
@@ -2529,9 +2536,10 @@ def _anthropic_summary_attempt(agent, api_messages: list, api_request_id: str):
             reasoning_config=agent.reasoning_config, is_oauth=agent._is_anthropic_oauth,
             preserve_dots=agent._anthropic_preserve_dots(), base_url=getattr(agent, "_anthropic_base_url", None))
         ant_kw = _merge_nous_portal_messages_extra_body(agent, ant_kw, api_messages)
+        started = time.time()
         response = _managed_summary_call(
             agent, api_request_id, ant_kw, agent._interruptible_api_call, retry_count=retry_count)
-        return _summary_text(agent, response, strip_tool_prefix=agent._is_anthropic_oauth)
+        return _summary_text(agent, response, started, strip_tool_prefix=agent._is_anthropic_oauth)
     return _attempt
 
 
@@ -2551,10 +2559,11 @@ def _chat_summary_attempt(agent, api_messages: list, api_request_id: str):
     def _attempt(retry_count: int) -> str:
         # Use the ordinary request-local lifecycle: a summary can be interrupted
         # during a long prefill without closing the shared primary client.
+        started = time.time()
         response = _managed_summary_call(
             agent, api_request_id, summary_kwargs, agent._interruptible_api_call,
             retry_count=retry_count)
-        return _summary_text(agent, response)
+        return _summary_text(agent, response, started)
     return _attempt
 
 
@@ -2600,7 +2609,12 @@ def handle_max_iterations(agent, messages: list, api_call_count: int, *, tool_ca
 
         # Iteration summaries retry once if empty; caps allow only one completion.
         final_response = empty_response
+        from agent.conversation_loop import _review_input_budget_exhausted
         for retry_count in ((0,) if tool_cap else (0, 1)):
+            if _review_input_budget_exhausted(agent):
+                # The summary is another provider request; a review fork's aggregate budget
+                # gates it like every loop iteration and in-loop re-send.
+                break
             text = attempt(retry_count)
             if not text:
                 continue
