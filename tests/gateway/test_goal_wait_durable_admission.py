@@ -794,10 +794,11 @@ async def test_retry_and_terminal_maps_pruned_when_goal_no_longer_parked(parked,
 
 async def _continuation_post_turn(runner, source, sid, manager, agent_result, final_text=''):
     """Settle one real goal-continuation event through the production post-turn hooks."""
+    # The watcher stamps the event before acknowledging and clearing the wait.
+    event = captured_event(runner, source, sid, manager)
     manager.stop_waiting()
     manager.state.last_automatic_continuation_at = 0.0
     manager._save()
-    event = captured_event(runner, source, sid, manager)
     runner._final_text_for_post_turn_hooks = lambda result, event=None: final_text
     runner._post_turn_loop_completion = AsyncMock()
     runner._retry_failed_synthetic_event = AsyncMock(return_value=False)
@@ -861,8 +862,8 @@ async def test_user_preemption_does_not_rearm_through_post_turn(parked):
 @pytest.mark.asyncio
 async def test_exhausted_continuation_retry_pauses_without_rearm(parked):
     runner, _adapter, _authority, source, sid, _key, manager, rows, _calls = parked
-    manager.stop_waiting()
     event = captured_event(runner, source, sid, manager)
+    manager.stop_waiting()
     event.metadata['gateway_internal_retry_count'] = 1
     runner._final_text_for_post_turn_hooks = lambda result, event=None: ''
     runner._post_turn_loop_completion = AsyncMock()

@@ -60,6 +60,10 @@ _STALE_GRACE_FLOOR_SECONDS = 600
 # Furthest-out reset a reader or writer accepts. Weekly usage caps reset within 7 days;
 # 31 days leaves room for monthly billing caps without letting a corrupt value pin a route.
 _MAX_PROVIDER_RESET_SECONDS = 31 * 86_400
+# Furthest-out reset a writer stores. A plausible hint can still be a misparse (an overload
+# "until" weeks away parked a working route), so a stored window never exceeds a day: a real
+# long quota wall costs one failed probe per day, a bad hint costs at most a day.
+_MAX_STORED_RESET_SECONDS = 86_400
 _FIRST_BACKOFF_SECONDS = 15
 _PROBE_LEASE_SECONDS = 120
 _RECOVERY_TOMBSTONE_SECONDS = 5 * 60
@@ -336,6 +340,15 @@ def _plausible_reset(value: Any, now: float) -> float | None:
     return reset_at
 
 
+def _clamp_stored_reset(reset_at: float, now: float, *, raw_hint: Any, key: str) -> float:
+    """Bound a provider reset to ``_MAX_STORED_RESET_SECONDS``, logging the raw hint when clamped."""
+    ceiling = now + _MAX_STORED_RESET_SECONDS
+    if reset_at <= ceiling:
+        return reset_at
+    logger.warning("Clamping provider reset hint %r for route=%s to %d s", raw_hint, key, _MAX_STORED_RESET_SECONDS)
+    return ceiling
+
+
 def _stale(entry: Any, now: float) -> bool:
     """True when a record is malformed, or expired past its grace and no longer the current outage."""
     if not isinstance(entry, dict):
@@ -530,6 +543,7 @@ def arm_cooldown(
         requested_reset = 0.0
     route = canonical_route(route)
     key = route_key(provider=route[0], base_url=route[1], model=route[2])
+    requested_reset = _clamp_stored_reset(requested_reset, now, raw_hint=reset_at, key=key)
     try:
         with _locked_state() as (path, state):
             changed = _merge_duplicate_routes(state)
@@ -797,7 +811,7 @@ def _settle_probe(
             if (provider_reset is not None
                     and provider_reset <= now + _MAX_PROVIDER_RESET_SECONDS
                     and provider_reset > backoff_reset):
-                entry["reset_at"] = provider_reset
+                entry["reset_at"] = _clamp_stored_reset(provider_reset, now, raw_hint=reset_at, key=key)
                 entry["source"] = "provider_reset"
             else:
                 entry["reset_at"] = backoff_reset

@@ -83,7 +83,8 @@ def _capture(authority, adapter, source, text, key, identity, metadata, event):
         # migrated the wait between the two producer observations.
         owner = authority.logical_owner(pinned)
         wake.metadata.update(gateway_session_id=owner, goal_continuation_session_id=owner,
-                             goal_continuation_created_at=wake.metadata['goal_waiting_since'])
+                             goal_continuation_created_at=wake.metadata.get(
+                                 'goal_wait_decision_at', wake.metadata['goal_waiting_since']))
     wake.metadata['gateway_session_key'] = key
     if not strict:
         wake.metadata['gateway_session_id'] = entry.session_id

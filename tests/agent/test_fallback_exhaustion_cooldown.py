@@ -318,9 +318,10 @@ class TestRateLimitBackoffEscalation:
         assert seconds == 60
         assert agent._rate_limited_until == frozen + 60
 
-    def test_multi_day_provider_reset_is_honored_when_the_shared_write_fails(self):
+    def test_multi_day_provider_reset_is_capped_like_the_record_when_the_shared_write_fails(self):
         import time as _time
         from agent import fallback_cooldown
+        from agent.shared_primary_cooldown import _MAX_STORED_RESET_SECONDS
         fbs = [{"provider": "openai", "model": "gpt-4o"}]
         agent = _make_agent(fallback_model=fbs)
         agent._rate_limited_until = 0
@@ -333,7 +334,7 @@ class TestRateLimitBackoffEscalation:
         ):
             seconds = fallback_cooldown._arm_rate_limit_cooldown(
                 agent, FailoverReason.rate_limit, _time.time() + three_days)
-        assert three_days - 5 <= seconds <= three_days + 1
+        assert seconds == _MAX_STORED_RESET_SECONDS
 
     def test_unrepresentable_provider_reset_falls_back_to_backoff(self):
         """An integer reset too large for a float must not abort fallback activation."""

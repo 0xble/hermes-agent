@@ -23,6 +23,9 @@ def hermes_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     from hermes_cli import goals
     goals._DB_CACHE.clear()
+    # Open the store off the event loop. An async test's first goal write would otherwise wait only
+    # the bounded loop-thread bootstrap grace, and a loaded runner drops it as persistence_failed.
+    goals._get_session_db()
     # The outage notice is process-wide; start every test outside an outage.
     goals._judge_outage_notice(failed=False)
     yield home
@@ -115,7 +118,9 @@ async def test_slice_2_delivered_event_mid_wait_makes_exactly_one_judge_call(her
     runner = object.__new__(GatewayRunner)
     runner.config = GatewayConfig(platforms={Platform.TELEGRAM: PlatformConfig(enabled=True, token="t")})
     runner._running, runner._running_agents, runner._running_agents_ts, runner._queued_events = True, {}, {}, {}
+    # Post-turn hooks run inside the adapter's live session drain, which owns its FIFO slot.
     adapter = SimpleNamespace(_pending_messages={}, _active_sessions={}, _message_handler=object(),
+                              _session_tasks={entry.session_key: asyncio.current_task()},
                               send=AsyncMock(return_value=SimpleNamespace(success=True, message_id="m")))
     runner.adapters = {Platform.TELEGRAM: adapter}
     runner.session_store = MagicMock()

@@ -1078,10 +1078,18 @@ class GoalState:
     # True for a timed wait an agent or user chose (``goal_set wait``). A typed message does not
     # lift it; the automatic backoff and gap waits leave it False and still yield to input.
     waiting_explicit: bool = False
+    # Failed-turn retries already spent by a shutdown-flushed wake handed to the idle watcher.
+    waiting_retry_count: int = 0
+    waiting_failed_wake_at: float = 0.0  # Only a failed turn can exhaust a late retry spool.
+    # A late retry spool can arrive after the immutable wake has already been admitted.
+    spent_retry_wake_at: float = 0.0
+    last_wake_control_at: float = 0.0  # Controls that supersede a wake without evaluating a turn.
+    # Spool ids already handed to the watcher (capped): fences a spool whose unlink failed.
+    handed_off_wakes: list[str] = field(default_factory=list)
     contract: GoalContract = field(default_factory=GoalContract)
     # /goal gate add <cmd>: ALL must pass before the judge may declare done.
     gates: list[GoalGate] = field(default_factory=list)
-    # Every durable mutation gets a new token, including pause/resume with equal values.
+    # Every lifecycle mutation gets a new token, including pause/resume with equal values.
     mutation_id: str = ""
     # Contract edits and completion events are an audit trail. Recorded hard-limit breaches
     # remain binding under autonomy, even after a replacement.
@@ -1107,14 +1115,16 @@ class GoalState:
     @classmethod
     def from_json(cls, raw: str) -> GoalState:
         data = json.loads(raw)
-        raw_subgoals = data.get("subgoals") or []
+        raw_subgoals, wakes = data.get("subgoals") or [], data.get("handed_off_wakes")
         ints = {k: int(data.get(k) or 0) for k in (
             "turns_used", "consecutive_parse_failures", "consecutive_transport_failures",
             "waiting_on_delegations", "waiting_seconds", "consecutive_no_progress", "backoff_level",
-            "consecutive_continuation_failures")}
+            "consecutive_continuation_failures", "waiting_retry_count")}
         floats = {k: float(data.get(k) or 0.0) for k in (
-            "created_at", "last_turn_at", "waiting_until", "waiting_since",
-            "last_automatic_continuation_at")}
+            "created_at", "last_turn_at", "waiting_until", "waiting_since", "waiting_failed_wake_at",
+            "last_automatic_continuation_at", "spent_retry_wake_at", "last_wake_control_at")}
+        def opt_str(key: str) -> Optional[str]: return str(data[key]) if data.get(key) else None
+        def opt_bool(key: str) -> Optional[bool]: return None if data.get(key) is None else bool(data[key])
         return cls(
             goal=data.get("goal", ""),
             mutation_id=str(data.get("mutation_id") or ""),
@@ -1126,15 +1136,9 @@ class GoalState:
             paused_by=str(data.get("paused_by") or ""),
             subgoals=contract_items("subgoals", raw_subgoals),
             waiting_on_pid=(int(data["waiting_on_pid"]) if data.get("waiting_on_pid") else None),
-            waiting_on_pid_live_at_park=(
-                bool(data["waiting_on_pid_live_at_park"])
-                if data.get("waiting_on_pid_live_at_park") is not None else None
-            ),
-            waiting_on_session=(str(data["waiting_on_session"]) if data.get("waiting_on_session") else None),
-            waiting_on_session_live_at_park=(
-                bool(data["waiting_on_session_live_at_park"])
-                if data.get("waiting_on_session_live_at_park") is not None else None
-            ),
+            waiting_on_pid_live_at_park=opt_bool("waiting_on_pid_live_at_park"),
+            waiting_on_session=opt_str("waiting_on_session"),
+            waiting_on_session_live_at_park=opt_bool("waiting_on_session_live_at_park"),
             pending_peers=parse_pending_peers(data.get("pending_peers", [])),
             waiting_on_user_message=bool(data.get("waiting_on_user_message")),
             waiting_explicit=bool(data.get("waiting_explicit")),
@@ -1146,11 +1150,10 @@ class GoalState:
             ],
             revisions=[r for r in (data.get("revisions") or []) if isinstance(r, dict)]
             if isinstance(data.get("revisions"), list) else [],
-            last_wait_notice_key=(str(data["last_wait_notice_key"]) if data.get("last_wait_notice_key") else None),
-            last_continuation_notice_key=(str(data["last_continuation_notice_key"])
-                                         if data.get("last_continuation_notice_key") else None),
-            last_progress_fingerprint=(str(data["last_progress_fingerprint"])
-                                       if data.get("last_progress_fingerprint") else None),
+            handed_off_wakes=[w for w in wakes if isinstance(w, str)] if isinstance(wakes, list) else [],
+            last_wait_notice_key=opt_str("last_wait_notice_key"),
+            last_continuation_notice_key=opt_str("last_continuation_notice_key"),
+            last_progress_fingerprint=opt_str("last_progress_fingerprint"),
             **ints, **floats,
         )
 
@@ -1199,6 +1202,8 @@ class GoalState:
         self.waiting_reason = None
         self.waiting_since = 0.0
         self.waiting_explicit = False
+        self.waiting_retry_count = 0
+        self.waiting_failed_wake_at = 0.0
         if not preserve_notice_key:
             self.last_wait_notice_key = None
             self.last_continuation_notice_key = None
@@ -1463,15 +1468,6 @@ def clear_goal_wait_if_since(session_id: str, waiting_since: float) -> tuple[boo
         return False, None
 
 
-def clear_goal(session_id: str) -> None:
-    """Mark a goal cleared in the DB (preserved for audit, status=cleared)."""
-    state = load_goal(session_id)
-    if state is None:
-        return
-    state.status = "cleared"
-    save_goal(session_id, state)
-
-
 def migrate_goal_to_session(old_session_id: str, new_session_id: str, *, reason: str = "") -> bool:
     """Carry a persistent /goal from a parent session to its continuation. Best-effort, never raises
     (a failure here must not block compression). Returns True when a goal was migrated.
@@ -1480,25 +1476,31 @@ def migrate_goal_to_session(old_session_id: str, new_session_id: str, *, reason:
     ``goal:<session_id>`` lookup with no parent-lineage walk — so an active goal silently dies at the
     compaction boundary (#33618). Copy the goal onto the new session and archive the old row as ``cleared``
     so exactly one active goal row exists per logical conversation (avoids the "two active goals" hazard of
-    a pure copy).
+    a pure copy). Copy and archive commit in one writer transaction: a concurrent goal write (a continuation
+    handoff) lands wholly before the move, and travels with it, or wholly after, on the child.
     """
-    if not old_session_id or not new_session_id or old_session_id == new_session_id:
+    db = _get_session_db() if old_session_id and new_session_id and old_session_id != new_session_id else None
+    if db is None:
         return False
-    try:
-        state = load_goal(old_session_id)
-        if state is None or state.status == "cleared":
-            return False
+
+    def _txn(conn) -> bool:
+        state = load_goal(old_session_id, cursor=conn, db=db)
         # Don't clobber a goal already set on the child (e.g. a resumed lineage).
-        if load_goal(new_session_id) is not None:
+        if state is None or state.status == "cleared" or load_goal(new_session_id, cursor=conn, db=db) is not None:
             return False
-        save_goal(new_session_id, state)
-        # Archive the parent's row so it isn't double-counted as active.
-        clear_goal(old_session_id)
-        logger.debug("GoalManager: migrated goal %s -> %s (%s)", old_session_id, new_session_id, reason or "rotation")
+        save_goal(new_session_id, state, cursor=conn)
+        state.status = "cleared"  # archive the parent's row so it isn't double-counted as active
+        save_goal(old_session_id, state, cursor=conn)
         return True
+
+    try:
+        moved = db._execute_write(_txn)
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("GoalManager: goal migration failed: %s", exc)
         return False
+    if moved:
+        logger.debug("GoalManager: migrated goal %s -> %s (%s)", old_session_id, new_session_id, reason or "rotation")
+    return moved
 
 
 # ── Judge ─────────────────────────────────────────────────────────────
@@ -3036,7 +3038,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
             if state.waiting_on_session is not None:
                 state.waiting_on_session_live_at_park = _session_waiting(state.waiting_on_session)
             state.waiting_reason = (reason or "").strip() or None
-            state.waiting_since = time.time()
+            state.waiting_since = state.last_wake_control_at = time.time()
             # A live barrier's first recheck is derived from waiting_since below rather than
             # persisted here.  The three goal surfaces can park the same state in separate
             # calls, so storing a wall-clock value at park time makes their state snapshots
@@ -3084,17 +3086,6 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
             waiting_on_delegations=max(0, int(on_delegations)), waiting_seconds=seconds,
             waiting_explicit=bool(explicit) and not on_delegations,
         )
-
-    @snapshot_control
-    def stop_waiting(self) -> bool:
-        """Clear any active wait barrier (pid / session / time). Returns True if one was cleared."""
-        def _apply(s):
-            if s is None or (s.waiting_on_pid is None and s.waiting_on_session is None
-                             and not s.waiting_on_user_message and not s.waiting_until):
-                return False
-            s.clear_wait()
-            return True
-        return self._mutate_current(_apply)
 
     @snapshot_control
     def mark_automatic_continuation_dispatched(
@@ -3910,7 +3901,6 @@ __all__ = [
     "GoalGate",
     "GoalManager",
     "GoalState",
-    "clear_goal",
     "draft_contract",
     "judge_goal",
     "load_goal",
