@@ -310,7 +310,11 @@ class TestManagerOnlyMutations:
 
         response = _call(server, "session.control", session_id=sid, action="goal.unwait")
         assert "error" not in response
-        assert GoalManager(key).state.waiting_until == 0.0
+        # The barrier is released as an immediately due watcher wake, so the loop resumes now.
+        released = GoalManager(key)
+        assert not released.is_waiting()
+        assert 0 < released.state.waiting_until <= time.time()
+        assert released.state.waiting_reason == "Wait barrier released"
 
     def test_heartbeat_pause_resume_clear_and_no_heartbeat_messages_do_not_dispatch(self, server, session, monkeypatch):
         sid, key, _ = session
