@@ -542,3 +542,58 @@ def test_a_distinct_delivery_copy_is_kept():
     value = stored_result(row, user_message='q', stored_at=100.0)
     assert value['result']['delivery_text'] == 'sorry, that failed'
     assert '_model_final_response' not in value['result']
+
+
+def test_the_last_resort_sheds_reasoning_so_a_near_cap_reply_fits():
+    long_reply = 'z' * 240_000
+    summary = {'role': 'assistant', 'content': 'SUMMARY', '_compressed_summary': True}
+    snapshot = [{'role': 'user', 'content': 'q'}, summary] + _tool_messages(20, 100_000)[1:-1]
+    snapshot.append({'role': 'assistant', 'content': long_reply})
+    row = {'result': {'final_response': long_reply, 'messages': snapshot, '_compressed': True,
+                      'last_reasoning': 'r' * 40_000},
+           'usage': {'tokens_in': 1}}
+    value = stored_result(row, user_message='q', stored_at=100.0)
+    assert _row_size(value) <= RESULT_ROW_CAP
+    decoded = load_result(json.dumps(value))['result']
+    assert decoded['final_response'] == long_reply
+    assert decoded['messages'][-1] == {'role': 'assistant', 'content': long_reply}
+
+
+@pytest.mark.parametrize('form', ['string', 'list'])
+@pytest.mark.parametrize('last_resort', [False, True])
+def test_an_oversized_leading_summary_keeps_the_live_ask(form, last_resort):
+    from agent.context_compressor import _SUMMARY_END_MARKER, user_originated_turn_view
+    from gateway.platforms.api_server import APIServerAdapter
+    handoff = 'S' * 100_000 + '\n\n' + _SUMMARY_END_MARKER + '\n\n'
+    if form == 'string':
+        content = handoff + 'LIVE-ASK'
+    else:
+        content = [{'type': 'text', 'text': handoff}, {'type': 'text', 'text': 'LIVE-ASK'}]
+    carrier = {'role': 'user', 'content': content, '_compressed_summary': True}
+    snapshot = [carrier] + (_tool_messages(20, 100_000)[1:] if last_resort
+                            else [{'role': 'assistant', 'content': REPLY}])
+    value = stored_result(_result(snapshot, _compressed=True, _messages_are_turn_suffix=True),
+                          user_message='LIVE-ASK', stored_at=100.0)
+    assert _row_size(value) <= RESULT_ROW_CAP
+    result = load_result(json.dumps(value))['result']
+    if not last_resort:
+        stored = result['messages'][0]
+        assert len(json.dumps(stored['content'], ensure_ascii=False).encode('utf-8')) <= MESSAGE_CONTENT_CAP + 64
+        assert 'LIVE-ASK' in str(user_originated_turn_view(stored)['content'])
+    history = APIServerAdapter._build_response_conversation_history([], 'LIVE-ASK', result, REPLY)
+    assert any(m.get('role') == 'user' and 'LIVE-ASK' in str(m.get('content')) for m in history)
+    assert any('S' * 100 in str(m.get('content')) for m in history)
+    assert history[-1] == {'role': 'assistant', 'content': REPLY}
+
+
+def test_an_oversized_turn_user_row_is_not_stored_uncut():
+    from gateway.platforms.api_server import APIServerAdapter
+    ask = 'u' * 80 * 1024
+    messages = [{'role': 'user', 'content': ask, 'api_content': 'memory ' + 'm' * 81 * 1024 + ask},
+                {'role': 'assistant', 'content': REPLY}]
+    value = stored_result(_result(messages), user_message=ask, stored_at=100.0)
+    assert _row_size(value) <= 2 * MESSAGE_CONTENT_CAP
+    result = load_result(json.dumps(value))['result']
+    history = APIServerAdapter._build_response_conversation_history([], ask, result, REPLY)
+    assert any(m.get('role') == 'user' and m.get('content') == ask for m in history)
+    assert history[-1] == {'role': 'assistant', 'content': REPLY}

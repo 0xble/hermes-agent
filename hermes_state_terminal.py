@@ -43,15 +43,26 @@ def _cut(text, keep):
 
 def _cut_content(message, keep):
     """Shorten one message's string content. A compaction summary merged into a tail row sits
-    after the row's old content, so shortening keeps the summary tail and trims the old content."""
-    from agent.context_compressor import _MERGED_SUMMARY_DELIMITER, is_compaction_summary_message
+    after the row's old content, so shortening keeps the summary tail and trims the old content.
+    A summary leading the row (summary, end marker, live ask) keeps the marker and a bounded share
+    of the ask, so the current request can still be split from the handoff."""
+    from agent.context_compressor import (_MERGED_SUMMARY_DELIMITER, _SUMMARY_END_MARKER,
+                                          is_compaction_summary_message)
     content = message['content']
     whole = _cut(content, keep)
-    at = content.find(_MERGED_SUMMARY_DELIMITER)
-    if whole == content or at <= 0 or not is_compaction_summary_message(message):
+    if whole == content or not is_compaction_summary_message(message):
         return whole
-    tail = _cut(content[at:], keep // 2)
-    return _cut(content[:at], keep - len(tail.encode('utf-8'))) + tail
+    at = content.find(_MERGED_SUMMARY_DELIMITER)
+    if at > 0:
+        tail = _cut(content[at:], keep // 2)
+        return _cut(content[:at], keep - len(tail.encode('utf-8'))) + tail
+    end = content.find(_SUMMARY_END_MARKER)
+    room = keep - len(_SUMMARY_END_MARKER.encode('utf-8'))
+    if at >= 0 or end < 0 or room <= 0:
+        return whole
+    after = end + len(_SUMMARY_END_MARKER)
+    ask = _cut(content[after:], room // 2)
+    return _cut(content[:end], room - len(ask.encode('utf-8'))) + _SUMMARY_END_MARKER + ask
 
 
 def _cut_parts(message, keep):
@@ -71,12 +82,19 @@ def _cut_parts(message, keep):
     summary = is_compaction_summary_message(message)
     def handoff(text):
         return summary and (_MERGED_SUMMARY_DELIMITER in text or _SUMMARY_END_MARKER in text)
-    parts, budget = list(content), keep
-    for i, text in sorted(texts, key=lambda it: not handoff(it[1])):
-        # Each cut fits the remaining budget, marker included, so the parts never overrun it.
-        short = _cut_content({**message, 'content': text}, budget) if handoff(text) else _cut(text, budget)
-        parts[i] = _with_part_text(parts[i], short)
-        budget -= len(short.encode('utf-8'))
+    handoffs = [it for it in texts if handoff(it[1])]
+    others = [it for it in texts if not handoff(it[1])]
+    # Sibling parts can carry the live ask after a leading summary: reserve them a bounded share.
+    reserve = min(sum(len(t.encode('utf-8', errors='replace')) for _, t in others), keep // 2) if handoffs else 0
+    parts, budget = list(content), keep - reserve
+    for group, cut in ((handoffs, lambda t, b: _cut_content({**message, 'content': t}, b)), (others, _cut)):
+        for i, text in group:
+            # Each cut fits the remaining budget, marker included, so the parts never overrun it.
+            short = cut(text, budget)
+            parts[i] = _with_part_text(parts[i], short)
+            budget -= len(short.encode('utf-8'))
+        budget += reserve
+        reserve = 0
     return parts
 
 
@@ -95,6 +113,12 @@ def cap_result(result, *, content_cap=MESSAGE_CONTENT_CAP, roles=None, reasoning
     if not isinstance(value, dict):
         return result
     changes = {}
+    row = value.get('_turn_user_row')
+    if roles is None and isinstance(row, dict) and len(json.dumps(row, ensure_ascii=False).encode(
+            'utf-8', errors='replace')) > content_cap:
+        # An oversized decorated user row is optional: the Responses chain rebuilds the user turn
+        # from the request text, so the row is shed rather than stored past the message budget.
+        changes['_turn_user_row'] = None
     reasoning = value.get('last_reasoning')
     if isinstance(reasoning, str):
         changes['last_reasoning'] = _cut(reasoning, reasoning_cap)
@@ -118,7 +142,12 @@ def cap_result(result, *, content_cap=MESSAGE_CONTENT_CAP, roles=None, reasoning
             capped.append(message)
         if changed:
             changes['messages'] = capped
-    return dict(result, result=dict(value, **changes)) if changes else result
+    if not changes:
+        return result
+    value = dict(value, **changes)
+    if '_turn_user_row' in changes:
+        del value['_turn_user_row']
+    return dict(result, result=value)
 
 
 def _reply_index(value):
@@ -222,17 +251,17 @@ def _bound_transcript(compact, stored_at, user_message=None):
     if _row_bytes(value, stored_at) > RESULT_ROW_CAP:
         kept = [messages[i] for i in sorted(pinned - {reply})]
         reply_row = messages[reply] if reply is not None else None
-        # Shrink the optional transcript rows together until the row fits. When the recovery fields
-        # and reply alone exceed the cap, shedding the handoff gains nothing, so it keeps its bound.
-        bare = encode_result(_retry_outcome(compact, inner, [], reply_row, len(messages)))
+        # Shrink the optional handoff rows and reasoning together until the row fits, then drop
+        # them. When the recovery fields and reply alone exceed the cap, shedding them gains
+        # nothing, so they keep their bound.
+        bare = encode_result(_retry_outcome(compact, inner, [], reply_row, len(messages), 0))
         text_cap = TOOL_CONTENT_FLOOR
         while True:
             value = encode_result(_retry_outcome(compact, inner, kept, reply_row, len(messages), text_cap))
-            if not kept or _row_bytes(bare, stored_at) > RESULT_ROW_CAP or _row_bytes(value, stored_at) <= RESULT_ROW_CAP:
+            if (text_cap == 0 or _row_bytes(bare, stored_at) > RESULT_ROW_CAP
+                    or _row_bytes(value, stored_at) <= RESULT_ROW_CAP):
                 break
-            text_cap //= 2
-            if text_cap < 64:
-                kept = []
+            text_cap = text_cap // 2 if text_cap >= 128 else 0
     return {**value, 'stored_at': stored_at}
 
 
@@ -251,8 +280,11 @@ def _bounded_text(message, keep=TOOL_CONTENT_FLOOR):
 
 def _retry_outcome(compact, inner, summary_rows, reply_row, total, text_cap=TOOL_CONTENT_FLOOR):
     """Last resort: every field except the transcript, which recovery and unknown-resolution read
-    (cron_result, interrupt_message, error...), plus each compaction summary shortened."""
+    (cron_result, interrupt_message, error...), plus each compaction summary and the reasoning
+    shortened to *text_cap* bytes (dropped at 0)."""
     from agent.context_compressor import is_compaction_summary_message, split_user_originated_turn
+    if not text_cap:
+        summary_rows = []
     rows = []
     for m in summary_rows:
         if not isinstance(m, dict):
@@ -272,6 +304,11 @@ def _retry_outcome(compact, inner, summary_rows, reply_row, total, text_cap=TOOL
                    or (m.get('role') == 'tool' and is_compaction_summary_message(m)))
                and (text := _bounded_text(m, text_cap))]
     minimal = {k: v for k, v in inner.items() if k != 'messages'}
+    if isinstance(minimal.get('last_reasoning'), str):
+        if short := _cut(minimal['last_reasoning'], text_cap):
+            minimal['last_reasoning'] = short
+        else:
+            del minimal['last_reasoning']
     minimal['_messages_dropped'] = max(0, total - len(summary) - (reply_row is not None))
     # The closing reply keeps only role and content: encode_result stores that content by
     # reference, while reasoning and provider replay sidecars would defeat the row budget.
