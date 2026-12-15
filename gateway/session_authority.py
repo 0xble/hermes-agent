@@ -74,6 +74,7 @@ class LiveSession:
     steered_generation: int | None = None
     # Steering closes before a retry is saved. Stop still targets that claim until it commits.
     deferring_generation: int | None = None
+    deferring_admission: str | None = None
     mutation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     # Held by the FIFO claim and by compress across its summarization (which runs outside
     # ``mutation_lock``, so admissions are not parked behind an LLM call): no turn is claimed
@@ -1188,7 +1189,7 @@ class SessionAuthority:
         handle = self._handle(ref)
         if handle.execution_generation != generation:
             raise RuntimeStoreError('stale_generation')
-        live, agent = self.sessions[ref.session_id], None
+        live, agent, deferring = self.sessions[ref.session_id], None, False
         if handle.execution_state == 'running':
             # Latches are written under the lock adopt_agent takes on the executor thread, BEFORE the
             # agent is called: an adoption racing the call consumes them. The agent is called outside it.
@@ -1196,7 +1197,7 @@ class SessionAuthority:
                 adopted_generation, agent = self.adopted.get(ref.session_id, (None, None))
                 if live.deferring_generation == generation:
                     self.pending_stops[ref.session_id] = generation
-                    agent = None  # the worker returned, only its pending retry needs stopping
+                    agent, deferring = None, True  # the worker returned, only its pending retry needs stopping
                 elif adopted_generation != generation:
                     # Its execution returned and only the settlement is left: nothing to stop, and the route's
                     # agent may already be the NEXT turn's (own-agent runs install it before their claim).
@@ -1216,6 +1217,10 @@ class SessionAuthority:
         wake_background_wait(self, ref, person_input=True)  # a Stop never sits out a plugin turn's grace
         if agent is not None:
             request_hard_interrupt(agent)
+        if deferring:
+            # The in-memory latch dies with the process: the retry clock carries the Stop too.
+            from gateway.session_automation_retry import stop_deferring_claim
+            await stop_deferring_claim(self, live.deferring_admission)
         return self._handle(ref)
 
     async def _classic_turn_holds(self, route):

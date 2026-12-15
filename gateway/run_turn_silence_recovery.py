@@ -112,4 +112,5 @@ async def run_silence_followup(runner, response: dict, turn_ctx: TurnContext) ->
                       followup.get("_terminal_inbound_id") or turn_ctx.inbound_message_id
                       if isinstance(followup, dict) else turn_ctx.inbound_message_id
                   )}
-    return merged
+    from gateway.session_automation_retry import mark_chain_result
+    return mark_chain_result(merged)

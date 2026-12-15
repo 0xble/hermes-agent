@@ -503,6 +503,16 @@ def row_turn_author(policy, row):
     return forward_author(policy)
 
 
+async def _run_unless_stopped(authority, ref, row, event, captured):
+    """Run the claim, unless a Stop marked its automation retry while it waited
+    (``claim_exhaustion_state``): then it settles interrupted and never runs."""
+    if getattr(event, '_automation_retry_stopped', False):
+        captured['result'] = captured['terminal_result'] = {
+            'final_response': '', 'messages': [], 'interrupted': True, 'completed': False, 'api_calls': 0}
+        return None
+    return await _handle_compression_deferred_admission(authority, ref, row, event, captured)
+
+
 async def _handle_compression_deferred_admission(authority, ref, row, event, captured):
     """Keep an unexecuted native claim started, ahead of the durable FIFO.
 
@@ -666,7 +676,7 @@ async def execute_admission(authority, ref, row):
                     event.text = '\n'.join(part['text'] for part in prepared['content'] if part.get('type') == 'text')
                 event.allow_gateway_control = False
                 event.internal = True  # trust comes from the private binding and preclaim, never client JSON
-            response = await _handle_compression_deferred_admission(authority, ref, row, event, captured)
+            response = await _run_unless_stopped(authority, ref, row, event, captured)
             result = captured.get('terminal_result', captured.get('result'))
             from gateway.session_automation_retry import defer_claimed_refusal
             await defer_claimed_refusal(authority, ref, row, result, event=event)

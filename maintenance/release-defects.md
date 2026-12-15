@@ -70,8 +70,10 @@ here; move a section into a behavior-specific unit when that unit starts owning 
   `api_calls == 0` proof and was never re-offered. The same FIFO requeues it once, after a
   cooldown floored at the provider's reset, when its own messages hold only the input and the
   failed-turn boundary. The input is archived so the replay writes it once, a Stop still settles
-  the claim `interrupted` (also when it lands while the requeue commits), and a second exhaustion
-  settles failed with a recovery note. A turn that ran a tool, a queued chain, a turn a person
+  the claim `interrupted`, and a second exhaustion settles failed with a recovery note. A Stop on
+  a pending re-offer (or one landing while the requeue commits) marks its retry clock `stopped`
+  and due now; the claim that picks it up settles it interrupted without running it, so no path
+  withdraws a row behind a racing claim. A turn that ran a tool, a queued chain, a turn a person
   steered into, and any result whose own messages do not positively show the single failed call
   are never replayed. Goal and loop wakes keep their own retry owner, and the legacy one-copy
   synthetic retry shares the same single budget: a legacy copy is never re-offered, a re-offer is

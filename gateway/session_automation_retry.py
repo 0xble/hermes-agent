@@ -21,7 +21,6 @@ _WRITE_RETRY_MIN_S, _WRITE_RETRY_MAX_S = 0.25, 5.0
 # floored at the provider's own reset (capped). A second exhaustion settles it with a recovery note.
 _EXHAUSTION_REASONS = frozenset({'rate_limit', 'upstream_rate_limit', 'billing', 'overloaded'})
 _EXHAUSTION_COOLDOWN_S, _EXHAUSTION_RESET_CAP_S = 60.0, 1800.0
-_STOPPING_WITHDRAW_ATTEMPTS = 5
 
 
 def capture_claim(row, event) -> dict:
@@ -70,7 +69,7 @@ async def defer_claimed_refusal(authority, ref, row, result, *, event=None):
     unseen = not chained and _unseen_delegation_result(row, result)
     exhausted = not chained and exhausted_re_offer(event, result) is True
     if (runtime_refusal or unseen or exhausted) and not _close_for_deferral(authority, ref, row, intervened=(
-            exhausted and isinstance(result, dict) and bool(result.get('user_intervened')))):
+            exhausted and (bool(result.get('user_intervened')) or _agent_intervened(authority, ref, row)))):
         return  # normal settlement owns any transfers already registered
     if not (runtime_refusal or unseen or exhausted):
         # A claim does not prove execution. Keep the attempt count until the executor
@@ -112,7 +111,7 @@ def _close_for_deferral(authority, ref, row, *, intervened=False):
     with live.event_stream.lock:
         if intervened or _steer_reached_claim(authority, ref, row):
             return False
-        live.deferring_generation = row['generation']
+        live.deferring_generation, live.deferring_admission = row['generation'], row['admission_id']
         if authority.executing.get(ref.session_id) == row['generation']:
             authority.executing.pop(ref.session_id)
         return True
@@ -141,20 +140,26 @@ def _steer_reached_claim(authority, ref, row) -> bool:
     generation = row['generation']
     transfers = getattr(authority, 'steer_transfers', {}).get(ref.session_id)
     latched = getattr(authority, 'pending_steers', {}).get(ref.session_id)
-    adopted_generation, agent = getattr(authority, 'adopted', {}).get(ref.session_id, (None, None))
     return bool(authority.sessions[ref.session_id].steered_generation == generation
                 or (transfers and transfers[0] == generation and transfers[1])
-                or (latched and latched[0] == generation)
-                # A messaging /steer or busy steer reaches the running agent directly.
-                or (adopted_generation == generation and agent is not None
-                    and (getattr(agent, '_turn_user_intervened', False) is True
-                         or bool(getattr(agent, '_pending_steer', None)))))
+                or (latched and latched[0] == generation))
+
+
+def _agent_intervened(authority, ref, row) -> bool:
+    """A messaging /steer or busy steer reaches the claim's adopted agent directly. Only the
+    exhaustion re-offer reads it: a gateway preemption also sets ``_turn_user_intervened``, and the
+    unseen-delegation retry exists to re-offer exactly that preempted, unexecuted completion."""
+    adopted_generation, agent = getattr(authority, 'adopted', {}).get(ref.session_id, (None, None))
+    return (adopted_generation == row['generation'] and agent is not None
+            and (getattr(agent, '_turn_user_intervened', False) is True
+                 or bool(getattr(agent, '_pending_steer', None))))
 
 
 def _chained(result) -> bool:
-    """A chain's merged result: a follow-up executed after the opener. ``queued_terminal_inbound_id``
-    alone also carries folded reply ownership on an unchained turn, so it is not evidence; the
-    executor capture's ``chained`` mark (``mark_chain_followup``) is the authoritative signal."""
+    """A chain's merged result: a follow-up executed after the opener. ``queued_followup`` is set
+    on every chain's merged result (``mark_chain_result``); the display/goal keys are older
+    evidence. ``queued_terminal_inbound_id`` alone also carries folded reply ownership on an
+    unchained turn, so it is not evidence."""
     return isinstance(result, dict) and (bool(result.get('queued_followup'))
                                          or 'queued_terminal_goal_identity' in result
                                          or 'queued_terminal_display_kind' in result)
@@ -169,93 +174,79 @@ def mark_chain_followup():
         captured['chained'] = True
 
 
-def _interrupt_re_offer(authority, admission_id):
-    """A Stop on the executing claim remains an interruption after the claim returns to the FIFO.
-    A route move or shutdown requeue may stamp the queued row's owner epoch: the queued status, no
-    generation and its durable retry clock identify it, never a NULL owner epoch."""
+def mark_chain_result(merged):
+    """The merged result a chain returns to its post-turn hooks: the opener ran, so neither the
+    FIFO nor the legacy copy may replay it, whatever optional metadata the tail carries."""
+    return {**merged, 'queued_followup': True} if isinstance(merged, dict) else merged
+
+
+def _captured_chain() -> bool:
+    from gateway.session_results import execution_result
+    captured = execution_result.get()
+    return captured is not None and bool(captured.get('chained'))
+
+
+# A Stop on a pending re-offer is durable: the retry clock carries ``stopped`` and is made due now,
+# and the claim that picks it up settles interrupted without running (``claim_exhaustion_state``). Nothing withdraws a row behind the claim's back: a
+# claim, a requeue and this mark all serialize on the one state.db writer, and whichever lands
+# first, the next claim of that admission sees the mark.
+def _mark_stopped(conn, admission_id):
+    old = conn.execute('SELECT value FROM state_meta WHERE key=?', (_PREFIX + admission_id,)).fetchone()
+    state = {**(json.loads(old[0]) if old else {}), 'stopped': True, 'due_at': 0}
+    conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
+                 'ON CONFLICT(key) DO UPDATE SET value=excluded.value', (_PREFIX + admission_id, json.dumps(state)))
+
+
+def _stop_pending_re_offers(authority, session_id):
+    """Mark every pending re-offer of the session stopped; return the generations already claimed."""
     def write(conn):
         _epoch(conn, authority.epoch)
-        current = _admission(conn, admission_id)
-        if current['status'] == 'terminal':
-            return current['outcome'] == 'interrupted'  # commit followed by a storage error
-        if (current['status'] != 'queued' or current['generation'] is not None
-                or not refusal_held(conn, admission_id)):
-            raise RuntimeStoreError('stale_generation')
-        conn.execute("UPDATE session_admissions SET status='terminal',outcome='interrupted' WHERE admission_id=?",
-                     (admission_id,))
-        conn.execute('DELETE FROM state_meta WHERE key=?', (_PREFIX + admission_id,))
-        return True
+        rows = conn.execute(
+            "SELECT a.admission_id, a.status, a.generation, m.value FROM session_admissions a "
+            "JOIN state_meta m ON m.key = ? || a.admission_id "
+            "WHERE a.target_session_id=? AND a.status IN ('queued','started')", (_PREFIX, session_id)).fetchall()
+        claimed = []
+        for admission_id, status, generation, value in rows:
+            if not json.loads(value).get('exhausted'):
+                continue
+            _mark_stopped(conn, admission_id)
+            if status == 'started':
+                claimed.append(generation)
+        return claimed
     return authority.db._execute_write(write)
 
 
-async def stop_exhausted_re_offers(authority, ref, actor=None):
-    """A stopped route may be idle because a prior turn is waiting for the provider. A re-offer the
-    drain claimed after the caller's running check is interrupted by its exact generation."""
-    from hermes_state_runtime import list_session_admissions
+async def stop_exhausted_re_offers(authority, ref, actor):
+    """A stopped route may be idle because a prior turn is waiting for the provider: its re-offer
+    never runs. A re-offer already claimed is also interrupted by its exact generation."""
+    from gateway.session_runtime_workers import tracked_write
 
-    def waiting():
-        rows = list_session_admissions(authority.db, session_id=ref.session_id)
-        return [row for row in rows if row['status'] in ('queued', 'started') and is_automation(row)
-                and retry_state(authority.db, row['admission_id']).get('exhausted')]
+    def due_now(claimed):
+        authority._schedule(ref)  # a marked re-offer is due now and settles interrupted at its claim
+        return claimed
 
-    for row in await asyncio.to_thread(waiting):
-        if row['status'] == 'started':
-            await _interrupt_claimed(authority, ref, actor, row['generation'])
-        else:
-            await _withdraw_stopped_re_offer(authority, ref, row, actor=actor)
+    claimed = await tracked_write(authority, lambda: _stop_pending_re_offers(authority, ref.session_id), then=due_now)
+    for generation in claimed:
+        await _interrupt_claimed(authority, ref, actor, generation)
+
+
+async def stop_deferring_claim(authority, admission_id):
+    """A Stop accepted while a claim's deferral is committing: mark the claim's retry clock stopped,
+    whichever of this write and the requeue lands first."""
+    from gateway.session_runtime_workers import tracked_write
+
+    def write(conn):
+        _epoch(conn, authority.epoch)
+        if _admission(conn, admission_id)['status'] in ('queued', 'started'):
+            _mark_stopped(conn, admission_id)
+    await tracked_write(authority, lambda: authority.db._execute_write(write))
 
 
 async def _interrupt_claimed(authority, ref, actor, generation):
-    if actor is None or generation is None:
-        return
     try:
         await authority.interrupt(actor, ref, generation)
     except RuntimeStoreError:
         pass  # settled meanwhile: it already ran to its end
-
-
-async def _withdraw_stopped_re_offer(authority, ref, row, *, actor=None):
-    """The withdrawal and its observer settlement are one tracked, shielded task: a cancelled
-    caller cannot leave a committed interruption with its completion unpaid."""
-    from gateway.session_runtime_workers import track_mutation
-    return await asyncio.shield(track_mutation(authority, _withdraw(authority, ref, row, actor)))
-
-
-async def _withdraw(authority, ref, row, actor, *, attempts=None):
-    """``attempts`` bounds storage retries while the runtime drains: retirement joins this task."""
-    from hermes_state_runtime import get_session_admission
-    admission_id = row['admission_id']
-    authority.cancel_obligations.add(admission_id)
-    backoff = 0.0
-    while True:
-        try:
-            interrupted = await asyncio.to_thread(_interrupt_re_offer, authority, admission_id)
-            break
-        except RuntimeStoreError:
-            authority.cancel_obligations.discard(admission_id)
-            # The drain claimed it between the scan and this write: stop that exact generation.
-            current = await asyncio.to_thread(get_session_admission, authority.db, admission_id=admission_id)
-            if current is not None and current['status'] == 'started':
-                await _interrupt_claimed(authority, ref, actor, current['generation'])
-            else:
-                logging.getLogger(__name__).warning(
-                    'Stop could not withdraw re-offer admission=%s', admission_id, exc_info=True)
-            return
-        except (OSError, sqlite3.OperationalError):
-            # The row is queued with a future due time: retry until the cancel lands, never run it.
-            if attempts is not None:
-                attempts -= 1
-                if attempts <= 0:
-                    logging.getLogger(__name__).error(
-                        'Stop could not withdraw re-offer admission=%s before shutdown', admission_id)
-                    return
-            backoff = min(max(backoff * 2, _WRITE_RETRY_MIN_S), _WRITE_RETRY_MAX_S)
-            await asyncio.sleep(backoff)
-    if interrupted and admission_id in authority.cancel_obligations:
-        authority._settle_cancelled(ref, admission_id, outcome='interrupted')
-    else:
-        authority.cancel_obligations.discard(admission_id)
-    logging.getLogger(__name__).info('Stop withdrew automation retry admission=%s', admission_id)
 
 
 def exhausted_re_offer(event, result) -> bool | None:
@@ -277,13 +268,20 @@ def legacy_retry_verdict(event, result) -> bool | None:
     """The post-turn hook's answer before its legacy one-copy retry: the FIFO's own re-offer verdict
     for a provider-exhausted automation claim, False for any turn that may have run tools (its
     effects may have landed, so it is never copied), else None to let the legacy retry decide."""
+    from gateway.platforms.event import turn_origin_for_event
+    if _chained(result) or _captured_chain():
+        return False  # a follow-up ran after the opener: the opener is never copied
     offer = exhausted_re_offer(event, result)
     if offer is not None:
-        return offer
+        return offer  # the FIFO re-offers its own admission, never the absorbed inputs
     if getattr(event, '_exhausted_reoffer_spent', None):
         return False  # the FIFO already spent this admission's one re-offer
+    if turn_origin_for_event(event) == 'user':
+        return False  # the input absorbed a person's message: a copy would replay it
     if not isinstance(result, dict) or not _proven_unexecuted(result):
         return False  # tools may have run, or the evidence cannot say: never copied
+    if result.get('failure_reason') in _EXHAUSTION_REASONS and not provider_exhausted_unexecuted(result):
+        return False  # the same exactly-one-failed-call proof the FIFO re-offer requires
     return None
 
 
@@ -345,15 +343,19 @@ def _proven_unexecuted(result: dict) -> bool:
 
 
 async def claim_exhaustion_state(authority, row, event):
-    """Stamp an automation claim with whether its one exhaustion re-offer is already spent."""
+    """Stamp an automation claim with whether its one exhaustion re-offer is already spent, and
+    with whether a Stop marked its retry, so the claim settles interrupted before anything runs."""
     if not is_automation(row):
         return
+    state = await asyncio.to_thread(retry_state, authority.db, row['admission_id'])
     if _producer(row) == 'internal-failure-retry' or (
             (getattr(event, 'metadata', None) or {}).get('gateway_internal_retry_count', 0) >= 1):
         event._exhausted_reoffer_spent = True  # this row IS the legacy path's one copy
     elif re_offer_eligible(row):
-        state = await asyncio.to_thread(retry_state, authority.db, row['admission_id'])
         event._exhausted_reoffer_spent = bool(state.get('exhausted'))
+    if state.get('stopped'):
+        event._automation_retry_stopped = True  # execute_admission settles it interrupted, unrun
+        logging.getLogger(__name__).info('Stopped automation retry admission=%s at its claim', row['admission_id'])
 
 
 def provider_exhausted_unexecuted(result: object) -> bool:
@@ -441,28 +443,22 @@ async def _commit_refusal(authority, ref, row, exhausted=None):
     from gateway.session_runtime_workers import track_mutation
 
     async def commit():
-        # The write, its storage retries and the Stop reconciliation are one tracked, shielded task:
-        # a drain cancelled mid-write, or a write that committed and then raised, still honors a
-        # Stop accepted after the in-write check.
+        # The write and its storage retries are one tracked, shielded task: a drain cancelled
+        # mid-write still finishes or abandons it as a unit. A Stop accepted after the in-write
+        # check marks the requeued clock itself (``stop_deferring_claim``).
         backoff, retried = 0.0, False
         while True:
             try:
-                requeued = await asyncio.to_thread(
+                return await asyncio.to_thread(
                     _record_refusal, authority, ref, row, retried=retried, exhausted=exhausted)
             except (OSError, sqlite3.OperationalError) as exc:
                 if authority._drain_stopping(ref, authority.sessions.get(ref.session_id)):
-                    if _stop_accepted(authority, ref, row):
-                        await _withdraw(authority, ref, row, None, attempts=_STOPPING_WITHDRAW_ATTEMPTS)
                     raise AutomationRuntimeDeferred() from exc
                 backoff = min(max(backoff * 2, _WRITE_RETRY_MIN_S), _WRITE_RETRY_MAX_S)
                 logging.getLogger(__name__).warning(
                     'Refusal of admission %s not recorded (%r); retrying in %.1fs', row['admission_id'], exc, backoff)
                 await asyncio.sleep(backoff)
                 retried = True
-                continue
-            if requeued and _stop_accepted(authority, ref, row):
-                await _withdraw(authority, ref, row, None)
-            return requeued
 
     return await asyncio.shield(track_mutation(authority, commit()))
 
@@ -510,19 +506,22 @@ def _record_refusal(authority, ref, row, *, retried=False, exhausted=None):
     def write(conn):
         _epoch(conn, authority.epoch)
         current = _admission(conn, row['admission_id'])
+        old = conn.execute('SELECT value FROM state_meta WHERE key=?', (_PREFIX + row['admission_id'],)).fetchone()
+        prior = json.loads(old[0]) if old else {}
+        stopped = _stop_accepted(authority, ref, row) or bool(prior.get('stopped'))
         if (retried and current['status'] == 'queued' and current['owner_epoch'] is None
-                and current['generation'] is None and refusal_held(conn, row['admission_id'])):
+                and current['generation'] is None and old is not None):
+            if stopped:
+                _mark_stopped(conn, row['admission_id'])  # the earlier attempt committed: fence its requeue
             return True
         if (current['status'] != 'started' or current['owner_epoch'] != authority.epoch
                 or current['generation'] != row['generation']):
             raise RuntimeStoreError('stale_generation')
-        if _stop_accepted(authority, ref, row):
+        if stopped:
             conn.execute('DELETE FROM state_meta WHERE key=?', (_PREFIX + row['admission_id'],))
             return False
         conn.execute("UPDATE session_admissions SET status='queued',owner_epoch=NULL,generation=NULL "
                      "WHERE admission_id=?", (row['admission_id'],))
-        old = conn.execute('SELECT value FROM state_meta WHERE key=?', (_PREFIX + row['admission_id'],)).fetchone()
-        prior = json.loads(old[0]) if old else {}
         now = time.time()
         if exhausted is None:
             attempt = min(4, int(prior.get('attempt', 0)) + 1) if old else 1

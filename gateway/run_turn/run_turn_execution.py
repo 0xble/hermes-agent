@@ -1120,7 +1120,8 @@ class GatewayTurnExecutionMixin:
                 # must see that turn's goal-continuation identity and origin, not the head's.
                 "queued_terminal_goal_identity": self._post_turn_goal_identity(pending_event, queued=True),
             }
-        return merged
+        from gateway.session_automation_retry import mark_chain_result
+        return mark_chain_result(merged)
 
     async def _run_agent_cleanup_turn_tasks(
         self, turn_ctx: TurnContext, *, progress_task: Any, log_task: Any, interrupt_monitor: asyncio.Task,
