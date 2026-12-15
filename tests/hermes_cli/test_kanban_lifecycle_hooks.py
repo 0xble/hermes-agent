@@ -8,6 +8,7 @@ and that a misbehaving hook callback never breaks the transition.
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from pathlib import Path
 
@@ -15,7 +16,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
-from hermes_cli.plugins import VALID_HOOKS, get_plugin_manager
+from hermes_cli.plugins import VALID_HOOKS, PluginManager, get_plugin_manager
 
 
 @pytest.fixture
@@ -312,3 +313,19 @@ def test_misbehaving_hook_does_not_break_transition(kanban_home, monkeypatch):
             conn.close()
     finally:
         mgr._hooks = saved
+
+
+def test_timed_out_async_kanban_policy_refuses_with_its_own_hook_name(monkeypatch):
+    """A timed-out async ``kanban_task_pre_create`` policy vetoes the card and names its hook,
+    not ``pre_tool_call``'s tool-retry guidance."""
+    monkeypatch.setattr("hermes_cli.plugins._resolve_hook_callback_timeout", lambda: 0.1)
+
+    async def hung_policy(**_kw):
+        await asyncio.Event().wait()
+
+    mgr = PluginManager()
+    mgr._hooks["kanban_task_pre_create"] = [hung_policy]
+    results = asyncio.run(mgr.ainvoke_hook("kanban_task_pre_create", body="Done when: x"))
+    assert len(results) == 1 and results[0]["action"] == "block"
+    assert results[0]["message"].startswith("kanban_task_pre_create plugin callback refused")
+    assert "tool call" not in results[0]["message"]
