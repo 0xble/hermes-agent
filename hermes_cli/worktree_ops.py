@@ -36,7 +36,8 @@ def _cprint(text: str) -> None:
     _impl(text)
 
 
-def _git(args, cwd, timeout: float = 10, *, tree_timeout: bool = False, **kwargs):
+def _git(args, cwd, timeout: float = 10, *, tree_timeout: bool = False,
+         on_tree_success: Optional[Callable[[], None]] = None, **kwargs):
     """Run captured UTF-8 Git; *tree_timeout* also bounds checkout descendants."""
     if args[:1] == ["worktree"]:
         # Match add's repository env for lock/unlock and session re-lock calls,
@@ -64,6 +65,10 @@ def _git(args, cwd, timeout: float = 10, *, tree_timeout: bool = False, **kwargs
                 logger.debug("git cleanup reap timed out; preserving original exception")
             raise
         finally:
+            # A wrapper can time out after Git itself succeeded. Only this child's
+            # exit status can confirm creation, even if a rival chose the same base.
+            if on_tree_success is not None and proc.returncode == 0:
+                on_tree_success()
             release_process_group_once_empty(proc.pid, proc=proc, timeout=0)
         result = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
         if check:
@@ -152,14 +157,14 @@ def _cleanup_failed_worktree_add(repo_root: str, wt_path: Path, branch_name: str
                 branch_created = (_git_dir(wt_path) / "HEAD").read_text(encoding="utf-8-sig").strip() == f"ref: refs/heads/{branch_name}"
             except OSError:
                 pass
-        _git_quiet(["worktree", "remove", "--force", str(wt_path)], repo_root, timeout=15)
+        # Target this registration even if its directory is gone. A repository-wide
+        # prune would also discard temporarily moved, restorable worktrees.
+        _git_quiet(["worktree", "remove", "--force", str(wt_path)], repo_root, timeout=15,
+                   stdin=subprocess.DEVNULL, env=noninteractive_git_env())
         if wt_path.exists():
             if not _unlock_owned_worktree(repo_root, str(wt_path), timeout=15, failed_add=True):
                 return  # Git may have refused removal because another tool just locked it.
             shutil.rmtree(wt_path, ignore_errors=True)
-        # `remove` needs the dir; `prune` drops the admin entry when it is already gone.
-        _git_quiet(["worktree", "prune"], repo_root, timeout=15,
-                   stdin=subprocess.DEVNULL, env=noninteractive_git_env())
         # A ref update runs the repository's reference-transaction hook (core.hooksPath).
         if branch_created and not branch_existed:
             _git_quiet(["branch", "-D", branch_name], repo_root, timeout=15,
@@ -404,6 +409,10 @@ def _worktree_add(repo_root: str, wt_path: Path, branch_name: str, base_ref: str
     branch_existed = True  # fail closed if a ref probe itself fails
     branch_created = False
 
+    def _mark_branch_created() -> None:
+        nonlocal branch_created
+        branch_created = True
+
     def _add(cfg):
         nonlocal owns_path, branch_existed, branch_created
         owns_path = False
@@ -423,27 +432,11 @@ def _worktree_add(repo_root: str, wt_path: Path, branch_name: str, base_ref: str
         # Separate ref creation from checkout: a clean Git rollback must not erase
         # ownership proof. Native branch creation preserves tracking setup and
         # atomically refuses a name acquired by a concurrent launcher.
-        try:
-            result = _git([*cfg, "branch", branch_name, base_ref], repo_root, timeout=120,
-                          stdin=subprocess.DEVNULL, env=env, tree_timeout=True)
-        except (OSError, subprocess.SubprocessError):
-            # Git may have committed the ref before the bounded process wrapper timed out.
-            # Reconcile the ref itself before cleanup, but only claim it when it still points
-            # at the requested base. A failed probe leaves ownership unknown and therefore
-            # preserves the ref for a later operator check.
-            try:
-                created = _git(["rev-parse", "--verify", f"refs/heads/{branch_name}"],
-                               repo_root, timeout=5, stdin=subprocess.DEVNULL, env=env)
-                base = _git(["rev-parse", base_ref], repo_root, timeout=5,
-                            stdin=subprocess.DEVNULL, env=env)
-                branch_created = (created.returncode == 0 and base.returncode == 0
-                                  and created.stdout.strip() == base.stdout.strip())
-            except (OSError, subprocess.SubprocessError):
-                branch_created = False
-            raise
+        result = _git([*cfg, "branch", branch_name, base_ref], repo_root, timeout=120,
+                      stdin=subprocess.DEVNULL, env=env, tree_timeout=True,
+                      on_tree_success=_mark_branch_created)
         if result.returncode != 0:
             return result
-        branch_created = True
         # 120s: on a multi-agent box the ~10k-file checkout contends for disk (113s measured under load).
         return _git([*cfg, "worktree", "add", str(wt_path), branch_name], repo_root,
                     timeout=120, stdin=subprocess.DEVNULL, env=env, tree_timeout=True)

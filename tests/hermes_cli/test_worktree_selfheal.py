@@ -509,6 +509,38 @@ class TestCleanupFailedWorktreeAdd:
         assert ops._worktree_add(str(repo), wt, branch, "HEAD", "HEAD") == ("HEAD", "HEAD")
         assert _git(wt, "status", "--porcelain").stdout == ""
 
+    def test_failed_add_preserves_temporarily_moved_worktree(self, repo):
+        from hermes_cli import worktree_ops as ops
+
+        _, bad = self._unreadable_remote_base(repo)
+        original = repo / ".worktrees" / "held"
+        _git(repo, "worktree", "add", "-b", "held", str(original))
+        held = original.rename(repo.parent / "hold")
+        wt = repo / ".worktrees" / "failed"
+        _git(repo, "update-ref", "refs/heads/main", bad)
+        assert ops._worktree_add(str(repo), wt, "hermes/failed", "HEAD", "HEAD") is None
+        assert not wt.exists()
+        held.rename(original)
+        assert _git(original, "branch", "--show-current").stdout.strip() == "held"
+
+    def test_branch_timeout_preserves_concurrent_same_base_branch(self, repo, monkeypatch):
+        from hermes_cli import worktree_ops as ops
+
+        wt = repo / ".worktrees" / "loser"
+        branch = "hermes/winner"
+        real_git = ops._git
+
+        def competing_branch_then_timeout(args, cwd, **kwargs):
+            if "branch" in args and "-D" not in args:
+                _git(repo, "branch", branch, "HEAD")
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            return real_git(args, cwd, **kwargs)
+
+        monkeypatch.setattr(ops, "_git", competing_branch_then_timeout)
+        assert ops._worktree_add(str(repo), wt, branch, "HEAD", "HEAD") is None
+        assert not wt.exists()
+        assert _git(repo, "rev-parse", "--verify", branch).stdout == _git(repo, "rev-parse", "HEAD").stdout
+
     def test_branch_created_before_timeout_is_removed(self, repo, monkeypatch):
         from hermes_cli import worktree_ops as ops
 

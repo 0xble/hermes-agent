@@ -98,7 +98,10 @@ retry; a concurrent named launch that finds the directory leaves it untouched.
 Cleanup releases a Hermes pid lock only for this process and releases an
 `initializing` lock only after the Git holder is gone. On timeout the add's whole
 process group is killed and reaped before cleanup probes holders. Live/unknown
-holders and another launcher's Hermes lock are preserved.
+holders and another launcher's Hermes lock are preserved. Failed-add cleanup
+targets only the reserved worktree with `git worktree remove --force`. A
+repository-wide prune would also drop registrations for temporarily moved
+[scratch worktrees](scratch-prune-hold.md).
 
 Each attempt records whether its branch already exists. An existing branch
 without a tree is refused with a clear "branch already exists" message, just as
@@ -109,8 +112,9 @@ creator's branch is preserved even when it has the same base and no checkout yet
 Do not infer ownership from ref presence, timestamps, or a surviving admin HEAD:
 an ordinary Git checkout failure can remove its own directory and admin entry
 while retaining the new branch. Native branch creation keeps Git's tracking setup.
-An uncertain/timed-out branch-creation command fails closed rather than deleting
-an unproven ref. Legacy cleanup callers without a creation receipt still need
+The process wrapper records a successful exit of that attempt's `git branch`
+even if draining its pipes times out. Without a confirmed success, cleanup
+preserves the ref. Legacy cleanup callers without a creation receipt still need
 admin-HEAD proof. Unique-commit regressions cover normal and HEAD-fallback bases;
 real missing-blob regressions cover HEAD fallback and identical-name retry after
 an ordinary non-zero checkout. Slow-smudge regressions cover timeout cleanup of
