@@ -371,7 +371,7 @@ def test_text_only_declaration_still_denies_a_urlless_fallback_on_a_dedicated_br
     _assert_route_sees(cfg, {"provider": provider, "model": "chat"}, False, fallback=True)
 
 
-@pytest.mark.parametrize("denial", ["main", "entry"])
+@pytest.mark.parametrize("denial", ["main", "entry", "override"])
 @pytest.mark.parametrize("spelled, canonical", [("codex", "openai-codex"), ("openai-codex", "codex")])
 def test_text_only_declaration_binds_across_a_dedicated_branch_alias(spelled, canonical, denial):
     # ``codex`` runs on the openai-codex branch, so a denial under either spelling describes the same route.
@@ -381,9 +381,17 @@ def test_text_only_declaration_binds_across_a_dedicated_branch_alias(spelled, ca
                                canonical: {"gpt-5.4": {"supports_vision": True}}}}
     if denial == "main":
         cfg["model"].update(default="gpt-5.4", supports_vision=False)
-    else:
+    elif denial == "entry":
         cfg["providers"][canonical]["models"] = {"gpt-5.4": {"supports_vision": False}}
+    else:
+        cfg["model_overrides"][canonical] = {"GPT-5.4": {"supports_vision": False}}
     _assert_route_sees(cfg, {"provider": spelled, "model": "gpt-5.4"}, False, fallback=True)
+
+
+def test_codex_picker_variant_respects_the_wire_models_text_only_override():
+    cfg = {"model_overrides": {"codex": {"gpt-5.6-sol": {"supports_vision": False}},
+                               "openai-codex": {"gpt-5.6-sol": {"supports_vision": True}}}}
+    _assert_route_sees(cfg, {"provider": "openai-codex", "model": "gpt-5.6-sol-900k"}, False, fallback=True)
 
 
 def test_another_dedicated_branch_denial_does_not_deny_an_unrelated_fallback():

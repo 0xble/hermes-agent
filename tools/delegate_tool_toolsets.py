@@ -198,14 +198,33 @@ def _denied_on_branch(cfg: dict, identity: str, model: str, selected: dict) -> b
     def same(name: object) -> bool:
         return _provider_key(name) == _provider_key(identity) or bool(branch) and built_in_branch(name) == branch
 
-    if _model_supports_vision_override(selected.get("models"), model) is False:
+    from agent.model_metadata import strip_codex_context_variant_suffix
+    from agent.models_dev import _explicit_model_override, _load_model_overrides
+
+    # A picker variant uses the base model on the wire. Check both declarations,
+    # but never promote a fill-gap _default to an explicit denial.
+    models = {model}
+    if branch == "openai-codex":
+        models.add(strip_codex_context_variant_suffix(model))
+
+    def denied(entry: dict) -> bool:
+        return any(_model_supports_vision_override(entry.get("models"), slug) is False for slug in models)
+
+    for name in _load_model_overrides(config=cfg):
+        if not same(name):
+            continue
+        for slug in models:
+            override = _explicit_model_override(name, slug, config=cfg) or {}
+            if _coerce_capability_bool(override.get("supports_vision")) is False:
+                return True
+    if denied(selected):
         return True
     main = cfg.get("model") or {}
     if isinstance(main, dict) and _coerce_capability_bool(main.get("supports_vision")) is False:
         main_model, main_provider, _ = _main_route(cfg, main)
-        if main_model == model and same(main_provider):
+        if main_model in models and same(main_provider):
             return True
-    return any(same(name) and isinstance(entry, dict) and _model_supports_vision_override(entry.get("models"), model) is False
+    return any(same(name) and isinstance(entry, dict) and denied(entry)
                for name, entry in (cfg.get("providers") or {}).items())
 
 
