@@ -566,6 +566,28 @@ async def _resume_or_note(authority, ref, row):
     return True, await admit_managed(authority, ref, row, policy)
 
 
+def _bind_execution_owner(authority, ref, row, event):
+    """Stamp the claimed turn's proven session and return its provenance home."""
+    if event.internal and 'gateway_session_id' in event.metadata:
+        # Main's ownership proof (802fd5782f3): the session the pre-claim check just validated, so the
+        # turn's resolver never re-reads (and on a transient failure drops) an admitted completion.
+        # A relay note's frozen entry is the physical session its route lock just validated: a second
+        # store read here could only fail (a held writer) after the claim, never refine it.
+        frozen = getattr(event, '_relay_execution_entry', None)
+        event.metadata['gateway_proven_session_id'] = (
+            frozen.session_id if frozen is not None
+            else authority.physical_target(ref) if 'native_text_v1' in row['payload']
+            else event.metadata['gateway_session_id'])
+    if hasattr(event, '_relay_runtime_home'):
+        # Bound inside the relay's pre-dispatch retry, which waits out an emptied adapter slot.
+        return event._relay_runtime_home
+    provenance = row['payload'].get('native_text_v1', {}).get('provenance')
+    if provenance is None:
+        return None
+    from gateway.session_ingress_context import restore_provenance
+    return restore_provenance(authority.runner, event.source, provenance)
+
+
 async def execute_admission(authority, ref, row):
     # An admission explicitly claimed by the restore executor owns the corresponding queued
     # inbound event. Remove it before dispatch so replay cannot run it a second time.
@@ -621,16 +643,7 @@ async def execute_admission(authority, ref, row):
     # Only an adapter task awaiting a native waiter drains the adapter's pending slot after this turn;
     # a relay or restart-recovered row has none, so nothing may be parked there for it (#137565).
     event._adapter_drains_after = native
-    if event.internal and 'gateway_session_id' in event.metadata:
-        # Main's ownership proof (802fd5782f3): the session the pre-claim check just validated, so the
-        # turn's resolver never re-reads (and on a transient failure drops) an admitted completion.
-        event.metadata['gateway_proven_session_id'] = (
-            authority.physical_target(ref) if 'native_text_v1' in row['payload'] else event.metadata['gateway_session_id'])
-    provenance = row['payload'].get('native_text_v1', {}).get('provenance')
-    home = None
-    if provenance is not None:
-        from gateway.session_ingress_context import restore_provenance
-        home = restore_provenance(authority.runner, event.source, provenance)
+    home = _bind_execution_owner(authority, ref, row, event)
     from gateway.config import Platform
     from gateway.session_api_turn import api_execution, prepare_api_execution
     from gateway.session_results import execution_result
@@ -754,9 +767,10 @@ async def _admission_scope(authority, ref, home, row, event, captured):
     from agent.runtime_scope import bind_turn, claim_fence
     from gateway.run_plugin_injection import reaction_admission
     from tools.hosted_tool_policy import reaction_origin_turn
-    if reaction_admission(row):
-        # A reaction never runs gateway commands, including a row queued before the flag was
-        # committed and one a restore rebuilt without it.
+    from gateway.session_relay_topic import relay_identity
+    if reaction_admission(row) or relay_identity(row.get('request_id')):
+        # A reaction or relay note never runs gateway commands on any lane, including a row queued
+        # before the flag was committed and one a restore rebuilt without it.
         event.allow_gateway_control = False
     async with producer_turn(authority, row, event, captured):
         with await _execution_scope(authority, home), bind_turn(ref.session_id, row['admission_id'], claim_fence(row)):

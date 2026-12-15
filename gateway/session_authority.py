@@ -1354,14 +1354,9 @@ class SessionAuthority:
                 if not noted_completion(first):  # a note leaves a closed row closed (session_completion_notes)
                     await tracked_write(self, partial(reopen_local_session, self, ref))
             if first is not None and 'native_text_v1' in first['payload']:
-                from gateway.session_envelope import check_native_route
-                await check_native_route(self.runner, first['payload'], self.physical_target(ref), live.source,
-                                   self.runner._adapter_for_source(live.source))
-                # Cancellation may advance FIFO while the connector is awaited.
-                # Never let the successor inherit this row's fresh verdict.
-                current = await asyncio.to_thread(get_session_admission, self.db, admission_id=first['admission_id'])
-                if current is None or current['status'] != 'queued':
-                    return False, first
+                verdict = await self._check_native_head(ref, live, first)
+                if verdict is not None:
+                    return verdict, first
             if first is not None and live.source.platform == Platform.API_SERVER:
                 from gateway.session_api import reopen_api_session
                 from gateway.session_api_turn import check_api_turn
@@ -1413,8 +1408,32 @@ class SessionAuthority:
                 from gateway.session_automation import admission_display
                 live.event_stream.publish(ref.session_id, admission_display(row.get('payload') or {}),
                                           event_type='message.start')
+            # A viewer refresh after the claim committed is best-effort: a held writer here must not
+            # turn a committed, stamped claim into a storage fault the drain retries as unclaimed.
+            try:
                 self._publish_pending(ref)
+            except (OSError, sqlite3.OperationalError) as exc:
+                import logging
+                logging.getLogger(__name__).warning(
+                    'Session %s pending refresh after claim deferred (%r)', ref.session_id, exc)
         return row
+
+    async def _check_native_head(self, ref, live, first):
+        """Reauthorize a native head: None when it may be claimed, else the claim verdict."""
+        from gateway.session_relay_topic import delivery_pending
+        if delivery_pending(self.runner, first):
+            # A relay note whose Telegram slot is empty (a reconnect in flight) waits queued:
+            # an absent adapter is not a permission verdict.
+            return 'automation_wait'
+        from gateway.session_envelope import check_native_route
+        await check_native_route(self.runner, first['payload'], self.physical_target(ref), live.source,
+                                 self.runner._adapter_for_source(live.source))
+        # Cancellation may advance FIFO while the connector is awaited.
+        # Never let the successor inherit this row's fresh verdict.
+        current = await asyncio.to_thread(get_session_admission, self.db, admission_id=first['admission_id'])
+        if current is None or current['status'] != 'queued':
+            return False
+        return None
 
     def _drain_stopping(self, ref, live):
         """A drain about to wait (storage retry, classic slot) exits instead when the runtime drains,

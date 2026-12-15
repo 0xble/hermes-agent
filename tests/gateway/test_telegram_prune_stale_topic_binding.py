@@ -227,7 +227,7 @@ class TestRecoveryAfterPrune:
             }
         )
         runner._session_db = db
-        runner._telegram_topic_mode_enabled = lambda _src: True
+        runner._telegram_topic_mode_enabled = lambda _src, **_: True
 
         # Sanity: before the prune, recovery picks "222" (newest).
         # Recovery only fires for a lobby-shaped inbound (omitted

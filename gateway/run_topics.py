@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import re
+import sqlite3
 import threading
 import time
 from contextlib import contextmanager, suppress
@@ -20,6 +21,7 @@ from gateway.config import Platform
 from gateway.platforms.base import _prefix_within_utf16_limit, utf16_len
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource
+from hermes_state_errors import is_sqlite_lock_error
 from hermes_state_telegram import TELEGRAM_TOPIC_ICON_HISTORY_LIMIT
 from gateway.session_identity import replace_source
 from utils import is_truthy_value
@@ -73,8 +75,9 @@ class GatewayTopicThreadsMixin:
     def _is_telegram_dm(source: SessionSource) -> bool:
         return source.platform == Platform.TELEGRAM and source.chat_type == "dm"
 
-    def _telegram_topic_mode_enabled(self, source: SessionSource) -> bool:
-        """Return whether Telegram DM topic mode is active for this chat."""
+    def _telegram_topic_mode_enabled(self, source: SessionSource, *, strict: bool = False) -> bool:
+        """Return whether Telegram DM topic mode is active for this chat. ``strict`` raises a held
+        writer instead of reading it as off, for a caller that retries rather than skips."""
         session_db = self._sync_session_db() if self._is_telegram_dm(source) else None
         if session_db is None:
             return False
@@ -82,8 +85,11 @@ class GatewayTopicThreadsMixin:
             raw = session_db.is_telegram_topic_mode_enabled(
                 chat_id=str(source.chat_id), user_id=str(source.user_id),
                 profile_name=self._telegram_topic_profile_name(source),
+                **({'strict': True} if strict else {}),
             )
-        except Exception:
+        except Exception as exc:
+            if strict and isinstance(exc, sqlite3.OperationalError) and is_sqlite_lock_error(exc):
+                raise
             logger.debug("Failed to read Telegram topic mode state", exc_info=True)
             return False
         # Only a real True enables topic mode; anything else (including MagicMock from test
@@ -97,7 +103,7 @@ class GatewayTopicThreadsMixin:
             and str(source.thread_id or "") in self._TELEGRAM_GENERAL_TOPIC_IDS
         )
 
-    def _is_telegram_topic_lane(self, source: SessionSource) -> bool:
+    def _is_telegram_topic_lane(self, source: SessionSource, *, strict: bool = False) -> bool:
         """True for a user-created Telegram private-chat topic lane. Never a conversation its chat
         moved past (gateway/session_detached.py): its turns neither heal nor rewrite the topic's
         binding, nor rename the topic, which belong to the chat's current conversation."""
@@ -105,7 +111,7 @@ class GatewayTopicThreadsMixin:
         tid = str(source.thread_id or "")
         return (
             detached_route_of(source) is None
-            and self._is_telegram_dm(source) and self._telegram_topic_mode_enabled(source)
+            and self._is_telegram_dm(source) and self._telegram_topic_mode_enabled(source, strict=strict)
             and bool(tid) and tid not in self._TELEGRAM_GENERAL_TOPIC_IDS
         )
 

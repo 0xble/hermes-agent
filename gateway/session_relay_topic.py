@@ -243,19 +243,41 @@ def follows(row):
     """Whether the queued *row* is an unpinned topic note: it belongs to its topic, not to the
     conversation the topic routed to when it was accepted."""
     automation = ((row.get('payload') or {}).get('native_text_v1') or {}).get('automation') or {}
-    return automation.get('follows_topic') is True and topic_note(row)
+    return bool(topic_note(row)) and unpinned(automation, row['request_id'])
+
+
+def unpinned(automation, request_id):
+    """Whether a note follows its topic: it says so, or it is an origin-lane wake, which never carried
+    a caller's pin (rows queued before ``follows_topic`` was persisted)."""
+    if automation.get('follows_topic') is True:
+        return True
+    try:
+        identity = json.loads(request_id)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(identity, list) and len(identity) == 3 and identity[0] == 'relay-topic'
+
+
+def relay_identity(request_id):
+    """Whether *request_id* is a session-relay note's identity, on either lane."""
+    try:
+        identity = json.loads(request_id) if isinstance(request_id, str) else None
+    except ValueError:
+        return False
+    return isinstance(identity, list) and (
+        (len(identity) == 3 and identity[0] == 'relay-topic')
+        or (len(identity) == 4 and identity[:2] == ['plugin', PRODUCER]))
 
 
 def relay_note(row):
     """Whether *row* is this relay's note into a topic, pinned or not, on either lane."""
-    if not topic_note(row):
-        return False
-    identity = json.loads(row['request_id'])
-    return ((len(identity) == 3 and identity[0] == 'relay-topic')
-            or (len(identity) == 4 and identity[:2] == ['plugin', PRODUCER]))
+    return bool(topic_note(row)) and relay_identity(row['request_id'])
 
 
-# A copy of the wake that never ran: cancelled before any claim gave it a generation.
+# A copy of the wake that never ran: cancelled with no claim generation. Every transition that clears
+# a claimed generation proves the claim ran nothing first: ``requeue_unstarted_claim`` (pre-handler, or
+# a shutdown before the first model call), ``_requeue_transfer`` (the steer never reached the agent) and
+# a proven pre-execution refusal (``session_automation_retry``). A copy that may have run keeps it.
 _UNRUN = "status='terminal' AND outcome='cancelled' AND generation IS NULL"
 
 
@@ -392,8 +414,19 @@ def _resolve_execution(authority, ref, row):
         physical = authority.db.get_session(entry.session_id)
         if not physical or physical.get('ended_at') is not None or physical.get('end_reason') is not None:
             return None
-        event = restore_native(row['payload'], runner)
-        adapter = runner._delivery_adapter_for(event.source)
+        envelope = row['payload']['native_text_v1']
+        try:
+            event = restore_native(row['payload'], runner)
+            if 'provenance' in envelope:
+                from gateway.session_ingress_context import restore_provenance
+                event._relay_runtime_home = restore_provenance(runner, event.source, envelope['provenance'])
+            adapter = runner._delivery_adapter_for(event.source)
+        except RuntimeStoreError as exc:
+            # Only an EMPTY adapter slot (a reconnect in flight) waits; every identity verdict stands.
+            from gateway.session_ingress_context import adapter_slot_empty
+            if exc.reason != 'not_found' or not adapter_slot_empty(runner, envelope):
+                raise
+            adapter = None
         if adapter is None:
             if authority.retiring or runner._draining:
                 return None  # preserve the queued obligation for the next owner
@@ -441,6 +474,13 @@ async def restore_for_execution(authority, ref, row):
             logger.debug('Waiting for relay delivery adapter for %s', row['admission_id'])
         except (OSError, sqlite3.OperationalError) as exc:
             if authority._drain_stopping(ref, live):
+                # The generation never reached the handler: hand it back queued so the next owner
+                # replays it, instead of leaving a started claim recovery can only call unknown.
+                try:
+                    await tracked_write(authority, partial(requeue_unstarted_claim, authority.db,
+                        epoch=authority.epoch, admission_id=row['admission_id'], generation=generation))
+                except (OSError, sqlite3.OperationalError):
+                    logger.warning('Relay claim %s left for recovery to fence', row['admission_id'])
                 raise AutomationRuntimeDeferred() from exc
             logger.warning('Storage unavailable before relay dispatch %s (%r), retrying', row['admission_id'], exc)
         await asyncio.sleep(delay)
@@ -524,7 +564,7 @@ async def bind_kept(runner, source, entry):
     store = runner.session_store
 
     def bind():
-        if not runner._is_telegram_topic_lane(source):
+        if not runner._is_telegram_topic_lane(source, strict=True):  # a held writer retries, never skips
             return
         with store.exclusive_route(entry.session_key):
             if store.peek_session_id(entry.session_key) == entry.session_id:
@@ -654,15 +694,15 @@ class _Copy(NamedTuple):
 
 def _copies(conn, key, identities):
     rows = conn.execute(
-        f"SELECT admission_id, target_session_id, payload_json, status, ({_UNRUN}) FROM session_admissions "
+        f"SELECT admission_id, target_session_id, payload_json, status, ({_UNRUN}), request_id FROM session_admissions "
         f"WHERE principal_id=? AND request_id IN (?,?) ORDER BY seq",
         ('automation:' + key, *identities)).fetchall()
     copies = []
-    for admission_id, target, encoded, status, unrun in rows:
+    for admission_id, target, encoded, status, unrun, request_id in rows:
         payload = json.loads(encoded)
         automation = payload.get('native_text_v1', {}).get('automation', {})
         copies.append(_Copy(admission_id, target, payload.get('text'), status, bool(unrun),
-                            'owner' in automation and not automation.get('follows_topic', False)))
+                            'owner' in automation and not unpinned(automation, request_id)))
     return copies
 
 
@@ -697,12 +737,20 @@ async def settle_held(authority, delivery, key, session_id, content, pinned=Fals
     """Settle a retry of a wake that already committed, whichever lane took it: True when the same
     note is adopted, False when the correlation ID was used for other text, None when nothing is
     held and the note still has to be admitted."""
+    from gateway.session_authority import AdmissionStorageBusy
     from gateway.session_store_async import run_store_call
 
     def read():
         return _held(authority, key, authority.logical_owner(session_id),
                      (_identity(key, delivery), _keyed_identity(key, delivery)), content, pinned)
-    held = await run_store_call(read)
+    try:
+        held = await run_store_call(read)
+    except (sqlite3.OperationalError, AdmissionStorageBusy) as exc:
+        if not lock_refusal(exc):
+            raise
+        # A held writer answered nothing: this attempt is refused as retryable, and the retry reads
+        # the ledger again (adopting a copy that did commit).
+        held = (False, 'storage_busy', None)
     if held is None:
         return None
     delivery.session_key, delivery.session_id = key, session_id
@@ -710,6 +758,14 @@ async def settle_held(authority, delivery, key, session_id, content, pinned=Fals
     accepted, reason, admission_id = held
     delivery.finish(accepted, reason, admission_id=admission_id)
     return accepted
+
+
+def delivery_pending(runner, row):
+    """Whether *row* is a relay note whose topic has no delivery adapter right now."""
+    from gateway.session import SessionSource
+    if not relay_note(row):
+        return False
+    return runner._delivery_adapter_for(SessionSource.from_dict(row['payload']['native_text_v1']['source'])) is None
 
 
 def _authorized(runner, source, adapter):
@@ -901,10 +957,10 @@ async def _admit(runner, authority, adapter, source, key, entry, content, plugin
     identity = _identity(key, delivery)
     delivery.session_key, delivery.session_id = key, entry.session_id
     delivery.started = True
-    owner = await run_store_call(authority.logical_owner, entry.session_id)
-    guard = TopicGuard(human_first(owner), reserve_wake(key, owner, identity, content),
-                    live_session(entry.session_id))
     try:
+        owner = await run_store_call(authority.logical_owner, entry.session_id)
+        guard = TopicGuard(human_first(owner), reserve_wake(key, owner, identity, content),
+                           live_session(entry.session_id))
         receipt = await authority.admit_automation(adapter, event, identity, relay_topic=True, authorize_write=guard,
                                                    follows_topic=True)
     except (RuntimeStoreError, AdmissionStorageBusy, sqlite3.OperationalError) as exc:

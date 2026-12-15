@@ -285,7 +285,7 @@ async def test_internal_root_telegram_dm_event_bypasses_topic_lobby(
     import gateway.run as gateway_run
 
     runner = _make_runner()
-    runner._telegram_topic_mode_enabled = lambda source: True
+    runner._telegram_topic_mode_enabled = lambda source, **_: True
     runner._handle_message_with_agent = AsyncMock(return_value="agent response")
 
     monkeypatch.setattr(
@@ -310,7 +310,7 @@ async def test_root_telegram_dm_new_shows_create_topic_instruction(monkeypatch):
     import gateway.run as gateway_run
 
     runner = _make_runner()
-    runner._telegram_topic_mode_enabled = lambda source: True
+    runner._telegram_topic_mode_enabled = lambda source, **_: True
     runner._run_agent = AsyncMock(
         side_effect=AssertionError("/new in root Telegram DM must not start an agent")
     )
@@ -948,7 +948,7 @@ async def test_auto_generated_title_renames_bound_telegram_topic(tmp_path):
         session_id="sess-topic",
     )
     runner = _make_runner(session_db=db)
-    runner._telegram_topic_mode_enabled = lambda source: True
+    runner._telegram_topic_mode_enabled = lambda source, **_: True
 
     await runner._rename_telegram_topic_for_session_title(
         _make_source(thread_id="42"),

@@ -35,7 +35,7 @@ def _runner(tmp_path):
     )
     runner = _make_runner(db)
     runner._session_db = AsyncSessionDB(db)
-    runner._telegram_topic_mode_enabled = lambda source: True
+    runner._telegram_topic_mode_enabled = lambda source, **_: True
     return runner, db
 
 

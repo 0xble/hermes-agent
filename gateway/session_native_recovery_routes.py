@@ -26,7 +26,9 @@ def recovered_native_source(runner: Any, authority: Any, entry: Any, owner: str)
     recovery preflight still checks every queued sender before scheduling any work.
     """
     payload = _latest_native(authority, owner)
-    if payload is not None:
+    # The newest admission names the route it was accepted on. After a topic handoff that is no
+    # longer this session's route: the server binding (``entry``) is authoritative, never the envelope.
+    if payload is not None and payload['native_text_v1'].get('route') == entry.session_key:
         try:
             return restore_native_source(payload, runner)
         except RuntimeStoreError:

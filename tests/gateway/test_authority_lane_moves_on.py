@@ -146,7 +146,7 @@ async def test_the_old_conversation_never_drives_the_chats_topic_or_claims_a_res
     detached = authority.sessions[ref_a.session_id].source
     assert detached.detached_route  # /new detached A
     monkeypatch.setattr(runner, '_is_telegram_dm', lambda source: True)
-    monkeypatch.setattr(runner, '_telegram_topic_mode_enabled', lambda source: True)
+    monkeypatch.setattr(runner, '_telegram_topic_mode_enabled', lambda source, **_: True)
     topic = replace_source(source, thread_id='9')
     assert runner._is_telegram_topic_lane(topic)
     live = authority.sessions[ref_a.session_id]

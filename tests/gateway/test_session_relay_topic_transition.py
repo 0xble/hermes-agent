@@ -227,7 +227,7 @@ async def test_an_ended_topic_wake_drops_live_permissions_and_rebinds_the_topic(
     its binding: the binding names the new conversation, so no later turn heals back to the ended one."""
     from tools import approval
     runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
-    monkeypatch.setattr(runner, "_telegram_topic_mode_enabled", lambda source: True)
+    monkeypatch.setattr(runner, "_telegram_topic_mode_enabled", lambda source, **_: True)
     key = _topic_key(runner, source)
     old = await runner.async_session_store.get_or_create_session(source)
     db = authority.db
@@ -453,7 +453,7 @@ async def test_a_late_topic_binding_never_reverses_a_newer_reset(topic_gateway, 
     before that write lands wins: the late write is dropped, so no turn heals back to the ended one."""
     from gateway import session_relay_topic
     runner, _adapter, authority, relay, _desk, source, sent, turns = topic_gateway
-    monkeypatch.setattr(runner, "_telegram_topic_mode_enabled", lambda source: True)
+    monkeypatch.setattr(runner, "_telegram_topic_mode_enabled", lambda source, **_: True)
     key = _topic_key(runner, source)
     bind, reset = session_relay_topic.bind_kept, []
 
@@ -825,7 +825,7 @@ async def test_retained_route_publishes_binding(topic_gateway, monkeypatch, race
     import sqlite3
     from hermes_state_runtime import RuntimeStoreError
     runner, _, authority, relay, _, source, sent, turns = topic_gateway
-    monkeypatch.setattr(runner, "_telegram_topic_mode_enabled", lambda source: True)
+    monkeypatch.setattr(runner, "_telegram_topic_mode_enabled", lambda source, **_: True)
     old = await runner.async_session_store.get_or_create_session(source)
     await asyncio.to_thread(runner._record_telegram_topic_binding, source, old)
     authority.db.end_session(old.session_id, "session_reset")

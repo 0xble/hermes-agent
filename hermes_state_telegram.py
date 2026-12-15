@@ -9,7 +9,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from hermes_state_common import _sql_preview_raw, _sql_session_last_active
-from hermes_state_errors import StateDbReplacedError
+from hermes_state_errors import StateDbReplacedError, is_sqlite_lock_error
 
 # caplog tests pin the "hermes_state" logger name.
 logger = logging.getLogger("hermes_state")
@@ -162,13 +162,16 @@ class SessionTelegramTopicsMixin:
     tables (nobody ran ``/topic``) by returning their empty value and never create them;
     pre-v3 tables left by an upgrade are self-healed on read."""
 
-    def _topic_read(self, read, empty):
+    def _topic_read(self, read, empty, *, strict=False):
         """Run ``read()``; an absent table reads as ``empty``. A pre-v3 table left by an upgrade
         (#103363) raises ``no such column: profile_name`` — heal it and retry, otherwise the
-        write-only migration is never reached and topic mode silently reads as off forever."""
+        write-only migration is never reached and topic mode silently reads as off forever.
+        ``strict`` raises a held writer instead of reading it as ``empty``."""
         try:
             return read()
         except sqlite3.OperationalError as exc:
+            if strict and is_sqlite_lock_error(exc):
+                raise
             if "no such column: profile_name" not in str(exc):
                 return empty
         try:
@@ -178,8 +181,8 @@ class SessionTelegramTopicsMixin:
             return empty
         return read()
 
-    def _topic_read_one(self, sql: str, params):
-        return self._topic_read(lambda: self._read_one(sql, params), None)
+    def _topic_read_one(self, sql: str, params, *, strict=False):
+        return self._topic_read(lambda: self._read_one(sql, params), None, strict=strict)
 
     def _topic_read_all(self, sql: str, params):
         return self._topic_read(lambda: self._read_all(sql, params), [])
@@ -291,13 +294,14 @@ class SessionTelegramTopicsMixin:
                     )
         self._execute_write(_do)
 
-    def is_telegram_topic_mode_enabled(self, *, chat_id: str, user_id: str, profile_name: str = "default") -> bool:
-        """Return whether Telegram DM topic mode is enabled for this chat/user."""
+    def is_telegram_topic_mode_enabled(self, *, chat_id: str, user_id: str, profile_name: str = "default",
+                                       strict: bool = False) -> bool:
+        """Return whether Telegram DM topic mode is enabled for this chat/user. ``strict``: see ``_topic_read``."""
         profile_name = _normalize_telegram_topic_profile_name(profile_name)
         row = self._topic_read_one("""
                     SELECT enabled FROM telegram_dm_topic_mode
                     WHERE profile_name = ? AND chat_id = ? AND user_id = ?
-                    """, (profile_name, str(chat_id), str(user_id)))
+                    """, (profile_name, str(chat_id), str(user_id)), strict=strict)
         return bool(row[0]) if row is not None else False
 
     def get_telegram_topic_binding(

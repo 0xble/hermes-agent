@@ -155,6 +155,19 @@ ADAPTER_RECONNECT_WAIT_S = 30.0
 _ADAPTER_RECONNECT_POLL_S = 0.25
 
 
+def adapter_slot_empty(runner, envelope):
+    """Whether the registry slot a restored turn's provenance names is empty right now (a
+    reconnect in flight), as opposed to occupied by a different or ambiguous adapter."""
+    from gateway.config import Platform
+    provenance = envelope.get('provenance')
+    if isinstance(provenance, dict):
+        platform = Platform.RELAY if 'relay' in provenance else Platform(envelope['source']['platform'])
+        profile = provenance.get('transport_profile')
+    else:
+        platform, profile = Platform(envelope['source']['platform']), None
+    return _slot_adapter(_registry_candidates(runner, platform), profile) is None
+
+
 async def await_reconnecting_adapter(runner, envelope, stopping):
     """Wait, bounded, for a restored turn's adapter slot to refill after a reconnect.
 

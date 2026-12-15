@@ -709,8 +709,10 @@ def snapshot_automation(authority, adapter, event, identity, captured=None):
         'automation': {'identity': identity, 'owner': owner},
         'absorbed_synthetic': []}  # Producer wakes never absorb native ingress merges.
     envelope['automation'].update(notification)
-    if reaction:
+    from gateway.session_relay_topic import relay_identity
+    if reaction or relay_identity(identity):
         envelope['event']['allow_gateway_control'] = False
+    if reaction:
         envelope['automation']['reaction_session_id'] = entry.session_id
     if synthetic is not None:
         envelope['synthetic'] = synthetic
