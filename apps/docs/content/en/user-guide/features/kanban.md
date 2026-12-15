@@ -166,7 +166,8 @@ prerequisite, link the child to it before removing the old dependency.
 
 Use `hermes kanban list --status cancelled` to find these tickets. Only an explicit
 `hermes kanban reopen <id> --reason "Requirements changed"` returns a cancelled
-ticket to triage. Check the prior holds and the linked task before promotion.
+ticket to triage. Automatic decomposition and bulk triage skip it. Check the prior
+holds and the linked task before explicitly specifying or promoting the ticket.
 Neither command records a completion.
 
 ## Boards (multi-project)

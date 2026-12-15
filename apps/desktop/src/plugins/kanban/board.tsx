@@ -635,7 +635,7 @@ function NewTaskDialog({
   const submit = async () => {
     const trimmed = title.trim()
 
-    if (!trimmed || !target || busy) {
+    if (!trimmed || !target || isLockedTarget(target) || busy) {
       return
     }
 
@@ -1133,7 +1133,10 @@ export function KanbanBoardPage() {
       return
     }
 
-    setAddStatus(requestedLane)
+    if (!isLockedTarget(requestedLane)) {
+      setAddStatus(requestedLane)
+    }
+
     $newTaskLane.set(null)
   }, [requestedLane])
 

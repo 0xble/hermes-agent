@@ -95,6 +95,16 @@ def test_manual_moves_match_server(client, src):
     assert not mismatches, "\n".join(mismatches)
 
 
+def test_cancelled_lane_requires_a_compatible_client(client):
+    tid = _task_in(client, "cancelled")
+    for opt_in in (True, False, True):
+        columns = client.get("/k/board", params={"include_cancelled": True} if opt_in else {}).json()["columns"]
+        assert any(col["name"] == "cancelled" for col in columns) == opt_in
+        assert [col["name"] for col in columns for task in col["tasks"] if task["id"] == tid] == (
+            ["cancelled"] if opt_in else []
+        )
+
+
 def test_get_workflow(client):
     r = client.get("/k/workflow")
     assert r.status_code == 200

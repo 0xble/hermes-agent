@@ -70,6 +70,41 @@ def _patch_list_profiles(names: list[str]):
     ]
 
 
+def test_gateway_skips_reopened_triage_and_processes_fresh_work(kanban_home, monkeypatch):
+    from gateway import kanban_watchers_dispatcher as kwd
+    from hermes_cli import kanban_specify
+
+    with kbc.connect_closing() as conn:
+        held = kb.create_task(conn, title="on hold", assignee="default", priority=100)
+        kb.cancel_task(conn, held, reason="duplicate")
+        kb.reopen_cancelled_task(conn, held, reason="needs reassessment")
+        fresh = kb.create_task(conn, title="new", triage=True)
+    dispatcher = kwd._KanbanDispatcher(kb, kwd._DispatcherSettings(60.0, None, None, 2, 0, True, None, None))
+    monkeypatch.setattr(kwd, "_board_slugs", lambda kb: ["default"])
+    with patch.object(decomp, "decompose_task", return_value=decomp.DecomposeOutcome(fresh, True, "ok")) as run:
+        assert dispatcher.auto_decompose_tick(1) == 1
+        run.assert_called_once_with(fresh, author="auto-decomposer")
+    assert kanban_specify.list_triage_ids() == [fresh]
+    with kbc.connect_closing() as conn:
+        row = kb.get_task(conn, held)
+        assert row is not None and row.status == "triage"
+        assert kb.specify_triage_task(conn, held, author="operator")
+        row = kb.get_task(conn, held)
+        assert row is not None and row.status == "ready"
+
+
+def test_stale_auto_decomposition_cannot_release_reopened_task(kanban_home):
+    with kbc.connect_closing() as conn:
+        tid = kb.create_task(conn, title="before aux call", triage=True)
+        kb.cancel_task(conn, tid, reason="stopped during generation")
+        kb.reopen_cancelled_task(conn, tid, reason="requires review")
+        assert not kb.specify_triage_task(conn, tid, title="stale", author="auto-decomposer")
+        assert decomp.decompose_triage_task(
+            conn, tid, root_assignee="default", children=[{"title": "stale child"}], author="auto-decomposer",
+        ) is None
+        assert [(row.id, row.status) for row in kb.list_tasks(conn)] == [(tid, "triage")]
+
+
 def test_decompose_with_fanout_creates_children(kanban_home):
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="ship a feature", triage=True)
