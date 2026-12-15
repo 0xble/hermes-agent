@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
+import sqlite3
 from contextlib import contextmanager
 from typing import Any, ContextManager, Generator, Iterator, Literal, Mapping, Optional, Sequence
 
-from session_rules.reply_anchor import is_reply_anchor
-from persistence.sqlite._schema_ddl import _MERGE_DISPLAY_META, _sql_json_extract
+from session_rules.reply_anchor import MAX_ANCHOR_CANDIDATES, bind_reply_anchor, is_reply_anchor
+from persistence.sqlite._schema_ddl import (
+    REPLY_ANCHOR_BUILD_HINT, REPLY_ANCHOR_INDEX, REPLY_ANCHOR_ROWS_SQL, _MERGE_DISPLAY_META,
+)
 from persistence.sqlite._state.errors import classify_persistence_error
 from persistence import (
     CooldownRestoreRefused, PersistenceError, RewindRefused, RowVisibility, SessionRowMissing,
@@ -30,7 +34,8 @@ from .._backend import SQLiteStore, register_repository
 from .._holder import StoreHolder
 from ._store.api_content import set_latest_user_api_content, set_message_api_content
 from ._store.compression import (
-    clear_compression_failure_cooldown, get_compression_failure_cooldown_row, record_compression_failure_cooldown,
+    clear_compression_failure_cooldown, get_compression_chain, get_compression_failure_cooldown_row,
+    record_compression_failure_cooldown,
     restore_compression_failure_cooldown_row,
 )
 from ._store.deletion import visible_session_sql
@@ -842,17 +847,18 @@ class SQLiteMessageRepository:
             return None
         holder = self._store.holder()
         with _refusals(holder):
-            rows = holder._read_all(
-                "SELECT session_id, id, platform_message_id, "
-                f"{_sql_json_extract('display_metadata', '$.reply_anchor_chat')} AS chat_id FROM messages "
-                f"WHERE {visible_session_sql('messages.session_id')} AND active = 1 AND role = 'assistant' "
-                "AND platform_message_id IS NOT NULL "
-                f"AND {_sql_json_extract('display_metadata', '$.reply_anchor')} = ? LIMIT 2", (name,))
-        if len(rows) != 1 or not rows[0]["chat_id"]:
-            return None
-        row = rows[0]
-        return {"anchor": name, "session_id": row["session_id"], "message_row_id": row["id"],
-                "chat_id": row["chat_id"], "platform_message_id": row["platform_message_id"]}
+            try:
+                rows = holder._read_all(
+                    REPLY_ANCHOR_ROWS_SQL.format(visible=visible_session_sql("messages.session_id")),
+                    (name, MAX_ANCHOR_CANDIDATES))
+            except sqlite3.OperationalError as exc:
+                if str(exc) != f"no such index: {REPLY_ANCHOR_INDEX}":
+                    raise
+                logging.getLogger(__name__).warning(
+                    "Reply binding disabled for %s: %s is missing. Close every holder, then run %s",
+                    holder.db_path, REPLY_ANCHOR_INDEX, REPLY_ANCHOR_BUILD_HINT)
+                return None
+            return bind_reply_anchor(name, rows, lambda sid: get_compression_chain(holder, sid))
 
     _LATEST_USER_METADATA_SQL = (
         "AND role='user' AND display_kind=? AND json_valid(display_metadata) "

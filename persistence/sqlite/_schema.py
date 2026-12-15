@@ -34,6 +34,7 @@ from persistence.sqlite._state.holders import _read_proc_argv
 from storage_errors import is_fts_scoped_corruption_error, is_sqlite_lock_error
 
 from ._schema_ddl import (
+    REPLY_ANCHOR_BUILD_HINT, REPLY_ANCHOR_DDL, REPLY_ANCHOR_INDEX,
     DEFERRED_INDEX_SQL, FTS_REBUILD_DEFERRAL_KEY,
     FTS_SQL, FTS_STALE_KEY, FTS_STORAGE_VERSION, FTS_TRIGRAM_SQL, LEGACY_FTS_SQL, LEGACY_FTS_TRIGRAM_SQL,
     SCHEMA_SQL, SCHEMA_VERSION, _FTS5_SHADOW_SUFFIXES, _non_continuation_child_sql, _FTS_TRIGGERS, _drop_orphan_fts_shadow_tables,
@@ -1092,6 +1093,51 @@ def _startup_index_progress(conn: sqlite3.Connection):
         conn.set_progress_handler(None, 0)
 
 
+def build_reply_anchor_index(db_path: Path, *, budget_seconds: float = 600) -> None:
+    """Offline upgrade for populated stores. SQLite commits the entire index or none of it.
+
+    Refuses while any connection or descriptor, in this process or another, holds the database or a
+    sidecar. The connection-lifecycle lock is held from that check until the build's connection
+    closes, so no tracked connection in this process can open in between.
+    """
+    from hermes_cli.sqlite_safe_read import connect_tracked, offline_file_access
+    from persistence.sqlite._state.holders import offline_state_db_holders
+
+    path = Path(db_path).resolve()
+    with offline_file_access(path, what="index reply anchors in"):
+        holders = offline_state_db_holders(path)
+        if holders:
+            raise RuntimeError(f"Close all state database holders before indexing reply anchors in {path}: "
+                               + "; ".join(holders))
+        conn = connect_tracked(path.as_uri() + "?mode=rw", tracking_path=path, uri=True, timeout=0,
+                               isolation_level=None)
+        with contextlib.closing(conn):
+            deadline = time.monotonic() + budget_seconds
+            conn.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
+            conn.execute(REPLY_ANCHOR_DDL)
+
+
+def _ensure_small_reply_anchor_index(cursor: sqlite3.Cursor, db_path) -> None:
+    # Even a sparse CREATE INDEX walks every page under a writer lock. Check both
+    # rowid endpoints separately (combined min/max scans) before taking that lock.
+    if cursor.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (REPLY_ANCHOR_INDEX,)).fetchone():
+        return
+    # Pin the size check and DDL to one snapshot, even if another writer imports history.
+    cursor.execute("SAVEPOINT anchor_index")
+    try:
+        span = cursor.execute(
+            "SELECT (SELECT max(rowid) FROM messages) - (SELECT min(rowid) FROM messages)"
+        ).fetchone()[0]
+        if span is None or span < 2000:
+            cursor.execute(REPLY_ANCHOR_DDL)
+        else:
+            logger.warning("Reply binding stays disabled for %s until %s is built offline. Close every holder, "
+                           "then run %s", db_path, REPLY_ANCHOR_INDEX, REPLY_ANCHOR_BUILD_HINT)
+    finally:
+        if cursor.connection.in_transaction:
+            cursor.execute("RELEASE anchor_index")
+
+
 def _init_schema(holder: StoreHolder):
     """Create tables and FTS if missing, reconcile columns, run data migrations. Column
     additions are declarative via _reconcile_columns(), so reordered migrations can
@@ -1129,6 +1175,7 @@ def _init_schema(holder: StoreHolder):
     # Indexes referencing reconciler-added columns must be created AFTER _reconcile_columns
     # (in SCHEMA_SQL the executescript would fail on legacy DBs).
     with _startup_index_progress(conn):
+        _ensure_small_reply_anchor_index(cursor, holder.db_path)
         create_state_meta_value_indexes(cursor)
         try:
             cursor.execute(
