@@ -46,8 +46,11 @@ limits.
 
 Readers treat a record whose `reset_at` or `recorded_at` is not a finite number (NaN,
 ±Infinity, junk), or whose `reset_at` is more than 31 days out, as malformed and prune it.
-`arm_cooldown` ignores such a provider reset and falls back to the shared backoff. The
-31-day ceiling admits weekly and monthly usage caps. `hermes fallback status` prints
+`arm_cooldown` ignores such a provider reset and falls back to the shared backoff. A
+plausible reset is still stored at most 24 hours out (`_MAX_STORED_RESET_SECONDS`), and
+the writer logs a WARNING with the raw hint when it clamps. A misparsed hint, such as an
+overload "until" weeks away, then parks a working route for a day at most, while a real
+weekly or monthly cap costs one failed probe per day. `hermes fallback status` prints
 `unknown` for a reset it cannot format instead of raising. A corrupted state file
 therefore cannot pin a route through a malformed route entry or crash the status listing.
 A malformed or unreadable top-level file is different: agents remain fail closed, and

@@ -151,11 +151,12 @@ def test_in_flight_failures_never_push_the_window_back():
     assert wall["source"] == "provider_reset"
 
 
-@pytest.mark.parametrize("hours", [30, 5 * 24])
+@pytest.mark.parametrize("hours", [12, 30, 5 * 24])
 def test_provider_declared_resets_keep_the_time_the_provider_gave(hours):
-    """Sol's 30 h OpenAI limit and a weekly cap are the provider's word; the cap never touches them."""
-    reset_at = time.time() + hours * 3600
-    entry = spc.arm_cooldown(_SOL, reason="rate_limit", reset_at=reset_at, request_id="req-1")
+    """A provider reset is kept up to the 24 h stored ceiling; a longer wall is re-probed daily."""
+    now = time.time()
+    reset_at = min(now + hours * 3600, now + spc._MAX_STORED_RESET_SECONDS)
+    entry = spc.arm_cooldown(_SOL, reason="rate_limit", reset_at=now + hours * 3600, request_id="req-1")
     assert entry is not None and entry["source"] == "provider_reset"
     assert abs(entry["reset_at"] - reset_at) < 1
     # A record an old release wrote with an inflated level: only the level is clamped.
