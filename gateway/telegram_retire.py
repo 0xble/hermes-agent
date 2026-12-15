@@ -198,21 +198,6 @@ async def _update_state(runner, source, update, *, effect=None):
     return await db._execute_write(write)
 
 
-def keep_concurrent_writes(state, current):
-    """Fold writes another path committed to this generation into a stale snapshot: user
-    activity and Kanban card ownership are facts a later whole-row save must not undo."""
-    if current.get("user_active_at") and not state.get("user_active_at"):
-        state["user_active_at"] = current["user_active_at"]
-    handoffs = state.setdefault("handoffs", {})
-    for item_id, saved in current.get("handoffs", {}).items():
-        if not saved.get("kanban_card"):
-            continue
-        if item_id not in handoffs:
-            handoffs[item_id] = saved
-        else:
-            handoffs[item_id].setdefault("kanban_card", saved["kanban_card"])
-
-
 def _accepts_preparation(state, generation):
     return (state and state["generation"] == generation and state["phase"] in {"pending", "waiting"}
             and not _missing_merge_receipt(state))
@@ -232,8 +217,6 @@ async def save(runner, source, state, *, force=False, expected_generation="", re
             if state.get("user_active_at"):
                 current["user_active_at"] = state["user_active_at"]
             return current
-        if current and current["generation"] == state["generation"]:
-            keep_concurrent_writes(state, current)
         return state
 
     return await _update_state(runner, source, transition)

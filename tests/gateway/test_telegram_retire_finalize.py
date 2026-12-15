@@ -827,7 +827,7 @@ async def test_absent_topic_hands_an_unsent_task_to_its_kanban_card(runtime, mon
         assert "kanban_card" not in handoff and state["phase"] == "pending"
         receipt.assert_awaited_once()
     else:
-        assert handoff["kanban_card"] == card_id and not handoff["moved"]
+        assert "kanban_card" not in handoff and not handoff["moved"] and card_id
         receipt.assert_not_awaited()
         if card == "done_task_open":
             assert state["phase"] == "pending"  # The bridge has not closed the task yet.
@@ -859,8 +859,7 @@ async def test_done_card_holds_until_the_ledger_shows_the_task_closed(runtime, m
     await retire.advance(r.runner, r.source)
 
     state = await retire.load(r.runner, r.source)
-    assert state["phase"] == "pending" and "disposition" not in state
-    assert state["handoffs"]["task:4192554e"]["kanban_card"] == card_id
+    assert state["phase"] == "pending" and "disposition" not in state and card_id
     receipt.assert_not_awaited()
     transfer.assert_not_awaited()
     r.bot.delete_forum_topic.assert_not_awaited()
@@ -883,12 +882,12 @@ async def test_live_retirement_never_dispatches_a_card_owned_task(runtime, monke
     if card == "done":
         _seed_card("done")
     else:
-        real = work.inventory
+        real, created = work.inventory, []
 
         async def discover_then_card(*args, **kwargs):
             items = await real(*args, **kwargs)
-            if not any(h.get("kanban_card") for h in r.state["handoffs"].values()) and items:
-                _seed_card("running")
+            if items and not created:
+                created.append(_seed_card("running"))
             return items
         monkeypatch.setattr(work, "inventory", discover_then_card)
     await retire.save(r.runner, r.source, r.state)
@@ -903,7 +902,7 @@ async def test_live_retirement_never_dispatches_a_card_owned_task(runtime, monke
     if card == "done":
         assert "kanban-task-bridge" in queued.await_args.kwargs["busy"]
     else:
-        assert state["handoffs"]["task:4192554e"]["kanban_card"]
+        assert created and not state["handoffs"]["task:4192554e"]["moved"]
 
 
 def test_card_lookup_honors_the_pinned_board(monkeypatch, board, tmp_path):
@@ -922,126 +921,42 @@ def test_card_lookup_honors_the_pinned_board(monkeypatch, board, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_card_marker_keeps_activity_written_during_the_board_read(runtime, monkeypatch, board):
-    """The marker merges into the current row, so a concurrent user_active_at is not erased."""
+async def test_returned_task_with_a_done_card_holds_until_the_ledger_closes_it(runtime, monkeypatch, board):
+    """A task handed off earlier that is back in this inbox is still held by its done card."""
     r = runtime
     _saved_task_handoff(r)
-    r.state["phase"] = "failed"
-    await retire.save(r.runner, r.source, r.state)
-    card_id = _seed_card("running")
-    real = work.kanban_owned_tasks
-
-    def read_while_user_writes(task_ids):
-        current = r.db.get_meta(retire.state_key(r.source))
-        row = json.loads(current)
-        row["user_active_at"] = 123.0
-        r.db.set_meta(retire.state_key(r.source), json.dumps(row))
-        return real(task_ids)
-    monkeypatch.setattr(work, "kanban_owned_tasks", read_while_user_writes)
-
-    await work.settle_handoffs(r.runner, r.source, r.state)
-
-    state = await retire.load(r.runner, r.source)
-    assert state["user_active_at"] == 123.0
-    assert state["handoffs"]["task:4192554e"]["kanban_card"] == card_id
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("later", ["left_inbox_open", "tasks_cli_missing"])
-async def test_done_card_found_by_discovery_holds_on_the_next_pass(runtime, monkeypatch, board, later):
-    """A done card first seen in the inbox, with no saved handoff, still needs closure proof later."""
-    r = runtime
-    r.state.update(phase="pending", handoffs={})
+    r.state["handoffs"]["task:4192554e"].update(receipt_id="r0", moved=True)
     receipt, transfer = _ledger(monkeypatch, inbox=True, status="todo")
-    card_id = _seed_card("done")
+    _seed_card("done")
     await retire.save(r.runner, r.source, r.state)
-    await retire.advance(r.runner, r.source)
-    _ledger(monkeypatch, inbox=False, status="todo", available=later == "left_inbox_open")
-    if later == "tasks_cli_missing":
-        async def unavailable(_runner, _source, *args, **_kwargs):
-            if args[0] == "tasks":
-                raise RuntimeError("tasks is unavailable")
-            return []
-        monkeypatch.setattr(work, "cli", AsyncMock(side_effect=unavailable))
 
     await retire.advance(r.runner, r.source)
 
     state = await retire.load(r.runner, r.source)
     assert state["phase"] == "pending" and "disposition" not in state
-    assert state["handoffs"]["task:4192554e"]["kanban_card"] == card_id
     receipt.assert_not_awaited()
     transfer.assert_not_awaited()
     r.bot.delete_forum_topic.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_stale_activity_save_after_the_marker_keeps_the_card_owner(runtime, monkeypatch, board):
-    """User input that read the row before the marker committed must not erase it when it saves."""
+async def test_replacement_card_owns_the_task_after_the_first_is_archived(runtime, monkeypatch, board):
+    """Ownership follows the live card for the task key, not a card id remembered on the row."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
     r = runtime
     _saved_task_handoff(r)
-    r.state["phase"] = "failed"
+    receipt, transfer = _ledger(monkeypatch, inbox=True, status="todo")
+    first = _seed_card("running")
     await retire.save(r.runner, r.source, r.state)
-    stale = await retire.load(r.runner, r.source)
-    card_id = _seed_card("running")
-    await work.settle_handoffs(r.runner, r.source, r.state)
+    with connect_closing() as conn:
+        kb.archive_task(conn, first)
+        kb.create_task(conn, title="#5357 Ship alert copy", assignee="default", idempotency_key="task:4192554e")
 
-    stale["user_active_at"] = 123.0
-    await retire.save(r.runner, r.source, stale)
+    await retire.advance(r.runner, r.source)
 
     state = await retire.load(r.runner, r.source)
-    assert state["user_active_at"] == 123.0
-    assert state["handoffs"]["task:4192554e"]["kanban_card"] == card_id
-
-
-@pytest.mark.asyncio
-async def test_activity_written_during_the_board_read_survives_a_later_handoff_save(runtime, monkeypatch, board):
-    """The next handoff's whole-row save in the same pass keeps activity the marker preserved."""
-    r = runtime
-    _saved_task_handoff(r)
-    r.state["handoffs"]["cron:job"] = {"item": {"id": "cron:job", "kind": "cron", "title": "Job", "record": {}},
-                                       "destination": {"session_id": "owner"}, "moved": False}
-    r.state["phase"] = "failed"
-    await retire.save(r.runner, r.source, r.state)
-    _seed_card("running")
-    monkeypatch.setattr(work, "receipt", AsyncMock(return_value={"receipt_id": "r1"}))
-    monkeypatch.setattr(work, "transfer", AsyncMock())
-    real = work.kanban_owned_tasks
-
-    def read_while_user_writes(task_ids):
-        row = json.loads(r.db.get_meta(retire.state_key(r.source)))
-        row["user_active_at"] = 123.0
-        r.db.set_meta(retire.state_key(r.source), json.dumps(row))
-        return real(task_ids)
-    monkeypatch.setattr(work, "kanban_owned_tasks", read_while_user_writes)
-
-    await work.settle_handoffs(r.runner, r.source, r.state)
-
-    state = await retire.load(r.runner, r.source)
-    assert state["user_active_at"] == 123.0
-    assert state["handoffs"]["cron:job"]["moved"] and state["handoffs"]["task:4192554e"]["kanban_card"]
-
-
-@pytest.mark.asyncio
-async def test_refused_card_marker_dispatches_nothing(runtime, monkeypatch, board):
-    """Proven card ownership never becomes a send when the saved handoff changed under the read."""
-    r = runtime
-    _saved_task_handoff(r)
-    await retire.save(r.runner, r.source, r.state)
-    _seed_card("running")
-    receipt, transfer = AsyncMock(return_value={"receipt_id": "r1"}), AsyncMock()
-    monkeypatch.setattr(work, "receipt", receipt)
-    monkeypatch.setattr(work, "transfer", transfer)
-    real = work.kanban_owned_tasks
-
-    def read_while_another_pass_starts(task_ids):
-        row = json.loads(r.db.get_meta(retire.state_key(r.source)))
-        row["handoffs"]["task:4192554e"]["receipt_id"] = "other"
-        r.db.set_meta(retire.state_key(r.source), json.dumps(row))
-        return real(task_ids)
-    monkeypatch.setattr(work, "kanban_owned_tasks", read_while_another_pass_starts)
-
-    with pytest.raises(RuntimeError, match="nothing was sent"):
-        await work.settle_handoffs(r.runner, r.source, r.state)
-
+    assert state["phase"] == "done" and state["disposition"]["status"] == "absent_at_finalization"
+    assert not state["handoffs"]["task:4192554e"]["moved"]
     receipt.assert_not_awaited()
     transfer.assert_not_awaited()

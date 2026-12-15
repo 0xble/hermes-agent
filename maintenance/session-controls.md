@@ -126,15 +126,14 @@ override that hold, even when cancelling without an explicit generation.
 Existing tasks retain their original assigner and report recipient. Self-owned
 work reports in the destination topic. A task with a Kanban card keyed
 `task:<task id>` belongs to that card, since the ledger lets agents accept or
-assign only through Kanban. Discovery skips it, and an unsent handoff for it
-settles without a send or move, including a handoff saved just before the card
-appeared. The board resolves like the gateway's other board machine flows, so a
-pinned board is honored. An archived card or an unreadable board leaves the task
-with the topic. Discovery records the card's ownership on the retirement row
-before trusting it, and stale same-generation saves keep that marker and any
-recorded user activity. A done card holds retirement as work still running until
-the ledger itself reads the task closed by the bridge; leaving the inbox or an
-unavailable ledger is not closure. Task creation and assignment use the
+assign only through Kanban. Discovery skips it, and a handoff for it that never
+produced a receipt or acceptance settles without a send or move. Ownership is
+read from the board on every pass and never stored on the retirement row, so an
+archived card returns the task to the topic and a replacement card takes over.
+The board resolves like the gateway's other board machine flows, so a pinned
+board is honored, and an unreadable board owns nothing. A done card holds
+retirement as work still running until the ledger itself reads the task closed.
+Task creation and assignment use the
 ledger APIs, with exact task/context and typed-assignment readbacks before a
 source-origin relay. This avoids both an unreportable `assigned_by != report_to`
 row and relay's self-send refusal. Stable, bounded plain-token relay keys and
