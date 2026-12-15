@@ -15,7 +15,7 @@ An attended route goes in front of the configured route instead of replacing it.
 The configured primary joins the chain only when the ordinary fallback path binds it exactly as configured, so it is written as `{provider, model}`, the same as a hand-written `fallback_providers` entry:
 
 - Both routes must use `custom:<name>` entries in `providers:`. The served model and endpoint must match the attended definition. Bare names can trigger a live config read, and the legacy `custom_providers:` list can lose credential fields during lookup.
-- The primary must declare its transport (`chat_completions`, `anthropic_messages` or `codex_responses`) and supply a resolved key (`api_key` or a set `key_env`). Otherwise the fallback can infer a different transport or pick a different credential.
+- The primary must declare its transport (`chat_completions`, `anthropic_messages` or `codex_responses`) and supply a resolved key (`api_key` or a set `key_env`). The primary checks its pool first, but the fallback prefers the definition’s key. Mixed inline and environment keys, pool rows other than static copies of that key, and `custom:actual` (which rewrites the fallback URL) leave the chain unchanged.
 - No entry is added for a primary whose `model:` block carries its own `base_url`, `api_mode`, `transport`, `openai_runtime` or credential, an alias that brings its own endpoint or key, a name a built-in branch claims (`custom:openrouter`), a definition with a `key_cmd`, `extra_headers` or URL query parameters, or an unset or `auto` provider. The configured chain then stays as it is.
 - Entries are compared by provider, model and explicit endpoint, so a backup at another endpoint is kept.
 

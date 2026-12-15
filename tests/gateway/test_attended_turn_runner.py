@@ -919,6 +919,50 @@ def test_named_primary_requires_reproducible_transport():
     assert _primary(config) is None
 
 
+def test_attended_primary_excludes_actual_by_auxiliary_name():
+    config = _chain_config()
+    config["model"]["provider"] = "custom:actual"
+    config["providers"]["actual"] = {"base_url": "http://127.0.0.1:8080", "api_mode": "chat_completions",
+                                     "api_key": "fake-key"}
+    assert _primary(config) is None
+
+
+def test_attended_primary_excludes_mixed_key_sources(monkeypatch):
+    config = _chain_config()
+    config["providers"]["openai-proxy"]["key_env"] = "FAKE_ATTENDED_KEY"
+    monkeypatch.setenv("FAKE_ATTENDED_KEY", "fake-env-key")
+    assert _primary(config) is None
+
+
+def test_attended_primary_requires_readable_pool():
+    with patch("hermes_cli.auth.read_credential_pool", side_effect=OSError("unavailable")):
+        assert _primary(_chain_config()) is None
+
+
+def test_attended_primary_excludes_divergent_pool(monkeypatch):
+    from agent.credential_pool import CredentialPool, PooledCredential
+    from agent.route_binding import resolve_route_entry_client
+    from hermes_cli import auth, runtime_provider as rp
+
+    config = _chain_config()
+    model = config["model"]
+    row = PooledCredential("openai-proxy", "sample", "test", "api_key", 0, "manual", "fake-manual",
+                           base_url="https://proxy.invalid/v1")
+    pool = CredentialPool(row.provider, [row])
+    monkeypatch.setattr(rp, "load_pool", lambda key: pool if key == row.provider else None)
+    monkeypatch.setattr(auth, "read_credential_pool", lambda *_: {row.provider: [vars(row)]})
+    with rp.frozen_runtime_config(config):
+        primary = rp.resolve_runtime_provider(requested=model["provider"])
+        entry = {"provider": model["provider"], "model": model["default"]}
+        route = resolve_route_entry_client(entry, entry["provider"], entry["model"])
+        try:
+            assert primary["api_key"] == "fake-manual"
+            assert route.client.api_key == "fake-key"
+        finally:
+            route.client.close()
+        assert _primary(config) is None
+
+
 def test_unavailable_attended_endpoint_keeps_same_model_channel_chain():
     config = _chain_config()
     config["fallback_providers"].append({"model": _ATTENDED.model, "provider": _ATTENDED.provider})

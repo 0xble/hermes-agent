@@ -404,7 +404,7 @@ def _configured_primary_entry(config: Mapping[str, Any]) -> tuple[dict[str, Any]
             or any(model_cfg.get(key) for key in (*ROUTE_BINDING_KEYS, "openai_runtime"))):
         return None
     definition = _named_definition(provider, config, resolve_credentials=True)
-    if not definition or not _swap_reproduces(provider, definition):
+    if not definition or not _swap_reproduces(provider, definition, config):
         return None
     return {"model": model, "provider": provider}, _endpoint(definition)
 
@@ -421,7 +421,7 @@ def _binds_named_definition(provider: str) -> bool:
         return False
     name = original.removeprefix("custom:").strip()
     return bool(name) and name not in (
-        *_EXPLICIT_PROVIDER_BRANCHES, *_LOCAL_SERVER_ALIASES, "moa", "main", "azure-foundry") and _normalize_aux_provider(original) == name
+        *_EXPLICIT_PROVIDER_BRANCHES, *_LOCAL_SERVER_ALIASES, "moa", "main", "azure-foundry", "actual") and _normalize_aux_provider(original) == name
 
 
 def _named_definition(
@@ -442,7 +442,41 @@ def _endpoint(definition: Mapping[str, Any]) -> str:
     return str(definition.get("base_url") or "").strip().rstrip("/")
 
 
-def _swap_reproduces(provider: str, resolved: Mapping[str, Any]) -> bool:
+def _same_primary_credential(resolved: Mapping[str, Any], config: Mapping[str, Any]) -> bool:
+    """Primary tries its pool first, while the fallback prefers the definition's key.
+
+    Inspect stored rows without selecting, seeding or rotating a credential at each boundary.
+    Only a static row carrying the same key can stand in for the definition's credential.
+    """
+    from agent.credential_pool import custom_provider_pool_key_candidates
+    from hermes_cli.auth import read_credential_pool
+    from hermes_cli.runtime_provider import has_usable_secret
+
+    key = str(resolved.get("api_key") or "").strip()
+    owner = resolved.get("provider_key")
+    raw = config["providers"].get(owner)
+    if not isinstance(raw, dict) or not has_usable_secret(key):
+        return False
+    if raw.get("api_key") and (raw.get("key_env") or raw.get("api_key_env")):
+        return False
+    candidates = custom_provider_pool_key_candidates(_endpoint(resolved), owner, config=dict(config))
+    if not candidates:
+        return False
+    try:
+        pools = read_credential_pool(None)
+    except OSError:
+        return False  # auth already logged the failed read; keep the configured chain
+    for name in candidates:
+        rows = pools.get(name, [])
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or row.get("auth_type") != "api_key" or row.get("access_token") != key
+            or row.get("agent_key") or row.get("refresh_token") for row in rows
+        ):
+            return False
+    return True
+
+
+def _swap_reproduces(provider: str, resolved: Mapping[str, Any], config: Mapping[str, Any]) -> bool:
     """Whether the fallback swap binds this named definition exactly as the primary runtime does.
 
     It must carry its own resolved key (inline, or ``key_env`` set in this profile's scope): the
@@ -461,7 +495,7 @@ def _swap_reproduces(provider: str, resolved: Mapping[str, Any]) -> bool:
         return False
     if resolved.get("api_mode") not in {"chat_completions", "codex_responses", "anthropic_messages"}:
         return False
-    return bool(str(resolved.get("api_key") or "").strip())
+    return _same_primary_credential(resolved, config)
 
 
 def attended_fallback_chain(
