@@ -100,8 +100,11 @@ def _compact_result(conn, admission_id):
     if saved is None:
         return
     value = _transcript_stripped(load_result(saved[0]))
-    value.pop('stored_at', None)  # a tombstone ages by its own retired_at
-    conn.execute('UPDATE state_meta SET value=? WHERE key=?', (_json(encode_result(value)), RESULT_PREFIX + admission_id))
+    # A row without the stamp predates the capped writer. It keeps the legacy encoding, so a
+    # release rolled back by pointer still reads it after its session retires.
+    legacy = value.pop('stored_at', None) is None  # a tombstone ages by its own retired_at
+    conn.execute('UPDATE state_meta SET value=? WHERE key=?',
+                 (_json(encode_result(value, references=False if legacy else None)), RESULT_PREFIX + admission_id))
 
 
 def strip_expired_results(conn, limit=50):
@@ -127,16 +130,38 @@ def strip_expired_results(conn, limit=50):
     return stripped, len(due) < limit
 
 
+# Brian set the transcript strip's hours on 2026-12-08: midnight to 01:15 Pacific, so it never
+# competes with daytime recall. This holds whatever ``maintenance.deletion_window`` a profile sets.
+RESULT_STRIP_WINDOW = '00:00-01:15'
+RESULT_STRIP_ZONE = 'America/Los_Angeles'
+
+
+def result_strip_window_open(at=None):
+    """Whether *at* (default now) falls in :data:`RESULT_STRIP_WINDOW` Pacific time."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from hermes_cli.maintenance_window import window_contains
+    zone = ZoneInfo(RESULT_STRIP_ZONE)
+    at = datetime.now(zone) if at is None else at.astimezone(zone)
+    return window_contains(RESULT_STRIP_WINDOW, at)
+
+
 def strip_expired_results_paced(db, *, window_open):
     """Run :func:`strip_expired_results` to completion through the prune budget.
 
     Only a pass inside ``maintenance.deletion_window`` calls this. Each batch is its own short
     transaction sized by ``PrunePacer`` (held time sets the next size and a fairness pause), run
     through ``run_prune_write`` so a foreground writer wins, and the loop ends as soon as
-    *window_open()* is False, leaving the remaining age entries for the next night.
+    *window_open()* or :func:`result_strip_window_open` is False, at admission and again as each
+    batch holds the writer, leaving the remaining age entries for the next night.
     """
     from hermes_state_prune_budget import run_prune_write
     from hermes_state_prune_pacing import PrunePacer
+    general = window_open
+
+    def window_open():
+        return result_strip_window_open() and general()
+
     pacer, total = PrunePacer(max_size=50), 0
     while window_open():
         limit = [pacer.size]

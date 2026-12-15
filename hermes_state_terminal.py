@@ -110,7 +110,7 @@ def _drop_oversized_groups(messages, capped, reply, value):
         for i in omit:
             m = messages[i]
             if i == reply:
-                capped[i] = _closing_row(m, value['final_response'])
+                capped[i] = _closing_row(m, _reply_texts(value))
             elif is_compaction_summary_message(m):
                 capped[i] = {'role': 'assistant', '_compressed_summary': True, 'content': _bounded_text(m)}
             else:
@@ -170,7 +170,7 @@ def cap_result(result, *, content_cap=MESSAGE_CONTENT_CAP, roles=None, reasoning
                 message = {k: v for k, v in message.items() if k != 'api_content'}
                 changed = True
             if in_scope and isinstance(message, dict):
-                bounded = _replay_row(message, value.get('final_response') if index == reply else None, content_cap)
+                bounded = _replay_row(message, _reply_texts(value) if index == reply else (), content_cap)
                 changed |= bounded is not message
                 message = bounded
             capped.append(message)
@@ -188,14 +188,29 @@ def _over(value, cap):
     return isinstance(value, str) and len(value[:cap + 1].encode('utf-8', errors='replace')) > cap
 
 
+def _reply_texts(value):
+    """The closing reply as stored: ``final_response`` and, when gateway media repair appended
+    MEDIA tags to it, the model's own text that prefixes it (``_model_final_response``)."""
+    reply = value.get('final_response')
+    if not (isinstance(reply, str) and reply):
+        return ()
+    model = value.get('_model_final_response')
+    if isinstance(model, str) and model and model != reply and reply.startswith(model):
+        return (reply, model)
+    return (reply,)
+
+
 def _reply_index(value):
-    """Index of the closing assistant message whose content is exactly ``final_response``."""
-    reply, messages = value.get('final_response'), value.get('messages')
-    if not (isinstance(reply, str) and reply and isinstance(messages, list)):
+    """Index of the closing assistant message whose content or promoted ``api_content`` is the
+    reply (``final_response`` or the model text it decorates)."""
+    texts, messages = _reply_texts(value), value.get('messages')
+    if not (texts and isinstance(messages, list)):
         return None
     last = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], dict)
                  and messages[i].get('role') == 'assistant'), None)
-    return last if last is not None and reply in (messages[last].get('content'), messages[last].get('api_content')) else None
+    if last is None:
+        return None
+    return last if messages[last].get('content') in texts or messages[last].get('api_content') in texts else None
 
 
 def _size(value):
@@ -214,16 +229,25 @@ def _reference_live_media(result, user_message):
     if index < 0 or _size(messages[index]) <= MESSAGE_CONTENT_CAP:
         return result
     handoff, live = split_user_originated_turn(messages[index])
-    if not live or live.get('content') != user_message:
+    # Execution decorates the admitted parts (restore_api_images adds attachment hints and, for an
+    # image-only request, a question), so the row is matched on the admitted images themselves.
+    images = _image_parts(user_message)
+    if not (live and images and _image_parts(live.get('content')) == images):
         return result
     anchor = {'role': 'user', 'content': '[admitted input]', '_admitted_input': True}
     replacement = [handoff, anchor] if handoff else [anchor]
     return dict(result, result=dict(value, messages=messages[:index] + replacement + messages[index + 1:]))
 
 
-def _replay_row(message, reply, cap):
-    """Budget the serialized replay row excluding fields encoded by reference."""
-    refs = {k: v for k, v in message.items() if k in ('content', 'api_content') and reply and v == reply}
+def _image_parts(content):
+    if not isinstance(content, list):
+        return []
+    return [part for part in content if isinstance(part, dict) and part.get('type') == 'image_url']
+
+
+def _replay_row(message, texts, cap):
+    """Budget the serialized replay row excluding the closing reply text, which is never cut."""
+    refs = {k: v for k, v in message.items() if k in ('content', 'api_content') and texts and v in texts}
     measured = {**message, **dict.fromkeys(refs)}
     if _size(measured) <= cap:
         return message
@@ -372,10 +396,11 @@ def _bounded_text(message, keep=TOOL_CONTENT_FLOOR):
     return _cut_content(message, keep) if isinstance(content, str) else None
 
 
-def _closing_row(message, reply):
-    if message.get('api_content') == reply and message.get('content') != reply:
-        return {'role': 'assistant', 'content': '', 'api_content': reply}
-    return {'role': 'assistant', 'content': reply}
+def _closing_row(message, texts):
+    content, api = message.get('content'), message.get('api_content')
+    if api in texts and content not in texts:
+        return {'role': 'assistant', 'content': '', 'api_content': api}
+    return {'role': 'assistant', 'content': content if content in texts else texts[0]}
 
 
 def _retry_outcome(compact, inner, summary_rows, reply_row, total, text_cap=TOOL_CONTENT_FLOOR):
@@ -412,7 +437,7 @@ def _retry_outcome(compact, inner, summary_rows, reply_row, total, text_cap=TOOL
     minimal['_messages_dropped'] = max(0, total - len(summary) - (reply_row is not None))
     # The closing reply keeps only role and content: encode_result stores that content by
     # reference, while reasoning and provider replay sidecars would defeat the row budget.
-    reply = [_closing_row(reply_row, inner['final_response'])] if reply_row is not None else []
+    reply = [_closing_row(reply_row, _reply_texts(inner))] if reply_row is not None else []
     minimal['messages'] = summary + reply
     # Keep sibling top-level fields (session_usage...) that settlement recovery republishes.
     return {**{k: v for k, v in compact.items() if k != 'result'}, 'result': minimal}
@@ -489,15 +514,28 @@ def _lf(text):
     return text.replace('\r\n', '\n').replace('\r', '\n')
 
 
-def encode_result(result):
+# Release step 2 of the stored-result references. The base reader decodes only ``reply_ref``; a
+# release rolled back by pointer cannot read ``api_ref``, ``cron_ref``, ``document_ref`` or
+# ``model_len``. This release ships their decoder and keeps writing the base-readable form.
+# Flip it once every retained release carries ``model_len`` in ``load_result``.
+REFERENCE_WRITES = False
+
+
+def encode_result(result, *, references=None):
     """The stored row keeps the reply once. When the turn's closing assistant message carries
     exactly ``final_response``, its ``content`` is stored as null and the envelope gets
-    ``reply_ref: <that message's index>``. When a cron settlement's ``cron_result[2]`` equals
-    ``final_response``, it is stored as null and the envelope gets ``cron_ref: true``. The row
-    also references promoted ``api_content`` and the raw or LF-normalized cron archive body.
-    Retirement drops ``messages``
-    and keeps ``final_response``, so a deleted session's exact retry still has its reply. A result
-    that already has ``_stored`` is stored whole with that value escaped as ``{v: 1, raw: ...}``."""
+    ``reply_ref: <that message's index>``, which every release decodes.
+
+    With *references* (default ``REFERENCE_WRITES``) the row also references a promoted
+    ``api_content`` (``api_ref``), a cron settlement's ``cron_result[2]`` equal to
+    ``final_response`` (``cron_ref: true``), the raw or LF-normalized archive body inside
+    ``cron_result[1]`` (``document_ref``), and the model text that MEDIA tags decorate
+    (``model_len``: ``_model_final_response`` and the closing row's reply fields are the first
+    ``model_len`` characters of ``final_response``).
+
+    Retirement drops ``messages`` and keeps ``final_response``, so a deleted session's exact retry
+    still has its reply. A result that already has ``_stored`` is stored whole with that value
+    escaped as ``{v: 1, raw: ...}``."""
     if not isinstance(result, dict):
         return result
     if _STORED in result:
@@ -505,22 +543,30 @@ def encode_result(result):
     value = result.get('result')
     if not isinstance(value, dict):
         return result
-    reply = value.get('final_response')
-    if not (isinstance(reply, str) and reply):
+    texts = _reply_texts(value)
+    if not texts:
         return result
+    refs = REFERENCE_WRITES if references is None else references
+    reply = texts[0]
+    model = texts[1] if refs and len(texts) > 1 else None
     changes, envelope = {}, {}
     if isinstance(value.get('messages'), list):
-        messages = list(value['messages'])
         last = _reply_index(value)
         if last is not None:
-            message = dict(messages[last])
-            for field, key in (('content', 'reply_ref'), ('api_content', 'api_ref')):
-                if message.get(field) == reply:
+            message = dict(value['messages'][last])
+            target = reply if model is None else model
+            fields = (('content', 'reply_ref'), ('api_content', 'api_ref')) if refs else (('content', 'reply_ref'),)
+            for field, key in fields:
+                if message.get(field) == target:
                     message[field], envelope[key] = None, last
-            messages[last] = message
-            changes['messages'] = messages
+            if envelope:
+                messages = list(value['messages'])
+                messages[last] = message
+                changes['messages'] = messages
+    if model is not None:
+        changes['_model_final_response'], envelope['model_len'] = None, len(model)
     cron = value.get('cron_result')
-    if isinstance(cron, list) and len(cron) == 4 and cron[2] == reply:
+    if refs and isinstance(cron, list) and len(cron) == 4 and cron[2] == reply:
         changes['cron_result'], envelope['cron_ref'] = [cron[0], cron[1], None, cron[3]], True
         # Script archives contain raw stdout. Model archives normalize line endings.
         if isinstance(cron[1], str):
@@ -533,6 +579,9 @@ def encode_result(result):
     if not envelope:
         return result
     return {**result, 'result': {**value, **changes}, _STORED: {'v': 1, **envelope}}
+
+
+_ENVELOPE_KEYS = frozenset({'reply_ref', 'api_ref', 'cron_ref', 'document_ref', 'model_len'})
 
 
 def load_result(text):
@@ -549,9 +598,16 @@ def load_result(text):
         return result
     value = result.get('result')
     keys = envelope.keys() - {'v'}
-    if not (keys and keys <= {'reply_ref', 'api_ref', 'cron_ref', 'document_ref'} and type(envelope.get('v')) is int and envelope['v'] == 1
+    if not (keys and keys <= _ENVELOPE_KEYS and type(envelope.get('v')) is int and envelope['v'] == 1
             and isinstance(value, dict) and isinstance(reply := value.get('final_response'), str)):
         return result
+    target = reply
+    if 'model_len' in keys:
+        size = envelope['model_len']
+        if not (type(size) is int and 0 < size < len(reply) and '_model_final_response' in value
+                and value['_model_final_response'] is None):
+            return result
+        target = reply[:size]
     messages, cron = value.get('messages'), value.get('cron_result')
     fields = {'reply_ref': 'content', 'api_ref': 'api_content'}
     for key in keys & fields.keys():
@@ -570,9 +626,11 @@ def load_result(text):
             return result
         cron[1] = cron[1][0] + (reply if mode == 'raw' else _lf(reply)) + cron[1][1]
     for key in keys & fields.keys():
-        messages[envelope[key]][fields[key]] = reply
+        messages[envelope[key]][fields[key]] = target
     if 'cron_ref' in keys:
         cron[2] = reply
+    if 'model_len' in keys:
+        value['_model_final_response'] = target
     del result[_STORED]
     return result
 

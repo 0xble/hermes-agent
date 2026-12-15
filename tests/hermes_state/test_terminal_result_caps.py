@@ -209,7 +209,9 @@ def test_strip_is_batched_and_resumes_with_the_next_due_entry(tmp_path):
 
 @pytest.mark.parametrize('window_open', [False, True])
 def test_the_prune_pass_strips_live_results_only_inside_the_deletion_window(tmp_path, monkeypatch, window_open):
+    import hermes_state_mutation_retirement
     monkeypatch.setattr(hermes_cli.maintenance_window, 'deletion_window_open', lambda: window_open)
+    monkeypatch.setattr(hermes_state_mutation_retirement, 'result_strip_window_open', lambda at=None: True)
     with SessionDB(tmp_path / 'state.db') as db:
         epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
         aid = _settle(db, epoch, 's-old', 'a-old', _tool_messages(1, 100))
@@ -262,7 +264,9 @@ def test_a_late_settling_turn_does_not_block_expiry(tmp_path):
 
 
 def test_window_closing_at_writer_acquisition_leaves_work_for_tomorrow(tmp_path, monkeypatch):
+    import hermes_state_mutation_retirement
     from hermes_state_mutation_retirement import strip_expired_results_paced
+    monkeypatch.setattr(hermes_state_mutation_retirement, 'result_strip_window_open', lambda at=None: True)
     with SessionDB(tmp_path / 'state.db') as db:
         epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
         aid = _settle(db, epoch, 's1', 'a1', _tool_messages(1, 50))
@@ -273,7 +277,54 @@ def test_window_closing_at_writer_acquisition_leaves_work_for_tomorrow(tmp_path,
         assert _strip(db) == (1, True)
 
 
-def test_a_long_cron_answer_keeps_every_recovery_field_when_the_transcript_is_shed():
+@pytest.mark.parametrize('clock, expected', [
+    ('2026-12-15T23:59:59-08:00', False), ('2026-12-16T00:00:00-08:00', True),
+    ('2026-12-16T01:14:59-08:00', True), ('2026-12-16T01:15:00-08:00', False),
+    ('2026-07-01T00:30:00-07:00', True), ('2026-07-01T07:30:00+00:00', True),
+    ('2026-12-16T03:00:00-08:00', False), ('2026-12-16T00:30:00-05:00', False),
+])
+def test_the_result_strip_window_is_midnight_to_0115_pacific(clock, expected):
+    from datetime import datetime
+    from hermes_state_mutation_retirement import result_strip_window_open
+    assert result_strip_window_open(datetime.fromisoformat(clock)) is expected
+
+
+@pytest.mark.parametrize('pacific_open', [False, True])
+def test_the_strip_needs_the_pacific_window_even_when_the_deletion_window_is_open(tmp_path, monkeypatch, pacific_open):
+    # The default deletion window is 02:00-05:00 and an empty one allows every hour.
+    import hermes_state_mutation_retirement
+    from hermes_state_mutation_retirement import strip_expired_results_paced
+    monkeypatch.setattr(hermes_state_mutation_retirement, 'result_strip_window_open',
+                        lambda at=None: pacific_open)
+    with SessionDB(tmp_path / 'state.db') as db:
+        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+        aid = _settle(db, epoch, 's1', 'a1', _tool_messages(1, 50))
+        _age(db, aid, RETRY_HORIZON_S + 60)
+        assert strip_expired_results_paced(db, window_open=lambda: True) == int(pacific_open)
+        assert (_raw(db, aid)['result']['messages'] == []) is pacific_open
+
+
+def test_the_pacific_window_closing_at_writer_acquisition_stops_the_strip(tmp_path, monkeypatch):
+    import hermes_state_mutation_retirement
+    from hermes_state_mutation_retirement import strip_expired_results_paced
+    checks = iter((True, False))
+    monkeypatch.setattr(hermes_state_mutation_retirement, 'result_strip_window_open', lambda at=None: next(checks))
+    with SessionDB(tmp_path / 'state.db') as db:
+        epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
+        aid = _settle(db, epoch, 's1', 'a1', _tool_messages(1, 50))
+        _age(db, aid, RETRY_HORIZON_S + 60)
+        assert strip_expired_results_paced(db, window_open=lambda: True) == 0
+        assert _raw(db, aid)['result']['messages']
+
+
+@pytest.fixture
+def references(monkeypatch):
+    """Release step 2: the reference envelopes beyond ``reply_ref`` are written."""
+    import hermes_state_terminal
+    monkeypatch.setattr(hermes_state_terminal, 'REFERENCE_WRITES', True)
+
+
+def test_a_long_cron_answer_keeps_every_recovery_field_when_the_transcript_is_shed(references):
     # A cron settlement stores the answer twice (final_response and cron_result[2]); an answer
     # past half the row cap forces the last-resort outcome, which must keep what recovery reads.
     answer = 'a' * (RESULT_ROW_CAP // 2 + 1024)
@@ -647,7 +698,7 @@ def test_an_oversized_turn_user_row_is_not_stored_uncut():
     assert history[-1] == {'role': 'assistant', 'content': REPLY}
 
 @pytest.mark.parametrize('script', [False, True])
-def test_cron_document_reuses_the_exact_answer(script):
+def test_cron_document_reuses_the_exact_answer(script, references):
     answer = 'answer\r\nmore\r' * 12000
     logged = answer.replace('\r\n', '\n').replace('\r', '\n')
     doc = ('header\n---\n\n' + answer + '\n' if script else
@@ -694,3 +745,118 @@ def test_compressed_live_image_and_promoted_reply_replay(handoff, pressure):
     assert closing['content'] == ''
     substitute_api_content(closing)
     assert closing['content'] == answer
+
+def _base_load_result(text):
+    """The reader every retained release carries: it decodes only ``reply_ref``."""
+    result = json.loads(text)
+    envelope = result.get('_stored') if isinstance(result, dict) else None
+    if not isinstance(envelope, dict):
+        return result
+    value, ref = result.get('result'), envelope.get('reply_ref')
+    if envelope.keys() != {'v', 'reply_ref'}:
+        return result
+    messages = value['messages']
+    messages[ref] = {k: value['final_response'] if k == 'content' else v for k, v in messages[ref].items()}
+    del result['_stored']
+    return result
+
+
+def _media_tagged(model):
+    reply = model + '\nMEDIA:/tmp/chart.png'
+    return reply, {'result': {'final_response': reply, 'delivery_text': reply, '_model_final_response': model,
+                              'messages': [{'role': 'user', 'content': 'q'}, {'role': 'assistant', 'content': model}],
+                              '_messages_are_turn_suffix': True}, 'usage': {}}
+
+
+@pytest.mark.parametrize('shape', ['cron', 'promoted', 'media'])
+def test_the_default_writer_stays_readable_by_a_release_rolled_back_by_pointer(shape):
+    answer = 'answer\r\n' * 4000
+    if shape == 'cron':
+        row = _result([{'role': 'assistant', 'content': answer}], final_response=answer,
+                      cron_result=[True, 'doc\n' + answer, answer, None])
+    elif shape == 'promoted':
+        row = _result([{'role': 'user', 'content': 'q'}, {'role': 'assistant', 'content': '', 'api_content': answer}],
+                      final_response=answer, _messages_are_turn_suffix=True)
+    else:
+        _, row = _media_tagged(answer)
+    expected = load_result(json.dumps(stored_result(row, user_message='q', stored_at=1)))
+    stored = stored_result(row, user_message='q', stored_at=1)
+    assert set(stored.get('_stored', {'v': 1})) <= {'v', 'reply_ref'}
+    assert _base_load_result(json.dumps(stored)) == expected
+    if shape == 'cron':
+        assert expected['result']['cron_result'] == row['result']['cron_result']
+
+
+@pytest.mark.parametrize('step2', [False, True])
+def test_a_media_tagged_reply_keeps_the_model_text_and_closing_row_whole(step2, monkeypatch):
+    import hermes_state_terminal
+    monkeypatch.setattr(hermes_state_terminal, 'REFERENCE_WRITES', step2)
+    from hermes_cli.goal_turn_outcome import model_final_response
+    model = 'm' * 140_000
+    reply, row = _media_tagged(model)
+    value = stored_result(row, user_message='q', stored_at=1)
+    decoded = load_result(json.dumps(value))['result']
+    assert decoded['final_response'] == reply
+    assert model_final_response(decoded) == model
+    assert decoded['messages'][-1] == {'role': 'assistant', 'content': model}
+    assert 'delivery_text' not in decoded
+    if step2:
+        assert json.dumps(value).count('m' * 1000) == 140
+        assert _row_size(value) <= RESULT_ROW_CAP
+
+
+def test_a_media_tagged_reply_survives_the_last_resort(references):
+    model = 'm' * 120_000
+    reply, row = _media_tagged(model)
+    row['result']['messages'] = _tool_messages(20, 100_000)[:-1] + [
+        {'role': 'assistant', 'content': model, 'reasoning': 'r' * 50_000}]
+    value = stored_result(row, user_message='q', stored_at=1)
+    assert _row_size(value) <= RESULT_ROW_CAP
+    decoded = load_result(json.dumps(value))['result']
+    assert decoded['final_response'] == reply
+    assert decoded['messages'][-1] == {'role': 'assistant', 'content': model}
+
+
+def test_retiring_a_legacy_unstamped_cron_row_keeps_the_legacy_encoding(tmp_path, references):
+    from hermes_state_mutation_retirement import _compact_result
+    answer = 'answer ' * 2000
+    legacy = {'result': {'final_response': answer, 'cron_result': [True, 'doc\n' + answer, answer, None],
+                         'messages': [{'role': 'assistant', 'content': 'tool chatter'}]}, 'usage': {}}
+    with SessionDB(tmp_path / 'state.db') as db:
+        db._execute_write(lambda conn: conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)',
+                                                    (RESULT_PREFIX + 'old', json.dumps(legacy))))
+        db._execute_write(lambda conn: _compact_result(conn, 'old'))
+        raw = _raw(db, 'old')
+    assert '_stored' not in raw
+    assert raw['result']['messages'] == []
+    assert raw['result']['cron_result'] == legacy['result']['cron_result']
+    assert _base_load_result(json.dumps(raw)) == raw
+
+
+@pytest.mark.parametrize('handoff', [False, True])
+@pytest.mark.parametrize('image_only', [False, True])
+def test_the_admitted_image_anchor_matches_the_decorated_execution_input(handoff, image_only, monkeypatch, tmp_path):
+    # prepare_api_execution runs restore_api_images: hints are appended to the text part, and an
+    # image-only request gains a question. The stored payload text is the undecorated original.
+    import gateway.session_api_media as media
+    from agent.context_compressor import _SUMMARY_END_MARKER
+    from gateway.platforms.api_server import APIServerAdapter
+    monkeypatch.setattr(media, 'get_image_cache_dir', lambda: tmp_path, raising=False)
+    image = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + 'iVBORw0K' * 10_000}}
+    admitted = [image] if image_only else [{'type': 'text', 'text': 'what is this'}, image]
+    monkeypatch.setattr('gateway.session_ingress_media.restore_native_media',
+                        lambda refs: ['/media/abc/img.png'])
+    decorated = media.restore_api_images(admitted, [{'path': 'x', 'sha256': 'abc', 'size': 1}])
+    assert decorated != admitted
+    prefix = [{'type': 'text', 'text': 'HANDOFF\n\n' + _SUMMARY_END_MARKER + '\n\n'}] if handoff else []
+    messages = [{'role': 'system', 'content': 's' * 30000} for _ in range(8)]
+    messages += [{'role': 'user', 'content': prefix + decorated, '_compressed_summary': handoff},
+                 {'role': 'assistant', 'content': REPLY}]
+    row = stored_result(_result(messages, _compressed=True), user_message=admitted, stored_at=1)
+    assert _row_size(row) <= RESULT_ROW_CAP
+    assert 'data:image' not in json.dumps(row)
+    result = load_result(json.dumps(row))['result']
+    history = APIServerAdapter._build_response_conversation_history([], admitted, result, REPLY)
+    assert any(m['role'] == 'user' and m['content'] == admitted for m in history)
+    if handoff:
+        assert any('HANDOFF' in str(m['content']) for m in history)
