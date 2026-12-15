@@ -669,8 +669,14 @@ def _reuse_turn(agent, config):
 
 
 def test_turn_start_reuse_keeps_the_attended_chain_and_its_unavailable_memo():
-    """The cached agent's next turn installs the same chain the boundary did, so the memo survives."""
+    """Reuse must preserve the prefix even after the primary has seeded its real pool."""
+    from hermes_cli import auth, runtime_provider as rp
+
     config = _chain_config()
+    with patch("hermes_cli.config.load_config", return_value=config), rp.frozen_runtime_config(config):
+        assert rp.resolve_runtime_provider(requested=config["model"]["provider"])["api_key"] == "fake-key"
+    seed, = auth.read_credential_pool(None)["custom:openai-proxy"]
+    assert seed["source"] == "config:openai-proxy" and "access_token" not in seed
     turn, _ = _chain_turn(_ATTENDED, config, ("claude-opus-5-5", {
         "provider": "custom:claude-proxy", "api_mode": "anthropic_messages"}))
     agent = _chain_agent(_gateway_attended_decision_key=_ATTENDED.decision_key)
@@ -932,6 +938,20 @@ def test_attended_primary_excludes_mixed_key_sources(monkeypatch):
     config["providers"]["openai-proxy"]["key_env"] = "FAKE_ATTENDED_KEY"
     monkeypatch.setenv("FAKE_ATTENDED_KEY", "fake-env-key")
     assert _primary(config) is None
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_unseeded_primary_excludes_conflicting_compatibility_source(monkeypatch, legacy):
+    config = _chain_config()
+    definition = config["providers"]["openai-proxy"]
+    if legacy:
+        config["custom_providers"] = [dict(definition, name="openai-proxy", api_key="fake-other")]
+    else:
+        definition["apiKey"] = definition.pop("api_key")
+        definition["key_env"] = "FAKE_ATTENDED_KEY"
+        monkeypatch.setenv("FAKE_ATTENDED_KEY", "fake-other")
+    with patch("hermes_cli.auth.read_credential_pool", return_value={}):
+        assert _primary(config) is None
 
 
 def test_attended_primary_requires_readable_pool():

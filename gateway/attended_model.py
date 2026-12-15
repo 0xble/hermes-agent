@@ -445,10 +445,13 @@ def _endpoint(definition: Mapping[str, Any]) -> str:
 def _same_primary_credential(resolved: Mapping[str, Any], config: Mapping[str, Any]) -> bool:
     """Primary tries its pool first, while the fallback prefers the definition's key.
 
-    Inspect stored rows without selecting, seeding or rotating a credential at each boundary.
-    Only a static row carrying the same key can stand in for the definition's credential.
+    Inspect stored rows without selecting, seeding or rotating a credential at each boundary, and
+    check what an empty pool would seed from this snapshot. Only the same key may stand in for the
+    definition's credential: a static row carrying it, or the sanitized config seed whose fingerprint
+    matches it.
     """
-    from agent.credential_pool import custom_provider_pool_key_candidates
+    from agent.credential_persistence import fingerprint_secret_value
+    from agent.credential_pool import CUSTOM_POOL_PREFIX, _iter_custom_providers, custom_provider_pool_key_candidates
     from hermes_cli.auth import read_credential_pool
     from hermes_cli.runtime_provider import has_usable_secret
 
@@ -457,21 +460,36 @@ def _same_primary_credential(resolved: Mapping[str, Any], config: Mapping[str, A
     raw = config["providers"].get(owner)
     if not isinstance(raw, dict) or not has_usable_secret(key):
         return False
-    if raw.get("api_key") and (raw.get("key_env") or raw.get("api_key_env")):
+    if any(raw.get(k) for k in ("api_key", "apiKey")) and (raw.get("key_env") or raw.get("api_key_env")):
         return False
     candidates = custom_provider_pool_key_candidates(_endpoint(resolved), owner, config=dict(config))
     if not candidates:
         return False
+    # The compatibility view an empty ``custom:<name>`` pool seeds from: exactly one entry may own the
+    # name, and its inline key (if any) must be this key.
+    seeds: dict[str, list[Mapping[str, Any]]] = {}
+    for name, entry in _iter_custom_providers(dict(config)):
+        seeds.setdefault(f"{CUSTOM_POOL_PREFIX}{name}", []).append(entry)
+    for name in candidates:
+        owners = seeds.get(name, [])
+        if len(owners) > 1 or any(str(entry.get("api_key") or "").strip() not in ("", key) for entry in owners):
+            return False
     try:
         pools = read_credential_pool(None)
     except OSError:
         return False  # auth already logged the failed read; keep the configured chain
+    fingerprint = fingerprint_secret_value(key)
+
+    def same_key(row: Any) -> bool:
+        if not isinstance(row, dict) or row.get("auth_type") != "api_key" or row.get("agent_key") or row.get("refresh_token"):
+            return False
+        if "access_token" in row:
+            return row["access_token"] == key
+        return str(row.get("source") or "").startswith("config:") and row.get("secret_fingerprint") == fingerprint
+
     for name in candidates:
         rows = pools.get(name, [])
-        if not isinstance(rows, list) or any(
-            not isinstance(row, dict) or row.get("auth_type") != "api_key" or row.get("access_token") != key
-            or row.get("agent_key") or row.get("refresh_token") for row in rows
-        ):
+        if not isinstance(rows, list) or not all(same_key(row) for row in rows):
             return False
     return True
 
