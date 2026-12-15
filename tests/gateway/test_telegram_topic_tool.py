@@ -150,7 +150,8 @@ async def test_retire_tool_fences_preparation_even_when_the_model_omits_generati
     import tools.telegram_topic_tool as topic_tool
 
     source = _source(thread_id="297206")
-    turn = SimpleNamespace(event=SimpleNamespace(metadata={"retirement_generation": "old-generation"}))
+    from gateway.session_state import TurnState
+    turn = TurnState(event=SimpleNamespace(metadata={"retirement_generation": "old-generation"}))
     runner = SimpleNamespace(_session_state=lambda _: SimpleNamespace(turn=turn),
                              _session_key_for_source=lambda _: "caller-key")
     request = AsyncMock(return_value={"status": "queued"})

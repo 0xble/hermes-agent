@@ -54,7 +54,7 @@ TELEGRAM_TOPIC_SCHEMA = {
             "owners": {"type": "object", "additionalProperties": {"type": "string"},
                        "description": "retire only: discovered open obligation IDs (tasks, crons, and other work) mapped to verified live topic titles. Do not include goals or loops."},
             "reason": {"type": "string", "description": "retire only: short reason for choosing merge or delete, shown in the closing note."},
-            "generation": {"type": "string", "description": "retire only: echo the generation supplied by a native retirement preparation wake, if any."},
+            "generation": {"type": "string", "description": "retire or cancel_retire: echo the generation supplied by a native retirement preparation wake, if any."},
             "now": {"type": "boolean", "description": "retire only: interrupt the active turn only when the user explicitly requested it, preserving obligations."},
             "name": {"type": "string",
                      "description": "Topic name, also stored as the session title. Required for create."},
@@ -146,8 +146,9 @@ async def telegram_topic_tool(args: dict, **_kwargs: Any) -> str:
             return tool_error("Retire operates on the current topic only.")
         expected_generation = str(args.get("generation") or "")
         session_state = getattr(runner, "_session_state", None)
-        if action == "retire" and callable(session_state):
-            turn_event = cast(Any, session_state(runner._session_key_for_source(source))).turn.event
+        if callable(session_state):
+            # A drained follow-up runs under the chain opener's slot: fence by the running event.
+            turn_event = cast(Any, session_state(runner._session_key_for_source(source))).turn.running_event()
             if turn_event is not None:
                 attached = (turn_event.metadata or {}).get("retirement_generation")
                 if attached:

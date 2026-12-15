@@ -95,7 +95,7 @@ async def _retry_preparation_refusal(runner, source, state, exc, delay):
     """Only the current waiting generation can spend a preparation retry."""
     def transition(current):
         if (not current or current["generation"] != state["generation"] or current["phase"] != "waiting"
-                or current["session_id"] != state["session_id"]
+                or _missing_merge_receipt(current) or current["session_id"] != state["session_id"]
                 or current.get("preparation_retry_at", 0) > time.time()):
             return None
         attempts = int(current.get("transient_retries") or 0)
@@ -198,16 +198,25 @@ async def _update_state(runner, source, update, *, effect=None):
     return await db._execute_write(write)
 
 
+def _accepts_preparation(state, generation):
+    return (state and state["generation"] == generation and state["phase"] in {"pending", "waiting"}
+            and not _missing_merge_receipt(state))
+
+
 async def save(runner, source, state, *, force=False, expected_generation="", retry_of=""):
     def transition(current):
-        if expected_generation and (not current or current["generation"] != expected_generation
-                                    or current["phase"] not in {"pending", "waiting"}):
+        if expected_generation and not _accepts_preparation(current, expected_generation):
             raise TopicRequestError("Retirement preparation was superseded. No topic was changed.")
         if not force and current and current["generation"] != state["generation"]:
             raise RetirementSuperseded
         if retry_of and (not current or current["generation"] != retry_of or current["phase"] != "failed"
                          or current.get("user_active_at") or not _retryable(current)):
             raise RetirementSuperseded
+        # Activity may have read the failed row just before the absence probe committed.
+        if current and current["generation"] == state["generation"] and _missing_merge_receipt(current):
+            if state.get("user_active_at"):
+                current["user_active_at"] = state["user_active_at"]
+            return current
         return state
 
     await _update_state(runner, source, transition)
@@ -266,7 +275,7 @@ async def request(runner, source, *, target=None, now=False, cancel=False, owner
         if existing and existing["phase"] != "done":
             existing["phase"] = "cancelled"
             existing["generation"] = uuid.uuid4().hex
-            await save(runner, source, existing, force=True)
+            await save(runner, source, existing, force=True, expected_generation=generation)
         return {"action": "cancel_retire", "status": "cancelled", "thread_id": str(source.thread_id)}
     if existing and existing["phase"] in {"deleting", "delete_unresolved", "done"}:
         return {"action": "retire", "status": existing["phase"], "thread_id": str(source.thread_id)}
@@ -323,8 +332,11 @@ async def intercept(runner, event):
     """Called before both adapter queuing and runner dispatch. None means continue."""
     state = await load(runner, event.source)
     preparation = (getattr(event, "metadata", None) or {}).get("retirement_generation")
-    if event.internal and preparation and (not state or state["generation"] != preparation
-                                           or state["phase"] not in {"pending", "waiting"}):
+    if event.internal and preparation and not _accepts_preparation(state, preparation):
+        return ""
+    if state and not event.internal and _missing_merge_receipt(state):
+        # A held row's topic is confirmed gone, whatever its phase: refuse late input
+        # without posting into it or admitting a turn. Cancellation stays on the tool.
         return ""
     if state and state["phase"] == "failed" and not event.internal and not state.get("user_active_at"):
         # Working in the topic again after a failure means it stays: no automatic retry.
@@ -341,6 +353,14 @@ async def intercept(runner, event):
         # admission fence is for new user work, not a way to discard results.
         return None
     return NOTICE
+
+
+async def preparation_is_current(runner, event) -> bool:
+    """The execution-boundary recheck for a preparation wake admitted earlier."""
+    preparation = (getattr(event, "metadata", None) or {}).get("retirement_generation")
+    if not (getattr(event, "internal", False) and preparation):
+        return True
+    return _accepts_preparation(await load(runner, event.source), preparation)
 
 
 def confirmed(result, source=None):
@@ -440,6 +460,32 @@ async def _unbind(runner, source, state):
     await save(runner, source, state)
 
 
+def _missing_merge_receipt(state):
+    return (state.get("disposition") or {}).get("status") == "merge_receipt_missing"
+
+
+async def _record_merge_receipt_missing(runner, source, generation, target):
+    """Surface a gone topic whose merge cannot be proven, instead of leaving it silently pending.
+    It records what was observed and changes nothing else: no phase change, send or unbind."""
+    def mark(current):
+        if (not current or current["generation"] != generation or current["phase"] in {"done", "cancelled"}
+                or _missing_merge_receipt(current)):
+            return None
+        current["disposition"] = {
+            "status": "merge_receipt_missing", "generation": generation, "chat_id": str(source.chat_id),
+            "thread_id": str(source.thread_id), "observed_at": time.time(), "phase_at_finalization": current["phase"],
+            "message": f"The topic is gone, but its merge into {target} has no saved destination and context "
+                       "receipt. It was not marked done. Verify the destination and the context transfer."}
+        return current
+
+    try:
+        marked = await _update_state(runner, source, mark)
+    except RetirementSuperseded:
+        return
+    if marked:
+        logger.warning("Topic retirement for %s needs attention: merge_receipt_missing", state_key(source))
+
+
 async def _finalize_absent(runner, source, state, bot):
     """Return whether passive recovery owns this pass, including when work blocks it."""
     from gateway.telegram_retire_work import inventory, settle_handoffs
@@ -461,6 +507,7 @@ async def _finalize_absent(runner, source, state, bot):
     # must already have a saved destination and context handoff to reconcile.
     if state.get("target") and (not state.get("merge_destination") or not any(
             record.get("item", {}).get("kind") == "context" for record in state["handoffs"].values())):
+        await _record_merge_receipt_missing(runner, source, generation, state["target"])
         return True
     await settle_handoffs(runner, source, state)
     items = await inventory(runner, source, state)
@@ -578,7 +625,7 @@ async def advance(runner, source):
         return
     async with lock:
         state = await _current(runner, source, state["generation"])
-        if not state:
+        if not state or _missing_merge_receipt(state):
             return
         generation = state["generation"]
         if state["phase"] == "waiting" and time.time() < state.get("preparation_retry_at", 0):
@@ -687,7 +734,7 @@ async def advance(runner, source):
 
 async def _record_failure(runner, source, generation, exc):
     def transition(current):
-        if not current or current["generation"] != generation or current["phase"] not in {
+        if not current or current["generation"] != generation or _missing_merge_receipt(current) or current["phase"] not in {
                 "pending", "waiting", "deleting"}:
             return None  # A decision or another executor already settled this attempt.
         current.update(phase="delete_unresolved" if current["phase"] == "deleting" else "failed",
@@ -724,7 +771,7 @@ async def _post_failure_notice(runner, source, state, recovery):
 
     def claim(current):
         if (not current or current["generation"] != state["generation"] or current["phase"] != state["phase"]
-                or current.get("failure_notice_claimed")):
+                or _missing_merge_receipt(current) or current.get("failure_notice_claimed")):
             return None
         # Claim before sending: a crash or lost reply cannot justify another post.
         current["failure_notice_claimed"] = True
@@ -749,7 +796,8 @@ def _retryable(state):
     failed_at = float(state.get("failed_at") or 0.0)
     # Before closing_delivery_unconfirmed existed, a returned-but-unconfirmed send failed with this text.
     legacy_unconfirmed = str(state.get("error") or "").startswith("Closing reply was not fully acknowledged")
-    if (not failed_at or state.get("preparation_retry_exhausted") or state.get("delete_readback_unavailable")
+    if (not failed_at or state.get("disposition") or state.get("preparation_retry_exhausted")
+            or state.get("delete_readback_unavailable")
             or state.get("closing_receipt") or state.get("closing_delivery_unconfirmed")
             or legacy_unconfirmed):
         return False
