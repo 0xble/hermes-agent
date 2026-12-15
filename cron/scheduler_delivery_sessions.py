@@ -116,7 +116,7 @@ def _target_mirror_eligible(
 
 def _inchannel_routing(origin: dict, chat_id: str, *, origin_target: bool, mirror: bool) -> tuple[bool, bool]:
     """Return DM shape and whether delivery can seed a flat, continuable session."""
-    chat_type = str(origin.get("chat_type") or "").lower()
+    chat_type = str(origin.get("chat_type") or "").lower() if origin_target else ""
     is_dm = chat_type == "dm" or (not chat_type and str(chat_id).startswith("D"))
     # Only origin targets inherit a user. A non-origin group seed would be orphaned.
     return is_dm, origin_target or (mirror and _inchannel_seed_allowed(is_dm=is_dm, user_id=None))

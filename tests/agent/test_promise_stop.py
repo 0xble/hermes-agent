@@ -246,16 +246,30 @@ def test_exact_id_requires_stable_delivery_surface(monkeypatch, listed_origin, r
     assert _gate(_agent(), _turn(check), IO_DEC3_PROMISE).continue_turn is blocked
 
 
-@pytest.mark.parametrize("chat_id,blocked", [("C0BN2V5734G", False), ("D1234567890", True)])
-def test_mirrored_explicit_thread_needs_a_seed_to_flatten(monkeypatch, listed_origin, chat_id, blocked):
+@pytest.mark.parametrize("origin_type,chat_id,blocked", [
+    (None, "C0BN2V5734G", False), (None, "D1234567890", True),
+    ("dm", "C0BN2V5734G", False), ("group", "D1234567890", True),
+])
+def test_mirrored_explicit_thread_needs_a_seed_to_flatten(monkeypatch, listed_origin, origin_type, chat_id, blocked):
+    from cron.scheduler_delivery import _prepare_target_delivery, _resolve_delivery_targets
     from gateway.config import GatewayConfig, Platform, PlatformConfig
 
     job, check = listed_origin
     thread = job.pop("origin")["thread_id"]
+    if origin_type:
+        job["origin"] = {"platform": "slack", "chat_type": origin_type, "user_id": "U123",
+                         "chat_id": "D9999999999" if origin_type == "dm" else "C9999999999"}
     job.update(deliver=f"slack:{chat_id}:{thread}", attach_to_session=True)
     config = GatewayConfig(platforms={Platform.SLACK: PlatformConfig(
         enabled=True, extra={"cron_continuable_surface": "in_channel"})})
     monkeypatch.setattr("gateway.config.load_gateway_config", lambda: config)
+    target, = _resolve_delivery_targets(job)
+    delivery = _prepare_target_delivery(
+        job, target, adapters={Platform.SLACK: SimpleNamespace(supports_inchannel_continuable=True)},
+        loop=SimpleNamespace(is_running=lambda: True), config=config, notify_delivery=True,
+        mirror_enabled=True, mirror_text="", delivery_errors=[])
+    assert delivery is not None and delivery.origin_user_id is None
+    assert delivery.thread_id == (None if blocked else thread)
     tokens = set_session_vars(platform="slack", chat_id=chat_id, thread_id=thread, session_id="s")
     try:
         assert _gate(_agent(), _turn(check), IO_DEC3_PROMISE).continue_turn is blocked
