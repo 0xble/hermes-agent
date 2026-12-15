@@ -15,14 +15,18 @@ _MIXED = r"[a-z2-7]{16,}=*"
 _ANY = r"(?:[a-z2-7]{4}(?:[ -][a-z2-7]{4}){3,}|[a-z2-7]{16,})=*"
 # A seed ends at a non-identifier character. Only in source text does a directly following call, index or
 # attribute access mark an expression instead; prose and frame labels keep punctuation as a boundary.
-_END_PROSE = r"(?![a-z0-9_])"
+# A trailing underscore closes Markdown emphasis in prose (_SEED_) unless an identifier character follows it.
+_END_PROSE = r"(?![a-z0-9]|_[a-z0-9])"
 _END_SOURCE = r"(?![a-z0-9_(\[]|\.[a-z_])"
 # Serialized text: a complete escape (\n, \t, \uff1a) is a boundary, and a span never starts inside one,
 # so masking keeps every escape intact and the JSON valid.
 _IN_ESCAPE = r"(?<!\\)(?<!\\u)(?<!\\u[0-9a-f])(?<!\\u[0-9a-f]{2})(?<!\\u[0-9a-f]{3})"
 _AFTER_ESCAPE = r"(?<=\\[nrtbf])|(?<=\\u[0-9a-f]{4})"
 _START = r"(?:" + _AFTER_ESCAPE + r"|" + _IN_ESCAPE + r"(?<![a-z0-9_]))"
-_SEP = r"(?:\s|[:=]|\\[nrt]|\\u[0-9a-f]{4})*"
+# Whitespace between or after cue words, raw (including Unicode spaces) or JSON-escaped.
+_SPACE = r"\s\u00a0\u2000-\u200b\u202f\u3000"
+_WS = r"(?:[" + _SPACE + r"_-]|\\[nrt]|\\u[0-9a-f]{4})*"
+_SEP = r"(?:[" + _SPACE + r":=]|\\[nrt]|\\u[0-9a-f]{4})*"
 _URI = re.compile(r"otpauth://[^\s<>\"'`\\]+", _FLAGS)
 _NAME = _START + r"secret\s*=(?!=)\s*"
 # A quoted literal is a value, whatever its case; the closing quote bounds it.
@@ -31,14 +35,14 @@ _PARAM_QUOTED = re.compile(_NAME + r"\\*[\"']((?:[a-z2-7]{4}[ -]){3,}[a-z2-7]{4}
 _PARAM_BARE = {end: re.compile(_NAME + r"(?!\\*[\"'])(" + _ANY + r")" + end, _FLAGS) for end in (_END_PROSE, _END_SOURCE)}
 # Opaque values only in URL query parameters, never source expressions such as secret=secret.
 _QUERY = re.compile(r"(?<=[?&])secret=([^&\s\"'`<>,;#\\]+)", _FLAGS)
-_CONTEXT = re.compile(r"setup[\s_-]*key|authenticator|totp|2fa", re.I)
+_CONTEXT = re.compile(r"setup" + _WS + r"key|authenticator|totp|2fa", re.I)
 _BASE32 = {end: re.compile(r"(?:" + _AFTER_ESCAPE + r"|" + _IN_ESCAPE + r"(?<![a-z2-7]))(" + _ANY + r")" + end, _FLAGS)
            for end in (_END_PROSE, _END_SOURCE)}
 # Directly labelled keys accept mixed case.
-_LABELLED = {end: re.compile(r"(?:setup|secret|totp|authenticator)[\s_-]*(?:key|secret|seed)" + _SEP + r"\\*[\"']?("
+_LABELLED = {end: re.compile(r"(?:setup|secret|totp|authenticator)" + _WS + r"(?:key|secret|seed)" + _SEP + r"\\*[\"']?("
                              + _ANY + r")" + end, _FLAGS) for end in (_END_PROSE, _END_SOURCE)}
-_STRONG_CUE = re.compile(r"setup[\s_-]*key|authenticator", re.I)
-_FACTOR = re.compile(r"2fa|totp|two[\s_-]*factor", re.I)
+_STRONG_CUE = re.compile(r"setup" + _WS + r"key|authenticator", re.I)
+_FACTOR = re.compile(r"2fa|totp|two" + _WS + r"factor", re.I)
 _ENROLL = re.compile(r"qr|scan|enroll|seed|setup|secret", re.I)
 
 

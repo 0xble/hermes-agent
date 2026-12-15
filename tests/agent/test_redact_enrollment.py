@@ -159,3 +159,33 @@ def test_prose_punctuation_ends_seed(monkeypatch, scrub, text):
 def test_prose_punctuation_frame_cue():
     from agent.redact_enrollment import enrollment_frame
     assert enrollment_frame('TOTP: ABCDEFGH234567AB[1]')
+
+@pytest.mark.parametrize('scrub', [redact.redact_sensitive_text, redact.redact_derived_text])
+@pytest.mark.parametrize('text', ['TOTP: _{}_', 'Setup key: *_{}_*', '2FA __{}__'])
+def test_markdown_emphasis(monkeypatch, scrub, text):
+    from agent.redact_enrollment import enrollment_frame
+    monkeypatch.setattr(redact, '_redact_enabled', lambda: False)
+    seed = 'ABCDEFGH234567AB'
+    for result in (scrub(text.format(seed)), json.loads(scrub(json.dumps({'text': text.format(seed)})))['text']):
+        assert seed not in result
+    assert enrollment_frame(text.format(seed))
+
+
+@pytest.mark.parametrize('scrub', [redact.redact_sensitive_text, redact.redact_derived_text])
+@pytest.mark.parametrize('space', ['\u00a0', '\n', '\u2009', '\t'])
+def test_separator_within_setup_key(monkeypatch, scrub, space):
+    from agent.redact_enrollment import enrollment_frame
+    monkeypatch.setattr(redact, '_redact_enabled', lambda: False)
+    seed = 'ABCDEFGH234567AB'
+    text = f'Setup{space}key: {seed}'
+    for result in (scrub(text), json.loads(scrub(json.dumps({'text': text})))['text']):
+        assert seed not in result
+    assert enrollment_frame(text) and enrollment_frame(json.dumps(text))
+
+
+@pytest.mark.parametrize('flag', ['file_read', 'code_file'])
+def test_source_underscore_identifier(flag):
+    text = 'x = TOTP_ABCDEFGH234567AB_suffix'
+    result = (redact.redact_sensitive_text(text, file_read=True) if flag == 'file_read'
+              else redact.redact_sensitive_text(text, code_file=True))
+    assert result == text

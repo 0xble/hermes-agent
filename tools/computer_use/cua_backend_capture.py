@@ -202,7 +202,13 @@ class _CaptureMixin:
         """``_call_capture_tool`` whose result, when *empty*, is replaced by a non-empty CLI re-fetch (the
         MCP result stands when the CLI fails too)."""
         out = self._call_capture_tool(name, args)
+        if name == "list_windows":  # every fresh inventory is checked before a retry can replace it
+            self._seen_rows = _visible_rows(out)
+            check_rows(self._seen_rows)
         cli_out = self._cli_refetch(name, args, timeout, what, warning, *warning_args) if empty(out) else None
+        if cli_out is not None and name == "list_windows":
+            check_rows(_visible_rows(cli_out))
+            self._seen_rows += _visible_rows(cli_out)
         return cli_out if cli_out is not None and not empty(cli_out) else out
 
     def list_windows(self) -> list[dict[str, Any]]:
@@ -212,8 +218,11 @@ class _CaptureMixin:
             "list_windows", {"on_screen_only": True, "session": self._session_id}, 20.0, "list_windows",
             lambda out: not _sorted_windows(out),
             "cua-driver list_windows returned no windows over MCP; re-fetching via CLI transport")
-        self._visible = _visible_rows(out)
-        check_rows(self._visible)
+        # Rows from a discarded transport response stay visible to title classification.
+        self._visible = [*_visible_rows(out), *(r for r in getattr(self, "_seen_rows", []) or []
+                                                 if r not in _visible_rows(out))]
+        self._seen_rows = []
+        check_rows(_visible_rows(out))
         return _sorted_windows(out)
 
     def _match_windows_for_app(self, windows: list[dict[str, Any]], app: str) -> list[dict[str, Any]]:
@@ -392,12 +401,16 @@ class _CaptureMixin:
         if enrollment_frame(discovered):  # discovery metadata, before any pixels
             return self._failed_capture(mode, _ENROLLMENT_HIDDEN)
         self._frame_outs: list[dict[str, Any]] = []
-        png_b64, image_mime_type, elements, window_title = (
-            self._capture_vision() if mode == "vision" else self._capture_window_state())
+        try:
+            png_b64, image_mime_type, elements, window_title = (
+                self._capture_vision() if mode == "vision" else self._capture_window_state())
+        finally:
+            # The transport responses (pixels and accessibility text) stay local to this capture, never on the backend.
+            outs, self._frame_outs = self._frame_outs, []
         # One frame, one decision: discovery metadata and every capture result are classified together on every
         # transport, and pixels leave only when real accessibility labels were read for this window.
-        labels = [label for out in self._frame_outs for label in _labels(out)]
-        if enrollment_frame("\n".join([discovered, window_title, *labels, *map(_cue_text, self._frame_outs)])):
+        labels = [label for out in outs for label in _labels(out)]
+        if enrollment_frame("\n".join([discovered, window_title, *labels, *map(_cue_text, outs)])):
             self._snapshot_tokens = {}
             return self._failed_capture(mode, _ENROLLMENT_HIDDEN)
         note = ""

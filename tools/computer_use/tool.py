@@ -715,15 +715,17 @@ def _capture_digest(cap: CaptureResult) -> str:
 def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEMENTS,
                       session_id: Optional[str] = None) -> Any:
     from agent.redact_enrollment import enrollment_frame
+    # Every backend crosses this boundary. A resolved 1Password owner, on the capture or on any returned element,
+    # is refused first so the caller gets the structured vault refusal and its supported route.
+    if vault_app(cap.app) or any(vault_app(e.app) for e in cap.elements):
+        raise VaultWindowError(REFUSAL)
     # Withhold the entire frame before any spill, deduplication or vision call.
     labels = "\n".join([cap.app or "", cap.window_title or "", cap.note or "",
                         *(e.label or "" for e in cap.elements)])
     if enrollment_frame(labels):
         return json.dumps({"error": "Authenticator enrollment hidden. Hand setup to the user."})
-    # Every backend crosses this boundary: the resolved owner is checked, and pixels leave only with evidence that
-    # the window's content labels were read, carried by the backend or present in the elements.
-    if vault_app(cap.app):
-        raise VaultWindowError(REFUSAL)
+    # Pixels leave only with evidence that the window's content labels were read, carried by the backend or
+    # present in the elements.
     if cap.png_b64 and not cap.labels_verified and not any(
             (e.label or "").strip() and (e.role or "").strip().lower() not in WINDOW_ROLES for e in cap.elements):
         cap = dataclasses.replace(cap, png_b64=None, image_mime_type=None, png_bytes_len=0,

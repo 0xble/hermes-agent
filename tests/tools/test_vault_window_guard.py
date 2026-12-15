@@ -532,3 +532,92 @@ def test_list_windows_checks_returned_inventory(monkeypatch):
     monkeypatch.setattr(tool, '_backend_for_call', lambda *_: nullcontext(backend))
     out = json.loads(tool.handle_computer_use({'action': 'list_windows'}))
     assert out['code'] == 'vault_window' and 'windows' not in out
+
+# Round 8: sticky exact targets, discarded transport inventories, element owners and refusal precedence.
+
+def test_sticky_input_uses_last_target(monkeypatch):
+    from tools.bot_desktop import runtime
+    backend = NoopBackend()
+    backend._last_app, backend._last_target = 'Editor', {'pid': 9, 'window_id': 8}
+    backend.list_windows = lambda: [_EDITOR, {**_VAULT, 'z_index': 0}]
+    monkeypatch.setattr(runtime, 'ensure_started_for_tool', lambda: None)
+    monkeypatch.setattr(tool, '_request_approval', lambda *_: None)
+    monkeypatch.setattr(tool, '_backend_for_call', lambda *_: nullcontext(backend))
+    for args in ({'action': 'key', 'keys': 'enter'}, {'action': 'type', 'text': 'synthetic'}):
+        assert json.loads(tool.handle_computer_use(args))['code'] == 'vault_window'
+    assert not backend.calls
+
+
+def test_discarded_transport_inventory_is_checked(monkeypatch):
+    from types import SimpleNamespace
+    from tools.computer_use.cua_backend import CuaDriverBackend
+    from tools.computer_use.vault_guard import VaultWindowError
+    backend = object.__new__(CuaDriverBackend)
+    backend._clear_active_target()
+    popup = {'structuredContent': {'windows': [
+        {'app_name': '1Password', 'pid': None, 'window_id': 5, 'z_index': 3, 'title': 'Vault'}]}}
+    cli = {'structuredContent': {'windows': [_EDITOR]}}
+    monkeypatch.setattr(backend, '_session_id', 's', raising=False)
+    monkeypatch.setattr(backend, '_session', SimpleNamespace(_call_tool_via_cli=lambda *a: cli), raising=False)
+    monkeypatch.setattr(backend, '_call_capture_tool', lambda *_: popup)
+    with pytest.raises(VaultWindowError):
+        backend.list_windows()
+
+
+def test_discarded_transport_titles_are_classified(monkeypatch):
+    from types import SimpleNamespace
+    from tools.computer_use.cua_backend import CuaDriverBackend
+    backend = object.__new__(CuaDriverBackend)
+    backend._clear_active_target()
+    popup = {'structuredContent': {'windows': [
+        {'app_name': '', 'pid': None, 'window_id': 5, 'z_index': 3, 'title': 'Setup key'}]}}
+    cli = {'structuredContent': {'windows': [_EDITOR]}}
+    monkeypatch.setattr(backend, '_session_id', 's', raising=False)
+    monkeypatch.setattr(backend, '_session', SimpleNamespace(_call_tool_via_cli=lambda *a: cli), raising=False)
+    monkeypatch.setattr(backend, '_call_capture_tool', lambda *_: popup)
+    backend.list_windows()
+    assert 'Setup key' in [r['title'] for r in backend._visible]
+
+
+def test_shared_boundary_refuses_vault_element_owner(monkeypatch):
+    from tools.computer_use.backend import CaptureResult, UIElement
+    cap = CaptureResult(mode='som', width=8, height=8, png_b64='AAAA', app='', window_title='Notes',
+                        elements=[UIElement(index=1, role='AXButton', label='Save', app='1Password')])
+    out, leaked = _run_capture(monkeypatch, cap)
+    assert json.loads(out)['code'] == 'vault_window' and not leaked
+
+
+def test_vault_owner_precedes_enrollment(monkeypatch):
+    from tools.computer_use.backend import ActionResult, CaptureResult
+    from tools.computer_use.tool import _maybe_follow_capture
+    cap = CaptureResult(mode='vision', width=8, height=8, png_b64='AAAA', app='1Password',
+                        window_title='Setup key', labels_verified=True)
+    out, leaked = _run_capture(monkeypatch, cap)
+    assert json.loads(out)['code'] == 'vault_window' and not leaked
+
+    class Backend:
+        _last_app = 'Editor'
+        _last_target = {'pid': 1, 'window_id': 2}
+        def list_windows(self):
+            return [_EDITOR]
+        def capture(self, **kw):
+            return cap
+
+    follow = json.loads(_maybe_follow_capture(Backend(), ActionResult(ok=True, action='click'), True))
+    assert follow['capture_after']['code'] == 'vault_window'
+
+
+def test_frame_outs_not_retained(monkeypatch):
+    from tools.computer_use.cua_backend import CuaDriverBackend
+    backend = object.__new__(CuaDriverBackend)
+    backend._clear_active_target()
+    monkeypatch.setattr(backend, '_session_id', 's', raising=False)
+    monkeypatch.setattr(backend, 'list_windows', lambda: [_EDITOR])
+    out = {'images': ['AAAA'], 'structuredContent': {'elements': [{'role': 'AXStaticText', 'label': 'Setup key'}]}}
+    def gws():
+        backend._frame_outs = [out]
+        return 'AAAA', 'image/png', [], 'Notes'
+    monkeypatch.setattr(backend, '_capture_window_state', gws)
+    monkeypatch.setattr(backend, '_gws_args', lambda: {})
+    cap = backend.capture(mode='som')
+    assert cap.png_b64 is None and backend._frame_outs == []
