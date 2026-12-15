@@ -511,7 +511,8 @@ def with_route_policy(route: TaskRoute, policy: Mapping[str, Any]) -> TaskRoute:
             return replace(route, routing_cfg={**route.routing_cfg, "fallback_providers": []})
         return route
     if isinstance(policy.get("fallback_providers"), list):
-        route = replace(route, routing_cfg={**route.routing_cfg, "fallback_providers": list(policy["fallback_providers"])})
+        route = replace(route, routing_cfg={**route.routing_cfg, "fallback_providers": list(policy["fallback_providers"]),
+                                            "_review_chain": policy.get("_review_chain", False)})
     if policy.get("reasoning_effort") not in (None, ""):
         route = replace(route, reasoning_effort=policy["reasoning_effort"])
     return route
