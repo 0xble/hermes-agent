@@ -722,12 +722,34 @@ def test_implausibly_distant_reset_is_pruned_but_a_weekly_cap_is_kept():
     assert spc.active_cooldown(("custom:fixture", "http://127.0.0.1:8317/v1", "huge")) is None
 
 
-def test_arm_keeps_a_multi_day_provider_reset():
-    """The original motivating case: a usage cap that resets days away must be honored."""
-    days = time.time() + 5 * 86_400
-    entry = spc.arm_cooldown(_ROUTE, reason="rate_limit", reset_at=days)
+@pytest.mark.parametrize("reason", ["overloaded", "rate_limit"])
+def test_arm_clamps_a_weeks_away_provider_reset_to_a_day(reason, caplog):
+    """Regression: an overload hint "until 2027-01-10" parked a working reviewer route for weeks."""
+    hint = "2027-01-10T00:00:00Z"
+    with patch("time.time", return_value=datetime(2026, 12, 12, 13, tzinfo=UTC).timestamp()):
+        with caplog.at_level(logging.WARNING, logger="agent.shared_primary_cooldown"):
+            entry = spc.arm_cooldown(_ROUTE, reason=reason, reset_at=hint)
+    assert entry is not None
     assert entry["source"] == "provider_reset"
-    assert abs(entry["reset_at"] - days) < 1
+    assert entry["reset_at"] - entry["recorded_at"] == spc._MAX_STORED_RESET_SECONDS == 86_400
+    assert hint in caplog.text
+
+
+def test_probe_failure_clamps_a_weeks_away_provider_reset_to_a_day(caplog):
+    entry = spc.arm_cooldown(_ROUTE, reason="overloaded", backoff_count=0)
+    assert entry is not None
+    with spc._locked_state() as (path, state):
+        state["routes"][spc.route_key(provider=_ROUTE[0], base_url=_ROUTE[1], model=_ROUTE[2])]["reset_at"] = time.time() - 1
+        spc._write_state(path, state)
+    token = spc._probe_token_value(spc.claim_probe(_ROUTE, entry["outage_id"]))
+    assert token
+    hint = time.time() + 20 * 86_400
+    with caplog.at_level(logging.WARNING, logger="agent.shared_primary_cooldown"):
+        assert spc._settle_probe(_ROUTE, entry["outage_id"], token, success=False, reset_at=hint)
+    current = spc.read_cooldown(_ROUTE)
+    assert current is not None
+    assert current["reset_at"] - current["recorded_at"] <= 86_400
+    assert "Clamping provider reset hint" in caplog.text
 
 
 def test_arm_ignores_an_implausible_provider_reset():
