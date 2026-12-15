@@ -135,7 +135,7 @@ def test_routed_background_fork_shares_named_primary_cooldown(tmp_path, monkeypa
 
 @pytest.mark.parametrize("failure", ["overload", "content_filter", "after_tool", "explicit_budget", "filter_usage",
                                      "filter_explicit", "filter_stream", "length_usage", "length_explicit",
-                                     "invalid_usage", "invalid_explicit"])
+                                     "invalid_usage", "invalid_explicit", "cached_filter"])
 def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path, monkeypatch, failure):
     from types import SimpleNamespace
 
@@ -171,11 +171,13 @@ def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path,
                     # A billed response the transport rejects (no choices) triggers the eager fallback.
                     usage = SimpleNamespace(prompt_tokens=30000, completion_tokens=1, total_tokens=30001)
                     return SimpleNamespace(id="bad", model=child.model, usage=usage, choices=[])
-                if failure in ("content_filter", "filter_usage", "filter_explicit", "filter_stream"):
+                if failure in ("content_filter", "filter_usage", "filter_explicit", "filter_stream", "cached_filter"):
                     # filter_stream: a stream the filter cut mid-answer arrives as a length-truncated stub.
                     stream = failure == "filter_stream"
                     message = SimpleNamespace(role="assistant", content="partial" if stream else "", tool_calls=None)
                     usage = SimpleNamespace(prompt_tokens=30000, completion_tokens=1, total_tokens=30001)
+                    if failure == "cached_filter":
+                        usage.prompt_tokens_details = SimpleNamespace(cached_tokens=29000)
                     filtered = SimpleNamespace(id="filtered", model=child.model,
                                                usage=None if failure == "content_filter" else usage,
                                                choices=[SimpleNamespace(message=message,
@@ -199,6 +201,10 @@ def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path,
         billed = ("after_tool", "explicit_budget", "filter_usage", "filter_explicit", "filter_stream",
                   "length_usage", "length_explicit", "invalid_usage", "invalid_explicit")
         blocked = ("after_tool", "filter_usage", "filter_stream", "length_usage", "invalid_usage")
+        if failure == "cached_filter":
+            assert child.session_cache_read_tokens == 29000
+            assert not result["completed"] and all(m == parent.model for m, _ in calls)
+            return
         if failure in billed:
             assert child.session_input_tokens >= 30000 and child._fallback_activated
             from agent.background_review import _record_review_usage_to_parent, _snapshot_review_usage
@@ -235,7 +241,8 @@ def test_spare_request_respects_review_budget_and_digests_only_history(tmp_path,
 
 
 @pytest.mark.parametrize("explicit", [False, True])
-def test_truncated_tool_call_retry_on_the_spare_respects_review_budget(tmp_path, monkeypatch, explicit):
+@pytest.mark.parametrize("cached", [False, True])
+def test_truncated_tool_call_retry_on_the_spare_respects_review_budget(tmp_path, monkeypatch, explicit, cached):
     """A billed truncated tool call re-sends inside the retry loop; the aggregate budget gates that re-send."""
     from types import SimpleNamespace
 
@@ -257,7 +264,8 @@ def test_truncated_tool_call_retry_on_the_spare_respects_review_budget(tmp_path,
             if calls.count(SPARE["model"]) == 1:
                 cut = SimpleNamespace(type="tool_use", id="t1", name="read_file", input={"path": "a"})
                 return SimpleNamespace(id="cut", model=child.model, stop_reason="max_tokens", type="message",
-                                       content=[cut], usage=SimpleNamespace(input_tokens=25000, output_tokens=1))
+                                       content=[cut], usage=SimpleNamespace(input_tokens=1000 if cached else 25000,
+                                           cache_creation_input_tokens=24000 if cached else 0, output_tokens=1))
             return SimpleNamespace(id="r", model=child.model, stop_reason="end_turn", type="message",
                                    content=[SimpleNamespace(type="text", text="Reviewed.")], usage=None)
 
@@ -266,7 +274,7 @@ def test_truncated_tool_call_retry_on_the_spare_respects_review_budget(tmp_path,
             monkeypatch.setattr(child, "_interruptible_streaming_api_call", request)
             monkeypatch.setattr("agent.turn_api_error.interruptible_backoff_sleep", lambda *a, **kw: None)
             result = child.run_conversation(user_message="Check", conversation_history=[])
-        assert child.session_input_tokens == 25000
+        assert child.session_prompt_tokens == 25000
         assert calls.count(SPARE["model"]) == (2 if explicit else 1), calls
         assert result["completed"] is explicit
 
@@ -382,6 +390,45 @@ def test_cold_spare_compacts_oversized_digest_before_first_request(tmp_path, mon
             assert "Inspect" in requests[0][1] and result["final_response"] == "Reviewed."
 
 
+def test_skip_spare_too_small_for_review_instructions(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    large = dict(SPARE, model="claude-sonnet-5-5")
+    cfg = {"fallback_chain": [SPARE, large]}
+    _offline_home(tmp_path, monkeypatch, {"auxiliary": {"background_review": cfg}})
+    monkeypatch.setattr("agent.model_metadata.get_model_context_length",
+                        lambda model, **kw: 32000 if model == SPARE["model"] else 256000)
+    calls = []
+    with closing(_parent()) as parent:
+        assert arm_cooldown(route_from_agent(parent), reason=FailoverReason.overloaded)
+        child, _, _ = build_cache_parity_fork(parent, cfg, max_iterations=4)
+        with closing(child):
+            assert child.model == SPARE["model"]
+
+            def request(kwargs, **unused):
+                calls.append(child.model)
+                return SimpleNamespace(id="r", model=child.model, stop_reason="end_turn", type="message",
+                                       content=[SimpleNamespace(type="text", text="Reviewed.")], usage=None)
+
+            monkeypatch.setattr(child, "_interruptible_api_call", request)
+            monkeypatch.setattr(child, "_interruptible_streaming_api_call", request)
+            result = child.run_conversation(user_message="Inspect" * 20000,
+                                            conversation_history=[{"role": "user", "content": "original"}])
+            assert calls == [large["model"]] and result["final_response"] == "Reviewed."
+            assert child._review_input_token_budget == 192000
+
+
+def test_dense_tool_turn_retains_request_in_shortened_digest():
+    from agent.background_review import _digest_history, _fit_spare_history
+
+    history = [{"role": "user", "content": "older " * 60}, {"role": "user", "content": "inspect latest"}]
+    for i in range(14):
+        history.extend([{"role": "assistant", "tool_calls": [{"function": {"name": "read_file"}, "id": str(i)}]},
+                        {"role": "tool", "tool_call_id": str(i), "content": "data " * 2000}])
+    replay = _fit_spare_history(_digest_history(history), 8000)
+    assert "inspect latest" in replay[0]["content"]
+
+
 def test_precooled_same_model_fork_replays_a_digest_on_its_spare(tmp_path, monkeypatch):
     cfg = {"fallback_chain": [SPARE]}
     _offline_home(tmp_path, monkeypatch, {"auxiliary": {"background_review": cfg}})
@@ -415,9 +462,10 @@ def test_policy_only_review_keeps_the_delegation_primary(tmp_path, monkeypatch, 
 def test_review_policy_cannot_inject_routes_into_another_profile(tmp_path):
     from tools.delegate_tool_routes import TaskRoute, with_route_policy
 
-    route = TaskRoute({}, {"fallback_providers": [{"model": "local"}]}, "high", profile_home=tmp_path)
+    route = TaskRoute({}, {"fallback_providers": [{"model": "local"}]}, "high", profile_home=tmp_path, request={"profile": "local"})
     assert with_route_policy(route, {"fallback_providers": [SPARE], "reasoning_effort": "low"}) == route
-    assert with_route_policy(route, {"fallback_providers": []}).routing_cfg["fallback_providers"] == []
+    disabled = with_route_policy(route, {"fallback_providers": []})
+    assert disabled.routing_cfg["fallback_providers"] == [] and disabled.request is None
 
 
 def test_review_cli_none_disables_inherited_reasoning(tmp_path, monkeypatch):

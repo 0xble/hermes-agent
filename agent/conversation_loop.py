@@ -124,7 +124,7 @@ def _review_input_budget_exhausted(agent: Any) -> bool:
     budget = getattr(agent, "_review_input_token_budget", None)
     if not isinstance(budget, int) or isinstance(budget, bool) or budget <= 0:
         return False
-    used = getattr(agent, "session_input_tokens", 0)
+    used = getattr(agent, "session_prompt_tokens", getattr(agent, "session_input_tokens", 0))
     return isinstance(used, int) and not isinstance(used, bool) and used >= budget
 
 

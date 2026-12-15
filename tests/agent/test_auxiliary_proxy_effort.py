@@ -10,7 +10,7 @@ from agent.auxiliary_wire import prepare_aux_request
 
 @pytest.mark.parametrize("model,effort", [
     ("gpt-6.2-sol", "high"), ("gpt-6.2-sol", "none"), ("gpt-6.3-astra", "max"),
-    ("claude-sonnet-5-5", "low"),
+    ("claude-sonnet-5-5", "low"), ("claude-sonnet-4-5", "high"),
 ])
 def test_named_proxy_effort_reaches_native_wire(model, effort):
     client = SimpleNamespace(base_url="http://127.0.0.1:9/v1")
@@ -26,7 +26,12 @@ def test_named_proxy_effort_reaches_native_wire(model, effort):
         body, _, _ = wrapper.chat.completions._build_responses_kwargs(request)
         assert body["reasoning"]["effort"] == effort
     else:
+        kwargs["temperature"] = 0.1
         with patch("agent.anthropic_adapter.create_anthropic_message", side_effect=RuntimeError("offline")) as send:
             with pytest.raises(RuntimeError, match="offline"):
                 aux._AnthropicCompletionsAdapter(client, model, base_url=client.base_url).create(**kwargs)
-        assert send.call_args.args[1]["output_config"]["effort"] == effort
+        body = send.call_args.args[1]
+        if model == "claude-sonnet-4-5":
+            assert body["thinking"]["type"] == "enabled" and body["temperature"] == 1
+        else:
+            assert body["output_config"]["effort"] == effort and "temperature" not in body

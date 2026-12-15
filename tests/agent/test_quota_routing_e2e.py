@@ -571,6 +571,24 @@ def _parent(db):
     return SimpleNamespace(session_id="parent", _session_db=db, _quota_owner_key=("board", "t_1", "1"))
 
 
+@pytest.mark.parametrize("named", [False, True])
+def test_review_admits_inherited_primary_without_replacing_its_policy(db, serve, monkeypatch, named):
+    from tools.delegate_tool_routes import with_route_policy
+
+    admit_child, resolved = _delegation(monkeypatch)
+    serve(pool("sol", 90), pool("claude", 10))
+    parent = _parent(db)
+    parent.provider, parent.model = ("custom" if named else SOL_P), "gpt-6.2-sol"
+    parent.requested_provider = SOL_P if named else "auto"
+    review = with_route_policy(_task_route(None, None), {
+        "_review_chain": True, "reasoning_effort": "none",
+        "fallback_providers": [{"provider": GLM_P, "model": "glm-5"}],
+    })
+    route, kwargs = admit_child(parent, {"goal": "review"}, 0, review, "deleg_review")
+    assert kwargs["quota_admission"].route.family == "sol"
+    assert route is review and not resolved
+
+
 def test_quota_resume_requires_reconstructible_review_policy(db, serve, monkeypatch):
     from dataclasses import replace
     from tools.delegate_tool_continue import _durable_spec
