@@ -13,8 +13,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import pytest
+
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
+from hermes_cli import worktree_ops, worktree_registry
 from tools import subagent_worktree as sw
 
 
@@ -100,28 +103,49 @@ class SubagentWorktreeTests(unittest.TestCase):
         _git(["init", "-q"], repo)
         self.assertIsNone(sw.create_subagent_worktree(str(repo), "abc"))
 
+    @pytest.mark.platforms("posix")
     def test_create_timeout_removes_stranded_initializing_checkout(self):
         """A killed ``worktree add`` leaves an indexless tree locked ``initializing``; nothing may survive it."""
         repo = _make_repo(self.tmp)
-        from hermes_cli import worktree_ops
         real_git = worktree_ops._git
+        stranded = False
+        registered_before_add = False
 
         def _add_then_time_out(args, cwd, timeout=10, **kwargs):
+            nonlocal stranded, registered_before_add
             if "add" not in args:
                 return real_git(args, cwd, timeout=timeout, **kwargs)
-            real_git(args, cwd, timeout=60, **kwargs)
-            admin = Path(_git(["rev-parse", "--absolute-git-dir"], Path(args[2])).stdout.strip())
+            registered_before_add = str(repo.resolve()) in worktree_registry.registered_repos()
+            real_git(args, cwd, timeout=60, **kwargs).check_returncode()
+            wt = Path(args[args.index("add") + 1])
+            admin = Path(_git(["rev-parse", "--absolute-git-dir"], wt).stdout.strip())
             (admin / "locked").write_text("initializing\n", encoding="utf-8")
             (admin / "index").unlink()
+            stranded = True
             raise subprocess.TimeoutExpired(["git", *args], timeout)
 
-        with mock.patch.object(worktree_ops, "_git", side_effect=_add_then_time_out), \
-                mock.patch("hermes_cli.worktree_registry.record_worktree_repo") as record:
+        with mock.patch.object(worktree_ops, "_git", side_effect=_add_then_time_out):
             self.assertIsNone(sw.create_subagent_worktree(str(repo), "slow1"))
-        record.assert_called_once_with(str(repo.resolve()))
+        self.assertTrue(stranded)
+        self.assertTrue(registered_before_add)
         self.assertFalse((repo / ".worktrees" / "subagent-slow1").exists())
         self.assertNotIn("subagent-slow1", _git(["worktree", "list", "--porcelain"], repo).stdout)
         self.assertEqual(_git(["branch", "--list", "hermes-subagent/subagent-slow1"], repo).stdout.strip(), "")
+
+    def test_create_retries_same_name_after_checkout_failure(self):
+        """Git rolls back the admin HEAD on checkout failure but leaves the new branch."""
+        repo = _make_repo(self.tmp)
+        blob = _git(["rev-parse", "HEAD:README.md"], repo).stdout.strip()
+        obj = repo / ".git" / "objects" / blob[:2] / blob[2:]
+        saved = obj.rename(self.tmp / "saved-blob")
+        self.assertIsNone(sw.create_subagent_worktree(str(repo), "retry"))
+        self.assertFalse((repo / ".worktrees" / "subagent-retry").exists())
+        self.assertFalse(_git(["branch", "--list", "hermes-subagent/subagent-retry"], repo).stdout.strip())
+
+        saved.rename(obj)
+        info = sw.create_subagent_worktree(str(repo), "retry")
+        assert info is not None
+        self.assertEqual((Path(info["path"]) / "README.md").read_text(encoding="utf-8"), "hello\n")
 
     def test_create_failure_keeps_preexisting_branch(self):
         repo = _make_repo(self.tmp)

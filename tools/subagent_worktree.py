@@ -18,12 +18,12 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from hermes_cli._subprocess_compat import harden_git_argv, noninteractive_git_env
+from hermes_cli.worktree_ops import _worktree_add
+from hermes_cli.worktree_registry import record_worktree_repo
 
 logger = logging.getLogger(__name__)
 
 _GIT_TIMEOUT = 30
-# Same measured budget as ``hermes -w``: a ~10k-file checkout took 113 s under multi-agent disk load.
-_WORKTREE_ADD_TIMEOUT = 120
 
 
 def _run_git(args, cwd: str, timeout: int = _GIT_TIMEOUT, env=None):
@@ -84,52 +84,20 @@ def create_subagent_worktree(parent_cwd: Optional[str], subagent_id: Optional[st
     wt_name = f"subagent-{(subagent_id or uuid.uuid4().hex[:8]).replace('/', '-')}"
     branch = f"hermes-subagent/{wt_name}"
     wt_path = Path(repo_root) / ".worktrees" / wt_name
-    from hermes_cli.worktree_registry import record_worktree_repo
-    owns_path = branch_existed = False
     try:
-        wt_path.parent.mkdir(parents=True, exist_ok=True)
         _ensure_gitignore_entry(repo_root)
         base = _run_git(["rev-parse", "HEAD"], cwd=repo_root)
         base_commit = base.stdout.strip() if base.returncode == 0 else ""
-        # The checkout runs the repo-named smudge filter; skip isolation when it cannot be neutralized.
-        from hermes_cli._subprocess_compat import noninteractive_repo_git_env
-        add_env = noninteractive_repo_git_env(repo_root)
-        if add_env is None:
-            logger.warning("subagent worktree: filter discovery failed; not creating a worktree")
-            return None
-        probe = _run_git(["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=repo_root, env=add_env)
-        branch_existed = probe.returncode != 1  # fail closed: an unreadable ref is never ours to delete
-        # Reserve the path so cleanup only ever touches a tree this call created.
-        wt_path.mkdir()
-        owns_path = True
-        # Before the add, so the sweep still visits this repo if the add dies part-way.
+        # Register before checkout so a later sweep can find interrupted adds.
         record_worktree_repo(repo_root)
-        from hermes_cli.worktree_ops import _git
-        result = _git(harden_git_argv(["worktree", "add", str(wt_path), "-b", branch, "HEAD"]), repo_root,
-                      timeout=_WORKTREE_ADD_TIMEOUT, tree_timeout=True, stdin=subprocess.DEVNULL, env=add_env)
+        if _worktree_add(repo_root, wt_path, branch, "HEAD", "HEAD",
+                         on_error=lambda reason: logger.warning("subagent worktree: creation failed: %s", reason)) is None:
+            return None
     except Exception as exc:
         logger.warning("subagent worktree: creation failed: %s", exc)
-        _cleanup_failed_add(repo_root, wt_path, branch, owns_path, branch_existed)
-        return None
-    if result.returncode != 0:
-        # Common on repos with zero commits (unborn HEAD) — degrade silently.
-        logger.warning("subagent worktree: git worktree add failed: %s", result.stderr.strip())
-        _cleanup_failed_add(repo_root, wt_path, branch, owns_path, branch_existed)
         return None
     logger.info("subagent worktree created: %s (branch %s)", wt_path, branch)
     return {"path": str(wt_path), "branch": branch, "repo_root": repo_root, "base_commit": base_commit}
-
-
-def _cleanup_failed_add(repo_root: str, wt_path: Path, branch: str, owns_path: bool, branch_existed: bool) -> None:
-    """Remove the partial checkout, Git's ``initializing`` lock and new branch a failed add left behind.
-
-    ``worktree add`` is not transactional: killed mid-checkout it strands an indexless tree locked
-    ``initializing`` that no sweep may reclaim. Shares ``hermes -w``'s holder-proven (fail-soft) cleanup.
-    """
-    if not owns_path:
-        return
-    from hermes_cli.worktree_ops import _cleanup_failed_worktree_add
-    _cleanup_failed_worktree_add(repo_root, wt_path, branch, branch_existed=branch_existed)
 
 
 def _base_payload(info: dict[str, str]) -> dict[str, Any]:

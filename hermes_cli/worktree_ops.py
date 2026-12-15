@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
 from hermes_cli._subprocess_compat import kill_and_drain, kill_process_tree, noninteractive_git_env
 from hermes_cli.git_commit_graph import (
@@ -380,7 +380,12 @@ def _copy_worktree_includes(repo_root: str, wt_path: Path) -> None:
         logger.debug("Error copying .worktreeinclude entries: %s", e)
 
 
-def _worktree_add(repo_root: str, wt_path: Path, branch_name: str, base_ref: str, base_label: str):
+def _print_worktree_add_error(reason: str) -> None:
+    _cprint(f"\033[31m✗ Failed to create worktree: {reason}\033[0m")
+
+
+def _worktree_add(repo_root: str, wt_path: Path, branch_name: str, base_ref: str, base_label: str,
+                  *, on_error: Callable[[str], None] = _print_worktree_add_error):
     """``git worktree add`` with a local-HEAD retry -> ``(base_ref, base_label)``, or None on failure.
 
     Reserve each attempt's empty directory before invoking Git. Only a reserved
@@ -392,7 +397,7 @@ def _worktree_add(repo_root: str, wt_path: Path, branch_name: str, base_ref: str
     # The checkout runs repo-named smudge filters too; refuse when they cannot be neutralized.
     env = noninteractive_repo_git_env(repo_root)
     if env is None:
-        _cprint("\033[31m✗ Failed to create worktree: could not read the repository's filter config\033[0m")
+        on_error("could not read the repository's filter config")
         return None
 
     owns_path = False
@@ -460,13 +465,13 @@ def _worktree_add(repo_root: str, wt_path: Path, branch_name: str, base_ref: str
                 if owns_path:
                     _cleanup_failed_worktree_add(repo_root, wt_path, branch_name, branch_existed=branch_existed,
                                                  branch_created=branch_created)
-                _cprint(f"\033[31m✗ Failed to create worktree: {result.stderr.strip()}\033[0m")
+                on_error(result.stderr.strip())
                 return None
     except Exception as e:
         if owns_path:
             _cleanup_failed_worktree_add(repo_root, wt_path, branch_name, branch_existed=branch_existed,
                                          branch_created=branch_created)
-        _cprint(f"\033[31m✗ Failed to create worktree: {e}\033[0m")
+        on_error(str(e))
         return None
     return base_ref, base_label
 
