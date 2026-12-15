@@ -397,11 +397,14 @@ async def test_retired_attempt_retry_only_reads_its_receipt(tmp_path, monkeypatc
 @pytest.mark.asyncio
 @pytest.mark.parametrize('change', ['none', 'launcher_exited', 'UPDATE task_runs SET claim_expires=1',
                                     'UPDATE tasks SET claim_expires=1',
-                                    "UPDATE tasks SET status='ready',current_run_id=NULL"])
+                                    "UPDATE tasks SET status='ready',current_run_id=NULL",
+                                    'board_before_registration', 'board_before_marker'])
 async def test_claim_lost_after_wake_before_bind(tmp_path, monkeypatch, change):
     """A poll wakes the failed drain after a successful eligibility read. If the launcher exits,
     a lease expires or the dispatcher reclaims before the recovered worker binds, the real bind
-    refuses: no worker_bound event, no execution and no replacement admission."""
+    refuses: no worker_bound event, no execution and no replacement admission. The same holds when
+    the board is restored to a snapshot from before the launcher registered or before the owner
+    marked this admission, while the owner store keeps the queued row."""
     from dataclasses import asdict
     from gateway import run, session_local_recovery
     from gateway.config import GatewayConfig
@@ -440,7 +443,8 @@ async def test_claim_lost_after_wake_before_bind(tmp_path, monkeypatch, change):
     async def execute(authority, ref, row):
         woken.set()
         await proceed.wait()
-        frame = {'policy': asdict(restore_policy(local_receipt(authority.db, ref.session_id)['policy']))}
+        frame = {'policy': asdict(restore_policy(local_receipt(authority.db, ref.session_id)['policy'])),
+                 'scope': {'session_id': ref.session_id}}
         try:
             await asyncio.to_thread(bind_worker_context, frame)
         except RuntimeStoreError as exc:
@@ -468,6 +472,14 @@ async def test_claim_lost_after_wake_before_bind(tmp_path, monkeypatch, change):
             assert live.kanban_recovery == aid
             if change == 'launcher_exited':
                 monkeypatch.setattr('hermes_cli.kanban_db_dispatch._worker_alive', lambda *_: False)
+            elif change == 'board_before_registration':
+                board.execute("DELETE FROM task_events WHERE kind IN ('spawned','worker_registered','owner_admitted')")
+                board.execute('UPDATE tasks SET worker_pid=NULL, worker_started_at=NULL')
+                board.execute('UPDATE task_runs SET worker_pid=NULL, worker_started_at=NULL')
+                board.commit()
+            elif change == 'board_before_marker':
+                board.execute("DELETE FROM task_events WHERE kind='owner_admitted'")
+                board.commit()
             elif change != 'none':
                 board.execute(change)
                 board.commit()

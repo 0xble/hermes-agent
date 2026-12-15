@@ -547,11 +547,9 @@ def _launcher_matches(conn, context, claim):
     spawned = (_latest_run_event(conn, context['task_id'], 'spawned')
                or _latest_run_event(conn, context['task_id'], 'worker_registered'))
     pid, birth = claim['worker_pid'], claim['worker_started_at']
-    # An initial bind can precede publication of the launcher. Recovery always
-    # requires a published launcher, whose spawn record survives PID recycling.
-    if not spawned and pid is None and claim['run_pid'] is None:
-        return True
-    return (pid == claim['run_pid'] == spawned.get('pid') and birth == claim['run_birth'] == spawned.get('started_at')
+    # The launcher registers itself before it contacts the owner, so every binding needs a
+    # published, live launcher whose spawn record survives PID recycling.
+    return (pid is not None and pid == claim['run_pid'] == spawned.get('pid') and birth == claim['run_birth'] == spawned.get('started_at')
             and bool(birth) and birth != UNVERIFIED_WORKER_FINGERPRINT and _worker_alive(pid, birth))
 
 
@@ -584,6 +582,15 @@ def bind_worker_context(frame):
         with kb.write_txn(conn):
             claim = _live_claim(conn, context)
             if not claim or not _launcher_matches(conn, context, claim):
+                raise RuntimeStoreError('stale_kanban_claim')
+            # Only the admission the owner marked for this run may execute it. A queued row
+            # restored beside an older board snapshot has no such marker.
+            request = 'kanban:' + json.dumps([context['board'], context['task_id'], context['run_id']], separators=(',', ':'))
+            marker = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' "
+                                  "ORDER BY id DESC LIMIT 1", (context['task_id'], context['run_id'])).fetchone()
+            marker = json.loads(marker[0]) if marker else {}
+            if (marker.get('session_id') != (frame.get('scope') or {}).get('session_id')
+                    or marker.get('request_id') != request):
                 raise RuntimeStoreError('stale_kanban_claim')
             # One run executes at most once. A restored queued admission whose run already
             # bound may have performed effects with no result: never bind it again.
