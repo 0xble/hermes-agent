@@ -348,8 +348,7 @@ def test_interrupted_review_runs_retry_in_review_phase(
             "reviewer process failed to spawn",
             outcome="spawn_failed",
             failure_limit=3,
-            release_claim=True,
-            end_run=True,
+            spawn_claim=review,
         )
     elif reclaim_kind == "expired_claim":
         with kb.write_txn(conn):
@@ -449,8 +448,7 @@ def test_review_retry_still_trips_the_failure_breaker(conn) -> None:
         "reviewer cannot start",
         outcome="spawn_failed",
         failure_limit=1,
-        release_claim=True,
-        end_run=True,
+        spawn_claim=_review,
     )
     blocked = kb.get_task(conn, task_id)
     assert blocked is not None

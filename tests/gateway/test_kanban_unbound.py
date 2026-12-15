@@ -30,7 +30,7 @@ def test_concurrent_local_restore_does_not_kill_authorization():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('state', ['queued', 'bad_lease', 'expired', 'run_expired', 'task_expired', 'retry', 'draining', 'draining_crash', 'draining_ttl', 'psutil', 'transient', 'reclaimed', 'slow', 'lost', 'persistent', 'wrong_owner', 'unknown', 'missing'])
+@pytest.mark.parametrize('state', ['empty_store', 'queued', 'bad_lease', 'expired', 'run_expired', 'task_expired', 'retry', 'draining', 'draining_crash', 'draining_ttl', 'psutil', 'transient', 'reclaimed', 'slow', 'lost', 'persistent', 'wrong_owner', 'unknown', 'missing'])
 async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
     from gateway import run, session_local_recovery
     from gateway.config import GatewayConfig
@@ -73,6 +73,23 @@ async def test_receipt_after_drain_loss(tmp_path, monkeypatch, state):
         with closing(connect(board='owned')) as board:
             _set_worker_pid(board, task.id, os.getpid())
             monkeypatch.setattr(session_local_recovery, 'restore_local_session', preflight)
+            if state == 'empty_store':
+                import json
+                from hermes_cli import kanban_db as kb
+                from hermes_state_runtime import RuntimeStoreError
+                from gateway.session_local_recovery import local_identity
+                request = 'kanban:' + json.dumps(['owned', task.id, params['run_id']], separators=(',', ':'))
+                sid = local_identity(owner.profile_id, client.actor.subject, request)
+                with kb.write_txn(board):
+                    kb._append_event(board, task.id, 'owner_admitted', {'request_id': request, 'session_id': sid},
+                                     run_id=params['run_id'])
+                monkeypatch.setattr('hermes_cli.kanban_db.build_worker_context',
+                                    lambda *_: pytest.fail('built fresh policy behind an owner marker'))
+                with pytest.raises(RuntimeStoreError, match='invalid_kanban_claim'):
+                    await run_task(client, params)
+                assert owner.db.get_session(sid) is None
+                assert not observed
+                return
             if state.startswith('draining'):
                 await _refused_before_commit(owner, client, params, monkeypatch, board, state)
                 return

@@ -198,6 +198,51 @@ def test_live_unbound_launcher_is_not_progress_and_old_heartbeat_cannot_kill_it(
     assert not owner_reclaim_paused(board.conn, 't_ghost')
 
 
+def test_manual_claim_is_not_an_owner_startup(board):
+    board.ready('manual')
+    claim = kb.claim_task(board.conn, 'manual')
+    assert claim is not None
+    board.conn.execute('UPDATE task_runs SET started_at=? WHERE id=?', (NOW - 600, claim.current_run_id))
+    board.conn.commit()
+    kanban_owner_recovery.report_unbound_attempts(board.conn)
+    assert not any(e['kind'] == 'admission_stalled' for e in board.events('manual'))
+
+
+@pytest.mark.parametrize('failure', ['publication', 'after_bind', 'superseded'])
+def test_spawn_error_cannot_release_an_executing_or_replaced_claim(board, monkeypatch, tmp_path, failure):
+    board.ready('race')
+    monkeypatch.setattr(kbd._kbw, 'resolve_workspace', lambda *a, **kw: tmp_path)
+    launches = []
+
+    def spawn(task, workspace):
+        run = task.current_run_id
+        launches.append(run)
+        if failure == 'superseded':
+            board.conn.execute("UPDATE tasks SET claim_lock='replacement' WHERE id='race'")
+            board.conn.commit()
+            raise OSError('stale launch')
+        assert kbd.adopt_worker_pid(board.conn, task.id, run, os.getpid())
+        board.event(task.id, run, 'owner_admitted', {'db': str(board.ledger), 'session_id': 's', 'request_id': 'r'}, NOW)
+        with sqlite3.connect(board.ledger) as store:
+            store.execute("INSERT INTO session_admissions VALUES ('s', 'r', 'started', NULL)")
+        board.event(task.id, run, 'worker_bound', {'pid': os.getpid(), 'claim_lock': task.claim_lock}, NOW)
+        board.conn.commit()
+        if failure == 'after_bind':
+            raise OSError('late spawn error')
+        return os.getpid()
+
+    def fail_publish(*args, **kwargs):
+        raise OSError('PID publication failed')
+
+    monkeypatch.setattr(kbd, '_set_worker_pid', fail_publish)
+    result = kbd.dispatch_once(board.conn, max_spawn=1, spawn_fn=spawn, failure_limit=1)
+    current = board.state('race')
+    assert launches == [current['current_run_id']]
+    assert current['status'] == 'running' and current['consecutive_failures'] == 0
+    if failure == 'publication':
+        assert len(result.spawned) == 1 and result.spawn_failures == 0
+
+
 @pytest.mark.parametrize('kind', ['spawned', 'worker_registered'])
 def test_live_launcher_before_marker_is_reported_once(board, kind):
     pid = os.getpid()

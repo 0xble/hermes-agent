@@ -167,6 +167,17 @@ STARTUP_PROGRESS_GRACE_SECONDS = 300
 _STARTUP_MILESTONES = "('spawned','worker_registered','owner_admitted','worker_bound')"
 
 
+def unlaunched_claim(conn, task_id, claim):
+    """Under the board writer, only a still-current claim with no launcher can fail as unstarted."""
+    return conn.execute(
+        "SELECT 1 FROM tasks t JOIN task_runs r ON r.id=t.current_run_id AND r.task_id=t.id "
+        "WHERE t.id=? AND r.id=? AND t.claim_lock=? AND r.claim_lock=t.claim_lock "
+        "AND t.status='running' AND r.status='running' AND t.worker_pid IS NULL AND r.worker_pid IS NULL "
+        "AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=t.id AND e.run_id=r.id "
+        f"AND (e.kind IN {_STARTUP_MILESTONES} OR e.kind IN ('worker_result','worker_lost')))",
+        (task_id, claim.current_run_id, claim.claim_lock)).fetchone() is not None
+
+
 def _run_progress(conn, task_id):
     """``(run_id, heartbeat, latest milestone event id)`` of the current running run with no
     result or stall report yet. Any startup milestone or heartbeat changes the snapshot."""
@@ -176,7 +187,7 @@ def _run_progress(conn, task_id):
         "FROM tasks t JOIN task_runs r ON r.id=t.current_run_id "
         "WHERE t.id=? AND r.task_id=t.id AND t.status='running' AND r.status='running'",
         (task_id,)).fetchone()
-    if (run is None or _has_execution_event(conn, task_id, ('admission_stalled',))
+    if (run is None or run['milestone'] is None or _has_execution_event(conn, task_id, ('admission_stalled',))
             or managed_run_exit_code(conn, task_id, run['worker_pid'], run['claim_lock']) is not None):
         return None
     return run['id'], run['last_heartbeat_at'], run['milestone']

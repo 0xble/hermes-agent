@@ -773,8 +773,6 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
                 conn, tid,
                 error=error, infrastructure=bool(restart) and restart.get("infrastructure", True),
                 outcome="timed_out",
-                release_claim=False,
-                end_run=False,
                 event_payload_extra={"pid": pid, "sigkill": killed, "retry_status": retry_status},
             )
     return timed_out
@@ -1378,8 +1376,6 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 conn, tid,
                 error=error_text,
                 outcome="crashed",
-                release_claim=False,
-                end_run=False,
                 event_payload_extra={"pid": pid, "claimer": claimer, "infrastructure": True},
                 infrastructure=True,
             )
@@ -1405,8 +1401,6 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 outcome="crashed",
                 failure_limit=violation_limit,
                 force_trip=True,
-                release_claim=False,
-                end_run=False,
                 event_payload_extra={
                     "pid": pid,
                     "claimer": claimer,
@@ -1424,8 +1418,6 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 error=error_text,
                 outcome="crashed",
                 force_trip=True,
-                release_claim=False,
-                end_run=False,
                 event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
                 reason="terminal_provider",
             )
@@ -1441,8 +1433,6 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 error=error_text,
                 outcome="crashed",
                 failure_limit=1 if is_systemic else None,
-                release_claim=False,
-                end_run=False,
                 event_payload_extra=extra,
                 reason="systemic_burst" if is_systemic else "retry_budget",
             )
@@ -1512,8 +1502,7 @@ def _record_task_failure(
     outcome: str,
     failure_limit: int | None = None,
     force_trip: bool = False,
-    release_claim: bool = False,
-    end_run: bool = False,
+    spawn_claim: Optional[Task] = None,
     event_payload_extra: Optional[dict] = None,
     infrastructure: bool = False,
     reason: str = "retry_budget",
@@ -1522,9 +1511,9 @@ def _record_task_failure(
     non-success path funnels through here so ``consecutive_failures`` stays
     consistent. Returns True when the task was auto-blocked.
 
-    ``release_claim=True, end_run=True``: spawn-failure path (task still
+    ``spawn_claim`` supplied: spawn-failure path (task still
     running with an open run — restore source phase or ``blocked``, release
-    claim, close run). Both False: timeout/crash path (caller already restored
+    claim, close run). Otherwise: timeout/crash path (caller already restored
     the phase and closed the run; only the counter moves, a trip flips to
     ``blocked`` + ``gave_up``). Threshold: per-task ``max_retries`` >
     ``failure_limit`` > ``DEFAULT_FAILURE_LIMIT``. ``force_trip`` trips
@@ -1549,9 +1538,15 @@ def _record_task_failure(
         ).fetchone()
         if row is None:
             return False
+        if spawn_claim is not None:
+            from hermes_cli.kanban_owner_recovery import unlaunched_claim
+            if not unlaunched_claim(conn, task_id, spawn_claim):
+                _kb._log.warning("Not releasing superseded or launched run %s for %s: %s",
+                                 spawn_claim.current_run_id, task_id, error)
+                return False
         retry_status = (
             _kb._retry_status_for_run(conn, task_id, row["current_run_id"])
-            if release_claim
+            if spawn_claim is not None
             else ("review" if row["status"] == "review" else "ready")
         )
         failures = int(row["consecutive_failures"]) + (0 if infrastructure else 1)
@@ -1564,7 +1559,7 @@ def _record_task_failure(
             effective_limit, limit_source = int(failure_limit), "dispatcher"
 
         if infrastructure or not (force_trip or failures >= effective_limit):
-            if release_claim:
+            if spawn_claim is not None:
                 # Spawn path: restore the claimed source phase + clear claim.
                 conn.execute(
                     "UPDATE tasks SET status = ?, claim_lock = NULL, "
@@ -1580,7 +1575,7 @@ def _record_task_failure(
                     (failures, error, task_id),
                 )
             # Timeout/crash path's caller already emitted its own event.
-            if end_run:
+            if spawn_claim is not None:
                 detail = {"failures": failures, "retry_status": retry_status}
                 if infrastructure:
                     detail["infrastructure"] = True
@@ -1590,12 +1585,12 @@ def _record_task_failure(
                 _kb._append_event(conn, task_id, outcome, {"error": error, **detail}, run_id=run_id)
             return False
 
-        # Spawn path (release_claim) is still running and also clears claim
+        # Spawn path is still running and also clears claim
         # state; the timeout/crash path already did.
         conn.execute(
             "UPDATE tasks SET status = 'blocked', "
             + ("claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
-               if release_claim else "")
+               if spawn_claim is not None else "")
             + "consecutive_failures = ?, last_failure_error = ? "
             "WHERE id = ? AND status IN ('running', 'ready', 'review')",
             (failures, error, task_id),
@@ -1610,7 +1605,7 @@ def _record_task_failure(
             "reason": reason,
         }
         run_id = None
-        if end_run:
+        if spawn_claim is not None:
             # Only the spawn path has an open run to close.
             run_id = _kb._end_run(
                 conn, task_id, outcome="gave_up", status="gave_up", error=error,
@@ -2232,6 +2227,17 @@ def _launch_check_parks(
         return False
 
 
+def _publish_launch(conn, claimed, workspace, pid, board):
+    # The child can already register and bind itself. Publication failure cannot
+    # turn a successful launch into permission to start another worker.
+    try:
+        if pid:
+            _set_worker_pid(conn, claimed.id, int(pid), run_id=claimed.current_run_id, claim_lock=claimed.claim_lock)
+        _kb._fire_worker_spawned_hook(conn, claimed, str(workspace), pid, board=board)
+    except (OSError, sqlite3.Error, TypeError, ValueError, OverflowError):
+        _kb._log.exception("Failed to publish launch of %s run %s", claimed.id, claimed.current_run_id)
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -2313,7 +2319,7 @@ def _dispatch_lane_task(
         result.spawn_failures += 1
         if _record_task_failure(
             conn, claimed.id, f"workspace: {exc}",
-            outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
+            outcome="spawn_failed", failure_limit=failure_limit, spawn_claim=claimed,
         ):
             result.auto_blocked.append(claimed.id)
         return False
@@ -2328,16 +2334,6 @@ def _dispatch_lane_task(
             # config can raise, and that must release the claim like any other spawn failure.
             claimed.skills = list(dict.fromkeys([*(claimed.skills or []), _assignee_review_skill(assignee)]))
         pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
-        if pid:
-            _set_worker_pid(conn, claimed.id, int(pid), run_id=claimed.current_run_id, claim_lock=claimed.claim_lock)
-        # Fires AFTER the PID (when reported) is durably persisted. Best-effort.
-        _kb._fire_worker_spawned_hook(conn, claimed, str(workspace), pid, board=board)
-        # consecutive_failures is deliberately NOT reset here: resetting on
-        # spawn would let a task that keeps timing out loop forever. Cleared
-        # only on successful completion (complete_task).
-        result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
-        _count_spawn(claimed.assignee)
-        return True
     except Exception as exc:
         from tools.process_registry import RestartSafeScopeUnavailable
 
@@ -2350,11 +2346,16 @@ def _dispatch_lane_task(
             result.spawn_failures += 1
         if _record_task_failure(
             conn, claimed.id, str(exc),
-            outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
+            outcome="spawn_failed", failure_limit=failure_limit, spawn_claim=claimed,
             infrastructure=infrastructure,
         ):
             result.auto_blocked.append(claimed.id)
         return False
+
+    _publish_launch(conn, claimed, workspace, pid, board)
+    result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
+    _count_spawn(assignee)
+    return True
 
 
 def _run_reclaim_phase(

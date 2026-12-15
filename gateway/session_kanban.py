@@ -38,9 +38,10 @@ def build_kanban_policy(connection, params, config):
                 raise RuntimeStoreError('stale_kanban_claim')
             if not task.assignee or Path(resolve_profile_env(task.assignee)).resolve() != Path(authority.profile_id).resolve():
                 raise RuntimeStoreError('profile_mismatch')
-            bound = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
-                                 (task.id, task.current_run_id)).fetchone()
-            if bound and json.loads(bound[0])['request_id'] != 'kanban:' + json.dumps([board, task.id, task.current_run_id], separators=(',', ':')):
+            # Only fresh sessions build policy. A surviving marker without its local
+            # receipt cannot authorize quota reservation or rebuilding the session.
+            if conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted'",
+                            (task.id, task.current_run_id)).fetchone():
                 raise RuntimeStoreError('stale_kanban_claim')
             context = kb.build_worker_context(conn, task.id)
             from hermes_cli import kanban_launch_check as klc
