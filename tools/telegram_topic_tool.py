@@ -147,7 +147,8 @@ async def telegram_topic_tool(args: dict, **_kwargs: Any) -> str:
         expected_generation = str(args.get("generation") or "")
         session_state = getattr(runner, "_session_state", None)
         if callable(session_state):
-            turn_event = cast(Any, session_state(runner._session_key_for_source(source))).turn.event
+            # A drained follow-up runs under the chain opener's slot: fence by the running event.
+            turn_event = cast(Any, session_state(runner._session_key_for_source(source))).turn.running_event()
             if turn_event is not None:
                 attached = (turn_event.metadata or {}).get("retirement_generation")
                 if attached:

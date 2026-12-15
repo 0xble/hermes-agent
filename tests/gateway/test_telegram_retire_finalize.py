@@ -620,7 +620,8 @@ async def test_missing_merge_fences_queued_preparation(runtime, callback, monkey
         monkeypatch.setattr("gateway.outbound.send._dispatch_on_gateway_loop", dispatch)
         monkeypatch.setattr(topic, "_live_runner", lambda: r.runner)
         monkeypatch.setattr(topic, "_calling_source", lambda _: r.source)
-        r.runner._session_state = lambda _: SimpleNamespace(turn=SimpleNamespace(event=event))
+        from gateway.session_state import TurnState
+        r.runner._session_state = lambda _: SimpleNamespace(turn=TurnState(event=event))
         result = json.loads(await topic.telegram_topic_tool({"action": "cancel_retire"}))
         assert "superseded" in result.get("error", ""), result
     else:
@@ -629,3 +630,57 @@ async def test_missing_merge_fences_queued_preparation(runtime, callback, monkey
     assert await retire.load(r.runner, r.source) == held
     await retire.request(r.runner, r.source, cancel=True)
     assert (await retire.load(r.runner, r.source))["phase"] == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running", ["preparation", "operator"])
+async def test_tool_fences_the_running_follow_up_not_the_chain_opener(runtime, running, monkeypatch):
+    from gateway.platforms.base import MessageEvent
+    from gateway.session_state import TurnState
+    from tools import telegram_topic_tool as topic
+
+    r = runtime
+    r.state.update(target="Successor", phase="waiting", preparation={"items": []})
+    await retire.save(r.runner, r.source, r.state)
+    await retire.resume_all(r.runner)
+    held = await retire.load(r.runner, r.source)
+    assert held["disposition"]["status"] == "merge_receipt_missing"
+    preparation = MessageEvent(text="prepare", source=r.source, internal=True,
+                               metadata={"retirement_generation": "gen"})
+    operator = MessageEvent(text="cancel the retirement", source=r.source)
+    turn = TurnState(event=operator if running == "preparation" else preparation)
+
+    async def dispatch(runner, make_coro, error):
+        return await make_coro()
+
+    monkeypatch.setattr("gateway.outbound.send._dispatch_on_gateway_loop", dispatch)
+    monkeypatch.setattr(topic, "_live_runner", lambda: r.runner)
+    monkeypatch.setattr(topic, "_calling_source", lambda _: r.source)
+    r.runner._session_state = lambda _: SimpleNamespace(turn=turn)
+    with turn.running_follow_up(preparation if running == "preparation" else operator):
+        result = json.loads(await topic.telegram_topic_tool({"action": "cancel_retire"}))
+    if running == "preparation":
+        assert "superseded" in result.get("error", ""), result
+        assert await retire.load(r.runner, r.source) == held
+    else:
+        assert result.get("status") == "cancelled", result
+        assert (await retire.load(r.runner, r.source))["phase"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_held_row_refuses_late_input_quietly_and_drops_queued_preparation(runtime):
+    from gateway.platforms.base import MessageEvent
+
+    r = runtime
+    r.state.update(target="Successor", phase="waiting", preparation={"items": []})
+    await retire.save(r.runner, r.source, r.state)
+    user = MessageEvent(text="late message", source=r.source)
+    preparation = MessageEvent(text="prepare", source=r.source, internal=True,
+                               metadata={"retirement_generation": "gen"})
+    assert await retire.intercept(r.runner, user) == retire.NOTICE
+    await retire.resume_all(r.runner)
+    assert (await retire.load(r.runner, r.source))["disposition"]["status"] == "merge_receipt_missing"
+    assert await retire.intercept(r.runner, user) == ""
+    assert not await retire.preparation_is_current(r.runner, preparation)
+    assert await retire.preparation_is_current(r.runner, user)
+    r.adapter.send.assert_not_awaited()

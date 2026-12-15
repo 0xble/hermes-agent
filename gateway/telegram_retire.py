@@ -348,7 +348,16 @@ async def intercept(runner, event):
         # Already-owned completion work may settle while retirement waits. The
         # admission fence is for new user work, not a way to discard results.
         return None
-    return NOTICE
+    # A held row's topic is confirmed gone: refuse late input without posting into it.
+    return "" if _missing_merge_receipt(state) else NOTICE
+
+
+async def preparation_is_current(runner, event) -> bool:
+    """The execution-boundary recheck for a preparation wake admitted earlier."""
+    preparation = (getattr(event, "metadata", None) or {}).get("retirement_generation")
+    if not (getattr(event, "internal", False) and preparation):
+        return True
+    return _accepts_preparation(await load(runner, event.source), preparation)
 
 
 def confirmed(result, source=None):
