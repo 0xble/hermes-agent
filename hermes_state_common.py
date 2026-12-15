@@ -139,7 +139,7 @@ REPLY_ANCHOR_ROWS_SQL = (
     "(SELECT source FROM sessions WHERE sessions.id = messages.session_id) AS session_source, "
     "(SELECT chat_id FROM sessions WHERE sessions.id = messages.session_id) AS session_chat "
     f"FROM messages INDEXED BY {REPLY_ANCHOR_INDEX} "
-    "WHERE {visible} AND active = 1 AND role = 'assistant' "
+    "WHERE {visible} AND active = 1 AND compacted = 0 AND role = 'assistant' "
     f"AND platform_message_id IS NOT NULL AND {_REPLY_ANCHOR_SQL} = ? LIMIT ?"
 )
 

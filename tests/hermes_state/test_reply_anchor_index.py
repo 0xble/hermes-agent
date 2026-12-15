@@ -83,7 +83,8 @@ DENY = {
     "blank chat": "UPDATE messages SET display_metadata = "
                   "json_set(display_metadata, '$.reply_anchor_chat', '') WHERE id = :id",
     "synthetic message id": "UPDATE messages SET platform_message_id = 'kanban-wake:1' WHERE id = :id",
-    "inactive": "UPDATE messages SET active = 0, compacted = 1 WHERE id = :id",
+    "inactive": "UPDATE messages SET active = 0 WHERE id = :id",
+    "compacted": "UPDATE messages SET compacted = 1 WHERE id = :id",
     "summary row": "UPDATE messages SET _compressed_summary = 1 WHERE id = :id",
     "foreign source": "UPDATE sessions SET source = 'slack' WHERE id = 's'",
     "conflicting session chat": "UPDATE sessions SET chat_id = '7' WHERE id = 's'",
