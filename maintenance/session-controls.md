@@ -130,8 +130,10 @@ assign only through Kanban. Discovery skips it, and an unsent handoff for it
 settles without a send or move, including a handoff saved just before the card
 appeared. The board resolves like the gateway's other board machine flows, so a
 pinned board is honored. An archived card or an unreadable board leaves the task
-with the topic. A done card holds retirement as work still running until the
-ledger itself reads the task closed by the bridge; leaving the inbox or an
+with the topic. Discovery records the card's ownership on the retirement row
+before trusting it, and stale same-generation saves keep that marker and any
+recorded user activity. A done card holds retirement as work still running until
+the ledger itself reads the task closed by the bridge; leaving the inbox or an
 unavailable ledger is not closure. Task creation and assignment use the
 ledger APIs, with exact task/context and typed-assignment readbacks before a
 source-origin relay. This avoids both an unreportable `assigned_by != report_to`

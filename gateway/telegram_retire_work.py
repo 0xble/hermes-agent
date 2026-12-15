@@ -13,7 +13,7 @@ import re
 from dataclasses import replace
 from hermes_platform.resolver import locate_command
 
-from gateway.telegram_retire import save
+from gateway.telegram_retire import keep_concurrent_writes, save
 from gateway.telegram_retire_context import authored_definition, context_identity, task_context
 
 
@@ -143,10 +143,13 @@ async def _card_owned_handoffs(runner, source, state):
     for handoff in marked.values():
         task_id = handoff["item"]["id"].removeprefix("task:")
         card = cards.get(task_id)
+        if card is not None and card[0] == handoff["kanban_card"] and card[1] != "done":
+            continue
+        if await _task_closed(runner, source, task_id):
+            continue
         if card is None or card[0] != handoff["kanban_card"]:
             raise RuntimeError(f"Task {task_id} is no longer owned by Kanban card {handoff['kanban_card']}")
-        if card[1] == "done" and not await _task_closed(runner, source, task_id):
-            raise _bridge_pending(task_id, card[0])
+        raise _bridge_pending(task_id, card[0])
 
 
 async def inventory(runner, source, state) -> list[dict]:
@@ -189,13 +192,17 @@ async def inventory(runner, source, state) -> list[dict]:
         if not isinstance(tasks, list):
             raise RuntimeError("Task inventory returned an incomplete response")
         owned = await asyncio.to_thread(kanban_owned_tasks, [task["id"] for task in tasks])
+        claimed = {}
         for task in tasks:
+            item = {"id": "task:" + str(task["id"]), "kind": "task", "title": task["title"], "record": task}
             card = owned.get(str(task["id"]))
             if card is None:
-                items.append({"id": "task:" + str(task["id"]), "kind": "task", "title": task["title"], "record": task})
-            elif card[1] == "done":
-                # Still open in the ledger: nobody owns it until the bridge closes it.
-                raise _bridge_pending(task["id"], card[0])
+                items.append(item)
+            else:
+                claimed[item["id"]] = (item, card[0])
+        # Record the card's ownership before trusting it, so a later pass still demands the
+        # ledger's closure readback after the task leaves this inbox or the ledger is unreadable.
+        await _record_card_owners(runner, source, state, claimed)
     elif any("unassigned_task" in handoff for handoff in state.get("handoffs", {}).values()):
         raise RuntimeError("tasks is unavailable; saved task FYIs cannot be reconciled")
     await _card_owned_handoffs(runner, source, state)
@@ -576,6 +583,32 @@ async def settle_handoffs(runner, source, state):
         await settle_handoff(runner, source, state, handoff)
 
 
+async def _record_card_owners(runner, source, state, claimed):
+    """Merge ``kanban_card`` markers for card-owned tasks into the current row."""
+    from gateway.telegram_retire import RetirementSuperseded, _update_state
+    handoffs = state.get("handoffs", {})
+    claimed = {item_id: pair for item_id, pair in claimed.items()
+               if handoffs.get(item_id, {}).get("kanban_card") != pair[1]
+               and (item_id not in handoffs or _unstarted_task(handoffs[item_id]))}
+    if not claimed:
+        return
+
+    def mark(current):
+        if not current or current["generation"] != state["generation"]:
+            raise RetirementSuperseded
+        saved = current.setdefault("handoffs", {})
+        for item_id, (item, card) in claimed.items():
+            if item_id not in saved:
+                saved[item_id] = {"item": item, "kanban_card": card, "moved": False}
+            elif saved[item_id].get("kanban_card") or _unstarted_task(saved[item_id]):
+                saved[item_id]["kanban_card"] = card  # the card that owns the task now
+            else:
+                raise RuntimeError(f"{item_id} was handed off while its Kanban card was read")
+        return current
+
+    keep_concurrent_writes(state, await _update_state(runner, source, mark))
+
+
 def _unstarted_task(handoff):
     return (handoff.get("item", {}).get("kind") == "task" and not handoff.get("receipt_id")
             and not handoff.get("accepted_task_id") and not handoff.get("moved") and "unassigned_task" not in handoff)
@@ -600,14 +633,15 @@ async def _claimed_by_card(runner, source, state, handoff) -> bool:
         if not current or current["generation"] != state["generation"]:
             raise RetirementSuperseded
         saved = current.get("handoffs", {}).get(item_id)
-        if saved is None or not _unstarted_task(saved):
-            return None
-        saved["kanban_card"] = card[0]
+        if saved is None or not (saved.get("kanban_card") or _unstarted_task(saved)):
+            # Card ownership is proven; a conflicting row must not turn into a dispatch.
+            raise RuntimeError(f"{item_id} changed while its Kanban card was read; nothing was sent")
+        saved.setdefault("kanban_card", card[0])
         return current
 
-    if await _update_state(runner, source, mark) is None:
-        return False
-    handoff["kanban_card"] = card[0]
+    current = await _update_state(runner, source, mark)
+    handoff["kanban_card"] = current["handoffs"][item_id]["kanban_card"]
+    keep_concurrent_writes(state, current)
     return True
 
 
