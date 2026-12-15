@@ -146,8 +146,7 @@ def _cue_text(out: dict[str, Any]) -> str:
 
 
 _ENROLLMENT_HIDDEN = "Authenticator enrollment hidden"
-_NO_LABELS_HIDDEN = ("<screenshot withheld: the window exposed no accessibility labels, so it could not be checked "
-                     "for authenticator enrollment; the pixels stay hidden>")
+from tools.computer_use.vault_guard import NO_LABELS_HIDDEN as _NO_LABELS_HIDDEN
 
 
 _NOT_IN_INVENTORY = "<capture target pid/window_id is not an identified window in the current window inventory>"
@@ -206,6 +205,8 @@ class _CaptureMixin:
             self._seen_rows = _visible_rows(out)
             check_rows(self._seen_rows)
         cli_out = self._cli_refetch(name, args, timeout, what, warning, *warning_args) if empty(out) else None
+        # Every response consulted, so a replaced one is still classified with the frame.
+        self._consulted = [out, *([cli_out] if cli_out is not None else [])]
         if cli_out is not None and name == "list_windows":
             check_rows(_visible_rows(cli_out))
             self._seen_rows += _visible_rows(cli_out)
@@ -221,7 +222,7 @@ class _CaptureMixin:
         # Rows from a discarded transport response stay visible to title classification.
         current = _visible_rows(out)
         self._visible = [*current, *(r for r in getattr(self, "_seen_rows", []) or [] if r not in current)]
-        self._seen_rows = []
+        self._seen_rows, self._consulted = [], []
         check_rows(current)
         return _sorted_windows(out)
 
@@ -354,11 +355,14 @@ class _CaptureMixin:
         """AX tree + screenshot. Returns ``(png_b64, mime, elements, window_title)``."""
         # A flaky bridge can return a degenerate result (no screenshot AND no parseable tree) WITHOUT raising
         # — a silent 0x0 to the model. Distinct from the EAGAIN path handled in call_tool: here MCP "succeeded".
+        self._consulted = []
         gws_out = self._fetch_or_refetch(
             "get_window_state", self._gws_args(), 30.0, "get_window_state", _gws_is_empty,
             "cua-driver get_window_state returned an empty result over MCP (pid=%s window_id=%s); re-fetching via CLI "
             "transport", self._active_pid, self._active_window_id)
-        self._frame_outs = [gws_out]
+        # A response replaced by the CLI retry is still frame evidence, even if too incomplete to return.
+        consulted, self._consulted = getattr(self, "_consulted", None) or [], []
+        self._frame_outs = [*(o for o in consulted if o is not gws_out), gws_out]
         tree, window_title = _tree_and_title(gws_out)
         # Prefer the canonical structuredContent.elements (real frames); the markdown regex fallback yields
         # (0,0,0,0) bounds.

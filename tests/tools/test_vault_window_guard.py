@@ -665,3 +665,63 @@ def test_followup_checks_requested_pair():
 def test_structured_non_string_label_is_not_evidence(label):
     from tools.computer_use.cua_backend_capture import _labels
     assert _labels({'structuredContent': {'elements': [{'role': 'AXGroup', 'label': label}]}}) == []
+
+
+# Round 10: all-tied ownerless rows, replaced AX responses, app-only full-screen follow-ups and generated diagnostics.
+
+def test_all_tied_ownerless_row_refuses(monkeypatch):
+    from tools.computer_use.vault_guard import VaultWindowError
+    backend = _raw_backend(monkeypatch, [
+        {'app_name': '', 'pid': None, 'window_id': 5, 'z_index': 0, 'title': ''},
+        {'app_name': 'Editor', 'pid': 1, 'window_id': 2, 'z_index': 0, 'title': 'Notes'}])
+    with pytest.raises(VaultWindowError):
+        backend.list_windows()
+
+
+def test_lone_ownerless_desktop_row_is_tolerated(monkeypatch):
+    from tools.computer_use.vault_guard import check_rows
+    check_rows([{'app_name': '', 'pid': None, 'window_id': 5, 'z_index': 0, 'title': 'Desktop'}])
+
+
+def test_replaced_ax_response_is_classified(monkeypatch):
+    from types import SimpleNamespace
+    from tools.computer_use.cua_backend import CuaDriverBackend
+    backend = object.__new__(CuaDriverBackend)
+    mcp = {'data': 'Setup key'}
+    cli = {'images': ['AAAA'], 'structuredContent': {'elements': [{'role': 'AXStaticText', 'label': 'Save'}]}}
+    monkeypatch.setattr(backend, '_session', SimpleNamespace(_call_tool_via_cli=lambda *a: cli), raising=False)
+    monkeypatch.setattr(backend, '_gws_args', lambda: {})
+    monkeypatch.setattr(backend, '_call_capture_tool', lambda *_: mcp)
+    backend._clear_active_target()
+    monkeypatch.setattr(backend, '_resolve_capture_windows', lambda *a: [
+        {'app_name': 'Browser', 'pid': 1, 'window_id': 2, 'title': '', 'z_index': 1, 'off_screen': False}])
+    cap = backend.capture(mode='som')
+    assert cap.png_b64 is None and 'enrollment' in cap.note + cap.window_title
+
+
+def test_app_only_full_screen_followup_checks_every_window():
+    from tools.computer_use.backend import ActionResult
+    from tools.computer_use.tool import _maybe_follow_capture
+
+    class Backend:
+        _last_app = 'screen'
+        _last_target = None
+        def list_windows(self):
+            return [{'app_name': 'Editor', 'pid': 1, 'window_id': 2, 'z_index': 3},
+                    {'app_name': '1Password', 'pid': 21, 'window_id': 32, 'z_index': 1}]
+        def capture(self, **kw):
+            pytest.fail('captured a composite containing the vault')
+
+    out = json.loads(_maybe_follow_capture(Backend(), ActionResult(ok=True, action='click'), True))
+    assert out['capture_after']['code'] == 'vault_window'
+
+
+def test_no_label_diagnostic_is_not_enrollment(monkeypatch):
+    from agent.redact_enrollment import enrollment_frame
+    from tools.computer_use.backend import CaptureResult
+    from tools.computer_use.vault_guard import NO_LABELS_HIDDEN
+    assert not enrollment_frame(NO_LABELS_HIDDEN)
+    cap = CaptureResult(mode='vision', width=8, height=8, png_b64=None, elements=[], app='Editor',
+                        window_title='Notes', note=NO_LABELS_HIDDEN)
+    out, leaked = _run_capture(monkeypatch, cap)
+    assert 'enrollment hidden' not in out and 'withheld' in out and not leaked

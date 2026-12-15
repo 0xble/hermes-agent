@@ -12,9 +12,10 @@ _FLAGS = re.I | re.ASCII
 # 4-letter prose word may be masked with it, which only over-masks. _literal decides whether a match in source
 # text is a value or an identifier.
 # Whitespace, raw (including Unicode spaces) or JSON-escaped. A seed may be wrapped or grouped by any of it.
-_SPACE = r"\s\u00a0\u2000-\u200b\u202f\u3000"
-_UWS = r"(?:[" + _SPACE + r"]|\\[nrt]|\\u(?:0009|000a|000d|0020|00a0|200[0-9ab]|202f|3000))"
-_GSEP = r"(?:" + _UWS + r"|-){1,3}"
+_SPACE = r"\s\u0085\u00a0\u1680\u2000-\u200b\u2028\u2029\u202f\u205f\u3000"
+_UWS = (r"(?:[" + _SPACE + r"]|\\[nrt]|\\u(?:0009|000a|000d|0020|0085|00a0|1680|200[0-9ab]|202[89f]|205f|3000))")
+# Any run of whitespace, so an indented or re-wrapped continuation still joins its groups.
+_GSEP = r"(?:" + _UWS + r"|-)+"
 _MIXED = r"[a-z2-7]{16,}=*"
 # A 4-letter cue word before the first group stays visible, so the redaction keeps its context.
 _ANY = r"(?:(?!(?:totp|seed)" + _GSEP + r")[a-z2-7]{4}(?:" + _GSEP + r"[a-z2-7]{4}){3,}|[a-z2-7]{16,})=*"

@@ -212,3 +212,14 @@ def test_unicode_space_around_assignment(monkeypatch, scrub, text):
     for result in (scrub(text), json.loads(scrub(json.dumps({'text': text})))['text']):
         assert 'EFGH' not in result, result
     assert enrollment_frame(text) and enrollment_frame(json.dumps(text))
+
+
+@pytest.mark.parametrize('scrub', [redact.redact_sensitive_text, redact.redact_derived_text])
+@pytest.mark.parametrize('text', ['TOTP: ABCD EFGH\n    2345 67AB', 'TOTP: ABCD EFGH\u20282345 67AB',
+                                  'Setup key: ABCD  EFGH\r\n\t\t2345    67AB'])
+def test_indented_grouped_seed(monkeypatch, scrub, text):
+    from agent.redact_enrollment import enrollment_frame
+    monkeypatch.setattr(redact, '_redact_enabled', lambda: False)
+    for result in (scrub(text), json.loads(scrub(json.dumps({'text': text})))['text']):
+        assert not any(part in result for part in ('EFGH', '2345', '67AB')), result
+    assert enrollment_frame(text) and enrollment_frame(json.dumps(text))

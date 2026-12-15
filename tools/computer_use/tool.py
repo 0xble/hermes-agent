@@ -15,7 +15,7 @@ import logging
 import os
 import re
 
-from tools.computer_use.vault_guard import REFUSAL, WINDOW_ROLES, VaultWindowError, check_rows, guard_desktop, vault_app
+from tools.computer_use.vault_guard import NO_LABELS_HIDDEN as _NO_LABELS_HIDDEN, REFUSAL, WINDOW_ROLES, VaultWindowError, check_rows, guard_desktop, vault_app
 import sys
 import threading
 import uuid
@@ -729,8 +729,7 @@ def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEME
     if cap.png_b64 and not cap.labels_verified and not any(
             (e.label or "").strip() and (e.role or "").strip().lower() not in WINDOW_ROLES for e in cap.elements):
         cap = dataclasses.replace(cap, png_b64=None, image_mime_type=None, png_bytes_len=0,
-                                  note="<screenshot withheld: the window exposed no accessibility labels, so it could "
-                                       "not be checked for authenticator enrollment; the pixels stay hidden>")
+                                  note=_NO_LABELS_HIDDEN)
     v = _capture_view(cap, max_elements)
     lines = _capture_summary_lines(v)
     summary, extra = "\n".join(lines), None  # multimodal/aux paths use this; text paths append notes and rebuild
@@ -786,7 +785,7 @@ def _maybe_follow_capture(backend: ComputerUseBackend, res: ActionResult, do_cap
         # Recapture by ID: unrelated Linux windows may share an app name.
         exact = {k: (getattr(backend, "_last_target", None) or {}).get(k) for k in ("pid", "window_id")}
         target = exact if None not in exact.values() else {"app": getattr(backend, "_last_app", None)}
-        guard_desktop(backend, exact, sticky=True)  # checks the requested pair and the sticky input target
+        guard_desktop(backend, target, sticky=True)  # the target capture uses (full-screen included) and the sticky input pair
         fence()
         cap = backend.capture(mode=_capture_after_mode(), **target)
     except VaultWindowError:
