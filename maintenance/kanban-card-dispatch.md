@@ -109,7 +109,8 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
   before the weekly reset) and the 5-hour share held back for chats, day and night. A reserve-pool
   credential without a fresh, valid reading of both the weekly and the 5-hour window (finite
   utilization in 0..1, each reset still ahead), or unreadable proxy state, counts as exhausted for
-  cards only; its siblings are judged on their own. When credential-wide and model-specific readings
+  cards only; its siblings are judged on their own. A reading is fresh for
+  `max_reading_age_hours` (6 by default; 0 or less means any age, a malformed value keeps 6). When credential-wide and model-specific readings
   differ, the newer one decides, since Claude's unified windows are account-wide. Every
   dispatcher-admitted card turn, its retries, fallbacks, auxiliaries and delegates send
   `X-Hermes-Kanban-Card: <card id>` (`kanban_card_scope` in `agent/proxy_request_class.py`), so the

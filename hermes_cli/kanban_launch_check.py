@@ -180,8 +180,8 @@ def _cpa_key(cfg: Mapping[str, Any]) -> str:
 
 def read_cpa_files(cfg: Mapping[str, Any], *, now: Optional[float] = None,
                    fresh: bool = False) -> Optional[list[dict[str, Any]]]:
-    """CLIProxyAPI's credential listing, cached for a minute. None when unreadable: the caller
-    then treats its pools as unknown, never as exhausted."""
+    """CLIProxyAPI's credential listing, cached for a minute. None when unreadable: reserve pools
+    then count as exhausted for cards (floors unchecked); other pools count as unknown."""
     now = time.time() if now is None else now
     url = str(cfg.get("cpa_url") or "").rstrip("/")
     if not url:
@@ -282,7 +282,8 @@ def _windows(signals: Mapping[str, Any], now: float) -> list[tuple[str, float, O
         reset = _epoch(lower.get(prefix + "reset-at"))
         if reset is None:
             after = _float(lower.get(prefix + "reset-after-seconds"))
-            reset = now + after if after else None
+            # The derived deadline gets the same bound as a stated one: it may become a park deadline.
+            reset = _epoch(now + after) if after else None
         out.append(("week" if minutes >= 24 * 60 else "5h", used, reset))
     return out
 
@@ -321,7 +322,10 @@ def _below_floor(used: float, reserve: float) -> bool:
 
 def _reading_fresh(source: Optional[Mapping[str, Any]], cfg: Mapping[str, Any], now: float) -> bool:
     observed = _epoch((source or {}).get("observed_at"))
-    max_age = float(cfg.get("max_reading_age_hours") or 0) * 3600
+    hours = _float(cfg.get("max_reading_age_hours"))
+    if hours is None and cfg.get("max_reading_age_hours") not in (None, "", 0):
+        hours = DEFAULTS["max_reading_age_hours"]  # malformed: keep the shipped bound, never "any age"
+    max_age = (hours or 0) * 3600
     # A reading from the future is a clock or data fault, not freshness (5 minutes of skew allowed).
     return observed is not None and observed <= now + 300 and (max_age <= 0 or now - observed <= max_age)
 

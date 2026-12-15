@@ -710,3 +710,36 @@ def test_malformed_cpa_url_parks_through_the_dispatcher(kanban_home, monkeypatch
         assert spawned == []
         assert _get(conn, tid).status == "scheduled"
         assert [t for t, _ in result.launch_parked] == [tid]
+
+def test_absurd_relative_codex_reset_parks_through_the_dispatcher(kanban_home, monkeypatch):
+    """A Codex reset-after far past year 9999 is no deadline. On a mixed chain where Claude has no
+    fresh reading and Codex is exhausted, the card parks instead of reaching launch-anyway."""
+    codex = _codex("c", week=1.0)
+    signals = codex["quota"]["signals"]
+    for prefix in ("X-Codex-Primary-", "X-Codex-Secondary-"):
+        signals.pop(prefix + "Reset-At")
+        signals[prefix + "Reset-After-Seconds"] = "1e30"
+    files = [_claude("a", week=0.1, observed=NOW - 86400), codex]
+    monkeypatch.setattr(klc, "read_cpa_files", lambda *_a, **_k: files)
+    config = _config()
+    config["fallback_providers"] = [{"provider": "custom", "model": "gpt-6.2-sol", "base_url": CPA}]
+    windows = klc._windows(signals, NOW)
+    assert windows and all(reset is None for _, _, reset in windows)
+    monkeypatch.setattr(kbd, "_assignee_scope", _scope(config))
+    spawned = []
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="mixed chain", assignee="default")
+        result = kbd.dispatch_once(conn, spawn_fn=lambda *a, **k: spawned.append(a))
+        assert spawned == []
+        assert _get(conn, tid).status == "scheduled"
+        assert [t for t, _ in result.launch_parked] == [tid]
+
+
+@pytest.mark.parametrize("value", ["6h", "nan", "inf", True])
+def test_malformed_max_reading_age_keeps_the_shipped_bound(kanban_home, cpa, value):
+    """A malformed age bound neither raises into launch-anyway nor accepts readings of any age."""
+    cfg = klc.settings(_config(max_reading_age_hours=value))
+    stale = _claude("a", week=0.1, observed=NOW - 7 * 3600)
+    fresh = _claude("b", week=0.1)
+    assert klc.judge_pool([stale], "claude", "claude-sonnet-5-5", "P2", cfg, NOW).usable is False
+    assert klc.judge_pool([fresh], "claude", "claude-sonnet-5-5", "P2", cfg, NOW).usable is True
