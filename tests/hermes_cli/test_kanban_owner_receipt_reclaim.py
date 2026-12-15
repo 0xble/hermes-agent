@@ -202,7 +202,7 @@ def test_late_binding_without_settlement_never_replays(board, early_tick):
     run = board.dead_attempt(admission=('unknown', None))
     if early_tick:
         kbd.dispatch_once(board.conn, max_spawn=0)
-    board.event('t_ghost', run, 'worker_bound', {'pid': _absent_pid(), 'started_at': FINGERPRINT}, NOW)
+    board.event('t_ghost', run, 'worker_bound', {'pid': _absent_pid(), 'started_at': FINGERPRINT}, NOW - 400)
     board.conn.commit()
     kbd.dispatch_once(board.conn, max_spawn=0)
     assert board.state('t_ghost')['current_run_id'] == run
@@ -211,24 +211,89 @@ def test_late_binding_without_settlement_never_replays(board, early_tick):
 
 @pytest.mark.parametrize('run_heartbeat', [False, True], ids=['startup', 'mid-run'])
 def test_late_binding_under_a_live_owner_holds_until_settled(board, run_heartbeat):
-    """Launcher and interpreter dead, owner still live, admission not yet settled ``unknown``:
-    no sweep may replay it before or after the owner settles. A run that heartbeated is
-    mid-run loss and keeps its existing crash booking."""
+    """Launcher and interpreter dead, owner still live, admission not yet settled: no sweep may
+    replay it, heartbeat or not. The owner's loss note plus ``unknown`` is its crash verdict."""
     run = board.dead_attempt(worker_bound=True, owner_pid=os.getpid(),
                              owner_birth=worker_birth(psutil.Process()), admission=('started', None))
     if run_heartbeat:
         board.conn.execute('UPDATE task_runs SET last_heartbeat_at=? WHERE id=?', (NOW - 600, run))
         board.conn.commit()
-        assert kbd.detect_crashed_workers(board.conn) == ['t_ghost']
-        return
+    assert kbd.detect_crashed_workers(board.conn) == []
     assert kb.release_stale_claims(board.conn) == 0
     kbd.dispatch_once(board.conn, max_spawn=0)
-    with sqlite3.connect(board.ledger) as store:  # the owner's _settle_lost lands
+    with sqlite3.connect(board.ledger) as store:  # unknown alone is not the owner's verdict
         store.execute("UPDATE session_admissions SET status='unknown'")
     kbd.dispatch_once(board.conn, max_spawn=0)
     assert kb.release_stale_claims(board.conn) == 0
     assert (board.state('t_ghost')['status'], board.state('t_ghost')['current_run_id']) == ('running', run)
-    assert [e['kind'] for e in board.events('t_ghost')].count('admission_stalled') == 1
+    stalled = [json.loads(e['payload']) for e in board.events('t_ghost') if e['kind'] == 'admission_stalled']
+    assert [p['stage'] for p in stalled] == ['unsettled' if run_heartbeat else 'bound']
+    board.event('t_ghost', run, 'worker_lost', {'reason': 'EOFError', 'claim_lock': board.state('t_ghost')['claim_lock'],
+                                                'run_id': run, 'bound': True}, NOW)
+    board.conn.commit()  # _settle_lost: the note lands, then unknown
+    assert kbd.detect_crashed_workers(board.conn) == ['t_ghost']
+    assert board.conn.execute('SELECT outcome FROM task_runs WHERE id=?', (run,)).fetchone()[0] == 'crashed'
+
+
+@pytest.mark.parametrize('order', ['note-then-started', 'foreign-claim-note'])
+def test_a_loss_note_without_the_owner_settling_never_releases(board, order):
+    """The note alone is ``_settle_lost`` in flight; a note for another claim says nothing."""
+    run = board.dead_attempt(worker_bound=True, heartbeat_age=600, admission=('started' if order ==
+                             'note-then-started' else 'unknown', None))
+    lock = board.state('t_ghost')['claim_lock'] if order == 'note-then-started' else 'other:1'
+    board.event('t_ghost', run, 'worker_lost', {'reason': 'x', 'claim_lock': lock, 'run_id': run}, NOW)
+    board.conn.commit()
+    assert kbd.detect_crashed_workers(board.conn) == []
+    assert kb.release_stale_claims(board.conn) == 0
+    assert board.state('t_ghost')['current_run_id'] == run
+
+
+def test_a_heartbeated_run_with_an_exact_result_is_a_settled_crash(board):
+    run = board.dead_attempt(worker_bound=True, heartbeat_age=600, admission=('started', None))
+    bound = json.loads(board.conn.execute("SELECT payload FROM task_events WHERE kind='worker_bound'").fetchone()[0])
+    board.event('t_ghost', run, 'worker_result', {'pid': bound['pid'], 'claim_lock': bound['claim_lock'],
+                                                  'exit_code': 1, 'last_output': ''}, NOW)
+    board.conn.commit()
+    assert kbd.detect_crashed_workers(board.conn) == ['t_ghost']
+
+
+@pytest.mark.parametrize('bound_age, heartbeat, reported', [
+    (60, False, False),     # healthy start: bound just now, first heartbeat still on its way
+    (200, False, False),    # bound just before the sweep: its own grace has not run out
+    (301, False, True),     # bound, both pids alive, no heartbeat: wedged startup
+    (400, True, False),     # heartbeat landed: progress, never reported
+], ids=['healthy', 'just-bound', 'wedged', 'heartbeat'])
+def test_a_live_bound_startup_is_reported_once_after_its_own_grace(board, bound_age, heartbeat, reported):
+    pid = os.getpid()
+    run = board.dead_attempt(worker_pid=pid, worker_fingerprint=kbd._process_fingerprint(pid),
+                             owner_pid=pid, owner_birth=worker_birth(psutil.Process()), admission=('started', None),
+                             expires_age_seconds=-3600)
+    board.event('t_ghost', run, 'worker_bound',
+                {'pid': pid, 'claim_lock': board.state('t_ghost')['claim_lock'],
+                 'started_at': kbd._process_fingerprint(pid)}, NOW - bound_age)
+    if heartbeat:
+        board.conn.execute('UPDATE task_runs SET last_heartbeat_at=? WHERE id=?', (NOW - 10, run))
+    board.conn.commit()
+    from hermes_cli.kanban_owner_recovery import report_unbound_attempts
+    for _ in range(2):
+        report_unbound_attempts(board.conn)
+    assert [e['kind'] for e in board.events('t_ghost')].count('admission_stalled') == int(reported)
+    assert (board.state('t_ghost')['status'], board.state('t_ghost')['current_run_id']) == ('running', run)
+
+
+def test_a_heartbeat_racing_the_report_wins(board, monkeypatch):
+    from hermes_cli import kanban_owner_recovery as recovery
+    run = board.dead_attempt(worker_bound=True, admission=('started', None))
+    real = recovery._admission_row
+
+    def heartbeat_during_ledger_read(*args, **kwargs):
+        board.conn.execute('UPDATE task_runs SET last_heartbeat_at=? WHERE id=?', (NOW, run))
+        board.conn.commit()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(recovery, '_admission_row', heartbeat_during_ledger_read)
+    recovery.report_unbound_attempts(board.conn)
+    assert 'admission_stalled' not in [e['kind'] for e in board.events('t_ghost')]
 
 
 def test_a_dead_launcher_with_a_live_bound_interpreter_holds_until_settled(board):
@@ -237,7 +302,7 @@ def test_a_dead_launcher_with_a_live_bound_interpreter_holds_until_settled(board
     run = board.dead_attempt(owner_pid=os.getpid(), owner_birth=worker_birth(psutil.Process()),
                              admission=('started', None))
     board.event('t_ghost', run, 'worker_bound',
-                {'pid': os.getpid(), 'started_at': kbd._process_fingerprint(os.getpid())}, NOW)
+                {'pid': os.getpid(), 'started_at': kbd._process_fingerprint(os.getpid())}, NOW - 400)
     board.conn.commit()
     assert owner_reclaim_blocked(board.conn, 't_ghost') is True
     assert kb.release_stale_claims(board.conn) == 0

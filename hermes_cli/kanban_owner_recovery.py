@@ -161,35 +161,72 @@ def owner_attempt_provably_over(conn, task_id) -> bool:
     return True
 
 
+STARTUP_PROGRESS_GRACE_SECONDS = 300
+
+
+def _run_progress(conn, task_id):
+    """``(run_id, heartbeat)`` of the current running run with no result or stall report yet."""
+    run = conn.execute(
+        "SELECT r.id, r.last_heartbeat_at FROM tasks t JOIN task_runs r ON r.id=t.current_run_id "
+        "WHERE t.id=? AND r.task_id=t.id AND t.status='running' AND r.status='running'",
+        (task_id,)).fetchone()
+    if run is None or _has_execution_event(conn, task_id, ('admission_stalled', 'worker_result')):
+        return None
+    return run['id'], run['last_heartbeat_at']
+
+
+def _stall_stage(conn, task_id, now):
+    """Why the current run needs its owner, or None. Startup must reach a first heartbeat within
+    the grace after its latest startup milestone, whether or not its pids are alive. A run the
+    unsettled-execution fence holds is reported once its last sign of life is that old."""
+    from hermes_cli import kanban_db as kb
+    progress = _run_progress(conn, task_id)
+    if progress is None:
+        return None
+    run_id, heartbeat_at = progress
+    started, milestone = conn.execute(
+        "SELECT r.started_at, (SELECT MAX(e.created_at) FROM task_events e WHERE e.task_id=r.task_id "
+        "AND e.run_id=r.id AND e.kind IN ('spawned','worker_registered','owner_admitted','worker_bound')) "
+        "FROM task_runs r WHERE r.id=?", (run_id,)).fetchone()
+    signs = [kb._to_epoch(v) for v in (started, milestone, heartbeat_at)]
+    signs = [v for v in signs if v is not None]
+    if not signs or now - max(signs) < STARTUP_PROGRESS_GRACE_SECONDS:
+        return None
+    if heartbeat_at is None:
+        return 'bound' if _has_execution_event(conn, task_id, ('worker_bound',)) else 'unbound'
+    return 'unsettled' if unsettled_execution(conn, task_id) else None
+
+
 def report_unbound_attempts(conn):
-    """Wake the owning topic once per run, even when the submitter still answers polls."""
+    """Wake the owning topic once per run that stopped progressing before settlement.
+
+    Reporting never releases a claim or authorizes a replay, and live pids do not hide a stall.
+    """
     import logging
     from hermes_cli import kanban_db as kb
-    cutoff = int(time.time()) - 300
+    now = int(time.time())
     candidates = conn.execute(
-        "SELECT t.id, r.id AS run_id FROM tasks t JOIN task_runs r ON r.id=t.current_run_id "
+        "SELECT t.id FROM tasks t JOIN task_runs r ON r.id=t.current_run_id "
         "WHERE t.status='running' AND r.status='running' AND r.task_id=t.id AND r.started_at<=? "
-        "AND EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=t.id AND e.run_id=r.id "
-        "AND e.kind IN ('spawned','worker_registered','owner_admitted') AND e.created_at<=?) "
         "AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=t.id AND e.run_id=r.id "
-        "AND (e.kind IN ('admission_stalled','worker_result') OR "
-        "(e.kind='worker_bound' AND r.last_heartbeat_at IS NOT NULL)))", (cutoff, cutoff)).fetchall()
-    for task_id, run_id in candidates:
-        # Do not hold the board writer across a read of another profile's state.db.
+        "AND e.kind IN ('admission_stalled','worker_result'))",
+        (now - STARTUP_PROGRESS_GRACE_SECONDS,)).fetchall()
+    for (task_id,) in candidates:
+        # Owner ledgers are read before the board writer is taken, never under it.
+        progress = _run_progress(conn, task_id)
+        stage = _stall_stage(conn, task_id, now)
+        if stage is None:
+            continue
         row = _admission_row(_owner_receipt(conn, task_id))
         status = row[0] if row else 'unverified'
         with kb.write_txn(conn):
-            if (kb._current_run_id(conn, task_id) != run_id
-                    or _has_execution_event(conn, task_id, ('admission_stalled', 'worker_result'))):
+            # A heartbeat, result or report that landed since the first look wins.
+            if _run_progress(conn, task_id) != progress:
                 continue
-            if _has_execution_event(conn, task_id, ('worker_bound',)) and not (
-                    _host_local_lock(kb.get_task(conn, task_id).claim_lock)
-                    and (bound_interpreter_gone(conn, task_id) or _launcher_gone(conn, task_id))
-                    and owner_reclaim_blocked(conn, task_id, crash_sweep=True)):
-                continue
-            kb._append_event(conn, task_id, 'admission_stalled', {'admission': status}, run_id=run_id)
-        logging.getLogger(__name__).error('Kanban %s run %s stalled at startup after 5 minutes, admission %s',
-                                          task_id, run_id, status)
+            kb._append_event(conn, task_id, 'admission_stalled', {'admission': status, 'stage': stage},
+                             run_id=progress[0])
+        logging.getLogger(__name__).error('Kanban %s run %s stopped progressing (%s), admission %s',
+                                          task_id, progress[0], stage, status)
 
 
 def owner_attempt_note(conn, task_id, lost=None) -> str:
@@ -412,7 +449,7 @@ def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False) -> bool:
     the shape that used to be unreclaimable forever, because ``bound_interpreter_gone`` was the
     only override and it needs the ``worker_bound`` event that run never wrote.
     """
-    if _late_bind_unsettled(conn, task_id):
+    if unsettled_execution(conn, task_id):
         return True
     if not owner_reclaim_paused(conn, task_id):
         return False
@@ -421,28 +458,47 @@ def owner_reclaim_blocked(conn, task_id, *, crash_sweep=False) -> bool:
     return not owner_attempt_provably_over(conn, task_id)
 
 
-def _late_bind_unsettled(conn, task_id) -> bool:
-    """A late bind is not a result. Before the run's first heartbeat, a dead bound interpreter
-    holds the claim until the owner settles terminal or records an exact exit, even while the
-    owner gateway is live and its ledger still says ``started`` (``_settle_lost`` in flight)."""
-    # A dead launcher holds it the same way while the bound interpreter is still live: that
-    # interpreter can still execute until _watch_submitter stops it. With a live launcher the
-    # run is the intentional timeout path's, which signals it.
+def _execution_settled(conn, task_id, receipt) -> bool:
+    """Whether an authority settled the exact attempt: its own result under this claim, a
+    terminal admission, or the owner's loss record for this claim after it settled ``unknown``.
+    Heartbeats and dead processes are evidence of activity, never of settlement."""
+    task = conn.execute('SELECT worker_pid, claim_lock FROM tasks WHERE id=?', (task_id,)).fetchone()
+    if task is None:
+        return False
+    if managed_run_exit_code(conn, task_id, task['worker_pid'], task['claim_lock']) is not None:
+        return True
+    admission = _admission_row(receipt)
+    if admission is None:
+        return False
+    if admission[0] == 'terminal':
+        return True
+    # ``_settle_lost`` writes the loss note first, then settles ``unknown``: the pair is the owner's
+    # verdict on a crash. ``started`` with a note is that interval, still in flight.
+    lost = _latest_run_event(conn, task_id, 'worker_lost')
+    return (admission[0] == 'unknown' and isinstance(lost.get('claim_lock'), str)
+            and lost['claim_lock'] == task['claim_lock'])
+
+
+def unsettled_execution(conn, task_id) -> bool:
+    """One decision for every sweep: a bound owner attempt that lost its launcher or interpreter
+    may have executed, so it is never reissued until it is settled (``_execution_settled``)."""
     receipt = _owner_receipt(conn, task_id)
     if receipt is None or not _has_execution_event(conn, task_id, ('worker_bound',)):
         return False
     if not (bound_interpreter_gone(conn, task_id) or _launcher_gone(conn, task_id)):
-        return False
-    run = conn.execute(
-        "SELECT r.last_heartbeat_at, t.worker_pid, t.claim_lock FROM tasks t "
-        "JOIN task_runs r ON r.id=t.current_run_id WHERE t.id=? AND r.task_id=t.id",
-        (task_id,)).fetchone()
-    if run is None or run['last_heartbeat_at'] is not None:
-        return False
-    admission = _admission_row(receipt)
-    if admission is not None and admission[0] == 'terminal':
-        return False
-    return managed_run_exit_code(conn, task_id, run['worker_pid'], run['claim_lock']) is None
+        return False  # both live: each path's own liveness rule applies (timeout may signal)
+    return not _execution_settled(conn, task_id, receipt)
+
+
+def wait_for_bound_exit(conn, task_id, attempts=10, delay=0.5):
+    """After this host signalled a run's launcher, give its bound interpreter ~5 s to follow it
+    (``_watch_submitter`` polls each second). Outside the write transaction, like the kill wait."""
+    if not _has_execution_event(conn, task_id, ('worker_bound',)):
+        return
+    for _ in range(attempts):
+        if bound_interpreter_gone(conn, task_id):
+            return
+        time.sleep(delay)
 
 
 def owner_reclaim_blocked_after_kill(conn, task_id, *, signalled: bool) -> bool:
