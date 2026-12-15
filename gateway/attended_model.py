@@ -378,6 +378,190 @@ def resolve_attended_model(
     )
 
 
+def _configured_primary_entry(config: Mapping[str, Any]) -> tuple[dict[str, Any], str] | None:
+    """The configured primary as a hand-written ``fallback_providers`` entry plus its endpoint, or None.
+
+    Only a named provider (``providers:``) that the fallback path binds through
+    its own definition becomes ``{provider, model}``: that definition alone supplies endpoint, key
+    and transport, exactly as for a hand-written entry. Every other primary adds no entry, so the
+    configured chain stays as it is rather than gaining a route the fallback path would bind
+    differently: a direct route whose endpoint, key or ``api_mode`` lives in the ``model:`` block, an
+    alias that brings its own endpoint or key, a name a built-in branch claims (``custom:openrouter``),
+    an undefined or disabled name, and an unset or ``auto`` provider.
+    """
+    from hermes_cli.model_alias_runtime import ROUTE_BINDING_KEYS, resolve_default_route, resolve_model_alias
+
+    try:
+        route = resolve_default_route(dict(config))
+        alias = resolve_model_alias(route.name, dict(config)) if route.name else None
+    except (ValueError, TypeError):
+        logger.warning("attended fallback: configured default route unavailable; keeping fallback chain")
+        return None
+    model, provider = str(route.model or "").strip(), str(route.provider or "").strip()
+    raw_model = config.get("model")
+    model_cfg: Mapping[str, Any] = raw_model if isinstance(raw_model, Mapping) else {}
+    if (not model or not _binds_named_definition(provider) or (alias and (alias.base_url or alias.api_key))
+            or any(model_cfg.get(key) for key in (*ROUTE_BINDING_KEYS, "openai_runtime"))):
+        return None
+    definition = _named_definition(provider, config, resolve_credentials=True)
+    if not definition or not _swap_reproduces(provider, definition, config):
+        return None
+    return {"model": model, "provider": provider}, _endpoint(definition)
+
+
+def _binds_named_definition(provider: str) -> bool:
+    """Whether the fallback client resolver binds ``provider`` through its ``providers:`` definition
+    alone. Only the explicit ``custom:<name>`` spelling qualifies: a bare name is first checked
+    against the built-in registry, whose miss path reads live config. A name rewritten by an alias,
+    claimed by a dedicated built-in branch (``custom:openrouter``), a local-server alias or the
+    ``moa``/``main`` virtual providers can bind another endpoint or credential than that definition."""
+    from agent.auxiliary_client import _EXPLICIT_PROVIDER_BRANCHES, _LOCAL_SERVER_ALIASES, _normalize_aux_provider
+    original = (provider or "").strip().lower()
+    if not original.startswith("custom:"):
+        return False
+    name = original.removeprefix("custom:").strip()
+    return bool(name) and name not in (
+        *_EXPLICIT_PROVIDER_BRANCHES, *_LOCAL_SERVER_ALIASES, "moa", "main", "azure-foundry", "actual") and _normalize_aux_provider(original) == name
+
+
+def _named_definition(
+    provider: str, config: Mapping[str, Any], *, resolve_credentials: bool,
+) -> Mapping[str, Any] | None:
+    """Match only explicit providers: entries. Bare-name lookup can read live config on a
+    registry miss, and the legacy custom_providers: view drops command credentials."""
+    from hermes_cli.runtime_provider_custom import _match_new_style_provider, _normalize_custom_provider_name
+    name = _normalize_custom_provider_name(provider or "")
+    providers = config.get("providers")
+    if not name.startswith("custom:") or not isinstance(providers, dict):
+        return None
+    found = _match_new_style_provider(name, providers, resolve_credentials=resolve_credentials)
+    return found[0] if found else None
+
+
+def _endpoint(definition: Mapping[str, Any]) -> str:
+    return str(definition.get("base_url") or "").strip().rstrip("/")
+
+
+def _same_primary_credential(resolved: Mapping[str, Any], config: Mapping[str, Any]) -> bool:
+    """Primary tries its pool first, while the fallback prefers the definition's key.
+
+    Inspect stored rows without selecting, seeding or rotating a credential at each boundary, and
+    check what an empty pool would seed from this snapshot. Only the same key may stand in for the
+    definition's credential: a static row carrying it, or the sanitized config seed whose fingerprint
+    matches it.
+    """
+    from agent.credential_persistence import fingerprint_secret_value
+    from agent.credential_pool import CUSTOM_POOL_PREFIX, _iter_custom_providers, custom_provider_pool_key_candidates
+    from hermes_cli.auth import read_credential_pool
+    from hermes_cli.runtime_provider import has_usable_secret
+
+    key = str(resolved.get("api_key") or "").strip()
+    owner = resolved.get("provider_key")
+    raw = config["providers"].get(owner)
+    if not isinstance(raw, dict) or not has_usable_secret(key):
+        return False
+    if any(raw.get(k) for k in ("api_key", "apiKey")) and (raw.get("key_env") or raw.get("api_key_env")):
+        return False
+    candidates = custom_provider_pool_key_candidates(_endpoint(resolved), owner, config=dict(config))
+    if not candidates:
+        return False
+    # The compatibility view an empty ``custom:<name>`` pool seeds from: exactly one entry may own the
+    # name, and its inline key (if any) must be this key.
+    seeds: dict[str, list[Mapping[str, Any]]] = {}
+    for name, entry in _iter_custom_providers(dict(config)):
+        seeds.setdefault(f"{CUSTOM_POOL_PREFIX}{name}", []).append(entry)
+    for name in candidates:
+        owners = seeds.get(name, [])
+        if len(owners) > 1 or any(str(entry.get("api_key") or "").strip() not in ("", key) for entry in owners):
+            return False
+    try:
+        pools = read_credential_pool(None)
+    except OSError:
+        return False  # auth already logged the failed read; keep the configured chain
+    fingerprint = fingerprint_secret_value(key)
+
+    def same_key(row: Any) -> bool:
+        if not isinstance(row, dict) or row.get("auth_type") != "api_key" or row.get("agent_key") or row.get("refresh_token"):
+            return False
+        if "access_token" in row:
+            return row["access_token"] == key
+        return str(row.get("source") or "").startswith("config:") and row.get("secret_fingerprint") == fingerprint
+
+    for name in candidates:
+        rows = pools.get(name, [])
+        if not isinstance(rows, list) or not all(same_key(row) for row in rows):
+            return False
+    return True
+
+
+def _swap_reproduces(provider: str, resolved: Mapping[str, Any], config: Mapping[str, Any]) -> bool:
+    """Whether the fallback swap binds this named definition exactly as the primary runtime does.
+
+    It must carry its own resolved key (inline, or ``key_env`` set in this profile's scope): the
+    runtime and fallback credential ladders diverge below that (pools, host-gated environment keys).
+    It must declare its transport: the fallback re-detects an undeclared one from the model and host
+    (``gpt-5.x`` → Responses), where the primary keeps the URL default. A command credential, custom
+    headers or URL query parameters are left out, since the swap installs only the cleaned URL and a
+    static key for some transports.
+    """
+    from urllib.parse import urlsplit
+    from hermes_cli.providers import is_actual_route
+    base_url = str(resolved.get("base_url") or "")
+    if urlsplit(base_url).query or is_actual_route(provider, base_url):
+        return False
+    if resolved.get("key_cmd") or resolved.get("extra_headers"):
+        return False
+    if resolved.get("api_mode") not in {"chat_completions", "codex_responses", "anthropic_messages"}:
+        return False
+    return _same_primary_credential(resolved, config)
+
+
+def attended_fallback_chain(
+    chain: list[dict[str, Any]] | None, decision: Any, config: Mapping[str, Any] | None,
+    serving: tuple[str, str] | None = None,
+) -> list[dict[str, Any]] | None:
+    """Put the attended route in front of the configured route instead of in place of it.
+
+    While the agent serves the attended model, its fallbacks start with the configured primary and
+    then the configured ``fallback_providers``. Any other decision, or an attended decision the agent
+    does not serve (an unavailable attended provider that kept the default, a switch not yet applied),
+    keeps the configured chain unchanged, so the chain always follows the live route. ``serving`` is
+    the agent's live ``(model, base_url)``; with it, the agent counts as serving the attended route
+    only on the attended model at the endpoint the attended ``custom:<name>`` definition names, so a
+    channel route serving the same model elsewhere keeps its own chain.
+    """
+    if decision is None or getattr(decision, "reason", "") != "attended":
+        return chain
+    if serving is not None:
+        attended_def = _named_definition(decision.provider, config or {}, resolve_credentials=False)
+        if (serving[0] != decision.model or attended_def is None
+                or str(serving[1] or "").strip().rstrip("/") != _endpoint(attended_def)):
+            return chain
+    from hermes_cli.fallback_config import _entry_identity
+
+    def route(entry: Mapping[str, Any]) -> tuple[str, str, str]:
+        # Full identity: an entry with its own explicit endpoint is a different route.
+        return _entry_identity(dict(entry))
+
+    found = _configured_primary_entry(config or {})
+    if found is None:
+        return chain
+    primary, primary_url = found
+    if serving is not None and (serving[0], str(serving[1] or "").strip().rstrip("/")) == (
+            primary["model"], primary_url):
+        return chain  # the agent is on the configured primary itself
+    attended = route({"provider": decision.provider, "model": decision.model})
+    if route(primary) == attended:
+        return chain
+    excluded = {attended, route(primary)}
+    return [primary, *(entry for entry in (chain or []) if route(entry) not in excluded)]
+
+
+def serving_route(agent: Any) -> tuple[str, str]:
+    """The agent's live ``(model, base_url)``, which ``attended_fallback_chain`` composes against."""
+    return str(getattr(agent, "model", "") or ""), str(getattr(agent, "base_url", "") or "")
+
+
 def is_genuine_user_message(event: Any) -> bool:
     """Return true only for a human message that should reset attended idle time."""
     if event is None or bool(getattr(event, "internal", False)):
