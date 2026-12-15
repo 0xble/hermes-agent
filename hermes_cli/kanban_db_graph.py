@@ -137,7 +137,7 @@ def decompose_triage_task(
     """
     from hermes_cli.kanban_db import (
         _canonical_assignee, _link, _append_event, _insert_comment,
-        write_txn, recompute_ready,
+        write_txn, recompute_ready, auto_triage_held,
     )
 
     if not children:
@@ -154,7 +154,7 @@ def decompose_triage_task(
             "SELECT id, status, tenant, workspace_kind, workspace_path, mapping "
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
-        if root_row is None or root_row["status"] != "triage":
+        if root_row is None or root_row["status"] != "triage" or auto_triage_held(conn, task_id, author):
             return None
         # Dependency links alone do not imply lineage. The completion event is
         # committed with the graph, and survives re-triage or unlinking.

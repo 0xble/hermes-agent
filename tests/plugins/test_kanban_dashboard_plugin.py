@@ -64,7 +64,7 @@ def client(kanban_home):
 # ---------------------------------------------------------------------------
 
 def test_board_empty(client):
-    r = client.get("/api/plugins/kanban/board")
+    r = client.get("/api/plugins/kanban/board?include_cancelled=true")
     assert r.status_code == 200
     data = r.json()
     # All canonical columns present (triage + the rest), each empty.
