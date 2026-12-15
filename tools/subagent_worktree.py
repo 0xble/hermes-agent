@@ -124,15 +124,12 @@ def _cleanup_failed_add(repo_root: str, wt_path: Path, branch: str, owns_path: b
     """Remove the partial checkout, Git's ``initializing`` lock and new branch a failed add left behind.
 
     ``worktree add`` is not transactional: killed mid-checkout it strands an indexless tree locked
-    ``initializing`` that no sweep may reclaim. Shares ``hermes -w``'s holder-proven cleanup.
+    ``initializing`` that no sweep may reclaim. Shares ``hermes -w``'s holder-proven (fail-soft) cleanup.
     """
     if not owns_path:
         return
-    try:
-        from hermes_cli.worktree_ops import _cleanup_failed_worktree_add
-        _cleanup_failed_worktree_add(repo_root, wt_path, branch, branch_existed=branch_existed)
-    except Exception as exc:
-        logger.debug("subagent worktree: cleanup after failed add: %s", exc)
+    from hermes_cli.worktree_ops import _cleanup_failed_worktree_add
+    _cleanup_failed_worktree_add(repo_root, wt_path, branch, branch_existed=branch_existed)
 
 
 def _base_payload(info: dict[str, str]) -> dict[str, Any]:
