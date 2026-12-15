@@ -214,6 +214,45 @@ def follows(row):
     return automation.get('follows_topic') is True and topic_note(row)
 
 
+def relay_note(row):
+    """Whether *row* is this relay's note into a topic, pinned or not, on either lane."""
+    if not topic_note(row):
+        return False
+    identity = json.loads(row['request_id'])
+    return identity[0] == 'relay-topic' or identity[:2] == ['plugin', PRODUCER]
+
+
+# A copy of the wake that never ran: cancelled before any claim gave it a generation.
+_UNRUN = "status='terminal' AND outcome='cancelled' AND generation IS NULL"
+
+
+def _ran_elsewhere(conn, row):
+    """Whether another copy of *row*'s wake (either lane's identity, any conversation) was claimed:
+    a wake runs once, so this copy must not."""
+    identities = (row['request_id'], _other_identity(row['request_id']))
+    return conn.execute(
+        f"SELECT 1 FROM session_admissions WHERE principal_id=? AND request_id IN (?,?) AND admission_id!=? "
+        f"AND status!='queued' AND NOT ({_UNRUN}) LIMIT 1",
+        (row['principal_id'], *identities, row['admission_id'])).fetchone() is not None
+
+
+def _retire_if_ran(authority, row, session_id):
+    """Cancel and retire the queued *row* on *session_id* when another copy of its wake already ran."""
+    from hermes_state_runtime import _epoch
+
+    def write(conn):
+        _epoch(conn, authority.epoch)
+        current = conn.execute('SELECT status, target_session_id FROM session_admissions WHERE admission_id=?',
+                               (row['admission_id'],)).fetchone()
+        if current is None or tuple(current) != ('queued', session_id) or not _ran_elsewhere(conn, row):
+            return False
+        conn.execute("UPDATE session_admissions SET status='terminal',outcome='cancelled' "
+                     "WHERE admission_id=? AND status='queued'", (row['admission_id'],))
+        _retire_identity(conn, row['admission_id'])
+        return True
+    return authority.db._execute_write(write, session_ids=(session_id,))
+
+
 class NoteDeferred(Exception):
     """The topic's current conversation cannot take the note yet (its FIFO is at the cap): nothing
     changed, and the drain retries with its storage backoff."""
@@ -227,16 +266,23 @@ class Retarget(Enum):
 
 
 def claim_while_routed(authority, ref, row, claim):
-    """*claim*, run in the route's flight while the topic still routes to *ref* when *row* is a
-    topic note; any other row's claim unchanged."""
-    if not follows(row):
+    """*claim*, run in the route's flight when *row* is a relay note, pinned or not: only while the
+    topic still routes to *ref*'s live (unsuspended) conversation and no other copy of the wake ran.
+    Every copy of one wake claims under the same flight, so two copies never both start. Any other
+    row's claim is unchanged."""
+    if not relay_note(row):
         return claim
     store, key = authority.runner.session_store, row['payload']['native_text_v1']['route']
 
     def guarded():
         with store.exclusive_route(key):
-            if authority.logical_owner(store.peek_session_id(key)) != ref.session_id:
+            entry = store.lookup_by_session_key(key)
+            if (entry is None or entry.suspended
+                    or authority.logical_owner(entry.session_id) != ref.session_id):
                 raise RuntimeStoreError('admission_conflict', field='automation_target_rebound')
+            with authority.db._read_ctx() as conn:
+                if _ran_elsewhere(conn, row):
+                    raise RuntimeStoreError('admission_conflict', field='wake_ran')
             return claim()
     return guarded
 
@@ -256,7 +302,7 @@ async def retarget(authority, ref, row):
     from gateway.session_runtime_workers import tracked_write
     from gateway.session_store_async import run_store_call
 
-    if not topic_note(row):
+    if not relay_note(row):
         return Retarget.NONE
     envelope = row['payload']['native_text_v1']
     key, runner = envelope['route'], authority.runner
@@ -265,6 +311,14 @@ async def retarget(authority, ref, row):
         return Retarget.NONE
     store = runner.session_store
     async with _topic_lock(authority, key):
+        def retire():
+            with store.exclusive_route(key):
+                return _retire_if_ran(authority, row, ref.session_id)
+        if await tracked_write(authority, retire):
+            # Another copy of this wake already ran (a retry on the conversation a rollback left):
+            # this one never runs.
+            authority._settle_cancelled(ref, row['admission_id'])
+            return Retarget.MOVED
         entry = await run_store_call(store.settled_live_route, key)
         if not follows(row):
             here = (entry is not None and not entry.suspended
@@ -415,18 +469,41 @@ def lock_refusal(exc):
         isinstance(exc, sqlite3.OperationalError) and is_sqlite_lock_error(exc))
 
 
-def _held(authority, key, owner, identities):
-    """(admission id, text) this wake already holds in *owner*, the topic's current conversation,
-    under either lane's identity. The ledger's identity is (principal, target, request): a key since
-    rebound to another session holds nothing for this wake."""
+class _Copy(NamedTuple):
+    admission_id: str
+    target: str
+    text: Optional[str]
+    unrun: bool  # cancelled before it ever ran
+
+
+def _copies(authority, key, identities):
+    """Every copy of this wake in the ledger, on any conversation, under either lane's identity."""
     with authority.db._read_ctx() as conn:
-        for identity in identities:
-            row = conn.execute('SELECT admission_id, payload_json FROM session_admissions '
-                               'WHERE principal_id=? AND target_session_id=? AND request_id=?',
-                               ('automation:' + key, owner, identity)).fetchone()
-            if row is not None:
-                return row[0], json.loads(row[1]).get('text')
-    return None
+        rows = conn.execute(
+            f"SELECT admission_id, target_session_id, payload_json, ({_UNRUN}) FROM session_admissions "
+            f"WHERE principal_id=? AND request_id IN (?,?) ORDER BY seq",
+            ('automation:' + key, *identities)).fetchall()
+    return [_Copy(row[0], row[1], json.loads(row[2]).get('text'), bool(row[3])) for row in rows]
+
+
+def _held(authority, key, owner, identities, content):
+    """``(adopted, reason, admission_id)`` for a retry of this wake, or None when nothing holds it.
+    Other text under a correlation any live copy carries is a conflict, wherever that copy is. The
+    ledger's identity is (principal, target, request), so only *owner*, the topic's current
+    conversation, can adopt it: a copy elsewhere is deduplicated when one of them claims (no two
+    copies of a wake ever both run). A copy here that was cancelled before it ran is reported
+    cancelled, never adopted."""
+    copies = _copies(authority, key, identities)
+    if any(copy.text != content for copy in copies if not copy.unrun):
+        return False, 'admission_conflict', None
+    here = sorted((copy for copy in copies if copy.target == owner), key=lambda copy: copy.unrun)
+    if not here:
+        return None
+    if here[0].unrun:
+        return False, 'cancelled', None
+    if here[0].text != content:
+        return False, 'admission_conflict', None
+    return True, 'adopted', here[0].admission_id
 
 
 def _identity(key, delivery):
@@ -447,17 +524,15 @@ async def settle_held(authority, delivery, key, session_id, content):
 
     def read():
         return _held(authority, key, authority.logical_owner(session_id),
-                     (_identity(key, delivery), _keyed_identity(key, delivery)))
+                     (_identity(key, delivery), _keyed_identity(key, delivery)), content)
     held = await run_store_call(read)
     if held is None:
         return None
     delivery.session_key, delivery.session_id = key, session_id
     delivery.started = True
-    if held[1] != content:
-        delivery.finish(False, 'admission_conflict')
-        return False
-    delivery.finish(True, 'adopted', admission_id=held[0])
-    return True
+    accepted, reason, admission_id = held
+    delivery.finish(accepted, reason, admission_id=admission_id)
+    return accepted
 
 
 def _authorized(runner, source, adapter):
