@@ -588,6 +588,17 @@ def test_review_admits_inherited_primary_without_replacing_its_policy(db, serve,
     assert kwargs["quota_admission"].route.family == "sol"
     assert route is review and not resolved
 
+    from tools.delegate_tool_quota import resume_pin
+    spec = {"route": route, "quota_admission": qr.pin_payload(kwargs["quota_admission"])}
+    pin, resumed = resume_pin(spec, parent, route)
+    assert pin.route == kwargs["quota_admission"].route
+    assert resumed is review and not resolved
+
+    parent.model = "gpt-6.3-astra"
+    with pytest.raises(qr.RouteRefused, match="review policy"):
+        resume_pin(spec, parent, route)
+    assert not resolved
+
 
 def test_quota_resume_requires_reconstructible_review_policy(db, serve, monkeypatch):
     from dataclasses import replace
