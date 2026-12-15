@@ -236,6 +236,16 @@ def test_agent_reported_model_route_503_is_rerun_only_before_any_tool(message, r
     # A status-like ID is not a status field.
     ("http://localhost:8317", None, "HTTP 529: overloaded (request id: status503-abc)", False),
     ("http://localhost:8317", None, "overloaded (request id: status503-abc)", False),
+    # Standard status lines and key/value status fields are outer statuses too.
+    ("http://localhost:8317", None,
+     "HTTP/1.1 502 Bad Gateway: upstream returned HTTP 503: servers overloaded", False),
+    ("http://localhost:8317", None, "status=502: upstream returned HTTP 503: servers overloaded", False),
+    ("http://localhost:8317", None, "HTTP/1.1 503 Service Unavailable: servers overloaded", True),
+    ("http://localhost:8317", None, "status_code=503: servers overloaded", True),
+    ("http://localhost:8317", None, "503: servers overloaded", True),
+    # A leading ID or count is not a bare status code.
+    ("http://localhost:8317", None, "503-abc: servers overloaded", False),
+    ("http://localhost:8317", None, "503 requests rejected: servers overloaded", False),
 ])
 def test_retry_requires_loopback_and_explicit_503(agent_url, job_url, message, expected):
     from types import SimpleNamespace
@@ -253,6 +263,27 @@ def test_a_503_not_reported_by_the_agent_route_is_not_rerun():
     job["base_url"] = "http://127.0.0.1:8317/v1"
     assert ur.flag_transient_retry_failure(
         job, RuntimeError("HTTP 503: servers overloaded"), None, {"failed": True}) is None
+
+
+@pytest.mark.parametrize("api_mode,primary_mode,job_mode,expected", [
+    ("chat_completions", None, None, True),
+    # Codex runs tools natively, outside the tally: a native dispatch then a 503 must not re-run.
+    ("codex_app_server", None, None, False),
+    # A codex turn that failed over to the generic loop keeps its native dispatches.
+    ("chat_completions", "codex_app_server", None, False),
+    ("chat_completions", None, "codex_app_server", False),
+])
+def test_runtime_without_tool_tally_is_not_rerun(api_mode, primary_mode, job_mode, expected):
+    from types import SimpleNamespace
+    from cron.dependency_timeout import agent_reported_failure
+
+    agent = SimpleNamespace(
+        base_url="http://127.0.0.1:8317/v1", session_api_calls=1, api_mode=api_mode,
+        _primary_runtime={"api_mode": primary_mode} if primary_mode else None)
+    job = {"api_mode": job_mode} if job_mode else {}
+    cause = ur.flag_transient_retry_failure(
+        job, agent_reported_failure("HTTP 503: servers overloaded"), agent, {"failed": True})
+    assert (cause == ur.MODEL_UNREACHABLE_CAUSE) is expected
 
 
 @pytest.mark.parametrize("status_code,expected", [(502, False), (503, True)])

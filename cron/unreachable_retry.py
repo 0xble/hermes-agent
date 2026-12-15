@@ -87,10 +87,16 @@ def is_model_unreachable_failure(exc: BaseException, agent: Any = None) -> bool:
     return _is_transient_provider_resolve_error(exc)
 
 
-# An explicit status field: a leading code, ``HTTP n``, ``Error code: n`` or ``status: n``. The
-# separator after ``status`` is required so an ID such as ``status503-abc`` is not a status.
+# An explicit status field (matched on lowercased text): ``HTTP n``, an ``HTTP/1.1 n`` status
+# line, ``Error code: n``, ``status: n`` / ``status=n`` / ``status_code=n``, or a bare leading
+# code followed by a status separator (``503: ...``, ``503 - ...``, ``503 service unavailable``).
+# A separator is required after ``status`` and after a bare leading code, so an ID such as
+# ``status503-abc`` or ``503-abc``, or a count such as ``503 requests rejected``, is not a status.
 _STATUS_FIELD = re.compile(
-    r"(?:^\s*|\bhttp\s+|\berror code:\s*|\bstatus(?:\s+code)?(?::\s*|\s+))(\d{3})\b")
+    r"\bhttp(?:/\d(?:\.\d)?)?\s+(\d{3})\b"
+    r"|\berror code:\s*(\d{3})\b"
+    r"|\bstatus(?:[ _]code)?(?:\s*[:=]\s*|\s+)(\d{3})\b"
+    r"|^\s*(\d{3})(?=\s*:|\s+-\s|\s+service unavailable\b)")
 
 
 def _route_status(exc: BaseException, text: str) -> Optional[int]:
@@ -100,7 +106,25 @@ def _route_status(exc: BaseException, text: str) -> Optional[int]:
     if isinstance(status, int):
         return status
     match = _STATUS_FIELD.search(text)
-    return int(match.group(1)) if match else None
+    return int(next(g for g in match.groups() if g)) if match else None
+
+
+# Runtimes that execute tools outside Hermes' tool-dispatch seam, so the turn's tool tally
+# cannot prove nothing ran: the codex app-server runs commands, file edits and MCP calls in
+# its own subprocess (``agent/transports/codex_event_projector.py``).
+_UNTALLIED_API_MODES = frozenset({"codex_app_server"})
+
+
+def _tool_tally_trustworthy(agent: Any, job: dict[str, Any]) -> bool:
+    """False when the turn ran, or started on, a runtime whose tools bypass the tally. The
+    primary snapshot covers a codex turn that failed over to the generic loop mid-turn."""
+    primary = getattr(agent, "_primary_runtime", None)
+    modes = {
+        getattr(agent, "api_mode", None),
+        primary.get("api_mode") if isinstance(primary, dict) else None,
+        job.get("api_mode"),
+    }
+    return not (modes & _UNTALLIED_API_MODES)
 
 
 def is_model_route_unavailable_failure(exc: BaseException, result: Any, base_url: Any = None) -> bool:
@@ -166,7 +190,8 @@ def flag_transient_retry_failure(
         return None
     base_url = getattr(agent, "base_url", None) or job.get("base_url")
     if (is_model_unreachable_failure(exc, agent)
-            or is_model_route_unavailable_failure(exc, result, base_url)):
+            or (_tool_tally_trustworthy(agent, job)
+                and is_model_route_unavailable_failure(exc, result, base_url))):
         job["_model_unreachable"] = True
         return MODEL_UNREACHABLE_CAUSE
     if is_session_storage_busy_failure(result):
