@@ -570,7 +570,7 @@ def test_discarded_transport_titles_are_classified(monkeypatch):
     backend = object.__new__(CuaDriverBackend)
     backend._clear_active_target()
     popup = {'structuredContent': {'windows': [
-        {'app_name': '', 'pid': None, 'window_id': 5, 'z_index': 3, 'title': 'Setup key'}]}}
+        {'app_name': 'Browser', 'pid': None, 'window_id': 5, 'z_index': 3, 'title': 'Setup key'}]}}
     cli = {'structuredContent': {'windows': [_EDITOR]}}
     monkeypatch.setattr(backend, '_session_id', 's', raising=False)
     monkeypatch.setattr(backend, '_session', SimpleNamespace(_call_tool_via_cli=lambda *a: cli), raising=False)
@@ -621,3 +621,47 @@ def test_frame_outs_not_retained(monkeypatch):
     monkeypatch.setattr(backend, '_gws_args', lambda: {})
     cap = backend.capture(mode='som')
     assert cap.png_b64 is None and backend._frame_outs == []
+
+
+# Round 9: unsorted plugin inventories, ownerless frontmost rows, the exact follow-up pair and structured labels.
+
+def test_unsorted_inventory_uses_highest_z_index():
+    from tools.computer_use.vault_guard import VaultWindowError, check_inventory, check_rows
+    rows = [{**_EDITOR, 'z_index': 1}, {**_VAULT, 'z_index': 2}]
+    with pytest.raises(VaultWindowError):
+        check_inventory(rows)
+    with pytest.raises(VaultWindowError):
+        check_rows(rows)
+
+
+def test_ownerless_frontmost_row_refuses(monkeypatch):
+    from tools.computer_use.vault_guard import VaultWindowError
+    backend = _raw_backend(monkeypatch, [
+        {'app_name': '', 'pid': None, 'window_id': 5, 'z_index': 3, 'title': ''},
+        {'app_name': 'Editor', 'pid': 1, 'window_id': 2, 'z_index': 1, 'title': 'Notes'}])
+    with pytest.raises(VaultWindowError):
+        backend.list_windows()
+
+
+def test_followup_checks_requested_pair():
+    from tools.computer_use.backend import ActionResult
+    from tools.computer_use.tool import _maybe_follow_capture
+
+    class Backend:
+        _last_app = 'Editor'
+        _last_target = {'pid': 21, 'window_id': 32}
+        _active_pid, _active_window_id = 1, 2
+        def list_windows(self):
+            return [{'app_name': 'Editor', 'pid': 1, 'window_id': 2, 'z_index': 3},
+                    {'app_name': '1Password', 'pid': 21, 'window_id': 32, 'z_index': 1}]
+        def capture(self, **kw):
+            pytest.fail('captured the vault pair')
+
+    out = json.loads(_maybe_follow_capture(Backend(), ActionResult(ok=True, action='click'), True))
+    assert out['capture_after']['code'] == 'vault_window'
+
+
+@pytest.mark.parametrize('label', [{'text': ''}, {'text': 'Save'}, ['Save'], 1])
+def test_structured_non_string_label_is_not_evidence(label):
+    from tools.computer_use.cua_backend_capture import _labels
+    assert _labels({'structuredContent': {'elements': [{'role': 'AXGroup', 'label': label}]}}) == []

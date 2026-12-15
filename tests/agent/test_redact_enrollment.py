@@ -189,3 +189,26 @@ def test_source_underscore_identifier(flag):
     result = (redact.redact_sensitive_text(text, file_read=True) if flag == 'file_read'
               else redact.redact_sensitive_text(text, code_file=True))
     assert result == text
+
+
+@pytest.mark.parametrize('scrub', [redact.redact_sensitive_text, redact.redact_derived_text])
+@pytest.mark.parametrize('text', ['TOTP: ABCD\u00a0EFGH\u00a02345\u00a067AB', 'TOTP: ABCD EFGH\n2345 67AB',
+                                  'TOTP: ABCD\u2009EFGH\u20092345\u200967AB',
+                                  'secret="ABCD\u00a0EFGH\u00a02345\u00a067AB"'])
+def test_unicode_grouped_seed(monkeypatch, scrub, text):
+    from agent.redact_enrollment import enrollment_frame
+    monkeypatch.setattr(redact, '_redact_enabled', lambda: False)
+    for result in (scrub(text), json.loads(scrub(json.dumps({'text': text})))['text']):
+        assert not any(part in result for part in ('EFGH', '2345', '67AB')), result
+    assert enrollment_frame(text) and enrollment_frame(json.dumps(text))
+
+
+@pytest.mark.parametrize('scrub', [redact.redact_sensitive_text, redact.redact_derived_text])
+@pytest.mark.parametrize('text', ['secret=\nABCDEFGH234567AB', 'secret=\u00a0ABCDEFGH234567AB',
+                                  'secret\u00a0=\u00a0ABCDEFGH234567AB'])
+def test_unicode_space_around_assignment(monkeypatch, scrub, text):
+    from agent.redact_enrollment import enrollment_frame
+    monkeypatch.setattr(redact, '_redact_enabled', lambda: False)
+    for result in (scrub(text), json.loads(scrub(json.dumps({'text': text})))['text']):
+        assert 'EFGH' not in result, result
+    assert enrollment_frame(text) and enrollment_frame(json.dumps(text))

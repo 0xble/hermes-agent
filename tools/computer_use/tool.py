@@ -785,10 +785,10 @@ def _maybe_follow_capture(backend: ComputerUseBackend, res: ActionResult, do_cap
     try:
         # Recapture by ID: unrelated Linux windows may share an app name.
         exact = {k: (getattr(backend, "_last_target", None) or {}).get(k) for k in ("pid", "window_id")}
-        guard_desktop(backend, exact, sticky=True)
+        target = exact if None not in exact.values() else {"app": getattr(backend, "_last_app", None)}
+        guard_desktop(backend, exact, sticky=True)  # checks the requested pair and the sticky input target
         fence()
-        cap = backend.capture(mode=_capture_after_mode(), **(exact if None not in exact.values()
-                                                            else {"app": getattr(backend, "_last_app", None)}))
+        cap = backend.capture(mode=_capture_after_mode(), **target)
     except VaultWindowError:
         return _vault_follow_up(res)
     except Exception as e:

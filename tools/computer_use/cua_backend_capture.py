@@ -132,7 +132,7 @@ def _labels(out: dict[str, Any]) -> list[str]:
     """Nonblank accessibility content labels. Unlabeled containers, window and application titles, ``id=`` metadata
     and status text are not evidence that the window's content was inspected."""
     raw = (out.get("structuredContent") or {}).get("elements")
-    labels = [str(e.get("label") or "").strip() for e in raw if isinstance(e, dict)
+    labels = [e["label"].strip() for e in raw if isinstance(e, dict) and isinstance(e.get("label"), str)
               and str(e.get("role") or "").strip().lower() not in _WINDOW_ROLES] if isinstance(raw, list) else []
     tree = _tree_and_title(out)[0]
     labels += [(m.group(3) or m.group(4) or m.group(5) or "").strip() for m in _ELEMENT_LINE_RE.finditer(tree or "")
@@ -219,10 +219,10 @@ class _CaptureMixin:
             lambda out: not _sorted_windows(out),
             "cua-driver list_windows returned no windows over MCP; re-fetching via CLI transport")
         # Rows from a discarded transport response stay visible to title classification.
-        self._visible = [*_visible_rows(out), *(r for r in getattr(self, "_seen_rows", []) or []
-                                                 if r not in _visible_rows(out))]
+        current = _visible_rows(out)
+        self._visible = [*current, *(r for r in getattr(self, "_seen_rows", []) or [] if r not in current)]
         self._seen_rows = []
-        check_rows(_visible_rows(out))
+        check_rows(current)
         return _sorted_windows(out)
 
     def _match_windows_for_app(self, windows: list[dict[str, Any]], app: str) -> list[dict[str, Any]]:

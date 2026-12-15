@@ -11,8 +11,13 @@ _FLAGS = re.I | re.ASCII
 # A seed is any case. The complete grouped value is taken first, so no tail group is left exposed; an adjoining
 # 4-letter prose word may be masked with it, which only over-masks. _literal decides whether a match in source
 # text is a value or an identifier.
+# Whitespace, raw (including Unicode spaces) or JSON-escaped. A seed may be wrapped or grouped by any of it.
+_SPACE = r"\s\u00a0\u2000-\u200b\u202f\u3000"
+_UWS = r"(?:[" + _SPACE + r"]|\\[nrt]|\\u(?:0009|000a|000d|0020|00a0|200[0-9ab]|202f|3000))"
+_GSEP = r"(?:" + _UWS + r"|-){1,3}"
 _MIXED = r"[a-z2-7]{16,}=*"
-_ANY = r"(?:[a-z2-7]{4}(?:[ -][a-z2-7]{4}){3,}|[a-z2-7]{16,})=*"
+# A 4-letter cue word before the first group stays visible, so the redaction keeps its context.
+_ANY = r"(?:(?!(?:totp|seed)" + _GSEP + r")[a-z2-7]{4}(?:" + _GSEP + r"[a-z2-7]{4}){3,}|[a-z2-7]{16,})=*"
 # A seed ends at a non-identifier character. Only in source text does a directly following call, index or
 # attribute access mark an expression instead; prose and frame labels keep punctuation as a boundary.
 # A trailing underscore closes Markdown emphasis in prose (_SEED_) unless an identifier character follows it.
@@ -23,14 +28,13 @@ _END_SOURCE = r"(?![a-z0-9_(\[]|\.[a-z_])"
 _IN_ESCAPE = r"(?<!\\)(?<!\\u)(?<!\\u[0-9a-f])(?<!\\u[0-9a-f]{2})(?<!\\u[0-9a-f]{3})"
 _AFTER_ESCAPE = r"(?<=\\[nrtbf])|(?<=\\u[0-9a-f]{4})"
 _START = r"(?:" + _AFTER_ESCAPE + r"|" + _IN_ESCAPE + r"(?<![a-z0-9_]))"
-# Whitespace between or after cue words, raw (including Unicode spaces) or JSON-escaped.
-_SPACE = r"\s\u00a0\u2000-\u200b\u202f\u3000"
+# Between or after cue words.
 _WS = r"(?:[" + _SPACE + r"_-]|\\[nrt]|\\u[0-9a-f]{4})*"
 _SEP = r"(?:[" + _SPACE + r":=]|\\[nrt]|\\u[0-9a-f]{4})*"
 _URI = re.compile(r"otpauth://[^\s<>\"'`\\]+", _FLAGS)
-_NAME = _START + r"secret\s*=(?!=)\s*"
+_NAME = _START + r"secret" + _UWS + r"*=(?!=)" + _UWS + r"*"
 # A quoted literal is a value, whatever its case; the closing quote bounds it.
-_PARAM_QUOTED = re.compile(_NAME + r"\\*[\"']((?:[a-z2-7]{4}[ -]){3,}[a-z2-7]{4}=*|" + _MIXED + r")(?=\\*[\"'])",
+_PARAM_QUOTED = re.compile(_NAME + r"\\*[\"']((?:[a-z2-7]{4}" + _GSEP + r"){3,}[a-z2-7]{4}=*|" + _MIXED + r")(?=\\*[\"'])",
                            _FLAGS)
 _PARAM_BARE = {end: re.compile(_NAME + r"(?!\\*[\"'])(" + _ANY + r")" + end, _FLAGS) for end in (_END_PROSE, _END_SOURCE)}
 # Opaque values only in URL query parameters, never source expressions such as secret=secret.
