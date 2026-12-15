@@ -8,18 +8,11 @@ import re
 _FLAGS = re.I | re.ASCII
 
 
-def _cased(chars: str) -> str:
-    return rf"{chars}{{4}}(?:[ -]{chars}{{4}}){{3,}}|{chars}{{16,}}"
-
-
-# Base32 seeds are single-case. Matching each case on its own keeps a grouped seed from absorbing an
-# adjoining prose word ("ABCD EFGH 2345 67AB here") and keeps camelCase identifiers out.
-_UPPER = _cased("[A-Z2-7]")
-_SEED = r"(?-i:" + _UPPER + "|" + _cased("[a-z2-7]") + r")=*"
+# A seed is any case. The complete grouped value is taken first, so no tail group is left exposed; an adjoining
+# 4-letter prose word may be masked with it, which only over-masks. _literal decides whether a match in source
+# text is a value or an identifier.
 _MIXED = r"[a-z2-7]{16,}=*"
-# Contextual and labelled values may be any case. Single-case alternatives come first so a grouped seed does not
-# absorb an adjoining prose word; _literal then decides whether an unquoted match is a value or an identifier.
-_ANY = _SEED + r"|" + _cased("[a-z2-7]") + r"=*"
+_ANY = r"(?:[a-z2-7]{4}(?:[ -][a-z2-7]{4}){3,}|[a-z2-7]{16,})=*"
 # A seed ends at a non-identifier character. A directly following call, index or attribute access marks
 # a source expression instead.
 _END = r"(?![a-z0-9_(\[]|\.[a-z_])"
@@ -34,9 +27,7 @@ _NAME = _START + r"secret\s*=(?!=)\s*"
 # A quoted literal is a value, whatever its case; the closing quote bounds it.
 _PARAM_QUOTED = re.compile(_NAME + r"\\*[\"']((?:[a-z2-7]{4}[ -]){3,}[a-z2-7]{4}=*|" + _MIXED + r")(?=\\*[\"'])",
                            _FLAGS)
-_PARAM_BARE = re.compile(_NAME + r"(?!\\*[\"'])(" + _SEED + r")" + _END, _FLAGS)
-# Source files: an unquoted lowercase value is an identifier, never a literal seed.
-_PARAM_BARE_SOURCE = re.compile(_NAME + r"(?!\\*[\"'])((?-i:" + _UPPER + r")=*)" + _END, _FLAGS)
+_PARAM_BARE = re.compile(_NAME + r"(?!\\*[\"'])(" + _ANY + r")" + _END, _FLAGS)
 # Opaque values only in URL query parameters, never source expressions such as secret=secret.
 _QUERY = re.compile(r"(?<=[?&])secret=([^&\s\"'`<>,;#\\]+)", _FLAGS)
 _CONTEXT = re.compile(r"setup[\s_-]*key|authenticator|totp|2fa", re.I)
@@ -50,15 +41,11 @@ _ENROLL = re.compile(r"qr|scan|enroll|seed|setup|secret", re.I)
 
 
 def _literal(text: str, start: int, end: int, source: bool) -> bool:
-    """A quoted value is a literal. Unquoted, a mixed-case value needs a Base32 digit, since camelCase identifiers
-    rarely carry 2-7, and in source text a lowercase value without one is an identifier, as for ``secret=``."""
-    if start and text[start - 1] in "\"'":
+    """Outside source text every match is a value. In source text a quoted value is a literal, and an unquoted value
+    of any case is an identifier unless it carries a Base32 digit, since identifiers rarely carry 2-7."""
+    if not source or (start and text[start - 1] in "\"'"):
         return True
-    value = text[start:end]
-    digit = re.search(r"[2-7]", value) is not None
-    if value != value.upper() and value != value.lower():
-        return digit
-    return digit or not (source and value == value.lower())
+    return re.search(r"[2-7]", text[start:end]) is not None
 
 
 def _value_spans(pattern: re.Pattern, text: str, source: bool, near_context: bool = False) -> list[tuple[int, int]]:
@@ -77,9 +64,9 @@ def enrollment_frame(labels: str) -> bool:
 
 def _spans(text: str, source: bool) -> list[tuple[int, int]]:
     spans = [m.span() for m in _URI.finditer(text)]
-    for pattern in (_PARAM_QUOTED, _PARAM_BARE_SOURCE if source else _PARAM_BARE, _QUERY):
+    for pattern in (_PARAM_QUOTED, _QUERY):
         spans += [m.span(1) for m in pattern.finditer(text)]
-    spans += _value_spans(_LABELLED, text, source)
+    spans += _value_spans(_PARAM_BARE, text, source) + _value_spans(_LABELLED, text, source)
     if _CONTEXT.search(text):
         spans += _value_spans(_BASE32, text, source, near_context=True)
     return sorted(spans)

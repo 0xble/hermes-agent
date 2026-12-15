@@ -15,6 +15,30 @@ def vault_app(name: object) -> bool:
     return "1password" in re.sub("[^a-z0-9]", "", str(name).casefold())
 
 
+def _owner(row: dict) -> str:
+    return str(row.get("app_name") or row.get("app") or row.get("owner") or "").strip()
+
+
+def check_inventory(windows: list, *, pid=None, wid=None, full: bool = False) -> None:
+    """Refuse unless the frontmost window and any window tied with it, every targeted window and, for a
+    full-screen request, every window has a known owner that is not 1Password. Rows are frontmost first.
+    Every fresh inventory goes through this check, so a vault window that comes forward between dispatch
+    and capture is still refused."""
+    if not windows:
+        raise VaultWindowError(REFUSAL)
+    if pid is not None and wid is not None and not any(
+            str(row.get("pid")) == str(pid) and str(row.get("window_id")) == str(wid) and _owner(row)
+            for row in windows):
+        raise VaultWindowError(REFUSAL)
+    front = windows[0].get("z_index")
+    for row in windows:
+        if (row is windows[0] or row.get("z_index") == front or full
+                or (pid is not None and str(row.get("pid")) == str(pid))
+                or (wid is not None and str(row.get("window_id")) == str(wid))):
+            if not _owner(row) or vault_app(_owner(row)):
+                raise VaultWindowError(REFUSAL)
+
+
 def guard_desktop(backend, args: dict, *, sticky: bool) -> None:
     if vault_app(args.get("app")) or (sticky and vault_app(getattr(backend, "_last_app", None))):
         raise VaultWindowError(REFUSAL)
@@ -23,15 +47,4 @@ def guard_desktop(backend, args: dict, *, sticky: bool) -> None:
     wid = getattr(backend, "_active_window_id", args.get("window_id")) if sticky else args.get("window_id")
     pid, wid = (None if _is_placeholder_id(x) else x for x in (pid, wid))
     full = str(args.get("app", "")).strip().lower() in {"screen", "fullscreen", "full screen", "all"}
-    if not windows:
-        raise VaultWindowError(REFUSAL)
-    if pid is not None and wid is not None and not any(
-            str(row.get("pid")) == str(pid) and str(row.get("window_id")) == str(wid)
-            and row.get("app_name") for row in windows):
-        raise VaultWindowError(REFUSAL)
-    for row in windows:
-        if row.get("z_index") == windows[0].get("z_index") or full or (pid is not None and str(row.get("pid")) == str(pid)) or (
-                wid is not None and str(row.get("window_id")) == str(wid)):
-            owner = row.get("app_name") or row.get("app") or row.get("owner")
-            if not str(owner or "").strip() or vault_app(owner):
-                raise VaultWindowError(REFUSAL)
+    check_inventory(windows, pid=pid, wid=wid, full=full)

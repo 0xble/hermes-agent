@@ -119,3 +119,29 @@ def test_contextual_source_identifiers(flag, text):
     result = (redact.redact_sensitive_text(text, file_read=True) if flag == 'file_read'
               else redact.redact_sensitive_text(text, code_file=True))
     assert result == text
+
+@pytest.mark.parametrize('scrub', [redact.redact_sensitive_text, redact.redact_derived_text])
+@pytest.mark.parametrize('text', ['TOTP: AbCdEfGhIjKlMnOp', 'secret=AbCdEfGh234567Ab', 'secret=abcdefgh234567ab',
+                                  'Setup key: ABCD EFGH 2345 67AB cDeF',
+                                  'otpauth://totp/x?secret=ABCD EFGH 2345 67AB cDeF'])
+def test_round6_seed_shapes(monkeypatch, scrub, text):
+    monkeypatch.setattr(redact, '_redact_enabled', lambda: False)
+    for result in (scrub(text), json.loads(scrub(json.dumps({'text': text})))['text']):
+        assert not any(part in result for part in ('EfGh', 'efgh', 'EFGH', 'cDeF', 'MnOp')), result
+
+
+def test_round6_frame_cue():
+    from agent.redact_enrollment import enrollment_frame
+    assert enrollment_frame('TOTP: AbCdEfGhIjKlMnOp') and enrollment_frame('secret=AbCdEfGh234567Ab')
+
+
+@pytest.mark.parametrize('flag', ['file_read', 'code_file'])
+@pytest.mark.parametrize('text', ['dict(totp_secret=AUTHENTICATIONTOKEN)', 'dict(secret=AUTHENTICATIONTOKEN)',
+                                  'TOTP = AUTHENTICATIONTOKENVALUE'])
+def test_uppercase_source_identifiers(flag, text):
+    assert redact.redact_sensitive_text(text, **{flag: True}) == text
+
+
+@pytest.mark.parametrize('flag', ['file_read', 'code_file'])
+def test_lowercase_digit_seed_in_source(flag):
+    assert 'efgh' not in redact.redact_sensitive_text('secret=abcdefgh234567ab', **{flag: True})

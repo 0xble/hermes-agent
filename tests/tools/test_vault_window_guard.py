@@ -258,14 +258,14 @@ def test_screenshot_released_with_clean_labels(monkeypatch):
     assert _vision(monkeypatch, backend) == 'AAAA'
 
 
-def _full_screen_backend(monkeypatch, titles):
+def _full_screen_backend(monkeypatch, titles, out=None):
     from types import SimpleNamespace
     from tools.computer_use.cua_backend import CuaDriverBackend
     backend = object.__new__(CuaDriverBackend)
     backend._clear_active_target()
     monkeypatch.setattr(backend, '_session', SimpleNamespace(call_tool=lambda *a, **k: {}), raising=False)
     monkeypatch.setattr(backend, '_session_id', 's', raising=False)
-    monkeypatch.setattr(backend, '_call_capture_tool', lambda *_: {'images': ['AAAA']})
+    monkeypatch.setattr(backend, '_call_capture_tool', lambda *_: out or {'images': ['AAAA']})
     monkeypatch.setattr(backend, 'list_windows', lambda: [
         {'app_name': 'Browser', 'pid': 1, 'window_id': 2, 'title': t, 'z_index': 1, 'off_screen': False} for t in titles])
     return backend
@@ -276,8 +276,63 @@ def test_full_screen_classifies_window_titles(monkeypatch):
     assert cap.png_b64 is None and 'enrollment' in cap.window_title
 
 
-def test_full_screen_released_with_clean_titles(monkeypatch):
-    assert _full_screen_backend(monkeypatch, ['Docs']).capture(mode='vision', app='screen').png_b64 == 'AAAA'
+def test_full_screen_image_only_withheld(monkeypatch):
+    cap = _full_screen_backend(monkeypatch, ['Docs']).capture(mode='vision', app='screen')
+    assert cap.png_b64 is None and 'withheld' in cap.window_title
+
+
+def test_full_screen_released_with_clean_labels(monkeypatch):
+    out = {'images': ['AAAA'], 'structuredContent': {'elements': [{'element_index': 1, 'role': 'AXButton', 'label': 'Save'}]}}
+    assert _full_screen_backend(monkeypatch, ['Docs'], out).capture(mode='vision', app='screen').png_b64 == 'AAAA'
+
+
+@pytest.mark.parametrize('out', [
+    {'images': ['AAAA'], 'structuredContent': {'elements': [{'element_index': 0, 'role': 'AXWindow', 'label': 'Docs'}]}},
+    {'images': ['AAAA'], 'data': 'Window state\n[0] AXWindow "Docs"'},
+    {'images': ['AAAA'], 'data': 'Window state\n[1] AXGroup id=sidebar'},
+])
+def test_window_titles_and_ids_are_not_labels(monkeypatch, out):
+    assert _full_screen_backend(monkeypatch, ['Docs'], out).capture(mode='vision', app='screen').png_b64 is None
+
+
+def _sequence(monkeypatch, backend, inventories):
+    seq = iter(inventories)
+    last = []
+    def rows():
+        nonlocal last
+        last = next(seq, last)
+        return last
+    monkeypatch.setattr(backend, 'list_windows', rows)
+
+
+_EDITOR = {'app_name': 'Editor', 'pid': 1, 'window_id': 2, 'title': 'Notes', 'z_index': 1, 'off_screen': False}
+_VAULT = {'app_name': '1Password', 'pid': 9, 'window_id': 8, 'title': 'Vault', 'z_index': 2, 'off_screen': False}
+
+
+@pytest.mark.parametrize('kwargs', [dict(pid=1, window_id=2), dict(app='Editor'), dict(), dict(app='screen')])
+def test_fresh_inventory_rechecks_frontmost(monkeypatch, kwargs):
+    from tools.computer_use.cua_backend import CuaDriverBackend
+    from tools.computer_use.vault_guard import VaultWindowError
+    backend = object.__new__(CuaDriverBackend)
+    backend._clear_active_target()
+    # Dispatch saw Editor frontmost; the backend's next inventory has 1Password in front.
+    _sequence(monkeypatch, backend, [[_VAULT, _EDITOR]])
+    monkeypatch.setattr(backend, '_capture_vision', lambda: pytest.fail('captured pixels'))
+    monkeypatch.setattr(backend, '_call_capture_tool', lambda *_: pytest.fail('captured pixels'))
+    monkeypatch.setattr(backend, '_session', type('S', (), {'call_tool': lambda *a, **k: {}})(), raising=False)
+    monkeypatch.setattr(backend, '_match_windows_for_app', lambda rows, app: [r for r in rows if r['app_name'] == app])
+    with pytest.raises(VaultWindowError):
+        backend.capture(mode='vision', **kwargs)
+
+
+def test_focus_rechecks_frontmost(monkeypatch):
+    from tools.computer_use.cua_backend import CuaDriverBackend
+    from tools.computer_use.vault_guard import VaultWindowError
+    backend = object.__new__(CuaDriverBackend)
+    backend._clear_active_target()
+    _sequence(monkeypatch, backend, [[_VAULT, _EDITOR]])
+    with pytest.raises(VaultWindowError):
+        backend.focus_app('Editor')
 
 
 def test_exact_target_keeps_discovered_title(monkeypatch):

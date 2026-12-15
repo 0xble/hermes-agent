@@ -17,9 +17,12 @@ from tools.computer_use.backend import ActionResult, CaptureResult, UIElement
 from tools.computer_use.cua_backend_input import _BTF_UNSUPPORTED_MSG
 from tools.computer_use.cua_backend_parse import (
     _apps_from_windows, _image_dimensions_from_bytes, _image_from_tool_result, _ingest_windows, _is_placeholder_id,
-    _is_real_app_window, _parse_elements_from_structured, _parse_elements_from_tree, _parse_xprop_net_active_window,
+    _ELEMENT_LINE_RE, _is_real_app_window, _parse_elements_from_structured, _parse_elements_from_tree,
+    _parse_xprop_net_active_window,
     _positive_int, _split_tree_text, _windows_from_tool_result, _z_index_uninformative,
 )
+
+from tools.computer_use.vault_guard import check_inventory
 
 logger = logging.getLogger("tools.computer_use.cua_backend")
 
@@ -117,13 +120,18 @@ def _is_desktop_window(w: dict[str, Any], names: tuple[str, ...] = _DESKTOP_WIND
     return any(name in f"{w.get('app_name', '')} {w.get('title', '')}".lower() for name in names)
 
 
+_WINDOW_ROLES = {"axwindow", "window", "frame", "axapplication", "application"}
+
+
 def _labels(out: dict[str, Any]) -> list[str]:
-    """Nonblank accessibility element labels. Containers without labels, window titles and status text are not
-    evidence that the window's content was inspected."""
+    """Nonblank accessibility content labels. Unlabeled containers, window and application titles, ``id=`` metadata
+    and status text are not evidence that the window's content was inspected."""
     raw = (out.get("structuredContent") or {}).get("elements")
-    labels = [str(e.get("label") or "").strip() for e in raw if isinstance(e, dict)] if isinstance(raw, list) else []
+    labels = [str(e.get("label") or "").strip() for e in raw if isinstance(e, dict)
+              and str(e.get("role") or "").strip().lower() not in _WINDOW_ROLES] if isinstance(raw, list) else []
     tree = _tree_and_title(out)[0]
-    labels += [e.label.strip() for e in _parse_elements_from_tree(tree)] if tree else []
+    labels += [(m.group(3) or m.group(4) or m.group(5) or "").strip() for m in _ELEMENT_LINE_RE.finditer(tree or "")
+               if m.group(2).lower() not in _WINDOW_ROLES]
     return [label for label in labels if label]
 
 
@@ -251,6 +259,7 @@ class _CaptureMixin:
             # and enrollment classification see the real window. An unknown or ownerless pair is not captured.
             with self._disarming():
                 rows = self.list_windows()
+                check_inventory(rows)
             known = next((w for w in rows if str(w.get("pid")) == str(target_pid)
                           and str(w.get("window_id")) == str(target_window_id)), None)
             if known is None or not str(known.get("app_name") or "").strip():
@@ -259,6 +268,8 @@ class _CaptureMixin:
                      "off_screen": False, "title": known.get("title") or "", "z_index": 0}]
         with self._disarming():
             windows = self.list_windows()
+            if windows:
+                check_inventory(windows)
         if not windows:
             # Diagnose instead of a bare 0x0: the dominant real-world cause on Linux is a locked desktop session.
             from tools.computer_use import cua_backend as _cb
@@ -397,6 +408,8 @@ class _CaptureMixin:
 
         """
         self._clear_active_target()
+        # Every visible window is in the composite, so every owner is checked before any capture call.
+        check_inventory(self.list_windows(), full=True)
         previous_scope: Optional[str] = None
         try:
             sc = self._session.call_tool("get_config", {"session": self._session_id}, timeout=10.0).get("structuredContent")
@@ -415,14 +428,20 @@ class _CaptureMixin:
                     _set_scope(previous_scope)
                 except Exception as e:
                     logger.debug("cua-driver restore capture_scope failed: %s", e)
-        # The composite shows every visible window, so classify their discovered titles as well.
-        titles = "\n".join(str(w.get("title") or "") for w in self.list_windows())
+        # The composite shows every visible window, so a fresh inventory is checked again and its titles classified
+        # with the result's text. Like a window frame, pixels leave only with real content labels.
+        rows = self.list_windows()
+        check_inventory(rows, full=True)
+        titles = "\n".join(str(w.get("title") or "") for w in rows)
         from agent.redact_enrollment import enrollment_frame
-        if enrollment_frame(_cue_text(out) + "\n" + titles):
+        labels = _labels(out)
+        if enrollment_frame("\n".join([_cue_text(out), titles, *labels])):
             return self._failed_capture(mode, _ENROLLMENT_HIDDEN)
         png_b64, image_mime_type = _image_from_tool_result(out)
         if not png_b64:
             return self._failed_capture(mode, _NO_DESKTOP_IMAGE_MSG)
+        if not labels:
+            return self._failed_capture(mode, _NO_LABELS_HIDDEN)
         sc = out.get("structuredContent") or {}
         png_bytes_len, width, height = _png_metrics(png_b64, int(sc.get("screenshot_width") or sc.get("screen_width") or 0),
                                                     int(sc.get("screenshot_height") or sc.get("screen_height") or 0))
@@ -450,7 +469,9 @@ class _CaptureMixin:
         automation never needs to raise a window. ``raise_window=True`` is explicit, separately approved,
         and uses the standalone ``bring_to_front`` tool."""
         with self._disarming():
-            matched = self._match_windows_for_app(self.list_windows(), app)
+            windows = self.list_windows()
+            check_inventory(windows)
+            matched = self._match_windows_for_app(windows, app)
         # No silent fallback to the frontmost window: that hides the real failure (often a localized macOS
         # app-name mismatch).
         if not matched:

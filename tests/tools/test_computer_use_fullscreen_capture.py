@@ -36,13 +36,14 @@ class _FakeSession:
         capture_scope: str = "window",
     ):
         self.calls: list[tuple] = []
-        self._windows = windows or []
+        self._windows = windows or [{"app_name": "Editor", "title": "Notes", "pid": 5, "window_id": 6,
+                                     "off_screen": False, "z_index": 1}]
         self._desktop_image = desktop_image
         self._scope = capture_scope
         self.capabilities_discovered = True
 
     def _has_tool(self, name: str) -> bool:
-        return name in {"get_desktop_state", "screenshot", "list_windows"}
+        return name in {"get_desktop_state", "screenshot", "list_windows", "get_window_state"}
 
     def call_tool(self, name: str, args: dict[str, Any], timeout: float = 30.0):
         self.calls.append((name, dict(args or {})))
@@ -63,7 +64,8 @@ class _FakeSession:
                 "data": "desktop state",
                 "images": images,
                 "image_mime_types": ["image/png"] if images else [],
-                "structuredContent": {"screen_width": 8, "screen_height": 8},
+                "structuredContent": {"screen_width": 8, "screen_height": 8,
+                                      "elements": [{"element_index": 1, "role": "AXButton", "label": "Save"}]},
                 "isError": False,
             }
         if name == "list_windows":
@@ -73,6 +75,9 @@ class _FakeSession:
                 "structuredContent": {"windows": self._windows},
                 "isError": False,
             }
+        if name == "get_window_state":
+            return {"data": "", "images": [], "isError": False,
+                    "structuredContent": {"elements": [{"element_index": 1, "role": "AXButton", "label": "Trash"}]}}
         if name == "screenshot":
             return {
                 "data": "",
@@ -108,10 +113,8 @@ class TestFullScreenLane:
         assert session.called("get_desktop_state"), (
             f"app={sentinel!r} must use the composited desktop lane"
         )
-        assert not session.called("list_windows"), (
-            "full-screen capture must not enumerate windows (enumeration "
-            "can hang on Windows — trycua/cua#2110)"
-        )
+        # Every visible window is in the composite, so the lane enumerates to check owners and titles.
+        assert session.called("list_windows")
         assert cap.png_b64 == _PNG_B64
         assert cap.elements == []
         assert cap.app == "screen"
