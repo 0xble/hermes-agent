@@ -5,7 +5,7 @@ from gateway.session_authorities import all_authorities
 
 
 def executing_sessions(authority):
-    for sid, live in getattr(authority, 'sessions', {}).items():
+    for sid, live in list(getattr(authority, 'sessions', {}).items()):
         execution = getattr(getattr(live, 'event_stream', None), 'execution', None) or {}
         task = live.task
         if execution.get('execution_generation') is not None and task is not None and not task.done():
@@ -22,8 +22,10 @@ def uncounted_runtime_work(runner):
     """Count claims absent from the ordinary agent map, including pre-bootstrap managed turns."""
     running = getattr(runner, '_running_agents', {})
     authorities = all_authorities(runner)
+    # Snapshot each map before walking it: routes are published and workers registered while a turn
+    # boundary counts, and a live walk raised out of the release that frees the session (#8065).
     managed = sum(_held(worker) for authority in authorities
-                  for worker in getattr(authority, '_managed_workers', {}).values())
+                  for worker in list(getattr(authority, '_managed_workers', {}).values()))
     # Stream execution stamps clear before outbound delivery. The existing FIFO
     # drain task still owns that send, so count it through its final await.
     return (managed + sum(live.task is not None and not live.task.done()

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from hermes_state_runtime import RuntimeStoreError
+from tests.waiting import async_wait_until
 
 
 def test_off_loop_authorize_survives_a_concurrent_session_publish():
@@ -20,7 +21,6 @@ def test_off_loop_authorize_survives_a_concurrent_session_publish():
         @property
         def source(self):
             authority.sessions['new'] = SimpleNamespace(source=None)  # the owner loop publishes
-            return None
 
     authority.sessions.update(other=PublishedMeanwhile(), session=SimpleNamespace(source=source))
     assert adapter.authorize_source(source)
@@ -39,7 +39,6 @@ def test_runtime_work_count_survives_a_concurrent_session_publish(monkeypatch):
         @property
         def task(self):
             authority.sessions['new'] = SimpleNamespace(task=None, route='n')
-            return None
 
     authority.sessions['s'] = PublishedMeanwhile()
     runner = SimpleNamespace(_running_agents={})
@@ -130,22 +129,104 @@ async def test_status_poll_leaves_a_live_drain_and_a_cancelled_fire_alone(owner)
     assert scheduled == []
 
 
-@pytest.mark.asyncio
-async def test_rearmed_drain_claims_the_stranded_fire_exactly_once(owner):
-    """After the re-arm the durable head claim is the only start: a second claimer gets nothing."""
+@pytest.fixture
+def real_drain(owner, monkeypatch):
+    """The owner with its real ``_schedule``/``_drain``/claim; only the claimed turn's body is stubbed,
+    recording each start and holding it open until the test releases it."""
+    from gateway.session_authority import SessionAuthority
+    authority, _ = owner
+    monkeypatch.setattr(authority, '_schedule', SessionAuthority._schedule.__get__(authority))
+    starts, release = [], asyncio.Event()
+
+    async def run_claimed(ref, live, row):
+        starts.append((row['admission_id'], row['generation']))
+        await release.wait()
+        return False
+    monkeypatch.setattr(authority, '_run_claimed', run_claimed)
+    return authority, starts, release
+
+
+async def _stranded_fire(authority, monkeypatch):
+    """A fire queued behind a drain that died on the observed crash, before it claimed anything."""
     from gateway import session_cron
-    from hermes_state_runtime import claim_session_input
+    schedule = authority._schedule
+    monkeypatch.setattr(authority, '_schedule', lambda ref: None)
+    receipt = await session_cron.operation(
+        authority, 'submit', {'job_id': 'job', 'request_id': 'fire', 'extra_prompt': None})
+    monkeypatch.setattr(authority, '_schedule', schedule)
+    authority.sessions[receipt['session_id']].task = await _finished(
+        RuntimeError('dictionary changed size during iteration'))
+    return receipt
+
+
+@pytest.mark.asyncio
+async def test_concurrent_polls_rearm_one_real_drain_that_starts_the_fire_exactly_once(real_drain, monkeypatch):
+    from gateway import session_cron
+    authority, starts, release = real_drain
+    receipt = await _stranded_fire(authority, monkeypatch)
+    live = authority.sessions[receipt['session_id']]
+
+    polls = await asyncio.gather(*(session_cron.operation(authority, 'status', receipt) for _ in range(3)))
+    assert {poll['status'] for poll in polls} == {'queued'}
+    await async_wait_until(lambda: starts, what='the re-armed drain starts the fire')
+    rearmed = live.task
+    status = await session_cron.operation(authority, 'status', receipt)
+    assert live.task is rearmed  # a live pump is never replaced by a later poll
+    release.set()
+    await rearmed
+    assert starts == [(receipt['admission_id'], 1)]
+    assert status['status'] == 'started' and status['generation'] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cancel_first', [True, False], ids=['cancel_then_poll', 'start_then_cancel'])
+async def test_cancel_and_rearmed_start_never_both_run_the_fire(real_drain, monkeypatch, cancel_first):
+    from gateway import session_cron
+    from gateway.session_contract import SessionActor
+    authority, starts, release = real_drain
+    receipt = await _stranded_fire(authority, monkeypatch)
+    actor = SessionActor('cron-owner', authority.profile_id,
+                         frozenset({'session:create', 'session:submit', 'session:control'}), 'ticker')
+    if cancel_first:
+        assert await session_cron.operation(authority, 'cancel', receipt, actor) == {'ok': True}
+        status = await session_cron.operation(authority, 'status', receipt)
+        # Cancel's own wake may run a real drain: let it finish, then nothing may have started.
+        await asyncio.gather(authority.sessions[receipt['session_id']].task, return_exceptions=True)
+        assert starts == []
+        assert status['status'] == 'terminal' and status['generation'] is None
+    else:
+        await session_cron.operation(authority, 'status', receipt)
+        await async_wait_until(lambda: starts, what='the re-armed drain starts the fire')
+        assert await session_cron.operation(authority, 'cancel', receipt, actor) == {'ok': True}
+        # The claim won: cancel latches a stop on that one execution instead of settling a second time.
+        assert authority._cron_cancellations[receipt['admission_id']].is_set()
+        assert starts == [(receipt['admission_id'], 1)]
+    release.set()
+    task = authority.sessions[receipt['session_id']].task
+    if task is not None:
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stopping', ['retiring', 'retired', 'draining'])
+async def test_a_poll_that_shutdown_or_retirement_overtakes_starts_no_pump(owner, monkeypatch, stopping):
+    from gateway import session_cron
     authority, scheduled = owner
     receipt = await session_cron.operation(
         authority, 'submit', {'job_id': 'job', 'request_id': 'fire', 'extra_prompt': None})
     authority.sessions[receipt['session_id']].task = await _finished(RuntimeError('crashed'))
     scheduled.clear()
-    await session_cron.operation(authority, 'status', receipt)
-    assert scheduled == [receipt['session_id']]
+    read = session_cron._read_admission
 
-    first = claim_session_input(authority.db, epoch=authority.epoch, session_id=receipt['session_id'])
-    second = claim_session_input(authority.db, epoch=authority.epoch, session_id=receipt['session_id'])
-    assert isinstance(first, dict)
-    assert first['admission_id'] == receipt['admission_id'] and first['generation'] == 1
-    assert second is None
-    assert (await session_cron.operation(authority, 'status', receipt))['status'] == 'started'
+    def stop_while_reading(*args):
+        # Retirement's one-time task join runs while the poll waits on its read.
+        if stopping == 'draining':
+            authority.runner._draining = True
+        else:
+            setattr(authority, stopping, True)
+        return read(*args)
+    monkeypatch.setattr(session_cron, '_read_admission', stop_while_reading)
+
+    status = await session_cron.operation(authority, 'status', receipt)
+
+    assert status['status'] == 'queued' and scheduled == []  # rows stay queued for the next owner

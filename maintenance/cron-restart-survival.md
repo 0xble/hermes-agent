@@ -80,8 +80,11 @@ the admission queued with no pump. The firer kept polling it as live until the
 Meridian `e8266b243bc7`, December 2026). As a backstop, a cron `status` poll that
 finds its admission queued behind a drain that crashed re-arms the drain. A drain
 that stopped on a `RuntimeStoreError` such as `unknown_execution` stays stopped,
-because its own recovery lifts it. The durable head claim still decides the single
-start, and cancel before claim still settles the fire with no generation.
+because its own recovery lifts it. A poll that shutdown, a runtime drain or profile
+retirement overtakes re-arms nothing, so their one-time task join cannot miss a new
+pump and the row stays queued for the next owner. The durable head claim still
+decides the single start, and cancel before claim still settles the fire with no
+generation.
 
 Worker owner discovery and authentication retry pre-send lifecycle failures for
 up to 90 seconds per RPC call, rediscovering the endpoint and minting a fresh ticket after
