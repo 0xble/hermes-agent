@@ -39,7 +39,8 @@ def held_runtime_refusal(event, result):
         # The opener ran. Never replay it for a refused or interrupted tail. Only the
         # executor capture is serializable: display routing holds live source/receipt objects.
         if captured is not None and isinstance(captured.get('result'), dict) and (
-                result.get('pre_execution_runtime_refusal') or result.get('interrupted')):
+                result.get('pre_execution_runtime_refusal') or result.get('interrupted')
+                or result.get('failed')):
             terminal = dict(captured['result'], queued_followup=True)
             terminal.pop('pre_execution_runtime_refusal', None)
             captured['terminal_result'] = terminal
@@ -58,7 +59,7 @@ async def defer_claimed_refusal(authority, ref, row, result):
     from gateway.session_runtime_workers import tracked_write
     runtime_refusal = isinstance(result, dict) and result.get('pre_execution_runtime_refusal')
     unseen = _unseen_delegation_result(row, result)
-    exhausted = await _exhausted_not_yet_re_offered(authority, row, result)
+    exhausted = await _exhausted_not_yet_re_offered(authority, ref, row, result)
     if not (runtime_refusal or unseen or exhausted):
         # A claim does not prove execution. Keep the attempt count until the executor
         # succeeds, so repeated refusals grow the same admission's backoff.
@@ -81,6 +82,11 @@ async def defer_claimed_refusal(authority, ref, row, result):
         result.pop('failed', None)
         result.update(interrupted=True, completed=False)
         return
+    if exhausted and _stop_accepted(authority, ref, row):
+        # A Stop accepted while the requeue was committing: the in-write check ran before it, and
+        # after the commit the claim reads queued, so no later Stop can land. Withdraw the re-offer.
+        await _withdraw_stopped_re_offer(authority, ref, row)
+        raise AutomationRuntimeDeferred()
     if unseen:
         logging.getLogger(__name__).info('Requeued unseen delegation completion admission=%s', row['admission_id'])
     if exhausted:
@@ -90,11 +96,67 @@ async def defer_claimed_refusal(authority, ref, row, result):
     raise AutomationRuntimeDeferred()
 
 
-async def _exhausted_not_yet_re_offered(authority, row, result):
-    if not (is_automation(row) and provider_exhausted_unexecuted(result)):
-        return False  # a human or API turn is never silently run again
+async def _exhausted_not_yet_re_offered(authority, ref, row, result):
+    if not (re_offer_eligible(row) and provider_exhausted_unexecuted(result)):
+        return False  # a human, API, goal or loop turn, or a legacy retry copy, is never re-offered here
+    if _steer_reached_claim(authority, ref, row):
+        return False  # a person's steered text joined the turn: it is a user turn now
     state = await asyncio.to_thread(retry_state, authority.db, row['admission_id'])
     return not state.get('exhausted')
+
+
+# Producers whose retries already have a durable owner (the goal watcher, loop settlement) or that
+# are themselves the legacy one-copy retry: the FIFO never adds a second re-offer for them.
+_SCHEDULER_OWNED_PRODUCERS = frozenset({'goal-continuation', 'goal-wait', 'loop-tick'})
+_OWNED_RETRY_PRODUCERS = _SCHEDULER_OWNED_PRODUCERS | {'internal-failure-retry'}
+
+
+def _producer(row):
+    try:
+        identity = json.loads(row.get('request_id') or '')
+    except (TypeError, ValueError):
+        return None
+    return identity[0] if isinstance(identity, list) and identity and isinstance(identity[0], str) else None
+
+
+def re_offer_eligible(row) -> bool:
+    """An unattended FIFO admission whose one exhaustion re-offer this module owns."""
+    return is_automation(row) and _producer(row) not in _OWNED_RETRY_PRODUCERS
+
+
+def _steer_reached_claim(authority, ref, row) -> bool:
+    generation = row['generation']
+    transfers = getattr(authority, 'steer_transfers', {}).get(ref.session_id)
+    latched = getattr(authority, 'pending_steers', {}).get(ref.session_id)
+    return bool((transfers and transfers[0] == generation and transfers[1])
+                or (latched and latched[0] == generation))
+
+
+async def _withdraw_stopped_re_offer(authority, ref, row):
+    from gateway.session_runtime_workers import tracked_write
+    from hermes_state_runtime import cancel_session_input
+    admission_id = row['admission_id']
+    authority.cancel_obligations.add(admission_id)
+    backoff = 0.0
+    while True:
+        try:
+            cancelled = await tracked_write(authority, lambda: cancel_session_input(
+                authority.db, epoch=authority.epoch, admission_id=admission_id))
+            break
+        except RuntimeStoreError:
+            authority.cancel_obligations.discard(admission_id)
+            logging.getLogger(__name__).warning(
+                'Stop could not withdraw re-offer admission=%s', admission_id, exc_info=True)
+            return
+        except (OSError, sqlite3.OperationalError):
+            # The row is queued with a future due time: retry until the cancel lands, never run it.
+            backoff = min(max(backoff * 2, _WRITE_RETRY_MIN_S), _WRITE_RETRY_MAX_S)
+            await asyncio.sleep(backoff)
+    if (cancelled.get('status'), cancelled.get('outcome')) == ('terminal', 'cancelled'):
+        authority._settle_cancelled(ref, admission_id, outcome='interrupted')
+    else:
+        authority.cancel_obligations.discard(admission_id)
+    logging.getLogger(__name__).info('Stop withdrew provider-exhausted re-offer admission=%s', admission_id)
 
 
 def exhausted_re_offer(event, result) -> bool | None:
@@ -119,26 +181,78 @@ def legacy_retry_verdict(event, result) -> bool | None:
     offer = exhausted_re_offer(event, result)
     if offer is not None:
         return offer
-    if not isinstance(result, dict):
-        return None
-    if result.get('failed') and result.get('failure_reason') in _EXHAUSTION_REASONS:
-        return None if provider_exhausted_unexecuted(result) else False
-    return False if _ran_tools(result) else None
+    if getattr(event, '_exhausted_reoffer_spent', None):
+        return False  # the FIFO already spent this admission's one re-offer
+    if not isinstance(result, dict) or not _proven_unexecuted(result):
+        return False  # tools may have run, or the evidence cannot say: never copied
+    return None
 
 
-def _ran_tools(result: dict) -> bool:
+def _turn_suffix(result: dict):
+    """This turn's own messages, or None when the boundary is not proven. The agent's
+    ``current_turn_user_idx`` is authoritative when present; a ``history_offset`` that disagrees
+    with it (history repair shrank the list) is ambiguous."""
     messages = result.get('messages')
     if not isinstance(messages, list):
+        return None
+    if result.get('_messages_are_turn_suffix'):
+        return messages
+    offset, user_idx = result.get('history_offset'), result.get('current_turn_user_idx')
+    if user_idx is not None:
+        if type(user_idx) is not int or (offset is not None and offset != user_idx):
+            return None
+        offset = user_idx
+    if offset is None:
+        offset = 0  # no prefix reported: the whole list is read, which only adds evidence
+    if type(offset) is not int or not 0 <= offset <= len(messages):
+        return None
+    return messages[offset:]
+
+
+_TOOL_BLOCKS = frozenset({'tool_use', 'tool_result', 'function_call', 'function_call_output'})
+
+
+def _proven_unexecuted(result: dict) -> bool:
+    """Positive evidence that the failed turn ran no tool: an unbroken result whose own messages
+    are at most its one input and one failed-turn boundary, and at most 1 (failed) API call when a
+    boundary closed it, else none. Anything else, including an empty or missing suffix after a
+    model call, is ambiguous and fails closed."""
+    from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
+    if (not result.get('failed') or result.get('interrupted') or result.get('partial')
+            or result.get('_compressed') or result.get('compacted_in_place') or result.get('queued_followup')
+            or 'queued_terminal_goal_identity' in result):
         return False
-    if not result.get('_messages_are_turn_suffix'):
-        offset = result.get('history_offset') or 0
-        messages = messages[offset:] if type(offset) is int and 0 <= offset <= len(messages) else messages
-    return any(isinstance(m, dict) and (m.get('role') == 'tool' or m.get('tool_calls')) for m in messages)
+    messages = _turn_suffix(result)
+    api_calls = result.get('api_calls')
+    if messages is None or type(api_calls) is not int or isinstance(api_calls, bool) or api_calls < 0:
+        return False
+    users = boundaries = 0
+    for message in messages:
+        if not isinstance(message, dict) or message.get('tool_calls'):
+            return False
+        content = message.get('content')
+        if isinstance(content, list) and any(isinstance(b, dict) and b.get('type') in _TOOL_BLOCKS for b in content):
+            return False
+        role = message.get('role')
+        if role == 'user' and not boundaries:
+            users += 1
+        elif role == 'assistant' and message.get('display_kind') == FAILED_TURN_DISPLAY_KIND:
+            boundaries += 1
+        else:
+            return False
+    if users > 1 or boundaries > 1:
+        return False
+    return api_calls == 0 or (boundaries == 1 and api_calls == 1)
 
 
 async def claim_exhaustion_state(authority, row, event):
     """Stamp an automation claim with whether its one exhaustion re-offer is already spent."""
-    if is_automation(row):
+    if not is_automation(row):
+        return
+    if _producer(row) == 'internal-failure-retry' or (
+            (getattr(event, 'metadata', None) or {}).get('gateway_internal_retry_count', 0) >= 1):
+        event._exhausted_reoffer_spent = True  # this row IS the legacy path's one copy
+    elif re_offer_eligible(row):
         state = await asyncio.to_thread(retry_state, authority.db, row['admission_id'])
         event._exhausted_reoffer_spent = bool(state.get('exhausted'))
 
@@ -151,43 +265,22 @@ def provider_exhausted_unexecuted(result: object) -> bool:
     reply, a tool call or a tool row. A turn that ran tools is never replayed (its effects may have
     landed); settlement leaves a recovery note for it instead (``exhausted_automation_notice``).
     """
-    if not isinstance(result, dict) or not result.get('failed') or result.get('interrupted'):
+    if not isinstance(result, dict) or result.get('failure_reason') not in _EXHAUSTION_REASONS:
         return False
-    if result.get('failure_reason') not in _EXHAUSTION_REASONS:
+    if not _proven_unexecuted(result):
         return False
-    return _only_input_and_failure_boundary(result)
-
-
-def _only_input_and_failure_boundary(result: dict) -> bool:
+    # The exhaustion closed the turn: its boundary must be there (an empty suffix proves nothing).
     from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND
-    if result.get('_compressed') or result.get('compacted_in_place') or result.get('partial'):
-        return False
-    messages = result.get('messages')
-    if not isinstance(messages, list):
-        return False
-    if not result.get('_messages_are_turn_suffix'):
-        offset = result.get('history_offset') or 0
-        if type(offset) is not int or not 0 <= offset <= len(messages):
-            return False
-        messages = messages[offset:]
-    for message in messages:
-        if not isinstance(message, dict):
-            return False
-        role = message.get('role')
-        if role == 'user':
-            continue
-        if not (role == 'assistant' and message.get('display_kind') == FAILED_TURN_DISPLAY_KIND
-                and not message.get('tool_calls')):
-            return False
-    return True
+    return any(m.get('display_kind') == FAILED_TURN_DISPLAY_KIND for m in _turn_suffix(result))
 
 
 def exhausted_automation_notice(result: object, row) -> str | None:
     """The transcript notice for an unattended turn settled ``failed`` on provider exhaustion that
     will not be re-offered (it ran tools, or its one re-offer also hit the limit), else None."""
     if not (isinstance(result, dict) and result.get('failed')
-            and result.get('failure_reason') in _EXHAUSTION_REASONS and is_automation(row)):
-        return None
+            and result.get('failure_reason') in _EXHAUSTION_REASONS and is_automation(row)
+            and _producer(row) not in _SCHEDULER_OWNED_PRODUCERS):
+        return None  # a goal or loop wake is re-armed by its own owner: no 'not run again' note
     from agent.turn_failure_copy import automation_provider_exhausted_notice
     from gateway.session_unattended_unknown import automation_name
     return automation_provider_exhausted_notice(automation_name(row))

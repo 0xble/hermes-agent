@@ -54,6 +54,21 @@ _TOOL_ROW = {'role': 'tool', 'tool_call_id': 'c1', 'content': 'ok'}
     (_receipt_226344(failure_reason='auth'), False),
     (_receipt_226344(messages='not a list'), False),
     (None, False),
+    # Fail closed on anything but the single failed-call shape.
+    (_receipt_226344(messages=[]), False),
+    (_receipt_226344(messages=[{'role': 'user', 'content': 'only input'}]), False),
+    (_receipt_226344(messages=[dict(_BOUNDARY), dict(_BOUNDARY)]), False),
+    (_receipt_226344(messages=[dict(_BOUNDARY), {'role': 'user', 'content': 'nudge'}]), False),
+    (_receipt_226344(messages=[{**_BOUNDARY, 'content': [{'type': 'tool_use', 'id': 't', 'name': 'x'}]}]), False),
+    (_receipt_226344(api_calls=2), False),
+    (_receipt_226344(api_calls=None), False),
+    (_receipt_226344(queued_followup=True), False),
+    # History repair shrank the list: the agent's proven boundary wins over a stale offset.
+    ({**_receipt_226344(_messages_are_turn_suffix=False), 'history_offset': 3, 'current_turn_user_idx': 0,
+      'messages': [{'role': 'user', 'content': 'x'}, _TOOL_CALL, _TOOL_ROW, dict(_BOUNDARY)]}, False),
+    ({**_receipt_226344(_messages_are_turn_suffix=False), 'history_offset': 2, 'current_turn_user_idx': 2,
+      'messages': [{'role': 'user', 'content': 'a'}, {'role': 'assistant', 'content': 'b'},
+                   {'role': 'user', 'content': 'x'}, dict(_BOUNDARY)]}, True),
 ])
 def test_only_a_toolless_provider_exhaustion_is_replayable(result, expected):
     assert provider_exhausted_unexecuted(result) is expected
@@ -250,7 +265,14 @@ async def test_a_human_turn_that_hits_a_rate_limit_is_never_re_offered(tmp_path,
 @pytest.mark.asyncio
 @pytest.mark.parametrize('result, requeued', [
     ({'failed': True, 'completed': False, 'failure_retryable': True, 'failure_reason': 'server_error',
-      'history_offset': 0, 'messages': [{'role': 'user', 'content': 'x'}]}, True),
+      'api_calls': 1, 'history_offset': 0, 'messages': [{'role': 'user', 'content': 'x'}, dict(_BOUNDARY)]}, True),
+    # A gateway timeout can report a positive API count with no messages while a tool is running.
+    ({'failed': True, 'completed': False, 'failure_retryable': True, 'api_calls': 3, 'history_offset': 0,
+      'messages': []}, False),
+    ({'failed': True, 'completed': False, 'failure_retryable': True, 'failure_reason': 'server_error',
+      'api_calls': 1, 'history_offset': 0, '_compressed': True,
+      'messages': [{'role': 'user', 'content': 'x'}, dict(_BOUNDARY)]}, False),
+    ({'failed': True, 'completed': False, 'failure_retryable': True, 'failure_reason': 'server_error'}, False),
     ({'failed': True, 'completed': False, 'failure_retryable': True, 'failure_reason': 'server_error',
       'history_offset': 1, 'messages': [{'role': 'user', 'content': 'x'}, _TOOL_CALL, _TOOL_ROW]}, False),
     (_receipt_226344(messages=[_TOOL_CALL, _TOOL_ROW, dict(_BOUNDARY)]), False),
@@ -276,3 +298,108 @@ async def test_the_legacy_synthetic_retry_never_copies_a_turn_that_ran_tools(res
     event = MessageEvent(text='background result', source=source, internal=True, metadata={})
     assert await GatewayRunner._retry_failed_synthetic_event(runner, event, source, result) is requeued
     assert runner._enqueue_fifo.call_count == int(requeued)
+
+@pytest.mark.parametrize('request_id, eligible', [
+    ('["async_delegation","deleg-1",""]', True),
+    ('["kanban-wake","route","abc"]', True),
+    ('["goal-continuation","route","abc"]', False),
+    ('["goal-wait","owner",1,2]', False),
+    ('["loop-tick","route","abc"]', False),
+    ('["internal-failure-retry","route","abc"]', False),
+])
+def test_scheduler_owned_and_legacy_copies_are_never_re_offered_by_the_fifo(request_id, eligible):
+    """Goal and loop wakes keep their own durable retry owner, and the legacy one-copy retry is
+    itself the spent budget: the FIFO adds no second re-offer for any of them."""
+    row = {'payload': {'local_automation_v1': {}}, 'request_id': request_id}
+    assert retry.re_offer_eligible(row) is eligible
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('request_id, metadata', [
+    ('["internal-failure-retry","route","abc"]', {}),
+    ('["kanban-wake","route","abc"]', {'gateway_internal_retry_count': 1}),
+])
+async def test_a_legacy_retry_copy_that_exhausts_is_spent_on_both_paths(request_id, metadata):
+    from gateway.session_automation_retry import claim_exhaustion_state, legacy_retry_verdict
+    row = {'payload': {'local_automation_v1': {}}, 'request_id': request_id, 'admission_id': 'a1'}
+    event = SimpleNamespace(metadata=metadata)
+    await claim_exhaustion_state(SimpleNamespace(db=None), row, event)
+    assert event._exhausted_reoffer_spent is True
+    assert legacy_retry_verdict(event, _receipt_226344()) is False
+    server_error = {'failed': True, 'failure_reason': 'server_error', 'api_calls': 1,
+                    '_messages_are_turn_suffix': True, 'messages': [dict(_BOUNDARY)]}
+    assert legacy_retry_verdict(event, server_error) is False
+
+
+def test_a_fifo_re_offer_that_then_fails_otherwise_is_not_copied_by_the_legacy_path():
+    from gateway.session_automation_retry import legacy_retry_verdict
+    event = SimpleNamespace(metadata={}, _exhausted_reoffer_spent=True)
+    server_error = {'failed': True, 'failure_reason': 'server_error', 'api_calls': 1,
+                    '_messages_are_turn_suffix': True, 'messages': [dict(_BOUNDARY)]}
+    assert legacy_retry_verdict(event, server_error) is False
+
+
+def test_an_exhausted_queued_tail_never_replays_the_opener_that_ran_tools():
+    """The chain's captured result is the tail's: mark it as a follow-up so the opener is settled."""
+    from gateway.session_automation_retry import held_runtime_refusal
+    from gateway.session_results import execution_result
+    captured = {'automation_claim': True, 'result': _receipt_226344()}
+    token = execution_result.set(captured)
+    try:
+        chain = {**_receipt_226344(), 'queued_terminal_goal_identity': {}}
+        assert held_runtime_refusal(SimpleNamespace(internal=True, metadata={}), chain) is False
+    finally:
+        execution_result.reset(token)
+    terminal = captured['terminal_result']
+    assert terminal['queued_followup'] is True
+    assert provider_exhausted_unexecuted(terminal) is False
+    assert provider_exhausted_unexecuted(chain) is False
+
+
+@pytest.mark.asyncio
+async def test_a_turn_a_person_steered_into_is_not_re_offered(tmp_path, monkeypatch):
+    _runner, authority, ref, _clock, seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
+    try:
+        live = authority.sessions[ref.session_id]
+        row, _ = await authority._claim_next(ref, live)
+        authority.steer_transfers[ref.session_id] = (row['generation'], {'steered-admission': True})
+        assert await retry._exhausted_not_yet_re_offered(authority, ref, row, _receipt_226344()) is False
+        authority.steer_transfers.pop(ref.session_id)
+        authority.pending_steers[ref.session_id] = (row['generation'], ['latched text'])
+        assert await retry._exhausted_not_yet_re_offered(authority, ref, row, _receipt_226344()) is False
+        authority.pending_steers.pop(ref.session_id)
+        assert await retry._exhausted_not_yet_re_offered(authority, ref, row, _receipt_226344()) is True
+        assert seen == []
+    finally:
+        authority.db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_accepted_while_the_requeue_commits_withdraws_the_re_offer(tmp_path, monkeypatch):
+    _runner, authority, ref, clock, seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
+    commit = retry._commit_refusal
+
+    async def stop_lands_mid_commit(authority_, ref_, row_, exhausted=None):
+        committed = await commit(authority_, ref_, row_, exhausted)
+        authority_.pending_stops[ref_.session_id] = row_['generation']  # accepted after the in-write check
+        return committed
+
+    monkeypatch.setattr(retry, '_commit_refusal', stop_lands_mid_commit)
+    try:
+        live = authority.sessions[ref.session_id]
+        row, _ = await authority._claim_next(ref, live)
+        assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
+        settled = get_session_admission(authority.db, admission_id=row['admission_id'])
+        assert (settled['status'], settled['outcome']) == ('terminal', 'cancelled')
+        clock.now += 3600
+        await authority._drain(ref)
+        assert seen == []
+        assert list_session_admissions(authority.db, session_id=ref.session_id) == []
+    finally:
+        authority.db.close()
+
+def test_a_goal_or_loop_wake_gets_no_not_run_again_note_because_its_owner_re_arms_it():
+    from gateway.session_automation_retry import exhausted_automation_notice
+    for producer in ('goal-continuation', 'goal-wait', 'loop-tick'):
+        row = {'payload': {'local_automation_v1': {}}, 'request_id': f'["{producer}","route","x"]'}
+        assert exhausted_automation_notice(_receipt_226344(), row) is None
