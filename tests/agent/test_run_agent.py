@@ -4623,7 +4623,8 @@ class TestRunConversation:
         self._setup_agent(agent)
         agent.max_iterations = 2
 
-        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_test_task_123")
+        for key, value in (("TASK", "t_test_task_123"), ("RUN_ID", "7"), ("CLAIM_LOCK", "host:1")):
+            monkeypatch.setenv(f"HERMES_KANBAN_{key}", value)
 
         # Return a tool call for every iteration to exhaust the budget.
         tc = _mock_tool_call(name="web_search", arguments="{}", call_id="c1")
@@ -4663,11 +4664,9 @@ class TestRunConversation:
             f"Calls: {mock_record_failure.call_args_list}"
         )
         call = mock_record_failure.call_args_list[0]
-        # Positional: (conn, task_id, ...)
-        assert call.args[1] == "t_test_task_123"
+        assert call.args[1] == "t_test_task_123"  # (conn, task_id, ...)
         assert call.kwargs.get("outcome") == "timed_out"
-        assert call.kwargs.get("release_claim") is True
-        assert call.kwargs.get("end_run") is True
+        assert call.kwargs.get("worker_claim") == (7, "host:1")
 
     def test_no_kanban_block_when_not_in_kanban_mode(self, agent, monkeypatch):
         """The exhaustion bridge must NOT fire when HERMES_KANBAN_TASK

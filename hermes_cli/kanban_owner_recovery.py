@@ -30,6 +30,8 @@ def _admission_row(receipt, *, missing=None):
     """``(status, outcome)`` from the owner ledger ``receipt`` names, or None when unreadable.
 
     None is "the owner said nothing we can read" — never "the owner said the attempt ended".
+    Retirement moves a terminal admission out of the live table into an exact tombstone; that
+    tombstone is the same settlement, but only for this retired session and request.
     """
     if not receipt:
         return None
@@ -37,9 +39,28 @@ def _admission_row(receipt, *, missing=None):
         with closing(sqlite3.connect(Path(receipt['db']).as_uri() + '?mode=ro', uri=True)) as owner:
             row = owner.execute('SELECT status,outcome FROM session_admissions WHERE target_session_id=? AND request_id=?',
                                 (receipt['session_id'], receipt['request_id'])).fetchone()
+            if row is None:
+                row = _retired_admission(owner, receipt['session_id'], receipt['request_id'])
     except (OSError, KeyError, TypeError, ValueError, sqlite3.Error):
         return None
     return (row[0], row[1]) if row is not None else missing
+
+
+def _retired_admission(owner, session_id, request_id):
+    """The one terminal tombstone for this exact retired submission, else None (never inferred)."""
+    from hermes_state_mutation_retirement import RETIRED_PREFIX
+    from hermes_state_terminal import ADMISSION_PREFIX
+    try:
+        if owner.execute('SELECT 1 FROM state_meta WHERE key=?', (RETIRED_PREFIX + session_id,)).fetchone() is None:
+            return None
+        rows = owner.execute(
+            "SELECT json_extract(value,'$.status'), json_extract(value,'$.outcome') FROM state_meta "
+            "WHERE key >= ? AND key < ? AND json_valid(value) "
+            "AND json_extract(value,'$.target_session_id')=? AND json_extract(value,'$.request_id')=?",
+            (ADMISSION_PREFIX, ADMISSION_PREFIX + '\uffff', session_id, request_id)).fetchall()
+    except sqlite3.Error:
+        return None
+    return tuple(rows[0]) if len(rows) == 1 and rows[0][0] == 'terminal' else None
 
 
 def owner_reclaim_paused(conn, task_id):
@@ -212,7 +233,10 @@ def _stall_stage(conn, task_id, now, progress):
     heartbeat = kb._to_epoch(heartbeat_at)
     if heartbeat is None or heartbeat < (kb._to_epoch(milestone) or 0):
         return 'bound'
-    if (bound_interpreter_gone(conn, task_id) or _launcher_gone(conn, task_id)) and unsettled_execution(conn, task_id):
+    # Process liveness is only evidence on the claim's own host; a foreign pid is not a loss.
+    if (_host_local_lock(_claim_lock(conn, task_id))
+            and (bound_interpreter_gone(conn, task_id) or _launcher_gone(conn, task_id))
+            and unsettled_execution(conn, task_id)):
         return 'unsettled'
     return None
 

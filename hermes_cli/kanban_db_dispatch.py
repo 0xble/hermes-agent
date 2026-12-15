@@ -1494,6 +1494,15 @@ def detect_crashed_workers(conn: sqlite3.Connection, board: Optional[str] = None
     return sweep.crashed
 
 
+def _own_open_claim(conn: sqlite3.Connection, task_id: str, run_id: int, claim_lock: str) -> bool:
+    """Under the board writer: ``run_id`` is still the task's open running run under ``claim_lock``."""
+    return conn.execute(
+        "SELECT 1 FROM tasks t JOIN task_runs r ON r.id=t.current_run_id AND r.task_id=t.id "
+        "WHERE t.id=? AND r.id=? AND t.claim_lock=? AND r.claim_lock=t.claim_lock "
+        "AND t.status='running' AND r.status='running' AND r.ended_at IS NULL",
+        (task_id, int(run_id), claim_lock)).fetchone() is not None
+
+
 def _record_task_failure(
     conn: sqlite3.Connection,
     task_id: str,
@@ -1503,6 +1512,7 @@ def _record_task_failure(
     failure_limit: int | None = None,
     force_trip: bool = False,
     spawn_claim: Optional[Task] = None,
+    worker_claim: Optional[tuple[int, str]] = None,
     event_payload_extra: Optional[dict] = None,
     infrastructure: bool = False,
     reason: str = "retry_budget",
@@ -1513,7 +1523,9 @@ def _record_task_failure(
 
     ``spawn_claim`` supplied: spawn-failure path (task still
     running with an open run — restore source phase or ``blocked``, release
-    claim, close run). Otherwise: timeout/crash path (caller already restored
+    claim, close run). ``worker_claim=(run_id, claim_lock)``: the executing
+    worker records its own terminal outcome under that exact open run and claim
+    (same release and close). Otherwise: timeout/crash path (caller already restored
     the phase and closed the run; only the counter moves, a trip flips to
     ``blocked`` + ``gave_up``). Threshold: per-task ``max_retries`` >
     ``failure_limit`` > ``DEFAULT_FAILURE_LIMIT``. ``force_trip`` trips
@@ -1544,9 +1556,14 @@ def _record_task_failure(
                 _kb._log.warning("Not releasing superseded or launched run %s for %s: %s",
                                  spawn_claim.current_run_id, task_id, error)
                 return False
+        if worker_claim is not None and not _own_open_claim(conn, task_id, *worker_claim):
+            _kb._log.warning("Not recording %s for %s: run %s is no longer this worker's open claim",
+                             outcome, task_id, worker_claim[0])
+            return False
+        releases = spawn_claim is not None or worker_claim is not None
         retry_status = (
             _kb._retry_status_for_run(conn, task_id, row["current_run_id"])
-            if spawn_claim is not None
+            if releases
             else ("review" if row["status"] == "review" else "ready")
         )
         failures = int(row["consecutive_failures"]) + (0 if infrastructure else 1)
@@ -1559,7 +1576,7 @@ def _record_task_failure(
             effective_limit, limit_source = int(failure_limit), "dispatcher"
 
         if infrastructure or not (force_trip or failures >= effective_limit):
-            if spawn_claim is not None:
+            if releases:
                 # Spawn path: restore the claimed source phase + clear claim.
                 conn.execute(
                     "UPDATE tasks SET status = ?, claim_lock = NULL, "
@@ -1575,7 +1592,7 @@ def _record_task_failure(
                     (failures, error, task_id),
                 )
             # Timeout/crash path's caller already emitted its own event.
-            if spawn_claim is not None:
+            if releases:
                 detail = {"failures": failures, "retry_status": retry_status}
                 if infrastructure:
                     detail["infrastructure"] = True
@@ -1590,7 +1607,7 @@ def _record_task_failure(
         conn.execute(
             "UPDATE tasks SET status = 'blocked', "
             + ("claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
-               if spawn_claim is not None else "")
+               if releases else "")
             + "consecutive_failures = ?, last_failure_error = ? "
             "WHERE id = ? AND status IN ('running', 'ready', 'review')",
             (failures, error, task_id),
@@ -1605,7 +1622,7 @@ def _record_task_failure(
             "reason": reason,
         }
         run_id = None
-        if spawn_claim is not None:
+        if releases:
             # Only the spawn path has an open run to close.
             run_id = _kb._end_run(
                 conn, task_id, outcome="gave_up", status="gave_up", error=error,

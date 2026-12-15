@@ -668,3 +668,42 @@ def test_a_signal_accepted_by_an_exited_unreaped_worker_keeps_the_fence(board, m
         for child in (worker, interpreter):
             child.kill()
             child.wait()
+
+
+def _retire(board, *, request_id=None, status='terminal', marker=True):
+    """Retirement moved the admission into a tombstone (hermes_state_mutation_retirement)."""
+    from hermes_state_mutation_retirement import RETIRED_PREFIX
+    from hermes_state_terminal import ADMISSION_PREFIX
+    receipt = kanban_owner_recovery._owner_receipt(board.conn, 't_ghost')
+    with sqlite3.connect(board.ledger) as store:
+        store.execute('CREATE TABLE IF NOT EXISTS state_meta (key TEXT PRIMARY KEY, value TEXT)')
+        store.execute('DELETE FROM session_admissions')
+        if marker:
+            store.execute('INSERT INTO state_meta VALUES (?, ?)', (RETIRED_PREFIX + receipt['session_id'], '{}'))
+        row = {'admission_id': 'a1', 'target_session_id': receipt['session_id'],
+               'request_id': request_id or receipt['request_id'], 'status': status, 'outcome': 'interrupted'}
+        store.execute('INSERT INTO state_meta VALUES (?, ?)', (ADMISSION_PREFIX + 'a1', json.dumps(row)))
+
+
+@pytest.mark.parametrize('shape, settled', [
+    ('exact', True), ('other-request', False), ('not-retired', False), ('non-terminal', False)])
+def test_a_retired_terminal_admission_settles_only_its_exact_attempt(board, shape, settled):
+    run = board.dead_attempt(worker_bound=True, heartbeat_age=600, admission=('started', None))
+    _retire(board, request_id='other' if shape == 'other-request' else None,
+            status='unknown' if shape == 'non-terminal' else 'terminal', marker=shape != 'not-retired')
+    assert kanban_owner_recovery.unsettled_execution(board.conn, 't_ghost') is (not settled)
+    assert kbd.detect_crashed_workers(board.conn) == (['t_ghost'] if settled else [])
+    if not settled:
+        assert kb.release_stale_claims(board.conn) == 0
+        assert board.state('t_ghost')['current_run_id'] == run
+
+
+@pytest.mark.parametrize('foreign', [True, False])
+def test_a_foreign_hosts_pids_are_not_a_mid_run_loss(board, foreign):
+    run = board.dead_attempt(worker_bound=True, heartbeat_age=600, admission=('started', None),
+                             lock_host='elsewhere' if foreign else None, expires_age_seconds=-3600)
+    board.conn.execute('UPDATE task_runs SET last_heartbeat_at=? WHERE id=?', (NOW - 600, run))
+    board.conn.commit()
+    kanban_owner_recovery.report_unbound_attempts(board.conn)
+    stalled = [json.loads(e['payload'])['stage'] for e in board.events('t_ghost') if e['kind'] == 'admission_stalled']
+    assert stalled == ([] if foreign else ['unsettled'])

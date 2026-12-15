@@ -62,9 +62,14 @@ def _record_kanban_budget_exhausted(
     from multiple exit paths.
     """
     try:
-        from hermes_cli import kanban_db as _kb
         from hermes_cli import kanban_db_connect as _kbc
         from hermes_cli import kanban_db_dispatch as _kbd
+        # The worker releases only its own open run under the claim the dispatcher pinned at
+        # spawn; a missing carrier is no proof of ownership, so the sweeps book this run instead.
+        run_id = int(os.environ["HERMES_KANBAN_RUN_ID"])
+        claim_lock = os.environ["HERMES_KANBAN_CLAIM_LOCK"]
+        if not claim_lock:
+            raise ValueError("empty HERMES_KANBAN_CLAIM_LOCK")
         _conn = _kbc.connect()
         try:
             _kbd._record_task_failure(
@@ -75,8 +80,7 @@ def _record_kanban_budget_exhausted(
                     "task could not complete within the allowed iterations"
                 ),
                 outcome="timed_out",
-                release_claim=True,
-                end_run=True,
+                worker_claim=(run_id, claim_lock),
                 event_payload_extra={"budget_used": api_call_count, "budget_max": max_iterations},
             )
         finally:

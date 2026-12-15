@@ -168,6 +168,8 @@ def test_pending_response_does_not_mask_later_terminal_exit(
 def test_pending_response_records_kanban_timeout(monkeypatch):
     monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
     monkeypatch.setenv("HERMES_KANBAN_TASK", "task-123")
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "7")
+    monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", "host:1")
     record = MagicMock(name="record_task_failure")
     conn = SimpleNamespace(close=lambda: None)
     monkeypatch.setattr("hermes_cli.kanban_db_connect.connect", lambda: conn)
@@ -187,8 +189,7 @@ def test_pending_response_records_kanban_timeout(monkeypatch):
         "task-123",
         error=ANY,
         outcome="timed_out",
-        release_claim=True,
-        end_run=True,
+        worker_claim=(7, "host:1"),
         event_payload_extra={"budget_used": 60, "budget_max": 60},
     )
 
@@ -239,6 +240,8 @@ def test_bounded_fallback_records_kanban_failure_when_interrupted(monkeypatch):
     """
     monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
     monkeypatch.setenv("HERMES_KANBAN_TASK", "task-456")
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "7")
+    monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", "host:1")
     record = MagicMock(name="record_task_failure")
     conn = SimpleNamespace(close=lambda: None)
     monkeypatch.setattr("hermes_cli.kanban_db_connect.connect", lambda: conn)
@@ -268,8 +271,7 @@ def test_bounded_fallback_records_kanban_failure_when_interrupted(monkeypatch):
     args, kwargs = record.call_args
     assert args[1] == "task-456"
     assert kwargs["outcome"] == "timed_out"
-    assert kwargs["release_claim"] is True
-    assert kwargs["end_run"] is True
+    assert kwargs["worker_claim"] == (7, "host:1")
     assert kwargs["event_payload_extra"]["budget_used"] == 60
     assert kwargs["event_payload_extra"]["budget_max"] == 60
 
@@ -280,6 +282,8 @@ def test_bounded_fallback_records_kanban_failure_when_failed(monkeypatch):
     """
     monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
     monkeypatch.setenv("HERMES_KANBAN_TASK", "task-789")
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", "7")
+    monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", "host:1")
     record = MagicMock(name="record_task_failure")
     conn = SimpleNamespace(close=lambda: None)
     monkeypatch.setattr("hermes_cli.kanban_db_connect.connect", lambda: conn)
@@ -417,3 +421,45 @@ def test_finalize_turn_starts_the_title_upgrade_the_prologue_held_back():
     _finalize(agent, final_response="done", exit_reason="text_response(1)", api_call_count=1)
     assert ran.wait(timeout=5), "deferred title upgrade never started"
     assert agent._deferred_title_upgrade is None
+
+
+def _real_board(monkeypatch, tmp_path, *, steal=False):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_connect as kbc
+    db = tmp_path / "kanban.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db))
+    conn = kbc.connect(db)
+    tid = kb.create_task(conn, title="budget", assignee="default")
+    claim = kb.claim_task(conn, tid)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(claim.current_run_id))
+    monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", claim.claim_lock)
+    if steal:
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET claim_lock='other:2' WHERE id=?", (tid,))
+            conn.execute("UPDATE task_runs SET claim_lock='other:2' WHERE id=?", (claim.current_run_id,))
+    return conn, tid, claim.current_run_id
+
+
+@pytest.mark.parametrize("steal", [False, True], ids=["own-claim", "replaced-claim"])
+def test_real_budget_exhaustion_books_only_its_own_run(monkeypatch, tmp_path, steal):
+    """The real finalizer against a real board: the signature mismatch was hidden by mocks."""
+    monkeypatch.setattr("hermes_cli.plugins.invoke_hook", lambda *_a, **_kw: [])
+    conn, tid, run_id = _real_board(monkeypatch, tmp_path, steal=steal)
+    finalize_turn(
+        _LimitAgent(), final_response=None, api_call_count=60, interrupted=True, failed=False,
+        messages=[{"role": "user", "content": "task"}], conversation_history=[],
+        effective_task_id="task", turn_id="turn", user_message="task", original_user_message="task",
+        _should_review_memory=False, _turn_exit_reason="interrupted_by_user",
+    )
+    task = conn.execute("SELECT status, claim_lock, current_run_id, consecutive_failures FROM tasks WHERE id=?",
+                        (tid,)).fetchone()
+    run = conn.execute("SELECT status, outcome, ended_at FROM task_runs WHERE id=?", (run_id,)).fetchone()
+    if steal:
+        assert (task["status"], task["claim_lock"], task["current_run_id"]) == ("running", "other:2", run_id)
+        assert task["consecutive_failures"] == 0 and run["ended_at"] is None
+    else:
+        assert task["status"] == "ready" and task["claim_lock"] is None and task["current_run_id"] is None
+        assert task["consecutive_failures"] == 1
+        assert (run["status"], run["outcome"]) == ("timed_out", "timed_out") and run["ended_at"] is not None
+    conn.close()
