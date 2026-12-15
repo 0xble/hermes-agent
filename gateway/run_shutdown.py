@@ -879,9 +879,13 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                 # Progress stays the opener's; who can resend is the input running now (an in-band
                 # follow-up's). A draining turn may have released its event before the second pass.
                 _running = (getattr(_state.turn, "follow_up_event", None) or _event) if _event is not None else None
-                person_input = carries_person_input(_running) if _running is not None else getattr(
-                    _entry, "active_turn_person_input", None,
-                )
+                # The verdict the marker owner last recorded wins: an in-band follow-up's re-judgement
+                # lands before its event is installed as the running one.
+                person_input = getattr(_event, "_resend_person_input", None)
+                if type(person_input) is not bool:
+                    person_input = carries_person_input(_running) if _running is not None else getattr(
+                        _entry, "active_turn_person_input", None,
+                    )
                 markers.append((*marker, person_input) if type(person_input) is bool and person_input != _human else marker)
         # One awaited durable write still finishes before the drain (or interruption).
         # The timeout pass returns existing markers for notes without re-saving them.

@@ -789,3 +789,85 @@ async def test_a_person_steer_latched_before_the_turn_event_survives_adoption_an
             assert verdicts["unsteered"] is False, "the latch belonged to the earlier generation only"
     finally:
         store.close_all_db_handles()
+
+def _leftover_steer(runner, *kinds: str) -> str:
+    """A leftover steer as the agent hands it back (``pending_steer``): each steer wrapped by
+    ``_steer_text_with_origin``, joined by newlines (``_drain_leftover_steer``)."""
+    from gateway.config import GatewayConfig
+    runner.config = GatewayConfig()
+    texts = {"person": "actually check prod", "relay": f"{_RELAY_FOOTER}\nnote"}
+    return "\n".join(runner._steer_text_with_origin(texts[kind], _event()) for kind in kinds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kinds", [("relay",), ("person",), ("relay", "person"), ("relay", "relay")],
+                         ids=["relay", "person", "relay+person", "relay+relay"])
+async def test_setup_timeout_of_an_undelivered_steer_replayed_as_its_own_turn(monkeypatch, kinds):
+    """A steer that arrived after the last tool batch comes back as ``pending_steer``, wrapped in its
+    gateway origin block, which buries a relay's header. Replayed as its own turn it is the person's
+    to resend only when a person wrote some of it."""
+    runner = _bare_runner()
+    monkeypatch.setattr(runner, "_pinned_channel_inputs", lambda key, prompt, source, internal: (None, source), raising=False)
+    monkeypatch.setattr(runner, "_session_state",
+                        lambda key: SimpleNamespace(turn=SimpleNamespace(running_event=lambda: None)), raising=False)
+    leftover = GatewayRunner._carry_over_event(runner, KEY, _source(), _leftover_steer(runner, *kinds))
+    reply, _ = await _timed_out_setup(monkeypatch, leftover)
+    assert ("Please resend" in (reply or "")) is ("person" in kinds)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("crash", [True, False], ids=["crash", "drain"])
+@pytest.mark.parametrize("kinds", [("relay",), ("relay", "person")], ids=["relay", "relay+person"])
+async def test_restart_after_an_undelivered_steer_runs_in_band(tmp_path, monkeypatch, crash, kinds):
+    """The leftover steer runs in-band under the loop tick's marker: the marker follows its author."""
+    runner, store, entry, key = _marked_store(tmp_path, monkeypatch)
+    monkeypatch.setattr(runner, "_pinned_channel_inputs", lambda key, prompt, source, internal: (None, source), raising=False)
+    tick = _loop_tick()
+    try:
+        assert await runner._mark_durable_active_turn(tick, key)
+        turn = runner._session_state(key).turn
+        turn.event = tick
+        leftover = runner._carry_over_event(key, _source(), _leftover_steer(runner, *kinds))
+        with turn.running_follow_up(leftover):
+            assert await runner._rotate_durable_active_turn(key, False, _source(), leftover, None)
+            assert store._entries[key].active_turn_person_input is ("person" in kinds)
+            _, reply = await _restart_then_timeout(runner, store, entry, key, monkeypatch, crash)
+        assert ("Please resend" in (reply or "")) is ("person" in kinds)
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("crash", [True, False], ids=["crash", "drain"])
+@pytest.mark.parametrize("opener_kind,follow_up_kind", [("person", "relay"), ("loop", "person")])
+async def test_shutdown_between_rotation_and_follow_up_scope_keeps_the_follow_ups_verdict(
+        tmp_path, monkeypatch, crash, opener_kind, follow_up_kind):
+    """Production rotates the marker before it installs the follow-up as the running event
+    (``run_turn_execution``): a shutdown in that gap marks the session from the opener's slot and
+    must still carry the follow-up's verdict, through a drain or a kill during it."""
+    runner, store, entry, key = _marked_store(tmp_path, monkeypatch)
+    opener = _event("deploy status?") if opener_kind == "person" else _loop_tick()
+    follow_up = _event(f"{_RELAY_FOOTER}\nstatus") if follow_up_kind == "relay" else _event("are you there?")
+    try:
+        assert await runner._mark_durable_active_turn(opener, key)
+        turn = runner._session_state(key).turn
+        turn.event = opener
+        assert await runner._rotate_durable_active_turn(key, False, _source(), follow_up, None)
+        assert turn.running_event() is opener
+        runner._restart_requested = True
+        runner._restart_resume_skipped = lambda session_key: False
+        runner._running_agents = {key: object()}
+        assert await runner._mark_running_sessions_resume_pending("drain") == [key]
+        if crash:  # killed during the drain: the next boot keeps the pre-drain same-token marker
+            store.recover_interrupted_turns()
+        from gateway.session import SessionEntry
+        saved = SessionEntry.from_dict(entry.to_dict())
+        assert saved.resume_pending
+        resumed = runner._build_startup_resume_event(
+            _source(), saved.resume_turn_id, human=saved.resume_human, person_input=saved.resume_person_input,
+        )
+        reply, _ = await _timed_out_setup(monkeypatch, resumed)
+        assert runner._quiet_turn_progress(resumed) is (opener_kind != "person")
+        assert ("Please resend" in (reply or "")) is (follow_up_kind == "person")
+    finally:
+        store.close_all_db_handles()

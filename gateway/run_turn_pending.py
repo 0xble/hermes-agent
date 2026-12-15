@@ -46,6 +46,9 @@ def _drain_leftover_steer(
             steer_event = MessageEvent(
                 text=leftover_steer, source=steer_source, channel_prompt=steer_prompt,
             )
+            from gateway.run_busy import leftover_steer_person_input
+            if not leftover_steer_person_input(leftover_steer):
+                steer_event._merged_person_input = False
             if session_key:
                 self._enqueue_fifo(session_key, steer_event, adapter)
             logger.debug(
