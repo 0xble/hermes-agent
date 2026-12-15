@@ -37,11 +37,13 @@ def _chain(route: Any, task: Mapping[str, Any], config: Mapping[str, Any]) -> qr
     return qr.single_chain(str(route.creds.get("provider") or ""), str(route.creds.get("model") or ""), config, _role(task, route))
 
 
-def resolve_pin(route: Any, target: qr.Route, parent_agent: Any) -> Any:
+def resolve_pin(route: Any, target: qr.Route, parent_agent: Any, *, identity: Any) -> Any:
     from tools.delegate_tool_routes import route_for_config
     expected = (target.provider, target.model)
-    if route is not None and (route.creds.get("provider"), route.creds.get("model")) == expected:
+    if identity is not None and (identity.creds.get("provider"), identity.creds.get("model")) == expected:
         return route
+    if route is not None and route.routing_cfg.get("_review_chain"):
+        raise qr.RouteRefused("Cannot bind a different quota route without losing the review policy")
     cfg = {"provider": target.provider, "model": target.model, "fallback_providers": [], "_model_pinned": True}
     resolved = route_for_config(cfg, parent_agent)
     provider = resolved.creds.get("requested_provider") or resolved.creds.get("provider")
@@ -99,8 +101,7 @@ def admit_child(parent_agent: Any, task: Mapping[str, Any], index: int, route: A
         if target is None:
             return route, ({"child_session_db": store} if store is not None else {})
         pin = qr.agent_pin(admitted, config, key)
-        if (identity.creds.get("provider"), identity.creds.get("model")) != (target.provider, target.model):
-            route = resolve_pin(route, target, parent_agent)
+        route = resolve_pin(route, target, parent_agent, identity=identity)
     except BaseException:
         if store is not None:
             store.close()
@@ -145,7 +146,8 @@ def resume_pin(spec: Mapping[str, Any], parent_agent: Any, route: Any = None) ->
     pin = qr.pin_from_payload(spec.get("quota_admission"), _full_config())
     if pin is None or pin.route is None or not qr.Fence(pin.route, pin.config).allows(pin.route.provider, pin.route.model):
         raise qr.RouteRefused("The delegated session's admitted route is no longer available")
-    resolved = resolve_pin(route, pin.route, parent_agent)
+    identity = _admission_identity(route, parent_agent, pin.config) if route is not None else None
+    resolved = resolve_pin(route, pin.route, parent_agent, identity=identity)
     # Preserve even the default {} request for a subsequent durable continue.
     if isinstance(spec.get("route_request"), dict):
         resolved = replace(resolved, request=spec["route_request"])
