@@ -10,7 +10,10 @@ generation so the config CLI recognizes their valid paths. `auxiliary.review`
 is a delegation subagent, not an auxiliary side-LLM consumer. It passes an
 explicit `fallback_chain` (including `[]`) to delegation as `fallback_providers`.
 Background review binds its own chain to its agent, not to other cache-parity
-forks. Same-model background review keeps the parent's reasoning for cache
+forks. MoA never takes part in a background review chain: a MoA review primary
+keeps no chain, and MoA entries are dropped, because advisor spend is billed
+outside the usage-bearing response and the review budget could admit a spare
+too early. Same-model background review keeps the parent's reasoning for cache
 parity. Native Responses and Messages adapters translate the custom profile's
 `reasoning_effort` when no native reasoning configuration takes precedence.
 
