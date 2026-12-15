@@ -107,10 +107,11 @@ names). Pending retirement gates new user work but accepts already-owned
 internal completions. A `failed` or `delete_unresolved` retirement admits the
 user again, so the agent can retry or cancel it through the tool. A row held as
 `merge_receipt_missing` is the exception: its topic is confirmed gone, so late
-input is refused quietly in every phase and only an operator `cancel_retire`
-clears it. Only an explicit user request to retire or delete this topic
-authorizes invocation, including a deferred request after its named conditions
-are verified and its result delivered. Finishing, inactivity, splitting or handing
+input is refused quietly in every phase. An operator `cancel_retire` ends the
+retirement but keeps the absence marker, so input stays refused. Only an
+explicit user request to retire or delete this topic authorizes invocation,
+including a deferred request after its named conditions are verified and its
+result delivered. Finishing, inactivity, splitting or handing
 off never grants permission. `now` requires an explicit interruption request.
 Retirement waits until the active turn settles before discovering obligations.
 
