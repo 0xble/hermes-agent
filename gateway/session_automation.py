@@ -940,6 +940,9 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
         return write
 
     def admitted(row):
+        from gateway.session_relay_topic import TopicGuard
+        if isinstance(authorize_write, TopicGuard):
+            authorize_write.settle_transfers(authority)
         ref = prepared['ref']
         if replaced:  # An exact replay runs no guard and settles no replacement twice.
             authority._settle_cancelled(ref, replaces)

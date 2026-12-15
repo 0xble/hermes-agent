@@ -1432,13 +1432,8 @@ class SessionAuthority:
         release_admission_media_later(self, admission_id)
         return True
 
-    async def _route_left_head(self, ref, live, head_row, backoff, stayed):
-        """``(step, backoff, stayed)`` for a head refused twice because its route moved: 'retry' the
-        claim, 'exit' the drain, or 'settle' (the ordinary refusal). A relay topic note belongs to its
-        topic: an unpinned one moves to the topic's current conversation, a pinned one is refused
-        rather than strand its successors (session_relay_topic.retarget). When the topic names this
-        FIFO again (a rollback landed between the two refusals and the retarget) the claim is retried
-        once more before the head is refused."""
+    async def _route_left_head(self, ref, live, head_row, backoff, conflict):
+        """Retry a proven change of route, not an unrelated envelope refusal."""
         from gateway.session_relay_topic import NoteDeferred, Retarget, retarget
         try:
             verdict = await retarget(self, ref, head_row)
@@ -1446,22 +1441,24 @@ class SessionAuthority:
             # The topic's conversation is at its queue cap: wait like a held writer, never past it
             # and never refusing the note.
             if self._drain_stopping(ref, live):
-                return 'exit', backoff, stayed
+                return 'exit', backoff
             backoff = min(max(backoff * 2, _CLAIM_RETRY_MIN_S), _CLAIM_RETRY_MAX_S)
             await asyncio.sleep(backoff)
-            return 'retry', backoff, stayed
+            return 'retry', backoff
         if verdict is Retarget.MOVED:
-            return 'retry', backoff, stayed
-        if verdict is Retarget.STAY and stayed != head_row['admission_id']:
-            return 'retry', backoff, head_row['admission_id']
+            return 'retry', backoff
+        if verdict is Retarget.STAY and conflict.field in {
+                'automation_target_rebound', 'automation_target_suspended', 'automation_route_unavailable',
+                'automation_target_gone', 'session_ended'}:
+            return 'retry', backoff
         if verdict is Retarget.REFUSE and await self._refuse_head(ref, head_row['admission_id'], 'session_mismatch'):
-            return 'retry', backoff, stayed
-        return 'settle', backoff, stayed
+            return 'retry', backoff
+        return 'settle', backoff
 
     async def _claim_with_retry(self, ref, live):
         """The drain's next ``(row, first)``, waiting out transient storage and a classic turn on the
         route; None when the drain must exit (paused, or stopping with committed rows left queued)."""
-        backoff, conflicted, refusing, stayed = 0.0, None, None, None
+        backoff, conflicted, refusing = 0.0, None, None
         while True:
             # The refusal handling's own reads and writes share the claim's storage retry, which finishes
             # that exact refusal first: once its cancellation commits, the claim no longer sees the row.
@@ -1491,7 +1488,7 @@ class SessionAuthority:
                             conflicted = head
                             continue
                         if head is not None:
-                            step, backoff, stayed = await self._route_left_head(ref, live, head_row, backoff, stayed)
+                            step, backoff = await self._route_left_head(ref, live, head_row, backoff, exc)
                             if step == 'exit':
                                 return None
                             if step == 'retry':

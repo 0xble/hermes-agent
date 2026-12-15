@@ -541,7 +541,7 @@ class GatewayPluginInjectionMixin:
             # A session-relay note into a Telegram DM topic keeps the wake's identity and the
             # committed human turn's names, whichever route resolved it here.
             route = await session_relay_topic.keyed_route(self, authority, delivery, session_key, session_id,
-                                                          content, source)
+                                                          content, source, pinned)
             if route.refusal is not None:
                 if delivery is not None:
                     delivery.finish(False, route.refusal)
@@ -586,7 +586,7 @@ class GatewayPluginInjectionMixin:
             logger.warning("Relay note refused while state.db was locked: session=%s correlation=%s",
                            session_key, delivery.correlation_id)
             return await session_relay_topic.settle_failure(authority, delivery, session_key, session_id,
-                                                            content, "storage_busy")
+                                                            content, "storage_busy", pinned)
         except RuntimeStoreError as exc:
             # This error is raised before INSERT; other failures may follow a
             # shielded commit and must remain ambiguous rather than replayable.
@@ -602,7 +602,7 @@ class GatewayPluginInjectionMixin:
                 logger.warning("Relay note refused by the session authority: session=%s correlation=%s (%s)",
                                session_key, delivery.correlation_id, exc.reason)
                 return await session_relay_topic.settle_failure(authority, delivery, session_key, session_id,
-                                                                content, reason)
+                                                                content, reason, pinned)
             if delivery is not None and exc.reason in {"duplicate", "queue_full"}:
                 delivery.finish(False, exc.reason)
             elif (delivery is not None and pinned and exc.reason == "admission_conflict"

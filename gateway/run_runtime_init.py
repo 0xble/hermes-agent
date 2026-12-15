@@ -40,8 +40,8 @@ class GatewayRuntimeInitMixin:
         from tools.process_registry import process_registry
         self.session_store = SessionStore(
             self.config.sessions_dir, self.config,
-            has_active_processes_fn=lambda key: process_registry.has_active_for_session(
-                key))
+            has_active_processes_fn=lambda key: process_registry.has_active_for_session(key))
+        self.session_store.before_topic_create = self._clear_session_boundary_security_state
         # Loop-side boundary: sync helpers use ``session_store`` directly; async handlers await this facade.
         self._async_session_store = AsyncSessionStore(self.session_store)
         self.delivery_router = DeliveryRouter(self.config)

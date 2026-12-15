@@ -7,7 +7,7 @@ from dataclasses import replace
 from functools import partial
 
 from gateway.platforms.event import MessageEvent, ProcessingOutcome
-from gateway.session_envelope import restore_native
+from gateway.session_relay_topic import restore_for_execution
 from gateway.session_producer_lifecycle import (
     close_observed_turn, close_producer_turn, close_settled_turn, producer_turn)
 from hermes_cli.observability.shared_metrics_busy import (
@@ -600,7 +600,7 @@ async def execute_admission(authority, ref, row):
         from gateway.session_ingress_context import await_reconnecting_adapter
         await await_reconnecting_adapter(authority.runner, row['payload']['native_text_v1'],
                                          lambda: getattr(authority.runner, '_draining', False) or authority.retiring)
-        event = restore_native(row['payload'], authority.runner)
+        event = await restore_for_execution(authority, ref, row)
     else:
         from gateway.session_ingress_media import restore_attachments
         event = MessageEvent(text=row['payload']['text'], source=live.source,

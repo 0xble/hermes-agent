@@ -536,7 +536,13 @@ class GatewayTurnPrepareMixin:
 
         strict_session = bool(event_metadata.get("gateway_session_strict"))
         pinned_session_id = str(event_metadata.get("gateway_session_id") or "").strip()
-        if strict_session:
+        # A relay claim has already resolved its physical owner after adapter reconnect.
+        # Neither ordinary completion recovery nor topic healing may redirect that turn.
+        execution_entry = getattr(event, "_relay_execution_entry", None)
+        if execution_entry is not None and event.internal is True and execution_entry.session_key == expected_session_key:
+            session_entry = execution_entry
+            pinned_session_id = ""
+        elif strict_session:
             session_entry = await self.async_session_store.lookup_by_session_key(expected_session_key)
             if session_entry is None or not pinned_session_id or not await GatewayTurnMixin._wake_pin_matches(
                     self, event, pinned_session_id, session_entry.session_id):
@@ -561,7 +567,7 @@ class GatewayTurnPrepareMixin:
         if await asyncio.to_thread(self._claimed_turn_route_was_stopped, event, session_entry.session_id):
             return
         self._cache_session_source(session_key, source)
-        if await asyncio.to_thread(self._is_telegram_topic_lane, source):
+        if execution_entry is None and await asyncio.to_thread(self._is_telegram_topic_lane, source):
             session_entry = await self._hmwa_heal_telegram_topic_binding(source, session_entry, session_key)
             if strict_session and not await GatewayTurnMixin._wake_pin_matches(
                     self, event, pinned_session_id, session_entry.session_id):

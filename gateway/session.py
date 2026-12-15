@@ -987,6 +987,7 @@ class SessionStore(
 
     def __init__(self, sessions_dir: Path, config: GatewayConfig, has_active_processes_fn=None):
         self.sessions_dir = sessions_dir
+        self.before_topic_create = None
         self.config = config
         self._entries: dict[str, SessionEntry] = {}
         self._loaded = False
@@ -1378,6 +1379,11 @@ class SessionStore(
             source_value=source.platform.value, display_name=source.chat_name,
             parent_session_id=decision.prev_session_id,
         )
+        # Clear live grants before the candidate is visible to readers or flight joiners.
+        # A fresh entry has no persisted grants. Never update the departed session's row.
+        clear = getattr(self, "before_topic_create", None)
+        if clear and source.platform == Platform.TELEGRAM and source.chat_type == "dm" and source.thread_id:
+            clear(session_key, persist_yolo=False)
         with self._lock:
             current = self._entries.get(session_key)
             if current is None or (force_new and current is observed):

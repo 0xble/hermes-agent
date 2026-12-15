@@ -210,7 +210,8 @@ class SessionLifecycleMixin:
 
         Used by ``/stop`` to prevent stuck sessions from being resumed after a gateway restart (#7536).
         """
-        return self._update_entry(session_key, lambda e: setattr(e, "suspended", True))
+        with self.exclusive_route(session_key):
+            return self._update_entry(session_key, lambda e: setattr(e, "suspended", True))
 
     def _set_turn_marker_locked(self, session_key: str, entry: SessionEntry, token, started_at, *, human: bool = True) -> None:
         """Persist the active-turn pair BEFORE publishing it in memory, so a failed write can
