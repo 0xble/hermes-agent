@@ -10,6 +10,8 @@ Every turn the durable FIFO runs fires its own cleanup once its reply is sent, w
 
 A turn superseded by a newer run generation drops its deferred notices but still deletes its cards: `_hmwa_discard_stale_result` runs only the parts of its callback marked `_temporary_cleanup` (`temporary_cleanups`). Firing a generation sweeps an older unfired generation only when no deliverer has claimed it (`claim_post_delivery`), so a slow reply's cards are never deleted by a newer turn ahead of that reply. A waiter that registers after its turn started gets the cleanup with the reply instead of the drain firing it first. A queued or interrupting follow-up's busy acknowledgement is temporary status: it is deleted once that follow-up's own reply is delivered, or when an in-process follow-up's turn starts (`release_temporary_notices`). Steer and redirect acknowledgements, and an acknowledgement carrying the one-time busy-input hint, stay.
 
+If Telegram refuses a delete with a short retry deadline, single and batch cleanup wait out the chat penalty and retry once. A second refusal or a long wait leaves the card recorded for the bounded boot sweep. Fragment replacement still requires a confirmed delete. Never resend a reply to repair progress cleanup.
+
 ## Provenance and patches
 
 Fork patch identity: `progress-cleanup-turns`.
@@ -28,4 +30,4 @@ Both current fork main and current upstream main failed the queued-handoff callb
 
 Retire when a selected upstream release preserves both generations' callbacks across queued handoff and awaits per-turn progress cleanup before follow-ups, including failure and adapter replacement, with the regression passing on that release. Revert the scoped patch and remove its tests and this unit; no persisted schema or config changes are involved. Source publication does not restart or promote the live gateway.
 
-Contract tests: `tests/gateway/test_post_delivery_callback_chaining.py`, `tests/gateway/test_run_cleanup_progress.py`, `tests/gateway/test_status_command.py`, `tests/gateway/test_run_progress_topics.py`, `tests/gateway/test_active_session_text_merge.py`, `tests/gateway/test_turn_bubble_cleanup.py`, `tests/gateway/test_drain_post_delivery_cleanup.py`.
+Contract tests: `tests/gateway/test_progress_card_restart_cleanup.py`, `tests/gateway/test_telegram_delete_flood_retry.py`, `tests/gateway/test_post_delivery_callback_chaining.py`, `tests/gateway/test_run_cleanup_progress.py`, `tests/gateway/test_status_command.py`, `tests/gateway/test_run_progress_topics.py`, `tests/gateway/test_active_session_text_merge.py`, `tests/gateway/test_turn_bubble_cleanup.py`, `tests/gateway/test_drain_post_delivery_cleanup.py`.

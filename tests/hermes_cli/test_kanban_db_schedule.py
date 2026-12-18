@@ -70,12 +70,60 @@ def test_garbage_until_raises_without_parking(kanban_home):
         assert kb.get_task(conn, t).status == "ready"
 
 
-def test_garbage_reason_marker_parks_without_timer(kanban_home):
+@pytest.mark.parametrize("reason", [
+    "SCHEDULED_UNTIL=9999-99-99T99",
+    "SCHEDULED_UNTIL soon",
+    # A stated time that is not read must never collapse to midnight.
+    "SCHEDULED_UNTIL=2026-10-20 9:20 recheck",
+])
+def test_unreadable_reason_marker_refuses_the_park(kanban_home, reason):
+    """A marker the caller wrote but the kernel cannot read is refused, not
+    silently turned into an event-park nobody wakes."""
     with kbc.connect() as conn:
         t = kb.create_task(conn, title="wait", assignee="ops")
-        assert kb.schedule_task(conn, t, reason="SCHEDULED_UNTIL=9999-99-99T99")
-        task = kb.get_task(conn, t)
-        assert (task.status, task.scheduled_until) == ("scheduled", None)
+        with pytest.raises(ValueError, match="unreadable SCHEDULED_UNTIL marker"):
+            kb.schedule_task(conn, t, reason=reason)
+        assert kb.get_task(conn, t).status == "ready"
+
+
+@pytest.mark.parametrize(("reason", "stamp"), [
+    ("SCHEDULED_UNTIL=2026-10-20 14:20:00+00:00 - vendor window", "2026-10-20T14:20:00+00:00"),
+    ("next try SCHEDULED_UNTIL: `2026-10-20T14:20Z`.", "2026-10-20T14:20:00+00:00"),
+    ("SCHEDULED_UNTIL=2026-10-20", "2026-10-20T00:00:00"),
+    ("SCHEDULED_UNTIL=2026-10-20T14:20:00Z try again", "2026-10-20T14:20:00+00:00"),
+    ("SCHEDULED_UNTIL=2026-10-20T14:20:00,123456-08:00", "2026-10-20T14:20:00.123456-08:00"),
+])
+def test_marker_forms_keep_their_time(reason, stamp):
+    expected = int(datetime.datetime.fromisoformat(stamp).timestamp())
+    assert kbs.parse_scheduled_marker(reason)[1] == expected
+
+
+def test_reason_marker_park_wakes_on_dispatch_tick(kanban_home):
+    """The ``kanban_schedule`` contract: a worker writes only the reason
+    marker, and the dispatcher tick alone wakes the card once it passes."""
+    with kbc.connect() as conn:
+        t = kb.create_task(conn, title="wait", assignee="ops")
+        assert kb.schedule_task(conn, t, reason=f"SCHEDULED_UNTIL={PAST} recheck vendor")
+        kbd.dispatch_once(conn, dry_run=True)
+        assert kb.get_task(conn, t).status == "ready"
+
+
+def test_parks_from_before_the_timer_are_armed_on_upgrade(kanban_home):
+    """A board parked by an older release (marker in the reason, no column)
+    gets its deadline armed when the column is first added."""
+    with kbc.connect() as conn:
+        due = kb.create_task(conn, title="due", assignee="ops")
+        bare = kb.create_task(conn, title="bare", assignee="ops")
+        assert kb.schedule_task(conn, due, reason=f"SCHEDULED_UNTIL={PAST} recheck")
+        assert kb.schedule_task(conn, bare, reason="waiting on vendor")
+        conn.execute("ALTER TABLE tasks DROP COLUMN scheduled_until")
+        kbc._migrate_add_optional_columns(conn)
+        assert kb.get_task(conn, due).scheduled_until == int(
+            datetime.datetime.fromisoformat(PAST).timestamp())
+        assert kb.get_task(conn, bare).scheduled_until is None
+        kb.recompute_ready(conn)
+        assert kb.get_task(conn, due).status == "ready"
+        assert kb.get_task(conn, bare).status == "scheduled"
 
 
 def test_future_deadline_stays_parked(kanban_home):
@@ -202,3 +250,67 @@ def test_wake_returns_rate_limited_reviewer_to_review_lane(kanban_home):
         assert kb.get_task(conn, reviewer).status == "review"
         assert kb.get_task(conn, manual).status == "ready"
         assert kb.claim_review_task(conn, reviewer) is not None
+
+
+def test_upgrade_backfill_reads_the_latest_park_on_text_event_ids(kanban_home):
+    """A drifted legacy board keeps TEXT event ids until the rebuild later in
+    the migration; the backfill must still take the newest park's marker."""
+    with kbc.connect() as conn:
+        t = kb.create_task(conn, title="wait", assignee="ops")
+        assert kb.schedule_task(conn, t, reason=f"SCHEDULED_UNTIL={FUTURE}")
+        conn.execute("ALTER TABLE tasks DROP COLUMN scheduled_until")
+        conn.execute("DROP TABLE task_events")
+        conn.execute(
+            "CREATE TABLE task_events (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, run_id INTEGER, "
+            "kind TEXT NOT NULL, payload TEXT, created_at INTEGER NOT NULL)")
+        for eid, until in (("e-9", PAST), ("e-10", FUTURE)):
+            conn.execute(
+                "INSERT INTO task_events (id, task_id, kind, payload, created_at) VALUES (?, ?, 'scheduled', ?, 0)",
+                (eid, t, f'{{"reason": "SCHEDULED_UNTIL={until}"}}'))
+        conn.execute("ALTER TABLE tasks ADD COLUMN scheduled_until INTEGER")
+        kbs.backfill_scheduled_deadlines(conn)
+        assert kb.get_task(conn, t).scheduled_until == int(
+            datetime.datetime.fromisoformat(FUTURE).timestamp())
+
+
+@pytest.mark.platforms("posix")
+def test_naive_deadline_uses_the_configured_hermes_timezone(kanban_home, monkeypatch):
+    """Workers see times in the configured Hermes zone (the one cron uses), so a
+    naive deadline means that zone, not the host's."""
+    import hermes_time
+
+    (kanban_home / "config.yaml").write_text("timezone: Asia/Hong_Kong\n", encoding="utf-8")
+    with monkeypatch.context() as m:
+        m.delenv("HERMES_TIMEZONE", raising=False)
+        m.setenv("TZ", "America/Los_Angeles")
+        time.tzset()
+        hermes_time.reset_cache()
+        try:
+            with kbc.connect() as conn:
+                t = kb.create_task(conn, title="wait", assignee="ops")
+                assert kb.schedule_task(conn, t, reason="SCHEDULED_UNTIL=2026-10-20T09:00:00")
+                assert kb.get_task(conn, t).scheduled_until == int(
+                    datetime.datetime.fromisoformat("2026-10-20T09:00:00+08:00").timestamp())
+        finally:
+            m.undo()
+            time.tzset()
+            hermes_time.reset_cache()
+
+
+def test_interrupted_upgrade_backfill_retries_on_next_open(kanban_home, monkeypatch):
+    """The column and its backfill land together: an upgrade that dies mid-
+    backfill must not leave the column behind with the parks unarmed."""
+    with kbc.connect() as conn:
+        t = kb.create_task(conn, title="due", assignee="ops")
+        assert kb.schedule_task(conn, t, reason=f"SCHEDULED_UNTIL={PAST} recheck")
+        conn.execute("ALTER TABLE tasks DROP COLUMN scheduled_until")
+
+        def _die(_conn):
+            raise RuntimeError("killed mid-upgrade")
+
+        with monkeypatch.context() as m, pytest.raises(RuntimeError):
+            m.setattr(kbc, "backfill_scheduled_deadlines", _die)
+            kbc._migrate_add_optional_columns(conn)
+        kbc._migrate_add_optional_columns(conn)
+        assert kb.get_task(conn, t).scheduled_until == int(
+            datetime.datetime.fromisoformat(PAST).timestamp())

@@ -2,6 +2,14 @@
 import pytest
 
 
+
+def list_session_admissions(authority, *, session_id, pending_only=True):
+    """The session's admissions as row dicts, read through the authority's storage interface handle."""
+    from gateway.session_authority import admission_row
+    from gateway.session_persistence import authority_persistence
+    return [admission_row(row) for row in authority_persistence(authority).admissions.list(
+        session_id=session_id, pending_only=pending_only)]
+
 @pytest.mark.asyncio
 async def test_telegram_fifo_runs_task_wakes_once_without_ingress_redelivery(monkeypatch):
     from gateway.config import GatewayConfig, Platform, PlatformConfig
@@ -13,7 +21,6 @@ async def test_telegram_fifo_runs_task_wakes_once_without_ingress_redelivery(mon
     from gateway.session_ingress import executing_admission
     from gateway.session_results import execution_result
     from hermes_constants import get_hermes_home
-    from hermes_state_runtime import list_session_admissions
     from plugins.platforms.telegram.adapter import TelegramAdapter
 
     monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', '42')
@@ -52,7 +59,7 @@ async def test_telegram_fifo_runs_task_wakes_once_without_ingress_redelivery(mon
 
     async def rows():
         sid = runner.session_store.peek_session_id(key)
-        return [] if sid is None else list_session_admissions(authority.db, session_id=sid, pending_only=False)
+        return [] if sid is None else list_session_admissions(authority, session_id=sid, pending_only=False)
 
     # The task is intentionally shared, but provider occurrences are distinct.
     for message_id, update_id in [('audit', 933), ('window', 934)]:

@@ -1,7 +1,7 @@
 """Goal authority matching and recorded-user/evidence helpers.
 
 The facade imports these names below its relay readers. Functions late-bind facade
-state so monkeypatches on ``hermes_cli.goals`` remain the production seam.
+state so monkeypatches on ``hermes_cli.goals.manager`` remain the production seam.
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ logger = logging.getLogger("hermes_cli.goals")
 
 
 def _facade():
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     return goals
 
 
@@ -376,13 +376,13 @@ def _typed_user_message_records_since(session_id: Optional[str], since: float = 
                                       limit: int = 500) -> list[dict[str, Any]]:
     """Newest-first active typed user rows; withdrawn and summarized-away rows cannot authorize."""
     db = _facade()._get_session_db()
-    reader = getattr(db, "get_messages", None) if db is not None else None
+    reader = getattr(db, "messages", None) if db is not None else None
     if not session_id or reader is None:
         return []
     try:
-        # Replay's active-only accessor preserves carried compaction copies, but never revives
-        # rewind/Undo rows or soft-archived originals. Select typed input before applying its limit.
-        rows = reader(session_id, include_inactive=False, include_compacted=False)
+        # The active view preserves carried compaction copies, but never revives rewind/Undo rows
+        # or soft-archived originals. Select typed input before applying its limit.
+        rows = [row.as_wire_row() for row in reader.read_transcript(session_id)]
     except Exception as exc:  # health: allow BLE001 -- malformed or unavailable session rows must fail closed for authority
         logger.debug("goal revise: user message read failed: %s", exc)
         return []

@@ -183,7 +183,7 @@ asyncio.run(run_gateway_process(fake_gateway))
 
 def test_local_shutdown_skips_directory_scan_but_normal_cleanup_runs(tmp_path, monkeypatch):
     import glob
-    from tools.environments import local
+    from terminal_backends import local
     original_glob = glob.glob
     env = object.__new__(local.LocalEnvironment)
     env._snapshot_path = str(tmp_path / "snapshot")

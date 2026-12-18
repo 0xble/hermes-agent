@@ -6,8 +6,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from tools import credential_files
-from tools.environments import docker as docker_env
+from terminal_backends import credential_files
+from terminal_backends import docker as docker_env
 
 
 @pytest.fixture
@@ -34,6 +34,9 @@ def daemon(monkeypatch, tmp_path):
                        for i, v in enumerate(cmd) if v == "--filter"]
             output = "".join(f"{cid}\trunning\n" for cid, labels in containers.items()
                              if all(labels.get(k) == v for k, v in filters))
+        elif cmd[1] == "inspect" and ".Mounts" in cmd[3]:
+            # Reuse requires positive inspection of the running container's cwd binds.
+            output = "[]\n"
         elif cmd[1] == "inspect" and ".Config.Image" in cmd[3]:
             output = "python:3.14\n"
         elif cmd[1] == "inspect" and "hermes-auto-mount-host-state" in cmd[3]:
@@ -154,7 +157,7 @@ def test_disabled_rejects_container_with_automatic_cache_bind(monkeypatch, daemo
 def test_config_defaults_and_backend_default_are_enabled(monkeypatch):
     from hermes_cli.config import DEFAULT_CONFIG
     from tools.terminal_tool import _get_env_config
-    from tools.terminal_tool_backends import _container_config_from_config
+    from terminal_backends.backends import _container_config_from_config
 
     monkeypatch.delenv("TERMINAL_DOCKER_AUTO_MOUNT_HOST_STATE", raising=False)
     assert DEFAULT_CONFIG["terminal"]["docker_auto_mount_host_state"] is True
@@ -166,8 +169,8 @@ def test_config_defaults_and_backend_default_are_enabled(monkeypatch):
 def test_config_false_reaches_docker_constructor(monkeypatch, daemon, bridge):
     from hermes_cli.config import apply_terminal_config_to_env, load_config_readonly
     from tools import terminal_tool
-    from tools.terminal_tool_backends import _build_docker_env, _container_config_from_config
-    from tools.terminal_scope import install_and_reset_profile_terminal_scope
+    from terminal_backends.backends import _build_docker_env, _container_config_from_config
+    from terminal_backends.terminal_scope import install_and_reset_profile_terminal_scope
 
     getters = _getters(monkeypatch)
     _, commands, home = daemon
@@ -179,7 +182,8 @@ def test_config_false_reaches_docker_constructor(monkeypatch, daemon, bridge):
     monkeypatch.setenv("TERMINAL_DOCKER_AUTO_MOUNT_HOST_STATE", "true")
     if bridge == "cli":
         from hermes_cli.cli_config_load import _mirror_config_to_env
-        _mirror_config_to_env(config, True)
+        from hermes_yaml import safe_load
+        _mirror_config_to_env(config, safe_load((home / "config.yaml").read_text()), True)
     elif bridge == "gateway":
         from gateway.run import _bridge_terminal_config_to_env
         _bridge_terminal_config_to_env(config["terminal"])

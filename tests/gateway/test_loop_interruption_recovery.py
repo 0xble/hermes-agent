@@ -24,12 +24,13 @@ from hermes_cli import goals, loops
 @pytest.fixture
 def control_home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "owner")
     goals._DB_CACHE.clear()
     goals._get_session_db()  # initialise in sync context, not on the event loop
     yield tmp_path
     goals._DB_CACHE.clear()
-    from hermes_state_registry import close_all_under
-    close_all_under(tmp_path)
+    from persistence_assembly import close_stores_under
+    close_stores_under(tmp_path)
 
 
 def native_runner(home):
@@ -69,6 +70,102 @@ async def scan(runner, sid):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["finished", "successor", "invalidated", "replaced", "prime_failure", "compressed"])
+async def test_interval_prompt_can_outlive_its_predecessor(control_home, monkeypatch, outcome):
+    runner, _adapter, source, entry = native_runner(control_home)
+    sid, key = entry.session_id, entry.session_key
+    live = SimpleNamespace(route=key)
+    runner.session_authority = SimpleNamespace(sessions={sid: live}, executing={sid: 42})
+    if outcome == "compressed":
+        # The current transcript owns the loop state, but the held turn still owns the root FIFO.
+        root = "original"
+        runner.session_authority.sessions = {root: live}
+        runner.session_authority.executing = {root: 42}
+        runner._running_agents[key] = object()
+        owner_thread = threading.get_ident()
+        def resolve(authority, transcript):
+            assert threading.get_ident() != owner_thread
+            assert authority is runner.session_authority and transcript == sid
+            return root
+        monkeypatch.setattr("gateway.session_authorities.admission_owner", resolve)
+    admit = AsyncMock(return_value=True)
+    monkeypatch.setattr("gateway.session_automation.admit_route_wake", admit)
+    runner._reserve_background_turn = Mock(return_value=object())
+    runner._release_background_turn = Mock()
+    if outcome == "prime_failure":
+        runner._prime_revived_route = Mock(side_effect=RuntimeError("prime failed"))
+
+    async def executor(fn, *args, **kwargs):
+        value = await asyncio.to_thread(fn, *args, **kwargs)
+        if getattr(getattr(fn, "func", None), "__name__", "") == "fire_tick" and value:
+            if outcome not in ("prime_failure", "compressed"):
+                del runner.session_authority.executing[sid]
+            if outcome == "successor":
+                runner._begin_session_run_generation(key)
+            elif outcome == "invalidated":
+                runner._invalidate_session_run_generation(key)
+            elif outcome == "replaced":
+                runner.session_authority = None
+        return value
+
+    runner._run_in_executor_with_context = executor
+    try:
+        create_loop(entry, source)
+        if outcome == "prime_failure":
+            with pytest.raises(RuntimeError, match="prime failed"):
+                await scan(runner, sid)
+        else:
+            await scan(runner, sid)
+        saved = loops.load_loop(sid)
+        assert saved.claim_phase == "queued" and saved.ticks_fired == 1
+        if outcome in ("finished", "successor", "compressed"):
+            admit.assert_awaited_once()
+            assert admit.await_args.kwargs["request_id"] == saved.queued_turn
+            assert admit.await_args.kwargs["event"].metadata["gateway_session_id"] == sid
+        else:
+            admit.assert_not_awaited()
+        runner._release_background_turn.assert_called_once_with(runner._reserve_background_turn.return_value)
+    finally:
+        runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_invalidation_during_interval_route_capture_refuses_the_admission(control_home, monkeypatch):
+    from gateway import session_route_wake
+    from gateway.session_authority import SessionAuthority
+
+    runner, _adapter, source, entry = native_runner(control_home)
+    sid, key = entry.session_id, entry.session_key
+    admitted = []
+    refusals = []
+
+    async def admit(_adapter, _wake, identity, *, check, **kwargs):
+        refusal = SessionAuthority.gate_refusal(authority, check)()
+        if refusal is not None:
+            refusals.append(refusal.reason)
+            return None
+        admitted.append(identity)
+        return object()
+
+    authority = SimpleNamespace(sessions={sid: SimpleNamespace(route=key)}, executing={sid: 42},
+                                _require_admission_open=lambda **kwargs: None, admit_automation=admit)
+    runner.session_authority = authority
+    def invalidate(*args):
+        runner._invalidate_session_run_generation(key)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(session_route_wake, "_capture", invalidate)
+    monkeypatch.setattr("gateway.session_local_recovery.restore_completion_route", AsyncMock())
+    try:
+        create_loop(entry, source)
+        await scan(runner, sid)
+        assert not admitted
+        assert refusals == ["stale_generation"]
+    finally:
+        runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_refused_adapter_admission_consumes_tick_until_recovery(control_home):
     runner, _adapter, source, entry = native_runner(control_home)
     create_loop(entry, source)
@@ -105,7 +202,7 @@ async def test_legacy_claim_with_unknown_effect_is_skipped_not_replayed(control_
     raw.pop("claim_phase", None)
     runner._run_in_executor_with_context = asyncio.to_thread
     db = goals._get_session_db()
-    db.set_meta("loop:" + entry.session_id, json.dumps(raw))
+    db.state_meta.set("loop:" + entry.session_id, json.dumps(raw))
     await scan(runner, entry.session_id)
     parked = loops.load_loop(entry.session_id)
     assert parked.status == "active"
@@ -247,7 +344,7 @@ async def test_post_turn_requires_exact_loop_wake_identity(control_home, phase, 
         loops.save_loop(entry.session_id, state)
         db = goals._get_session_db()
         assert db is not None
-        before = db.get_meta("loop:" + entry.session_id)
+        before = db.state_meta.get("loop:" + entry.session_id)
         # The same session may answer a human or unrelated autonomous event while
         # an interrupted wake is still claimed. Text (even LOOP_COMPLETE) is not identity.
         for internal, metadata in [
@@ -261,11 +358,11 @@ async def test_post_turn_requires_exact_loop_wake_identity(control_home, phase, 
             await runner._run_post_turn_hooks(
                 agent_result=response, source=source, is_internal=internal, event=event,
             )
-            assert db.get_meta("loop:" + entry.session_id) == before
+            assert db.state_meta.get("loop:" + entry.session_id) == before
         await runner._post_turn_loop_completion(
             session_entry=entry, source=None, final_response=response, loop_tick=None,
         )
-        assert db.get_meta("loop:" + entry.session_id) == before
+        assert db.state_meta.get("loop:" + entry.session_id) == before
         # The owning wake still settles, including silent or interrupted replies.
         event = MessageEvent(
             text="loop wake", source=source, internal=True,
@@ -309,7 +406,7 @@ async def test_public_new_retires_goal_and_claim_without_carryover(control_home)
 
 @pytest.mark.asyncio
 async def test_due_loop_cannot_answer_live_human_clarification(control_home):
-    from tools import clarify_gateway
+    from approval import clarify_gateway
 
     runner, adapter, source, entry = native_runner(control_home)
     create_loop(entry, source)
@@ -569,7 +666,7 @@ async def test_model_loop_fence_rechecks_reset_after_admission_check(control_hom
 # coverage fails here instead of reaching review.
 _LOOP_NON_CONTROL_API = frozenset({
     "state", "refresh", "is_active", "has_loop", "status_line", "is_due",
-    "fire_tick", "complete_tick", "abandon_tick", "recover_tick",
+    "fire_tick", "bind_queued_tick", "complete_tick", "abandon_tick", "recover_tick", "owns_tick",
 })
 _REPLACE_REQUEST = "please replace the loop with replacement work now"
 
@@ -639,6 +736,31 @@ async def _apply_loop_control(name, runner, source, sid):
 
 def test_every_public_loop_control_has_fence_coverage():
     assert set(_public_loop_controls()) == set(LOOP_CONTROLS)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("control", LOOP_CONTROL_CASES)
+async def test_queued_tick_binds_only_if_the_control_kept_its_claim(control_home, control):
+    runner, _adapter, source, entry = native_runner(control_home)
+    sid = entry.session_id
+    try:
+        mgr = create_loop(entry, source)
+        assert mgr.fire_tick(queued=True)
+        tick = mgr.state.created_at, mgr.state.ticks_fired
+        claim = mgr.state.queued_turn
+        await _apply_loop_control(control, runner, source, sid)
+        controlled = loops.load_loop(sid)
+        retained = (controlled.status == "active" and controlled.awaiting_response
+                    and controlled.queued_turn == claim and controlled.claim_phase == "queued")
+        assert mgr.bind_queued_tick(tick, claim, 7) is retained
+        stored = loops.load_loop(sid)
+        assert stored.control_generation == controlled.control_generation
+        if retained:
+            assert stored.run_generation == 7 and _owns_started_tick(stored, tick)
+        else:
+            assert stored.status == controlled.status and stored.queued_turn == controlled.queued_turn
+    finally:
+        runner.session_store.close_all_db_handles()
 
 
 def _owns_started_tick(state, tick):
@@ -850,7 +972,7 @@ async def test_interrupted_effectful_loop_command_is_skipped_not_refunded(contro
 @pytest.mark.asyncio
 @pytest.mark.parametrize("race", ["owner_before_claim", "owner_after_claim", "wake_already_admitted"])
 async def test_loop_wake_never_answers_clarification_registered_after_claim(control_home, race):
-    from tools import clarify_gateway
+    from approval import clarify_gateway
 
     runner, adapter, source, entry = native_runner(control_home)
     create_loop(entry, source)
@@ -1547,7 +1669,7 @@ async def test_matching_compression_tip_rehomes_loop_without_losing_claim(contro
     tip = "compressed-child"
     current = SimpleNamespace(session_id=tip)
     runner.session_store.lookup_by_session_key = lambda key: current
-    runner.session_store._db_for_key = lambda key: SimpleNamespace(get_compression_tip=lambda sid: tip)
+    runner.session_store._persistence_for_key = lambda key: SimpleNamespace(lineage=SimpleNamespace(tip=lambda sid: tip))
     if migration_fails:
         monkeypatch.setattr(loops, "migrate_loop_to_session", Mock(return_value=False))
     try:
@@ -1603,14 +1725,23 @@ def test_compression_loop_migration_rolls_back_child_when_parent_retirement_fail
     assert mgr.fire_tick(7)
     before = loops.load_loop("parent").to_json()
     db = loops._get_session_db()
-    set_meta = db.set_meta
+    transaction = db.state_meta.transaction
 
-    def fail_retirement(key, value, **kwargs):
-        if key == "loop:parent":
-            raise RuntimeError("retirement write unavailable")
-        return set_meta(key, value, **kwargs)
+    class _FailingRetirementCursor:
+        # The migration writes both rows through one state_meta transaction's cursor.
+        def __init__(self, conn):
+            self._conn = conn
 
-    monkeypatch.setattr(db, "set_meta", fail_retirement)
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+        def set(self, key, value, **kwargs):
+            if key == "loop:parent":
+                raise RuntimeError("retirement write unavailable")
+            return self._conn.set(key, value, **kwargs)
+
+    monkeypatch.setattr(db.state_meta, "transaction",
+                        lambda fn: transaction(lambda conn: fn(_FailingRetirementCursor(conn))))
     assert loops.migrate_loop_to_session("parent", "child", reason="compression") is False
     assert loops.load_loop("child") is None
     assert loops.load_loop("parent").to_json() == before

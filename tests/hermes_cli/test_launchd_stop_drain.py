@@ -53,7 +53,7 @@ class TestLaunchdStopWaitsOutTheDrain:
             return None if state["now"] >= state["exit_at"] or state["kills"] else (4242, 1.0)
 
         monkeypatch.setattr("gateway.status.get_running_pid_identity_strict", strict_identity)
-        monkeypatch.setattr("gateway.status._get_pid_path", lambda: tmp_path / "gateway.b.pid")
+        monkeypatch.setattr("gateway.status._get_pid_path", lambda: tmp_path / "gateway.pid")
         monkeypatch.setattr("gateway.status.terminate_pid", cli_terminate)
         monkeypatch.setattr(gateway_cli, "terminate_pid", cli_terminate)
         return state
@@ -76,7 +76,7 @@ class TestLaunchdStopWaitsOutTheDrain:
         gateway_cli.launchd_stop()
         assert stop_env["terms"] == [4242]
         assert stop_env["guards"] == [1.0]  # signalled only as the recorded process
-        assert stop_env["probed"][0].name == "gateway.b.pid"  # the serving slot, e.g. a promoted b
+        assert stop_env["probed"][0].name == "gateway.pid"
         assert stop_env["kills"] == []
 
     def test_unverifiable_owner_gets_no_unguarded_sigterm(self, stop_env):

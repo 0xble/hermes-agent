@@ -6,7 +6,7 @@ import pytest
 
 pytest_plugins = ("tests.tools.test_named_node_execution",)
 from tests.tools.test_named_node_execution import call, peers as _peers
-from tools.file_operations import ShellFileOperations
+from tools.builtin.files.operations import ShellFileOperations
 
 pytestmark = pytest.mark.platforms("posix")
 
@@ -16,7 +16,7 @@ def test_same_remote_file_edits_from_distinct_sessions_do_not_lose_updates(peers
     target = path + "/same.txt"
     first_ready, release_first, second_write, second_attempt = (threading.Event() for _ in range(4))
     import time
-    from tools import file_state
+    from tools.builtin.files import state as file_state
     registry = file_state.get_registry()
     blocked, elapsed = [], []
 
@@ -91,7 +91,7 @@ def test_connection_aliases_share_locks_but_other_nodes_do_not(peers):
     import json
     from tools.node_execution import _execution, Execution
     from tools.nodes import Node
-    from tools import file_state
+    from tools.builtin.files import state as file_state
 
     _, path, *_, _home = peers
     nodes = [Node("original", "same-ssh", "macos"), Node("renamed", "same-ssh", "macos"),

@@ -5,18 +5,23 @@ nothing new; each repeat is a full model turn. After ``_PROMOTE_AFTER`` consecut
 with no new output, this promotes the session to ``notify_on_complete`` (wiring gateway delivery when
 the process was started silently) and tells the model to stop checking: the exit arrives as a message.
 
-Only where a completion can actually reach this agent: one-shot runners (``hermes -z``), cron, Kanban
+Only where a completion can actually reach this agent. A finite turn (``chat -q``, ``-z``) counts: it
+waits for its owned completions before it ends (``agent.turn_finite_completions``). Cron, Kanban
 workers, stateless HTTP sessions, delegated subagents, profiles whose effective
 ``display.background_process_notifications`` is ``off``, and callers that do not own the process's
-completion (another session's process, a subagent's un-handed-off process) keep the old result, since
-nothing would start a turn for the notice there. ``terminal.process_wait_auto_notify: false`` restores the old behaviour
-everywhere.
+completion (another session's process, a subagent's un-handed-off process) get the plain result plus,
+for a repeated unchanged ``poll``, a hint to block with ``wait`` instead. ``terminal.process_wait_auto_notify:
+false`` restores the old behaviour everywhere.
 """
 
 from __future__ import annotations
 
 import logging
 import threading
+
+from agent import delegation_context
+from gateway import session_context, session_finite
+from terminal_backends import hosted_scope, process_registry_wait
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +37,19 @@ _STOP_NOTE = (
     "automatically, even after you end this turn. Do NOT call process_manage wait or poll on {sid} again, and do "
     "not sleep or loop to wait for it. If you have other work, do it now; otherwise end your turn with a one-line "
     "status and report the result when the completion message arrives."
+)
+
+# A finite turn never gets a later turn: its own stop gate hands the model the exit before the run ends.
+_FINITE_STOP_NOTE = (
+    "The process is still running and has printed nothing new since your last check. This is a one-shot run: "
+    "when you end your turn, Hermes waits for {sid} and gives you its exit code and output before the run "
+    "finishes. Do NOT call process_manage wait or poll on it again; do other work or end your turn."
+)
+
+_POLL_TO_WAIT_NOTE = (
+    "The process is still running and has printed nothing new since your last poll. Polling again will "
+    "not help: block on it with process_manage(action=\"wait\", session_id=\"{sid}\", timeout=120), or do "
+    "other work first."
 )
 
 
@@ -77,27 +95,25 @@ def _can_deliver_completion() -> bool:
 
 
 def _completion_delivery_supported(*, explicit_notify: bool = False) -> bool:
-    """Whether a completion notice for this session can reach the agent that is waiting.
+    """Account for same-turn delivery and the gateway's explicitly requested wakes."""
+    if session_finite.is_finite_turn():
+        return finite_turn_delivers_completions()
+    if not session_context.async_delivery_supported() or delegation_context.is_delegated_child_context():
+        return False
+    if explicit_notify:
+        platform = session_context.get_session_env("HERMES_SESSION_PLATFORM", "")
+        if platform not in session_context.NON_MESSAGING_SESSION_SURFACES:
+            return True
+    return _notifications_on()
 
-    Finite turns (non-interactive ``hermes chat -q`` / ``-z``, as ``delegate_task`` decides inline execution) end
-    the run when the turn ends, so a promised notice would never arrive."""
-    from agent.delegation_context import is_delegated_child_context
-    from gateway.session_context import NON_MESSAGING_SESSION_SURFACES, async_delivery_supported, get_session_env
-    from gateway.session_finite import finite_turn_required
-    finite = finite_turn_required()
-    if finite is True or (finite is None and get_session_env("HERMES_SINGLE_QUERY_SESSION") == "1"):
-        return False
-    if not async_delivery_supported() or is_delegated_child_context():
-        return False
-    # Only the messaging gateway preserves an explicitly requested wake under
-    # ``off``. CLI/TUI/Desktop still drain silently; automatic wait promotion
-    # remains disabled under ``off`` on every surface.
-    if explicit_notify and get_session_env("HERMES_SESSION_PLATFORM", "") not in NON_MESSAGING_SESSION_SURFACES:
-        return True
-    # Honour the owning profile and its environment override for other callers.
-    from hermes_cli.config import cfg_get
+
+def _notifications_on() -> bool:
+    """``display.background_process_notifications`` (or the gateway's HERMES_BACKGROUND_NOTIFICATIONS
+    override) is not ``off``. ``off`` drains a completion but never starts an agent turn for it (CLI,
+    TUI and gateway alike); either one saying off is off."""
+    from hermes_cli.config import cfg_get  # health: allow PLC0415 -- lazy: process_manage stays import-light
     try:
-        from gateway.platforms._shared import platform_gate_env
+        from gateway.platforms._shared import platform_gate_env  # health: allow PLC0415 -- lazy gateway import
         modes = (platform_gate_env("HERMES_BACKGROUND_NOTIFICATIONS"),
                  cfg_get(_effective_config(), "display", "background_process_notifications"))
     except Exception:
@@ -106,20 +122,33 @@ def _completion_delivery_supported(*, explicit_notify: bool = False) -> bool:
     return not any(m is False or str(m or "").strip().lower() == "off" for m in modes)
 
 
+def finite_turn_delivers_completions() -> bool:
+    """Whether the running turn is a finite one (``hermes chat -q`` / ``-z``) that delivers its owned
+    ``notify_on_complete`` completions itself before it ends (``agent.turn_finite_completions``).
+
+    The one rule for every path that arranges delivery: the spawn, a poll promoted to a notify, a
+    foreground command moved to the background, and the finite stop gate. When it holds, the stop
+    gate takes the completion while the turn runs and the gateway watcher is held until the turn ends
+    (``gateway.session_finite.hold_for_finite_turn``); it then writes only a completion the turn did
+    not take, so one exit is never delivered twice. A hosted scope (no consumer binds it), a
+    delegated child (its completion goes to the parent only on handoff) and ``off`` notifications are
+    excluded."""
+    return (session_finite.is_finite_turn() and hosted_scope.hosted_scope() is None
+            and not delegation_context.is_delegated_child_context() and _notifications_on())
+
+
 def _caller_receives_completion(session) -> bool:
     """Whether the completion this process would publish is routed to the CALLER, judged by the
     consumers' own predicates: ``ProcessRegistry._owns_event`` (session-key routing; another session's
     process stays with its owner) and ``should_surface_notification`` (a subagent-owned process is
     suppressed unless handed off or ``delegation.surface_child_process_notifications`` is on). Fails
     closed: an unbound caller cannot prove ownership of a keyed process."""
-    from gateway.session_context import get_session_env
-    from tools.environments.sandbox_scope import producer_fields
-    from tools.process_registry import ProcessRegistry
-    from tools.process_registry_notifications import should_surface_notification
-    caller_key = get_session_env("HERMES_SESSION_KEY", "")
+    from terminal_backends.process_registry import ProcessRegistry
+    from agent.completion_notices.rendering import should_surface_notification
+    caller_key = session_context.get_session_env("HERMES_SESSION_KEY", "")
     evt = {"type": "completion", "session_id": session.id, "session_key": session.session_key,
            "task_id": session.task_id, "owner_task_id": session.owner_task_id,
-           **producer_fields(session.sandbox_key)}
+           **hosted_scope.producer_fields(session.sandbox_key)}
     if session.session_key and not caller_key:
         return False
     return ProcessRegistry._owns_event(evt, caller_key, None, False) and should_surface_notification(evt)
@@ -143,11 +172,11 @@ def _promote(registry, session) -> None:
 
     CLI, TUI/Desktop and ``hermes chat -q`` drain ``completion_queue``, which the exit path fills
     whenever the flag is set. The messaging gateway delivers only through a per-process watcher, so a
-    process started silently also needs the chat routing stamped and a watcher armed."""
+    process started silently also needs the chat routing stamped and a watcher armed (the finite-turn
+    hold is already installed by the caller before claiming ``notify_on_complete``)."""
     from tools.terminal_tool_background import _register_completion_watcher, _stamp_gateway_routing
-    from gateway.session_context import get_session_env
     if not session.watcher_platform:
-        _stamp_gateway_routing(session, get_session_env)
+        _stamp_gateway_routing(session, session_context.get_session_env)
     # watcher_interval is set only by _register_completion_watcher: 0 means no watcher yet.
     if session.watcher_platform and not session.watcher_interval:
         _register_completion_watcher(registry, session, session.session_key)
@@ -158,11 +187,45 @@ def _promote(registry, session) -> None:
     logger.info("process %s: repeated wait/poll with no new output; auto-enabled notify_on_complete", session.id)
 
 
-def apply_wait_poll_policy(action: str, session_id: str, result: dict) -> dict:
-    """Post-process one ``process_manage`` session action result (see module docstring)."""
+def _with_poll_to_wait_note(action: str, sid: str, result: dict) -> dict:
+    """A repeated unchanged ``poll`` that no completion will answer: point the model at ``wait``."""
+    if action == "poll":
+        result["note"] = _POLL_TO_WAIT_NOTE.format(sid=sid)
+    return result
+
+
+def _finite_turn_reserves(registry, session, task_id) -> bool:
+    """Whether this finite turn's stop gate is now sure to hand the caller *session*'s exit: the gate
+    waits only on processes its own task owns (``agent.turn_finite_completions``), and a job an
+    earlier turn armed is reserved from the gateway watcher only once held, which must happen while
+    it still runs (an exit before the hold may already be delivered elsewhere)."""
+    from gateway.session_finite import hold_for_finite_turn  # health: allow PLC0415 -- lazy gateway import
+    if not task_id or session.owner_task_id != task_id or not hold_for_finite_turn(session):
+        return False
+    with registry._lock:
+        return not session._finish_claimed and session.id in registry._running
+
+
+def _add_wait_guidance(registry, session, result: dict, task_id) -> None:
+    """A notification flag is not proof that the waiting agent receives the exit."""
+    note = result.get("timeout_note", "")
+    promised = process_registry_wait.NOTIFY_GUIDANCE
+    if note and not note.endswith(promised):
+        return  # The backend already explained why this caller must collect the result.
+    delivers = (_completion_delivery_supported(explicit_notify=True)
+                and process_registry_wait.completion_reaches_session(session)
+                and _caller_receives_completion(session)
+                and (not finite_turn_delivers_completions() or _finite_turn_reserves(registry, session, task_id)))
+    advice = promised if delivers else " No automatic update here. Before finishing, wait again with a bounded timeout or stop the process."
+    result["timeout_note"] = note.removesuffix(promised) + advice
+
+
+def apply_wait_poll_policy(action: str, session_id: str, result: dict, task_id: str | None = None) -> dict:
+    """Post-process one ``process_manage`` session action result (see module docstring). *task_id* is
+    the calling task, which a finite turn's stop gate serves."""
     if not isinstance(result, dict) or not _enabled():
         return result
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     # The action already gathered backend state. In particular a wait timeout
     # must not start another synchronous SSH refresh while shaping its result.
     session = process_registry._lookup_session(session_id)
@@ -179,21 +242,37 @@ def apply_wait_poll_policy(action: str, session_id: str, result: dict) -> dict:
         if action not in ("wait", "poll") or result.get("status") != "interrupted":
             _forget(session.id)
         return result
-    if session.exited or _count_unchanged(session) < _PROMOTE_AFTER or not _can_deliver_completion():
+    # A Kanban worker must park its ticket. Keep the backend's bounded wait
+    # instructions intact and never promise a wake to a worker that exited.
+    if process_registry_wait.is_kanban_worker():
         return result
+    if action == "wait" and session.notify_on_complete:
+        _add_wait_guidance(process_registry, session, result, task_id)
+    if session.exited or _count_unchanged(session) < _PROMOTE_AFTER:
+        return result
+    if not _can_deliver_completion():
+        return _with_poll_to_wait_note(action, session.id, result)
     if not _caller_receives_completion(session):
-        return result  # the completion would reach its owner, not this caller: keep plain polling
+        return _with_poll_to_wait_note(action, session.id, result)  # the completion goes to its owner
+    if finite_turn_delivers_completions():
+        # The note below promises this turn the result, so hold it whether this call or an earlier turn
+        # armed the notice; BEFORE enabling notify_on_complete, so a running watcher cannot race an exit
+        # between claim and promote and deliver a duplicate notice. process_manage passes the calling
+        # task: its stop gate must own and hold the job; legacy direct callers (no task) just hold it.
+        if task_id is None:
+            session_finite.hold_for_finite_turn(session)
+        elif not _finite_turn_reserves(process_registry, session, task_id):
+            return _with_poll_to_wait_note(action, session.id, result)
     if not session.notify_on_complete:
         if not _claim_notify_if_running(process_registry, session):
             # Exited between the wait/poll and this check, before the flag was set: no completion
             # was queued, so hand back the exit itself instead of promising a message.
             _forget(session.id)
             if action == "wait":
-                from tools.process_registry_wait import consume_settled_exit
-                return consume_settled_exit(process_registry, session_id, session) or result
+                return process_registry_wait.consume_settled_exit(process_registry, session_id, session) or result
             return process_registry.poll(session_id)
         _promote(process_registry, session)
-    note = _STOP_NOTE.format(sid=session.id)
+    note = _FINITE_STOP_NOTE.format(sid=session.id) if finite_turn_delivers_completions() else _STOP_NOTE.format(sid=session.id)
     result["notify_on_complete"] = True
     if action == "wait":
         clamp = result.get("timeout_note", "")

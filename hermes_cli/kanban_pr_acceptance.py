@@ -72,7 +72,7 @@ def correct_contract(conn, task_id: str, value: str) -> bool:
         row = conn.execute(
             "SELECT status, completion_contract FROM tasks WHERE id = ?", (task_id,)
         ).fetchone()
-        if row is None or row["status"] in ("done", "archived"):
+        if row is None or row["status"] in ("done", "archived", "cancelled"):
             return False
         old_contract = row["completion_contract"] or "local-only"
         if old_contract == contract:
@@ -160,7 +160,7 @@ def _gh_env(profile_home: str | None) -> dict[str, str] | None:
     if not profile_home:
         return None
     from agent.secret_scope import build_profile_secret_scope
-    from tools.environments.local import _is_routed_home, hermes_subprocess_env, served_profile_child_env
+    from terminal_backends.local import _is_routed_home, hermes_subprocess_env, served_profile_child_env
     base = hermes_subprocess_env(inherit_credentials=False)
     routed = _is_routed_home(profile_home)
     if routed:
@@ -248,7 +248,7 @@ def collect_acceptance(contract: str, published_pr: str | None,
         receipt["required"] = [{"context": c, "app_id": a} for c, a in sorted(required, key=str)]
         if not required:
             return _accept_merged_without_required_checks(receipt, repo, number, pr, sha, branch, profile_home)
-        outcomes, receipt["checks"] = _evaluate_commit(repo, sha, required, profile_home)
+        outcomes = _evaluate_commit(repo, sha, required, profile_home, receipt)
         # Re-read after all pages: old-head successes are never transferable.
         current = _api(f"repos/{repo}/pulls/{number}", profile_home=profile_home)
         if current["head"]["sha"] != sha or current["base"]["ref"] != branch or (current["state"] == "closed" and not current.get("merged")):
@@ -265,7 +265,9 @@ def collect_acceptance(contract: str, published_pr: str | None,
             if landed["classification"] == "success":
                 receipt.update(classification="success",
                                proof="queue-batch" if landed.get("batch_pr") else "landed-commit")
-            receipt["detail"] = landed["detail"]
+            if receipt["classification"] != "unverifiable_app":
+                # An unattributable status keeps its own detail and recovery guidance.
+                receipt["detail"] = landed["detail"]
         receipt["ok"] = receipt["classification"] == "success"
         return receipt
     except _GateAuthError as exc:
@@ -411,8 +413,8 @@ def _accept_merged_without_required_checks(receipt: dict, repo: str, number: int
 
 
 def _evaluate_commit(repo: str, sha: str, required: set, profile_home: str | None,
-                     run_filter=None, run_confirm=None) -> tuple[list, list]:
-    """Classify every required context on exactly ``sha``: (classifications, check receipts).
+                     receipt: dict, run_filter=None, run_confirm=None) -> list:
+    """Classify every required context on exactly ``sha``: recording checks in the receipt.
 
     ``run_filter`` is an identity filter: it keeps only the check runs it accepts, before the
     newest-per-app pick, so a newer failed or unfinished run of the same identity still wins.
@@ -425,18 +427,23 @@ def _evaluate_commit(repo: str, sha: str, required: set, profile_home: str | Non
         raise ValueError("Incomplete check-run pagination")
     statuses = [{**s, "sha": sha} for page in _api(f"repos/{repo}/commits/{sha}/statuses?per_page=100",
                                                    paginate=True, profile_home=profile_home) for s in page]
-    outcomes, checks = [], []
+    outcomes = []
+    checks = receipt["checks"] = []
     for context, app_id in sorted(required, key=str):
         matching = [r for r in runs if r["name"] == context and
                     (app_id in (None, -1) or r["app"]["id"] == app_id)]
         if run_filter is not None:
             matching = [r for r in matching if run_filter(r)]
-        # A legacy status can satisfy an unpinned context, but never a check pinned to an app.
-        legacy = [s for s in statuses if s["context"] == context] if app_id in (None, -1) else []
-        selected = _newest_per_app(matching) + ([max(legacy, key=lambda s: s["id"])] if legacy else [])
+        # Status APIs expose an actor, not the originating integration ID.
+        observed = [s for s in statuses if s["context"] == context]
+        latest = max(observed, key=lambda s: s["id"]) if observed else None
+        selected = _newest_per_app(matching) + ([latest] if latest and app_id in (None, -1) else [])
         if not selected:
-            outcomes.append("missing")
-            checks.append({"name": context, "classification": "missing", "head_sha": sha})
+            if latest and app_id is not None and app_id != -1:
+                outcomes.append(_record_unverifiable_status(receipt, latest, sha, app_id))
+            else:
+                outcomes.append("missing")
+                checks.append({"name": context, "classification": "missing", "head_sha": sha})
         for check in selected:
             is_run = "conclusion" in check
             outcome = check.get("conclusion") if is_run else check["state"]
@@ -449,7 +456,7 @@ def _evaluate_commit(repo: str, sha: str, required: set, profile_home: str | Non
                 "url": check.get("html_url") or check.get("target_url"),
                 "head_sha": check.get("head_sha", check.get("sha")),
                 "classification": classification, "conclusion": outcome})
-    return outcomes, checks
+    return outcomes
 
 
 def _contains(repo: str, ancestor: str, descendant: str, profile_home: str | None) -> bool:
@@ -479,7 +486,7 @@ def _landed_proof(repo: str, pull: dict, number: int, head: str, branch: str, re
     if not _contains(repo, landed, quote(branch, safe=""), profile_home):
         return {**proof, "classification": "stale",
                 "detail": f"Landed commit {landed} is not on protected branch {branch}."}
-    outcomes, proof["checks"] = _evaluate_commit(repo, landed, required, profile_home)
+    outcomes = _evaluate_commit(repo, landed, required, profile_home, proof)
     proof["classification"] = _verdict(outcomes)
     if outcomes and set(outcomes) == {"missing"}:
         # The queue landed this PR as a nested merge commit that carries no checks of its own
@@ -582,9 +589,10 @@ def _batch_proof(repo: str, number: int, landed: str, branch: str, required: set
         return (run.get("head_sha") == tip and run.get("head_branch") == ref
                 and run.get("event") == "pull_request")
 
-    outcomes, checks = _evaluate_commit(repo, tip, required, profile_home, run_filter=own_run,
-                                        run_confirm=lambda check: workflow_run(check).get("conclusion") == "success")
-    result = {"sha": tip, "checks": checks, "batch_pr": batch.get("number"), "classification": _verdict(outcomes)}
+    result = {"sha": tip, "checks": [], "batch_pr": batch.get("number")}
+    outcomes = _evaluate_commit(repo, tip, required, profile_home, result, run_filter=own_run,
+                                run_confirm=lambda check: workflow_run(check).get("conclusion") == "success")
+    result["classification"] = _verdict(outcomes)
     if result["classification"] != "success":
         return {**result, "detail": f"PR merged as {landed} inside {where} ({tip}), but its required checks are "
                                     f"{result['classification']} there."}
@@ -592,9 +600,31 @@ def _batch_proof(repo: str, number: int, landed: str, branch: str, required: set
                                 "passed the required checks."}
 
 
+def _record_unverifiable_status(receipt: dict, status: dict, sha: str, app_id: int) -> str:
+    """Retain observed status evidence without treating an actor as an App."""
+    classification = "unverifiable_app"
+    receipt["checks"].append({
+        "name": status["context"], "id": status["id"], "url": status.get("target_url"),
+        "head_sha": sha, "classification": classification,
+        "conclusion": status["state"], "required_app_id": app_id,
+    })
+    receipt["detail"] = (
+        "A required context exists as a commit status, but GitHub's status API does not "
+        "expose its originating GitHub App ID; the configured app pin cannot be verified."
+    )
+    receipt["recovery"] = (
+        "Obtain authoritative GitHub App attribution before retrying completion; "
+        "do not remove the source pin or force completion. Use kanban_block to retain "
+        "the task and workspace while this native capability is unavailable."
+    )
+    return classification
+
+
 def _classify(check: dict, sha: str, outcome: str | None, is_run: bool) -> str:
     if check.get("head_sha", check.get("sha")) != sha:
         return "stale"
     if is_run and check.get("status") != "completed":
         return "pending"
+    if outcome is None:
+        return "infra"
     return {"success": "success", "failure": "failure", "error": "infra", "pending": "pending"}.get(outcome, "infra")

@@ -2,9 +2,8 @@
 import asyncio
 from copy import deepcopy
 from dataclasses import replace
-from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import ANY, AsyncMock, Mock
+from unittest.mock import ANY, Mock
 
 import pytest
 import pytest_asyncio
@@ -29,10 +28,6 @@ async def shared_busy(monkeypatch):
     owner = await _busy_owner(monkeypatch, adapter, source, busy_text_mode='queue',
                               busy_text_timing=(60, 60))
     runner = owner.runner
-    schedule = Mock(wraps=runner._schedule_attended_user_activity)
-    persist = AsyncMock(wraps=runner.async_session_store.mark_user_activity)
-    monkeypatch.setattr(runner, '_schedule_attended_user_activity', schedule)
-    monkeypatch.setattr(runner.async_session_store, 'mark_user_activity', persist)
     # A clock scoped to receipt logging, not asyncio's timers or SQLite's clocks.
     clock = [1800000000.0]
     monkeypatch.setattr('gateway.reply_latency.time', SimpleNamespace(time=lambda: clock[0]))
@@ -47,7 +42,7 @@ async def shared_busy(monkeypatch):
     assert runner.session_authority is not None
     assert owner.key in adapter._active_sessions
     env = SimpleNamespace(adapter=adapter, source=source, owner=owner, runner=runner,
-                          clock=clock, schedule=schedule, persist=persist, drained=drained,
+                          clock=clock, drained=drained,
                           settled=False)
     yield env
     if not env.settled:
@@ -64,12 +59,9 @@ async def test_active_shared_input_stamps_before_burst_commit(shared_busy):
     event = MessageEvent(text='human follow-up', source=env.source, message_id='busy')
     assert env.adapter._shared_runtime_owns_input(event)
     await env.adapter.handle_message(event)
-    env.schedule.assert_called_once_with(event, event.source, env.owner.key, profile_scope=ANY)
     assert event._attended_activity_received_at == env.clock[0]
     assert holds_busy_burst(env.adapter, env.owner.key)
-    await event._attended_activity_task
-    assert event._attended_activity_marked
-    env.persist.assert_awaited_once()
+    assert event._reply_latency_receipt_id
 
 
 @pytest.mark.asyncio
@@ -77,7 +69,7 @@ async def test_active_shared_input_stamps_before_burst_commit(shared_busy):
     'internal', 'relay', 'goal_wakeup', 'process_notification', 'bot', 'bot_refused',
     'unauthorized', 'unauthorized_no_control',
 ])
-async def test_nonhuman_or_refused_shared_input_never_persists_activity(
+async def test_nonhuman_or_refused_shared_input_never_logs_human_receipt(
         shared_busy, monkeypatch, caplog, kind):
     env = shared_busy
     source = replace(env.source)
@@ -97,12 +89,9 @@ async def test_nonhuman_or_refused_shared_input_never_persists_activity(
         source.user_name = 'Unauthorized'
         event.allow_gateway_control = kind != 'unauthorized_no_control'
     await env.adapter.handle_message(event)
-    assert getattr(event, '_attended_activity_task', None) is None
     assert getattr(event, '_attended_activity_received_at', None) is None
     await flush_busy_burst(env.adapter, env.owner.key)
-    env.persist.assert_not_awaited()
     if kind.startswith('unauthorized') or kind == 'bot_refused':
-        env.schedule.assert_not_called()
         assert not getattr(event, '_gateway_accepted', False)
         assert not any(row['status'] == 'queued' for row in _rows(env.owner.authority))
     if kind.startswith('unauthorized'):
@@ -157,7 +146,6 @@ async def test_internal_busy_input_keeps_existing_admission_without_user_auth(
     agent.redirect.assert_not_called()
     assert bool(getattr(event, '_drain_deferred', False)) is draining
     assert getattr(event, '_attended_activity_received_at', None) is None
-    env.persist.assert_not_awaited()
     assert 'Dropping message from unauthorized user' not in caplog.text
     # This is the existing internal adapter FIFO, not a forged external native admission.
     env.adapter._pending_messages.pop(env.owner.key)
@@ -174,12 +162,8 @@ async def test_each_merged_shared_receipt_survives_fifo_drain_without_restamping
     env.clock[0] += 5
     await env.adapter.handle_message(second)
     second_stamp = env.clock[0]
-    assert env.schedule.call_count == 2
     assert first._attended_activity_received_at == first_stamp
     assert second._attended_activity_received_at == second_stamp
-    await asyncio.gather(first._attended_activity_task, second._attended_activity_task)
-    assert env.persist.await_count == 2
-    assert sorted(call.kwargs['when'].timestamp() for call in env.persist.await_args_list) == [first_stamp, second_stamp]
     env.clock[0] += 3600
     await flush_busy_burst(env.adapter, env.owner.key)
     await env.owner.settle(2)
@@ -188,9 +172,7 @@ async def test_each_merged_shared_receipt_survives_fifo_drain_without_restamping
     replay = env.drained[0]
     assert replay.text == 'first\nsecond'
     assert replay._attended_activity_received_at == first_stamp
-    assert replay._attended_activity_marked
-    assert env.persist.await_count == 2
-    assert env.runner._session_state(env.owner.key).conversation.last_user_activity_at == second_stamp
+    assert replay.message_id == first.message_id
 
 
 @pytest.mark.asyncio
@@ -198,14 +180,12 @@ async def test_unauthorized_followup_cannot_merge_into_authorized_head(shared_bu
     env = shared_busy
     head = MessageEvent(text='allowed', source=env.source, message_id='allowed')
     await env.adapter.handle_message(head)
-    await head._attended_activity_task
     monkeypatch.setattr(env.runner, '_is_user_authorized_for_source', lambda source: False)
     refused = MessageEvent(text='refused', source=env.source, message_id='refused')
     await env.adapter.handle_message(refused)
     assert head.text == 'allowed'
     assert not refused._gateway_accepted
-    assert getattr(refused, '_attended_activity_task', None) is None
-    env.schedule.assert_called_once_with(head, head.source, env.owner.key, profile_scope=ANY)
+    assert getattr(refused, '_reply_latency_receipt_id', None) is None
     monkeypatch.setattr(env.runner, '_is_user_authorized_for_source', lambda source: True)
 
 
@@ -224,12 +204,12 @@ async def test_busy_bot_budget_is_not_charged_again_at_fifo_commit(shared_busy, 
 @pytest.mark.asyncio
 async def test_native_retry_retains_original_receipt_but_changed_content_still_conflicts(shared_busy):
     from gateway.session_ingress_media import ingress_fingerprint, reconcile_native_retry
-    from hermes_state_runtime import RuntimeStoreError, admit_session_input
+    from gateway.session_authority import admission_row
+    from persistence.core.errors import AuthorityRefusal
 
     env = shared_busy
     event = MessageEvent(text='repeatable', source=env.source, message_id='retry')
     await env.adapter.handle_message(event)
-    await event._attended_activity_task
     await flush_busy_burst(env.adapter, env.owner.key)
     row = next(row for row in _rows(env.owner.authority) if row['request_id'] == 'retry')
     original = row['payload']
@@ -238,18 +218,20 @@ async def test_native_retry_retains_original_receipt_but_changed_content_still_c
     assert ingress_fingerprint(retry) == ingress_fingerprint(original)
 
     def admit(payload):
-        resolved = reconcile_native_retry(env.owner.authority.db, principal_id=row['principal_id'],
+        store = env.owner.authority.persistence
+        resolved = reconcile_native_retry(store, principal_id=row['principal_id'],
             session_id=row['target_session_id'], request_id=row['request_id'], payload=payload)
-        return admit_session_input(env.owner.authority.db, epoch=env.owner.authority.epoch,
+        record, _created = store.admissions.admit(epoch=env.owner.authority.epoch,
             principal_id=row['principal_id'], session_id=row['target_session_id'],
-            request_id=row['request_id'], payload=resolved), resolved
+            request_id=row['request_id'], payload=resolved)
+        return admission_row(record), resolved
 
     receipt, resolved = await asyncio.to_thread(admit, retry)
     assert receipt['admission_id'] == row['admission_id']
     assert resolved == retry  # reconciliation only owns media, not local receipt identity
     assert receipt['payload'] == original
     retry['text'] = 'changed'
-    with pytest.raises(RuntimeStoreError, match='admission_conflict'):
+    with pytest.raises(AuthorityRefusal, match='admission_conflict'):
         await asyncio.to_thread(admit, retry)
 
 
@@ -258,44 +240,36 @@ async def test_native_retry_retains_original_receipt_but_changed_content_still_c
 async def test_busy_receipt_loads_profile_secrets_off_the_receive_loop(shared_busy, monkeypatch, tmp_path, flush):
     import threading
     import gateway.run as gateway_run
-    from hermes_constants import get_hermes_home_override
     from tests.waiting import async_wait_until
 
     env = shared_busy
-    home = env.runner._resolve_profile_home_for_source(env.source)
     # A routed identity: the admitting bot's transport profile differs from the runtime profile.
     transport = tmp_path / 'transport'
     transport.mkdir()
     (transport / '.env').write_text(f'SIGNAL_ALLOWED_USERS={env.source.user_id}\n')
-    loads, marks = [], []
-    real_load, real_mark = gateway_run._load_profile_secret_scope, env.runner._mark_attended_user_activity
+    loads = []
+    real_load = gateway_run._load_profile_secret_scope
 
     def load(profile_home):
         loads.append((str(profile_home), threading.get_ident()))
         return real_load(profile_home)
 
-    async def mark(*args, **kwargs):
-        marks.append(get_hermes_home_override())
-        return await real_mark(*args, **kwargs)
     monkeypatch.setattr(gateway_run, '_load_profile_secret_scope', load)
-    monkeypatch.setattr(env.runner, '_mark_attended_user_activity', mark)
     monkeypatch.setattr(env.runner, '_authorization_home_for_source', lambda source: transport)
     if flush == 'timer':  # the burst's own timer commits it
         monkeypatch.setattr(env.adapter, '_busy_text_debounce_seconds', 0.01)
         monkeypatch.setattr(env.adapter, '_busy_text_hard_cap_seconds', 0.01)
     event = MessageEvent(text='scoped follow-up', source=env.source, message_id='scoped')
     await env.adapter.handle_message(event)
-    await event._attended_activity_task
     if flush == 'command':  # an early flush from another task, inside the debounce window
         await flush_busy_burst(env.adapter, env.owner.key)
     await async_wait_until(lambda: any(row['request_id'] == 'scoped' for row in _rows(env.owner.authority)),
                            timeout=10, what='the follow-up to commit')
     loop_thread = threading.get_ident()
-    # Ingress gates (burst lane and the handler's re-check) and the stamp all load off the loop.
+    # Both the burst gate and handler re-check use the prepared profile.
     assert loads and all(thread != loop_thread for _, thread in loads), loads
     assert [path for path, _ in loads].count(str(transport)) == 1
-    assert marks == [str(home)]
-    assert event._attended_activity_marked
+    assert event._reply_latency_receipt_id
 
 
 @pytest.mark.asyncio
@@ -327,48 +301,53 @@ async def test_profile_scope_reuses_prepared_authorization_secrets(monkeypatch, 
 
 
 @pytest.mark.asyncio
-async def test_failed_busy_receipt_retries_original_clock_after_fifo_restore(shared_busy):
-    env = shared_busy
-    env.persist.side_effect = RuntimeError('transient activity write failure')
-    event = MessageEvent(text='retry original time', source=env.source, message_id='failed-stamp')
-    await env.adapter.handle_message(event)
-    await event._attended_activity_task
-    original_stamp = event._attended_activity_received_at
-    await flush_busy_burst(env.adapter, env.owner.key)
-    env.persist.side_effect = None
-    env.clock[0] += 3600
-    await env.owner.settle(2)
-    env.settled = True
-    assert env.drained[0]._attended_activity_received_at == original_stamp
-    env.persist.assert_awaited_with(env.owner.key, when=datetime.fromtimestamp(original_stamp))
+async def test_busy_authorization_observes_refresh_and_isolated_drains(tmp_path, monkeypatch):
+    import gateway.run as gateway_run
+    from gateway.profile_scope_prefetch import prefetched_profile_scopes
+    from hermes_cli.profile_env import invalidate_env_file_cache
+    from agent.secret_scope import get_secret
+
+    home = tmp_path / "transport"
+    home.mkdir()
+    env_file = home / ".env"
+    runner = SimpleNamespace(_authorization_home_for_source=lambda source: home)
+
+    async def value():
+        async with prefetched_profile_scopes([home]):
+            with gateway_run._profile_runtime_scope(home):
+                return get_secret("PROBE_TOKEN")
+
+    env_file.write_text("PROBE_TOKEN=first\n")
+    async with gateway_run.prepared_authorization_scope(runner, None):
+        env_file.write_text("PROBE_TOKEN=manual\n")
+        assert await asyncio.create_task(value()) == "first"
+        drain = gateway_run.without_prepared_authorization_scope()
+        assert await asyncio.create_task(value(), context=drain) == "manual"
+        async with prefetched_profile_scopes([home], fresh=True):
+            assert await value() == "manual"
+
+        def outage(_home):
+            raise OSError("unavailable")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(gateway_run, "_load_profile_secret_scope", outage)
+            async with prefetched_profile_scopes([home], fresh=True):
+                with gateway_run._profile_runtime_scope(home):
+                    assert get_secret("PROBE_TOKEN") == "manual"
+                assert gateway_run._prepared_authorization_for(home) is None
+        env_file.write_text("PROBE_TOKEN=rotated\n")
+        invalidate_env_file_cache(env_file)
+        assert await asyncio.create_task(value()) == "rotated"
 
 
 @pytest.mark.asyncio
-async def test_merged_unmarked_receipt_is_the_newest_instant_and_restores_once(shared_busy):
-    """A restart after commit retries the newest unmarked merged receipt, not the head's clock.
-
-    Merge order is not time order. An already-marked head must not hide a newer follower, and a
-    later but older follower must not replace that newer instant. Restore stamps it once.
-    """
+async def test_merged_receipt_keeps_head_latency_clock_on_restore(shared_busy):
     from gateway.session_ingress_media import ingress_fingerprint
 
     env = shared_busy
-    release = asyncio.Event()
-    head_done = []
-
-    async def hold_followers(*_args, **_kwargs):
-        if not head_done:
-            head_done.append(True)
-            return True
-        await release.wait()
-        return True
-
-    env.persist.side_effect = hold_followers
     env.clock[0] = 1_800_000_100.0
     head = MessageEvent(text='head', source=env.source, message_id='merged-head')
     await env.adapter.handle_message(head)
-    await head._attended_activity_task
-    assert head._attended_activity_marked
 
     env.clock[0] = 1_800_000_200.5  # newest instant, not the last merge
     newest = MessageEvent(text='newest', source=env.source, message_id='merged-newest')
@@ -377,34 +356,23 @@ async def test_merged_unmarked_receipt_is_the_newest_instant_and_restores_once(s
     older = MessageEvent(text='older', source=env.source, message_id='merged-older')
     await env.adapter.handle_message(older)
     assert newest._attended_activity_received_at == 1_800_000_200.5
-    assert getattr(newest, '_attended_activity_marked', False) is False
     assert older._attended_activity_received_at == 1_800_000_150.25
-    assert getattr(older, '_attended_activity_marked', False) is False
 
     await flush_busy_burst(env.adapter, env.owner.key)
     row = next(row for row in _rows(env.owner.authority) if row['request_id'] == 'merged-head')
     activity = row['payload']['native_text_v1']['attended_activity']
-    assert activity == {'received_at': 1_800_000_200.5, 'marked': False}
+    assert activity == {'received_at': 1_800_000_100.0, 'marked': False}
     mutated = deepcopy(row['payload'])
     mutated['native_text_v1']['attended_activity'] = {'received_at': 1.0, 'marked': True}
     assert ingress_fingerprint(mutated) == ingress_fingerprint(row['payload'])
 
-    for event in (newest, older):
-        event._attended_activity_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await event._attended_activity_task
-    release.set()
-    env.persist.reset_mock()
-    env.persist.side_effect = None
     await env.owner.settle(2)
     env.settled = True
 
     replay = env.drained[0]
     assert replay.text == 'head\nnewest\nolder'
-    assert replay._attended_activity_received_at == 1_800_000_200.5
-    assert replay._attended_activity_marked
-    env.persist.assert_awaited_once_with(env.owner.key, when=datetime.fromtimestamp(1_800_000_200.5))
-    assert env.runner._session_state(env.owner.key).conversation.last_user_activity_at == 1_800_000_200.5
+    assert replay._attended_activity_received_at == 1_800_000_100.0
+    assert replay.message_id == head.message_id
 
 
 def _bot_guard(runner, *, max_events):

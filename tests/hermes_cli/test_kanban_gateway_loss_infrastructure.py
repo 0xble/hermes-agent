@@ -30,7 +30,7 @@ TEXTS = pytest.mark.parametrize("text", [GATEWAY_LOSS, STORAGE_REFUSED], ids=["g
 def _admitted_crash(board, tid: str, output: str) -> int:
     """A run the owner admitted and bound, whose interpreter then lost the gateway mid-turn."""
     run_id = board.running(tid, claim_expires_in=900, heartbeat_age=30, owner=True,
-                           admission=("terminal", "unknown"))
+                           admission=("terminal", "failed"))
     lock = board.state(tid)["claim_lock"]
     interpreter = board.state(tid)["worker_pid"] + 10_000
     with board.conn:

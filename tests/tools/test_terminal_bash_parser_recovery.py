@@ -7,7 +7,7 @@ import subprocess
 
 import pytest
 
-from tools.environments.base_session_env import _split_cwd_marker, _wrap_command_script
+from terminal_backends.environment_session_env import _split_cwd_marker, _wrap_command_script
 
 
 pytestmark = pytest.mark.platforms("linux", "macos")

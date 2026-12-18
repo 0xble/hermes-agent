@@ -36,7 +36,7 @@ An ordinary descendant scan already in progress before shutdown is not cancelled
 
 ## Verification and retirement
 
-Run `scripts/run_tests.sh tests/tools/test_local_interrupt_cleanup.py` on Linux with a reaping init process, plus the local process-tree tests. The spawn-before-publication regression holds a real child behind a gate while exit cleanup starts, then releases it and requires its process group to disappear. The preexisting exit-cleanup assertion remains strict. In a minimal container without `ps`, diagnostics use psutil; without an init reaper, a killed sleep may remain a zombie indefinitely and make the strict group-existence probe fail for a test-environment reason.
+Run `scripts/run_tests.sh tests/terminal_backends/test_local_interrupt_cleanup.py` on Linux with a reaping init process, plus the local process-tree tests. The spawn-before-publication regression holds a real child behind a gate while exit cleanup starts, then releases it and requires its process group to disappear. The preexisting exit-cleanup assertion remains strict. In a minimal container without `ps`, diagnostics use psutil; without an init reaper, a killed sleep may remain a zombie indefinitely and make the strict group-existence probe fail for a test-environment reason.
 
 The shutdown-specific checks are in `tests/tools/test_local_shutdown_kill.py`: gated
 slow scans cannot delay a gateway interrupt or foreground cleanup. The real
@@ -55,4 +55,4 @@ Retire only when the accepted upstream release fences graceful spawns, avoids
 host-wide descendant scans on shutdown, and these regressions pass without the
 fork implementation. No stored-state migration is involved.
 
-Contract tests: `tests/tools/test_local_interrupt_cleanup.py`, `tests/tools/test_local_shutdown_kill.py`.
+Contract tests: `tests/terminal_backends/test_local_interrupt_cleanup.py`, `tests/tools/test_local_shutdown_kill.py`.

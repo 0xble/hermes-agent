@@ -199,6 +199,20 @@ async def test_goal_status_notice_logs_when_retry_is_cancelled(monkeypatch, capl
     assert "notice_kind=continuing" in caplog.text
 
 
+CHAT = "2027045491"
+
+
+def _adapter(tmp_path):
+    from unittest.mock import AsyncMock
+    from gateway.config import PlatformConfig
+    from plugins.platforms.telegram.adapter import TelegramAdapter
+    adapter = TelegramAdapter(PlatformConfig(enabled=True, token="unused"))
+    adapter._update_receipt_dir = tmp_path
+    adapter._rich_send_disabled = True
+    adapter._bot = SimpleNamespace(send_message=AsyncMock(return_value=SimpleNamespace(message_id=1)))
+    return adapter
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("message,kind,protected", [
     ("✓ Goal achieved: verified", None, True),
@@ -215,12 +229,18 @@ async def test_goal_status_notice_logs_when_retry_is_cancelled(monkeypatch, capl
     ("⏳ Goal still waiting on pid 42 after 30 minutes", "wait-age", False),
     ("Goal status: unchanged", None, False),
 ])
-async def test_goal_notice_real_daily_quota_pressure(tmp_path, message, kind, protected):
-    """Real DailyQuota + Telegram send path; only the network transport is mocked."""
-    from tests.gateway.test_telegram_daily_quota import CHAT, _adapter, _spend
+async def test_goal_notice_keeps_its_delivery_class_and_topic(tmp_path, message, kind, protected):
+    from gateway.platforms.base import OUTBOUND_FINAL, OUTBOUND_NOTICE, current_outbound_class
 
     transport = _adapter(tmp_path)
-    _spend(transport, 11)
+    seen = []
+    real_send = transport.send
+
+    async def send(*args, **kwargs):
+        seen.append(current_outbound_class())
+        return await real_send(*args, **kwargs)
+
+    transport.send = send
     runner = GatewayRunner.__new__(GatewayRunner)
     runner.config = SimpleNamespace(group_sessions_per_user=True, thread_sessions_per_user=False)
     runner._background_tasks = set()
@@ -229,18 +249,17 @@ async def test_goal_notice_real_daily_quota_pressure(tmp_path, message, kind, pr
     source = SessionSource(platform=Platform.TELEGRAM, chat_id=CHAT, chat_type="dm", thread_id="213")
 
     await runner._send_goal_status_notice(source, message, notice_kind=kind)
-    assert transport._bot.send_message.await_count == int(protected), message
-    assert transport._daily_quota().messages(CHAT) == 11  # mocked Bot API does not enter the limiter
+    assert seen == [OUTBOUND_FINAL if protected else OUTBOUND_NOTICE]
+    transport._bot.send_message.assert_awaited_once()
+    assert transport._bot.send_message.await_args.kwargs["message_thread_id"] == 213
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("message", ["✓ Goal achieved: verified", "⏸ Goal blocked — paused: needs input"])
 async def test_deferred_outcome_keeps_protection_through_flood_retry(tmp_path, message):
     from telegram.error import RetryAfter
-    from tests.gateway.test_telegram_daily_quota import CHAT, _adapter, _spend
 
     transport = _adapter(tmp_path)
-    _spend(transport, 11)
     transport._bot.send_message.side_effect = [RetryAfter(1), SimpleNamespace(message_id=222)]
     runner = GatewayRunner.__new__(GatewayRunner)
     runner.config = SimpleNamespace(group_sessions_per_user=True, thread_sessions_per_user=False)
@@ -258,23 +277,20 @@ async def test_deferred_outcome_keeps_protection_through_flood_retry(tmp_path, m
     await asyncio.gather(*list(runner._background_tasks))
     await asyncio.sleep(0)
     assert transport._bot.send_message.await_count == 2
-    assert transport._daily_quota().messages(CHAT) == 11
     assert not callbacks
     assert not runner._background_tasks
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("verdict,status", [("done", "done"), ("blocked", "paused")])
-async def test_real_post_turn_outcome_survives_daily_quota(hermes_home, tmp_path, monkeypatch, verdict, status):
-    """Real GoalManager CAS -> gateway deferred callback -> real quota/adapter send."""
+async def test_real_post_turn_outcome_reaches_the_topic(hermes_home, tmp_path, monkeypatch, verdict, status):
+    """Real GoalManager CAS -> gateway deferred callback -> real Telegram adapter send."""
     from gateway.platforms.base import OUTBOUND_FINAL, current_outbound_class
-    from hermes_cli import goals
+    from hermes_cli.goals import manager as goals
     from tests.gateway.test_goal_continuation_notice_dedupe import _harness
-    from tests.gateway.test_telegram_daily_quota import CHAT, _adapter, _spend
 
     runner, _, entry, _, _ = _harness(hermes_home)
     transport = _adapter(tmp_path)
-    _spend(transport, 11)
     seen = []
     real_send = transport.send
 
@@ -295,4 +311,3 @@ async def test_real_post_turn_outcome_survives_daily_quota(hermes_home, tmp_path
     assert seen == [OUTBOUND_FINAL]
     assert transport._bot.send_message.await_count == 1
     assert transport._bot.send_message.await_args.kwargs["message_thread_id"] == 213
-

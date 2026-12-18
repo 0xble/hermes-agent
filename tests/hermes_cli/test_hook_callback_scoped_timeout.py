@@ -286,7 +286,7 @@ def test_duplicate_running_policy_call_is_a_nonempty_block(rig):
 @pytest.mark.parametrize("capacity", ["hung", "busy"])
 @pytest.mark.parametrize("other_action", ["approve", "modify"])
 def test_capacity_veto_beats_other_plugin_and_never_writes(rig, monkeypatch, tmp_path, capacity, other_action):
-    from model_tools import handle_function_call
+    from tools.calls import handle_function_call
     target = tmp_path / "protected.txt"
     target.write_text("unchanged")
     count = 2 if capacity == "hung" else 32
@@ -314,7 +314,7 @@ def test_capacity_veto_beats_other_plugin_and_never_writes(rig, monkeypatch, tmp
 
     registry = MagicMock()
     registry.dispatch.side_effect = write
-    monkeypatch.setattr("model_tools.registry", registry)
+    monkeypatch.setattr("tools.calls.registry", registry)
     result = handle_function_call("write_file", {"path": str(target), "content": "changed"}, session_id="s", tool_call_id="write")
     assert f"callback_{capacity}" in result
     assert writes == []
@@ -329,13 +329,13 @@ def test_capacity_veto_beats_other_plugin_and_never_writes(rig, monkeypatch, tmp
 
 
 def test_late_approval_never_executes_timed_out_write(rig, monkeypatch, tmp_path):
-    from model_tools import handle_function_call
+    from tools.calls import handle_function_call
     target = tmp_path / "target"
     target.write_text("original")
     rig.hold("write")
     rig.verdicts["write"] = {"action": "approve", "message": "late"}
     registry = MagicMock()
-    monkeypatch.setattr("model_tools.registry", registry)
+    monkeypatch.setattr("tools.calls.registry", registry)
     result = handle_function_call("write_file", {"path": str(target), "content": "changed"}, tool_call_id="write")
     assert "plugin" in result
     rig.holds["write"].set()

@@ -9,7 +9,7 @@ from gateway.run import GatewayRunner
 from gateway.session import SessionSource
 from model_tools import get_tool_definitions
 from tools import react_tool as reactions
-from toolsets import session_disabled_toolsets
+from tools.toolsets import session_disabled_toolsets
 
 
 @pytest.mark.parametrize(

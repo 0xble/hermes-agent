@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 import logging
 import time
@@ -11,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from hermes_cli.lifecycle_snapshot import commit_and_publish_snapshot, snapshot_control
 
 if TYPE_CHECKING:
-    from hermes_cli.goals import GoalManager, GoalState
+    from hermes_cli.goals.manager import GoalManager, GoalState
     from hermes_state import SessionDB
 
 logger = logging.getLogger(__name__)
@@ -19,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 def render_background_block(background_processes: list[dict[str, Any]] | None) -> str:
     """Render running background processes for the goal judge prompt."""
-    from hermes_cli.goals import JUDGE_BACKGROUND_BLOCK_TEMPLATE, _truncate
+    from hermes_cli.goals.manager import JUDGE_BACKGROUND_BLOCK_TEMPLATE, _truncate
 
     lines: list[str] = []
     for process in background_processes or []:
@@ -54,12 +56,12 @@ class GoalEvaluationPersistenceError(Exception):
 
 
 def _read_goal(session_id: str, db: SessionDB) -> GoalState | None:
-    from hermes_cli.goals import GoalState, _meta_key, goal_autonomy_enabled, load_goal
+    from hermes_cli.goals.manager import GoalState, _meta_key, goal_autonomy_enabled, load_goal
 
     try:
         if goal_autonomy_enabled():
             return load_goal(session_id, db=db)
-        raw = db.get_meta(_meta_key(session_id))
+        raw = db.state_meta.get(_meta_key(session_id))
         return GoalState.from_json(raw) if raw else None
     except Exception as exc:
         raise GoalEvaluationPersistenceError from exc
@@ -75,6 +77,49 @@ def _matches_evaluation(current: GoalState | None, expected: str) -> bool:
     original = type(current).from_json(expected)
     return replace(current, handed_off_wakes=original.handed_off_wakes,
                    spent_retry_wake_at=original.spent_retry_wake_at).to_json() == expected
+
+
+# Commands can use the same manager while the model decides. Only the caller
+# performing that evaluation should compare against its starting snapshot.
+_judged_goal: ContextVar[tuple[GoalManager, str] | None] = ContextVar("judged_goal", default=None)
+
+
+@contextmanager
+def judge_snapshot(manager: GoalManager):
+    manager.superseded = False
+    state = manager.state
+    token = _judged_goal.set((manager, state.to_json()) if state is not None else None)
+    try:
+        yield
+    finally:
+        _judged_goal.reset(token)
+
+
+def save_during_evaluation(manager: GoalManager) -> bool:
+    """Handle an evaluator's save. Return False only for ordinary command writes."""
+    snapshot = getattr(manager, "_evaluation_snapshot", None)
+    if snapshot is not None:
+        db, expected = snapshot
+        assert_goal_snapshot(manager.session_id, expected, db)
+        return True  # the evaluator publishes the result at its outer commit
+    judged = _judged_goal.get()
+    state = manager.state
+    if judged is None or judged[0] is not manager or state is None:
+        return False
+    from hermes_cli.goals.manager import _get_session_db
+
+    db = _get_session_db()
+    if db is None:
+        manager.superseded = True
+        return True
+    try:
+        commit_goal_snapshot(manager.session_id, judged[1], state, db, evaluation=True)
+    except GoalEvaluationConflict:
+        manager.superseded = True
+        manager.refresh()
+    else:
+        _judged_goal.set((manager, state.to_json()))
+    return True
 
 
 def assert_goal_snapshot(session_id: str, expected: str, db: SessionDB) -> None:
@@ -95,7 +140,7 @@ def _reload_if_readable(manager: GoalManager, db: SessionDB | None) -> None:
 
 def commit_goal_snapshot(session_id: str, expected: str, state: GoalState, db: SessionDB, *, precondition=None, evaluation=False) -> None:
     """Validate and commit in the SessionDB writer transaction, including unchanged results."""
-    from hermes_cli.goals import GoalState, _meta_key
+    from hermes_cli.goals.manager import GoalState, _meta_key
 
     def commit(cursor):
         row = cursor.execute("SELECT value FROM state_meta WHERE key = ?", (_meta_key(session_id),)).fetchone()
@@ -113,10 +158,10 @@ def commit_goal_snapshot(session_id: str, expected: str, state: GoalState, db: S
         validate_peer_completion(state)
         if state.to_json() != expected:
             state.mutation_id = uuid.uuid4().hex
-            db.set_meta(_meta_key(session_id), state.to_json(), cursor=cursor)
+            cursor.set(_meta_key(session_id), state.to_json())
 
     try:
-        db._execute_write(commit)
+        db.state_meta.transaction(commit)
     except GoalEvaluationConflict:
         raise
     except Exception as exc:
@@ -179,10 +224,10 @@ def hand_off_continuation_to_watcher(
         # The evaluator stamped the chain floor for this very wake, not a prior turn.
         state.last_automatic_continuation_at = 0.0
         state.mutation_id = uuid.uuid4().hex
-        conn.execute("UPDATE state_meta SET value = ? WHERE key = ?", (state.to_json(), key))
+        conn.set(key, state.to_json())
         return state
 
-    live = store._execute_write(transaction)
+    live = store.state_meta.transaction(transaction)
     if live is None:
         return False
     manager._adopt(live)
@@ -190,10 +235,10 @@ def hand_off_continuation_to_watcher(
 
 
 def evaluate_goal_snapshot(manager: GoalManager, last_response: str, **kwargs: Any) -> dict[str, Any]:
-    from hermes_cli.goals import GoalState, _decision, _get_session_db, goal_autonomy_enabled
+    from hermes_cli.goals.manager import GoalState, _decision, _get_session_db, goal_autonomy_enabled
 
     state = manager.state
-    if state is None or state.status != "active":
+    if state is None or not manager.judges_after_turn():
         return _decision(state.status if state else None, False, None, "inactive", "no active goal", "")
     if goal_autonomy_enabled() and getattr(state, "_legacy_migration_pending", False):
         return _decision("active", False, None, "persistence_failed", "goal migration was not saved",
@@ -245,7 +290,7 @@ def evaluate_goal_snapshot(manager: GoalManager, last_response: str, **kwargs: A
 
 
 def blocked_goal_decision(manager, reason):
-    from hermes_cli.goals import _BLOCKED_ON_USER_RE, _BLOCKED_PAUSE_RE, _BLOCKED_PAUSE_PREFIX
+    from hermes_cli.goals.manager import _BLOCKED_ON_USER_RE, _BLOCKED_PAUSE_RE, _BLOCKED_PAUSE_PREFIX
 
     # Only a real irreversible-constraint breach or a goal with nothing left to try
     # pauses. Every other BLOCKED (approval, decision, credentials, an answer) is a

@@ -19,11 +19,13 @@ import time
 import uuid
 import weakref
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from hermes_dir_acl import make_user_dir, unusable_dir_remedy
 from gateway.platforms.base_log_safety import _log_safe_path, describe_proxy_error, env_proxy_for_redaction, safe_proxy_url_for_log, safe_url_for_log
 from gateway.platforms.base_image_sniff import _looks_like_image
 from gateway.platforms.base_media_flags import pad_inline_flags
 from gateway.platforms.base_kanban_media import _kanban_attachment_roots, _kanban_board_db_paths
+from gateway.run_plugin_rewire import snapshot_platform_factories, wire_platform_handlers
 from gateway.runtime_footer import footer_onto_photo_caption, send_footer_unless_captioned
 from gateway.platforms.session_model import _SessionModelSettingsMixin
 from utils import normalize_proxy_url, unlink_files_older_than
@@ -54,14 +56,6 @@ _TELEGRAM_AUDIO_ATTACHMENT_EXTS = frozenset({'.mp3', '.m4a'})
 _TELEGRAM_VOICE_EXTS = frozenset({'.ogg', '.opus'})
 
 
-def _consume_detached_handler_exception(task: asyncio.Task) -> None:
-    """Done-callback for a detached fatal-error handler task (carrier cancelled in
-    ``_notify_fatal_error``): retrieve its exception so asyncio never logs "never retrieved"."""
-    if task.cancelled():
-        return
-    exc = task.exception()
-    if exc is not None:
-        logger.error("Detached fatal-error handler task failed: %s", exc, exc_info=exc)
 def transcode_to_ogg_opus(path: str, *, bitrate: str = "32k", timeout: int = 60,
                           output_path: str | None = None) -> str | None:
     """Best-effort ffmpeg transcode to Ogg/Opus (voip-tuned) for native voice bubbles: the written
@@ -73,14 +67,7 @@ def transcode_to_ogg_opus(path: str, *, bitrate: str = "32k", timeout: int = 60,
     if not ffmpeg:
         return None
     if output_path is None:
-        from agent.incognito_private_dir import PrivateIntervalUnavailable, private_temp_parent
-
-        try:
-            parent = private_temp_parent("voice-transcode")
-        except PrivateIntervalUnavailable:
-            logger.warning("Refusing voice transcode: private interval is unresolved")
-            return None
-        fd, ogg_path = tempfile.mkstemp(prefix="voice_transcode_", suffix=".ogg", dir=parent)
+        fd, ogg_path = tempfile.mkstemp(prefix="voice_transcode_", suffix=".ogg")
         os.close(fd)
     else:
         ogg_path = output_path
@@ -268,9 +255,8 @@ def _reply_anchor_for_event(event) -> str | None:
         )
     if platform == "telegram":
         return _telegram_reply_anchor(getattr(event, "message_id", None))
-    if platform == "feishu" and thread_id and getattr(event, "reply_to_message_id", None):
-        return getattr(event, "reply_to_message_id", None)
-    return getattr(event, "message_id", None)
+    anchored = thread_id and getattr(event, "reply_to_message_id", None) and _registered_trait(platform, "thread_reply_anchor", False)
+    return getattr(event, "reply_to_message_id" if anchored else "message_id", None)
 
 
 _MEDIA_KIND_KEYS = frozenset({"audio", "video", "file", "image"})
@@ -308,12 +294,9 @@ def build_auto_tts_output_path(platform) -> str:
     (``_repair_ogg_container``) then guarantees real Ogg/Opus bytes for every provider, including MP3-only
     backends like Edge TTS. Everything else keeps the MP3 default. See #36685, #57049.
     """
-    from tools.tts_tool import OPUS_VOICE_PLATFORMS
-    from agent.incognito_private_dir import private_temp_parent
-    ext = "ogg" if _platform_name(platform) in OPUS_VOICE_PLATFORMS else "mp3"
-    # Raises PrivateIntervalUnavailable (an OSError) for a private turn with no bound interval.
-    private_parent = private_temp_parent("hermes_voice")
-    voice_dir = Path(private_parent) if private_parent is not None else Path(tempfile.gettempdir()) / "hermes_voice"
+    from tools.tts_tool import wants_opus_voice
+    ext = "ogg" if wants_opus_voice(_platform_name(platform)) else "mp3"
+    voice_dir = Path(tempfile.gettempdir()) / "hermes_voice"
     audio_path = str(voice_dir / f"tts_reply_{uuid.uuid4().hex[:12]}.{ext}")
     os.makedirs(os.path.dirname(audio_path), exist_ok=True)
     return audio_path
@@ -528,13 +511,10 @@ import contextvars as _contextvars
 if (_checkout_root := str(Path(__file__).resolve().parents[2])) not in sys.path:
     sys.path.append(_checkout_root)  # append, never prepend: never shadow same-named installed packages
 from gateway.config import Platform, PlatformConfig
-from gateway.platforms.helpers import (
-    consume_detached_handler_exception, fence_state_after, reply_file_off, try_reply_file, typing_metadata_for_turn,
-    sender_may_see_activity, typing_pause_key, typing_refresh_wanted,
-)
+from gateway.platform_registry import registered_trait as _registered_trait
 from gateway.platforms.base_post_delivery import run_post_delivery_callback
 from gateway.platforms.base_delivery_ledger import (
-    finalize_final_obligation, ledger_attempted, ledger_bracket, record_final_obligation)
+    ledger_attempted, reply_is_private)
 from gateway.platforms.base_exec_approval import (
     approval_timeout_seconds, ea_action_labels, ea_default_reason_text, ea_header_text,
     ea_reason_label_text, ea_smart_deny_line_text, exec_approval_cmd_budget, format_approval_deadline_line,
@@ -544,10 +524,14 @@ from gateway.platforms.base_streaming_tts import (
 from gateway.platforms.typing_state import (
     TypingStateMixin, call_typing_with_metadata, forget_typing_prompt_surface, typing_metadata_for_event,
 )
-from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
+from gateway.platforms.helpers import (
+    append_text as _append_text, consume_detached_handler_exception,
+    fence_state_after, reply_file_off, try_reply_file, typing_metadata_for_turn, sender_may_see_activity, typing_pause_key,
+    typing_refresh_wanted, hash_for_log)
+from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, TextBatchKey, shared_sender_suffix, text_batch_slot
 from gateway.warning_notifications import diagnostic_wake_muted
 from hermes_cli.observability.shared_metrics_gateway import records_delivery, stop_reply_clock
-from hermes_cli.home_data_layout import CREDENTIAL_STORE_DIRS, HOME_ENV_FILES, SECRET_CACHE_STORES
+from hermes_cli.home_data_layout import CREDENTIAL_STORE_DIRS, HOME_ENV_FILES, PROXY_TOKEN_FILE, SECRET_CACHE_STORES
 from agent.file_safety import deny_path_under
 from gateway.session import SessionSource, build_session_key
 from gateway.session_dm_threads import dm_thread_batch_suffix, dm_thread_key_source, session_db_for_source
@@ -582,7 +566,7 @@ def unauthorized_action_notice(platform: Any) -> str:
 async def ssrf_redirect_guard(response):
     """Re-validate each redirect target (a public URL 302-ing to http://169.254.169.254/ would
     bypass the pre-flight is_safe_url()). Async because httpx awaits response event hooks."""
-    from tools.url_safety import is_safe_url, redirect_target_from_response
+    from utils.url_safety import is_safe_url, redirect_target_from_response
     redirect_url = redirect_target_from_response(response)
     if redirect_url and not is_safe_url(redirect_url):
         raise ValueError(f"Blocked redirect to private/internal address: {safe_url_for_log(redirect_url)}")
@@ -647,22 +631,13 @@ async def read_httpx_body_with_limit(response, *, media_type: str, body=None) ->
 def _cache_dir_accessors(kind: str, constant_name: str, new_subpath: str, old_name: str):
     """``(get_<kind>_cache_dir, cleanup_<kind>_cache)`` pair. The getter resolves fresh via
     get_hermes_dir (active profile) unless a test monkeypatched the module constant away from
-    its import-time default, and creates the directory; private turns use their interval cache
-    and fail closed when no interval is bound."""
+    its import-time default, and creates the directory."""
     def get_dir() -> Path:
-        from agent.incognito import is_incognito
-        if is_incognito():
-            from agent.incognito_private_dir import PrivateIntervalUnavailable, private_path_for_current_session
-            private_root = private_path_for_current_session()
-            if private_root is None:
-                raise PrivateIntervalUnavailable("no private interval is bound to this incognito turn")
-            d = private_root / new_subpath
-        else:
-            d = get_hermes_dir(new_subpath, old_name)
-            current = globals().get(constant_name)
-            default = _CACHE_DIR_IMPORT_DEFAULTS.get(constant_name)
-            if current is not None and default is not None and current != default:
-                d = Path(current)
+        d = get_hermes_dir(new_subpath, old_name)
+        current = globals().get(constant_name)
+        default = _CACHE_DIR_IMPORT_DEFAULTS.get(constant_name)
+        if current is not None and default is not None and current != default:
+            d = Path(current)
         _secure_media_cache_dir(d)
         return d
 
@@ -770,7 +745,7 @@ async def _cache_media_from_url(url: str, ext: str, retries: int, *, media_type:
                                 cache_fn, log_label: str) -> str:
     """Shared downloader behind ``cache_*_from_url``: SSRF-checked (pre-flight + per-redirect;
     raises ValueError), size-capped, linear-backoff retries on timeouts / 429 / 5xx."""
-    from tools.url_safety import create_ssrf_safe_async_client, is_safe_url
+    from utils.url_safety import create_ssrf_safe_async_client, is_safe_url
     import httpx
     if not is_safe_url(url):
         raise ValueError(f"Blocked unsafe URL (SSRF protection): {safe_url_for_log(url)}")
@@ -811,8 +786,8 @@ get_audio_cache_dir, cleanup_audio_cache = _cache_dir_accessors(
 
 def cache_audio_from_bytes(data: bytes, ext: str = ".ogg") -> str:
     """Save raw audio bytes to the cache (container-sniffed ext); return the path."""
-    # tools.audio_container is the ONE owner of container detection (outbound TTS repair + here).
-    from tools.audio_container import sniff_audio_ext
+    # speech.audio_container is the ONE owner of container detection (outbound TTS repair + here).
+    from speech.audio_container import sniff_audio_ext
     validate_inbound_media_size(len(data), media_type="audio")
     return _write_cache_file(get_audio_cache_dir(), "audio", sniff_audio_ext(data, ext), data)
 
@@ -910,7 +885,7 @@ def _sqlite_files(name: str) -> tuple[str, ...]:
 _ROOT_CREDENTIAL_PATHS = (
     *HOME_ENV_FILES, "auth.json", "auth.lock", "credentials", "config.yaml", ".anthropic_oauth.json",
     "google_token.json", "google_client_secret.json", "google_oauth_pending.json", os.path.join("auth", "google_oauth.json"),
-    "webhook_subscriptions.json", *SECRET_CACHE_STORES, *CREDENTIAL_STORE_DIRS, "webapp",
+    "webhook_subscriptions.json", *SECRET_CACHE_STORES, PROXY_TOKEN_FILE, *CREDENTIAL_STORE_DIRS, "webapp",
     # Whole conversation history (every secret ever pasted into a chat) and the copied browser
     # cookie/login store; sessions/ is the legacy transcript dir. SQLite sidecars are listed
     # too: WAL mode touches state.db-wal on every write, so recency trust alone would leak them.
@@ -951,13 +926,6 @@ def _media_delivery_allowed_roots() -> list[Path]:
         root for chunk in media_delivery_allow_dirs().split(os.pathsep)
         for raw_root in chunk.split(",")
         if (root := Path(os.path.expanduser(raw_root.strip()))).is_absolute())
-    # Private turns may only deliver files created in their own interval. Besides
-    # enforcing the boundary, returning early avoids probing public profile/kanban roots.
-    from agent.incognito import is_incognito
-    from agent.incognito_private_dir import private_path_for_current_session
-    private_root = private_path_for_current_session()
-    if is_incognito():
-        return [private_root / "cache"] if private_root is not None else []
 
     roots = [*map(Path, MEDIA_DELIVERY_SAFE_ROOTS), *_profile_cache_roots(),
              *_kanban_attachment_roots(), *operator_roots]
@@ -1034,7 +1002,7 @@ def _tenv(name: str, default: str = "") -> str:
     os.getenv reads whatever a prior turn pinned into the process env. Only ImportError falls
     back — a refusal scope must raise rather than rebuild another profile's policy from the env."""
     try:
-        from tools.terminal_scope import terminal_env
+        from terminal_backends.terminal_scope import terminal_env
     except ImportError:
         return os.getenv(name, default)
     return terminal_env(name, default)
@@ -1084,7 +1052,7 @@ def _cache_dir_container_mounts() -> list[tuple[Path, Path]]:
     if not _docker_env_active():
         return []
     try:
-        from tools.credential_files import get_cache_directory_mounts
+        from terminal_backends.credential_files import get_cache_directory_mounts
         return [(Path(m["host_path"]), Path(m["container_path"])) for m in get_cache_directory_mounts()]
     except Exception:
         return []
@@ -1106,39 +1074,21 @@ def _warn_unresolved_docker_media(candidate: Path, session_key: str, reason: str
 
 
 def _translate_docker_container_media_path(
-    candidate: Path, session_key: str = "", workspace_key: str = "", *, quiet: bool = False, workspace_cwd: str = "",
+    candidate: Path, session_key: str = "", workspace_key: str = "", *, quiet: bool = False,
+    workspace_cwd: str = "", terminal_task_id: str | None = None,
 ) -> Optional[Path]:
     """Container-absolute path -> host path via longest-prefix match over ``docker_volumes``, the
     auto-mounted cache dirs (``/root/.hermes/...``), persistent ``/workspace`` and ``/root``.
 
     ``workspace_key`` is the 16-hex digest of one session's host cwd ``workspace_cwd`` (its cwd
     mount). It selects that session's ``<base>:ws:<digest>`` sandbox and is empty for MEDIA delivery.
+    In-turn MEDIA follows the bound terminal task; ``terminal_task_id`` identifies a connector's task.
     """
     if not candidate.as_posix().startswith("/"):  # POSIX even on Windows gateways (not is_absolute)
         return None
-    # In-process gateways (Desktop, `hermes serve`) may not have bridged terminal.* config into
-    # TERMINAL_* env yet; the bridge is idempotent.
-    with contextlib.suppress(Exception):
-        from tools.terminal_tool import _ensure_terminal_env_bridged
-        _ensure_terminal_env_bridged()
-    from gateway.platforms.docker_media_paths import (
-        _default_docker_workspace_host_roots, _docker_persistent_sandbox_roots,
-    )
-    mounts = [*_parse_docker_volume_mounts(), *_cache_dir_container_mounts()]
-    mounted = {c.as_posix() for _, c in mounts}
-    # Synthetic /workspace mounts: this session's workspace sandbox, then the
-    # shared profile layout, then the legacy per-session dir.
-    if "/workspace" not in mounted:
-        mounts.extend(
-            (root, Path("/workspace"))
-            for root in _default_docker_workspace_host_roots(session_key, workspace_key, workspace_cwd))
-    # Synthetic /root mounts catch stray home writes (/root/out.png; cache mounts are longer
-    # prefixes). /root/.hermes/* that missed a cache mount is the container's credential surface —
-    # translating it via the home mount would dodge the host denylist.
-    if "/root" not in mounted and not candidate.as_posix().startswith("/root/.hermes"):
-        mounts.extend(
-            (root, Path("/root"))
-            for root in _docker_persistent_sandbox_roots(session_key, "home", workspace_key))
+    from gateway.platforms.docker_media_paths import docker_media_mounts
+
+    mounts = docker_media_mounts(candidate, session_key, workspace_key, workspace_cwd, terminal_task_id)
     if not mounts:
         _warn_unresolved_docker_media(candidate, session_key, "no sandbox mounts resolved", quiet)
         return None
@@ -1159,13 +1109,15 @@ def _translate_docker_container_media_path(
     return None
 
 
-def validate_media_delivery_path(path: str, session_key: str = "") -> Optional[str]:
+def validate_media_delivery_path(
+    path: str, session_key: str = "", *, terminal_task_id: str | None = None,
+) -> Optional[str]:
     """Safe absolute file path for native media delivery, else None. Default: any existing
     regular file outside the credential / system denylist (symmetric with inbound). Strict
     (``HERMES_MEDIA_DELIVERY_STRICT=1``, public bots where prompt injection must not exfiltrate
     host secrets): MUST be under a Hermes cache, an operator root (``HERMES_MEDIA_ALLOW_DIRS``),
     or freshly produced within the recency window. Symlinks are resolved before any check."""
-    from tools.hosted_tool_policy import host_feature_enabled
+    from tools.context import host_feature_enabled
     if not host_feature_enabled("media_delivery") or not (candidate := _normalize_media_tag_path(path)):
         return None
     try:
@@ -1176,7 +1128,9 @@ def validate_media_delivery_path(path: str, session_key: str = "") -> Optional[s
     if not expanded.is_absolute():
         return None
     # Docker agents emit MEDIA:/workspace/... — map container paths to host paths first.
-    resolved = _translate_docker_container_media_path(expanded, session_key=session_key) or _resolve_path(expanded, strict=True)
+    resolved = _translate_docker_container_media_path(
+        expanded, session_key=session_key, terminal_task_id=terminal_task_id,
+    ) or _resolve_path(expanded, strict=True)
     if resolved is None or not resolved.is_file():
         return None
     # Project-local secret env files (.env, .envrc, ...) are read-blocked anywhere on disk by
@@ -1295,22 +1249,7 @@ _MEDIA_EXT_ALTERNATION = "|".join(sorted((e.lstrip(".") for e in MEDIA_DELIVERY_
 # ``MEDIA:`` as a boundary so glued tags (``MEDIA:/a.pngMEDIA:/b.png``) never merge; sentence-final
 # ``.`` is a boundary only before whitespace/EOL (``data.csv.`` -> ``data.csv``, ``archive.tar.gz``
 # extends past ``.tar``); CJK full-width punctuation terminates paths (``早报.pdf（782.6 KB）``).
-# A ``MEDIA:`` tag with an unknown extension is left in the text so it can still be picked up by the
-# bare-path detector (extract_local_files) downstream rather than silently deleted. Path anchors: ``~/``
-# (Unix home-relative), ``/`` (Unix absolute), ``X:\\`` or ``X:/`` (Windows drive-letter absolute — #34632).
-# Emphasis tolerance: models routinely wrap the tag in Markdown emphasis (``**MEDIA:/x.pdf**``,
-# ``*MEDIA:/x.pdf*``, ``_MEDIA:/x.pdf_``) when they present a file to the user. The old single-quote anchor
-# (``[`"']?``) and the closing lookahead (which lacked ``*``/``_``) failed to match such tags, so the file
-# was silently never delivered and the literal ``MEDIA:`` text leaked into the chat. Allow a short run of
-# emphasis/quote markers on both sides so the tag is recognised regardless of cosmetic Markdown. Code-block
-# / inline-code / blockquote contexts are still neutralised earlier by ``_mask_protected_spans`` (#35695),
-# so example tags remain non-deliverable. The trailing lookahead also accepts ``MEDIA:`` as a boundary, so
-# the next tag stops the current match cleanly (#68773). The whitespace guard keeps multi-part extensions
-# intact — for ``archive.tar.gz`` the ``.`` after ``tar`` is followed by ``g``, so the match must extend to
-# ``.gz`` instead of stopping early at ``.tar``. CJK full-width punctuation accepted as MEDIA path
-# terminators, mirroring the ASCII set in the looka below. Chinese-language agent output naturally writes
-# ``MEDIA:D:\path\早报.pdf（782.6 KB）`` or ``MEDIA:...pdf：内容`` — without these, the lookahead fails and the
-# attachment is silently dropped (#88038).
+# An underscore closes Markdown emphasis only at a boundary, not in report.pdf_backup.
 _MEDIA_CJK_TERMINATORS = "（）〈〉《》：，。；！？、\u201c\u201d\u2018\u2019【】"
 
 # Image tags ``extract_images`` turns into attachments (the streamed display hides the same tags).
@@ -1318,11 +1257,13 @@ MD_IMAGE_TAG_PATTERN = r'!\[([^\]]*)\]\((https?://[^\s\)]+)\)'
 HTML_IMAGE_TAG_PATTERN = r'<img\s+src=["\']?(https?://[^\s"\'<>]+)["\']?\s*/?>\s*(?:</img>)?'
 _IMAGE_URL_MARKERS = ('.png', '.jpg', '.jpeg', '.gif', '.webp', 'fal.media', 'fal-cdn', 'replicate.delivery')
 
+_MEDIA_KNOWN_PATH = r'''(?:~/|/|[A-Za-z]:[/\\])(?:(?!MEDIA:)\S)+?(?:[^\S\n]+(?:(?!MEDIA:)\S)+?)*?\.(?:''' + _MEDIA_EXT_ALTERNATION + r''')'''
 MEDIA_TAG_CLEANUP_RE = re.compile(
     r'''[`"'*_]{0,3}MEDIA:\s*'''
     r'''(?P<path>`[^`\n]+?`|"[^"\n]+?"|'[^'\n]+?'|'''
-    r'''(?:~/|/|[A-Za-z]:[/\\])\S+?(?:[^\S\n]+\S+?)*?\.(?:''' + _MEDIA_EXT_ALTERNATION + r'''))'''
-    r'''(?:(?=[\s`"'*_,;:)\]}\[''' + _MEDIA_CJK_TERMINATORS + r''']|MEDIA:|\.(?:\s|$)|$)[`"'*_]{0,3}\.?|'''
+    # Prefer the full known path (report.pdf_backup copy.txt) before a suffix-only match.
+    + _MEDIA_KNOWN_PATH + "|" + _MEDIA_KNOWN_PATH + r"_(?:(?!MEDIA:)\S)+?)"
+    r'''(?:(?=_{0,3}(?:[\s`"'*,;:)\]}\[''' + _MEDIA_CJK_TERMINATORS + r''']|MEDIA:|\.(?:\s|$)|$))[`"'*_]{0,3}\.?|'''
     # Escaped ``\n``/``\r``/``\t`` ends the path only before a real boundary (else ``\`` is a separator);
     # the run leaves with the tag, but quotes/emphasis after it open the next text, so they stay.
     r'''(?:\\[nrt])+(?=[\s`"'*_,;:)\]}\[''' + _MEDIA_CJK_TERMINATORS + r''']|MEDIA:|$))''',
@@ -1363,9 +1304,7 @@ def _match_extensionless_path(scan_text: str, match: re.Match) -> Optional[tuple
     captured path first, then extended across single spaces (max 8 tokens, never past a newline
     or the next ``MEDIA:``).
 
-    When that fails validation, the candidate is progressively extended forward across single spaces
-    (validation-gated, bounded at 8 tokens, never past a newline or a subsequent ``MEDIA:`` keyword) so
-    unknown-extension paths containing spaces deliver (#24032). Returns ``(safe_path, end_offset)`` where
+    Unknown-extension paths containing spaces deliver (#24032). Returns ``(safe_path, end_offset)`` where
     ``end_offset`` is the index in ``scan_text`` just past the matched path, or ``None`` when nothing
     validates.
     """
@@ -1455,10 +1394,25 @@ def _deliverable_tag_spans(text: str) -> list:
     return spans
 
 
+_BACKUP_END = re.compile(r"\.(?:" + _MEDIA_EXT_ALTERNATION + r")_\S+(?=\s)", re.IGNORECASE)
+
+
+def _media_tag_matches(masked: str):
+    # A spaced match can run into prose ending in a known extension. Keep a real full
+    # filename first; otherwise stop at a real backup, before the first-space fallback.
+    for match in MEDIA_TAG_CLEANUP_RE.finditer(masked):
+        raw = match.group("path")
+        if (end := _BACKUP_END.search(raw)) and not _existing_regular_file(_normalize_media_tag_path(raw)):
+            shorter = MEDIA_TAG_CLEANUP_RE.match(masked, match.start(), match.start("path") + end.end())
+            if shorter and _existing_regular_file(_normalize_media_tag_path(shorter.group("path"))):
+                match = shorter
+        yield match
+
+
 def _extensionless_media_matches(masked: str):
     """Yield ``(match, safe_path, end_offset)`` for every extension-less / unknown-extension MEDIA tag in
     ``masked`` that validates, skipping one inside a REAL known-extension file's tag (spaced path, #78383)."""
-    known = [m.span() for m in MEDIA_TAG_CLEANUP_RE.finditer(masked) if "MEDIA:" not in m.group("path")
+    known = [m.span() for m in _media_tag_matches(masked) if "MEDIA:" not in m.group("path")
              and _existing_regular_file(_normalize_media_tag_path(m.group("path")))]
     for match in MEDIA_EXTENSIONLESS_TAG_RE.finditer(masked):
         path = _normalize_media_tag_path(match.group("path"))
@@ -1471,7 +1425,7 @@ def _extensionless_media_matches(masked: str):
 def _real_media_tag_spans(masked: str) -> list:
     """(start, end) spans of deliverable MEDIA tags on a masked copy: known-extension tags
     unconditionally, extension-less / unknown ones only if validate_media_delivery_path accepts."""
-    spans: list = [m.span() for m in MEDIA_TAG_CLEANUP_RE.finditer(masked)]
+    spans: list = [m.span() for m in _media_tag_matches(masked)]
     spans.extend((match.start(), end) for match, _, end in _extensionless_media_matches(masked))
     return spans
 
@@ -1530,8 +1484,8 @@ def cache_document_from_bytes(data: bytes, filename: str) -> str:
     """Save raw document bytes to the cache as ``doc_{uuid12}_{original_name}`` and return
     the absolute path; raises ValueError if the sanitized path escapes the cache directory."""
     cache_dir = get_document_cache_dir()
-    # Sanitize: strip directory components, null bytes, and control characters
-    safe_name = (Path(filename).name if filename else "document").replace("\x00", "").strip()
+    # Sanitize: no directory parts, NULs or "@" (the path is echoed into text read for @ references)
+    safe_name = (Path(filename).name if filename else "document").replace("\x00", "").replace("@", "_").strip()
     if not safe_name or safe_name in {".", ".."}:
         safe_name = "document"
     filepath = cache_dir / f"doc_{uuid.uuid4().hex[:12]}_{safe_name}"
@@ -1560,7 +1514,7 @@ class CachedMedia:
         """One-line transcript annotation pointing the agent at the file (sandbox-translated at
         render time, never baked into ``path``: ``event.media_urls`` must hold one coordinate
         system so the routed turn can re-home and translate every entry alike, #101134)."""
-        from tools.credential_files import to_agent_visible_cache_path
+        from terminal_backends.credential_files import to_agent_visible_cache_path
         return f"[{self.kind} '{self.display_name}' saved at: {to_agent_visible_cache_path(self.path)}]"
 
 
@@ -1633,16 +1587,13 @@ class TextDebounceState:
     task: asyncio.Task | None
     first_ts: float
     last_ts: float
+    # Turns neither this buffer nor the pending slot could join, in arrival order (each becomes the buffer when it flushes).
+    queued: list[MessageEvent] = dataclasses.field(default_factory=list)
 
     def cancel_timer(self, *, unless: asyncio.Task | None = None) -> None:
         """Cancel the pending flush timer (if live and not ``unless``)."""
         if self.task is not None and self.task is not unless and not self.task.done():
             self.task.cancel()
-
-
-def _append_text(existing: Optional[str], new: Optional[str]) -> str:
-    """``existing\\nnew`` when both non-empty; the non-empty one otherwise."""
-    return f"{existing}\n{new}" if existing else new
 
 
 @dataclass
@@ -1684,7 +1635,7 @@ class ExecApprovalPrompt:
     """One exec-approval prompt, ready for a platform to render natively (see
     ``BasePlatformAdapter.send_exec_approval``). ``actions`` rows are ``(label, choice, style)``
     with ``choice`` in ``once`` / ``session`` / ``always`` / ``deny`` — the vocabulary
-    ``tools.approval.resolve_gateway_approval`` accepts — and ``style`` in ``primary`` /
+    ``approval.gate.resolve_gateway_approval`` accepts — and ``style`` in ``primary`` /
     ``danger`` / ``""``."""
     chat_id: str
     session_key: str
@@ -1694,7 +1645,7 @@ class ExecApprovalPrompt:
     description: str
     smart_denied: bool
     metadata: Optional[dict[str, Any]] = None
-    request_id: Optional[str] = None  # the ``tools.approval`` request this card answers (and only that one)
+    request_id: Optional[str] = None  # the ``approval.gate`` request this card answers (and only that one)
 
     @property
     def choices(self) -> list[str]:
@@ -1734,13 +1685,8 @@ def in_ingress_consumer() -> bool:
     return consumer is not None and consumer is asyncio.current_task()
 
 
-# Outbound class of the sends made in the current context. Unlabelled sends are finals, which a
-# platform's volume budget never sheds. Non-final notices and progress bubbles are labelled at their
-# call sites so a platform near a quota can spend its remaining volume on answers.
+# Keep the original send type when an outbox entry is replayed. Unlabelled sends are finals.
 OUTBOUND_FINAL = "final"
-# ``SendResult.error`` for a notice or progress send a platform's volume budget dropped on purpose:
-# final, so no retry, plain-text fallback or delivery-failure notice may spend the budget again.
-SEND_SHED_BY_BUDGET = "daily_budget_shed"
 OUTBOUND_NOTICE = "notice"
 OUTBOUND_PROGRESS = "progress"
 OUTBOUND_TOOL_PROGRESS = "tool_progress"
@@ -1750,7 +1696,7 @@ _OUTBOUND_CLASS: "_contextvars.ContextVar[Optional[str]]" = _contextvars.Context
 
 @contextlib.contextmanager
 def outbound_class(kind: str):
-    """Label sends and edits as notices, tool progress, or expendable cosmetic progress."""
+    """Label sends and edits as notices, tool progress, or cosmetic progress."""
     token = _OUTBOUND_CLASS.set(kind)
     try:
         yield
@@ -1773,11 +1719,10 @@ class SendResult:
     raw_response: Any = None
     retryable: bool = False  # transient connection error — base retries automatically
     retry_after: Optional[float] = None  # server-requested delay (Telegram FloodWait) beats our backoff
-    # Extra ids (send order) when a payload was split; ``message_id`` is then the LAST id so
-    # later edits target the newest chunk.
+    # Extra ids (send order) of a split payload; ``message_id`` is then the LAST id (edits target the newest chunk).
     continuation_message_ids: tuple = ()
-    # SEND_ERROR_KINDS member (failures only) via :func:`classify_send_error`, so consumers
-    # branch without substring-matching ``error``.
+    link_fallback: bool = field(default=False, kw_only=True)  # a media URL went out as text in place of a refused upload: not delivered media
+    # SEND_ERROR_KINDS member (failures only) via :func:`classify_send_error`: branch on it, not on ``error`` text.
     error_kind: Optional[str] = None
     deferred: bool = False  # accepted by a durable outbox, not yet acknowledged by transport
     # Refused before any transport request (disconnected or degraded send path): provably unsent,
@@ -1936,28 +1881,28 @@ def merge_pending_message_event(pending_messages: dict[str, MessageEvent], sessi
         # A photo burst always absorbs; otherwise merge only when media is involved on either
         # side. Captions merge in every absorbing case.
         if both_photo or existing.media_urls or incoming_has_media:
+            existing.remember_merged_authorship(event)
             if both_photo or incoming_has_media:
                 existing.extend_media(event)
                 existing.media_text_inlined.extend(incoming_inline_flags)
             if event.text:
                 existing.text = BasePlatformAdapter._merge_caption(existing.text, event.text)
             existing.absorb_turn_input(event)
+            existing.absorb_reply_context(event)  # on a conflict the slot keeps the first (#62088)
             _record_absorbed_pending_event(existing, event)
             if existing_is_photo or incoming_is_photo:
                 existing.message_type = MessageType.PHOTO
             elif existing_type == MessageType.TEXT and event.message_type != MessageType.TEXT:
                 existing.message_type = event.message_type
-            # Drop the *derived* STT cache (event changed); the echo ledger must survive or
-            # notes echo twice.
-            for attr in ("_gateway_pending_stt_text", "_gateway_pending_stt_transcripts", "_gateway_pending_stt_task"):
-                if hasattr(existing, attr):
-                    delattr(existing, attr)
+            existing.forget_pending_stt()
             return
         both_text = existing_type == MessageType.TEXT and event.message_type == MessageType.TEXT
         if merge_text and both_text:
+            existing.remember_merged_authorship(event)
             if event.text:
                 existing.text = _append_text(existing.text, event.text)
             existing.absorb_turn_input(event)
+            existing.absorb_reply_context(event)
             _record_absorbed_pending_event(existing, event)
             return
     pending_messages[session_key] = event
@@ -2080,8 +2025,12 @@ def _lazy_attr(obj: Any, name: str, factory: Callable[[], Any]) -> Any:
 _strip_media_directives = _strip_media_tag_directives
 
 
+
 class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
     """Base class for platform adapters: connect/auth, receive, send, handle media."""
+
+    # Paths removed after delivery. Deferred transports must retain their own copy.
+    staged_media_paths: ContextVar[frozenset[str]] = ContextVar("staged_media_paths", default=frozenset())
 
     # Reaction exposure is derived from this adapter class without constructing an adapter. ``None``
     # means ``PlatformRegistry`` checks whether ``add_reaction`` is overridden; adapters may set an
@@ -2092,9 +2041,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
     supports_code_blocks: bool = False
     # Typing indicator renders TEXT (status line); the gateway then feeds set_status_text().
     supports_status_text: bool = False
-    # Platform adapters may override the regular typing heartbeat cadence. Telegram narrows this
-    # from its own Bot API expiry window; every other adapter keeps the historical 2s default.
-    typing_refresh_interval: float = 2.0
 
     # Can wake a fresh turn AFTER a turn ends (detached-subagent completions); False for stateless
     # adapters (API server). Propagated to ``HERMES_SESSION_ASYNC_DELIVERY`` so tools never promise
@@ -2147,6 +2093,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         self._detached_fatal_tasks: set = set()
         # Lock takeover armed only for the initial connect of ``gateway run --replace``.
         self._platform_lock_takeover_allowed = self._platform_lock_takeover_attempted = False
+        # The ``{scope}_lock`` fatal code last set for a holder on this home (read by gateway.restart).
+        self._platform_lock_own_home_code: Optional[str] = None
         # Per-session interrupt Event + owner Task: without the owner map an old task's finally
         # could drop a newer guard.
         self._active_sessions: dict[str, asyncio.Event] = {}
@@ -2163,8 +2111,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         # Consecutive in-band drains per session of the just-dispatched event bouncing straight
         # back into the queue (session busy elsewhere); drives the drain back-off (#123229).
         self._requeue_counts: dict[str, int] = {}
-        self._pending_text_batches: dict[str, MessageEvent] = {}
-        self._pending_text_batch_tasks: dict[str, asyncio.Task] = {}
+        self._pending_text_batches: dict[TextBatchKey, MessageEvent] = {}
+        self._pending_text_batch_tasks: dict[TextBatchKey, asyncio.Task] = {}
         self._session_tasks: dict[str, asyncio.Task] = {}
         # Busy-text policy is a per-profile config decision the runner installs after construction
         # (``_wire_adapter_handlers``); a constructor-time process-env read would freeze the launch
@@ -2354,7 +2302,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
     @property
     def enforces_own_access_policy(self) -> bool:
         """Whether this adapter enforces its own config-driven access policy at intake
-        (``dm_policy``/``group_policy``/``allow_from``: WeCom, Weixin, QQBot, WhatsApp…). The
+        (``dm_policy``/``group_policy``/``allow_from``: WeCom, WhatsApp, plugin adapters such as Weixin and QQ Bot…). The
         gateway env allowlist runs *after* the adapter; without one it trusts this flag ONLY when
         the effective policy is a real ``"allowlist"`` — never ``"open"`` (the default), which would
         be a network-exposed fail-open (SECURITY.md §2.6). Open access still requires
@@ -2396,52 +2344,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         Must be overridden by adapters returning True from :meth:`supports_draft_streaming`."""
         raise NotImplementedError(f"{type(self).__name__} does not implement send_draft")
 
-    # ── Structured stream-event rendering (gateway/stream_events.py): presentation-only,
-    # nothing rendered here is persisted, so what an adapter "eats" never changes history.
-
-    def render_message_event(self, event: Any, sink: Any) -> None:
-        """Render a MessageChunk / MessageStop / Commentary onto the sink (a
-        GatewayStreamConsumer), mapping 1:1 onto its existing primitives."""
-        from gateway.stream_events import MessageChunk, MessageStop, Commentary
-        if isinstance(event, MessageChunk) and event.text:
-            sink.on_delta(event.text)
-        elif isinstance(event, MessageStop) and not event.final:
-            # Intermediate stop (text → tool → text) = segment break; the terminal stop is finish().
-            sink.on_segment_break()
-        elif isinstance(event, Commentary) and event.text:
-            sink.on_commentary(event.text)
-
-    def format_tool_event(self, event: Any, *, mode: str = "all", preview_max_len: int = 40) -> Optional[str]:
-        """Rendered chrome for a ToolCallChunk, or None to eat it (adapters without editing/rich
-        text override to None). ``mode``: tool-progress mode ("all"/"new"/"verbose");
-        ``preview_max_len`` mirrors ``tool_preview_length`` (0 = no cap in verbose)."""
-        from gateway.stream_events import ToolCallChunk
-        if not isinstance(event, ToolCallChunk):
-            return None
-        from agent.display import prepare_tool_preview, progress_tool_label, verbose_tool_args_text
-        emoji, label = progress_tool_label(event.tool_name, default='⚙️')
-        literal = self.format_progress_literal
-        tool = literal(label)
-        if mode == "verbose" and event.args:
-            _code_blocks = (
-                self.supports_code_blocks
-                and type(self).format_progress_literal is BasePlatformAdapter.format_progress_literal
-            )
-            args_str = verbose_tool_args_text(event.args, preview_max_len, _code_blocks)
-            rendered_args = args_str if args_str.startswith("```") else literal(args_str)
-            return t("gateway.progress.tool_verbose", emoji=emoji, tool=tool,
-                     keys=literal(str(list(event.args.keys()))), args=rendered_args)
-        if not event.preview:
-            return t("gateway.progress.tool_pending", emoji=emoji, tool=tool)
-        if mode == "verbose":
-            return t("gateway.progress.tool_preview", emoji=emoji, tool=tool, preview=literal(event.preview))
-        # "all" / "new": short capped preview (default 40; progress bubbles persist as messages).
-        cap = preview_max_len if preview_max_len > 0 else 40
-        prepared = prepare_tool_preview(
-            event.tool_name, event.args, fallback=event.preview, max_len=cap)
-        return t("gateway.progress.tool_preview", emoji=emoji, tool=tool, preview=self.format_tool_preview(prepared))
-
-
     def format_progress_literal(self, text: str) -> str:
         """Markup that shows ``text`` (a tool name, argument preview or args dump) verbatim in a
         tool-progress line. Identity here; adapters that parse progress text as Markdown override it
@@ -2474,6 +2376,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
     #: getUpdates round-trip). Same ``retrying`` platform_state the runner
     #: uses for queued reconnects, so readers see "not delivering" (#101391).
     DEGRADED_STATUS_MESSAGE = "connected but not yet confirmed active; recovering in background"
+    #: ``error_code`` published with it; an adapter whose degraded state has a named cause sets one.
+    DEGRADED_STATUS_CODE: Optional[str] = None
 
     @property
     def send_path_degraded(self) -> bool:
@@ -2485,27 +2389,23 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         return False
 
     def _mark_connected(self, *, listener_base: Optional[str] = None) -> None:
-        """``listener_base`` (``http://host:port``) is stamped by port-binders after a REAL bind: under the
-        multiplexer it is the shared listener a served profile's ``/p/<profile>/`` mirror hangs off, and
-        what the dashboard/Desktop report as that profile's api_server/webhook URL."""
+        """``listener_base`` (``http://host:port``; ``bind_listener`` records it as ``_bound_listener_base``) is
+        stamped after a REAL bind, None otherwise so an earlier run's stamp stops showing: under the multiplexer it
+        is the shared listener a served profile's ``/p/<profile>/`` mirror hangs off, and the dashboard's port."""
         self._running = True
         self._fatal_error_code = self._fatal_error_message = None
         self._fatal_error_retryable = True
         if self.send_path_degraded:
             self._mark_degraded()
         else:
-            extra = {"listener_base": listener_base} if listener_base else {}
             self._write_runtime_status_safe(
-                "connected", platform_state="connected", error_code=None, error_message=None, **extra)
+                "connected", platform_state="connected", error_code=None, error_message=None,
+                listener_base=listener_base or getattr(self, "_bound_listener_base", None))
 
     def _mark_degraded(self) -> None:
         """Publish ``retrying`` for a running adapter whose delivery path is unproven."""
-        self._write_runtime_status_safe(
-            "connected_degraded",
-            platform_state="retrying",
-            error_code=None,
-            error_message=self.DEGRADED_STATUS_MESSAGE,
-        )
+        self._write_runtime_status_safe("connected_degraded", platform_state="retrying",
+                                        error_code=self.DEGRADED_STATUS_CODE, error_message=self.DEGRADED_STATUS_MESSAGE)
 
     def _mark_disconnected(self) -> None:
         self._running = False
@@ -2566,10 +2466,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         """Acquire a scoped lock for this adapter; True on success. A live cross-HERMES_HOME
         holder is replaced only when the runner armed this adapter for its initial
         ``--replace`` connect (the status module validates ownership and terminates)."""
-        from gateway.status import acquire_scoped_lock, scoped_lock_owner_label, take_over_scoped_lock_holder
+        from gateway.status import acquire_scoped_lock, take_over_scoped_lock_holder
         from gateway.status_lock_dir import ScopedLockDirUnusable
-        self._platform_lock_scope, self._platform_lock_identity, self._platform_lock_nonce = scope, identity, uuid.uuid4().hex
-        lock_meta = {"platform": self.platform.value, "nonce": self._platform_lock_nonce}
+        from gateway.status_scoped_locks import scoped_lock_conflict
+        self._platform_lock_scope, self._platform_lock_identity = scope, identity
+        lock_meta = {"platform": self.platform.value}
         try:
             acquired, existing = acquire_scoped_lock(scope, identity, metadata=lock_meta)
         except ScopedLockDirUnusable as exc:
@@ -2602,16 +2503,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
                 if acquired:
                     logger.info("[%s] Acquired %s after taking over PID %d", self.name, resource_desc, owner_pid)
                     return True
-        owner_pid = existing.get('pid') if isinstance(existing, dict) else None
-        # Scoped locks are machine-global: name the owning profile so the operator knows WHICH
-        # gateway.
-        owner_profile = scoped_lock_owner_label(existing)
-        pid_part = f" (PID {owner_pid})" if owner_pid else ""
-        holder = f" by the '{owner_profile}' profile gateway{pid_part}" if owner_profile else pid_part
-        remedy = (f" Stop that gateway first (hermes --profile {owner_profile} gateway stop)."
-                  if owner_profile else " Stop the other gateway first.")
-        message = f"{resource_desc} already in use{holder}.{remedy}"
-        logger.error('[%s] %s', self.name, message)
+        message, own_home = scoped_lock_conflict(existing, resource_desc)
+        (logger.warning if own_home else logger.error)('[%s] %s', self.name, message)
+        self._platform_lock_own_home_code = f'{scope}_lock' if own_home else None  # #131875
         self._set_fatal_error(f'{scope}_lock', message, retryable=True)
         return False
 
@@ -2624,43 +2518,27 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         release_scoped_lock(self._platform_lock_scope, identity)
         self._platform_lock_identity = None
 
-    # Plugin handler factories wired on the live native client: ``(plugin, qualname)`` keys, reset when
-    # the native client is rebuilt. ``None`` = ``connect()`` has not wired yet (class defaults so
-    # subclasses that skip ``super().__init__`` still re-wire safely).
+    # Plugin handler factories wired on the live native client: ``(plugin, qualname) -> (weakref(module), cleanup)``,
+    # reset on native rebuild; a re-imported directory plugin retires its prior native handlers and re-wires (#166360).
+    # ``None`` = ``connect()`` has not wired yet.
     _plugin_handler_native: Any = None
-    _plugin_handlers_wired: Optional[set] = None
+    _plugin_handlers_wired: Optional[dict] = None
 
     def _wire_plugin_handlers(self, native: Any = None) -> None:
         """Invoke plugin-registered native handler factories (``ctx.register_platform_handler``)
-        with ``(native, adapter)``; adapters call this from ``connect()`` once the native
-        client exists and :meth:`rewire_plugin_handlers` re-runs it for plugins loaded later.
-        Idempotent per native client: a factory is keyed by ``(plugin, qualname)`` and skipped once
-        wired on this ``native`` (a force re-discovery hands back NEW function objects for the same
-        plugin, so identity alone would double-register). Each factory is isolated so a bad plugin
-        can't block connecting."""
+        with ``(native, adapter)`` at ``connect()`` and on :meth:`rewire_plugin_handlers`.
+        Keyed by ``(plugin, qualname)`` plus owning module so repeated re-wires stay idempotent
+        while a re-imported directory plugin retires prior native handlers and re-wires (#166360)."""
         try:
             from hermes_cli.plugins import get_plugin_manager
-            factories = get_plugin_manager().get_platform_handler_factories(
-                getattr(self.platform, "value", str(self.platform)))
+            manager = get_plugin_manager()
+            factories = snapshot_platform_factories(manager, getattr(self.platform, "value", str(self.platform)))
         except Exception as e:  # pragma: no cover - defensive
             logger.warning("[%s] Could not load plugin handler factories: %s", self.name, e)
             return
         if self._plugin_handler_native is not native or self._plugin_handlers_wired is None:
-            # A rebuilt native client (transient-init rebuild, reconnect) starts with nothing wired.
-            self._plugin_handler_native = native
-            self._plugin_handlers_wired = set()
-        for factory, plugin_name in factories:
-            key = (plugin_name, getattr(factory, "__qualname__", None) or repr(factory))
-            if key in self._plugin_handlers_wired:
-                continue
-            try:
-                factory(native, self)
-                logger.info("[%s] Wired native handlers from plugin '%s'", self.name, plugin_name)
-            except Exception as exc:
-                logger.error("[%s] Plugin '%s' handler factory raised: %s", self.name, plugin_name,
-                             exc, exc_info=True)
-            # A raising factory is recorded too: re-wire must not re-raise it on every plugin load.
-            self._plugin_handlers_wired.add(key)
+            self._plugin_handler_native, self._plugin_handlers_wired = native, {}
+        wire_platform_handlers(self, native, factories)
 
     def rewire_plugin_handlers(self) -> None:
         """Register handlers of plugins loaded AFTER ``connect()`` wired the first batch (#87770);
@@ -2891,17 +2769,14 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             thread_sessions_per_user=extra.get("thread_sessions_per_user", False), profile=self._session_key_profile(source))
 
     def _text_batch_key(self, event: MessageEvent) -> str:
-        """Session-scoped key for text batching (subclasses may override)."""
-        return self._event_session_key(event) + dm_thread_batch_suffix(event.source, self.config.extra)
+        """Session- and sender-scoped key for text batching (an override keeps the sender in it)."""
+        return self._event_session_key(event) + dm_thread_batch_suffix(event.source, self.config.extra) + shared_sender_suffix(event)
 
-    from gateway.incognito import private_ingress as _private_text_ingress
-
-    @_private_text_ingress
     def _enqueue_text_event(self, event: MessageEvent) -> None:
         """Buffer a text event (merging into a pending one) and restart the flush timer."""
         if self._drop_unresolved(event):
             return
-        key = self._text_batch_key(event)
+        key = text_batch_slot(self._pending_text_batches, self._text_batch_key(event), event)
         existing = self._pending_text_batches.get(key)
         if existing is None:
             existing = self._pending_text_batches[key] = event
@@ -2923,7 +2798,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         last_len = getattr(pending, "_last_chunk_len", 0) if pending is not None else 0
         return self._text_batch_split_delay_seconds if last_len >= self._SPLIT_THRESHOLD else self._text_batch_delay_seconds
 
-    def _pop_text_batch(self, key: str) -> Optional[MessageEvent]:
+    def _pop_text_batch(self, key: TextBatchKey) -> Optional[MessageEvent]:
         """Remove and return the pending batch for ``key`` (adapters with side tables override)."""
         return self._pending_text_batches.pop(key, None)
 
@@ -2931,13 +2806,12 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         """Hand a flushed batch to the pipeline (adapters with per-chat guards override)."""
         await self.handle_message(event)
 
-    async def _flush_text_batch_now(self, key: str) -> None:
-        """Dispatch the pending batch for ``key`` immediately (no quiet period)."""
+    def _flush_text_batch_now(self, key: TextBatchKey) -> Awaitable[None]:
+        """Take the pending batch for ``key`` NOW (no quiet period); await or schedule its dispatch."""
         event = self._pop_text_batch(key)
-        if event is not None:
-            await self._dispatch_text_batch(event)
+        return self._dispatch_text_batch(event) if event is not None else asyncio.sleep(0)
 
-    async def _flush_text_batch(self, key: str) -> None:
+    async def _flush_text_batch(self, key: TextBatchKey) -> None:
         """Wait for the quiet period, then dispatch the batch for ``key``.
 
         Two races share this body. (1) ``_enqueue_text_event`` cancels the prior flush task
@@ -2956,7 +2830,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             event = self._pop_text_batch(key)
             if event is None:
                 return
-            logger.info("[%s] Flushing text batch %s (%d chars)", self.name, key, len(event.text or ""))
+            logger.info("[%s] Flushing text batch %s (%d chars)", self.name, hash_for_log(key), len(event.text or ""))
             await asyncio.shield(self._dispatch_text_batch(event))
         except asyncio.CancelledError:
             pass
@@ -2999,7 +2873,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
                 history.remove(last_reply)
         if not history:
             return None
-        from gateway.run import _collect_history_media_paths  # lazy: gateway.run imports us
+        from gateway.run_media_append import _collect_history_media_paths  # lazy: it imports us
         return _collect_history_media_paths(history)
 
     async def _bounded_history_media_paths_for_session(self, session_key: str) -> Optional[set]:
@@ -3064,7 +2938,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
                    metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Send ``content`` (may be markdown) to a chat; returns SendResult with message id."""
 
-    # Surfaces needing an explicit finalize edit (DingTalk AI Cards): the consumer never skips it.
+    # Surfaces needing an explicit finalize edit (e.g. a plugin adapter's AI Cards): the consumer never skips it.
     REQUIRES_EDIT_FINALIZE: bool = False
     # Minimum seconds between progress-bubble edits for this platform; None keeps the runner's default.
     PROGRESS_EDIT_INTERVAL: Optional[float] = None
@@ -3078,8 +2952,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
     async def edit_message(
         self, chat_id: str, message_id: str, content: str, *, finalize: bool = False) -> SendResult:
         """Edit a sent message (optional: success=False makes callers send anew). ``finalize`` marks
-        the last edit of a streamed response; surfaces with a distinct "in progress" state (DingTalk
-        AI Cards) close the message on it and set ``REQUIRES_EDIT_FINALIZE`` so it's routed even
+        the last edit of a streamed response; surfaces with a distinct "in progress" state (plugin
+        adapters such as DingTalk's AI Cards) close the message on it and set ``REQUIRES_EDIT_FINALIZE`` so it's routed even
         when content is unchanged."""
         return SendResult(success=False, error="Not supported")
 
@@ -3224,7 +3098,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         metadata: Optional[dict[str, Any]] = None, allow_permanent: bool = True, allow_session: bool = True,
         smart_denied: bool = False, request_id: Optional[str] = None,
     ) -> SendResult:
-        """Interactive exec-approval prompt; a press resolves via ``tools.approval.resolve_gateway_approval``.
+        """Interactive exec-approval prompt; a press resolves via ``approval.gate.resolve_gateway_approval``.
         Text and choice set are shared; adapters render them natively in ``_send_exec_approval_prompt``.
         A preview that cannot hold the whole command is preceded by the full command; when that cannot
         be sent, the card offers Deny only — nobody approves a command they could not read."""
@@ -3273,7 +3147,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
     async def send_slash_confirm(
         self, chat_id: str, title: str, message: str, session_key: str, confirm_id: str,
         metadata: Optional[dict[str, Any]] = None) -> SendResult:
-        """Three-option slash-command confirmation (e.g. ``/reload-mcp``). Button adapters render
+        """Three-option slash-command confirmation (e.g. ``/reload mcp``). Button adapters render
         Approve Once / Always Approve / Cancel and MUST resolve via
         ``GatewayRunner._resolve_slash_confirm(confirm_id, "once"|"always"|"cancel")``. Default (not
         supported) falls through to the gateway text fallback
@@ -3285,7 +3159,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         session_key: str, metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Clarify prompt; button-capable adapters SHOULD override. Multiple choice (``choices``):
         one button per choice plus "Other"; callbacks MUST resolve via
-        ``tools.clarify_gateway.resolve_gateway_clarify(clarify_id, response)``, "Other" calls
+        ``approval.clarify_gateway.resolve_gateway_clarify(clarify_id, response)``, "Other" calls
         ``mark_awaiting_text(clarify_id)``. Open-ended: send the question as text (the gateway
         text-intercept resolves the next message). Default: numbered list +
         ``mark_awaiting_text``. Adapters whose prompt is a persistent card MAY define
@@ -3294,7 +3168,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         if choices:
             # Multi-select flag lives on the pending entry (signature stays adapter-compatible).
             try:
-                from tools.clarify_gateway import get_pending
+                from approval.clarify_gateway import get_pending
                 _is_multi = bool(getattr(get_pending(clarify_id), "multi_select", False))
             except Exception:
                 _is_multi = False
@@ -3303,7 +3177,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
                         for i, choice in enumerate(choices, start=1)]
             text = "\n".join([t("gateway.clarify.question", question=question), "", *numbered, "", hint])
             # Text fallback: let the gateway intercept capture the typed reply.
-            from tools.clarify_gateway import mark_awaiting_text
+            from approval.clarify_gateway import mark_awaiting_text
             mark_awaiting_text(clarify_id)
         else:
             text = t("gateway.clarify.question", question=question)
@@ -3345,11 +3219,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
     async def send_multiple_images(
         self, chat_id: str, images: list[tuple[str, str]],
         metadata: Optional[dict[str, Any]] = None, human_delay: float = 0.0) -> SendResult:
-        """Send ``(url, alt)`` images (``http(s)://`` or ``file://``) one by one (GIFs via
-        ``send_animation``, local files via ``send_image_file``); override to bundle natively
-        (Signal). Returns success when at least one image was delivered — the outcome
-        the turn-level delivery tracker records; every override must return the same
-        aggregate, or a media-only turn on that platform reports FAILURE (#106153)."""
+        """Send ``(url, alt)`` images (``http(s)://`` or ``file://``) one by one (GIFs via ``send_animation``,
+        local files via ``send_image_file``); override to bundle natively (Signal). Returns success when at
+        least one image was delivered (a ``link_fallback`` text is not one, #160210) — the outcome the turn-level
+        delivery tracker records; every override must return it, or a media-only turn reports FAILURE (#106153)."""
         delivered = False
         for image_url, alt_text in images:
             if human_delay > 0:
@@ -3369,7 +3242,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
                 if not img_result.success:
                     logger.error("[%s] Failed to send image: %s", self.name, img_result.error)
                 else:
-                    delivered = True
+                    delivered = delivered or not img_result.link_fallback
             except Exception as img_err:
                 logger.error("[%s] Error sending image: %s", self.name, img_err, exc_info=True)
         if not images:
@@ -3381,9 +3254,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
     async def send_image(
         self, chat_id: str, image_url: str, caption: Optional[str] = None,
         reply_to: Optional[str] = None, metadata: Optional[dict[str, Any]] = None) -> SendResult:
-        """Send an image natively; default falls back to sending the URL as text."""
-        text = f"{caption}\n{image_url}" if caption else image_url
-        return await self.send(chat_id=chat_id, content=text, reply_to=reply_to, metadata=metadata)
+        """The URL as text: a no-native platform's image; a ``link_fallback`` from a native override's super()."""
+        result = await self.send(chat_id=chat_id, content=f"{caption}\n{image_url}" if caption else image_url,
+                                 reply_to=reply_to, metadata=metadata)
+        result.link_fallback = type(self).send_image is not BasePlatformAdapter.send_image
+        return result
 
     async def send_animation(
         self, chat_id: str, animation_url: str, caption: Optional[str] = None,
@@ -3493,7 +3368,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         headings/bullets flattened, units expanded). Chunking and delivery limits are the TTS tool's
         job."""
         try:
-            from tools.tts_text_normalize import prepare_spoken_text
+            from speech.synthesis.text_normalize import prepare_spoken_text
             return prepare_spoken_text(text, max_chars=None)
         except Exception:
             # Keep auto-TTS best-effort if the normalizer ever fails.
@@ -3680,7 +3555,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             if path not in seen_paths:
                 seen_paths.add(path)
                 media.append((path, has_voice_tag and os.path.splitext(path)[1].lower() in _AUDIO_EXTS))
-        for match in MEDIA_TAG_CLEANUP_RE.finditer(scan_content):
+        for match in _media_tag_matches(scan_content):
             path = _normalize_media_tag_path(match.group("path"))
             if path:  # never expanduser a NUL path: it raises, and _add must still see it to drop its tag
                 _add(path if "\x00" in path else os.path.expanduser(path))
@@ -3736,15 +3611,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             cleaned = cleaned.replace(raw, '')
         return list(unique), re.sub(r'\n{3,}', '\n\n', cleaned).strip()
 
-    def _typing_tick_retry_delay(self, result: Any, *, timed_out: bool, failed: bool) -> Optional[float]:
-        """Seconds before retrying one ``_keep_typing`` tick, or ``None`` to wait for the next tick.
-        The 2s default cadence already re-covers a missed tick, so the base adapter never retries."""
-        return None
-
-    def _typing_tick_anchor_before_send(self) -> bool:
-        """Whether a typing tick's deadline starts before its send request."""
-        return False
-
     async def _keep_typing(self, chat_id: str, interval: float = 2.0, metadata=None,
                            stop_event: asyncio.Event | None = None) -> None:
         """Refresh the typing indicator every ``interval`` seconds until cancelled (platform typing
@@ -3760,39 +3626,18 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             while True:
                 if stop_event is not None and stop_event.is_set():
                     return
-                deadline = loop.time() + interval if self._typing_tick_anchor_before_send() else None
                 if not self._typing_is_paused(chat_id, metadata):
-                    retry_used = False
-                    while True:
-                        timed_out = failed = False
-                        result = None
-                        try:
-                            result = await asyncio.wait_for(self.send_typing(chat_id, metadata=metadata),
-                                                           timeout=_send_typing_timeout)
-                        except TimeoutError:
-                            timed_out = True
-                        except Exception as typing_err:
-                            failed = True
-                            logger.debug("[%s] send_typing error (non-fatal): %s", self.name, typing_err)
-                        if deadline is None:
-                            deadline = loop.time() + interval
-                        retry_delay = self._typing_tick_retry_delay(
-                            result, timed_out=timed_out, failed=failed)
-                        # Retry only if the sleep plus a full bounded send still ends before the
-                        # next regular tick; otherwise low intervals send two actions back to back.
-                        remaining = deadline - loop.time()
-                        if (retry_used or retry_delay is None
-                                or remaining <= retry_delay + _send_typing_timeout):
-                            break
-                        retry_used = True
-                        await asyncio.sleep(retry_delay)
-                        if (stop_event is not None and stop_event.is_set()) or self._typing_is_paused(chat_id, metadata):
-                            break
-                if deadline is None:
-                    deadline = loop.time() + interval
+                    try:  # asyncio.timeout: 3.11's wait_for swallows a same-tick cancel (stuck "typing")
+                        async with asyncio.timeout(_send_typing_timeout):
+                            await self.send_typing(chat_id, metadata=metadata)
+                    except TimeoutError:
+                        pass  # Slow network — abandon this tick, stay on schedule.
+                    except Exception as typing_err:
+                        logger.debug("[%s] send_typing error (non-fatal): %s", self.name, typing_err)
                 if stop_event is None:
-                    await asyncio.sleep(max(0.0, deadline - loop.time()))
+                    await asyncio.sleep(interval)
                     continue
+                deadline = loop.time() + interval
                 while not stop_event.is_set():
                     remaining = deadline - loop.time()
                     if remaining <= 0:
@@ -3805,10 +3650,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         finally:
             # A retired owner leaves its live successor's status, pause, phrase and prompt intact.
             if not self._typing_owner_retired(chat_id, metadata, asyncio.current_task()):
-                cancel_retrigger = getattr(self, "_cancel_typing_retrigger", None)
-                if cancel_retrigger is not None:
-                    with contextlib.suppress(Exception):
-                        cancel_retrigger(chat_id, metadata)
                 # A send_typing after an outer stop_typing() may have recreated the platform loop.
                 await self._stop_typing_quietly(chat_id, metadata)
                 self._typing_paused.discard(scope)
@@ -3828,10 +3669,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
                 await asyncio.wait_for(asyncio.shield(typing_task), timeout=timeout)
             return
-        cancel_retrigger = getattr(self, "_cancel_typing_retrigger", None)
-        if cancel_retrigger is not None:
-            with contextlib.suppress(Exception):
-                cancel_retrigger(chat_id, metadata)
         call_typing_with_metadata(self.pause_typing_for_chat, chat_id, metadata=metadata)
         try:
             if typing_task is not None and not typing_task.done():
@@ -4033,8 +3870,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         Called from a platform's update consumer, the command runs here but its reply is handed
         to a background task: the send waits for the chat's outbound budget, and a serial consumer
         awaiting it holds every later update (and the next poll) behind that wait."""
+        handler = self._message_handler
+        if handler is None:
+            raise RuntimeError("Message handler unavailable")
         thread_meta = _thread_metadata_for_event(event)
-        response = await self._message_handler(event)
+        response = await handler(event)
         # The handler ran the command: that is this event's admission, whatever the reply's fate.
         # Scheduled command wakes (a /loop tick of /status) count their tick on this receipt.
         event._gateway_inline_command_handled = True
@@ -4154,7 +3994,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         error_str = result.error or ""
         # A rate-limited / flood-capped send is transient: back off (honoring the server's retry_after) rather
         # than fall through to the plain-text fallback, which re-enters the ban and can truncate content. The
-        # platform-neutral classifier also matches a rate limit with no retry_after (Weixin's bare RuntimeError).
+        # platform-neutral classifier also matches a rate limit with no retry_after (a plugin adapter's bare RuntimeError).
         is_rate_limited = self._is_rate_limited_error(error_str)
         is_network = (
             result.retryable
@@ -4273,9 +4113,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
 
     def _send_retry_is_final(self, result: SendResult) -> bool:
         """True when a failed send must be returned as-is: neither a retry nor the plain-text
-        fallback can fix it (a structured auth/target refusal, or a non-final send a platform's
-        volume budget shed on purpose)."""
-        return getattr(result, "error", None) == SEND_SHED_BY_BUDGET
+        fallback can fix it (a structured auth/target refusal). Default: never."""
+        return False
 
     @staticmethod
     def _is_partial_delivery(result: SendResult) -> bool:
@@ -4330,27 +4169,21 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         return result
 
     def _can_merge_text_debounce_events(self, existing: MessageEvent, event: MessageEvent) -> bool:
-        """Batch only unadmitted human text from the same sender."""
+        """Batch only unadmitted human text from the same sender, and not replies to different
+        messages (a merged event keeps one reply)."""
         from gateway.platforms.event import _is_human_event
 
         if not all(_is_human_event(candidate) and not candidate.is_command()
                    and not getattr(candidate, "_gateway_compression_deferred", False)
                    for candidate in (existing, event)):
             return False
+        return existing.same_burst_sender(event) and not existing.reply_context_conflicts(event)
 
-        def _identity(candidate: MessageEvent) -> tuple[str, ...] | None:
-            source = getattr(candidate, "source", None)
-            if source is None:
-                return None
-            platform = _platform_name(getattr(source, "platform", None))
-            sender = getattr(source, "user_id_alt", None) or getattr(source, "user_id", None)
-            if sender:
-                return (platform, str(sender))
-            if getattr(source, "chat_type", None) in {"dm", "private"} and getattr(source, "chat_id", None):
-                return (platform, "dm", str(source.chat_id))
-            return None
-        existing_sender = _identity(existing)
-        return existing_sender is not None and existing_sender == _identity(event)
+    def _pending_takes_text(self, pending: MessageEvent, event: MessageEvent) -> bool:
+        """The slot can absorb debounced text: ``merge_pending_message_event`` joins it into a TEXT
+        or media slot and would REPLACE any other (a queued location)."""
+        return self._can_merge_text_debounce_events(pending, event) and (
+            pending.message_type == MessageType.TEXT or bool(pending.media_urls))
 
     def _text_debounce_delay(self, session_key: str) -> float:
         """Return bounded busy-text debounce delay for ``session_key``."""
@@ -4372,23 +4205,21 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             state = store.get(session_key)
             if state is not None and not self._can_merge_text_debounce_events(state.event, event):
                 existing_pending = self._pending_messages.get(session_key)
-                if existing_pending is not None and self._can_merge_text_debounce_events(existing_pending, event):
+                if existing_pending is not None and self._pending_takes_text(existing_pending, event):
                     merge_pending_message_event(self._pending_messages, session_key, event, merge_text=True)
+                    return
+                # Neither slot nor buffer can take it without a wrong quote: it waits as its own turn.
+                if state.queued and self._can_merge_text_debounce_events(state.queued[-1], event):
+                    state.queued[-1].absorb_debounced_text(event)
+                else:
+                    state.queued.append(event)
                 return
         now = time.monotonic()
         if state is None:
             state = TextDebounceState(event=event, task=None, first_ts=now, last_ts=now)
             store[session_key] = state
         else:
-            if event.text:
-                state.event.text = _append_text(state.event.text, event.text)
-            state.event.absorb_reply_expected(event)
-            latest_message_id = getattr(event, "message_id", None)
-            latest_anchor = latest_message_id or getattr(event, "reply_to_message_id", None)
-            if latest_message_id is not None:
-                state.event.message_id = str(latest_message_id)
-            if latest_anchor is not None and hasattr(state.event, "reply_to_message_id"):
-                state.event.reply_to_message_id = str(latest_anchor)
+            state.event.absorb_debounced_text(event)
             state.last_ts = now
         state.cancel_timer()
         delay = self._text_debounce_delay(session_key)
@@ -4416,10 +4247,14 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         state.cancel_timer(unless=asyncio.current_task())
         state.task = None
         pending = self._pending_messages.get(session_key)
-        if pending is not None and not self._can_merge_text_debounce_events(pending, state.event):
+        if pending is not None and not self._pending_takes_text(pending, state.event):
             return False
         store.pop(session_key, None)
         merge_pending_message_event(self._pending_messages, session_key, state.event, merge_text=True)
+        if state.queued:  # the next waiting turn becomes the buffer; the drain flushes it after this one
+            now = time.monotonic()
+            store[session_key] = TextDebounceState(
+                event=state.queued[0], task=None, first_ts=now, last_ts=now, queued=state.queued[1:])
         return True
 
     def _discard_text_debounce(self, session_key: str) -> None:
@@ -4543,9 +4378,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         """Cancel a busy session only after the runner accepts the interrupt."""
         from gateway.platforms.base_session_command import dispatch_active_session_command
         await dispatch_active_session_command(self, event, session_key, cmd)
-    from gateway.incognito import private_ingress as _private_ingress
-
-    @_private_ingress
     async def handle_message(self, event: MessageEvent) -> None:
         """Process an incoming message; returns quickly by spawning a background
         task so new messages (and interrupts) can arrive while an agent runs."""
@@ -4562,12 +4394,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
 
         if event.allow_gateway_control:
             coerce_plaintext_gateway_command(event)
-        from gateway.incognito import slash_refusal
-        refusal = slash_refusal(event)
-        if refusal is not None:
-            await self.send(event.source.chat_id, refusal, reply_to=event.message_id,
-                            metadata={"thread_id": event.source.thread_id})
-            return
         # Identity FIRST: every key below (routing check, guard lookup, batch lane) derives from it.
         if self._drop_unresolved(event):
             return
@@ -4703,7 +4529,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         # they take the normal busy-session queue below.
         if not cmd and event.allow_gateway_control and not event.internal:
             try:
-                from tools import clarify_gateway as _clarify_mod
+                from approval import clarify_gateway as _clarify_mod
                 _has_text_clarify = _clarify_mod.get_pending_for_session(
                     session_key, include_choice_prompts=True) is not None
             except Exception:
@@ -4794,12 +4620,13 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
 
     def _wants_auto_tts(self, event: MessageEvent, session_key: str, interrupt_event: asyncio.Event,
                         text_content: str, media_files: list) -> bool:
-        """Auto-TTS on voice input (voice-first), gated by /voice or voice.auto_tts;
-        skipped when streaming TTS already delivered audio this turn."""
+        """Auto-TTS on voice input (voice-first), gated by /voice or voice.auto_tts; skipped when streaming
+        TTS already delivered audio this turn or the reply carries audio (an image or a file still speaks)."""
         generation = getattr(interrupt_event, "_hermes_run_generation", None)
         return bool(
-            self._should_auto_tts_for_chat(event.source.chat_id)
-            and event.message_type == MessageType.VOICE and text_content and not media_files
+            self._should_auto_tts_for_chat(event.source.chat_id) and event.message_type == MessageType.VOICE
+            and text_content and not any(os.path.splitext(p)[1].lower() in _AUDIO_EXTS for p, _ in media_files)
+            and not event.voice_reply_consumed
             and not self._streaming_tts_turn_completed(session_key, generation, event=event))
 
     async def _play_tts_file(
@@ -4840,12 +4667,14 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
     async def _record_delivery_obligation(
         self, event: MessageEvent, session_key: str, text_content: str,
         delivery_adapter: "BasePlatformAdapter", is_ephemeral_response: bool, *,
-        metadata: Optional[dict[str, Any]] = None, outbox_refused: bool = False) -> Optional[str]:
+        metadata: Optional[dict[str, Any]] = None, outbox_refused: bool = False,
+        routing_metadata: Optional[dict[str, Any]] = None) -> Optional[str]:
         """Ledger the final response BEFORE the send so a crash before platform ACK redelivers on
         next boot; best-effort, skips slash-command and ephemeral replies. Returns the obligation id
         or None. ``outbox_refused`` ledgers an outbox-covered final after the adapter refused it
         before sending: the outbox never replays a proven-unsent row, the ledger's reconnect sweep does."""
-        if (is_ephemeral_response or (not outbox_refused and self._outbox_covers_final(event, delivery_adapter)) or
+        if (is_ephemeral_response or reply_is_private(self, event)
+                or (not outbox_refused and self._outbox_covers_final(event, delivery_adapter)) or
                 str(event.text or "").lstrip().startswith(
                     ("/", self.typed_command_prefix or "!"))):
             return None
@@ -4875,6 +4704,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
                 platform=str(getattr(source.platform, "value", source.platform)),
                 chat_id=source.chat_id, thread_id=getattr(source, "thread_id", None),
                 content=ledger_content,
+                routing_metadata=(routing_metadata if routing_metadata is not None else
+                                  delivery_adapter._final_delivery_metadata(source, metadata or {})),
                 adapter_profile=getattr(delivery_adapter, "_owner_profile", None),
                 resume_marker=getattr(event, "_restart_note_expected_marker", None),
                 resume_turn_id=getattr(event, "_gateway_active_turn_token", None))
@@ -5004,6 +4835,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         record_delivery(result)  # a footer the captioned photo lost goes out on its own (#74547):
         await send_footer_unless_captioned(self, event.source.chat_id, images, result, metadata, record_delivery)
 
+    def _final_delivery_metadata(self, source: SessionSource, metadata: dict[str, Any]) -> dict[str, Any]:
+        """Resolve transport metadata before recording and sending the same final."""
+        return metadata
+
     async def send_final_ledgered(
         self, event: MessageEvent, session_key: str, text_content: str, metadata: dict[str, Any], *,
         reply_to: Optional[str], is_ephemeral_response: bool = False, release_marker: bool = True,
@@ -5017,11 +4852,12 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         Returns the result with the adapter that sent it: that adapter owns ``result.message_id``
         (an ephemeral delete must go to the same transport)."""
         delivery_adapter = self._final_delivery_adapter(event.source)
+        metadata = delivery_adapter._final_delivery_metadata(event.source, metadata or {})
         logger.info("[%s] Sending response (%d chars) to %s", delivery_adapter.name,
                     len(text_content), event.source.chat_id)
         obligation_id = await self._record_delivery_obligation(
             event, session_key, text_content, delivery_adapter, is_ephemeral_response,
-            metadata=metadata)
+            metadata=metadata, routing_metadata=metadata)
         if obligation_id is not None and release_marker:
             # The ledger now owns the crash recovery. It carries text only, so a caller with
             # attachments still to send keeps the marker until they are delivered.
@@ -5034,7 +4870,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         outbound_stamp = None
         try:
             from gateway.reply_latency import delivery_scope, mark_send_enqueued, record_final_reply
-            from gateway.outbound_reply import reply_uid_for_final
             receipt = getattr(event, "_terminal_reply_latency_receipt",
                               getattr(event, "_reply_latency_receipt", None))
             mark_send_enqueued(receipt)
@@ -5057,7 +4892,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
                 and self._outbox_covers_final(event, delivery_adapter)):
             obligation_id = await self._record_delivery_obligation(
                 event, session_key, text_content, delivery_adapter, is_ephemeral_response,
-                metadata=metadata, outbox_refused=True)
+                metadata=metadata, routing_metadata=metadata, outbox_refused=True)
         stop_reply_clock(delivery_adapter, event.source.chat_id, result)
         if on_refused is not None and not getattr(result, "success", False):
             # Ledger whatever must follow this message BEFORE finalizing it: finalizing can run a
@@ -5225,19 +5060,18 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         ``stop_event`` is passed only when the (possibly overridden) ``_keep_typing`` accepts it."""
         if not typing_refresh_wanted(self, event):  # heartbeats, and senders admission will drop (#149024)
             return None
-        kwargs: dict[str, Any] = {"interval": self.typing_refresh_interval, "metadata": metadata}
+        if getattr(event, "voice_consult", False) and not getattr(event, "voice_text_mirror", False):
+            return None  # a voice-only consult's reply never posts here
+        kwargs: dict[str, Any] = {"metadata": metadata}
         if self._accepts_kwarg(self._keep_typing, "stop_event", var_kw=False, unknown=True):
             kwargs["stop_event"] = interrupt_event
         return asyncio.create_task(self._keep_typing(event.source.chat_id, **kwargs))
 
     async def _extract_response_content(self, response: str, event: MessageEvent, session_key: str,
-                                        *, is_ephemeral_response: bool) -> _ExtractedResponse:
-        """Split a handler response into deliverable text, copy blocks and attachments. Order matters:
-        copy blocks are removed first so MEDIA/image/file directives inside a block remain literal body text.
-        Remaining text then follows the existing MEDIA → image → residual directive → bare local path
-        pipeline. History dedup is bare-path only, off-loop, fail-open. An emptied non-empty response is
-        recovered."""
+                                        *, is_ephemeral_response: bool, cleanup=None) -> _ExtractedResponse:
+        """Extract copy blocks before media directives and bare paths, then stage attachments."""
         pre_extract = response
+        skip_bare_paths = is_ephemeral_response or isinstance(response, CommandReply)
         # All inline bodies stay opaque through directive extraction. Telegram keeps
         # display markers for literal quotes; interrupted blocks never become copy sends.
         response, copy_blocks, inline_bodies = split_copy_blocks_protected(self, response)
@@ -5245,8 +5079,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             copy_blocks = []
         # Captured after copy extraction: [[as_document]] inside a copy block is literal copied text.
         force_document = "[[as_document]]" in response
-        # Gateway-authored text (slash-command output, ephemeral notices) only mentions paths.
-        skip_bare_paths = is_ephemeral_response or isinstance(response, CommandReply)
         # The handler's routed profile scope is gone by now; Docker MEDIA translation and the
         # bare-path validator infer the sandbox from the ACTIVE profile (#109024).
         with self._media_delivery_scope(event.source):
@@ -5263,8 +5095,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             if not skip_bare_paths:
                 local_files, text_content = self.extract_local_files(text_content)
                 local_files = self.filter_local_delivery_paths(local_files, session_key=session_key)
-            from gateway.platforms.docker_media_paths import hand_back_unreadable_media
-            await hand_back_unreadable_media([p for p, _ in media_files] + local_files)
         history = (await self._bounded_history_media_paths_for_session(session_key)
                    if local_files else None)
         if history:
@@ -5275,9 +5105,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
                 local_files = [p for p in local_files if p not in history]
         if local_files:
             logger.info("[%s] extract_local_files found %d file(s) in response", self.name, len(local_files))
-        # A2 (#29346): extraction can reduce a non-empty response to empty text with no attachment, and the
-        # `if text_content` guard below then drops it silently. Recover on every platform (#33842 was
-        # Discord-only); the guard avoids duplicating an attachment.
         if not (text_content or copy_blocks or images or local_files or media_files):
             _recovered = _strip_media_directives(response).strip()
             if _recovered:
@@ -5289,6 +5116,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         if inline_bodies:
             # Same outer trim as text without blocks; bodies inside stay byte-exact.
             text_content = restore_inline_copy_bodies(text_content, inline_bodies).strip()
+        with self._media_delivery_scope(event.source):
+            from gateway.platforms.docker_media_paths import stage_docker_media
+            media_files, local_files = await stage_docker_media(media_files, local_files, cleanup)
         return footer_onto_photo_caption(self, _ExtractedResponse(
             text_content=text_content, copy_blocks=copy_blocks, images=images, media_files=media_files,
             local_files=local_files, force_document_attachments=force_document, pre_extract=pre_extract), _IMAGE_EXTS)
@@ -5366,9 +5196,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
                 # in-band/finally boundary).
                 self._pending_messages[session_key] = late_pending
             else:
-                logger.debug(
-                    "[%s] Late-arrival pending message during cleanup — spawning drain task",
-                    self.name)
+                logger.debug("[%s] Late-arrival pending message during cleanup — spawning drain task", self.name)
                 self._spawn_drain_task(late_pending, session_key)
         elif current_task is not None and self._session_tasks.get(session_key) is current_task:
             self._cleanup_finished_session_task(session_key, interrupt_event)
@@ -5408,24 +5236,64 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             self._pending_messages.pop(session_key)
 
     async def _process_message_background(self, event: MessageEvent, session_key: str) -> None:
-        """Background task that actually processes the message."""
+        """Background task that actually processes the message. The profile scopes it binds on the
+        event loop (authorization, media delivery) are prepared off the loop first (#153063)."""
+        from gateway.profile_scope_prefetch import prefetched_delivery_scopes
+        async with prefetched_delivery_scopes(self, event):
+            await self._process_message_in_task(event, session_key)
+
+    def _drop_stale_deferred_command(self, event: MessageEvent, session_key: str) -> bool:
+        """True when ``event`` is a deferred command scheduled for another session or generation."""
+        deferred_session = getattr(event, "_deferred_session_key", None)
+        if deferred_session is None:
+            return False
+        current_generation = self._session_generations.get(session_key, 0)
+        if (deferred_session == session_key
+                and getattr(event, "_deferred_generation", None) == current_generation):
+            return False
+        logger.info("[%s] Dropping stale deferred command for session %s", self.name, session_key)
+        self._unresolved_deferred_map().pop(id(event), None)
+        current_task = asyncio.current_task()
+        if current_task is not None and self._session_tasks.get(session_key) is current_task:
+            self._cleanup_finished_session_task(session_key, self._active_sessions.get(session_key))
+        return True
+
+    async def _deliver_auto_tts(
+        self, event: MessageEvent, session_key: str, interrupt_event: asyncio.Event, extracted: Any,
+        text_content: str, media_files: Any, thread_metadata: Any, record_delivery: Any,
+    ) -> tuple[list, bool]:
+        """Synthesize and play the spoken copy ahead of the text; returns the played paths and
+        whether a TTS clip already carried the caption."""
+        _tts_paths, _tts_requested_path = [], None
+        _spoken_text = self._spoken_reply_text(extracted)
+        if self._wants_auto_tts(
+                event, session_key, interrupt_event, _spoken_text, media_files):
+            _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(_spoken_text, event.source)
+        # TTS plays before text; generated files are removed afterwards.
+        _tts_caption_delivered = False
+        for _tts_index, _tts_path in enumerate(_tts_paths):
+            try:
+                _tts_caption_delivered |= await self._play_tts_file(
+                    event, text_content, _tts_path, _tts_index == 0, thread_metadata,
+                    record_delivery, session_key)
+            finally:
+                with contextlib.suppress(OSError):
+                    os.remove(_tts_path)
+        if not _tts_paths and _tts_requested_path is not None:
+            with contextlib.suppress(OSError):
+                os.remove(_tts_requested_path)
+        return _tts_paths, _tts_caption_delivered
+
+    async def _process_message_in_task(self, event: MessageEvent, session_key: str) -> None:
+        """Body of ``_process_message_background``."""
         current_task = asyncio.current_task()
         if current_task is not None:
             # Restart recovery follows session-task successors. Keep the event that each shared
             # background task actually consumes so a merged pending-slot event can report its
             # terminal result back to the parked recovery observer.
             current_task._hermes_event = event
-        deferred_session = getattr(event, "_deferred_session_key", None)
-        if deferred_session is not None:
-            current_generation = self._session_generations.get(session_key, 0)
-            if (deferred_session != session_key
-                    or getattr(event, "_deferred_generation", None) != current_generation):
-                logger.info("[%s] Dropping stale deferred command for session %s", self.name, session_key)
-                self._unresolved_deferred_map().pop(id(event), None)
-                current_task = asyncio.current_task()
-                if current_task is not None and self._session_tasks.get(session_key) is current_task:
-                    self._cleanup_finished_session_task(session_key, self._active_sessions.get(session_key))
-                return
+        if self._drop_stale_deferred_command(event, session_key):
+            return
         delivery_attempted = delivery_succeeded = required_delivery_failed = False  # feeds the processing-complete hook
 
         def _record_delivery(result, *, required: bool = False):
@@ -5442,7 +5310,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         typing_task = self._start_typing_refresh(event, interrupt_event, _typing_metadata)
         from gateway.outbox import bind_event_turn, scoped_turn_entry, restore_turn
         turn_token = scoped_turn_entry()
-        delivery_generation = None
+        delivery_generation, cleanup = None, contextlib.ExitStack()
         try:
             await self._run_processing_hook("on_processing_start", event)
             event._turn_marker_handoff = self.gateway_runner is not None  # it can release the marker
@@ -5467,40 +5335,21 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
                 logger.info("[%s] Suppressing stale response for interrupted session %s", self.name,
                             session_key)
                 response = None
+            voice_only = event.voice_reply_consumed and not event.voice_text_mirror  # attachments only
             if not response:
                 logger.debug("[%s] Handler returned empty/None response for %s", self.name, event.source.chat_id)
             else:
                 extracted = await self._extract_response_content(
-                    response, event, session_key, is_ephemeral_response=is_ephemeral_response)
+                    response, event, session_key, is_ephemeral_response=is_ephemeral_response, cleanup=cleanup)
                 text_content, media_files = extracted.text_content, extracted.media_files
                 # Final content gets notify=True; typing metadata stays unmarked (thread-strict).
                 from agent.notice_style import notice_metadata
                 _final_thread_metadata = notice_metadata(
                     _mark_notify_metadata(_thread_metadata), platform=self.platform,
                     style=getattr(response, "notice_style", None))
-                _tts_paths, _tts_requested_path = [], None
-                _spoken_text = self._spoken_reply_text(extracted)
-                if self._wants_auto_tts(
-                        event, session_key, interrupt_event, _spoken_text, media_files):
-                    # This block runs after the handler's own scope and session vars ended, and a drain
-                    # started outside ingress never had them: re-enter the private lane so the spoken
-                    # copy of a private reply is staged in its interval, never in public temp.
-                    from gateway.incognito import private_lane_scope
-                    with private_lane_scope(session_key):
-                        _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(_spoken_text, event.source)
-                # TTS plays before text; generated files are removed afterwards.
-                _tts_caption_delivered = False
-                for _tts_index, _tts_path in enumerate(_tts_paths):
-                    try:
-                        _tts_caption_delivered |= await self._play_tts_file(
-                            event, text_content, _tts_path, _tts_index == 0, _final_thread_metadata,
-                            _record_delivery, session_key)
-                    finally:
-                        with contextlib.suppress(OSError):
-                            os.remove(_tts_path)
-                if not _tts_paths and _tts_requested_path is not None:
-                    with contextlib.suppress(OSError):
-                        os.remove(_tts_requested_path)
+                _tts_paths, _tts_caption_delivered = await self._deliver_auto_tts(
+                    event, session_key, interrupt_event, extracted, text_content, media_files,
+                    _final_thread_metadata, _record_delivery)
                 # Suspend the typing refresh before the first delivery attempt, not just in
                 # the turn's finally (#117300): if the final send stalls (platform accepted it
                 # but the HTTP ack never returns), control never reaches the finally, and
@@ -5513,13 +5362,13 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
                 if text_content or extracted.copy_blocks or extracted.images or extracted.media_files or extracted.local_files \
                         or _tts_paths or _tts_caption_delivered:
                     call_typing_with_metadata(self.pause_typing_for_chat, event.source.chat_id, metadata=_typing_metadata)
-                if text_content and not _tts_caption_delivered:
+                if text_content and not _tts_caption_delivered and not voice_only:
                     await self._send_final_text(
                         event, session_key, text_content, _final_thread_metadata,
                         is_ephemeral_response, _ephemeral_ttl, _record_delivery,
                         attachments_pending=bool(
                             extracted.copy_blocks or extracted.images or extracted.media_files or extracted.local_files))
-                if extracted.copy_blocks:
+                if extracted.copy_blocks and not voice_only:
                     await self._send_copy_blocks(
                         event, session_key, extracted.copy_blocks, _final_thread_metadata,
                         lambda result: _record_delivery(result, required=True),
@@ -5527,11 +5376,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
                         is_ephemeral_response=is_ephemeral_response, ephemeral_ttl=_ephemeral_ttl)
                 await self._deliver_attachments(
                     event, extracted, _final_thread_metadata,
-                    anything_sent=delivery_attempted or _tts_caption_delivered,
+                    anything_sent=delivery_attempted or _tts_caption_delivered or voice_only,
                     record_delivery=_record_delivery, session_key=session_key,
                     is_ephemeral_response=is_ephemeral_response)
             await self._release_turn_marker(event)
-            processing_ok = (delivery_succeeded and not required_delivery_failed) if delivery_attempted else not bool(response)
+            processing_ok = (delivery_succeeded and not required_delivery_failed) if delivery_attempted else (not response or voice_only)
             # A deferred command's own reply was its outcome, unless that reply failed to deliver.
             self._resolve_deferred_command(event, outcome_visible=delivery_succeeded or not delivery_attempted)
             # Clean up the per-turn streaming-TTS flag.
@@ -5545,15 +5394,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             # Clear the Event BEFORE the stop-typing await so concurrent inbound sees a live guard.
             await self._flush_text_debounce_now(session_key)
             # Deferred control mutations own the committed boundary before prompt text.
-            delay = 0.0
-            pending_event = self._pop_deferred_command(session_key)
-            if (pending_event is None and session_key in self._pending_messages
-                    and not (getattr(getattr(self, "gateway_runner", None), "_draining", False)
-                             and getattr(self._pending_messages[session_key], "_drain_deferred", False))):
-                pending_event = self._pending_messages[session_key]
-                delay = self._requeue_backoff_delay(session_key, pending_event, event)
-                if not delay:
-                    self._pending_messages.pop(session_key)
+            pending_event, delay = self._next_queued_event(session_key, event)
             if pending_event is not None:
                 logger.debug("[%s] Processing queued follow-up message", self.name)
                 self._clear_session_guard(session_key)
@@ -5577,7 +5418,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             if isinstance(e, (SystemExit, KeyboardInterrupt)) and not isinstance(e, _outage):  # rest contained
                 raise
         finally:
-            restore_turn(turn_token)
+            try:
+                cleanup.close()
+            finally:
+                restore_turn(turn_token)
             await self._release_turn_marker(event)
             event._turn_marker_handoff = False  # a later run of this object clears its own marker
             # Stop typing BEFORE the post-delivery callback: a stuck callback must not keep it
@@ -5603,6 +5447,20 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             if self.gateway_runner is not None and self.platform == Platform.TELEGRAM:
                 from gateway.telegram_retire import advance
                 await advance(self.gateway_runner, event.source)
+
+    def _next_queued_event(self, session_key: str, event: MessageEvent) -> tuple[Optional[MessageEvent], float]:
+        """The follow-up this turn hands off to (a deferred command first, then the pending slot) and its
+        requeue back-off; a shutdown-deferred pending event stays parked."""
+        delay = 0.0
+        pending_event = self._pop_deferred_command(session_key)
+        if (pending_event is None and session_key in self._pending_messages
+                and not (getattr(getattr(self, "gateway_runner", None), "_draining", False)
+                         and getattr(self._pending_messages[session_key], "_drain_deferred", False))):
+            pending_event = self._pending_messages[session_key]
+            delay = self._requeue_backoff_delay(session_key, pending_event, event)
+            if not delay:
+                self._pending_messages.pop(session_key)
+        return pending_event, delay
 
     _REQUEUE_BACKOFF_INITIAL_SECONDS = 0.25
     # Kept at 1s: nothing wakes the back-off sleep, so a genuine message merged into the slot
@@ -5665,10 +5523,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         if delay > 0:
             await asyncio.sleep(delay)
             await self._flush_text_debounce_now(session_key)  # as every other task exit does
-            pending_event = self._pending_messages.pop(session_key, None)
-            if pending_event is None:  # consumed elsewhere during the back-off
+            if (popped := self._pending_messages.pop(session_key, None)) is None:  # consumed elsewhere during the back-off
                 self._cleanup_finished_session_task(session_key, guard)
                 return
+            pending_event = popped
         await self._process_message_background(pending_event, session_key)
 
     def _clear_session_guard(self, session_key: str) -> None:

@@ -1,5 +1,6 @@
 """#5 regression: _session_has_compression_in_flight must offload both blocking sources to thread pool."""
 import threading
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -16,18 +17,17 @@ def _make_runner(holder_value=None, record_thread=False, thread_sink=None):
     store._ensure_loaded_locked = lambda: None
     runner.session_store = store
 
-    raw_db = MagicMock()
+    coordination = MagicMock()
     if record_thread and thread_sink is not None:
-        def _holder(sid):
+        def _holder(*, session_id):
             thread_sink["thread"] = threading.get_ident()
             return holder_value
-        raw_db.get_compression_lock_holder = _holder
+        coordination.get_compression_lock_holder = _holder
     else:
-        raw_db.get_compression_lock_holder = MagicMock(return_value=holder_value)
+        coordination.get_compression_lock_holder = MagicMock(return_value=holder_value)
 
-    session_db = MagicMock()
-    session_db._db = raw_db
-    runner._session_db = session_db
+    # The runner's storage handle is borrowed from its session store.
+    store.persistence = SimpleNamespace(coordination=coordination)
     return runner
 
 
@@ -101,7 +101,7 @@ async def test_persistent_lock_read_error_holds_only_for_the_lease_window(monkey
 
     clock = _clock(monkeypatch)
     runner = _make_runner(holder_value=None)
-    runner._session_db._db.get_compression_lock_holder = MagicMock(
+    runner.session_store.persistence.coordination.get_compression_lock_holder = MagicMock(
         side_effect=sqlite3.OperationalError("disk I/O error"))
 
     with caplog.at_level(logging.WARNING, logger="gateway.run"):
@@ -112,9 +112,9 @@ async def test_persistent_lock_read_error_holds_only_for_the_lease_window(monkey
     assert len(_probe_warnings(caplog)) == 2
 
     # A successful read ends the episode, so a later error is fail-closed again.
-    runner._session_db._db.get_compression_lock_holder = MagicMock(return_value=None)
+    runner.session_store.persistence.coordination.get_compression_lock_holder = MagicMock(return_value=None)
     assert await runner._session_has_compression_in_flight("k") is False
-    runner._session_db._db.get_compression_lock_holder = MagicMock(
+    runner.session_store.persistence.coordination.get_compression_lock_holder = MagicMock(
         side_effect=sqlite3.OperationalError("database is locked"))
     assert await runner._session_has_compression_in_flight("k") is True
 
@@ -128,7 +128,7 @@ async def test_an_old_single_error_does_not_shorten_a_later_episode(monkeypatch,
 
     clock = _clock(monkeypatch)
     runner = _make_runner(holder_value=None)
-    runner._session_db._db.get_compression_lock_holder = MagicMock(
+    runner.session_store.persistence.coordination.get_compression_lock_holder = MagicMock(
         side_effect=sqlite3.OperationalError("database is locked"))
     with caplog.at_level(logging.WARNING, logger="gateway.run"):
         assert await runner._session_has_compression_in_flight("k") is True

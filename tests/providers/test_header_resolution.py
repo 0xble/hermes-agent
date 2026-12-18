@@ -50,7 +50,7 @@ if sys.argv[1] == 'gateway':
     import gateway.config
     import agent.auxiliary_client
 elif sys.argv[1] == 'request-metadata':
-    for name in ('agent.gemini_native_adapter',
+    for name in ('plugins.model_providers.google.native_adapter',
                  'hermes_cli.model_catalog', 'hermes_cli.models',
                  'hermes_cli.doctor_connectivity', 'hermes_cli.models_pricing',
                  'hermes_cli.models_local', 'hermes_cli.models_reasoning_caps',
@@ -283,7 +283,7 @@ def _check_perplexity(monkeypatch, module, expected):
 
 
 _REQUEST_CONSUMERS = {
-    "native-gemini": ("agent.gemini_native_adapter", "hermes-agent", _check_native_gemini),
+    "native-gemini": ("plugins.model_providers.google.native_adapter", "hermes-agent", _check_native_gemini),
     "manifest": ("hermes_cli.model_catalog", "hermes-cli", _check_manifest),
     "cli-catalogs": ("hermes_cli.models", "hermes-cli", _check_cli_catalogs),
     "telegram-onboarding": ("hermes_cli.web_server_messaging", "HermesDashboard", _check_telegram_onboarding),

@@ -5,10 +5,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-import model_tools
-from tools import mcp_tool
-from tools.mcp_tool_registration import _register_server_tools
-from tools.mcp_tool_scope import _server_key
+import tools.mcp.connection as mcp_tool
+import tools.schemas as schemas_module
+from tools.mcp.handlers import _register_server_tools
+from tools.mcp.models import _server_key
 from tools.registry import ToolRegistry, session_tool_scope
 
 
@@ -16,11 +16,11 @@ from tools.registry import ToolRegistry, session_tool_scope
 async def test_reconnect_refreshes_registered_manifest_and_fresh_definitions(monkeypatch):
     registry = ToolRegistry()
     monkeypatch.setattr("tools.registry.registry", registry)
-    monkeypatch.setattr(model_tools, "registry", registry)
-    monkeypatch.setattr(model_tools, "_tool_defs_cache", {})
+    monkeypatch.setattr(schemas_module, "registry", registry)
+    monkeypatch.setattr(schemas_module, "_tool_defs_cache", {})
 
     server = mcp_tool.MCPServerTask("manifest_srv")
-    monkeypatch.setitem(mcp_tool._servers, _server_key(server.name), server)
+    monkeypatch.setitem(mcp_tool._store.servers, _server_key(server.name), server)
     server._tools = [
         SimpleNamespace(name="keep", description="Wait 15 seconds.", inputSchema={"type": "object"}),
         SimpleNamespace(name="removed", description="Old tool", inputSchema={"type": "object"}),
@@ -31,7 +31,7 @@ async def test_reconnect_refreshes_registered_manifest_and_fresh_definitions(mon
     def definitions():
         return {
             tool["function"]["name"]: tool["function"]
-            for tool in model_tools.get_tool_definitions(
+            for tool in schemas_module.get_tool_definitions(
                 enabled_toolsets=[server.name], quiet_mode=True, skip_tool_search_assembly=True,
             )
         }
@@ -71,7 +71,7 @@ async def test_editor_reconnect_preserves_frozen_manifest(monkeypatch):
     monkeypatch.setattr("tools.registry.registry", registry)
     server = mcp_tool.MCPServerTask("editor_manifest")
     with session_tool_scope("editor-session:reconnect"):
-        monkeypatch.setitem(mcp_tool._servers, _server_key(server.name), server)
+        monkeypatch.setitem(mcp_tool._store.servers, _server_key(server.name), server)
         server._tools = [
             SimpleNamespace(name="keep", description="Selected schema", inputSchema={"type": "object"}),
             SimpleNamespace(name="removed", description="Selected tool", inputSchema={"type": "object"}),
@@ -102,7 +102,7 @@ async def test_failed_manifest_registration_preserves_existing_tools(monkeypatch
     registry = ToolRegistry()
     monkeypatch.setattr("tools.registry.registry", registry)
     server = mcp_tool.MCPServerTask("atomic_manifest")
-    monkeypatch.setitem(mcp_tool._servers, _server_key(server.name), server)
+    monkeypatch.setitem(mcp_tool._store.servers, _server_key(server.name), server)
     server._tools = [
         SimpleNamespace(name="removed", description="Still callable", inputSchema={"type": "object"}),
     ]
@@ -118,7 +118,7 @@ async def test_failed_manifest_registration_preserves_existing_tools(monkeypatch
     def reject_registration(*args):
         raise RuntimeError("registration rejected")
 
-    monkeypatch.setattr("tools.mcp_tool_registration._register_server_tools", reject_registration)
+    monkeypatch.setattr("tools.mcp.handlers._register_server_tools", reject_registration)
     with pytest.raises(RuntimeError, match="registration rejected"):
         await server._refresh_tools()
 

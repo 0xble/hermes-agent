@@ -74,8 +74,8 @@ async def test_delivery_handoff_preserves_marker_and_assistant_identity(monkeypa
     assert marker_at_ledger['reply to two'] is not None, 'the busy follow-up released its marker before the ledger write'
     await async_wait_until(lambda: runner.session_store._entries[key].active_turn_token is None, timeout=5)
     await asyncio.gather(*tuple(getattr(runner.session_store, '_outbound_stamp_tasks', ())))
-    rows = authority.db.get_messages(runner.session_store._entries[key].session_id)
-    assert [(row['content'], row.get('platform_message_id')) for row in rows if row['role'] == 'assistant'] == [
+    rows = authority.persistence.messages.read_transcript(runner.session_store._entries[key].session_id)
+    assert [(row.content, row.platform_message_id) for row in rows if row.role == 'assistant'] == [
         ('reply to one', expected_ids[0]), ('reply to two', expected_ids[1]),
     ]
 

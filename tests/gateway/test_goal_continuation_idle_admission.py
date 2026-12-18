@@ -14,22 +14,27 @@ import uuid
 
 import pytest
 
-from hermes_cli import goals
-from hermes_state_runtime import RuntimeStoreError
+from gateway.session_persistence import authority_persistence
+from hermes_cli.goals import manager as goals
+from persistence.core.errors import AuthorityRefusal
+from tests.fixtures.storage_holder import raw_holder
+from tests.gateway.test_goal_wait_durable_admission import (
+    admit_session_input, list_session_admissions, publish_compression_child,
+)
 
 pytest_plugins = ("tests.gateway.test_goal_wait_durable_admission",)
 
 
 def _judge_continue():
-    return patch("hermes_cli.goals.judge_goal",
+    return patch("hermes_cli.goals.manager.judge_goal",
                  return_value=("continue", "still needs work", False, None, False))
 
 
 async def _run_hook(runner, source, key):
     entry = runner.session_store.lookup_by_session_key(key)
     with _judge_continue(), \
-            patch("hermes_cli.goals._evidence_only_read_only_status", return_value=False), \
-            patch("hermes_cli.goals._goal_progress_fingerprint", side_effect=lambda _e: uuid.uuid4().hex):
+            patch("hermes_cli.goals.manager._evidence_only_read_only_status", return_value=False), \
+            patch("hermes_cli.goals.manager._goal_progress_fingerprint", side_effect=lambda _e: uuid.uuid4().hex):
         await runner._post_turn_goal_continuation(
             session_entry=entry, source=source, final_response="partial progress")
 
@@ -39,7 +44,7 @@ def _refuse(monkeypatch, authority, how):
         monkeypatch.setattr("gateway.session_automation.committed_route_envelope", lambda *a, **k: None)
     else:
         async def refuse(*_args, **_kwargs):
-            raise RuntimeStoreError(how)
+            raise AuthorityRefusal(how)
         monkeypatch.setattr(authority, "admit_automation", refuse)
 
 
@@ -135,7 +140,7 @@ async def test_lost_receipt_with_failed_lookup_runs_the_wake_once(parked, monkey
 
     with monkeypatch.context() as lost:
         lost.setattr(authority, "admit_automation", commit_then_lose_receipt)
-        lost.setattr("hermes_state_runtime.find_session_admission", lookup_unavailable)
+        lost.setattr(type(authority_persistence(authority).admissions), "find", lookup_unavailable)
         await _run_hook(runner, source, key)
     assert len(rows()) == 1
     assert goals.load_goal(sid).waiting_since == 0, "a committed wake was also handed to the watcher"
@@ -266,7 +271,7 @@ async def test_unexecuted_wake_reclaims_same_row_after_refusal(parked, monkeypat
     runner._handle_message_with_agent.reset_mock(side_effect=True)
     runner._handle_message_with_agent.side_effect = prepare
     monkeypatch.setattr(runner, '_defer_post_turn_hooks', lambda **kw: asyncio.sleep(0))
-    clock.now = retry.retry_state(authority.db, row['admission_id'])['due_at']
+    clock.now = retry.retry_state(authority_persistence(authority), row['admission_id'])['due_at']
     await authority._drain(ref)
     if control in ('unwait', 'dispatched'):
         assert current.state is not None and executed == [current.state.waiting_since]
@@ -385,7 +390,7 @@ async def test_chain_refusal_never_replays_opener(parked, terminal_goal, monkeyp
         identity = merged['queued_terminal_goal_identity']
         assert not held_runtime_refusal(head, merged)
         assert not captured.get('terminal_result', raw).get('pre_execution_runtime_refusal')
-        finish_result(authority.db, epoch=authority.epoch, row=row, response=None, outcome='completed',
+        finish_result(authority_persistence(authority), epoch=authority.epoch, row=row, response=None, outcome='completed',
                       result={'result': captured['terminal_result'], 'usage': {}})
         assert rows()[0]['status'] == 'terminal'
         head._post_turn_goal_identity = identity
@@ -612,11 +617,10 @@ async def test_retained_spool_is_not_handed_off_twice(parked, monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("attach", [False, True])
 async def test_local_chat_goal_wait_is_admitted_by_the_watcher(tmp_path, monkeypatch, attach):
-    from hermes_state_runtime import list_session_admissions
     from tests.gateway.test_session_end_delegations import _local
 
     runner, authority, ref, _ = await _local(tmp_path, monkeypatch)
-    monkeypatch.setattr(goals, "_get_session_db", lambda: authority.db)
+    monkeypatch.setattr(goals, "_get_session_db", lambda: authority_persistence(authority))
     manager = goals.GoalManager(ref.session_id)
     manager.set("finish the local goal")
     manager.stop_waiting()
@@ -637,7 +641,7 @@ async def test_local_chat_goal_wait_is_admitted_by_the_watcher(tmp_path, monkeyp
 
     await runner._goal_wakeup_fire_one(ref.session_id)
     await runner._goal_wakeup_fire_one(ref.session_id)
-    rows = [r for r in list_session_admissions(authority.db, session_id=ref.session_id, pending_only=False)
+    rows = [r for r in list_session_admissions(authority, session_id=ref.session_id, pending_only=False)
             if r["principal_id"].startswith("automation:")]
     assert len(rows) == 1, "the local chat's handed-off continuation never ran"
     assert goals.load_goal(ref.session_id).waiting_since == 0
@@ -650,7 +654,7 @@ async def test_local_watcher_retry_interrupted_before_start(tmp_path, monkeypatc
     from tests.gateway.test_session_end_delegations import _local
 
     runner, authority, ref, _ = await _local(tmp_path, monkeypatch)
-    monkeypatch.setattr(goals, '_get_session_db', lambda: authority.db)
+    monkeypatch.setattr(goals, '_get_session_db', lambda: authority_persistence(authority))
     sid = ref.session_id
     manager = goals.GoalManager(sid)
     manager.set('finish the local goal')
@@ -676,7 +680,7 @@ async def test_local_watcher_retry_interrupted_before_start(tmp_path, monkeypatc
 
 def _hand_off(manager, authority):
     from hermes_cli.goals_evaluation import hand_off_continuation_to_watcher
-    return hand_off_continuation_to_watcher(manager, lambda: True, db=authority.db)
+    return hand_off_continuation_to_watcher(manager, lambda: True, db=authority_persistence(authority))
 
 
 @pytest.mark.asyncio
@@ -687,12 +691,12 @@ async def test_lost_receipt_on_a_reset_local_chat_runs_the_wake_once(tmp_path, m
     from tests.gateway.test_session_end_delegations import _local
 
     runner, authority, ref, actor = await _local(tmp_path, monkeypatch)
-    monkeypatch.setattr(goals, "_get_session_db", lambda: authority.db)
-    row = authority.db.get_session(ref.session_id)
+    monkeypatch.setattr(goals, "_get_session_db", lambda: authority_persistence(authority))
+    row = authority_persistence(authority).sessions.get(ref.session_id)
     actor = dataclasses.replace(actor, capabilities=actor.capabilities | {"session:control"})
     reset = await mutate_session(authority, actor, ref, dict(
-        session_id=ref.session_id, request_id="reset", expected_revision=row["runtime_revision"],
-        expected_generation=row["runtime_generation"], operation="reset", payload={}))
+        session_id=ref.session_id, request_id="reset", expected_revision=row.runtime_revision,
+        expected_generation=row.runtime_generation, operation="reset", payload={}))
     current = reset["target_session_id"]
     assert current != ref.session_id
     live = authority.sessions[ref.session_id]
@@ -706,7 +710,7 @@ async def test_lost_receipt_on_a_reset_local_chat_runs_the_wake_once(tmp_path, m
         raise ConnectionError("acknowledgement lost after commit")
 
     def automation_rows():
-        with authority.db._read_ctx() as conn:
+        with raw_holder(authority_persistence(authority))._read_ctx() as conn:
             return conn.execute("SELECT target_session_id FROM session_admissions "
                                 "WHERE principal_id LIKE 'automation:%'").fetchall()
 
@@ -765,7 +769,7 @@ async def test_authored_edit_during_refused_admission_keeps_the_continuation(par
 
     async def edit_then_refuse(*_args, **_kwargs):
         await asyncio.to_thread(lambda: goals.GoalManager(sid).add_subgoal("also cover the edge case"))
-        raise RuntimeStoreError("queue_full")
+        raise AuthorityRefusal("queue_full")
 
     with monkeypatch.context() as refusal:
         refusal.setattr(authority, "admit_automation", edit_then_refuse)
@@ -813,7 +817,6 @@ async def test_merged_slot_with_a_replaced_goal_wake_transfers_the_current_wake(
 @pytest.mark.asyncio
 async def test_human_turn_admitted_after_the_busy_probe_preempts_the_wake(parked, monkeypatch):
     from gateway import run_goal_wait
-    from hermes_state_runtime import admit_session_input
 
     runner, _adapter, authority, _source, sid, _key, _manager, rows, _calls = parked
     snapshot = run_goal_wait._route_snapshot
@@ -821,7 +824,7 @@ async def test_human_turn_admitted_after_the_busy_probe_preempts_the_wake(parked
     def human_arrives(*args, **kwargs):
         # A person's message commits after the watcher's last busy check, before the wake writes.
         if not any(r["principal_id"].startswith("messaging:") for r in rows()):
-            admit_session_input(authority.db, epoch=authority.epoch, principal_id="messaging:42",
+            admit_session_input(authority, epoch=authority.epoch, principal_id="messaging:42",
                                 session_id=sid, request_id="human-race", payload={"text": "hi"})
         return snapshot(*args, **kwargs)
 
@@ -841,13 +844,11 @@ async def test_compression_during_refused_admission_hands_the_wake_to_the_child(
 
     async def compress_then_refuse(*_args, **_kwargs):
         def rotate():
-            authority.db.publish_compression_child(
-                parent_session_id=sid, child_session_id=child, source="discord",
-                messages=[{"role": "user", "content": "summary"}], require_compression_lease=False)
+            publish_compression_child(authority, sid, child)
             goals.migrate_goal_to_session(sid, child)
             runner.session_store.advance_compression_session(key, sid, child)
         await asyncio.to_thread(rotate)
-        raise RuntimeStoreError("queue_full")
+        raise AuthorityRefusal("queue_full")
 
     with monkeypatch.context() as refusal:
         refusal.setattr(authority, "admit_automation", compress_then_refuse)
@@ -898,9 +899,7 @@ async def test_handoff_racing_an_in_progress_migration_lands_on_the_child(parked
     _runner, _adapter, authority, _source, sid, _key, manager, _rows, _calls = parked
     manager.stop_waiting()
     child = sid + "-child"
-    authority.db.publish_compression_child(
-        parent_session_id=sid, child_session_id=child, source="discord",
-        messages=[{"role": "user", "content": "summary"}], require_compression_lease=False)
+    publish_compression_child(authority, sid, child)
     real_save, handoffs = goals.save_goal, []
 
     def save_then_hand_off(session_id, state, **kwargs):
@@ -933,9 +932,7 @@ async def test_merged_slot_across_a_compression_boundary_gets_one_durable_turn(p
         goal_continuation=True, goal_session_id=sid, goal_state=manager.state,
     )
     child = sid + "-child"
-    authority.db.publish_compression_child(
-        parent_session_id=sid, child_session_id=child, source="discord",
-        messages=[{"role": "user", "content": "summary"}], require_compression_lease=False)
+    publish_compression_child(authority, sid, child)
     assert goals.migrate_goal_to_session(sid, child)
     runner.session_store.advance_compression_session(key, sid, child)
     moved = goals.GoalManager(child)
@@ -1071,8 +1068,8 @@ async def test_separate_retry_spool_preserves_budget_after_older_handoff(parked,
             return ("continue", "still needs work", False, None, False)
 
         try:
-            with patch("hermes_cli.goals.judge_goal", side_effect=reconnect), \
-                    patch("hermes_cli.goals._evidence_only_read_only_status", return_value=False):
+            with patch("hermes_cli.goals.manager.judge_goal", side_effect=reconnect), \
+                    patch("hermes_cli.goals.manager._evidence_only_read_only_status", return_value=False):
                 await runner._post_turn_goal_continuation(
                     session_entry=runner.session_store.lookup_by_session_key(key), source=source,
                     final_response="partial progress")

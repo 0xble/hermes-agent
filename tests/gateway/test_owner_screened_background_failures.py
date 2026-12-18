@@ -77,7 +77,7 @@ async def _owner_turn(h, event, finals):
         persist_user_display_kind=kind, event_message_id=None, inbound_message_id=None)
     shaped = await h.runner._hmwa_shape_agent_response(
         result, event.source, history=[],
-        session_entry=SimpleNamespace(session_id=result.get("session_id"), incognito=False), session_key=None,
+        session_entry=SimpleNamespace(session_id=result.get("session_id")), session_key=None,
         _quick_key=SESSION_KEY, run_generation=1, _run_start_session_id=result.get("session_id"),
         _platform_name="telegram", _msg_start_time=0.0, reply_expected=event.reply_expected,
         persist_user_display_kind=kind)
@@ -167,7 +167,7 @@ def test_failed_completion_is_admitted_with_no_forced_reply_metadata(harness):
 
 def _formatted_failed_wakes(h):
     """Failed wakes built by the real formatters, framed by PROCESS_NOTIFICATION_END."""
-    from tools.process_registry_notifications import format_process_notification
+    from agent.completion_notices.rendering import format_process_notification
     failed = _process("proc_synthetic_failed", 1)
     coalesced = h.runner._format_coalesced_process_completions(
         [("t1", _process("proc_synthetic_ok", 0), None), ("t2", failed, None)])

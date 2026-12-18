@@ -451,8 +451,8 @@ def test_main_agent_failure_card_points_at_top_level_fallback_providers():
 
 
 def test_model_map_option_reaches_the_child_only_from_a_model_map_route():
-    from tools.delegate_tool import _route_overrides
-    from tools.delegate_tool_routes import TaskRoute
+    from agent.subagents.spawn import _route_overrides
+    from agent.subagents.routes import TaskRoute
 
     creds = {"provider": "custom:openai-proxy", "base_url": "http://127.0.0.1:8317/v1", "api_key": None,
              "api_mode": None, "model": "gpt-6.1-sol"}
@@ -622,7 +622,7 @@ _SPARE_B = {"provider": "custom:muse-proxy", "model": "muse-wonder-full-1.0", "b
 
 def _child_runtime(monkeypatch, cooled, chain=(_SPARE_A, _SPARE_B)):
     from agent import shared_primary_probe_runtime
-    from tools.delegate_tool_config import _resolve_child_runtime
+    from agent.subagents.config import _resolve_child_runtime
 
     monkeypatch.setattr(shared_primary_probe_runtime, "fallback_route_is_active",
                         lambda provider, base_url, model: model in cooled)

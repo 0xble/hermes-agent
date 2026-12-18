@@ -13,11 +13,11 @@ from tools.terminal_tool import terminal_tool
 def small_cap(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
     from hermes_constants import hermes_home_key
-    import tools.tool_output_limits as lim
+    import tools.results as lim
     monkeypatch.setattr(lim, "_cached_limits", {hermes_home_key(): {
         "max_bytes": 2000, "max_lines": 2000, "max_line_length": 2000,
     }})
-    from tools.environments import base_output
+    from terminal_backends import environment_output as base_output
     # Join a prune left by an earlier test so this one's first call starts its own.
     if (prune := getattr(base_output, "_spill_prune_thread", None)) is not None:
         prune.join(timeout=5)
@@ -65,7 +65,7 @@ class TestTruncationSpill:
         os.utime(stale, (1, 1))
         json.loads(terminal_tool(
             "python3 -c \"[print('z'*90) for i in range(200)]\"", task_id="t-spill-4"))
-        from tools.environments import base_output
+        from terminal_backends import environment_output as base_output
         prune = getattr(base_output, "_spill_prune_thread", None)
         if prune is not None:  # pruning runs off the terminal call's thread
             prune.join(timeout=5)

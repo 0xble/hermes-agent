@@ -215,8 +215,9 @@ def test_cell_failure_retires_once_and_does_not_log_exception_secrets(monkeypatc
     result = local._run_cell(
         kernel, kernel.key, secret, task_id="failed-task", child_python=sys.executable, child_cwd="",
         sandbox_tools=frozenset(), timeout=2, max_tool_calls=1, is_interrupted=None,
-        exec_start=time.monotonic(), state_reset=False, state_reset_note=None,
+        exec_start=time.monotonic(), state_reset=False,
     )
+    local._await_cell.assert_called_once()
     assert json.loads(result)["status"] == "error"
     assert kernel.key not in local._KERNELS
     kernel.teardown()

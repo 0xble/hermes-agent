@@ -10,19 +10,20 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
-from tools import async_delegation as ad
+import agent.subagents.background as ad
 from tools import async_delegation_completion as execution_checkpoints
-from tools import delegate_tool
-from tools import delegate_tool_dispatch as dispatch
+import agent.subagents.config as delegate_config
+import agent.subagents.batch as dispatch
 from tools import delegation_resume as dr
-from tools.delegate_tool_registry import _handle_control_action
-from tools.process_registry import process_registry
-from tools.process_registry_notifications import format_process_notification
+from agent.subagents.registry import _handle_control_action
+from terminal_backends.process_registry import process_registry
+from agent.completion_notices.rendering import format_process_notification
 from tests.tools.test_delegation_resume_children import _Parent, _batch_row
 
 
 @pytest.fixture(autouse=True)
 def ledger(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
     ad._reset_for_tests()
     yield
@@ -126,8 +127,8 @@ def _legacy_batch(monkeypatch, *, shape="tasks"):
     monkeypatch.setattr(dispatch, "_cleanup_unit", Mock())
     monkeypatch.setattr(dispatch, "_run_sync_with_note", Mock(return_value='{"status":"completed"}'))
     monkeypatch.setattr(dispatch, "_execute_and_aggregate", Mock(return_value={"results": []}))
-    monkeypatch.setattr(delegate_tool, "_get_max_async_children", lambda: 0)
-    monkeypatch.setattr(delegate_tool, "_get_max_queued_delegations", lambda: 1)
+    monkeypatch.setattr(delegate_config, "_get_max_async_children", lambda: 0)
+    monkeypatch.setattr(delegate_config, "_get_max_queued_delegations", lambda: 1)
     return did, batch, payload["tasks"][0]
 
 
@@ -378,7 +379,7 @@ def _cut_live_batch(did, *, tui=False):
 
 
 def _dispatch_recovery_tasks(tasks, did, monkeypatch, *, tui=False):
-    import tools.delegate_tool_dispatch as dispatch
+    import agent.subagents.batch as dispatch
     # Credential/LLM and transcript I/O boundaries only; admission and stop are real.
     tasks = [dict(task, group="recovery") for task in tasks]
     batch = dispatch._Batch(
@@ -812,3 +813,18 @@ def test_explicit_execution_seal_requires_every_positive_checkpoint(gap, by_nati
     # positive checkpoints close admission, the existing claim gate must agree.
     assert dr.claim_resume(did)[1] == dr.INELIGIBLE_SEALED
     assert "error" in json.loads(_handle_control_action("resume", did, None, _Parent()))
+
+
+def test_recovery_does_not_advertise_deleted_or_reassigned_children():
+    from contextlib import closing
+    from tools.async_delegation_recovery import _continuable
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE resumable_subagents(subagent_id TEXT, state TEXT, owner_pid INTEGER, "
+                     "owner_started_at REAL, created_at REAL, expires_at REAL, record_json TEXT)")
+        conn.executemany("INSERT INTO resumable_subagents VALUES (?, 'running', ?, 10, 1, NULL, '{}')",
+                         [("still-ours", 1), ("reassigned", 2)])
+        plan = {sid: ({"owner_pid": 1, "owner_started_at": 10},
+                      ({"unit_id": "job"}, {"state": "resumable", "expires_at": None}))
+                for sid in ("still-ours", "reassigned", "gone")}
+        assert _continuable(conn, "job", plan) == ["still-ours"]

@@ -10,7 +10,16 @@ from unittest.mock import Mock
 
 import pytest
 
-from tools.process_registry import ProcessRegistry
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+
+
+def test_hosted_cut_does_not_write_local_receipt(tmp_path, monkeypatch):
+    from terminal_backends import process_registry_results as receipts
+
+    monkeypatch.setattr(receipts, "get_hermes_home", lambda: tmp_path)
+    session = ProcessSession(id="proc_hosted_cut", command="echo example", sandbox_key="hosted")
+    assert not receipts.save_cut_pending_result(session, "gateway_shutdown")
+    assert not (tmp_path / "logs" / "process-results").exists()
 
 
 @pytest.mark.platforms("posix")
@@ -19,8 +28,8 @@ from tools.process_registry import ProcessRegistry
 def test_unrecorded_checkpoint_preserves_pid_and_scope_safety(tmp_path, monkeypatch, kind, fate, scope_ok):
     checkpoint = tmp_path / "processes.json"
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setattr("tools.process_registry._checkpoint_path", lambda _p=checkpoint: _p)
-    monkeypatch.setattr("tools.process_registry.restart_safe_gateway_child_argv",
+    monkeypatch.setattr("terminal_backends.process_registry._checkpoint_path", lambda _p=checkpoint: _p)
+    monkeypatch.setattr("terminal_backends.process_registry.restart_safe_gateway_child_argv",
                         lambda argv, **kwargs: SimpleNamespace(argv=argv, mode="direct"))
     producer = ProcessRegistry()
     command = f"{shlex.quote(sys.executable)} -c 'import time; time.sleep(60)'"
@@ -43,7 +52,7 @@ def test_unrecorded_checkpoint_preserves_pid_and_scope_safety(tmp_path, monkeypa
     successor = ProcessRegistry()
     monkeypatch.setattr(successor, "_detached_host_fate", lambda *args: fate)
     stop_scope = Mock(return_value=scope_ok)
-    monkeypatch.setattr("tools.process_registry._stop_systemd_unit", stop_scope)
+    monkeypatch.setattr("terminal_backends.process_registry_checkpoint._stop_systemd_unit", stop_scope)
     recovered = successor.recover_from_checkpoint()
     expected_stops = int(kind != "survivor" and fate == "gone")
     assert stop_scope.call_count == expected_stops
@@ -70,7 +79,7 @@ def test_unrecorded_checkpoint_preserves_pid_and_scope_safety(tmp_path, monkeypa
 @pytest.mark.platforms("posix")
 def test_ordinary_signalled_command_keeps_negative_wait_status(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setattr("tools.process_registry._checkpoint_path", lambda _p=tmp_path / "processes.json": _p)
+    monkeypatch.setattr("terminal_backends.process_registry._checkpoint_path", lambda _p=tmp_path / "processes.json": _p)
     registry = ProcessRegistry()
     command = f"exec {shlex.quote(sys.executable)} -c 'import os, signal; os.kill(os.getpid(), signal.SIGKILL)'"  # windows-footgun: ok — POSIX-only
     session = registry.spawn_local(command, cwd=str(tmp_path))

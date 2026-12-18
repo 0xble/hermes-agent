@@ -7,28 +7,48 @@ MRO unchanged.
 """
 import logging
 import uuid
-from contextlib import suppress
-from typing import Any, Dict, Generator, List, Optional
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
+from typing import Any, Dict, Generator, Iterator, List, Optional
 
 from agent.lazy_forward import forward as _forward
+from terminal_backends.terminal_scope import bind_terminal_task
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
 logger = logging.getLogger("run_agent")
+_FORK_ORIGIN: ContextVar[str] = ContextVar("hermes_detached_fork_origin", default="")
+
+
+def detached_fork_origin() -> str:
+    return _FORK_ORIGIN.get()
+
+
+@contextmanager
+def bind_detached_fork_origin(origin: str) -> Iterator[None]:
+    """Scope the fork label without replacing a worker's binding for the same fork."""
+    if origin == detached_fork_origin():
+        yield
+        return
+    token = _FORK_ORIGIN.set(origin)
+    try:
+        yield
+    finally:
+        _FORK_ORIGIN.reset(token)
 
 
 class TurnFacadeMixin:
     """run_conversation()/chat() (see module docstring)."""
 
-    from agent.incognito_agent import private_turn
+    _detached_fork_origin: str = ""
+    _turn_origin: str | None = None  # Review forks set this before starting their turn.
 
-    @private_turn
     def run_conversation(
         self, user_message: Any, system_message: str | None=None,
         conversation_history: list[dict[str, Any]] | None=None, task_id: str | None=None,
         stream_callback: Optional[callable]=None, persist_user_message: Optional[Any]=None,
         persist_user_timestamp: Optional[float]=None, persist_user_display_kind: Optional[str]=None,
         persist_user_display_metadata: Optional[dict[str, Any]]=None,
-        persist_user_platform_id: Optional[str]=None, moa_config: Optional[dict[str, Any]]=None,
+        persist_user_platform_id: Optional[str]=None,
         turn_author: Optional[dict[str, Any]] = None,
         turn_origin: str = "unknown",
         relay_metadata: Optional[dict[str, Any]] = None,
@@ -36,6 +56,10 @@ class TurnFacadeMixin:
         prelude: Optional[Generator]=None,
     ) -> dict[str, Any]:
         """Forwarder — see ``agent.conversation_loop.run_conversation``."""
+        # An agent built before a plugin began running its profile elsewhere (a cached gateway or
+        # dashboard session agent) runs no further turn on this host: same refusal as ``__init__``.
+        from hermes_cli.profiles_run_elsewhere import require_home_runs_here
+        require_home_runs_here()
         # A review shares this session_id for cache parity: fence review startup or interrupt
         # an admitted request and await its exit before opening live-turn instrumentation.
         # Foreground priority is retained if the review does not acknowledge within the bounded deadline
@@ -45,9 +69,11 @@ class TurnFacadeMixin:
         cancel_background_review_for_live_turn(self)
 
         from agent import relay_runtime
+        from agent.agent_init_session import agent_interface
         from agent.aux_accounting import reset_accounting_context, set_accounting_context
         from agent.auxiliary_client import scoped_runtime_main
         from agent.conversation_loop import run_conversation
+        from agent.message_metadata import data_use_requirement
         from agent.portal_tags import (
             reset_affinity_scope, reset_conversation_context, set_affinity_scope,
             set_conversation_context,
@@ -59,6 +85,7 @@ class TurnFacadeMixin:
         from agent.interrupt_scope import track_in_interrupt_scope
         from agent.turn_facade_lease import admit_durable_turn_lease, carry_unadmitted_user_message
         from hermes_cli.observability.relay_shared_metrics import finish_task_run, start_task_run
+        from tools.connectors.data_use import bind_session_data_use
 
         effective_task_id = task_id or str(uuid.uuid4())
         session_id = str(getattr(self, "session_id", None) or "")
@@ -131,6 +158,11 @@ class TurnFacadeMixin:
                 start_task_run(
                     **task_context,
                     parent_session_id=getattr(self, "_parent_session_id", None) or "",
+                    # A review fork shares the user's session and platform: name its work kind.
+                    entrypoint=(
+                        "background_review"
+                        if isinstance(self, TurnFacadeMixin) and self._turn_origin == "background_review" else ""
+                    ),
                 )
                 task_started = True
             # Ambient Nous Portal tagging: every LLM call in this turn (loop, compression,
@@ -142,12 +174,16 @@ class TurnFacadeMixin:
             # usage into session_model_usage (task dimension) — the fix for aux spend being invisible in
             # analytics (issue #23270).
             acct_token = set_accounting_context(
-                getattr(self, "_session_db", None), getattr(self, "session_id", None)
+                getattr(self, "_session_db", None), getattr(self, "session_id", None),
+                persistence=agent_interface(self),
             )
 
-            # Keep the ContextVar scope local (agent tokens may be observed from another thread).
-            # A host that owns this thread (Hermes Console) may cancel the turn cross-thread.
-            with bind_subagent_parent(self), scoped_runtime_main({}), track_in_interrupt_scope(self):
+            # The curator shares the scheduler's background-review tag, but it isn't a fork
+            # of the calling session. Only the detached-fork builder sets the plugin identity.
+            with (bind_detached_fork_origin(self._detached_fork_origin),
+                  bind_subagent_parent(self), scoped_runtime_main({}), track_in_interrupt_scope(self),
+                  bind_session_data_use(data_use_requirement(conversation_history)),
+                  bind_terminal_task(effective_task_id)):
                 try:
                     if lease is not None:
                         lease.start()
@@ -157,7 +193,7 @@ class TurnFacadeMixin:
                         persist_user_timestamp=persist_user_timestamp,
                         persist_user_display_kind=persist_user_display_kind,
                         persist_user_display_metadata=persist_user_display_metadata,
-                        persist_user_platform_id=persist_user_platform_id, moa_config=moa_config,
+                        persist_user_platform_id=persist_user_platform_id,
                         turn_author=turn_author,
                         turn_origin=turn_origin,
                         title_user_message=title_user_message,

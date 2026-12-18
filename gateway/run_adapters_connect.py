@@ -1,23 +1,13 @@
-"""Bounded platform connect that first waits for a predecessor's credential retirement."""
+"""Bounded platform connect with per-platform startup and reconnect timeouts."""
 
 import asyncio
 
 
-async def connect_after_retirement(adapter, is_reconnect: bool, predecessor) -> bool:
-    # Queuing before teardown remains essential for wedged closes. An adapter
-    # that still owns credential-using cleanup supplies its actual retirement
-    # task: a same-PID lock reacquire alone cannot exclude that old consumer.
-    retirement = getattr(predecessor, "_platform_lock_retirement_task", None)
-    if asyncio.isfuture(retirement):
-        await asyncio.gather(asyncio.shield(retirement), return_exceptions=True)
-    return await adapter.connect(is_reconnect=is_reconnect)
-
-
 async def connect_adapter_bounded(
-    runner, adapter, platform, *, is_reconnect: bool, initial: bool, predecessor=None
+    runner, adapter, platform, *, is_reconnect: bool, initial: bool
 ) -> bool:
     timeout = runner._platform_connect_timeout_secs(platform, initial=initial)
-    connect = connect_after_retirement(adapter, is_reconnect, predecessor)
+    connect = adapter.connect(is_reconnect=is_reconnect)
     if timeout <= 0:
         return await connect
     task = asyncio.ensure_future(connect)
@@ -27,7 +17,7 @@ async def connect_adapter_bounded(
 
 
 async def connect_adapter_with_timeout(
-    runner, adapter, platform, *, is_reconnect: bool = False, initial: bool = False, predecessor=None
+    runner, adapter, platform, *, is_reconnect: bool = False, initial: bool = False
 ) -> bool:
     """Connect with a bound so one platform can't block others. ``is_reconnect``: cold boot
     drops the stale server-side queue, a reconnect keeps it. ``initial``: capped budget.
@@ -42,7 +32,7 @@ async def connect_adapter_with_timeout(
     from hermes_cli.observability.shared_metrics_gateway import record_platform_connect
     try:
         ok = await runner._connect_adapter_bounded(
-            adapter, platform, is_reconnect=is_reconnect, initial=initial, predecessor=predecessor)
+            adapter, platform, is_reconnect=is_reconnect, initial=initial)
     except Exception as exc:
         record_platform_connect(adapter, platform, is_reconnect=is_reconnect, ok=False, exc=exc)
         raise

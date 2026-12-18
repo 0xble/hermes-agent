@@ -455,6 +455,18 @@ Historical: before the gate/nightly split, a standalone runner published a requi
 `local-ci/full` check that ran the complete profile on every PR, including all nine Node
 checks. That check is no longer required; `qualification` replaced it.
 
+## Supply chain scan on release syncs
+
+The `fork-ci-reliability` patch gives Git a bounded rename search of 10,000
+candidates when the scanner pairs removed and added paths. Git can otherwise
+skip similarity detection on a large sync and report unchanged lines from a
+renamed module as new. Keep the similarity threshold and the one-for-one
+line accounting. New lines and additional copies must still trigger the scan.
+Retire this adjustment when the released scanner handles edited moves above
+the runner's default limit. Reverting it restores Git's configured search limit.
+
+Contract tests: `tests/ci/test_repo_guard_checks.py`.
+
 ## Provenance and disposition
 
 Fork patch identities: `fork-ci-reliability`, `ci-gate-cancelled-blocks`, `fork-ci`.
@@ -1013,7 +1025,7 @@ The `fork-ci-reliability` identity covers the real-process tests in
 can finish after a later test changes process-global `HERMES_HOME`.
 `_track_started` already copies the producer's context, but an environment-only
 home has no context-local binding to copy. A delayed `_publish_finished` can then
-write `processes.json` into the incognito refusal test's home despite neither
+write `processes.json` into a later test's home despite neither
 acquiring an environment nor spawning a process there. Hosted run 41755656382,
 attempt 1, exposed this race.
 
@@ -1021,8 +1033,7 @@ A module-local autouse fixture binds the existing temporary home with
 `set_hermes_home_override` as well as `HERMES_HOME`, so real reader callbacks keep
 their producer's home. An event-held real reader completion deterministically
 crosses a subsequent home change and must checkpoint only in its original home.
-The incognito no-acquire, no-spawn and no-checkpoint assertions stay intact. No
-production behavior, timeout, retry or checkpoint persistence is relaxed.
+Production behavior, timeouts, retries and checkpoint persistence stay unchanged.
 Upstream guidance was checked at `29a61cb7ab509cda0c376bf3860edb87210b0755`;
 [merged PR #140317](https://github.com/NousResearch/hermes-agent/pull/140317)
 is related origin, not a fix for callback test isolation. Retire this adaptation
@@ -1246,7 +1257,7 @@ so that test now slows only the head-selection reads it covers.
 loop thread fails at once. An off-loop call holds its worker until the loop runs
 callbacks it scheduled through `call_soon_threadsafe`, so a loop blocked behind the
 call fails after its patience and a merely slow runner passes. Held-writer tests
-put it on `SessionDB._execute_write` (`slow_writes`) and wait for a measured write
+put it on `StoreHolder._execute_write` (`slow_writes`) and wait for a measured write
 instead of sleeping a fixed stall window. The thread-tracker test decides by
 ordering: the worker in the rename waits for the loop's membership check. No
 production behavior changes. Do not convert a probe back to a tick bound or widen
@@ -1263,7 +1274,7 @@ The `fork-ci-reliability` identity covers two test adaptations behind nightly
 failures that began after `99df548c80d` enabled the reply-anchor holder test on
 Windows (hosted jobs 153181543031, 154070327042, 153181543029, 154070327106).
 
-`tests/hermes_state/test_reply_anchor_index.py` expected the offline-build refusal
+`tests/persistence_sqlite/core/test_reply_anchor_index.py` expected the offline-build refusal
 to name `Popen.pid`. On Windows a venv `python.exe` is a launcher that starts the
 real interpreter as a child, and the refusal correctly names that child, the
 process that holds `state.db`. The holder now prints `os.getpid()` and the refusal
@@ -1286,4 +1297,4 @@ Retire the holder adaptation if the test stops running through a venv launcher.
 Revisit the venv setting if this file stops building real environments. Roll back
 the commits carrying `Fork-Patch: fork-ci-reliability` for this change together.
 
-Contract tests: `tests/hermes_state/test_reply_anchor_index.py`, `tests/hermes_cli/test_release_extras_preflight.py`
+Contract tests: `tests/persistence_sqlite/core/test_reply_anchor_index.py`, `tests/hermes_cli/test_release_extras_preflight.py`

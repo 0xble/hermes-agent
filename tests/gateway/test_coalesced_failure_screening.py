@@ -60,7 +60,7 @@ def test_coalesced_delegation_group_screening_note_follows_any_failed_member(
     isolated = queue.Queue()
     monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
     events = [_distinct_async_event(f"deleg_screen_{i}") for i in range(2)]
-    from tools import async_delegation
+    from agent.subagents import background as async_delegation
     if failed_index is not None:
         events[failed_index].update(status="error", summary=None, error="synthetic failure")
     for event in events:

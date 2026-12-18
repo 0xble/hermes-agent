@@ -33,6 +33,7 @@ async def test_relay_registration_precedes_relay_adapter_prefilter(monkeypatch, 
 
     async def fake_recover(self):
         assert order == ["register", ("prefilter", Platform.RELAY)]
+        order.append("recover")
 
     monkeypatch.setattr(
         run_startup.GatewayStartupMixin,
@@ -71,6 +72,7 @@ async def test_relay_registration_precedes_relay_adapter_prefilter(monkeypatch, 
     runner = GatewayRunner(config)
     runner.hooks.discover_and_load = lambda: None
     assert await runner.start() is True
+    assert order == ["register", ("prefilter", Platform.RELAY), "recover"]
 
 
 async def _async_noop(*args, **kwargs):
@@ -137,7 +139,7 @@ async def test_finish_wiring_waits_for_mcp_before_boot_resume(monkeypatch):
     runner._send_session_db_warning_notifications = no_candidates
     runner._retain_background_task = lambda task: task
 
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     monkeypatch.setattr(process_registry, "pending_watchers", [])
     runner._start_mcp_discovery()
     wiring = asyncio.create_task(runner._start_finish_wiring(1))
@@ -212,7 +214,7 @@ async def test_clean_marker_failure_fails_closed(monkeypatch, tmp_path, caplog):
     runner._consume_clean_shutdown_marker = _raise_marker_cleanup
     runner._suspend_stuck_loop_sessions = lambda: 0
 
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     monkeypatch.setattr(process_registry, "recover_from_checkpoint", lambda: 0)
     monkeypatch.setattr(runner, "_recover_secondary_process_checkpoints", lambda registry: 0)
 

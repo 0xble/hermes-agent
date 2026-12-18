@@ -27,17 +27,19 @@ from agent.attachment_context import CHANNEL_MESSAGE_BOUNDARY
 from agent.i18n import t
 from gateway.config import Platform
 from gateway.inbound_reply_context import reply_pointer
-from gateway.platforms.base import EphemeralReply, as_command_reply
+from gateway.platforms.base_delivery_ledger import reply_is_private
+from gateway.platforms.base import as_command_reply
 from gateway.platforms.event import (
     MessageEvent, MessageType, _is_human_event, clean_attachment_filename, turn_origin_for_event,
 )
 from gateway.platforms.typing_state import resume_typing_after_prompt
-from gateway.run_busy_approval import approval_input_words
 from gateway.run_common import _UNSET
-from gateway.run_inbound_media import rehome_inbound_media
+from gateway.run_inbound_media import record_vision_note, rehome_inbound_media
+from gateway.run_inbound_reaped import evict_reaped_agent_off_loop
 from gateway.run_inbound_hooks import GatewayInboundHooksMixin
 from gateway.run_loop_wake import GatewayLoopWakeMixin, _CommandDispatch, _CommandHandled
 from gateway.run_inbound_moa import GatewayInboundMoaMixin
+from gateway.run_inbound_native_media import GatewayInboundNativeMediaMixin, consume_native_media
 from gateway.run_inbound_transcription import (
     GatewayInboundTranscriptionMixin,
     _dedupe_audio_paths,
@@ -50,10 +52,8 @@ from gateway.run_inbound_unauthorized import (
     UnauthorizedOwnerNotifier, pairing_code_reply, pairing_profile_arg, pairing_rate_limited_reply,
     unauthorized_owner_hint,
 )
-from gateway.attended_model import is_genuine_user_message
 from gateway.session import SessionSource, build_session_context, label_shared_sender
 from gateway.turn_lease import TurnLeaseTimeoutError
-from gateway.zero_cut_handover_drain import handover_accepts_received, handover_runs_admission
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from hermes_cli.observability.shared_metrics_busy import (
     note_busy_admitting, note_busy_outcome, settle_busy_arrival, stamp_busy_arrival)
@@ -148,6 +148,7 @@ _MOUNT_PLAN_FAILED = object()
 class GatewayInboundMixin(
     GatewayInboundHooksMixin, GatewayInboundTranscriptionMixin, GatewayPluginInjectionMixin,
     GatewayLoopWakeMixin, GatewayInboundMoaMixin,
+    GatewayInboundNativeMediaMixin,
 ):
     """Inbound message pipeline (_handle_message, text/media preparation, durable-turn markers, plugin injection) for GatewayRunner."""
 
@@ -377,57 +378,58 @@ class GatewayInboundMixin(
             self._scale_to_zero_note_real_inbound()
             from gateway.wake import note_topic_present
             note_topic_present(self, source)
-            original_event = event
-            event = await self._hm_pre_gateway_dispatch_hook(event, source)
-            if event is None:
+            dispatched = await self._hm_pre_gateway_dispatch_hook(event, source)
+            if dispatched is None:
                 return None
-            if event is not original_event:
+            if dispatched is not event:
                 # The native adapter retains this exact object for compression retries.
                 # Keep the rewrite and callback proof on that owner, not a throwaway copy.
                 from gateway.session_ingress_context import carry_callback
-                original_event.text = event.text
-                carry_callback(event, original_event)
-                event = original_event
+                event.text = dispatched.text
+                carry_callback(dispatched, event)
         from gateway.response_filters import apply_agent_origin_reply_expectation
         event = apply_agent_origin_reply_expectation(event)
         source = event.source
 
-        if not self._is_user_authorized_for_source(source):
-            if source.user_id is None:
-                # No user identity (Telegram service messages, channel forwards, anonymous admin
-                # posts, sender_chat): can't be paired but may be authorized via a chat allowlist.
-                logger.debug("Ignoring message with no user_id from %s", source.platform.value)
+        # Authorization reads the transport profile's .env/config: prepare it off the loop (#153063).
+        from gateway.profile_scope_prefetch import prefetched_profile_scopes
+        async with prefetched_profile_scopes([self._authorization_home_for_source(source)]):
+            if not self._is_user_authorized_for_source(source):
+                if source.user_id is None:
+                    # No user identity (Telegram service messages, channel forwards, anonymous admin
+                    # posts, sender_chat): can't be paired but may be authorized via a chat allowlist.
+                    logger.debug("Ignoring message with no user_id from %s", source.platform.value)
+                    return None
+                # DMs get a pairing code or a one-time decline, groups are ignored. A bot cannot pair, and
+                # answering one mid-cooldown is outbound traffic.
+                pairable_dm = source.chat_type == "dm" and not getattr(source, "is_bot", False)
+                behavior = self._get_unauthorized_dm_behavior(source.platform, profile=source.profile) if pairable_dm else None
+                if behavior == "pair":
+                    logger.warning("Unauthorized user: %s on %s", source.user_id, source.platform.value)
+                    await self._hm_offer_pairing_code(source)
+                elif behavior == "decline":
+                    logger.warning("Unauthorized user: %s on %s", source.user_id, source.platform.value)
+                    await self._hm_send_unauthorized_decline(source)
+                elif pairable_dm:
+                    await self._hm_report_ignored_dm(source)
+                else:
+                    logger.warning("Unauthorized user: %s on %s", source.user_id, source.platform.value)
                 return None
-            # DMs get a pairing code or a one-time decline, groups are ignored. A bot cannot pair, and
-            # answering one mid-cooldown is outbound traffic.
-            pairable_dm = source.chat_type == "dm" and not getattr(source, "is_bot", False)
-            behavior = self._get_unauthorized_dm_behavior(source.platform, profile=source.profile) if pairable_dm else None
-            if behavior == "pair":
-                logger.warning("Unauthorized user: %s on %s", source.user_id, source.platform.value)
-                await self._hm_offer_pairing_code(source)
-            elif behavior == "decline":
-                logger.warning("Unauthorized user: %s on %s", source.user_id, source.platform.value)
-                await self._hm_send_unauthorized_decline(source)
-            elif pairable_dm:
-                await self._hm_report_ignored_dm(source)
-            else:
-                logger.warning("Unauthorized user: %s on %s", source.user_id, source.platform.value)
-            return None
-        # Charge each admitted event once, including retries and drained busy follow-ups.
-        # Authorization above still checks the live conversation cooldown on every attempt.
-        if not getattr(event, "_bot_loop_admitted", False):
-            charge = object() if getattr(source, "is_bot", False) else None
-            admit_for_source = self._admit_bot_message_for_source
-            admit_chain = self._admit_bot_chain
-            admitted = (admit_for_source(source) if charge is None
-                        else admit_for_source(source, charge=charge))
-            if not admitted or not admit_chain(event):
-                return None
-            if charge is not None:
-                guard = self._bot_loop_guard_instance()
-                conversation = self._bot_loop_guard_conversation(source)
-                event._busy_bot_loop_charge = guard, conversation, charge
-            event._bot_loop_admitted = True
+            # Charge each admitted event once, including retries and drained busy follow-ups.
+            # Authorization above still checks the live conversation cooldown on every attempt.
+            if not getattr(event, "_bot_loop_admitted", False):
+                charge = object() if getattr(source, "is_bot", False) else None
+                admit_for_source = self._admit_bot_message_for_source
+                admit_chain = self._admit_bot_chain
+                admitted = (admit_for_source(source) if charge is None
+                            else admit_for_source(source, charge=charge))
+                if not admitted or not admit_chain(event):
+                    return None
+                if charge is not None:
+                    guard = self._bot_loop_guard_instance()
+                    conversation = self._bot_loop_guard_conversation(source)
+                    event._busy_bot_loop_charge = guard, conversation, charge
+                event._bot_loop_admitted = True
         record_received(event)
         await _admit_outbox_event(self, event, source)
         return event, source, False
@@ -573,10 +575,10 @@ class GatewayInboundMixin(
             # A running session covers steering plus pending clarify / tool approvals it holds.
             if self._is_session_running(_estop_key):
                 return True
-            from tools import slash_confirm as _estop_confirm_mod
+            from approval import slash_confirm as _estop_confirm_mod
             if _estop_confirm_mod.get_pending(_estop_key):
                 return True
-            from tools.approval import has_blocking_approval as _estop_has_approval
+            from approval.gate import has_blocking_approval as _estop_has_approval
             if _estop_has_approval(_estop_key):
                 return True
         return False
@@ -597,6 +599,8 @@ class GatewayInboundMixin(
         _paused_notice = _estop_paused_reply()
         if _paused_notice is None or self._hm_estop_turn_allowed(event, source):
             return None
+        if self._mute_drops(event):
+            return ""  # blocked, and a muted chat gets no pause notice either
         if getattr(event, "_heartbeat_session_id", None):
             logger.debug("Heartbeat turn dropped by global emergency stop")
             return ""
@@ -648,9 +652,9 @@ class GatewayInboundMixin(
         else:
             if cmd:
                 with suppress(Exception):
-                    from hermes_cli.commands import resolve_command as _resolve_update_cmd
+                    from hermes_cli.commands import resolve_command as _resolve_update_cmd, retired_command
                     _cmd_def = _resolve_update_cmd(cmd)
-                    _recognized_cmd = _cmd_def.name if _cmd_def else None
+                    _recognized_cmd = _cmd_def.name if _cmd_def else retired_command(cmd)  # retired: not an answer
             response_text = "" if _recognized_cmd else (event.text or "").strip()
         if response_text:
             err = self._hm_write_update_response(response_text)
@@ -683,7 +687,7 @@ class GatewayInboundMixin(
         Free text answers open-ended/"Other" prompts; "2" answers a multi-choice one. Resolved/retained
         replies return "" so adapters don't double-post — the agent produces the next user-facing message."""
         try:
-            from tools import clarify_gateway as _clarify_mod
+            from approval import clarify_gateway as _clarify_mod
             _pending_clarify = _clarify_mod.get_pending_for_session(_quick_key, include_choice_prompts=True)
         except Exception:
             return None
@@ -781,7 +785,7 @@ class GatewayInboundMixin(
         pop inside ``retire_clarify_card`` runs before its first await, so the agent thread's own
         expiry notice (scheduled once the wait unblocks) finds nothing and stays a no-op.
         """
-        from tools import clarify_gateway as _clarify_mod
+        from approval import clarify_gateway as _clarify_mod
         if not _clarify_mod.resolve_gateway_clarify(pending.clarify_id, _clarify_mod.CANCELLED):
             return False
         _clarify_adapter = self._delivery_adapter_for(source)
@@ -802,7 +806,7 @@ class GatewayInboundMixin(
         here — it is withdrawn exactly the way ``agent.clarify_timeout`` withdraws it, and the
         steer this caller is about to accept then lands on the unblocked turn.
         """
-        from tools import clarify_gateway as _clarify_mod
+        from approval import clarify_gateway as _clarify_mod
         pending = _clarify_mod.get_pending_for_session(session_key, include_choice_prompts=True)
         if pending is None:
             return False
@@ -813,43 +817,28 @@ class GatewayInboundMixin(
                 pending.clarify_id, session_key)
         return released
 
-    # Reply → choice for a pending slash-confirm prompt; the command spelling wins over the
-    # bang/slash-stripped free-text spelling.
-    _SLASH_CONFIRM_CMD_CHOICES = {
-        "approve": "once", "yes": "once", "ok": "once", "confirm": "once",
-        "always": "always", "remember": "always",
-        "cancel": "cancel", "no": "cancel", "deny": "cancel", "nevermind": "cancel",
-    }
-    # Free-text spellings: ``approval.inputs.confirm_*`` comma-lists (English ∪ active language).
-    _SLASH_CONFIRM_TEXT_INPUT_KEYS = (("confirm_once", "once"), ("confirm_always", "always"), ("confirm_cancel", "cancel"))
-
-    def _slash_confirm_text_choices(self) -> dict[str, str]:
-        choices: dict[str, str] = {}
-        for input_key, choice in self._SLASH_CONFIRM_TEXT_INPUT_KEYS:
-            for word in approval_input_words(input_key):
-                choices.setdefault(word, choice)
-        return choices
-
     async def _hm_slash_confirm_reply(self, event: MessageEvent, _quick_key: str) -> Optional[str]:
         """Resolve a reply (/approve, /always, /cancel + aliases) to a pending slash-confirm prompt;
         None when it falls through — a stale pending confirm does NOT block other commands. A pending
         dangerous-command approval takes precedence: /approve there unblocks the waiting tool thread."""
-        from tools import slash_confirm as _slash_confirm_mod
+        from approval import slash_confirm as _slash_confirm_mod
         _pending_confirm = _slash_confirm_mod.get_pending(_quick_key)
         if not _pending_confirm:
             return None
+        # A burst received before /new or /reset can flush after the prompt opens.
+        if _pending_confirm["command"] == "new" and event._received_at < _pending_confirm["created_at"]:
+            return None
         with suppress(Exception):
-            from tools.approval import has_blocking_approval
+            from approval.gate import has_blocking_approval
             if has_blocking_approval(_quick_key):
                 return None
         # Accept bang-prefixed replies (`!always`, `!cancel`) verbatim: Slack/Matrix show the `!`
         # prefix (typed `/` is blocked in Slack threads) and adapters only rewrite
         # `!<known-command>` — confirm keywords aren't commands, so the `!` survives to here.
         _norm_reply = (event.text or "").strip().lstrip("!/").lower()
-        _confirm_choice = (
-            self._SLASH_CONFIRM_CMD_CHOICES.get(event.get_command())
-            or self._slash_confirm_text_choices().get(_norm_reply)
-        )
+        # The command spelling (``/approve``) wins over the bang/slash-stripped free-text spelling.
+        _confirm_choice = (_slash_confirm_mod.typed_choice(event.get_command())
+                           or _slash_confirm_mod.typed_choice(_norm_reply))
         if _confirm_choice is not None:
             if _refusal := self._refused_slash_confirm(event, _quick_key, _pending_confirm.get("confirm_id") or ""):
                 return _refusal  # left pending for its requester
@@ -915,45 +904,13 @@ class GatewayInboundMixin(
             )
             self._hm_evict_running_agent(_quick_key, "stale_running_agent_eviction")
 
-    def _hm_reaped_session_id(self, _quick_key: str) -> Optional[str]:
-        """The session id behind *_quick_key* when its durable row is ended, else None. Takes the
-        session-store lock and reads state.db, so callers run it off the event loop."""
-        _reap_store = getattr(self, "session_store", None)
-        # Public, lock-held accessors: peek_session_id returns a non-str on stubbed stores in
-        # bare test runners — the isinstance() / ``is True`` gates keep this inert unless a
-        # real SessionStore answers.
-        _reap_peek = getattr(_reap_store, "peek_session_id", None)
-        _is_ended = getattr(_reap_store, "_is_session_ended_in_db", None)
-        _reap_sid = _reap_peek(_quick_key) if callable(_reap_peek) else None
-        if isinstance(_reap_sid, str) and _reap_sid and callable(_is_ended) and _is_ended(_reap_sid) is True:
-            return _reap_sid
-        return None
-
     async def _hm_evict_reaped_agent(self, _quick_key: str) -> None:
         """Evict the in-memory turn slot of a session whose durable row was ended while the gateway
         lived (``ws_orphan_reap`` / ``agent_close``): otherwise the fast-path queues every next
         message into the dead runtime. The cold path re-attaches via ``get_or_create_session``."""
-        try:
-            # #99106: durable-reaped guard. This is the live-gateway variant of #54878 and the #632
-            # detached/ 405 suppressions in production. Evict the stale slot so the next message falls
-            # through to the cold path and re-attaches or creates a fresh session; /status then correctly
-            # shows 代理运行中: 否 before the heal and a live turn after.
-            # The probe waits on the session-store lock, which a turn worker holds across its
-            # state.db write: on the loop thread that wait tripped the liveness watchdog.
-            _state = self._peek_session_state(_quick_key)
-            _probed_agent = _state.turn.agent if _state else None
-            _reap_sid = await asyncio.to_thread(self._hm_reaped_session_id, _quick_key)
-            # Only the run the probe judged: a fresh turn that replaced it during the await is live.
-            _state = self._peek_session_state(_quick_key)
-            if _reap_sid and _state is not None and _state.turn.agent is _probed_agent is not None:
-                logger.warning(
-                    "Evicting stale _running_agents entry for %s — "
-                    "durable session %s is ended (reaped) in state.db; "
-                    "healing routing on next message (#99106)", _quick_key, _reap_sid,
-                )
-                self._hm_evict_running_agent(_quick_key, "reaped_session_eviction")
-        except Exception:
-            logger.debug("reaped-session staleness check failed", exc_info=True)
+        # Awaited by the busy path and the session authority: the probe waits on the
+        # session-store lock, so it runs off the loop and re-checks the slot it judged (#153063).
+        await evict_reaped_agent_off_loop(self, _quick_key)
 
     def _hm_evict_running_agent(self, _quick_key: str, reason: str) -> None:
         from gateway.run import _INTERRUPT_REASON_EVICTED, _INTERRUPT_TOOL_REASON_EVICTED
@@ -976,10 +933,11 @@ class GatewayInboundMixin(
     ) -> tuple[bool, Optional[str]]:
         """Slash-command / photo-burst handling on the busy fast-path → ``(handled, result)``. Each
         command's mid-run behavior is declared on its CommandDef (busy_policy / busy_handler)."""
-        from hermes_cli.commands import resolve_command as _resolve_cmd_inner
+        from hermes_cli.commands import resolve_command as _resolve_cmd_inner, retired_command_notice
         _evt_cmd = event.get_command()
         _cmd_def_inner = _resolve_cmd_inner(_evt_cmd) if _evt_cmd else None
-
+        if _cmd_def_inner is None and (retired := retired_command_notice(_evt_cmd)):
+            return True, retired  # renamed: answered mid-run, never queued as the next turn
         if _cmd_def_inner:
             # /status and /context are intentionally pre-gate so users always see session state.
             if _cmd_def_inner.name == "status":
@@ -988,17 +946,22 @@ class GatewayInboundMixin(
                 return True, await self._handle_context_command(event)
             # Slash access control mirrors the cold-path gate so non-admins can't bypass gating
             # just because an agent is busy. /help and /whoami are the always-allowed floor.
-            _denied = self._check_slash_access(source, _cmd_def_inner.name)
+            _denied = await self._slash_access_reply(source, _cmd_def_inner.name, event.get_command_args() or "")
             if _denied is not None:
                 return True, _denied
+            if _cmd_def_inner.name == "stop":
+                self._revoke_slash_confirm_for_stop(event, _quick_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             if _cmd_def_inner.name in ("stop", "new"):
                 self._hm_drop_held_input(event)  # before the fence: a burst flushing later would pass it
-                await self._hm_stop_owner_turn(_quick_key, reset=_cmd_def_inner.name == "new")
+                await self._hm_stop_owner_turn(_quick_key, reset=_cmd_def_inner.name == "new",
+                                               arrival=getattr(event, '_relay_arrival', None))
             # Any recognized slash command dispatches per its declared busy_policy (dispatch /
             # interrupt_then_dispatch / reject). Unrecognized commands and plain text fall through.
             return True, as_command_reply(
                 await self._dispatch_busy_slash_command(event, _cmd_def_inner, _quick_key, source))
-
+        _handled, _result = await self._hm_busy_plugin_command(event, source, _evt_cmd)
+        if _handled:  # a plugin command registered to run mid-turn (register_command busy_policy)
+            return True, as_command_reply(_result)
         if event.message_type == MessageType.PHOTO:
             # Preserve album batching on human turns. Only admitted photos can yield automation.
             from gateway.meeting_lane import busy_input_mode
@@ -1016,7 +979,7 @@ class GatewayInboundMixin(
         if (adapter := self._intake_adapter_for(event.source)) is not None:
             adapter._discard_text_debounce(adapter._event_session_key(event))
 
-    async def _hm_stop_owner_turn(self, _quick_key: str, *, reset=False) -> None:
+    async def _hm_stop_owner_turn(self, _quick_key: str, *, reset: bool = False, arrival: Optional[int] = None) -> None:
         """Messaging /stop and /new (busy, idle or confirmed) act on the authority's turn, as main
         cancelled the adapter task that ran it and dropped its pending slot. Cancels the still-queued
         ``messaging:*`` rows of this route's logical owner first (fresh automation wakes, LOCAL/API input
@@ -1024,70 +987,61 @@ class GatewayInboundMixin(
         claimed generation: a turn still constructing its agent latches the Stop for adopt_agent."""
         from gateway.session_authorities import active_authority
         authority = active_authority(self)
-        # SessionStore's routing map, lineage lookup, and cold mount plan are guarded by blocking
-        # storage locks. Keep those read-only operations off the gateway event-loop thread. Mounting
-        # then publishes authority state and must remain serialized on the loop.
-        sid = None
-        fenced = False
-        if authority:
-            from gateway.session_store_async import run_store_call
+        if authority is None:
+            return
+        from gateway.session_store_async import run_store_call
+
+        # A first admission may publish its durable owner after the initial read. Fence the route
+        # before rechecking so /stop and /new catch that input. Read the plan off-loop, mount on-loop.
+        for fenced in (False, True):
+            if fenced:
+                authority.fence_route(_quick_key, arrival)
             try:
                 sid, observed = await run_store_call(self._hm_mounted_owner_probe, authority, _quick_key)
             except Exception:
                 logger.debug("Could not probe the owner for %s before stopping it", _quick_key, exc_info=True)
-                authority.fence_route(_quick_key)
-                fenced = True
+                if not fenced:
+                    authority.fence_route(_quick_key, arrival)
                 return
-            plan = None
             if sid and sid not in authority.sessions:
                 plan = await run_store_call(self._hm_mounted_owner_mount_plan, authority, sid, _quick_key, observed)
                 sid = self._hm_mounted_owner(authority, sid, _quick_key, plan=plan)
-        if not sid:
-            if authority is not None:
-                # The chat's first input, and a command's turn, not committed yet never commit.
-                if not fenced:
-                    authority.fence_route(_quick_key)
-                    fenced = True
-                # The initial probe can finish before a first admission publishes its durable owner.
-                # Fence first, then take one fresh off-loop snapshot so that input is cancelled rather
-                # than left queued behind /new or /stop.
-                from gateway.session_store_async import run_store_call
-                try:
-                    sid, observed = await run_store_call(self._hm_mounted_owner_probe, authority, _quick_key)
-                except Exception:
-                    logger.debug("Could not reprobe the owner for %s after fencing it", _quick_key, exc_info=True)
-                    return
-                plan = None
-                if sid and sid not in authority.sessions:
-                    plan = await run_store_call(self._hm_mounted_owner_mount_plan, authority, sid, _quick_key, observed)
-                sid = self._hm_mounted_owner(authority, sid, _quick_key, plan=plan)
-            if not sid:
-                return
-        if authority is None:
+            if sid:
+                break
+        else:
             return
         from gateway.session_contract import SessionActor, SessionRef
-        from hermes_state_runtime import RuntimeStoreError, list_session_admissions
+        from gateway.session_persistence import authority_persistence
+        from persistence.core.errors import AuthorityRefusal, StoreUnavailable
         ref = SessionRef(authority.profile_id, sid)
         actor = SessionActor('messaging-control', authority.profile_id,
                           frozenset({'session:submit', 'session:control'}), 'busy-command')
-        rows = await asyncio.to_thread(list_session_admissions, authority.db, session_id=sid)
+        if (store := authority_persistence(authority)) is None:
+            raise StoreUnavailable(f"no storage handle for {authority.profile_id}")
+        rows = await asyncio.to_thread(store.admissions.list, session_id=sid)
         # A FIFO paused on a lost (``unknown``) turn is the operator's to resume: its pause notice
         # promised the queued followers stay saved, so a /new from the chat leaves them queued.
-        paused = any(row['status'] == 'unknown' for row in rows)
+        paused = any(row.status == 'unknown' for row in rows)
         if not paused:
             # Input (and a command's turn) that arrived before this and is not committed yet never
             # commits after it; one that committed before the fence is in the second listing and
             # cancelled below. A paused FIFO keeps both, like its queued followers.
             if not fenced:
-                authority.fence_route(_quick_key)
-                fenced = True
-            rows = await asyncio.to_thread(list_session_admissions, authority.db, session_id=sid)
+                authority.fence_route(_quick_key, arrival)
+            # Snapshot between ordered writes: every listed relay row must have published
+            # its read order before we decide whether this command cancels it.
+            if (ordered := getattr(authority, '_ordered_writes', None)) is None:
+                ordered = authority._ordered_writes = asyncio.Lock()
+            async with ordered:
+                rows = await asyncio.to_thread(store.admissions.list, session_id=sid)
         for row in [] if paused else rows:
-            if row['status'] == 'queued' and row['principal_id'].startswith('messaging:'):
+            if row.status == 'queued' and row.principal_id.startswith('messaging:'):
+                if arrival is not None and authority.queued_after_relay_command(row.admission_id, arrival):
+                    continue
                 # Claimed meanwhile (stale_generation): it runs as main's post-claim race does.
-                with suppress(RuntimeStoreError):
-                    await authority.cancel_queued(actor, ref, row['admission_id'])
-        if authority is None or sid not in authority.sessions:
+                with suppress(AuthorityRefusal):
+                    await authority.cancel_queued(actor, ref, row.admission_id)
+        if sid not in authority.sessions:
             return
         stamp = None
         if not paused and not reset:
@@ -1099,7 +1053,7 @@ class GatewayInboundMixin(
         handle = authority._handle(ref)
         if handle.execution_state == 'running':
             # The claim can settle between the snapshot and this generation-fenced Stop.
-            with suppress(RuntimeStoreError):
+            with suppress(AuthorityRefusal):
                 await authority.interrupt(actor, ref, handle.execution_generation)
         if stamp is not None:
             from gateway.session_automation_retry import persist_route_stop
@@ -1310,15 +1264,13 @@ class GatewayInboundMixin(
         """Fast-path while this session's agent is running: interrupt by default (minimal latency);
         busy_input_mode queue/steer, subagent and compression protection demote to queue."""
         # Steered input can stay in this turn and never reach turn-start admission.
-        schedule_activity: Any = getattr(self, "_schedule_attended_user_activity", None)
-        if callable(schedule_activity):
-            schedule_activity(event, source, _quick_key)
+        from gateway.reply_latency import record_received
+        record_received(event)
         if turn_origin_for_event(event) == "user":  # a queued restart resume's preclaim may hold this slot
             self._promote_background_admission(_quick_key)
         from gateway.run import _AGENT_PENDING_SENTINEL
         if (self._draining and not self._hm_is_registered_command(event)
-                and getattr(event, "_admitted_before_drain", False) is not True
-                and not handover_accepts_received(self, source) and not handover_runs_admission(self)):
+                and getattr(event, "_admitted_before_drain", False) is not True):
             if await self._route_plaintext_approval_while_busy(event, _quick_key):
                 return None
             self._preserve_drain_event(_quick_key, event)
@@ -1372,7 +1324,9 @@ class GatewayInboundMixin(
                 self._release_running_agent_state(_quick_key)
                 await self._pause_goal_for_stop(_quick_key, source)
                 logger.info("HARD STOP (pending) for session %s — sentinel cleared", _quick_key)
-                return EphemeralReply(t("gateway.stop.force_stopped_pending"))
+                from gateway.stop_processes import chat_process_ids, stop_chat_processes, stopped_reply
+                processes = chat_process_ids({_quick_key})  # no yield since the release: no later turn's
+                return stopped_reply("gateway.stop.force_stopped_pending", await stop_chat_processes(processes))
             self._hm_merge_pending_for_source(source, _quick_key, event, merge_text=True)  # picked up after start
             return pending_setup_busy_notice(self, _quick_key, source)
         if effective_busy_input_mode == "queue":
@@ -1431,7 +1385,7 @@ class GatewayInboundMixin(
         command = get_command()
         if not isinstance(command, str) or not command:
             return None
-        from hermes_cli.commands import resolve_command
+        from hermes_cli.commands import registered_command_key, resolve_command
         if resolve_command(command) is not None:
             return None  # built-ins keep precedence over aliases
         if not profile_name:
@@ -1446,7 +1400,9 @@ class GatewayInboundMixin(
             quick_commands = self._hm_quick_commands()
         if not isinstance(quick_commands, dict):
             return None
-        target = self._normalize_alias_target(quick_commands.get(command))
+        # Same name resolution as idle dispatch (``_hm_quick_command``): exact spelling first.
+        key = registered_command_key(quick_commands, command)
+        target = self._normalize_alias_target(quick_commands.get(key)) if key is not None else None
         if target is None:
             return None
         get_command_args = getattr(event, "get_command_args", None)
@@ -1521,7 +1477,7 @@ class GatewayInboundMixin(
         """Resolve the slash command (aliases, access gate, hooks) → ``(handled, result, command,
         canonical)``; when ``handled`` the caller returns ``result`` as-is (may be None)."""
         from hermes_cli.commands import (is_gateway_known_command, is_interrupt_then_dispatch,
-                                         resolve_command as _resolve_cmd)
+                                         resolve_command as _resolve_cmd, retired_command_notice)
 
         def _canon(cmd):
             # Aliases resolve to the canonical name so dispatch and hook names don't depend on them.
@@ -1530,25 +1486,28 @@ class GatewayInboundMixin(
 
         command = event.get_command()
         _cmd_def, canonical = _canon(command)
+        retired = retired_command_notice(command) if command and _cmd_def is None else None  # before any quick alias
 
         # Expand alias quick commands before built-in dispatch so targets like /model openai/gpt-5.5
         # --provider openrouter reach the /model handler. Built-ins keep precedence: aliases only
         # need early handling when the typed command is not already known.
-        if command and _cmd_def is None:
-            qcmd = self._hm_quick_commands().get(command)
+        if command and _cmd_def is None and not retired:
+            qcmd = self._hm_quick_command(command)[1]
             if qcmd is not None and qcmd.get("type") == "alias":
                 new_command = self._hm_expand_alias_quick_command(event, qcmd)
                 if new_command is not None:
                     command = new_command
                     _cmd_def, canonical = _canon(command)
-
+                    retired = None if _cmd_def else retired_command_notice(command)  # retired alias target
+        if retired:
+            return True, retired, command, canonical
         if not (command and canonical and is_gateway_known_command(canonical)):
             return False, None, command, canonical
 
         # Per-platform slash access control: only active when the operator set ``allow_admin_from``
         # for the source's scope; then non-admins get ``user_allowed_commands`` plus the
         # /help, /whoami floor. Plain chat is never gated.
-        _denied = self._check_slash_access(source, canonical)
+        _denied = await self._slash_access_reply(source, canonical, event.get_command_args() or "")
         if _denied is not None:
             return True, _denied, command, canonical
 
@@ -1560,18 +1519,23 @@ class GatewayInboundMixin(
         if new_command is not None:
             command = new_command
             _cmd_def, canonical = _canon(command)
-        if is_interrupt_then_dispatch(canonical):
+        if canonical != "new" and is_interrupt_then_dispatch(canonical):
             self._hm_drop_held_input(event)
         return False, None, command, canonical
 
     async def _hm_confirm_destructive(self, event, command: str, detail: str, handler) -> tuple[bool, Optional[str]]:
         async def _execute():
+            if command == "new":  # /reset is an alias; Cancel must leave held input intact.
+                self._hm_drop_held_input(event)
             return await handler(event)
         return True, await self._maybe_confirm_destructive_slash(
             event=event, command=command, title=f"/{command}", detail=detail, execute=_execute,
         )
 
     async def _hm_cmd_new(self, event, source, _quick_key):
+        from gateway.session_ingress_burst import fence_held_burst
+        if (adapter := self._intake_adapter_for(source)) is not None:  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            fence_held_burst(adapter, adapter._event_session_key(event), self._route_stop_epoch(_quick_key))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         if await asyncio.to_thread(self._is_telegram_topic_root_lobby, source):
             return True, self._telegram_topic_root_new_message()
         # A plugin turn waiting before its agent exists leaves the chat idle here, so /new asks
@@ -1586,10 +1550,6 @@ class GatewayInboundMixin(
     async def _hm_cmd_start(self, event, source, _quick_key):
         logger.info("Ignoring /start platform ping for session %s", _quick_key)
         return True, ""
-
-    async def _hm_cmd_egress(self, event, source, _quick_key):
-        from hermes_cli.proxy_cli import format_status_text
-        return True, format_status_text()
 
     async def _hm_rewrite_turn_to_prompt(self, event, source, name: str, ack: str, build) -> tuple[bool, Optional[str]]:
         """Ack, then rewrite the turn to ``build()`` and fall through to the agent (keeps role
@@ -1694,7 +1654,7 @@ class GatewayInboundMixin(
     # Idle-path built-ins with bespoke flow (confirmations, prompt rewrites, one-shot MoA), each
     # handled by ``_hm_cmd_<name>`` → ``(handled, result)``; ``(False, None)`` falls through to the agent.
     _HM_CANONICAL_COMMANDS = frozenset({
-        "new", "start", "egress", "learn", "plan", "init", "blueprint", "undo", "queue", "steer", "moa",
+        "new", "start", "learn", "plan", "init", "blueprint", "undo", "queue", "steer", "moa",
     })
 
     async def _hm_dispatch_canonical_command(
@@ -1733,20 +1693,19 @@ class GatewayInboundMixin(
         """Drain gate, user-defined quick commands (exec/alias) and plugin slash commands →
         ``(handled, result, command)``; an alias quick command rewrites ``command``."""
         if (self._draining and not self._hm_is_registered_command(event)
-                and getattr(event, "_admitted_before_drain", False) is not True
-                and not handover_accepts_received(self, source) and not handover_runs_admission(self)):
+                and getattr(event, "_admitted_before_drain", False) is not True):
             self._preserve_drain_event(self._session_key_for_source(source), event)
             return True, None, command
 
         # User-defined quick commands (bypass agent loop, no LLM call)
-        qcmd = self._hm_quick_commands().get(command) if command else None
+        command, qcmd = self._hm_quick_command(command)
         if qcmd is not None:
             # Quick commands are slash capabilities too — and type:exec ones run a shell command in
             # the gateway process. They are never in the registry, so the early gate never fires for
             # them; apply the same admin/user policy to the raw typed name here.
             # The early gate above only fires for registry-known commands, so quick commands (never in the
             # registry) would otherwise reach this dispatch sink unchecked. (#44727)
-            _denied = self._check_slash_access(source, command)
+            _denied = self._check_slash_access(source, command.lower())  # the allowlist is stored lowercase
             if _denied is not None:
                 return True, _denied, command
             qtype = qcmd.get("type")
@@ -1765,13 +1724,18 @@ class GatewayInboundMixin(
                 return True, t("gateway.quick_command.no_target", command=command), command
             command = new_command  # Fall through to normal command dispatch below
 
-        # Plugin-registered slash commands. Underscores normalize to hyphens so Telegram's
-        # underscored autocomplete form matches plugin commands registered with hyphens.
+        # Plugin-registered slash commands: the exact registered name first, then `_`/`-` folding
+        # (Telegram's underscored autocomplete form reaches a hyphen-registered plugin command).
         if command:
             try:
-                from hermes_cli.plugins import get_plugin_command_handler
-                plugin_handler = get_plugin_command_handler(command.replace("_", "-"))
+                from hermes_cli.plugins import get_plugin_command_handler, registered_plugin_command
+                registered = registered_plugin_command(command)
+                plugin_handler = get_plugin_command_handler(registered) if registered else None
                 if plugin_handler:
+                    # The early gate only knows exact names: gate the registered one `/my-tool` resolved to.
+                    if (denied := self._check_slash_access(source, registered)) is not None:
+                        return True, denied, command
+
                     async def _fenced(call, is_coroutine):
                         # Enter the effect through the loop-wake fence with no await between the
                         # check and the handler; a sync handler is re-fenced inside its worker.
@@ -1834,16 +1798,14 @@ class GatewayInboundMixin(
         """Reply for a /command that is not built-in/plugin/skill; None when it is known."""
         from gateway.run import _check_unavailable_skill
         from hermes_cli.commands import GATEWAY_KNOWN_COMMANDS
-        # Known commands never need an unavailable-skill hint (which can require a cold scan).
+        # Known: no unavailable-skill hint (a cold scan). Re-normalized: an alias target can leave the def stale.
         if command.replace("_", "-") in GATEWAY_KNOWN_COMMANDS:
             return None
         # Known-but-disabled or uninstalled skill → actionable guidance.
         _unavail_msg = _check_unavailable_skill(command)
         if _unavail_msg:
             return _unavail_msg
-        # Genuinely unrecognized: warn instead of forwarding to the LLM as free text (it invents
-        # tool calls). Normalize to hyphenated form first: the quick-command block may have set an
-        # alias target, so the resolved def can be stale.
+        # Genuinely unrecognized: warn instead of forwarding to the LLM as free text (it invents tool calls).
         logger.warning(
             "Unrecognized slash command /%s from %s — replying with unknown-command notice",
             command, source.platform.value if source.platform else "?",
@@ -1927,6 +1889,25 @@ class GatewayInboundMixin(
         if _reply is None:
             _reply = await self._hm_slash_confirm_reply(event, _quick_key)
         return _reply
+
+    async def _hm_pre_turn_intercepts(
+        self, event: MessageEvent, source: SessionSource, _quick_key: str, is_internal: bool
+    ) -> tuple[bool, Optional[str]]:
+        """``(True, reply)`` when a person's message ends here, before every turn path (authority
+        FIFO, busy steer/interrupt, idle): a pending-reply intercept answered it, or ``/mute``
+        drops it (``reply`` None). Answers to a prompt Hermes is waiting on (clarify, confirm, a
+        bare yes/no to a blocking approval) pierce the mute, so the running turn never hangs on
+        them; commands pierce it too. Internal events skip both, so completions are never lost."""
+        if is_internal:
+            return False, None
+        _reply = await self._hm_pending_reply_intercepts(event, source, _quick_key)
+        if _reply is not None:
+            return True, _reply
+        if not self._mute_drops(event):
+            return False, None
+        if self._is_session_running(_quick_key):
+            await self._route_plaintext_approval_while_busy(event, _quick_key)
+        return True, None
 
     async def _hm_dispatch_idle_commands(
         self, event: MessageEvent, source: SessionSource, _quick_key: str
@@ -2021,123 +2002,29 @@ class GatewayInboundMixin(
             logger.debug("FIFO orphan rescue pre-claim failed for %s", _quick_key, exc_info=True)
             return event, source, is_internal
 
-    def _schedule_attended_user_activity(self, event, source, session_key: str, *, profile_scope=None):
-        """Keep receipt-time bookkeeping alive without delaying busy input or commands.
-
-        ``profile_scope`` is a zero-argument factory for an async profile scope, entered inside
-        the background task. Callers on a receive loop that hold no scope use it, so secret
-        hydration never runs before the input returns."""
-        if not is_genuine_user_message(event) or getattr(event, "_attended_activity_marked", False):
-            return
-        if getattr(event, "_attended_activity_task", None) is not None:
-            return
-        from gateway.reply_latency import record_received
-        record_received(event)
-        mark = self._mark_attended_user_activity
-        if profile_scope is None:
-            work = mark(event, source, session_key, retry_on_failure=True)
-        else:
-            async def scoped():
-                async with profile_scope():
-                    return await mark(event, source, session_key, retry_on_failure=True)
-            work = scoped()
-        task = asyncio.create_task(work)
-        event._attended_activity_task = task
-        self._retain_background_task(task)
-
-    async def _mark_attended_user_activity(
-        self, event, source, session_key: str | None = None, *, retry_on_failure: bool = False,
-    ) -> bool:
-        """Persist genuine Brian activity only for an existing session when attended routing is enabled."""
-        if not is_genuine_user_message(event):
-            return False
-        if getattr(event, "_attended_activity_marked", False):
-            return True
-        pending = getattr(event, "_attended_activity_task", None)
-        if pending is not None and pending is not asyncio.current_task():
-            try:
-                await asyncio.shield(pending)
-            except asyncio.CancelledError:
-                if not pending.cancelled():
-                    raise
-            except Exception:
-                logger.debug("attended-model receipt task failed", exc_info=True)
-            if getattr(event, "_attended_activity_marked", False):
-                return True
-        from gateway.reply_latency import record_received
-        record_received(event)
-        stamp = event._attended_activity_received_at
-        try:
-            from datetime import datetime
-            from gateway.run import _load_gateway_config
-            from gateway.attended_model import parse_attended_config
-            attended_cfg = await asyncio.to_thread(
-                lambda: parse_attended_config(_load_gateway_config()),
-            )
-            if not attended_cfg.enabled:
-                return False
-            if not session_key:
-                session_key = self._session_key_for_source(source)
-            if not session_key:
-                return False
-            entry = await self.async_session_store.lookup_by_session_key(session_key)
-            if entry is None:
-                return False
-            state = self._session_state(session_key)
-            from gateway.session_state import session_opening_pending
-            if attended_cfg.start_new_sessions and session_opening_pending(
-                entry, attended_new_session=state.conversation.attended_new_session,
-            ):
-                # Preserve the creation boundary before mark_user_activity updates updated_at.
-                state.conversation.attended_new_session = True
-            await self.async_session_store.mark_user_activity(
-                entry.session_key, when=datetime.fromtimestamp(stamp),
-            )
-            previous = state.conversation.last_user_activity_at
-            if previous is None or stamp > previous:
-                state.conversation.last_user_activity_at = stamp
-            event._attended_activity_marked = True
-            return True
-        except Exception:
-            logger.debug("attended-model activity stamp failed", exc_info=True)
-            if retry_on_failure:
-                # Steering consumes the event, so only ordinary failures retry here.
-                # False eligibility results and task cancellation are terminal.
-                return await self._mark_attended_user_activity(event, source, session_key)
-            return False
-
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         from agent.delegation_context import top_level_delegation_context
-        from gateway.incognito import event_scope, transition_pending, slash_refusal
         from gateway.outbox import scoped_turn_entry, restore_turn, store_for
         # Preflight resets the task's session identity for this fresh turn, so it runs
         # inside the scope that restores an inline caller's identity afterward.
         with top_level_delegation_context():
             if not self._hm_preflight_event(event):
                 return None
-            async with event_scope(self, event):
-                refusal = slash_refusal(event)
-                if refusal is not None:
-                    return refusal
-                key_for = getattr(self, "_session_key_for_source", None)
-                key = key_for(event.source) if callable(key_for) else None
-                if isinstance(key, str) and transition_pending(key):
-                    return "Incognito is switching. Retry this message after the confirmation."
-                token = scoped_turn_entry()
-                result = None
+            token = scoped_turn_entry()
+            result = None
+            try:
+                result = await self._handle_admitted_message(event)
+                return result
+            finally:
+                turn_id = getattr(event, "_outbox_turn_id", None)
                 try:
-                    result = await self._handle_admitted_message(event)
-                    return result
+                    if (turn_id and not getattr(event, "_outbox_duplicate", False)
+                            and not getattr(event, "_gateway_compression_deferred", False)):
+                        await asyncio.to_thread(
+                            store_for(event._outbox_home).finish_admission,
+                            turn_id, "completed" if result is not None else "empty")
                 finally:
-                    turn_id = getattr(event, "_outbox_turn_id", None)
-                    try:
-                        if (turn_id and not getattr(event, "_outbox_duplicate", False)
-                                and not getattr(event, "_gateway_compression_deferred", False)):
-                            await asyncio.to_thread(
-                                store_for(event._outbox_home).finish_admission,
-                                turn_id, "completed" if result is not None else "empty")
-                    finally:
-                        restore_turn(token)
+                    restore_turn(token)
 
 
     async def _hm_authority_admission(
@@ -2145,13 +2032,8 @@ class GatewayInboundMixin(
     ) -> tuple[bool, Optional[str]]:
         """``(True, reply)`` when the routed profile's session authority owned this message
         (preempted, plugin-consumed or admitted to its durable FIFO); ``(False, None)`` to continue
-        on the in-process path. Raises ``RuntimeStoreError('profile_mismatch')`` for a scope this
+        on the in-process path. Raises ``AuthorityRefusal('profile_mismatch')`` for a scope this
         process does not serve."""
-        # Durable admission stores the full input envelope. Private lanes retain the
-        # normal in-process serialization and RAM session/outbox owners instead.
-        from agent.incognito import is_incognito
-        if is_incognito():
-            return False, None
         # The message handler entered the routed profile's scope; its authority owns this turn.
         from gateway.session_authorities import active_authority
         from gateway.session_ingress import executing_admission
@@ -2177,8 +2059,8 @@ class GatewayInboundMixin(
         if (authority is None and not is_internal and not event.get_command()
                 and getattr(self, 'session_authority', None) is not None):
             # Scoped to a home this process does not serve: never fall back to the launch ledger.
-            from hermes_state_runtime import RuntimeStoreError
-            raise RuntimeStoreError('profile_mismatch')
+            from persistence.core.errors import AuthorityRefusal
+            raise AuthorityRefusal('profile_mismatch')
         return False, None
 
     async def _hm_admit_to_fifo(
@@ -2211,11 +2093,22 @@ class GatewayInboundMixin(
             await asyncio.to_thread(hand_prepared_voice_to_turn, event)
             if self._voice_cancelled(event):
                 return True, None
+        burst_epoch = getattr(event, "_burst_stop_epoch", None)
+        if burst_epoch is not None and burst_epoch != self._route_stop_epoch(_quick_key):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            return True, None  # held at /new, flushed during confirmation, fenced before admission
         note_busy_admitting(event)
         notice = pending_setup_busy_notice(self, _quick_key, source) if busy else None
-        if notice is not None:  # sent now: the admission below waits until this follow-up has run
-            await self._send_busy_ack_reply(event, self._delivery_adapter_for(source), notice)
-        return True, await admit_message(authority, event)
+        if notice is None:
+            return True, await admit_message(authority, event)
+        # Enter admission on this task without yielding to the transport: _route_turn
+        # takes the stop fence and FIFO position before its first suspension. The ack
+        # can run while we wait for the turn, but must not outlive it.
+        ack = asyncio.create_task(self._send_busy_ack_reply(event, self._delivery_adapter_for(source), notice))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        try:
+            return True, await admit_message(authority, event)
+        finally:
+            ack.cancel()
+            await asyncio.gather(ack, return_exceptions=True)
 
     async def _handle_admitted_message(self, event: MessageEvent) -> Optional[str]:  # health: allow CC -- this is the single ordered admission boundary for session controls and loop wakes.
         """Handle an incoming message from any platform: auth → command check → running-agent
@@ -2230,12 +2123,10 @@ class GatewayInboundMixin(
             # here would send it a second time.
             return None
         if (self._draining and not self._hm_is_registered_command(event)
-                and getattr(event, "_admitted_before_drain", False) is not True
-                and not handover_accepts_received(self, source) and not handover_runs_admission(self)):
+                and getattr(event, "_admitted_before_drain", False) is not True):
             from gateway.session_retry_admission import refuse_deferred_retry
             refuse_deferred_retry(event)
             session_key = self._session_key_for_source(source)
-            self._schedule_attended_user_activity(event, source, session_key)
             self._preserve_drain_event(session_key, event)
             return None
         # Expand alias quick commands before the running-session split (fork patch: the idle
@@ -2243,7 +2134,6 @@ class GatewayInboundMixin(
         alias_text = self._quick_command_alias_text(event)
         if alias_text is not None:
             event.text = alias_text
-        _attended_activity_marked = False
         if not is_internal:
             from hermes_cli.observability.shared_metrics_events import record_gateway_slash_command
             record_gateway_slash_command(event)
@@ -2256,39 +2146,27 @@ class GatewayInboundMixin(
         if _retire_reply is not None:
             return _retire_reply
         _quick_key = self._session_key_for_source(source)
-        _reply = await self._hm_pending_reply_intercepts(event, source, _quick_key)
-        if _reply is not None:
+        _answered, _reply = await self._hm_pre_turn_intercepts(event, source, _quick_key, is_internal)
+        if _answered:
             return _reply
 
-        # Routed profile authorities own non-command external turns. Busy preemption still
-        # applies before durable FIFO admission; the fork's zero-cut busy path remains below
-        # for in-process ownership.
+        # Profile authorities own external non-command turns before local busy handling.
         _owned, _authority_reply = await self._hm_authority_admission(
             event, source, _quick_key, is_internal,
         )
         if _owned:
             return _authority_reply
 
-        from gateway.zero_cut_busy import handle_local_busy, queue_foreign_owner, _NOT_HANDLED
-        if await queue_foreign_owner(self, event, _quick_key):
-            return None
-        _busy_result = await handle_local_busy(self, event, source, _quick_key)
-        if _busy_result is not _NOT_HANDLED:
-            return _busy_result
+        self._hm_evict_idle_stale_agent(_quick_key)
+        if self._is_session_running(_quick_key):
+            await self._hm_evict_reaped_agent(_quick_key)
+        if self._is_session_running(_quick_key):
+            return await self._hm_handle_running_session_message(event, source, _quick_key)
 
-        # Dispatch idle commands before the attended activity bookkeeping.  The disabled path must
-        # retain the pre-feature command latency: checking the opt-in config here would otherwise add
-        # a worker hop before every /command and can miss the adapter's bounded response window.
         _handled, _result = await self._hm_dispatch_idle_commands(event, source, _quick_key)
         if _handled:
-            # Activity bookkeeping is telemetry for an already-dispatched command.  Do not hold the
-            # adapter's bounded command response on the opt-in config/store worker hop.
-            self._schedule_attended_user_activity(event, source, _quick_key)
             return _result
 
-        # Non-command messages are stamped after the session slot is claimed, immediately before
-        # model resolution. Awaiting the store lookup before the claim reopens the duplicate-agent
-        # race that the pending sentinel is designed to close.
         if self._is_session_running(_quick_key):
             return await self._hm_handle_running_session_message(event, source, _quick_key)
 
@@ -2305,9 +2183,7 @@ class GatewayInboundMixin(
             if self._is_session_running(_quick_key):
                 # The passive check awaits; a turn that started meanwhile owns the session now.
                 return await self._hm_handle_running_session_message(event, source, _quick_key)
-            # External input stays closed; the released owner may finish its committed FIFO.
-            if (self._external_drain_active and not handover_accepts_received(self, source)
-                    and not handover_runs_admission(self)):
+            if self._external_drain_active:
                 logger.info("Refusing new turn for session %s — external drain active.", _quick_key)
                 return t("gateway.busy.draining_maintenance")
 
@@ -2378,11 +2254,6 @@ class GatewayInboundMixin(
         from gateway.session_ingress import executing_admission
         _preserve_lease_wait_on_shutdown = False
         try:
-            # Mark genuine user activity inside the claimed turn, before resolving the model. This
-            # preserves the attended route's same-turn semantics without delaying the sentinel claim.
-            _attended_activity_marked = await self._mark_attended_user_activity(event, source, _quick_key)
-            if _attended_activity_marked:
-                event._attended_activity_marked = True
             from gateway.session_moa_turn import arm_admitted_moa
             arm_admitted_moa(self, _quick_key, event)  # restored by the finally below
             if not is_internal and not executing_admission.get():  # fail-open plugin consume, inside the claimed slot (#129958)
@@ -2427,9 +2298,6 @@ class GatewayInboundMixin(
             )
             raise
         finally:
-            with suppress(Exception):
-                self._session_state(_quick_key).conversation.attended_new_session = False
-                self._session_state(getattr(event, "_hermes_attended_session_key", _quick_key)).conversation.attended_new_session = False
             try:
                 # One-shot restore runs on every exit; the generation guard ignores displaced turns.
                 self._restore_pending_one_turn_model_override(_quick_key, _run_generation)
@@ -2578,7 +2446,7 @@ class GatewayInboundMixin(
         cache filename ``<id>_<id>_<original>``. A relay temp file (``relay_media_<random>``)
         carries no name, so it is labelled unknown rather than shown as the random basename.
         The path is translated to the in-container mount under a Docker backend."""
-        from tools.credential_files import to_agent_visible_cache_path
+        from terminal_backends.credential_files import to_agent_visible_cache_path
         basename = os.path.basename(path)
         name = clean_attachment_filename(original_name)
         if not name and basename.startswith(_RELAY_MEDIA_PREFIX):
@@ -2771,14 +2639,19 @@ class GatewayInboundMixin(
         # run_conversation site; derive it here only for tests and legacy standalone callers.
         session_key = session_key or self._session_key_for_source(source)
         # Reset only this session's per-call buffer; other sessions may be concurrently preparing.
-        self._consume_pending_native_image_paths(session_key)
-
+        self._consume_pending_native_image_paths(session_key), consume_native_media(self, session_key)
+        from gateway.session_context_refs import authored_reference_context
+        # First, on the sender's own text: nothing added below (history, notes, quotes) is read for references.
+        if (attached := await authored_reference_context(self, event, source, session_key)) is None:
+            return None
         message_text = self._prefix_inbound_sender_context(event, source, message_text)
         image_paths, audio_paths, audio_file_paths, video_paths = self._classify_inbound_media(event, _pending_stt_prepared)
         if image_paths:
-            message_text = await self._enrich_inbound_images(event, source, session_key, message_text, image_paths)
+            enriched = await self._enrich_inbound_images(event, source, session_key, message_text, image_paths)
+            message_text = record_vision_note(event, message_text, enriched, image_paths)
         if audio_paths:
             message_text = await self._enrich_inbound_voice(event, source, message_text, audio_paths)
+        audio_file_paths, video_paths = await self._route_inbound_native_media(source, session_key, audio_file_paths, video_paths)
         # Keep current media after the recall boundary, not among discarded backfill.
         # The sender prefix stays on the caption, after the media notes.
         if channel_context := getattr(event, "channel_context", None):
@@ -2786,13 +2659,7 @@ class GatewayInboundMixin(
         message_text = self._prepend_inbound_media_file_notes(
             message_text, audio_file_paths, video_paths, self._inbound_original_names(event))
         message_text = self._prepend_inbound_document_notes(event, message_text)
-        from gateway.session_context_refs import turn_references
-        message_text = await turn_references(self, event, source, session_key, message_text)
-        if message_text is None:
-            return None
-        # After expansion: the quoted reply is someone else's text and stays literal — an
-        # ``@file:`` inside it must never read a local file on the replier's behalf.
-        return self._prepend_inbound_reply_context(event, source, message_text)
+        return self._prepend_inbound_reply_context(event, source, f"{message_text}{attached}")
 
     async def _prepare_profile_scoped_inbound_message_text(
         self, *, event: MessageEvent, source: SessionSource, history: list[dict[str, Any]],
@@ -2823,8 +2690,19 @@ class GatewayInboundMixin(
             state.persistent.native_image_paths = []
         return paths
 
+    def _reply_is_private(self, event: Optional[MessageEvent]) -> bool:
+        """True when the adapter answering *event* says its reply has a private lane only this
+        process holds; restart recovery would re-run the turn into the public lane."""
+        return reply_is_private(self._delivery_adapter_for(getattr(event, "source", None)), event)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+
+    def _running_turn_reply_is_private(self, session_key: str) -> bool:
+        state = self._peek_session_state(session_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        return state is not None and self._reply_is_private(state.turn.running_event())
+
     async def _mark_durable_active_turn(self, event: MessageEvent, session_key: str) -> bool:
         """Persist the exact resolved routing key for this running turn."""
+        if self._reply_is_private(event):
+            return False
         try:
             token = await self.async_session_store.mark_turn_active(
                 session_key, human=bool(getattr(self, "_is_attended_turn_event", lambda _event: not event.internal)(event))
@@ -2918,7 +2796,7 @@ class GatewayInboundMixin(
         Description *and* local cache path are injected so the model understands the image without
         a tool call and can re-examine it with vision_analyze."""
         from tools.vision_tools import vision_analyze_tool
-        from agent.memory_context import sanitize_context
+        from session_rules.turns import sanitize_context
 
         analysis_prompt = (
             "Concisely describe this image in English using 2-4 sentences "
@@ -2977,7 +2855,7 @@ class GatewayInboundMixin(
     def _untranscribed_audio_note(path: str) -> str:
         """One minimal neutral marker for every STT failure. Never mention "no STT provider" or setup
         steps — persisted in history they make the model keep volunteering STT-setup advice."""
-        from tools.credential_files import to_agent_visible_cache_path
+        from terminal_backends.credential_files import to_agent_visible_cache_path
         agent_path = to_agent_visible_cache_path(os.path.abspath(path))
         return f"[voice message could not be transcribed automatically; the audio is available at: {agent_path}]"
 
@@ -3022,7 +2900,7 @@ class GatewayInboundMixin(
                 notes.append(f"[The user sent a voice message: {abs_path}{suffix}]")
             return (self._prepend_media_prefix("\n\n".join(notes), user_text) if notes else user_text), []
         try:
-            from tools.transcription_tools import transcribe_audio, transcribe_audio_local_fallback
+            from speech.transcription.transcriber import transcribe_audio, transcribe_audio_local_fallback
         except ModuleNotFoundError as e:
             logger.error("Transcription module unavailable: %s", e)
             return self._prepend_media_prefix("[voice message could not be transcribed]", user_text), []

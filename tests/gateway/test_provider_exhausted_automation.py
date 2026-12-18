@@ -12,7 +12,8 @@ import pytest
 from gateway import session_automation_retry as retry
 from gateway.session_automation_retry import provider_exhausted_unexecuted, retry_state
 from gateway.session_contract import SessionRef
-from hermes_state_runtime import get_session_admission, list_session_admissions
+from tests.fixtures.storage_holder import raw_holder
+from tests.gateway.test_automation_runtime_retry import get_session_admission, list_session_admissions
 from tests.gateway.test_automation_notification_category import _native_owner
 
 _BOUNDARY = {'role': 'assistant', 'content': '', 'display_kind': 'failed_turn',
@@ -76,13 +77,19 @@ def test_only_a_toolless_provider_exhaustion_is_replayable(result, expected):
     assert provider_exhausted_unexecuted(result) is expected
 
 
+def _use_retry_clock(monkeypatch, clock):
+    time = SimpleNamespace(time=lambda: clock.now)
+    monkeypatch.setattr(retry, 'time', time)
+    monkeypatch.setattr('persistence.sqlite.authority._automation_retry.time', time)
+
+
 async def _drive(tmp_path, monkeypatch, result_for_first_run):
     """A delegation result admitted behind a human seed; the first run returns *result_for_first_run*."""
     from gateway.session_results import execution_result
     runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, 'seed')
     ref = SessionRef(authority.profile_id, metadata['gateway_session_id'])
     clock = SimpleNamespace(now=1000.0)
-    monkeypatch.setattr(retry, 'time', SimpleNamespace(time=lambda: clock.now))
+    _use_retry_clock(monkeypatch, clock)
     seen = []
 
     async def execute(event):
@@ -113,10 +120,10 @@ async def test_the_226344_receipt_is_requeued_with_backoff_then_delivered_once(t
         live = authority.sessions[ref.session_id]
         row, _ = await authority._claim_next(ref, live)
         assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
-        queued, = list_session_admissions(authority.db, session_id=ref.session_id)
+        queued, = list_session_admissions(authority, session_id=ref.session_id)
         assert queued['admission_id'] == row['admission_id'] and queued['status'] == 'queued'
         # Floored at the provider's own reset, not retried inside the outage.
-        assert retry_state(authority.db, row['admission_id']) == {
+        assert retry_state(authority.persistence, row['admission_id']) == {
             'attempt': 1, 'exhausted': True, 'since': 1000.0, 'due_at': 1120.0}
         assert seen == []
 
@@ -125,12 +132,12 @@ async def test_the_226344_receipt_is_requeued_with_backoff_then_delivered_once(t
         clock.now = 1120.0
         await authority._drain(ref)
         assert len(seen) == 1 and 'Finished research' in seen[0]
-        assert list_session_admissions(authority.db, session_id=ref.session_id) == []
-        settled = get_session_admission(authority.db, admission_id=row['admission_id'])
+        assert list_session_admissions(authority, session_id=ref.session_id) == []
+        settled = get_session_admission(authority, admission_id=row['admission_id'])
         assert (settled['status'], settled['outcome']) == ('terminal', 'completed')
-        assert retry_state(authority.db, row['admission_id']) == {}
+        assert retry_state(authority.persistence, row['admission_id']) == {}
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 async def _always_exhausted(_event):
@@ -147,8 +154,8 @@ async def test_kanban_wake_keeps_one_retry_across_legacy_admission_and_reset(tmp
     ref = SessionRef(authority.profile_id, metadata['gateway_session_id'])
     key = metadata['gateway_session_key']
     clock = SimpleNamespace(now=1000.0)
-    monkeypatch.setattr(retry, 'time', SimpleNamespace(time=lambda: clock.now))
-    with authority.db:
+    _use_retry_clock(monkeypatch, clock)
+    with authority.persistence:
         async def seed(_event):
             return None
         monkeypatch.setattr(runner, '_handle_message', seed)
@@ -162,22 +169,22 @@ async def test_kanban_wake_keeps_one_retry_across_legacy_admission_and_reset(tmp
         if not legacy_copy:
             row, _ = await authority._claim_next(ref, live)
             assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
-            before = retry_state(authority.db, row['admission_id'])
+            before = retry_state(authority.persistence, row['admission_id'])
             entry = runner.session_store.reset_session(key)
             await move_route_wakes(runner, key, ref.session_id)
             ref = SessionRef(authority.profile_id, entry.session_id)
             live = authority.sessions[ref.session_id]
-            moved, = list_session_admissions(authority.db, session_id=ref.session_id)
-            assert retry_state(authority.db, moved['admission_id']) == before
-            assert retry_state(authority.db, row['admission_id']) == {}
+            moved, = list_session_admissions(authority, session_id=ref.session_id)
+            assert retry_state(authority.persistence, moved['admission_id']) == before
+            assert retry_state(authority.persistence, row['admission_id']) == {}
             assert (await authority._claim_next(ref, live))[0] == 'automation_wait'
             clock.now = before['due_at']
         row, _ = await authority._claim_next(ref, live)
         response, outcome = await authority._execute_claimed(ref, live, row)
         assert outcome != 'deferred'
         await settle_and_deliver(authority, live, ref, row, response, outcome)
-        assert get_session_admission(authority.db, admission_id=row['admission_id'])['outcome'] == 'failed'
-        assert not list_session_admissions(authority.db, session_id=ref.session_id)
+        assert get_session_admission(authority, admission_id=row['admission_id'])['outcome'] == 'failed'
+        assert not list_session_admissions(authority, session_id=ref.session_id)
 
 
 @pytest.mark.asyncio
@@ -191,18 +198,18 @@ async def test_a_failed_turn_that_ran_tools_is_not_requeued_and_leaves_a_recover
         assert outcome != 'deferred'
         from gateway.session_settlement_recovery import settle_and_deliver
         await settle_and_deliver(authority, live, ref, row, response, outcome)
-        settled = get_session_admission(authority.db, admission_id=row['admission_id'])
+        settled = get_session_admission(authority, admission_id=row['admission_id'])
         assert (settled['status'], settled['outcome']) == ('terminal', 'failed')
-        assert list_session_admissions(authority.db, session_id=ref.session_id) == []
-        assert retry_state(authority.db, row['admission_id']) == {}
+        assert list_session_admissions(authority, session_id=ref.session_id) == []
+        assert retry_state(authority.persistence, row['admission_id']) == {}
         assert seen == []
-        with authority.db._read_ctx() as conn:
+        with raw_holder(authority.persistence)._read_ctx() as conn:
             tail = conn.execute("SELECT content, display_kind FROM messages WHERE content LIKE ? "
                                 "ORDER BY id DESC LIMIT 1", ('%rate or credit limit%',)).fetchone()
         assert tail is not None and tail[1] == 'failed_turn'
         assert 'verify their effects' in tail[0] and 'delegation deleg-exhausted' in tail[0]
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -212,19 +219,19 @@ async def test_a_second_exhaustion_is_not_re_offered_and_leaves_a_recovery_note(
         live = authority.sessions[ref.session_id]
         row, _ = await authority._claim_next(ref, live)
         assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
-        clock.now = retry_state(authority.db, row['admission_id'])['due_at']
+        clock.now = retry_state(authority.persistence, row['admission_id'])['due_at']
         runner._handle_message = _always_exhausted
         row, _ = await authority._claim_next(ref, live)
         response, outcome = await authority._execute_claimed(ref, live, row)
         assert outcome != 'deferred'
         from gateway.session_settlement_recovery import settle_and_deliver
         await settle_and_deliver(authority, live, ref, row, response, outcome)
-        settled = get_session_admission(authority.db, admission_id=row['admission_id'])
+        settled = get_session_admission(authority, admission_id=row['admission_id'])
         assert (settled['status'], settled['outcome']) == ('terminal', 'failed')
-        assert retry_state(authority.db, row['admission_id']) == {}
+        assert retry_state(authority.persistence, row['admission_id']) == {}
         assert seen == []
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -247,23 +254,23 @@ async def test_a_stop_accepted_before_exhaustion_settles_the_claim_interrupted_n
         assert outcome != 'deferred'
         from gateway.session_settlement_recovery import settle_and_deliver
         await settle_and_deliver(authority, live, ref, row, response, outcome)
-        settled = get_session_admission(authority.db, admission_id=row['admission_id'])
+        settled = get_session_admission(authority, admission_id=row['admission_id'])
         assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
-        assert retry_state(authority.db, row['admission_id']) == {}
+        assert retry_state(authority.persistence, row['admission_id']) == {}
         assert seen == []
         assert _stopped_note(authority) is not None  # the transcript says the Stop ended the work
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 def _stopped_note(authority):
-    with authority.db._read_ctx() as conn:
+    with raw_holder(authority.persistence)._read_ctx() as conn:
         return conn.execute("SELECT content FROM messages WHERE content LIKE ? ORDER BY id DESC LIMIT 1",
                             ('%waiting to be retried and was stopped%',)).fetchone()
 
 
 def _durable_stops(authority):
-    with authority.db._read_ctx() as conn:
+    with raw_holder(authority.persistence)._read_ctx() as conn:
         return {key.removeprefix('automation_stop:'): float(value) for key, value in conn.execute(
             "SELECT key, value FROM state_meta WHERE key LIKE 'automation_stop:%'")}
 
@@ -295,7 +302,7 @@ async def test_post_turn_hook_never_copies_an_exhausted_automation_event(tmp_pat
         assert exhausted_re_offer(SimpleNamespace(), _receipt_226344()) is None
 
         # The re-offer's own claim: spent, so the hook reports no retry even after the clock clears.
-        clock.now = retry_state(authority.db, row['admission_id'])['due_at']
+        clock.now = retry_state(authority.persistence, row['admission_id'])['due_at']
         runner._handle_message = capture
         row, _ = await authority._claim_next(ref, live)
         await authority._execute_claimed(ref, live, row)
@@ -303,7 +310,7 @@ async def test_post_turn_hook_never_copies_an_exhausted_automation_event(tmp_pat
         assert second is not first
         assert exhausted_re_offer(second, _receipt_226344()) is False
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -315,9 +322,9 @@ async def test_a_human_turn_that_hits_a_rate_limit_is_never_re_offered(tmp_path,
         human = {**row, 'payload': {'text': 'hi'}, 'source': 'human'}
         assert not retry.is_automation(human)
         await defer_claimed_refusal(authority, ref, human, _receipt_226344())  # settles, never raises Deferred
-        assert retry_state(authority.db, row['admission_id']) == {}
+        assert retry_state(authority.persistence, row['admission_id']) == {}
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -428,7 +435,7 @@ async def test_a_turn_a_person_steered_into_is_not_re_offered(tmp_path, monkeypa
         if kind == 'queued':
             authority.steer_transfers[ref.session_id] = (row['generation'], {'steered-admission': True})
         else:
-            authority.pending_steers[ref.session_id] = (row['generation'], ['latched text'])
+            authority.pending_steers[ref.session_id] = (row['generation'], [('latched text', None)])
             if kind == 'adopted':
                 from tests.gateway.test_prompt_queued_controls import Agent
                 agent = Agent()
@@ -436,40 +443,41 @@ async def test_a_turn_a_person_steered_into_is_not_re_offered(tmp_path, monkeypa
                 assert agent.steers == ['latched text']
         _, outcome = await authority._execute_claimed(ref, live, row)
         assert outcome != 'deferred'
-        assert retry_state(authority.db, row['admission_id']) == {}
+        assert retry_state(authority.persistence, row['admission_id']) == {}
         assert seen == []
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
 async def test_late_queued_steer_stays_in_fifo_while_exhaustion_commits(tmp_path, monkeypatch):
     from gateway.session_contract import SessionActor
     from gateway.session_queued_controls import steer_queued
-    from hermes_state_runtime import RuntimeStoreError, admit_session_input
+    from persistence.core.errors import AuthorityRefusal
     from tests.gateway.test_prompt_queued_controls import Agent, interactive
     _runner, authority, ref, _clock, _seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
     actor = SessionActor('viewer', authority.profile_id, frozenset({'session:control', 'session:submit'}), 'viewer')
     connection = SimpleNamespace(actor=actor, authority=authority)
     commit = retry._commit_refusal
-    with authority.db:
+    with authority.persistence:
         live = authority.sessions[ref.session_id]
         row, _ = await authority._claim_next(ref, live)
-        interactive(authority.db, ref.session_id)
+        interactive(authority.persistence, ref.session_id)
         authority.adopt_agent(ref.session_id, row['generation'], Agent())
-        follow = admit_session_input(authority.db, epoch=authority.epoch, session_id=ref.session_id,
-                                     principal_id='viewer', request_id='follow', payload={'text': 'follow'})
+        follow, _ = authority.persistence.admissions.admit(
+            epoch=authority.epoch, session_id=ref.session_id, principal_id='viewer',
+            request_id='follow', payload={'text': 'follow'})
 
         async def steer_during_commit(*args, **kwargs):
             try:
-                await steer_queued(connection, ref, {'admission_id': follow['admission_id']})
-            except RuntimeStoreError as exc:
+                await steer_queued(connection, ref, {'admission_id': follow.admission_id})
+            except AuthorityRefusal as exc:
                 assert exc.reason == 'steer_unavailable'
             return await commit(*args, **kwargs)
 
         monkeypatch.setattr(retry, '_commit_refusal', steer_during_commit)
         assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
-        pending = get_session_admission(authority.db, admission_id=follow['admission_id'])
+        pending = get_session_admission(authority, admission_id=follow.admission_id)
         assert (pending['status'], pending['outcome']) == ('queued', None)
         assert ref.session_id not in authority.steer_transfers
 
@@ -478,7 +486,7 @@ async def test_late_queued_steer_stays_in_fifo_while_exhaustion_commits(tmp_path
 async def test_stop_during_cooldown_stops_only_the_exhausted_wake(tmp_path, monkeypatch):
     from gateway.session_automation import admit_route_wake
     runner, authority, ref, _clock, seen = await _drive(tmp_path, monkeypatch, _receipt_226344())
-    with authority.db:
+    with authority.persistence:
         live = authority.sessions[ref.session_id]
         row, _ = await authority._claim_next(ref, live)
         assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
@@ -487,7 +495,7 @@ async def test_stop_during_cooldown_stops_only_the_exhausted_wake(tmp_path, monk
         await runner._hm_stop_owner_turn(live.route)
         assert 'route:' + live.route in _durable_stops(authority)
         await authority._drain(ref)  # due now: no cooldown wait for a stopped re-offer
-        assert get_session_admission(authority.db, admission_id=row['admission_id'])['outcome'] == 'interrupted'
+        assert get_session_admission(authority, admission_id=row['admission_id'])['outcome'] == 'interrupted'
         assert seen == ['fresh']
 
 
@@ -502,7 +510,7 @@ async def test_shutdown_requeue_preserves_spent_exhaustion_budget(tmp_path, monk
         execution_result.get()['result'] = dict(interrupted=True, api_calls=0, messages=[],
                                                 interrupt_message=_INTERRUPT_REASON_GATEWAY_RESTART)
 
-    with authority.db:
+    with authority.persistence:
         live = authority.sessions[ref.session_id]
         row, _ = await authority._claim_next(ref, live)
         assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
@@ -510,8 +518,8 @@ async def test_shutdown_requeue_preserves_spent_exhaustion_budget(tmp_path, monk
         monkeypatch.setattr(runner, '_handle_message', shutdown)
         row, _ = await authority._claim_next(ref, live)
         assert await authority._run_claimed(ref, live, row)
-        assert get_session_admission(authority.db, admission_id=row['admission_id'])['status'] == 'queued'
-        assert retry_state(authority.db, row['admission_id'])['exhausted']
+        assert get_session_admission(authority, admission_id=row['admission_id'])['status'] == 'queued'
+        assert retry_state(authority.persistence, row['admission_id'])['exhausted']
         runner._draining = False
         monkeypatch.setattr(runner, '_handle_message', _always_exhausted)
         row, _ = await authority._claim_next(ref, live)
@@ -569,17 +577,17 @@ async def test_a_stop_accepted_while_the_requeue_commits_never_runs_the_re_offer
         await asyncio.gather(*mutation_tasks(authority))
         assert retry._request_key(row) in _durable_stops(authority)
         await authority._drain(ref)
-        settled = get_session_admission(authority.db, admission_id=row['admission_id'])
+        settled = get_session_admission(authority, admission_id=row['admission_id'])
         assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
         assert _completions(frames) == [(row['admission_id'], 'cancelled')]  # the ordinary Stop completion
-        assert retry_state(authority.db, row['admission_id']) == {}
+        assert retry_state(authority.persistence, row['admission_id']) == {}
         clock.now += 3600
         await authority._drain(ref)
         assert seen == []
-        assert list_session_admissions(authority.db, session_id=ref.session_id) == []
+        assert list_session_admissions(authority, session_id=ref.session_id) == []
     finally:
         release.set()
-        authority.db.close()
+        authority.persistence.close()
 
 
 def test_a_goal_or_loop_wake_gets_no_not_run_again_note_because_its_owner_re_arms_it():
@@ -605,7 +613,7 @@ async def test_stop_ends_a_cooldown_that_a_reset_or_shutdown_requeue_restamped(t
     ref = SessionRef(authority.profile_id, metadata['gateway_session_id'])
     key = metadata['gateway_session_key']
     clock = SimpleNamespace(now=1000.0)
-    monkeypatch.setattr(retry, 'time', SimpleNamespace(time=lambda: clock.now))
+    _use_retry_clock(monkeypatch, clock)
     ran = []
 
     async def seed(_event):
@@ -619,7 +627,7 @@ async def test_stop_ends_a_cooldown_that_a_reset_or_shutdown_requeue_restamped(t
     async def record(event):
         ran.append(event.text)
 
-    with authority.db:
+    with authority.persistence:
         monkeypatch.setattr(runner, '_handle_message', seed)
         await authority._drain(ref)
         assert await admit_route_wake(runner, adapter, source, 'WAKE', 'kanban-wake')
@@ -633,17 +641,17 @@ async def test_stop_ends_a_cooldown_that_a_reset_or_shutdown_requeue_restamped(t
             ref = SessionRef(authority.profile_id, entry.session_id)
             live = authority.sessions[ref.session_id]
         else:
-            clock.now = retry_state(authority.db, row['admission_id'])['due_at']
+            clock.now = retry_state(authority.persistence, row['admission_id'])['due_at']
             monkeypatch.setattr(runner, '_handle_message', shutdown)
             row, _ = await authority._claim_next(ref, live)
             assert await authority._run_claimed(ref, live, row)
             runner._draining = False
-        waiting, = list_session_admissions(authority.db, session_id=ref.session_id)
+        waiting, = list_session_admissions(authority, session_id=ref.session_id)
         assert waiting['status'] == 'queued' and waiting['owner_epoch'] is not None
         await runner._hm_stop_owner_turn(live.route)
         monkeypatch.setattr(runner, '_handle_message', record)
         await authority._drain(ref)
-        settled = get_session_admission(authority.db, admission_id=waiting['admission_id'])
+        settled = get_session_admission(authority, admission_id=waiting['admission_id'])
         assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
         clock.now += 3600
         await authority._drain(ref)
@@ -663,11 +671,11 @@ async def test_a_stop_racing_the_re_offer_claim_never_lets_it_run(tmp_path, monk
         retry.note_route_stop(authority, ref)  # the interrupt found no running handle
         execution_result.get()['result'] = {'pre_execution_runtime_refusal': True, 'api_calls': 0, 'messages': []}
 
-    with authority.db:
+    with authority.persistence:
         live = authority.sessions[ref.session_id]
         row, _ = await authority._claim_next(ref, live)
         assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
-        clock.now = retry_state(authority.db, row['admission_id'])['due_at']
+        clock.now = retry_state(authority.persistence, row['admission_id'])['due_at']
         claimed, _ = await authority._claim_next(ref, live)
         if race == 'running':
             await runner._hm_stop_owner_turn(live.route)
@@ -675,9 +683,9 @@ async def test_a_stop_racing_the_re_offer_claim_never_lets_it_run(tmp_path, monk
             return
         monkeypatch.setattr(runner, '_handle_message', stop_mid_claim)
         assert await authority._run_claimed(ref, live, claimed)
-        assert get_session_admission(authority.db, admission_id=row['admission_id'])['status'] == 'queued'
+        assert get_session_admission(authority, admission_id=row['admission_id'])['status'] == 'queued'
         await authority._drain(ref)  # due now: the stamp postdates the failed claim
-        settled = get_session_admission(authority.db, admission_id=row['admission_id'])
+        settled = get_session_admission(authority, admission_id=row['admission_id'])
         assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
         assert seen == []
 
@@ -711,13 +719,13 @@ async def test_a_cancelled_stop_still_ends_the_re_offer(tmp_path, monkeypatch):
             await task
         await asyncio.gather(*mutation_tasks(authority))
         await authority._drain(ref)
-        settled = get_session_admission(authority.db, admission_id=row['admission_id'])
+        settled = get_session_admission(authority, admission_id=row['admission_id'])
         assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
         assert _completions(frames)[-1] == (row['admission_id'], 'cancelled')  # the ordinary Stop completion
         assert seen == []
     finally:
         release.set()
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -759,15 +767,15 @@ async def test_a_stop_after_a_committed_then_raised_requeue_still_ends_it(tmp_pa
             assert await task == (None, 'deferred')
         await asyncio.gather(*mutation_tasks(authority))
         await authority._drain(ref)
-        settled = get_session_admission(authority.db, admission_id=row['admission_id'])
+        settled = get_session_admission(authority, admission_id=row['admission_id'])
         assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
-        assert retry_state(authority.db, row['admission_id']) == {}
+        assert retry_state(authority.persistence, row['admission_id']) == {}
         clock.now += 3600
         await authority._drain(ref)
         assert seen == []
     finally:
         release.set()
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -783,10 +791,10 @@ async def test_a_natively_steered_turn_is_not_re_offered(tmp_path, monkeypatch):
         agent._turn_user_intervened = True
         _, outcome = await authority._execute_claimed(ref, live, row)
         assert outcome != 'deferred'
-        assert retry_state(authority.db, row['admission_id']) == {}
+        assert retry_state(authority.persistence, row['admission_id']) == {}
         assert seen == []
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -812,12 +820,12 @@ async def test_a_chain_tail_without_goal_metadata_never_replays_the_opener(tmp_p
         row, _ = await authority._claim_next(ref, live)
         _, outcome = await authority._execute_claimed(ref, live, row)
         assert outcome != 'deferred'
-        assert retry_state(authority.db, row['admission_id']) == {}
+        assert retry_state(authority.persistence, row['admission_id']) == {}
         assert seen == []
         event = SimpleNamespace(metadata={}, _exhausted_reoffer_spent=False)
         assert retry.legacy_retry_verdict(event, dict(_receipt_226344(), queued_followup=True)) is False
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 def test_mark_chain_followup_marks_the_executor_capture():
@@ -903,9 +911,9 @@ async def test_a_preempted_unseen_delegation_is_still_re_offered(tmp_path, monke
         authority.adopt_agent(ref.session_id, row['generation'], agent)
         agent._turn_user_intervened = True
         assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
-        assert get_session_admission(authority.db, admission_id=row['admission_id'])['status'] == 'queued'
+        assert get_session_admission(authority, admission_id=row['admission_id'])['status'] == 'queued'
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -942,10 +950,10 @@ async def test_a_zero_call_exhaustion_does_not_bypass_the_proof_as_an_unseen_com
         row, _ = await authority._claim_next(ref, live)
         _, outcome = await authority._execute_claimed(ref, live, row)
         assert outcome != 'deferred'
-        assert retry_state(authority.db, row['admission_id']) == {}
+        assert retry_state(authority.persistence, row['admission_id']) == {}
         assert seen == []
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -968,7 +976,7 @@ async def test_a_cancelled_stop_still_interrupts_a_claim_that_read_the_clock_fir
         live = authority.sessions[ref.session_id]
         row, _ = await authority._claim_next(ref, live)
         assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
-        clock.now = retry_state(authority.db, row['admission_id'])['due_at']
+        clock.now = retry_state(authority.persistence, row['admission_id'])['due_at']
         claimed, _ = await authority._claim_next(ref, live)
         monkeypatch.setattr(retry, '_durable_write', slow)
         task = asyncio.create_task(runner._hm_stop_owner_turn(live.route))
@@ -982,7 +990,7 @@ async def test_a_cancelled_stop_still_interrupts_a_claim_that_read_the_clock_fir
         assert 'route:' + live.route in _durable_stops(authority)
     finally:
         release.set()
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -1014,11 +1022,11 @@ async def test_a_stop_stamp_survives_repeated_storage_failures_and_a_restart(tmp
         retry._stops(authority).clear()  # a restart keeps only state.db
         clock.now += 3600
         await authority._drain(ref)
-        settled = get_session_admission(authority.db, admission_id=row['admission_id'])
+        settled = get_session_admission(authority, admission_id=row['admission_id'])
         assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
         assert seen == []
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -1044,7 +1052,7 @@ async def test_a_deferred_claim_releases_its_post_delivery_cleanup(tmp_path, mon
         assert row['admission_id'] not in session_ingress._registry(authority, 'post_deliveries')
         assert row['admission_id'] not in session_ingress._registry(authority, 'waiter_post_deliveries')
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 def test_a_timed_out_tail_after_a_successful_opener_keeps_its_owner_recorded_failure():
@@ -1102,10 +1110,10 @@ async def test_a_cooldown_expiring_while_the_stop_mark_retries_never_runs_the_re
         monkeypatch.setattr(retry, '_durable_write', flaky)
         stop = asyncio.create_task(runner._hm_stop_owner_turn(live.route))
         await asyncio.wait_for(failing.wait(), 30)
-        clock.now = retry_state(authority.db, row['admission_id'])['due_at']
+        clock.now = retry_state(authority.persistence, row['admission_id'])['due_at']
         assert _durable_stops(authority) == {}
         await authority._drain(ref)  # crosses the deadline between failed and successful mark attempts
-        settled = get_session_admission(authority.db, admission_id=row['admission_id'])
+        settled = get_session_admission(authority, admission_id=row['admission_id'])
         assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
         assert seen == []
         allow.set()
@@ -1115,7 +1123,7 @@ async def test_a_cooldown_expiring_while_the_stop_mark_retries_never_runs_the_re
         assert 'route:' + live.route in _durable_stops(authority)
     finally:
         allow.set()
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -1129,16 +1137,16 @@ async def test_a_stop_during_cooldown_leaves_a_named_recovery_note(tmp_path, mon
         assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
         await runner._hm_stop_owner_turn(live.route)
         await authority._drain(ref)
-        settled = get_session_admission(authority.db, admission_id=row['admission_id'])
+        settled = get_session_admission(authority, admission_id=row['admission_id'])
         assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
         assert seen == []
-        with authority.db._read_ctx() as conn:
+        with raw_holder(authority.persistence)._read_ctx() as conn:
             tail = conn.execute("SELECT content, display_kind FROM messages WHERE content LIKE ? "
                                 "ORDER BY id DESC LIMIT 1", ('%waiting to be retried%',)).fetchone()
         assert tail is not None and tail[1] == 'failed_turn'
         assert 'delegation deleg-exhausted' in tail[0] and 'not run again' in tail[0]
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -1166,7 +1174,7 @@ async def test_an_unreadable_retry_clock_at_claim_is_retried_not_settled_failed(
         assert failures == [True]
         assert outcome == 'deferred'  # the first run is the exhaustion; the claim itself did not fail
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 async def _true():
@@ -1186,7 +1194,7 @@ async def test_a_route_rotation_during_a_stop_write_backoff_never_runs_the_re_of
     ref = SessionRef(authority.profile_id, metadata['gateway_session_id'])
     key = metadata['gateway_session_key']
     clock = SimpleNamespace(now=1000.0)
-    monkeypatch.setattr(retry, 'time', SimpleNamespace(time=lambda: clock.now))
+    _use_retry_clock(monkeypatch, clock)
     monkeypatch.setattr(retry, '_WRITE_RETRY_MIN_S', 0.01)
     monkeypatch.setattr(retry, '_WRITE_RETRY_MAX_S', 0.01)
     write, failing, allow = retry._durable_write, asyncio.Event(), threading.Event()
@@ -1221,22 +1229,22 @@ async def test_a_route_rotation_during_a_stop_write_backoff_never_runs_the_re_of
         await move_route_wakes(runner, key, ref.session_id)
         ref = SessionRef(authority.profile_id, entry.session_id)
         live = authority.sessions[ref.session_id]
-        waiting, = list_session_admissions(authority.db, session_id=ref.session_id)
+        waiting, = list_session_admissions(authority, session_id=ref.session_id)
         assert waiting['admission_id'] != row['admission_id'] and waiting['status'] == 'queued'
         if restart:
             allow.set()
             await asyncio.gather(*mutation_tasks(authority), return_exceptions=True)
             assert 'route:' + key in _durable_stops(authority)
             retry._stops(authority).clear()  # a restart keeps only state.db
-        clock.now = retry_state(authority.db, waiting['admission_id'])['due_at']
+        clock.now = retry_state(authority.persistence, waiting['admission_id'])['due_at']
         monkeypatch.setattr(runner, '_handle_message', record)
         await authority._drain(ref)
-        settled = get_session_admission(authority.db, admission_id=waiting['admission_id'])
+        settled = get_session_admission(authority, admission_id=waiting['admission_id'])
         assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
         assert ran == []
     finally:
         allow.set()
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -1258,7 +1266,7 @@ async def test_a_stop_landing_while_the_claim_reads_its_clock_is_still_honored(t
         live = authority.sessions[ref.session_id]
         row, _ = await authority._claim_next(ref, live)
         assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
-        clock.now = retry_state(authority.db, row['admission_id'])['due_at']
+        clock.now = retry_state(authority.persistence, row['admission_id'])['due_at']
         monkeypatch.setattr(retry, '_claim_view', held)
         claimed, _ = await authority._claim_next(ref, live)
         run = asyncio.create_task(authority._execute_claimed(ref, live, claimed))
@@ -1269,12 +1277,12 @@ async def test_a_stop_landing_while_the_claim_reads_its_clock_is_still_honored(t
         response, outcome = await run
         from gateway.session_settlement_recovery import settle_and_deliver
         await settle_and_deliver(authority, live, ref, claimed, response, outcome)
-        settled = get_session_admission(authority.db, admission_id=row['admission_id'])
+        settled = get_session_admission(authority, admission_id=row['admission_id'])
         assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
         assert seen == []
     finally:
         release.set()
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.parametrize('native', [
@@ -1302,11 +1310,11 @@ async def test_a_local_failed_delegation_re_offer_is_not_a_second_unattended_wak
     from tests.gateway.test_session_end_delegations import _admissions, _local
     from tests.gateway.test_unviewed_completion_notes import _target
     from tests.gateway.test_unviewed_delegation_failure_turn import _batch, _notes
-    from tools import async_delegation as delegation
+    from agent.subagents import background as delegation
     delegation._reset_for_tests()
     runner, authority, ref, _actor = await _local(tmp_path, monkeypatch)
     clock = SimpleNamespace(now=1000.0)
-    monkeypatch.setattr(retry, 'time', SimpleNamespace(time=lambda: clock.now))
+    _use_retry_clock(monkeypatch, clock)
     seen = []
 
     async def handle(event):
@@ -1327,13 +1335,13 @@ async def test_a_local_failed_delegation_re_offer_is_not_a_second_unattended_wak
         row, _ = await authority._claim_next(ref, live)
         assert await authority._execute_claimed(ref, live, row) == (None, 'deferred')
         assert _admissions(authority, ref)[0]['status'] == 'queued'
-        assert retry_state(authority.db, row['admission_id'])['exhausted']
+        assert retry_state(authority.persistence, row['admission_id'])['exhausted']
         assert live.unattended_wakes == UNATTENDED_WAKE_LIMIT
         if stopped:
             retry.note_route_stop(authority, ref)
-        clock.now = retry_state(authority.db, row['admission_id'])['due_at']
+        clock.now = retry_state(authority.persistence, row['admission_id'])['due_at']
         await authority._drain(ref)
-        settled = get_session_admission(authority.db, admission_id=row['admission_id'])
+        settled = get_session_admission(authority, admission_id=row['admission_id'])
         assert _notes(authority, target, 'deleg_exhausted') == []
         if stopped:
             assert (settled['status'], settled['outcome']) == ('terminal', 'interrupted')
@@ -1344,4 +1352,4 @@ async def test_a_local_failed_delegation_re_offer_is_not_a_second_unattended_wak
             assert live.unattended_wakes == UNATTENDED_WAKE_LIMIT
     finally:
         delegation._reset_for_tests()
-        authority.db.close()
+        authority.persistence.close()

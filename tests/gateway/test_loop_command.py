@@ -13,9 +13,8 @@ from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
-from hermes_cli import goals, loops
-
-
+from hermes_cli import loops
+from hermes_cli.goals import manager as goals
 class _FakeSessionEntry:
     session_id = "sid-gateway-loop"
 
@@ -36,6 +35,7 @@ def loop_env(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("DISCORD_ALLOWED_USERS", "u")
     goals._DB_CACHE.clear()
     # Pre-warm the SessionDB cache from this sync (non-loop) context. Inside
     # the async tests, a cold cache makes GoalManager.set() kick the bounded
@@ -332,8 +332,7 @@ async def test_failed_turn_with_text_never_drives_goal_or_until_judge(loop_env, 
     goal judge must not run on it (it burned the whole turn budget in seconds) and the /loop tick is
     released with no text, so a --until judge never grades it; the loop still reschedules."""
     from gateway.session_results import execution_result
-    from hermes_cli import goals
-
+    from hermes_cli.goals import manager as goals
     runner = _make_runner()
     await GatewayRunner._handle_loop_command(runner, _make_event("/loop 5m poll CI --until CI is green"))
     mgr = loops.LoopManager(session_id="sid-gateway-loop")
@@ -412,6 +411,7 @@ async def test_loop_wakeup_watcher_runs_every_sessiondb_call_off_loop_thread(loo
         thread_id=evt["thread_id"] or None, user_id=evt["user_id"], user_name=evt["user_name"],
     )
     runner._session_key_for_source = lambda source: "agent:main:discord:channel:chat-loop"
+    runner._is_user_authorized_for_source = lambda source: True  # the loop's sender is still allowed
 
     # A slash-command loop that is due now.
     await GatewayRunner._handle_loop_command(runner, _make_event("/loop 5m /status"))
@@ -472,11 +472,11 @@ async def test_loop_wakeup_watcher_runs_every_sessiondb_call_off_loop_thread(loo
 @pytest.mark.asyncio
 async def test_loop_wakeup_watcher_scans_owning_home_without_pre_admission_hydration(loop_env, monkeypatch, tmp_path):
     """Loop discovery reads the owning store without hydrating secrets before tick admission."""
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
 
     work_home = tmp_path / "profiles" / "work"
     work_home.mkdir(parents=True)
-    work_db = SessionDB(db_path=work_home / "state.db")
+    work_db = open_persistence(profile_scope(home=work_home))
     goals._DB_CACHE[str(work_home)] = work_db
 
     scopes = [(None, None), ("work", work_home)]
@@ -541,9 +541,9 @@ async def test_loop_wakeup_watcher_scans_owning_home_without_pre_admission_hydra
 
         # An ACTIVE loop row in the work profile's store opens the gate.
         await GatewayRunner._handle_loop_command(runner, _make_event("/loop 5m poll CI"))
-        raw = loops._get_session_db().get_meta("loop:sid-gateway-loop")
+        raw = loops._get_session_db().state_meta.get("loop:sid-gateway-loop")
         assert raw
-        work_db.set_meta("loop:sid-work-loop", raw)
+        work_db.state_meta.set("loop:sid-work-loop", raw)
         await _run_one_tick()
         assert entered == [], f"secret hydration preceded admission: {entered}"
         assert admitted == [
@@ -555,7 +555,7 @@ async def test_loop_wakeup_watcher_scans_owning_home_without_pre_admission_hydra
         entered.clear()
         cleared = loops.LoopState.from_json(raw)
         cleared.status = "cleared"
-        work_db.set_meta("loop:sid-work-loop", cleared.to_json())
+        work_db.state_meta.set("loop:sid-work-loop", cleared.to_json())
         admitted.clear()
         await _run_one_tick()
         assert entered == [], f"cleared loop row must not open the gate; got {entered}"
@@ -630,21 +630,27 @@ async def test_unstamped_turn_does_not_settle_a_tick_this_gateway_claimed(loop_e
 
 
 @pytest.mark.asyncio
-async def test_unstamped_turn_releases_a_tick_claimed_before_this_gateway_started(loop_env):
+async def test_unstamped_turn_releases_a_legacy_tick_claimed_before_this_gateway_started(loop_env):
     runner = _make_runner()
     await GatewayRunner._handle_loop_command(runner, _make_event("/loop 5m poll CI"))
     mgr = loops.LoopManager(session_id="sid-gateway-loop")
     assert mgr.state is not None
     mgr.state.next_due_at = time.time() - 1
     loops.save_loop("sid-gateway-loop", mgr.state)
-    assert loops.LoopManager(session_id="sid-gateway-loop").fire_tick() is not None
-    runner._gateway_started_at = time.time() + 1
+    assert mgr.fire_tick() is not None
+    # Legacy claims had no named admission that could still answer after recovery.
+    assert mgr.state.queued_turn
+    mgr.state.queued_turn = ""
+    loops.save_loop("sid-gateway-loop", mgr.state)
+    runner._gateway_started_at = mgr.state.last_fired_at + 1
 
     await GatewayRunner._post_turn_loop_completion(
         runner, session_entry=_FakeSessionEntry(), source=None,
         final_response="still polling", loop_tick=None,
     )
-    assert loops.load_loop("sid-gateway-loop").awaiting_response is False
+    recovered = loops.load_loop("sid-gateway-loop")
+    assert recovered.awaiting_response is False
+    assert recovered.status == "active" and recovered.ticks_fired == 1
 
 
 def test_slash_command_wake_is_fenced_after_its_tick_completes_but_not_after_a_pause(loop_env):

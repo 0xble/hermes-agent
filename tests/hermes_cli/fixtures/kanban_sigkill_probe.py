@@ -24,12 +24,11 @@ def main():
     from hermes_cli.kanban_db_connect import connect
     window = sys.argv[3]
     original_record = dispatch._set_worker_pid
-    original_spawn = dispatch._call_spawn_fn
 
     def spawn(*args, **kwargs):
         if window == 'claimed':
             barrier(root, 'dispatcher')
-        return original_spawn(*args, **kwargs)
+        return dispatch._default_spawn(*args, **kwargs)
 
     def record(*args, **kwargs):
         if window.startswith('spawned'):
@@ -38,11 +37,10 @@ def main():
         if window.startswith('recorded'):
             barrier(root, 'dispatcher')
 
-    dispatch._call_spawn_fn = spawn
     dispatch._set_worker_pid = record
     dispatch._worker_argv = lambda *_: [sys.executable, __file__, 'worker', str(root)]
     with closing(connect()) as conn:
-        dispatch.dispatch_once(conn, max_spawn=1)
+        dispatch.dispatch_once(conn, max_spawn=1, spawn_fn=spawn)
     raise AssertionError('dispatcher passed the kill barrier')
 
 

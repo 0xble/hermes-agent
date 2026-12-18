@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import goals
+from tests.fixtures.storage_seed import append_message, ensure_session
 
 
 CRITERION = "The recorded continuation timestamp is positive"
@@ -21,7 +22,7 @@ def recorded_session(tmp_path, monkeypatch):
     goals._DB_CACHE.clear()
     db = goals._get_session_db()
     assert db is not None
-    db.ensure_session(SESSION, source="cli")
+    ensure_session(db, SESSION, source="cli")
     yield db
     goals._DB_CACHE.clear()
 
@@ -50,7 +51,7 @@ def _goal():
 ])
 def test_completion_matches_recorded_result_text(recorded_session, output, proof):
     manager = _goal()
-    recorded_session.append_message(SESSION, "tool", output, tool_name="terminal")
+    append_message(recorded_session, SESSION, "tool", output, tool_name="terminal")
     result = manager.complete(reason="Measured result recorded", evidence={CRITERION: proof})
     assert result["ok"], result
     persisted = goals.load_goal(SESSION)
@@ -91,13 +92,13 @@ def test_completion_matches_recorded_result_text(recorded_session, output, proof
 ])
 def test_result_decoding_preserves_evidence_refusals(recorded_session, case, output, role, tool):
     if case == "stale":
-        recorded_session.append_message(SESSION, role, output, tool_name=tool)
+        append_message(recorded_session, SESSION, role, output, tool_name=tool)
     manager = _goal()
     if case == "foreign":
-        recorded_session.ensure_session("different-result-session", source="cli")
-        recorded_session.append_message("different-result-session", role, output, tool_name=tool)
+        ensure_session(recorded_session, "different-result-session", source="cli")
+        append_message(recorded_session, "different-result-session", role, output, tool_name=tool)
     elif case != "stale":
-        recorded_session.append_message(SESSION, role, output, tool_name=tool)
+        append_message(recorded_session, SESSION, role, output, tool_name=tool)
     result = manager.complete(reason="Attempt recorded completion", evidence={CRITERION: PROOF})
     assert not result["ok"], result
     assert result["error_code"] == "completion_unproven"

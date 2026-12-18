@@ -16,8 +16,7 @@ from gateway.copy_blocks import (
     strip_copy_blocks,
 )
 from gateway.platforms.base import BasePlatformAdapter
-from gateway.run_notifications import GatewayNotificationsMixin
-from gateway.run_turn import GatewayTurnMixin
+from gateway.run import GatewayRunner
 
 
 def test_extract_copy_blocks_preserves_body_and_order() -> None:
@@ -250,7 +249,7 @@ async def test_copy_block_failure_is_recorded_and_does_not_disappear() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("prefix", ["", "1. ", "  - "])
 async def test_streamed_copy_blocks_use_ledgered_delivery(prefix) -> None:
-    runner = object.__new__(GatewayTurnMixin)
+    runner = object.__new__(GatewayRunner)
     sent = []
 
     async def send_copy_blocks(event, session, blocks, metadata, record, **kwargs):
@@ -287,7 +286,7 @@ async def test_streamed_copy_blocks_use_ledgered_delivery(prefix) -> None:
 
 @pytest.mark.asyncio
 async def test_interrupted_turn_does_not_send_partial_copy_block() -> None:
-    runner = object.__new__(GatewayTurnMixin)
+    runner = object.__new__(GatewayRunner)
     sent = []
 
     async def send_copy_blocks(*args, **kwargs):
@@ -343,7 +342,7 @@ async def test_copy_block_ledger_rows_are_distinct_and_wrapped(monkeypatch) -> N
 async def test_queued_copy_blocks_keep_distinct_ledger_rows_and_never_resend_delivered_parts(monkeypatch) -> None:
     import gateway.delivery_ledger as ledger
 
-    runner = object.__new__(GatewayNotificationsMixin)
+    runner = object.__new__(GatewayRunner)
     adapter = object.__new__(_FakeAdapter)
     adapter.platform = "telegram"
     adapter._final_delivery_adapter = lambda _source: adapter
@@ -478,7 +477,7 @@ async def test_inline_copy_bodies_never_become_attachments(tmp_path) -> None:
 async def test_queued_inline_copy_body_never_sends_an_attachment(tmp_path) -> None:
     literal = tmp_path / "literal.txt"
     literal.write_text("x")
-    runner = object.__new__(GatewayNotificationsMixin)
+    runner = object.__new__(GatewayRunner)
     adapter = object.__new__(_FakeAdapter)
     adapter.platform = "discord"
     sends, media_texts = [], []
@@ -520,7 +519,7 @@ async def test_api_commentary_renders_copy_blocks_inline() -> None:
 
 @pytest.mark.asyncio
 async def test_interrupted_turn_keeps_partial_block_inline_and_literal() -> None:
-    runner = object.__new__(GatewayTurnMixin)
+    runner = object.__new__(GatewayRunner)
     adapter = object.__new__(_FakeAdapter)
     adapter.platform = "telegram"
     adapter._streaming_tts_turn_completed = lambda *_a, **_k: False
@@ -600,7 +599,7 @@ def test_filter_reset_replays_complete_text_without_a_held_prefix() -> None:
 
 @pytest.mark.asyncio
 async def test_interrupted_streamed_turn_does_not_repeat_inline_partial_copy_text() -> None:
-    runner = object.__new__(GatewayTurnMixin)
+    runner = object.__new__(GatewayRunner)
     sends = []
 
     async def send(chat_id, content, metadata=None, **_kwargs):
@@ -653,7 +652,6 @@ def test_only_separate_send_platforms_promise_separate_copy_messages() -> None:
 @pytest.mark.parametrize("body", ["[[as_document]]", "![literal](https://example.com/literal.png)"])
 def test_crash_left_reply_keeps_copy_bodies_literal(body) -> None:
     from types import SimpleNamespace
-    from gateway.run import GatewayRunner
     runner = object.__new__(GatewayRunner)
     origin = SimpleNamespace(platform="telegram", chat_id="c")
     content = f"Intro\n[[copy]]\n{body}\n[[/copy]]\n"
@@ -666,7 +664,7 @@ def test_crash_left_reply_keeps_copy_bodies_literal(body) -> None:
 @pytest.mark.asyncio
 async def test_queued_copy_refusal_without_a_ledger_keeps_the_completion_fallback(monkeypatch) -> None:
     import gateway.delivery_ledger as ledger
-    runner = object.__new__(GatewayNotificationsMixin)
+    runner = object.__new__(GatewayRunner)
     adapter = object.__new__(_FakeAdapter)
     adapter.platform = "telegram"
     adapter._final_delivery_adapter = lambda _source: adapter

@@ -16,8 +16,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from tools import file_tools as ft, process_registry as pr, terminal_tool as tt
-from tools.environments import ssh
+from tools.builtin.files import tool as ft
+from tools import terminal_tool as tt
+from terminal_backends import process_registry as pr
+from terminal_backends import ssh
+from tools import process_manage_tool
 
 
 @pytest.fixture
@@ -92,6 +95,7 @@ def peers(monkeypatch, tmp_path):
     monkeypatch.setattr(ssh, "_ensure_ssh_available", lambda: None)
     process_registry = pr.ProcessRegistry()
     monkeypatch.setattr(pr, "process_registry", process_registry)
+    monkeypatch.setattr(process_manage_tool, "process_registry", process_registry)  # bound at import
     monkeypatch.setattr(pr, "_checkpoint_path", lambda _p=tmp_path / "processes.json": _p)
     monkeypatch.setattr(process_registry, "_start_ssh_poller", lambda session: None)
     yield roots, logical, offline, calls, process_registry, home
@@ -111,7 +115,7 @@ def peers(monkeypatch, tmp_path):
 
 
 def call(name, args, *, task="raw-owner", session="chat"):
-    from tools.approval_context import set_current_session_key, reset_current_session_key
+    from approval.context import set_current_session_key, reset_current_session_key
     from model_tools import handle_function_call
     token = set_current_session_key(session)
     try:
@@ -225,7 +229,7 @@ def test_file_cwd_refresh_stale_hash_and_patch_provenance(peers):
 def test_concurrent_profiles_and_raw_task_cleanup(peers, tmp_path):
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
     from tools.node_execution import current_execution
-    from tools.terminal_tool_lifecycle import cleanup_vm
+    from terminal_backends.lifecycle import cleanup_vm
     roots, path, _, _, _, home = peers
     other_home = tmp_path / "profile-b"
     other_home.mkdir()
@@ -250,6 +254,7 @@ def test_concurrent_profiles_and_raw_task_cleanup(peers, tmp_path):
     for env in tt._active_environments.values():
         env._control_sockets = list
     cleanup_vm("raw-owner")
+    ft.clear_file_ops_cache("raw-owner")
     assert len(tt._active_environments) == 1
     survivor = next(iter(tt._active_environments.values()))
     assert survivor._hermes_profile_home == str(other_home)
@@ -265,7 +270,7 @@ def test_concurrent_profiles_and_raw_task_cleanup(peers, tmp_path):
 
 
 def test_denied_and_conflicting_scope_refuses_before_transport(peers):
-    from tools.terminal_scope import TerminalPolicyRefusal, set_terminal_scope, reset_terminal_scope
+    from terminal_backends.terminal_scope import TerminalPolicyRefusal, set_terminal_scope, reset_terminal_scope
     _, path, _, calls, *_ = peers
     token = set_terminal_scope(TerminalPolicyRefusal("fixture denied profile"))
     try:
@@ -296,7 +301,7 @@ def test_no_node_configuration_retains_local_public_behavior(peers, monkeypatch,
 
 
 def test_uncertain_terminal_transport_does_not_replay(peers, monkeypatch):
-    from tools.environments.base import EnvironmentConnectionError
+    from terminal_backends.environment import EnvironmentConnectionError
     roots, path, *_ = peers
     assert call("terminal", {"node": "macstudio", "command": "true"})["exit_code"] == 0
     original = ssh.SSHEnvironment._run_bash
@@ -314,7 +319,7 @@ def test_uncertain_terminal_transport_does_not_replay(peers, monkeypatch):
 
 
 def test_uncertain_background_public_handle_is_recoverable_without_replay(peers, monkeypatch):
-    from tools.environments.base import EnvironmentConnectionError
+    from terminal_backends.environment import EnvironmentConnectionError
     roots, path, *_ = peers
     assert call("terminal", {"node": "macbook", "command": "true"})["exit_code"] == 0
     original = ssh.SSHEnvironment._run_ssh
@@ -339,7 +344,7 @@ def test_uncertain_background_public_handle_is_recoverable_without_replay(peers,
 
 
 def test_unverified_named_write_fails_without_authorizing_rewrite(peers, monkeypatch):
-    from tools.file_operations import ShellFileOperations
+    from tools.builtin.files.operations import ShellFileOperations
     roots, path, *_ = peers
     result = call("read_file", {"node": "macstudio", "path": path + "/same.txt"})
     assert "content" in result, result
@@ -417,6 +422,7 @@ def test_background_public_dispatch_kill_and_checkpoint_recovery(peers, monkeypa
     recovered = pr.ProcessRegistry()
     monkeypatch.setattr(recovered, "_start_ssh_poller", lambda session: None)
     monkeypatch.setattr(pr, "process_registry", recovered)
+    monkeypatch.setattr(process_manage_tool, "process_registry", recovered)
     monkeypatch.setattr(recovered, "_detached_host_fate", lambda *a: pytest.fail("remote PID reached local liveness"))
     assert recovered.recover_from_checkpoint() == 1
     restored = recovered.get(handle)
@@ -441,7 +447,7 @@ def test_profiles_and_sessions_concurrently_keep_independent_state(peers):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
-    from tools.terminal_scope import set_terminal_scope, reset_terminal_scope
+    from terminal_backends.terminal_scope import set_terminal_scope, reset_terminal_scope
     roots, _, _, transports, registry, home = peers
     homes = [home.parent / f"profile-{i}" for i in range(2)]
     for profile in homes:
@@ -475,13 +481,16 @@ def test_profiles_and_sessions_concurrently_keep_independent_state(peers):
                 own = {handle for owner, handle in handles if owner == profile}
                 listed = call("process", {"action": "list", "node": "macstudio"})
                 assert {row["session_id"] for row in listed["processes"]} == own
+                # Check survival from the owning profile, including after the other profile's cleanup.
+                assert all(not registry._lookup_session(handle).exited for handle in own)
                 foreign = next(handle for owner, handle in handles if owner != profile)
                 before = len(transports)
                 denied = call("process", {"action": "kill", "session_id": foreign})
-                assert "different profile" in denied["error"] and len(transports) == before
+                assert denied == pr._not_found(foreign)
+                assert registry._lookup_session(foreign) is None
+                assert len(transports) == before
                 assert registry.kill_all("raw-owner", source="process.kill") == 2
                 if i == 0:
-                    assert all(not registry._lookup_session(h).exited for owner, h in handles if owner != profile)
                     assert "macstudio" in call("read_file", {"path": str(roots["macstudio"] / "same.txt")}, session="session-0")["content"]
                 else:
                     refused = call("write_file", {"path": str(roots["macstudio"] / "same.txt"), "content": "cross-profile"}, session="session-0")
@@ -489,7 +498,7 @@ def test_profiles_and_sessions_concurrently_keep_independent_state(peers):
             finally:
                 reset_hermes_home_override(token)
     finally:
-        from tools.terminal_tool_lifecycle import cleanup_vm
+        from terminal_backends.lifecycle import cleanup_vm
         for profile in homes:
             token = set_hermes_home_override(profile)
             try:
@@ -500,7 +509,7 @@ def test_profiles_and_sessions_concurrently_keep_independent_state(peers):
 
 
 def test_compaction_keeps_node_baselines_without_controller_stat(peers, monkeypatch):
-    import tools.file_tools_read_tracking as tracking
+    import tools.builtin.files.tracking as tracking
     roots, logical, _, _, _, _ = peers
     remote = roots["macstudio"] / "DIGEST.txt"
     remote.write_text("baseline\n")

@@ -361,14 +361,14 @@ def test_tool_handler_ignores_an_unbound_process_env_key(monkeypatch, engaged):
 
 
 def test_delegated_children_never_see_the_tool():
-    from tools.delegate_tool_toolsets import DELEGATE_BLOCKED_TOOLS, _blocked_toolsets_for_role
+    from agent.subagents.toolsets import DELEGATE_BLOCKED_TOOLS, _blocked_toolsets_for_role
     assert "fast_mode" in DELEGATE_BLOCKED_TOOLS
     assert "fast_mode" in _blocked_toolsets_for_role("leaf")
     assert "fast_mode" in _blocked_toolsets_for_role("orchestrator")
 
 
 def test_tool_is_only_in_chat_platform_bundles():
-    from toolsets import resolve_toolset
+    from tools.toolsets import resolve_toolset
     assert "fast_mode" in resolve_toolset("hermes-telegram")
     assert "fast_mode" in resolve_toolset("hermes-slack")
     for name in ("hermes-cli", "hermes-cron", "hermes-api-server"):
@@ -377,6 +377,6 @@ def test_tool_is_only_in_chat_platform_bundles():
 
 def test_plugin_platform_bundles_include_the_tool(monkeypatch):
     from gateway.platform_registry import platform_registry
-    from toolsets import _plugin_platform_bundle
+    from tools.toolsets import _plugin_platform_bundle
     monkeypatch.setattr(platform_registry, "is_registered", lambda name: name == "examplechat")
     assert "fast_mode" in _plugin_platform_bundle("hermes-examplechat")

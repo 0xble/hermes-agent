@@ -2,8 +2,8 @@
 
 A loop stops when the agent ends a wakeup reply with ``LOOP_COMPLETE`` on its own line, when
 ``--times N`` ticks have fired, when the ``--until`` judge rules the condition met, or when the
-``loops.max_ticks`` backstop pauses it. State lives in SessionDB ``state_meta`` (same contract as
-``hermes_cli/goals.py``); CLI, gateway, and TUI all drive it through :class:`LoopManager`.
+``loops.max_ticks`` backstop pauses it. State lives in the session store's ``state_meta`` (same contract as
+``hermes_cli/goals/``); CLI, gateway, and TUI all drive it through :class:`LoopManager`.
 """
 
 from __future__ import annotations
@@ -17,13 +17,19 @@ import re
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field, fields, asdict
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import dataclass, field, fields
+from typing import Any, Dict, List, Optional, Tuple, cast
 
-from hermes_cli.heartbeat import HEARTBEAT_PROMPT_PREFIX, SILENCE_MARKER, is_intentional_silence_response
+from hermes_cli.heartbeat import (
+    HEARTBEAT_PROMPT_PREFIX,
+    SILENCE_MARKER,
+    interval_seconds as heartbeat_interval_seconds,
+    is_intentional_silence_response,
+)
 from hermes_cli.goals import _AUTONOMOUS_REPLY_RULES, _NO_PROGRESS_BACKOFF_S
 from hermes_cli.loops_revisions import LoopRevisionsMixin
 from hermes_cli.lifecycle_snapshot import commit_and_publish_snapshot, snapshot_control
+from session_rules.automation import LoopState as _StoredLoopState
 
 logger = logging.getLogger(__name__)
 
@@ -217,10 +223,14 @@ def parse_interval_token(token: str) -> Optional[int]:
     A bare number is NOT an interval (it collides with prompt text like ``/loop 3 things``).
     """
     m = _INTERVAL_TOKEN_RE.match(token.strip()) if token else None
-    if not m:
+    if m:
+        h, mnt, s = (int(g) if g else 0 for g in m.groups())
+        total = h * 3600 + mnt * 60 + s
+    elif token and not any(c.isspace() for c in token.strip()) and (
+            unit := heartbeat_interval_seconds(token.strip())) is not None:
+        total = unit  # /heartbeat's single-unit spellings: 1.5h, 90sec, 10min, 2hours, 1d
+    else:
         return None
-    h, mnt, s = (int(g) if g else 0 for g in m.groups())
-    total = h * 3600 + mnt * 60 + s
     return total if total > 0 else None
 
 
@@ -231,9 +241,15 @@ def parse_loop_args(text: str) -> dict[str, Any]:
     ``interval_seconds`` None means self-paced, ``error`` is set for unusable input.
     """
     raw = (text or "").strip()
-    result: dict[str, Any] = {"interval_seconds": None, "prompt": "", "times": 0, "until": "", "error": None}
+    result: dict[str, Any] = {"interval_seconds": None, "prompt": "", "times": 0, "until": "", "error": None,
+                              "forever": False, "later": False}
     if not raw:
         return {**result, "error": "empty"}
+
+    # --forever (no run cap) and --later (first run after one interval) are standalone words anywhere.
+    for flag in ("forever", "later"):
+        stripped = re.sub(rf"(?:^|\s)--{flag}(?=\s|$)", " ", raw).strip()
+        result[flag], raw = stripped != raw, stripped
 
     # Pull trailing flags first so an interval-looking token inside the --until clause can't
     # confuse the front parse. --until consumes to end-of-line (or to a following --times).
@@ -316,39 +332,26 @@ def self_paced_ceiling_seconds() -> int:
 
 
 @dataclass
-class LoopState:
-    """Serializable /loop state stored per session."""
+class LoopState(_StoredLoopState):
+    """Serializable /loop state stored per session.
 
-    prompt: str
-    status: str = "active"            # active | paused | done | cleared
-    mode: str = "interval"            # interval | self_paced
-    interval_seconds: float = 0.0     # fixed cadence (mode == "interval")
-    current_delay: float = 0.0        # live cadence (self-paced backoff)
-    times: int = 0                    # user cap (--times N); 0 = none
-    until: str = ""                   # judged stop condition; "" = none
-    max_ticks: int = DEFAULT_MAX_TICKS  # config backstop; 0 = unlimited
-    ticks_fired: int = 0
-    created_at: float = 0.0
+    The shared fields (including the tick claim ``queued_turn`` and the heartbeat form's ``quiet``)
+    and their codec live in ``session_rules.automation``; the fields below are this module's."""
+
     # Monotonic control fence, owned by ``save_loop``: any write that changes the status or loop
     # instance, or (outside tick lifecycle) clears/replaces the in-flight tick, bumps it so an
     # admitted tick cannot cross a control boundary during the executor return gap. Callers never
     # set it; a cached copy can never write an older value back over the stored row.
     control_generation: int = 0
-    last_fired_at: float = 0.0
-    next_due_at: float = 0.0
-    # True between "wakeup injected" and "that turn's response evaluated": stops a tick from
-    # double-firing mid-turn and tells the post-turn hook the turn that just ended was ours.
-    awaiting_response: bool = False
     # Admission starts the tick in the same stored-row CAS that claims it. Legacy phases also
     # have unknown outcomes and are skipped on ownerless recovery, never refunded or replayed.
-    claim_phase: str = ""  # started | empty (legacy/unknown)
+    claim_phase: str = ""  # queued | started | empty (legacy/unknown)
     # Gateway session run generation captured by the admission CAS. This is a JSON state field,
     # not a database schema column, so independent processes compare the same durable row.
     run_generation: int = 0
     # Definition version the in-flight tick fired with; completion judges against it, so a revise
     # while the turn runs supersedes that turn's stop verdict even for a freshly loaded manager.
     fired_version: int = 0
-    last_response_digest: str = ""    # self-paced change detection
     # Last fired tick count that consumed a trusted external wake; at most one early wake per settled tick.
     last_external_wake_tick: int = -1
     # Non-blocking overlap guidance returned by loop_set results when a goal already owns this session.
@@ -356,15 +359,10 @@ class LoopState:
     # Shared no-progress ladder index. It advances on unchanged self-paced replies and one-shot
     # --until blocks, and resets when a reply changes or a user revises/resumes the loop.
     backoff_level: int = 0
-    paused_reason: Optional[str] = None
     # Who paused it: "agent", "user" or "system" (the tick budget). With loops.autonomy the agent
     # may resume or finish only its own pause. Never inferred from paused_reason text, which
     # callers write. Legacy rows load as "" and count as not the agent's.
     paused_by: str = ""
-    last_stop_reason: Optional[str] = None
-    # Gateway routing (platform / chat_id / chat_type / thread_id) captured at creation so the
-    # idle watcher can inject ticks into the right chat. Empty for CLI/TUI (own schedulers).
-    route: dict[str, str] = field(default_factory=dict)
     # Versioned agent-authored changes; old rows omit this field and load as an empty list.
     revisions: list[dict[str, Any]] = field(default_factory=list)
     mutation_id: str = ""  # durable-write token, including same-value lifecycle changes
@@ -373,9 +371,6 @@ class LoopState:
     @property
     def version(self) -> int:
         return len(self.revisions) + 1
-
-    def to_json(self) -> str:
-        return json.dumps(asdict(self), ensure_ascii=False)
 
     @classmethod
     def from_json(cls, raw: str) -> LoopState:
@@ -450,22 +445,22 @@ def loop_control_generation(session_id: str, default: Optional[int] = 0) -> Opti
 
 
 def _get_session_db() -> Optional[Any]:
-    """The goals module's cached SessionDB, so goals/loops/heartbeats share one connection and
-    its off-loop bootstrap (a cold cache on the loop thread never runs ``SessionDB()`` inline).
+    """The goals module's cached store handle, so goals/loops/heartbeats share one handle and
+    its off-loop bootstrap (a cold cache on the loop thread never opens the store inline).
 
     The previous copy here did, which froze the loop for the init duration and dropped the first ``loop:*``
     write (the /goal bug class, #88965).
     """
     try:
-        from hermes_cli.goals import _get_session_db as _goals_db
+        from hermes_cli.goals.manager import _get_session_db as _goals_db
     except Exception as exc:  # pragma: no cover
-        logger.debug("LoopManager: SessionDB bootstrap failed (%s)", exc)
+        logger.debug("LoopManager: store bootstrap failed (%s)", exc)
         return None
     return _goals_db()
 
 
 def _db_op(label: str, fn, default=None):
-    """Run one SessionDB call; any error is logged at debug and yields ``default``."""
+    """Run one store call; any error is logged at debug and yields ``default``."""
     try:
         return fn()
     except Exception as exc:
@@ -476,7 +471,7 @@ def _db_op(label: str, fn, default=None):
 def _parse_state(raw: str, session_id: str = "") -> Optional[LoopState]:
     """``LoopState`` from stored JSON; None (warning when *session_id* given) on corrupt data."""
     try:
-        return LoopState.from_json(raw)
+        return cast(LoopState, LoopState.from_json(raw))
     except Exception as exc:
         if session_id:
             logger.warning("LoopManager: could not parse stored loop for %s: %s", session_id, exc)
@@ -492,7 +487,7 @@ def load_loop(session_id: str, *, cursor=None) -> Optional[LoopState]:
         row = cursor.execute("SELECT value FROM state_meta WHERE key = ?", (_meta_key(session_id),)).fetchone()
         raw = row[0] if row else None
     else:
-        raw = _db_op("get_meta", lambda: db.get_meta(_meta_key(session_id)))
+        raw = _db_op("get_meta", lambda: db.state_meta.get(_meta_key(session_id)))
     state = _parse_state(raw, session_id) if raw else None
     _remember_control_generation(session_id, state)
     return state
@@ -535,7 +530,7 @@ def save_loop(session_id: str, state: Optional[LoopState] = None, *, cursor=None
     if db is None:
         if cursor is not None:
             raise RuntimeError("session-control store unavailable")
-        from hermes_cli.goals import _warn_dropped_write
+        from hermes_cli.goals.manager import _warn_dropped_write
 
         _warn_dropped_write("LoopManager", "loop", session_id)
         return None
@@ -553,12 +548,12 @@ def save_loop(session_id: str, state: Optional[LoopState] = None, *, cursor=None
                 session_id, stored, updated, tick_lifecycle=tick_lifecycle)
             # Every durable write gets a fresh token so snapshot CAS detects same-value (ABA) changes.
             updated.mutation_id = uuid.uuid4().hex
-            db.set_meta(key, updated.to_json(), cursor=conn)
+            conn.set(key, updated.to_json())
         return updated, result
 
     # Transaction owners must see failures, not acknowledge an unapplied control.
     saved = write(cursor) if cursor is not None else _db_op(
-        "set_meta", lambda: db._execute_write(write))
+        "set_meta", lambda: db.state_meta.transaction(write))
     if saved is not None:
         _remember_control_generation(session_id, saved[0])
     return saved
@@ -596,9 +591,9 @@ def list_active_loops() -> list[tuple[str, LoopState]]:
     if db is None:
         return []
     out: list[tuple[str, LoopState]] = []
-    for key, raw in _db_op("list_meta_prefix", lambda: db.list_meta_prefix(_META_PREFIX), []):
-        session_id = key[len(_META_PREFIX):]
-        state = _parse_state(raw) if session_id and raw else None
+    for entry in _db_op("list_meta_prefix", lambda: db.state_meta.list_prefix(_META_PREFIX), ()):
+        session_id = entry.key[len(_META_PREFIX):]
+        state = _parse_state(entry.value) if session_id and entry.value else None
         if state is not None and state.status == "active":
             out.append((session_id, state))
     return out
@@ -608,8 +603,8 @@ def store_has_active_loop(db: Any) -> bool:
     """True when *db* holds an ACTIVE ``loop:*`` row — or a row that cannot be parsed (unknown, so the
     caller keeps its full scan). Unlike :func:`list_active_loops` this takes the store explicitly and
     propagates read errors, so an idle gate can tell "empty" from "unavailable"."""
-    for key, raw in db.list_meta_prefix(_META_PREFIX):
-        state = _parse_state(raw, key[len(_META_PREFIX):]) if raw else None
+    for entry in db.state_meta.list_prefix(_META_PREFIX):
+        state = _parse_state(entry.value, entry.key[len(_META_PREFIX):]) if entry.value else None
         if state is None or state.status == "active":
             return True
     return False
@@ -646,11 +641,11 @@ def migrate_loop_to_session(old_session_id: str, new_session_id: str, *, reason:
             save_loop(new_session_id, current, cursor=conn)
             retired = LoopState.from_json(expected)
             retired.status = "cleared"
-            retired.awaiting_response = False
+            retired.release_tick()
             save_loop(old_session_id, retired, cursor=conn)
             return True
 
-        if not db._execute_write(migrate):
+        if not db.state_meta.transaction(migrate):
             return False
         logger.debug(
             "LoopManager: migrated loop %s -> %s (%s)",
@@ -792,6 +787,25 @@ class LoopManager(LoopRevisionsMixin):
         self._mutate_current(apply)
         return self._state
 
+    def owns_tick(self, claim: str) -> bool:
+        """The in-flight tick claim is *claim* (the tick's admitted turn may still run)."""
+        s = self._state
+        return bool(claim) and s is not None and s.status == "active" and s.awaiting_response \
+            and s.queued_turn == claim
+
+    def bind_queued_tick(self, tick: tuple, claim: str, generation: int) -> bool:
+        """Bind a waiting interval tick once, when its FIFO turn actually starts."""
+        def bind(stored):
+            if (not claim or stored is None or stored.status != "active" or not stored.awaiting_response
+                    or stored.claim_phase != "queued" or stored.queued_turn != claim
+                    or (stored.created_at, stored.ticks_fired) != tick or generation <= 0):
+                return False
+            stored.claim_phase = "started"
+            stored.run_generation = generation
+            return True
+
+        return bool(self._mutate_current(bind, failure=False, tick_lifecycle=True))
+
     def status_line(self) -> str:
         s = self._state
         if s is None or s.status == "cleared":
@@ -802,7 +816,7 @@ class LoopManager(LoopRevisionsMixin):
         elif s.max_ticks:
             caps = [f"{s.ticks_fired}/{s.max_ticks} budget"]
         else:
-            caps = [fired]
+            caps = ["no limit", fired] if s.ticks_fired else ["no limit"]
         if s.until:
             caps.append(f"until: {s.until}")
         meta = f"{s.cadence_label()}, {', '.join(caps)}"
@@ -826,8 +840,11 @@ class LoopManager(LoopRevisionsMixin):
         times: int = 0,
         until: str = "",
         route: Optional[dict[str, str]] = None,
+        forever: bool = False,
+        later: bool = False,
     ) -> LoopState:
-        """Start a new loop (replaces any existing one for the session)."""
+        """Start a new loop (replaces any existing one for the session). ``forever`` drops the
+        ``loops.max_ticks`` cap; ``later`` holds the first run one interval (or self-paced delay)."""
         prompt = (prompt or "").strip()
         if not prompt:
             raise ValueError("loop prompt is empty")
@@ -851,12 +868,15 @@ class LoopManager(LoopRevisionsMixin):
             current_delay=float(self_paced_floor_seconds()) if self_paced else interval,
             times=max(0, int(times or 0)),
             until=(until or "").strip(),
-            max_ticks=max_ticks_default(),
+            max_ticks=0 if forever else max_ticks_default(),
             created_at=now,
             next_due_at=now,
             route=dict(route or {}),
             goal_warning=_active_goal_loop_warning(self.session_id) or None,
+            quiet=bool(forever and later),  # the /heartbeat form keeps heartbeat's quiet delivery
         )
+        if later:
+            state.next_due_at = now + state.current_delay
         if not self.session_id:
             self._state = state  # intentionally ephemeral
             return state
@@ -960,7 +980,7 @@ class LoopManager(LoopRevisionsMixin):
             if state is None or state.status == "cleared":
                 return False
             state.status = "cleared"
-            state.awaiting_response = False
+            state.release_tick()
             return True
 
         cleared = self._mutate_current(apply, failure=False)
@@ -978,11 +998,14 @@ class LoopManager(LoopRevisionsMixin):
         )
 
     @snapshot_control
-    def fire_tick(self, run_generation: int = 0, *, can_claim=None) -> Optional[str]:
+    def fire_tick(self, run_generation: int = 0, *, can_claim=None, queued: bool = False) -> Optional[str]:
         """Atomically claim and start a due tick before any wake preparation or effects.
 
         Admission consumes the tick even if delivery or execution is interrupted. The stored
         row owns the exact run token. Failed admission runs no work and needs no refund.
+        The claim gets a fresh token (``queued_turn``) in the same compare-and-set write; a driver that
+        admits the tick as a turn names that turn with it, so no other turn can complete the tick, and a
+        loop changed since this manager read it is never overwritten (None: someone else won).
         """
         s = self._state
         if s is None or not self.is_due():
@@ -993,15 +1016,16 @@ class LoopManager(LoopRevisionsMixin):
             state.tick_id = uuid.uuid4().hex  # survives revisions, changes on every claim
             state.last_fired_at = time.time()
             state.awaiting_response = True
-            state.claim_phase = "started"
-            state.run_generation = int(run_generation)
+            state.queued_turn = uuid.uuid4().hex  # names the turn the gateway admits this tick as
+            state.claim_phase = "queued" if queued else "started"
+            state.run_generation = 0 if queued else int(run_generation)
             state.fired_version = state.version
             # Provisional schedule from NOW: complete_tick reschedules from turn end, but if the
             # process dies mid-turn this keeps the persisted loop from being 'due' in a tight loop.
             state.next_due_at = state.last_fired_at + (
                 state.current_delay or state.interval_seconds or self_paced_floor_seconds())
 
-        if not self._claim_tick(claim, can_claim=can_claim):
+        if not self._claim_tick(claim, can_claim=can_claim, queued=queued):
             return None
         s = self._state
 
@@ -1011,7 +1035,7 @@ class LoopManager(LoopRevisionsMixin):
         template = WAKEUP_PROMPT_WITH_UNTIL_TEMPLATE if s.until else WAKEUP_PROMPT_TEMPLATE
         return template.format(tick=s.ticks_fired, cadence=cadence, prompt=s.prompt, until=s.until)
 
-    def _claim_tick(self, claim, *, can_claim=None) -> bool:
+    def _claim_tick(self, claim, *, can_claim=None, queued=False) -> bool:
         """Claim the due tick on the stored loop inside one write transaction.
 
         A scheduler loads its manager before awaiting the executor that fires the tick, so a pause,
@@ -1021,10 +1045,15 @@ class LoopManager(LoopRevisionsMixin):
         one loaded rejects the claim and refreshes the cache, never writing the stale fence back. A
         revise in between fires the stored (revised) definition; otherwise the caller's copy fires."""
         s = self._state
+        # A revision can turn a prompt into a slash command while the scheduler waits.
+        def eligible(row):
+            return (not queued or (row.mode == "interval" and not row.prompt.lstrip().startswith("/"))) and (
+                can_claim is None or can_claim())
+
         # An unbound manager is intentionally ephemeral: there is no stored row to fence against.
         db = _get_session_db() if self._cursor is None and self.session_id else None
         if db is None and self._cursor is None:
-            if can_claim is not None and not can_claim():
+            if not eligible(s):
                 return False
             claim(s)
             save_loop(self.session_id, s, tick_lifecycle=True)
@@ -1034,7 +1063,7 @@ class LoopManager(LoopRevisionsMixin):
         def apply(stored: Optional[LoopState]) -> bool:
             if (
                 stored is None or stored.status != "active" or stored.awaiting_response
-                or (can_claim is not None and not can_claim())
+                or not eligible(stored)
                 or stored.created_at != s.created_at or stored.ticks_fired != s.ticks_fired
                 or stored.control_generation != s.control_generation
             ):
@@ -1120,12 +1149,13 @@ class LoopManager(LoopRevisionsMixin):
 
     @snapshot_control
     def abandon_tick(self, *, tick: Optional[tuple[Any, Any]] = None, owns_turn=None,
-                     rollback_started: bool = False) -> bool:
+                     rollback_started: bool = False, keep_due: bool = False) -> bool:
         """Release a pre-start claim, or skip a started tick without replaying it.
 
         ``fire_tick`` normally claims and starts in one CAS, so admission failures after that
         boundary must clear ``awaiting_response`` while retaining ``ticks_fired``. The legacy
         ``claimed`` phase remains refundable for recovery of rows written before the atomic CAS.
+        A queued turn held by hermes pause never ran. With keep_due, it remains immediately due.
         """
         s = self._state
         if s is None or not s.awaiting_response:
@@ -1145,17 +1175,19 @@ class LoopManager(LoopRevisionsMixin):
                     return False
         fired = s.ticks_fired
         phase = s.claim_phase
-        if phase not in {"claimed", "started", ""}:
+        if phase not in {"claimed", "queued", "started", ""}:
             return False
 
         def settle(state: LoopState) -> None:
-            state.awaiting_response = False
-            if phase == "claimed" or rollback_started:
-                state.ticks_fired = max(0, fired - 1)  # legacy pre-start claim: nothing ran
+            state.release_tick()
+            if phase == "claimed" or rollback_started or keep_due:
+                state.ticks_fired = max(0, fired - 1)  # no turn ran
             # Deterministic caps also govern a released tick (a revise may have lowered them).
             cap = self._cap_stop(state)
             if cap is not None:
                 self._apply_stop(state, cap[0], cap[1])
+            elif keep_due:
+                state.next_due_at = state.last_fired_at
             elif phase == "claimed":
                 state.next_due_at = time.time()
             else:
@@ -1230,7 +1262,7 @@ class LoopManager(LoopRevisionsMixin):
                     return
                 self._settle_continue(state, digest, time.time())
                 return
-            state.awaiting_response = False
+            state.release_tick()
             state.status = status
             if status == "done":
                 state.last_stop_reason = reason
@@ -1249,7 +1281,7 @@ class LoopManager(LoopRevisionsMixin):
 
     @staticmethod
     def _apply_stop(state: LoopState, status: str, reason: str) -> None:
-        state.awaiting_response = False
+        state.release_tick()
         state.status = status
         if status == "done":
             state.last_stop_reason = reason
@@ -1259,7 +1291,7 @@ class LoopManager(LoopRevisionsMixin):
     @staticmethod
     def _settle_continue(state: LoopState, digest: str, now: float) -> None:
         """Clear the in-flight tick and schedule the next one on the stored cadence."""
-        state.awaiting_response = False
+        state.release_tick()
         if state.mode == "self_paced":
             floor = self_paced_floor_seconds()
             if digest and digest == state.last_response_digest:
@@ -1281,7 +1313,7 @@ class LoopManager(LoopRevisionsMixin):
     @staticmethod
     def _settle_blocked_until(state: LoopState, now: float) -> None:
         """Keep an unachievable --until loop active, with one step of quiet backoff."""
-        state.awaiting_response = False
+        state.release_tick()
         level = min(max(0, state.backoff_level), len(_NO_PROGRESS_BACKOFF_S) - 1)
         delay = _NO_PROGRESS_BACKOFF_S[level]
         if state.mode == "self_paced":
@@ -1352,10 +1384,11 @@ class LoopManager(LoopRevisionsMixin):
             if verdict == "done":
                 return self._stop("done", f"stop condition met: {reason}",
                                   f"✓ Loop finished after {ticks} — {reason}", **judged)
-            if verdict == "blocked":
+            if verdict in ("blocked", "needs_user"):
                 # An unachievable stop condition is no-progress evidence, not a terminal loop
                 # failure. Keep the loop active and use the shared quiet ladder before retrying.
-                why = f"stop condition judged unachievable: {reason}"
+                why = (f"stop condition needs user action: {reason}" if verdict == "needs_user"
+                       else f"stop condition judged unachievable: {reason}")
                 cap: Optional[tuple[str, str, str]] = None
 
                 def settle_blocked(state: LoopState) -> None:
@@ -1442,13 +1475,15 @@ def goal_blocks_loop_tick(session_id: str) -> bool:
 
 
 LOOP_HELP = (
-    "Usage: /loop [interval] <prompt> [--times N] [--until <condition>]\n"
+    "Usage: /loop [interval] <prompt> [--times N] [--forever] [--later] [--until <condition>]\n"
     "  /loop 5m check the deploy status      — first run now, then every 5m\n"
     "  /loop every 10m /recap                — loop a slash command\n"
     "  /loop keep fixing tests until green   — self-paced (backs off while output is unchanged)\n"
-    "  /loop 2m poll CI --times 30           — stop after 30 runs\n"
+    "  /loop 2m poll CI --times 30           — stop after 30 runs (default cap: 100)\n"
+    "  /loop 10m check CI --later --forever  — first run in 10m, no run limit\n"
     "  /loop 5m watch the queue --until queue is empty\n"
-    "Controls: /loop status · /loop pause · /loop resume · /loop stop\n"
+    "  /loop every 1.5h summarize the inbox  — 1.5h / 90min / 1d spellings work too\n"
+    "Controls: /loop status · /loop pause · /loop resume · /loop stop (or off)\n"
     "The loop also stops itself when the agent replies with "
     f"{LOOP_COMPLETE_MARKER}."
 )
@@ -1464,14 +1499,59 @@ def _resume_output(mgr: LoopManager) -> str:
     return "No loop to resume." if state is None else f"▶ Loop resumed ({state.cadence_label()}): {state.prompt}"
 
 
+_STOP_WORDS = ("stop", "clear", "cancel", "off")
+
 # Control words -> handler returning the output text. Anything else is a new loop spec.
 _CONTROL_COMMANDS = {
     **dict.fromkeys(("", "status"), lambda mgr: mgr.status_line()),
     "pause": _pause_output,
     "resume": _resume_output,
-    **dict.fromkeys(("stop", "clear", "cancel"), lambda mgr: "✓ Loop stopped." if mgr.clear() else "No active loop."),
+    **dict.fromkeys(_STOP_WORDS,
+                    lambda mgr: "✓ Loop stopped." if mgr.clear() else "No active loop."),
     **dict.fromkeys(("help", "--help", "-h"), lambda mgr: LOOP_HELP),
 }
+
+# A heartbeat saved before /heartbeat retired into ``/loop … --later --forever`` keeps its own ``heartbeat:<sid>``
+# row and its drivers, which fire it uncapped as before; /loop's controls show it and act on it once the session
+# has no loop.
+_HEARTBEAT_CONTROLS = {
+    "pause": lambda hb: (f"⏸ Loop paused: {state.prompt}\nUse /loop resume to continue."
+                         if (state := hb.pause()) else "No loop set."),
+    "resume": lambda hb: (ContextNotice(f"▶ Loop resumed (every {format_interval(state.interval_seconds)}): {state.prompt}")
+                          if (state := hb.resume()) else "No loop to resume."),
+    **dict.fromkeys(_STOP_WORDS,
+                    lambda hb: ContextNotice("✓ Loop stopped.") if hb.clear() else "No active loop."),
+}
+
+
+def _saved_heartbeat_line(hb: Any) -> str:
+    """A heartbeat saved by ``/heartbeat`` (now ``/loop … --later --forever``), rendered as the loop it is."""
+    every = f"every {format_interval(hb.interval_seconds)}, no limit"
+    fired = f", {_ticks_label(hb.fire_count)}" if hb.fire_count else ""
+    if hb.status == "active":
+        next_in = max(0, int((hb.last_fired_at or hb.created_at) + hb.interval_seconds - time.time()))
+        return f"↻ Loop (active, {every}{fired}, next in {format_interval(next_in)}): {hb.prompt}"
+    return f"⏸ Loop ({hb.status}, {every}{fired}): {hb.prompt}"
+
+
+def heartbeat_control_output(heartbeat: Any, word: str) -> str:
+    """Apply ``pause | resume | stop`` to a saved heartbeat (``HeartbeatManager``) and say what happened."""
+    return _HEARTBEAT_CONTROLS[word](heartbeat)
+
+
+def _heartbeat_control(mgr: LoopManager, heartbeat: Any, word: str) -> Optional[dict[str, Any]]:
+    """``/loop <word>`` applied to the session's heartbeat, or None when the loop row answers it."""
+    if heartbeat is None or not heartbeat.has_heartbeat():
+        return None
+    if word in {"", "status"}:
+        lines = [mgr.status_line()] if mgr.has_loop() else []
+        return {"output": "\n".join([*lines, _saved_heartbeat_line(heartbeat.state)]), "created": False}
+    handler = _HEARTBEAT_CONTROLS.get(word)
+    # A loop row answers resume while it can be revived (paused/done); a cleared row is no loop.
+    revivable = word == "resume" and mgr.state is not None and mgr.state.status != "cleared"
+    if handler is None or mgr.has_loop() or revivable:
+        return None
+    return {"output": handler(heartbeat), "created": False, "heartbeat": word}
 
 
 def dispatch_loop_command(
@@ -1479,17 +1559,23 @@ def dispatch_loop_command(
     args: str,
     *,
     route: Optional[dict[str, str]] = None,
+    heartbeat: Any = None,
 ) -> dict[str, Any]:
     """Surface-agnostic handler for ``/loop <args>`` → ``{"output": str, "created": bool}``.
 
     ``output`` is printed/sent verbatim by each surface. ``route`` is stored on new loops so the
-    gateway's idle watcher can inject wakeups into the right chat; CLI/TUI pass None.
+    gateway's idle watcher can inject wakeups into the right chat; CLI/TUI pass None. ``heartbeat`` is the
+    session's ``HeartbeatManager``: a control word that acted on it adds ``"heartbeat": <word>`` so the
+    surface can (re)start or drop its heartbeat driver.
     """
     arg = (args or "").strip()
     control = _CONTROL_COMMANDS.get(arg.lower())
     if control is not None:
+        heartbeat_result = _heartbeat_control(mgr, heartbeat, arg.lower())
+        if heartbeat_result is not None:
+            return heartbeat_result
         output = control(mgr)
-        if arg.lower() in {"", "status", "resume", "stop", "clear", "cancel"}:
+        if arg.lower() in {"", "status", "resume", *_STOP_WORDS}:
             if not mgr.state or mgr.state.status != "paused":
                 output = ContextNotice(output)
         return {"output": output, "created": False}
@@ -1508,6 +1594,8 @@ def dispatch_loop_command(
             times=parsed["times"],
             until=parsed["until"],
             route=route,
+            forever=parsed["forever"],
+            later=parsed["later"],
         )
     except ValueError as exc:
         return {"output": f"/loop: {exc}", "created": False}
@@ -1534,7 +1622,10 @@ def dispatch_loop_command(
         lines.append(f"Stops when: {state.until}")
     if not state.times and state.max_ticks:
         lines.append(f"Backstop budget: {state.max_ticks} ticks (loops.max_ticks; 0 = unlimited).")
-    first = "fires now, then on the cadence above" if state.status == "active" else state.remaining_label()
+    elif not state.times:
+        lines.append("No run limit: runs until /loop stop.")
+    first = ("fires now, then on the cadence above" if state.next_due_at <= state.created_at
+             else f"in {format_interval(state.next_due_at - state.created_at)}")
     lines.append(f"First wakeup {first}. Controls: /loop status · pause · resume · stop.")
     return {"output": ContextNotice("\n".join(lines)), "created": True}
 
@@ -1551,6 +1642,7 @@ __all__ = [
     "dispatch_loop_command",
     "format_interval",
     "goal_blocks_loop_tick",
+    "heartbeat_control_output",
     "is_quiet_wakeup_prompt",
     "list_active_loops",
     "load_loop",

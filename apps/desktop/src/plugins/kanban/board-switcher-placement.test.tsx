@@ -12,22 +12,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // The placement under test lives in core: the route tile, the page-header host
 // and the Slot that reads the area. Plugins can't reach those at runtime.
-// eslint-disable-next-line no-restricted-imports
 import { RouteTilePane } from '@/app/chat/route-tile'
-// eslint-disable-next-line no-restricted-imports
 import { WorkspacePageHeaderHostContext } from '@/app/contrib/workspace-page-header'
-// eslint-disable-next-line no-restricted-imports
 import { WORKSPACE_PAGE_HEADER_AREA } from '@/app/routes'
-// eslint-disable-next-line no-restricted-imports
 import { Slot } from '@/contrib/react/slot'
-// eslint-disable-next-line no-restricted-imports
 import { registry } from '@/contrib/registry'
 // Test harness supplies the host's locale registration, as plugin loading does.
-// eslint-disable-next-line no-restricted-imports
 import { registerPluginLocales } from '@/i18n/plugin-i18n'
 
 import type * as KanbanApi from './api'
-import { $boardSlug } from './api'
+import { $boardSlug, fetchBoard } from './api'
 import { KanbanBoardPage } from './board'
 import { KANBAN_LOCALES } from './i18n'
 
@@ -100,6 +94,23 @@ const tile = () => (
 const switchers = (scope: HTMLElement) => within(scope).queryAllByRole('button', { name: SWITCHER })
 const boardHeader = (scope: HTMLElement) => within(scope).getByRole('banner')
 const switcherEntries = () => registry.getArea(WORKSPACE_PAGE_HEADER_AREA).filter(c => c.id === 'kanban:board-switcher')
+
+it('offers Add only in editable lanes, never in Cancelled', async () => {
+  vi.mocked(fetchBoard).mockResolvedValueOnce({
+    assignees: [],
+    columns: [
+      { name: 'ready', tasks: [{ id: 't_next', status: 'ready', title: 'Next task' }] },
+      { name: 'cancelled', tasks: [{ id: 't_old', status: 'cancelled', title: 'Old work' }] }
+    ],
+    latest_event_id: 0,
+    now: 1,
+    tenants: []
+  })
+  render(withQuery(workspacePage()))
+  await screen.findByText('Old work')
+  expect(screen.getByRole('button', { name: 'New task in Ready' })).toBeTruthy()
+  expect(screen.queryByRole('button', { name: /new task in cancelled/i })).toBeNull()
+})
 
 describe('kanban board switcher placement (#123597)', () => {
   it('a split tile shows the switcher in the board header and contributes nothing to the page header', async () => {

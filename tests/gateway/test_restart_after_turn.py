@@ -93,7 +93,7 @@ async def _clear_live_delegation(live, delay):
 
 def test_restart_wait_includes_live_delegation_past_chat_cap(monkeypatch):
     async def scenario():
-        from tools import async_delegation
+        import agent.subagents.background as async_delegation
         from tests.gateway.restart_test_helpers import make_restart_runner
 
         runner, _ = make_restart_runner()
@@ -130,7 +130,7 @@ def test_restart_wait_honors_independent_budgets(
 ):
     """A stuck kind cannot borrow the other kind's budget, even with a zero cap."""
     import gateway.run_shutdown as shutdown
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
     from tests.gateway.restart_test_helpers import make_restart_runner
 
     async def scenario():
@@ -171,7 +171,7 @@ def test_restart_wait_honors_independent_budgets(
 
 def test_restart_wait_status_reports_only_remaining_budgets(monkeypatch, caplog):
     import gateway.run_shutdown as shutdown
-    from tools import async_delegation
+    import agent.subagents.background as async_delegation
     from tests.gateway.restart_test_helpers import make_restart_runner
 
     async def scenario():
@@ -204,7 +204,7 @@ def test_restart_wait_status_reports_only_remaining_budgets(monkeypatch, caplog)
 
 def test_restart_delegation_timeout_zero_does_not_wait(monkeypatch):
     async def scenario():
-        from tools import async_delegation
+        import agent.subagents.background as async_delegation
         from tests.gateway.restart_test_helpers import make_restart_runner
 
         runner, _ = make_restart_runner()

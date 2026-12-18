@@ -17,7 +17,9 @@ relay_tests = pytest.importorskip(
 )
 plugin, db, h = relay_tests.plugin, relay_tests.db, relay_tests.h
 
-from hermes_state_runtime import ADMISSION_QUEUE_MAX, list_session_admissions
+from gateway.session_authority import admission_row
+from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX
+from tests.fixtures.storage_holder import raw_holder
 from tests.gateway.test_synthetic_native_admission import native_chat
 
 
@@ -63,11 +65,11 @@ async def test_real_relay_receipt_queue_full_same_key_then_exactly_one_admission
         )
     assert (receipt["status"], receipt["reason"], receipt["retryable"]) == ("refused", "queue_full", True)
     assert receipt["correlation_id"] == rid and h.mailbox.seen(rid) is None
-    rows = list_session_admissions(authority.db, session_id=sid)
+    rows = [admission_row(row) for row in authority.persistence.admissions.list(session_id=sid)]
     assert len(rows) == ADMISSION_QUEUE_MAX
     header = f"inter-session note id={rid}"
     assert not any(header in str(row["payload"]) for row in rows)
-    authority.db._execute_write(lambda conn: conn.execute(
+    raw_holder(authority.persistence)._execute_write(lambda conn: conn.execute(
         "UPDATE session_admissions SET status='terminal' WHERE admission_id=?", (rows[0]["admission_id"],)))
     second = json.loads(await asyncio.to_thread(tool, args, session_id="s-sender"))
     third = json.loads(await asyncio.to_thread(tool, args, session_id="s-sender"))
@@ -75,7 +77,7 @@ async def test_real_relay_receipt_queue_full_same_key_then_exactly_one_admission
     receipt = h.mailbox.receipt(rid)
     assert receipt["status"] == "pending" and receipt["admitted"] is True
     assert receipt["admission_id"]
-    rows = list_session_admissions(authority.db, session_id=sid)
+    rows = [admission_row(row) for row in authority.persistence.admissions.list(session_id=sid)]
     admitted = [row for row in rows if header in str(row["payload"])]
     assert len(admitted) == 1 and admitted[0]["admission_id"] == receipt["admission_id"]
     assert len(turns) == 1

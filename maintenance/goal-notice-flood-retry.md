@@ -12,7 +12,7 @@ outbox: the existing durable outbox owns final turn responses and explicitly
 excludes unrelated background notifications, so the bounded retry and terminal
 warning are the documented recovery boundary for notices.
 
-## Protected meaningful outcome classification
+## Outcome classification
 
 The shared goal notice boundary classifies achieved, blocked, genuine pause,
 failure/exhaustion and resumed-control receipts as existing `OUTBOUND_FINAL`;
@@ -23,29 +23,12 @@ an incidental caller hint: a six-hour blocker pause arrives on the idle
 `wait-age` path but is a meaningful paused outcome. User slash-control replies
 continue through their ordinary protected reply path.
 
-This protects meaningful notices from local daily-quota shedding without
-changing the Telegram adapter, quota ceiling, ledger, limiter, retry count,
-cumulative flood-wait budget, route metadata or task cleanup. Protection is not
-a guarantee of external delivery: transport failures retain the same bounded
-retry and warning boundary, not a new durable goal-notice outbox.
+Keep the same classification and topic metadata through a short flood retry.
+This gateway no longer sheds notices based on daily volume. Outcomes still
+depend on the transport, with a warning if bounded recovery fails.
+See [quiet unchanged waits](goal-external-wait-backoff.md) for the decision
+to suppress repetitive progress while waiting on an external dependency.
 
-On fork base `3b2751ca843540885e157dc918877c4a3a841100`, seven meaningful
-message kinds and two deferred outcome cases were shed before the mocked Bot API
-under real isolated `DailyQuota` pressure (11 message-creation attempts versus
-a soft ceiling of 10). The same cases pass with protection; routine notices
-remain shed. Real GoalManager/CAS-produced achieved, blocked and six-hour paused
-outcomes also reach the real Telegram send path at that pressure. Deferred
-achieved/blocked retries retain protection and thread metadata after a real
-short flood refusal. Only the judge result and network transport are controlled;
-this is local integration coverage, not live Telegram E2E.
-
-The companion [quiet unchanged-wait repair](goal-external-wait-backoff.md)
-records pinned upstream guidance, prior-art disposition and the focused RED/GREEN
-proof. Implementer: Hermes subagent, `gpt-6.1-sol` through
-`custom:openai-proxy`. Parent owns independent exact-candidate review, exact-head
-portable/hosted qualification, integration and live activation. Existing patch
-identity, rollback and retirement remain in force; retire classification only
-when upstream passes the same meaningful-versus-routine quota tests.
 
 ## Independent hypothesis
 
@@ -79,27 +62,6 @@ helper and thresholds instead of carrying a second copy.
 
 **Proof surface:** `tests/gateway/test_goal_status_notice.py` plus the existing
 cron live-delivery confirmation and goal verdict/parked-wake suites.
-
-Gateway quota-pressure tests use the autouse `fixed_daily_quota_wall` fixture
-in `tests/gateway/conftest.py`. It supplies one fixed `DailyQuota.wall` only
-when the constructor caller omits a clock, covering direct quota construction
-and adapter/limiter-created ledgers without freezing global time. Explicit
-rollover/penalty clocks still win. The deferred outcome flood-retry test uses
-this shared default, so its 11-message pressure survives the real short wait.
-The `_spend` / `_spend_calls` helpers assert their message/call pressure was
-actually established; the outbox replay also checks its pressure remains.
-
-This is a test-input correction, not a quota or cooldown behavior change:
-`DailyQuota` intentionally starts an empty window at UTC midnight by default,
-and a short penalty does not move that anchor (see
-`test_window_rolls_at_the_anchor_and_starts_empty` and
-`test_short_penalty_does_not_move_the_window`). `ChatOutboundBudget` uses a
-separate monotonic slot clock, and durable flood deadlines remain unchanged.
-The original test's real wall could cross midnight during `RetryAfter(1)`,
-correctly reset the daily count, and fail its unchanged `== 11` assertion.
-A scratch default-wall probe advances 23:59:59 to 00:00:01 at the real flood
-handler: both original parametrizations fail with `0 == 11`; the explicit
-fixed wall keeps the same pressure, two Bot API attempts, and task cleanup.
 
 **Upstream prior art:** The request names fork commit `7b78199d51` (#290), which
 is the covering implementation and was inspected before adaptation. No separate

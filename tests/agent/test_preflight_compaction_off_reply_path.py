@@ -212,6 +212,7 @@ def test_deferral_with_stale_usage_still_starts_the_turn_end_pass(monkeypatch):
     window = (list(_MESSAGES), None, 0, 2)
     compressor = _compressor(
         prepared, last_prompt_tokens=100_000, _plan_compaction_window=lambda m: window, _session_id="s",
+        _durable_read=lambda *_args: (False, None), _drop_blank_echoes=lambda messages: messages,
     )
     compressor._scan_window_handoffs = lambda w, s, e, t: SimpleNamespace(tail_start=e, turns_to_summarize=t)
     compressor._derive_auto_focus_topic = lambda _w: None

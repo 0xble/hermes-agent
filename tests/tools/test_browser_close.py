@@ -210,7 +210,7 @@ def test_close_pins_server_and_disables_redirects(camofox, monkeypatch):
 
 
 def test_close_schema_toolset_and_backend_gate(camofox, monkeypatch):
-    from toolsets import _HERMES_CORE_TOOLS
+    from tools.toolsets import _HERMES_CORE_TOOLS
     from tools.registry import registry
 
     assert "browser_close" in _HERMES_CORE_TOOLS

@@ -1,6 +1,7 @@
 import asyncio
 import threading
 from collections import OrderedDict
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
@@ -159,6 +160,10 @@ def make_restart_runner(
     runner.pairing_store = MagicMock()
     runner.session_store = MagicMock()
     runner.session_store._entries = {}
+    # A threaded Telegram message can check retirement before restart or drain handling.
+    runner.session_store.persistence = SimpleNamespace(
+        aio=SimpleNamespace(state_meta=SimpleNamespace(get=AsyncMock(return_value=None)))
+    )
     runner.delivery_router = MagicMock()
 
     platform_adapter = adapter or RestartTestAdapter()

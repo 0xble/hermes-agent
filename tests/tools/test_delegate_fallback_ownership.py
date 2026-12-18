@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tools.delegate_tool_config import _resolve_child_runtime
+from agent.subagents.config import _resolve_child_runtime
 
 _FALLBACK = [{"provider": "custom:claude-proxy", "model": "claude-sonnet-5-5"}]
 

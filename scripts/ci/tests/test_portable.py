@@ -579,12 +579,18 @@ try {
     def test_docs_parity_detects_added_deleted_and_changed_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            docs = root / 'website/docs'
+            docs = root / 'apps/docs/content'
             docs.mkdir(parents=True)
             page = docs / 'page.md'
             page.write_text('source', encoding='utf-8')
             before = ci.docs_inventory(root)
             ci.check_docs_parity(before, ci.docs_inventory(root))
+            navigation = root / 'apps/docs/src/lib/navigation-data.ts'
+            navigation.parent.mkdir(parents=True)
+            navigation.write_text('generated', encoding='utf-8')
+            with self.assertRaisesRegex(RuntimeError, 'navigation-data.ts'):
+                ci.check_docs_parity(before, ci.docs_inventory(root))
+            navigation.unlink()
             page.write_text('generated change', encoding='utf-8')
             with self.assertRaisesRegex(RuntimeError, 'page.md'):
                 ci.check_docs_parity(before, ci.docs_inventory(root))
@@ -643,6 +649,9 @@ try {
         for path in sorted((ci.ROOT / '.github/workflows').glob('*.y*ml')):
             for ref in re.findall(r'uses:\s*(\./[^\s#]+)', path.read_text(encoding='utf-8-sig')):
                 target = ci.ROOT / ref
+                # CodeQL's embedded query config also uses `uses:` for query packs.
+                if ref.startswith('./.github/codeql/queries/') and (target / 'qlpack.yml').is_file():
+                    continue
                 if not (target.is_file() or any((target / name).is_file() for name in ('action.yml', 'action.yaml', 'Dockerfile'))):
                     missing.append(f'{path.name}: {ref}')
         self.assertEqual(missing, [])

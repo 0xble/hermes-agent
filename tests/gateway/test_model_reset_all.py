@@ -274,3 +274,32 @@ def test_turn_release_drains_pending_bulk_reset():
 
     assert runner._release_running_agent_state("running") is True
     assert runner._bulk_reset_pending_sessions == set()
+
+
+def test_reasoning_override_waits_for_durable_save(tmp_path, monkeypatch):
+    store = SessionStore(tmp_path, GatewayConfig())
+    entry = store.get_or_create_session(
+        SessionSource(platform=Platform.TELEGRAM, user_id="u", chat_id="c", chat_type="dm")
+    )
+    key = entry.session_key
+    original = store._save_entry
+    override = {"enabled": True, "effort": "high"}
+    with monkeypatch.context() as failed:
+        failed.setattr(store, "_save_entry", Mock(side_effect=OSError("write failed")))
+        with pytest.raises(OSError, match="write failed"):
+            store.set_reasoning_override(key, override, scope="temporary")
+    assert store.get_reasoning_override(key) is None
+    assert store.get_reasoning_override_scope(key) == "session"
+
+    attempts = []
+
+    def save(*args, **kwargs):
+        attempts.append(kwargs["revision"])
+        assert store.get_reasoning_override(key) is None
+        return False if len(attempts) == 1 else original(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_save_entry", save)
+    store.set_reasoning_override(key, override, scope="temporary")
+    assert len(attempts) == 2 and attempts[1] > attempts[0]
+    assert store.get_reasoning_override(key) == override
+    assert store.get_reasoning_override_scope(key) == "temporary"

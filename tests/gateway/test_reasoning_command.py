@@ -139,7 +139,7 @@ class TestReasoningCommand:
         assert t("gateway.reasoning.scope_global") in await status()
 
     @pytest.mark.asyncio
-    async def test_attended_reasoning_plain_is_temporary_session_is_pinned_and_reset_clears(self, tmp_path, monkeypatch):
+    async def test_plain_reasoning_uses_session_scope_even_with_old_profile_settings(self, tmp_path, monkeypatch):
         hermes_home = tmp_path / "hermes"
         hermes_home.mkdir()
         (hermes_home / "config.yaml").write_text(
@@ -157,9 +157,9 @@ class TestReasoningCommand:
         session_key = runner._session_key_for_source(event.source)
 
         await runner._handle_reasoning_command(event)
-        assert runner._session_state(session_key).conversation.reasoning_override_scope == "temporary"
+        assert runner._session_state(session_key).conversation.reasoning_override_scope == "session"
         await runner._handle_reasoning_command(_make_event("/reasoning low"))
-        assert runner._session_state(session_key).conversation.reasoning_override_scope == "temporary"
+        assert runner._session_state(session_key).conversation.reasoning_override_scope == "session"
         await runner._handle_reasoning_command(_make_event("/reasoning xhigh --session"))
         assert runner._session_state(session_key).conversation.reasoning_override_scope == "session"
         await runner._handle_reasoning_command(_make_event("/reasoning reset"))

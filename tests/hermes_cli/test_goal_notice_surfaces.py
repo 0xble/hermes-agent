@@ -43,7 +43,7 @@ def test_human_turn_revival_keeps_snapshot_without_automatic_notice(monkeypatch,
         f"goals:\n  notices: {str(notices).lower()}\n")
     manager = goals.GoalManager("quiet-cli-revival")
     manager.set("finish the bounded work")
-    with patch("hermes_cli.goals.judge_goal", return_value=(
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=(
         "blocked", "the irreversible constraint needs a human decision", False, None, False)):
         manager.evaluate_after_turn("Waiting for the decision")
     assert manager.state.status == "paused"
@@ -57,7 +57,7 @@ def test_human_turn_revival_keeps_snapshot_without_automatic_notice(monkeypatch,
     assert manager.is_active()
     assert manager.state.turns_used == spent
     assert goals.GoalManager(manager.session_id).is_active()
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "work remains", False, None, False)):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "work remains", False, None, False)):
         assert manager.evaluate_after_turn("Decision received")["should_continue"]
 
 @pytest.mark.parametrize("enabled", [False, True])

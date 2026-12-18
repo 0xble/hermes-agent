@@ -1,6 +1,11 @@
 """Additive transport membership for shared live sessions."""
 from __future__ import annotations
 
+if False:
+    from .server import (
+        Transport,
+    )
+
 import threading
 from tui_gateway.method_ctx import bind_module
 
@@ -34,17 +39,20 @@ def _publish_session_frame(obj: dict, transport: Transport, *, accept=None) -> b
         nonlocal admitted
         if accept is not None and not accept():
             return False
-        _stamp_event(frame)
+        line = _stamp_event(frame)
         admitted = True
+        return line
 
     if isinstance(transport, FanoutTransport):
         result = transport.publish(obj, prepare)
     else:
         # Request-local/legacy sinks have no session mailbox. Live sessions are
         # created with one even when their only peer is stdio or a host pipe.
-        if prepare(obj) is False:
+        from tui_gateway.transport import write_stamped
+        line = prepare(obj)
+        if line is False:
             return False
-        result = transport.write(obj)
+        result = write_stamped(transport, obj, line)
     if admitted:
         project_room_member_activity(obj, _sessions)
     return result

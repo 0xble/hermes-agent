@@ -4,7 +4,7 @@ import pytest
 
 from gateway.session_context import preserved_session_context, set_session_vars
 from gateway.session_finite import finite_turn_scope
-from tools.process_registry_wait import wait_plan
+from terminal_backends.process_registry_wait import wait_plan
 
 
 @pytest.mark.parametrize("mode", ["off", "'off'", "concise"])
@@ -26,10 +26,11 @@ def test_wait_guidance_matches_consumer_policy(monkeypatch, tmp_path, mode, surf
         if mode != "concise":
             from tools.process_registry_wait_policy import _can_deliver_completion
             assert not _can_deliver_completion(), "off must not enable automatic wait promotion"
-    if notify and surface != "finite" and (surface == "telegram" or mode == "concise"):
+    # A finite turn consumes its own completions before it ends when notifications are enabled.
+    if notify and (surface == "telegram" or mode == "concise"):
         assert timeout == 30
-        assert "End the turn" in note and "do not wait again" in note
+        assert "End the turn" in note and "avoid further waits" in note and "wait again" not in note
     else:
         assert timeout == 120
         assert "wait again" in note and "kill" in note
-        assert "End the turn" not in note and "do not wait again" not in note
+        assert "End the turn" not in note and "avoid further waits" not in note and "do not wait again" not in note

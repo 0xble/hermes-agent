@@ -12,13 +12,14 @@ import time
 
 import pytest
 
-from tools import async_delegation as ad
+import agent.subagents.background as ad
 from tools import async_delegation_completion as execution_checkpoints
 from tools import delegation_resume as dr
 
 
 @pytest.fixture(autouse=True)
 def _ledger(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
     yield
 
@@ -106,7 +107,7 @@ def test_user_stop_cut_batch_is_terminal_not_retry(state, metadata, cut_reason):
 @pytest.mark.parametrize("shape", ["tasks", "legacy"])
 def test_resume_context_links_through_model_dispatch_unit(monkeypatch, shape):
     from types import SimpleNamespace
-    from tools.delegate_tool_dispatch import _dispatch_unit
+    from agent.subagents.batch import _dispatch_unit
 
     ad._reset_for_tests()
     monkeypatch.setattr(dr.time, "time", lambda: T0 + 3600)
@@ -184,8 +185,8 @@ def test_dispatch_after_claim_rechecks_lineage_deadline(monkeypatch):
 def test_expired_model_dispatch_does_not_fall_back_to_inline_execution(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
-    from tools import delegate_tool_dispatch as dispatch
-    from tools import delegate_tool
+    import agent.subagents.batch as dispatch
+    import agent.subagents.spawn as delegate_tool
 
     ad._reset_for_tests()
     did = _dispatch("deleg_model_deadline")
@@ -223,8 +224,8 @@ def test_expired_model_dispatch_does_not_fall_back_to_inline_execution(monkeypat
 def test_managed_retry_storage_failure_does_not_run_inline_or_consume_claim(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
-    from tools import delegate_tool_dispatch as dispatch
-    from tools import delegate_tool
+    import agent.subagents.batch as dispatch
+    import agent.subagents.spawn as delegate_tool
 
     ad._reset_for_tests()
     did = _dispatch("deleg_storage_failure")
@@ -366,7 +367,7 @@ def test_recovered_completion_with_dropped_delivery_still_reaches_the_user(monke
 
 
 def test_accepted_child_stop_durably_cancels_retry_before_owner_loss(monkeypatch):
-    from tools import delegate_tool_registry as reg
+    import agent.subagents.registry as reg
 
     did = _dispatch("deleg_stopped_then_owner_died")
     _orphan(did)
@@ -762,8 +763,8 @@ def test_pruning_never_removes_retry_pending_or_claimed_rows(monkeypatch):
 
 def test_real_failed_dispatch_is_classified_and_notice_says_hermes_retries():
     """End to end through the registry: the completion event carries the retry note (R5)."""
-    from tools.process_registry import process_registry
-    from tools.process_registry_notifications import _format_async_delegation
+    from terminal_backends.process_registry import process_registry
+    from agent.completion_notices.rendering import _format_async_delegation
 
     while not process_registry.completion_queue.empty():
         process_registry.completion_queue.get_nowait()
@@ -808,7 +809,7 @@ def test_owned_failure_retry_waits_for_exactly_once_completion_delivery(monkeypa
                                                                       failure_reason, action_kind):
     """All terminal ownership paths classify the same failure, without racing its replay."""
     import queue
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
 
     monkeypatch.setattr(dr.time, "time", lambda: T0 + 60)
     q = queue.Queue()

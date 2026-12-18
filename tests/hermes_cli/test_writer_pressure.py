@@ -6,9 +6,10 @@ from contextlib import closing
 
 import pytest
 
-import hermes_state_wal as hsw_wal
-import hermes_state_write as hsw
-from hermes_state import SessionDB
+import persistence.sqlite._holder as holder_module
+import persistence.sqlite._state.write as hsw
+from persistence.sqlite._holder import StoreHolder
+from persistence.sqlite.conversation._store.sessions import create_session
 
 
 def test_slow_writer_acquire_marks_pressure_and_expires(monkeypatch):
@@ -66,7 +67,7 @@ def test_dispatch_holds_spawns_while_writer_is_convoyed(tmp_path, monkeypatch, a
 
 @pytest.mark.parametrize("blocking", [True, False])
 def test_busy_maintenance_connection_defers_the_checkpoint_to_its_holder(tmp_path, blocking):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = StoreHolder(tmp_path / "state.db")
     try:
         calls = []
         real = db._try_wal_checkpoint
@@ -81,7 +82,7 @@ def test_busy_maintenance_connection_defers_the_checkpoint_to_its_holder(tmp_pat
 
 
 def test_deferred_checkpoint_runs_when_the_holder_exits_by_exception(tmp_path):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = StoreHolder(tmp_path / "state.db")
     try:
         calls = []
         real = db._try_wal_checkpoint
@@ -96,14 +97,14 @@ def test_deferred_checkpoint_runs_when_the_holder_exits_by_exception(tmp_path):
 
 
 def test_passive_checkpoint_reports_lag_until_reader_releases_snapshot(tmp_path, caplog, monkeypatch):
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = StoreHolder(tmp_path / "state.db")
     try:
         assert db._wal_active
-        monkeypatch.setattr(hsw_wal, "CHECKPOINT_LAG_WARN_PAGES", 1)
+        monkeypatch.setattr(holder_module, "_CHECKPOINT_LAG_WARN_PAGES", 1)
         with closing(sqlite3.connect(db.db_path)) as reader:
             reader.execute("BEGIN")
             reader.execute("SELECT count(*) FROM sessions").fetchone()
-            db.create_session("while-pinned", "cli")
+            create_session(db, "while-pinned", "cli")
             with caplog.at_level(logging.WARNING, logger="hermes_state"):
                 db._try_wal_checkpoint()
                 db._try_wal_checkpoint()  # rate limited

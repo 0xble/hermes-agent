@@ -2,7 +2,7 @@
 
 Load this unit when gateway async code reads or writes `state.db` or the session store, or when
 changing what a gateway restart starts at once (restart auto-resume, cron catch-up), or changing
-native active-conversation replay access paths in `hermes_state_messages.py`.
+native active-conversation replay access paths in `persistence/sqlite/conversation/_store/messages.py`.
 
 ## Required behavior
 
@@ -37,7 +37,7 @@ native active-conversation replay access paths in `hermes_state_messages.py`.
   `_await_native_reply` (which stays synchronous, so a terminal row still proves settlement before the
   waiter existed), `logical_owner`, `physical_target`, `control_snapshot` and the viewer automation meta
   reads. Cron delivery builds its mount plan (state.db plus the session-store lock) through
-  `asyncio.to_thread` (`tests/hermes_state/test_loop_reader_at_pool_capacity.py`,
+  `asyncio.to_thread` (`tests/persistence_sqlite/core/test_loop_reader_at_pool_capacity.py`,
   `tests/gateway/test_session_cron.py`).
 - Detached process-result routing (`gateway/session_detached.py::follow_detached_pin`) resolves
   store entries, logical owners, session rows and cold mounts through `asyncio.to_thread`.
@@ -45,8 +45,14 @@ native active-conversation replay access paths in `hermes_state_messages.py`.
   a chat moves to another conversation without blocking the gateway loop or bypassing its guard.
   The real headless completion contract is in `tests/tools/test_completed_process_results.py`,
   with detached-conversation lifecycle and result coverage in `tests/gateway/`.
+- Bot Chat uses the same asynchronous creation and restore as local producer sessions.
+  Startup and runtime restores load the routing index and check for stray targets outside the
+  store lock. They recheck the route under the lock before publishing through the revision fence.
+  This ports the local-session portion of upstream `0345795fe1c` to both fork restore paths.
+  Retire the port when the released restore passes the same cold-load and held-writer cases.
+  Roll back the shared route proof and its startup consumer together.
 - Cold WebSocket `session.resume` runs route restoration and authorization on the bounded
-  session-store executor. Manual `/compress` resolves persisted reasoning and attended routing
+  session-store executor. Manual `/compress` resolves persisted reasoning and model aliases
   on the context-preserving worker before building the compressor. Both paths have regressions
   that arm the production loop lock guard.
 - Worker RPCs fence the live producer and its durable identity on the bounded session-store
@@ -56,8 +62,7 @@ native active-conversation replay access paths in `hermes_state_messages.py`.
   The loop publishes only the still-current route identity. Compression and metadata updates
   keep that identity, and a later conversation switch replaces it.
 - 2026-10-25 sweep of the sites the guard named on the live gateway (about 120 active agents,
-  writer-lock holds of 3-13 s, two exit-75 kills): attended route resolution takes the durable
-  activity stamp and `get_attended_route_active` from the off-loop resolution snapshot; turn
+  writer-lock holds of 3-13 s, two exit-75 kills): turn
   assembly hydrates the persisted `/reasoning` pick through `_session_reasoning_override_async`
   and passes it to `_run_agent_build_turn_context`; `/status` awaits the fenced model-override
   rehydration; hygiene compression's provenance stamps (a forced activity write), failure-streak
@@ -73,8 +78,8 @@ native active-conversation replay access paths in `hermes_state_messages.py`.
   writes scheduled from the done-callback and unwind paths are tracked per session id, and the
   hygiene gate waits for a pending one (bounded by `_HYGIENE_PENDING_COOLDOWN_WAIT_S`, 10 s)
   before reading the durable cooldown. With SQLite available, the failure-streak bump refreshes
-  only a live session's in-memory view, never get-or-creates one from a worker thread. A role hold
-  with attended routing off takes the same off-loop resolution snapshot. The Slack DM seed (`_seed_dm_session`, and the `_adopt_legacy_slack_entry`
+  only a live session's in-memory view, never get-or-creates one from a worker thread. Saved roles
+  hydrate off the gateway loop before turn assembly. The Slack DM seed (`_seed_dm_session`, and the `_adopt_legacy_slack_entry`
   and compression-tip reads under it) belongs to PR #814 (`slack-seed-off-loop`).
 - 2026-11-11 sweep (three exit-75 liveness kills, 03:30–03:48 PT; in every dump the loop thread was
   waiting on the session-store lock, holder not captured because faulthandler stops at 100
@@ -162,9 +167,7 @@ native active-conversation replay access paths in `hermes_state_messages.py`.
   with the same retired-route skip and report. With no trusted baseline (first save, a failed
   or skipped write) and every `_ROUTING_RECONCILE_S` (600 s), the baseline is the stored rows,
   read through a pooled reader without the write lock, so rows changed behind the process are
-  restored by a diff too. During a private interval the delta applies replace's privacy rules
-  to its own keys (stored private rows stay byte-exact, private entries are never written) and
-  reports the keys it left alone, which stay unknown in the baseline. No routing save issues the
+  restored by a diff too. No routing save issues the
   full-table replace. On 2026-11-14 the full replace of a 37,670-route index held the writer
   lock 9-113 s per save and stalled every session's writes. Proof:
   `tests/gateway/test_routing_save_delta.py`.
@@ -195,8 +198,8 @@ native active-conversation replay access paths in `hermes_state_messages.py`.
 
 ## Active replay access path
 
-Source: `hermes_state_messages.py::_fetch_conversation_rows`; proof:
-`tests/hermes_state/test_active_conversation_replay.py`. On fork base
+Source: `persistence/sqlite/conversation/_store/messages.py::_fetch_conversation_rows`; proof:
+`tests/persistence_sqlite/core/test_active_conversation_replay.py`. On fork base
 `54f27baa0695c9b0f8bf57ba0184944130afb8ba`, the exact public replay projection chose
 `idx_messages_session_id`, filtering 332,311 archived rows to restore 173 live rows.
 Active-only `ORDER BY +id` lets SQLite use the existing `(session_id, active, timestamp)`
@@ -214,6 +217,18 @@ recorded separately by the native updater's `~/.hermes/logs/update_receipts/` an
 `~/.hermes/current` release pointer, never inferred from this source file or PR publication.
 Revert this query change to roll back; retire it when an upstream release supplies
 archive-bounded id-ordered replay.
+
+The prepared-summary compaction hit path reads active rows the same way and takes the same
+`ORDER BY +id` order: the held-history staleness check (`_ACTIVE_IDS_SQL` and the active
+transcript page in `transcript_paging.py` / `tool_preview.py`), the snapshot freshness digest in
+`compaction_prepare.py::_session_freshness`, carried-row coverage in `coverage.py`, the
+`archive_enumerate` tail and parent timestamp donors in `messages.py`.
+`_replay_order` in `messages_sql.py` keeps `ORDER BY id` for limited transcript pages, including
+tool previews, so an indexed read can stop as soon as the page is full. The bounded prefix
+lookup for transcript replacement also keeps its indexed order. Display and audit reads
+that include compacted rows also keep `ORDER BY id`. The compaction tests measure SQLite work
+as archived history grows for full reads and as live history grows for fixed-size tail pages.
+They check the returned message IDs and page order against the original ordering.
 
 ## Crash-recovery integrity scan
 
@@ -256,7 +271,7 @@ Concurrency limits of the WAL background scan, accepted rather than bounded:
   scan ends; the next checkpoint after it reclaims as usual.
 - A `wal_checkpoint(TRUNCATE)` in that window waits out its connection's busy
   timeout, then returns `busy=1` without resetting (no exception). The
-  post-VACUUM TRUNCATE in `hermes_state_maintenance.py::vacuum` therefore leaves
+  post-VACUUM TRUNCATE in `persistence/sqlite/admin/_maintenance.py::vacuum` therefore leaves
   the WAL at its high-water mark until a later checkpoint. `VACUUM` itself
   succeeds beside the pinned reader (probed on SQLite 3.53.1: TRUNCATE `(1, 2423,
   213)` after 1.1 s, VACUUM ok, TRUNCATE `(0, 0, 0)` once the reader ended). Requested compaction (`_run_requested_state_db_compaction`)
@@ -307,9 +322,8 @@ disk. Upstream has no matching issue or PR (searched 2026-10-10).
 **Patch identity:** `gateway-loop-statedb-guard`. Source surfaces: `gateway/run_inbound.py`
 (reaped-session probe), `gateway/run_startup.py` (resume admission), `agent/turn_facade_lease.py` (post-expiry lock
 tolerance), `agent/turn_liveness.py`, `hermes_state.py` (checkpoint connection, write marker),
-`hermes_state_gateway.py` (routing diff), `hermes_state_health.py`,
-`hermes_state_messages.py` (off-lock historical display fold),
-`hermes_state_display_fold.py` (reuse identities on rows inserted after the fold snapshot),
+`persistence/sqlite/gateway/routing.py` (routing diff), `persistence/sqlite/_state/health.py`,
+`persistence/sqlite/conversation/_store/display_fold.py` (reuse identities on rows inserted after the fold snapshot),
 `cron/scheduler.py` and `hermes_cli/config_defaults.py` (cron bound), and the 2026-10-25 sweep
 in `gateway/run_turn.py`, `gateway/run_config_loaders.py`, `gateway/slash_commands_status.py`,
 `gateway/delivery.py`, `gateway/telegram_retire*.py`, `gateway/telegram_topic_sessions.py` and
@@ -331,16 +345,16 @@ classic slot cannot hold the FIFO head until restart),
 `test_max_parallel_is_bounded_unless_explicitly_unbounded` in `tests/cron/test_scheduler.py`, and
 the lock-tolerance and delayed-renewal cases in `tests/agent/test_turn_facade_lease.py`,
 `test_writers_proceed_while_a_slow_checkpoint_runs` and `test_writers_proceed_while_a_slow_fts_merge_runs`
-in `tests/hermes_state/test_wal_checkpoint_strategy.py`,
-`tests/hermes_state/test_generation_checkpoint_durability.py` (real reader-blocked first checkpoint;
+in `tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py`,
+`tests/persistence_sqlite/core/test_generation_checkpoint_durability.py` (real reader-blocked first checkpoint;
 main-file-only snapshot proves header and row durability after a warm open),
-`test_warm_writable_open_skips_generation_checkpoint` in `tests/hermes_state/test_hermes_state.py`,
-`tests/hermes_state/test_gateway_routing_replace_diff.py`, `tests/hermes_state/test_db_identity_probe_off_lock.py`,
-`tests/hermes_state/test_archive_compact_off_writer_lock.py` (event-gated writer availability,
+`test_warm_writable_open_skips_generation_checkpoint` in `tests/persistence_sqlite/core/test_hermes_state.py`,
+`tests/persistence_sqlite/core/test_gateway_routing_replace_diff.py`, `tests/persistence_sqlite/core/test_db_identity_probe_off_lock.py`,
+`tests/persistence_sqlite/core/test_archive_compact_off_writer_lock.py` (event-gated writer availability,
 changed rows and user metadata, fold equivalence and non-WAL fallback), and
 `test_waiting_on_a_contended_state_db_writer_is_not_a_stall` in `tests/agent/test_turn_liveness_watchdog.py`.
 
-Further proof surface: `tests/hermes_state/test_loop_guard.py`, `tests/hermes_state/test_holder_scan_bounded.py`,
+Further proof surface: `tests/persistence_sqlite/core/test_loop_guard.py`, `tests/persistence_sqlite/core/test_holder_scan_bounded.py`,
 `test_goal_family_commands_keep_loop_live` in `tests/gateway/test_turn_state_db_off_loop.py`, and the
 boot-delay case in `tests/hermes_cli/test_worktree_pushed_tier.py`, and
 `tests/gateway/test_loop_thread_statedb_sites.py`, `tests/gateway/test_loop_thread_statedb_sweep.py`.
@@ -352,9 +366,11 @@ gate is installed, with no await in between, or fresh inbound can overtake a cla
 **Retire** an offload when upstream moves the same call off the loop. Retire the herd bounds when
 upstream bounds restart replay and cron catch-up itself.
 
-Contract tests: `tests/tools/test_completed_process_results.py`, `tests/hermes_state/test_active_conversation_replay.py`, `tests/gateway/test_lifecycle_state_db_check.py`, `tests/gateway/test_lifecycle_ledger.py`, `tests/gateway/test_admission_adapter_reconnect_wait.py`, `tests/gateway/test_startup_resume_admission.py`, `tests/gateway/test_reaped_eviction_interrupts_run.py`, `tests/gateway/test_classic_slot_holds_fifo_head.py`, `tests/cron/test_scheduler.py`, `tests/agent/test_turn_facade_lease.py`, `tests/hermes_state/test_wal_checkpoint_strategy.py`, `tests/hermes_state/test_generation_checkpoint_durability.py`, `tests/hermes_state/test_hermes_state.py`, `tests/hermes_state/test_gateway_routing_replace_diff.py`, `tests/hermes_state/test_db_identity_probe_off_lock.py`, `tests/hermes_state/test_archive_compact_off_writer_lock.py`, `tests/agent/test_turn_liveness_watchdog.py`, `tests/hermes_state/test_loop_guard.py`, `tests/hermes_state/test_holder_scan_bounded.py`, `tests/gateway/test_turn_state_db_off_loop.py`, `tests/hermes_cli/test_worktree_pushed_tier.py`, `tests/gateway/test_loop_thread_statedb_sites.py`, `tests/gateway/test_loop_thread_statedb_sweep.py`,
+Contract tests: `tests/gateway/test_owner_loop_writes_bot_chat_create.py`,
+  `tests/gateway/test_session_store_lock_off_io.py`,
+  `tests/tools/test_completed_process_results.py`, `tests/persistence_sqlite/core/test_active_conversation_replay.py`, `tests/persistence_sqlite/core/test_compaction_active_reads.py`, `tests/gateway/test_lifecycle_state_db_check.py`, `tests/gateway/test_lifecycle_ledger.py`, `tests/gateway/test_admission_adapter_reconnect_wait.py`, `tests/gateway/test_startup_resume_admission.py`, `tests/gateway/test_reaped_eviction_interrupts_run.py`, `tests/gateway/test_classic_slot_holds_fifo_head.py`, `tests/cron/test_scheduler.py`, `tests/agent/test_turn_facade_lease.py`, `tests/persistence_sqlite/core/test_wal_checkpoint_strategy.py`, `tests/persistence_sqlite/core/test_generation_checkpoint_durability.py`, `tests/persistence_sqlite/core/test_hermes_state.py`, `tests/persistence_sqlite/core/test_gateway_routing_replace_diff.py`, `tests/persistence_sqlite/core/test_db_identity_probe_off_lock.py`, `tests/persistence_sqlite/core/test_archive_compact_off_writer_lock.py`, `tests/agent/test_turn_liveness_watchdog.py`, `tests/persistence_sqlite/core/test_loop_guard.py`, `tests/persistence_sqlite/core/test_holder_scan_bounded.py`, `tests/gateway/test_turn_state_db_off_loop.py`, `tests/hermes_cli/test_worktree_pushed_tier.py`, `tests/gateway/test_loop_thread_statedb_sites.py`, `tests/gateway/test_loop_thread_statedb_sweep.py`,
   `tests/gateway/test_routing_save_delta.py`, `tests/gateway/test_api_admission_off_loop.py`,
   `tests/gateway/test_api_observer_generation.py`,
   `tests/gateway/test_adversarial_responses_eviction.py`, and
   `tests/gateway/test_responses_idem_replay_record.py`,
-  `tests/hermes_state/test_display_fold_writer_steps.py`.
+  `tests/persistence_sqlite/core/test_display_fold_writer_steps.py`.

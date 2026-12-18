@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+# Use upstream's expression evaluator unchanged to exercise the fork's gate.yml.
 from tests.ci._gha_expr import render
 
 yaml = pytest.importorskip("hermes_yaml")

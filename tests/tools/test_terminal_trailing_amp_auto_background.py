@@ -38,7 +38,7 @@ def _env_config(cwd):
 def test_trailing_amp_runs_as_tracked_background_through_the_same_guards(tmp_path, monkeypatch):
     """Real local backend + registry: one tracked session, the payload runs once, the approval
     guard sees the command that actually runs, and the result says what Hermes did."""
-    from tools.process_registry import process_registry
+    from terminal_backends.process_registry import process_registry
     from tools.terminal_tool import terminal_tool
 
     marker = tmp_path / "ran"
@@ -113,7 +113,7 @@ def test_converted_command_never_gets_relaunch_hint_even_with_another_hint(tmp_p
 def test_conversion_never_changes_what_runs_or_how_it_is_approved(command):
     """Either the old refusal stands, or the converted command is the same shell program with
     the same approval identity, minus only the background operator."""
-    from tools.approval_detection import detect_dangerous_command
+    from approval.detection.patterns import detect_dangerous_command
     from tools.terminal_tool_guards import trailing_amp_background_command
 
     stripped = trailing_amp_background_command(command)
@@ -129,7 +129,7 @@ def test_conversion_never_changes_what_runs_or_how_it_is_approved(command):
 
 def test_delayed_reader_keeps_the_spawning_tests_home(tmp_path, monkeypatch):
     """An earlier test's reader must not checkpoint into the next test's home."""
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
 
     home = tmp_path / "hh"
     next_home = tmp_path / "next-test-home"
@@ -158,18 +158,3 @@ def test_delayed_reader_keeps_the_spawning_tests_home(tmp_path, monkeypatch):
     assert not reader.is_alive()
     assert (home / "processes.json").is_file()
     assert not (next_home / "processes.json").exists()
-
-
-def test_trailing_amp_is_refused_in_incognito_before_any_spawn(tmp_path, monkeypatch):
-    """The rewrite makes this a background spawn; its registry entry and log would persist."""
-    from agent.incognito import incognito_scope
-    from tools.terminal_tool import terminal_tool
-
-    with patch("tools.terminal_tool._get_env_config", return_value=_env_config(tmp_path)), \
-         patch("tools.terminal_tool._start_cleanup_thread"), \
-         patch("tools.terminal_tool._acquire_env", side_effect=AssertionError("must not run")), \
-         patch("tools.terminal_tool.spawn_background_process", side_effect=AssertionError("must not spawn")), \
-         incognito_scope(True, "private-amp"):
-        result = json.loads(terminal_tool(command="echo private-canary &"))
-    assert "unavailable in incognito" in result["error"], result
-    assert not (tmp_path / "hh").exists() or not any((tmp_path / "hh").rglob("processes.json"))

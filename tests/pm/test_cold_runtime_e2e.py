@@ -105,12 +105,13 @@ def test_cold_cli_builds_own_runtime_discovers_plugins_and_repairs_app(tmp_path,
     recipe = tomllib.loads((repo / "pm" / "pyproject.toml").read_text())
     yaml_requirement = next(dep for dep in recipe["project"]["dependencies"]
                             if dep.startswith("ruamel.yaml"))
-    # The legacy launch completes config migration, whose dotenv reader is real.
-    app_requirements = [yaml_requirement, "python-dotenv>=1.2.1,<2"]
+    # Update maintenance loads the app's dotenv reader, not the bare PM runtime.
+    app = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8"))
+    dotenv = next(dep for dep in app["project"]["dependencies"] if dep.startswith("python-dotenv"))
     (repo / "pyproject.toml").write_text(
         '[project]\nname="cold-pm-app"\nversion="0.0.0"\n'
         'requires-python=">=3.14,<3.15"\n'
-        f'dependencies={json.dumps(app_requirements)}\n'
+        f'dependencies=[{json.dumps(yaml_requirement)}, {json.dumps(dotenv)}]\n'
         '[project.optional-dependencies]\nall=[]\n'
         '[tool.uv]\npackage=false\n', encoding="utf-8",
     )
@@ -175,12 +176,12 @@ def test_cold_cli_builds_own_runtime_discovers_plugins_and_repairs_app(tmp_path,
     )
 
     bootstrap = """
-import importlib.util
-assert importlib.util.find_spec('ruamel') is None
-assert importlib.util.find_spec('yaml') is None
-assert importlib.util.find_spec('packaging') is None
-assert importlib.util.find_spec('idna') is None
-"""
+    import importlib.util
+    assert importlib.util.find_spec('ruamel') is None
+    assert importlib.util.find_spec('yaml') is None
+    assert importlib.util.find_spec('packaging') is None
+    assert importlib.util.find_spec('idna') is None
+    """
     cli = "\nsys.argv = ['hermes', 'pm', {action!r}]; import hermes_cli.main\n"
     try:
         assert not store.exists()
@@ -204,7 +205,10 @@ assert importlib.util.find_spec('idna') is None
                 "print(json.dumps({'python': sys.executable, 'version': list(sys.version_info[:2]), "
                 "'idna': idna.__file__}))\n", encoding="utf-8",
             )
-            launched = _run([str(bootstrap_python), "-B", str(entry)], cwd=repo, env=env)
+            # This isolated child must finish the staged source update. The suite's
+            # default no-fetch fence otherwise skips prepare_launch before re-exec.
+            launch_env = {**env, "HERMES_DISABLE_LAZY_INSTALLS": "0"}
+            launched = _run([str(bootstrap_python), "-B", str(entry)], cwd=repo, env=launch_env)
             launch_report = json.loads(launched.stdout)
             assert Path(launch_report["python"]).is_relative_to(store)
             assert launch_report["version"] == list(sys.version_info[:2])
@@ -220,14 +224,14 @@ assert importlib.util.find_spec('idna') is None
     expected_config = config.read_text()
 
     report_code = """
-import json
-from pathlib import Path
-from pm.environments import install_state_dir, selected_venv, runtime_facts_path
-root = Path(sys.path[0])
-state = install_state_dir(root)
-print(json.dumps({'state': str(state), 'app': str(selected_venv(root)),
+    import json
+    from pathlib import Path
+    from pm.environments import install_state_dir, selected_venv, runtime_facts_path
+    root = Path(sys.path[0])
+    state = install_state_dir(root)
+    print(json.dumps({'state': str(state), 'app': str(selected_venv(root)),
                   'facts': json.loads(runtime_facts_path(root).read_text())}))
-"""
+    """
     report = json.loads(_bare(python, repo, report_code, env=env).stdout)
     state, app = Path(report["state"]), Path(report["app"])
     assert state.is_relative_to(hermes_home)
@@ -244,32 +248,32 @@ print(json.dumps({'state': str(state), 'app': str(selected_venv(root)),
         assert tree_digest(store / fact["entry"]) == fact["digest"]
 
     probe = _run([str(pm_python), "-I", "-B", "-c", f"""
-import importlib.util, json, sys
-from pathlib import Path
-sys.path.insert(0, {str(repo)!r})
-from pm.workspace import enabled_member_dirs
-from ruamel.yaml import YAML
-import ruamel.yaml
-assert enabled_member_dirs() == [Path({str(plugin)!r})]
-assert importlib.util.find_spec('idna') is None
-assert importlib.util.find_spec('openai') is None
-print(json.dumps({{'yaml': ruamel.yaml.__file__, 'prefix': sys.prefix}}))
-"""], cwd=tmp_path, env=env)
+    import importlib.util, json, sys
+    from pathlib import Path
+    sys.path.insert(0, {str(repo)!r})
+    from pm.workspace import enabled_member_dirs
+    from ruamel.yaml import YAML
+    import ruamel.yaml
+    assert enabled_member_dirs() == [Path({str(plugin)!r})]
+    assert importlib.util.find_spec('idna') is None
+    assert importlib.util.find_spec('openai') is None
+    print(json.dumps({{'yaml': ruamel.yaml.__file__, 'prefix': sys.prefix}}))
+    """], cwd=tmp_path, env=env)
     pm_report = json.loads(probe.stdout)
     assert Path(pm_report["yaml"]).is_relative_to(runtime)
     app_code = """
-import json
-from pathlib import Path
-from pm.environments import activate_dependencies, selected_venv
-root = Path(sys.path[0])
-activate_dependencies(root)
-import ruamel.yaml, idna
-from ruamel.yaml import YAML
-assert idna.encode('bücher.example') == b'xn--bcher-kva.example'
-assert YAML(typ='safe').load('proof: true')['proof'] is True
-print(json.dumps({'yaml': ruamel.yaml.__file__, 'idna': idna.__file__,
+    import json
+    from pathlib import Path
+    from pm.environments import activate_dependencies, selected_venv
+    root = Path(sys.path[0])
+    activate_dependencies(root)
+    import ruamel.yaml, idna
+    from ruamel.yaml import YAML
+    assert idna.encode('bücher.example') == b'xn--bcher-kva.example'
+    assert YAML(typ='safe').load('proof: true')['proof'] is True
+    print(json.dumps({'yaml': ruamel.yaml.__file__, 'idna': idna.__file__,
                   'app': str(selected_venv(root))}))
-"""
+    """
     app_report = json.loads(_bare(python, repo, app_code, env=env).stdout)
     assert Path(app_report["yaml"]).is_relative_to(app)
     assert Path(app_report["idna"]).is_relative_to(app)

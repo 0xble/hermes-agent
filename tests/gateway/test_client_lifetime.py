@@ -61,11 +61,12 @@ signal.signal(signal.SIGINT, signal.SIG_IGN)
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 arm_client_lifetime()
 if sys.argv[2] == 'True':
-    from tools.environments import base
-    from tools.environments.local import LocalEnvironment
-    assert base._enter_foreground_spawn()
+    from terminal_backends import environment_foreground as base
+    from terminal_backends.local import LocalEnvironment
+    epoch = base._enter_foreground_spawn()
+    assert epoch is not None
     tool = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)
-    base._leave_foreground_spawn(LocalEnvironment.__new__(LocalEnvironment), tool)
+    assert base._leave_foreground_spawn(LocalEnvironment.__new__(LocalEnvironment), tool, epoch) == ""
     Path(sys.argv[1]).with_suffix('.tool').write_text(str(tool.pid))
 Path(sys.argv[1]).touch()
 threading.Event().wait(30)

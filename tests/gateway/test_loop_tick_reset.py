@@ -23,6 +23,13 @@ async def _drains_idle(authority, adapter=None):
         timeout=15, what="authority drains and native delivery tasks to settle")
 
 
+def list_session_admissions(authority, *, session_id, pending_only=True):
+    """The session's admissions as row dicts, read through the authority's storage interface handle."""
+    from gateway.session_authority import admission_row
+    from gateway.session_persistence import authority_persistence
+    return [admission_row(row) for row in authority_persistence(authority).admissions.list(
+        session_id=session_id, pending_only=pending_only)]
+
 def _tick(runner, source, key, sid):
     from hermes_cli.loops import LoopManager
     from hermes_cli.session_controls import loop_wake_metadata
@@ -54,7 +61,6 @@ async def test_native_reset_cancels_strict_tick_and_unblocks_human(monkeypatch, 
     from gateway.session_automation import admit_route_wake
     from gateway.session_results import execution_result
     from gateway.session_runtime_workers import mutation_tasks
-    from hermes_state_runtime import list_session_admissions
     from plugins.platforms.discord.adapter import DiscordAdapter
 
     monkeypatch.setenv("DISCORD_ALLOWED_USERS", "42")
@@ -106,7 +112,7 @@ async def test_native_reset_cancels_strict_tick_and_unblocks_human(monkeypatch, 
         await adapter.handle_message(MessageEvent(text="A", source=source, message_id="A"))
         await asyncio.wait_for(running.wait(), 10)
         assert await admit_route_wake(runner, adapter, source, "WAKE", "loop-tick", event=tick)
-        queued = list_session_admissions(authority.db, session_id=old, pending_only=False)
+        queued = list_session_admissions(authority, session_id=old, pending_only=False)
         wake = next(row for row in queued if row["payload"].get("native_text_v1", {}).get("synthetic"))
         assert wake["status"] == "queued"
         if superseded:
@@ -125,7 +131,7 @@ async def test_native_reset_cancels_strict_tick_and_unblocks_human(monkeypatch, 
         await adapter.handle_message(MessageEvent(text="B", source=source, message_id="B"))
         await _drains_idle(authority, adapter)
         rows = [row for sid in dict.fromkeys((old, new)) for row in list_session_admissions(
-            authority.db, session_id=sid, pending_only=False)]
+            authority, session_id=sid, pending_only=False)]
         actual = next(row for row in rows if row["admission_id"] == wake["admission_id"])
         from hermes_cli.loops import load_loop
         state = load_loop(old)
@@ -156,7 +162,6 @@ async def test_native_reset_cancels_strict_tick_and_unblocks_human(monkeypatch, 
         finish.set()
         await _drains_idle(authority, adapter)
         await asyncio.gather(*mutation_tasks(authority))
-        authority.db.close()
         runner.session_store.close_all_db_handles()
 
 
@@ -173,7 +178,6 @@ async def test_local_exhaustion_keeps_session_and_tick_claim(monkeypatch, tmp_pa
     from gateway.session_runtime_workers import mutation_tasks
     from hermes_constants import get_hermes_home
     from gateway import run
-    from hermes_state_runtime import list_session_admissions
 
     (get_hermes_home() / "config.yaml").write_text(
         'platform_toolsets: {cli: []}\nmodel: {provider: custom, default: m, base_url: "http://127.0.0.1:9/v1"}\n',
@@ -216,7 +220,7 @@ async def test_local_exhaustion_keeps_session_and_tick_claim(monkeypatch, tmp_pa
         await asyncio.wait_for(running.wait(), 10)
         from gateway.session_automation import admit_route_wake
         assert await admit_route_wake(runner, adapter, source, "WAKE", "loop-tick", event=tick)
-        rows = list_session_admissions(authority.db, session_id=ref.session_id, pending_only=False)
+        rows = list_session_admissions(authority, session_id=ref.session_id, pending_only=False)
         wake = next(row for row in rows if "local_automation_v1" in row["payload"])
         assert wake["status"] == "queued"
         if superseded:
@@ -228,7 +232,7 @@ async def test_local_exhaustion_keeps_session_and_tick_claim(monkeypatch, tmp_pa
         assert new == ref.session_id
         await authority.submit(connection.actor, Submission("B", ref, {"text": "B"}, "queue"))
         await _drains_idle(authority)
-        rows = list_session_admissions(authority.db, session_id=ref.session_id, pending_only=False)
+        rows = list_session_admissions(authority, session_id=ref.session_id, pending_only=False)
         actual = next(row for row in rows if row["admission_id"] == wake["admission_id"])
         from hermes_cli.loops import load_loop
         state = load_loop(ref.session_id)
@@ -246,5 +250,4 @@ async def test_local_exhaustion_keeps_session_and_tick_claim(monkeypatch, tmp_pa
         await _drains_idle(authority)
         await asyncio.gather(*mutation_tasks(authority))
         await connection.close()
-        authority.db.close()
         runner.session_store.close_all_db_handles()

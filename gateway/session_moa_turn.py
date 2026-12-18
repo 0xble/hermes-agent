@@ -65,7 +65,7 @@ async def queue_busy_moa(runner, event, session_key, source, adapter, prompt) ->
     """Queue an authority-backed MoA prompt with its own preset. Otherwise let the caller
     defer the original command until idle, without touching the running turn's model."""
     from agent.i18n import t
-    from gateway.run_busy import _busy_accepted
+    from gateway.run_busy_delivery import _busy_accepted
     queued = runner._queued_turn_event(event, prompt, False)
     if source.platform == Platform.LOCAL or not runner._command_turn_admitted(queued, session_key):
         return False

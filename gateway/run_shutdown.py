@@ -24,7 +24,7 @@ from typing import Any, Callable, Dict, Optional
 from agent.i18n import t
 from gateway.run_interrupted_notes import InterruptionNotesMixin
 from hermes_loop_guard import set_loop_thread
-from gateway.config import Platform
+from gateway.config import PLATFORMS_WITHOUT_MESSAGING_INGRESS, Platform
 from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_SERVICE_RESTART_EXIT_CODE,
     effective_stop_drain_timeout, effective_stop_watchdog_delay, resolve_cron_drain_budget
@@ -32,7 +32,6 @@ from gateway.restart import (
 from gateway.run_common import _UNSET
 from agent.async_utils import cancel_task_with_grace
 from gateway.run_runtime import interrupt_side_agents, managed_turn_count, stop_managed_turns
-from gateway.run_shutdown_incognito import cleanup_incognito_private_dirs
 from gateway.session_runtime_workers import uncounted_runtime_work_units, wedged_managed_turn_count
 from gateway.run_shutdown_home_notice import (
     HOME_NOTICE_MUTED,
@@ -42,7 +41,7 @@ from gateway.run_shutdown_home_notice import (
 )
 from gateway.run_shutdown_session_end import GatewaySessionEndMixin
 from gateway.run_shutdown_deadlines import GatewayShutdownDeadlinesMixin, bounded_stop_requested
-from gateway.shutdown_watchdog import arm_shutdown_watchdog, resolve_shutdown_watchdog_delay, session_store_lock_snapshot
+from gateway.shutdown_watchdog import arm_shutdown_watchdog, disarm_after_teardown, resolve_shutdown_watchdog_delay, session_store_lock_snapshot
 from gateway.run_shutdown_external_drain import GatewayShutdownExternalDrainMixin
 
 # Log-record parity with the origin module.
@@ -195,7 +194,7 @@ def _active_async_delegation_count() -> int:
     """Process-local async delegations that a graceful restart must not amputate. A module
     function, not a mixin method: every stop-path double gets it without a stub."""
     try:
-        from tools.async_delegation import active_count
+        from agent.subagents.background import active_count
         return active_count()
     except Exception:  # health: allow BLE001 -- a count probe on the stop path must never raise
         return 0
@@ -219,7 +218,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         notice_elapsed: float = 0.0
 
         def elapsed(self) -> float:
-            return time.monotonic() - self.started_at
+            return 0.0 if self.started_at is None else time.monotonic() - self.started_at
 
     # Active-work accounting
     def _active_work_count(self) -> int:
@@ -240,25 +239,20 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
     @staticmethod
     def _running_cron_job_count() -> int:
         # The FULL work aggregate, not _running_agent_count(): cron jobs run on the scheduler's own thread
-        # pool and API-server runs live on the adapter — both outside _running_agents (the #60432 blind
-        # spot), so counting agents alone let a suspend land mid-cron-job. Fail-AWAKE accounting: the shared
-        # shutdown-drain counters (_active_cron_job_count/_active_api_run_count) swallow exceptions to 0,
-        # which is fine for a drain but unsafe for a suspend predicate — a transient read failure would make
-        # live work look idle and reopen the mid-job freeze. Here an unreadable source counts as work
-        # (sentinel 1) so the machine stays awake until the source is readable again.
+        # pool and API-server runs live on the adapter, both outside _running_agents (the #60432 blind
+        # spot), so counting agents alone let a suspend land mid-cron-job. Fail-AWAKE: the drain counters
+        # (_active_cron_job_count/_active_api_run_count) swallow exceptions to 0, unsafe for a suspend
+        # predicate, so an unreadable source counts as work (sentinel 1); so does a socket fire being claimed.
         from cron.scheduler import get_running_job_ids
-        return len(get_running_job_ids())
+        return len(get_running_job_ids()) + GatewayShutdownMixin._cron_fire_admissions()
 
     def _active_cron_job_count(self) -> int:
         """Cron jobs currently executing — they run outside ``_running_agents``; 0 if cron can't import.
 
-        Cron jobs run through a standalone ``AIAgent`` on the scheduler's own thread pool
-        (``cron/scheduler.py::run_job``), entirely outside ``self._running_agents`` — the dict every OTHER
-        active-work check on this class (``_running_agent_count``, ``_drain_active_agents``) reads. Without
-        this, the shutdown drain is structurally blind to in-flight cron work: it can report
-        ``active_at_start=0`` and proceed straight to killing tool subprocesses while a cron job's terminal
-        command is still running (#60432). Best-effort: returns 0 if the cron module can't be imported (e.g.
-        a minimal test double for this class).
+        Cron runs a standalone ``AIAgent`` on the scheduler's own pool (``cron/scheduler.py::run_job``),
+        outside ``self._running_agents``, which every OTHER active-work check here reads. Without this the
+        drain reports ``active_at_start=0`` and kills tool subprocesses mid cron command (#60432).
+        Best-effort: 0 if the cron module can't be imported (e.g. a minimal test double for this class).
         """
         try:
             from cron.scheduler import get_shutdown_drain_job_ids
@@ -289,9 +283,9 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         cancellation while the worker thread lives on. Read live at the close gate instead of
         snapshotting.
         """
+        runs = sys.modules.get("gateway.platforms.api_server_runs")  # its state: not loaded = no worker ran
         try:
-            from gateway.platforms.api_server_runs import api_worker_live_count
-            return max(0, int(api_worker_live_count()))
+            return max(0, int(runs.api_worker_live_count())) if runs is not None else 0
         except Exception:
             return 0
 
@@ -322,7 +316,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
     def _active_async_delegation_count() -> int:
         """Live detached delegation units, including queued/finalizing work but not terminal history."""
         try:
-            from tools.async_delegation import active_count
+            from agent.subagents.background import active_count
             return max(0, int(active_count()))
         except Exception:
             return 0
@@ -331,7 +325,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
     def _active_async_delegation_records() -> list[dict]:
         """Snapshot live detached delegation records for restart-drain diagnostics."""
         try:
-            from tools.async_delegation import active_records
+            from agent.subagents.background import active_records
             records = active_records()
             return records if isinstance(records, list) else []
         except Exception:
@@ -388,11 +382,11 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         ):
             return True
         def _delegations_active() -> bool:
-            from tools.async_delegation import active_count
+            from agent.subagents.background import active_count
             return active_count() > 0
 
         def _processes_active() -> bool:
-            from tools.process_registry import process_registry
+            from terminal_backends.process_registry import process_registry
             return bool(process_registry.has_any_active() or process_registry.pending_watchers)
 
         for label, probe in (("async-delegation", _delegations_active), ("bg-work", _processes_active)):
@@ -440,7 +434,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         )
 
     def _scale_to_zero_active_messaging_platforms(self) -> list:
-        """Return every enabled or live messaging platform across served profiles.
+        """Return enabled or live messaging ingress platforms across served profiles.
 
         ``self.config`` belongs to the launch profile, while ``_profile_adapters`` holds
         live adapters for multiplexed secondary profiles. A direct secondary connection
@@ -452,11 +446,10 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         config.platforms is pre-seeded with disabled placeholders, and the api_server is
         force-enabled on every hosted container (counting it silently disarmed the feature).
         """
-        non_messaging = {Platform.LOCAL, Platform.API_SERVER, Platform.WEBHOOK}
         active = []
 
         def add_platform(platform: Platform) -> None:
-            if platform not in non_messaging and platform not in active:
+            if platform.value not in PLATFORMS_WITHOUT_MESSAGING_INGRESS and platform not in active:
                 active.append(platform)
 
         try:
@@ -494,8 +487,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         return should_arm(
             enabled=scale_to_zero_enabled(),
             relay_only_or_absent=messaging_is_relay_only_or_absent(self._scale_to_zero_active_messaging_platforms()),
-            wake_url=self._relay_wake_url_or_none(),
-        )
+            wake_url=self._relay_wake_url_or_none())
 
     def _log_scale_to_zero_not_armed_reason(self) -> None:
         """One INFO line on why the idle watcher did NOT arm — only for an OPTED-IN instance."""
@@ -514,32 +506,9 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             logger.debug("scale-to-zero: not-armed reason logging failed", exc_info=True)
 
     def _scale_to_zero_is_idle(self) -> bool:
-        from gateway.scale_to_zero import is_idle
-        # FULL work aggregate with fail-AWAKE reads: the drain counters swallow errors to 0, which a
-        # suspend predicate would read as idle, so an unreadable source counts as work here.
+        from gateway.scale_to_zero import gateway_is_idle
 
-        def _read_or_awake(label: str, fn: Callable[[], Any], busy_sentinel: Any) -> Any:
-            try:
-                return fn()
-            except Exception:
-                logger.debug("scale-to-zero: %s unreadable — staying awake", label, exc_info=True)
-                return busy_sentinel
-
-        cron_count = _read_or_awake("cron work count", self._running_cron_job_count, 1)
-        api_count = _read_or_awake("api work count", lambda: self._api_server_hook("active_agent_work_count"), 1)
-        # An attached dashboard/desktop/TUI client (heartbeat mtime) is inbound activity — folded into
-        # the inbound clock, not a conjunct, so a lingering marker cannot pin the box.
-        last_inbound = self._last_inbound_at
-        from gateway.scale_to_zero import dashboard_client_last_seen
-        seen = _read_or_awake("dashboard heartbeat", dashboard_client_last_seen, time.time())
-        if seen is not None and seen > last_inbound:
-            last_inbound = seen
-        return is_idle(
-            active_work_count=self._running_agent_count() + cron_count + api_count,
-            seconds_since_last_inbound=time.time() - last_inbound,
-            idle_timeout_seconds=self._scale_to_zero_idle_timeout_seconds(),
-            has_live_background_work=self._scale_to_zero_has_live_background_work(),
-        )
+        return gateway_is_idle(self)
 
     def _scale_to_zero_note_real_inbound(self) -> None:
         """Stamp real inbound and flip status back to running after a dormant wake.
@@ -551,6 +520,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         if getattr(self, "_scale_to_zero_cooldown_until", 0.0) > 0:
             self._scale_to_zero_status(self._serving_state(), "scale-to-zero: status restore failed")
             self._scale_to_zero_cooldown_until = 0.0
+            self._scale_to_zero_refusals = 0
 
     def _scale_to_zero_status(self, state: str, fail_msg: str) -> None:
         """Best-effort runtime status write; failures are debug-logged with ``fail_msg``."""
@@ -667,19 +637,17 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         Called ONLY after a clean, acked go_dormant(), with the re-dial already held.
         """
         from gateway.scale_to_zero import (
-            brokered_sleep_url, request_brokered_suspend, self_suspend_available, suspend_self
+            brokered_sleep_url, next_suspend_wait, request_brokered_suspend, self_suspend_available, suspend_self
         )
         try:
             if self_suspend_available():
-                accepted = await asyncio.to_thread(suspend_self)
+                accepted = await self._suspend_after_status_goodbye(suspend_self)
                 lever = "self-suspend"
                 if accepted:
                     # flaps answers seconds BEFORE the kernel freezes, so the fence has to span
                     # that gap.
                     await self._scale_to_zero_await_freeze_gap()
                     self._scale_to_zero_hold_redial(False)
-                else:
-                    self._scale_to_zero_abandon_suspend()
             else:
                 # No in-guest API (Azure ACA): NAS holds the credential for the stop verb and
                 # brokers it for us.
@@ -693,11 +661,11 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                     )
                     return
                 # The watcher already holds the supervisor across this call.
-                accepted = await asyncio.to_thread(request_brokered_suspend, url)
+                accepted = await self._suspend_after_status_goodbye(request_brokered_suspend, url)
                 lever = "brokered suspend"
-                if not accepted:
-                    self._scale_to_zero_abandon_suspend()
+            self._scale_to_zero_refusals, wait = next_suspend_wait(getattr(self, "_scale_to_zero_refusals", 0), accepted)
             if not accepted:
+                self._scale_to_zero_abandon_suspend(wait)
                 logger.warning(
                     "scale-to-zero: %s not accepted — machine stays awake (fail-awake); will "
                     "retry on the next idle window", lever,
@@ -725,7 +693,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         while time.time() < deadline:
             await asyncio.sleep(FLY_FREEZE_GRACE_TICK_S)
 
-    def _scale_to_zero_abandon_suspend(self) -> None:
+    def _scale_to_zero_abandon_suspend(self, wait: float = 60.0) -> None:
         """Undo a quiesce we are not going to follow with a suspend.
 
         All three together: a released supervisor still advertising `draining` reads as
@@ -739,7 +707,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             self._scale_to_zero_status(self._serving_state(), "scale-to-zero: status restore failed")
         # An abort before the cooldown is set would otherwise retry every tick.
         self._scale_to_zero_cooldown_until = max(
-            self._scale_to_zero_cooldown_until, time.time() + 60.0
+            self._scale_to_zero_cooldown_until, time.time() + wait
         )
 
     def _scale_to_zero_hold_redial(self, held: bool) -> bool:
@@ -775,9 +743,9 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             error_message=error_message, **extra,
         )
 
-    # Per-platform circuit breaker (pause/resume): reconnect watcher + /platform pause|resume.
+    # Per-platform circuit breaker (pause/resume): reconnect watcher + /platforms pause|resume.
     def _pause_failed_platform(self, platform, *, reason: str = "") -> None:
-        """Pause a queued platform (manual ``/platform pause`` only — the watcher never auto-pauses)."""
+        """Pause a queued platform (manual ``/platforms pause`` only — the watcher never auto-pauses)."""
         info = getattr(self, "_failed_platforms", {}).get(platform)
         if info is None or info.get("paused"):
             return
@@ -789,7 +757,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             platform.value, platform_state="paused", error_code=None, error_message=info["pause_reason"],
         )
         logger.warning(
-            "%s paused after %d consecutive failures (%s) — fix the underlying issue then run `/platform "
+            "%s paused after %d consecutive failures (%s) — fix the underlying issue then run `/platforms "
             "resume %s` to retry, or `hermes gateway restart` to restart the gateway.",
             platform.value, info.get("attempts", 0), info["pause_reason"], platform.value,
         )
@@ -810,8 +778,13 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
     # Drain / interrupt
     def _drain_work_counts(self) -> tuple:
         """``(agents, cron, api, deferred, delegations)`` the drain waits on; a managed-worker turn is a chat turn."""
+        cron = self._active_cron_job_count()
+        with suppress(Exception):  # restart: per profile; a scoped worker of any age outlives it
+            from cron.scheduler import get_running_job_details
+            if getattr(self, "_restart_requested", False):  # a fire being claimed has no worker yet
+                cron = sum(not run["restart_safe"] for run in get_running_job_details()) + self._cron_fire_admissions()
         return (
-            self._running_agent_count() + managed_turn_count(self), self._active_cron_job_count(),
+            self._running_agent_count() + managed_turn_count(self), cron,
             self._active_api_run_count(), self._active_deferred_agent_worker_count(),
             _active_async_delegation_count(),
         )
@@ -890,7 +863,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         # manager during the drain, the durable marker is already written so the next gateway boot can
         # recover in-flight sessions (#27856).
         for _sk, _agent in list(self._running_agents.items()):
-            if _agent is _AGENT_PENDING_SENTINEL:
+            if _agent is _AGENT_PENDING_SENTINEL or self._restart_resume_skipped(_sk):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                 continue
             with _log_suppressed(logging.DEBUG, "%s failed for %s: %s", log_prefix, _sk):
                 _state = getattr(self, "_peek_session_state", lambda _key: None)(_sk)
@@ -942,7 +915,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             marker = None
             send_started = False
             claim_kept = False
-            release_claim = None
+            _release_claim = None
             note_claims = getattr(self, "_s2_note_claimed_keys", None)
             if note_claims is None:
                 note_claims = self._s2_note_claimed_keys = {}
@@ -966,7 +939,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                 if entry is None or not getattr(entry, "resume_pending", False) or not getattr(entry, "resume_human", True):
                     return 0
                 marker = await self.async_session_store.get_resume_pending_marker(session_key)
-                async def release_claim():
+                async def _release_claim():
                     await self.async_session_store.release_restart_note_claim(
                         session_key, expected_marker=marker,
                     )
@@ -1049,8 +1022,8 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                         await self.async_session_store.release_restart_note_after_failed_send(
                             session_key, expected_marker=marker,
                         )
-                    elif callable(release_claim):
-                        await release_claim()
+                    elif callable(_release_claim):
+                        await _release_claim()
                     return 0
                 note_id = getattr(result, "message_id", None) or "sent:no-id"
                 if await self.async_session_store.set_restart_note_message_id(
@@ -1070,9 +1043,9 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                     claim_kept = True
                 else:
                     # Cancellation before the transport boundary leaves a reclaimable pending claim.
-                    if callable(release_claim):
+                    if callable(_release_claim):
                         try:
-                            await asyncio.wait_for(asyncio.shield(release_claim()), timeout=0.5)
+                            await asyncio.wait_for(asyncio.shield(_release_claim()), timeout=0.5)
                         except Exception:
                             pass
                 raise
@@ -1087,9 +1060,9 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                     )
                 else:
                     note_failed.add(session_key)
-                    if callable(release_claim):
+                    if callable(_release_claim):
                         try:
-                            await release_claim()
+                            await _release_claim()
                         except Exception:
                             pass
                     logger.warning("Interrupted-turn note failed for %s", session_key, exc_info=True)
@@ -1731,8 +1704,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
 
     def _stuck_loop_counts_path(self) -> Path:
         from gateway.run import _hermes_home
-        from gateway.gateway_slot import process_slot_filename
-        return _hermes_home / process_slot_filename(self._STUCK_LOOP_FILE)
+        return _hermes_home / self._STUCK_LOOP_FILE
 
     @staticmethod
     def _read_json_counts(path: Path) -> Optional[dict]:
@@ -1790,14 +1762,14 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
     def _restart_watcher_env() -> dict:
         """Watcher env minus ``_HERMES_GATEWAY`` (else the CLI's self-restart guard refuses; gateway stays down).
 
-        The host multiplexer is respawned with ``host_gateway_child_env`` (default-root
-        secrets via ``served_profile_child_env``, not ``os.environ.copy()``). A standalone
-        named-profile gateway keeps that profile's home — only a multiplexer, or a process
-        already on the default root, is the host.
-        """
+        The host multiplexer is respawned with ``host_gateway_child_env`` (default-root secrets plus
+        available launch stamps, not ``os.environ.copy()``) and the profile pin: the helper's selector-less
+        ``gateway restart`` otherwise follows the sticky ``active_profile`` into a named profile and the
+        host stays down (#132645). A standalone named-profile gateway keeps that profile's home."""
         from gateway.config_loader import drop_bridged_env
         from hermes_constants import get_default_hermes_root, get_hermes_home
-        from tools.environments.local import host_gateway_child_env, served_profile_child_env
+        from terminal_backends.local import gateway_child_env, host_gateway_child_env
+        from terminal_backends.local_env_policy import GATEWAY_PROFILE_PIN_ENV
 
         home = get_hermes_home()
         try:
@@ -1811,14 +1783,14 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         settled_multiplex = is_multiplex_active()
         multiplex = False
         if not on_default and not settled_multiplex:
-            # Second settled source: the live host gateway's OWN published record
-            # (its settled served set). Only when NO settled identity exists may the
-            # raw config re-read stand — it reads the UNSET flag as False, which is
-            # wrong exactly when this process IS the default-on host (#120305).
+            # Second settled source: THIS gateway's own published host record (another host's record
+            # says nothing about a worker). Only when NO settled identity exists may the raw config
+            # re-read stand — it reads the UNSET flag as False, wrong exactly when this IS the host (#120305).
             try:
                 from gateway import host_rendezvous as hr
                 record = hr.read_record(hr.ROLE_GATEWAY)
-                if record is not None and hr.record_names_live_owner(record) and len(record.profiles) > 1:
+                if (record is not None and record.pid == os.getpid() and hr.record_names_live_owner(record)
+                        and len(record.profiles) > 1):
                     multiplex = True
             except Exception:
                 multiplex = False
@@ -1829,11 +1801,9 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             except Exception:
                 multiplex = False
         if on_default or settled_multiplex or multiplex:
-            watcher_env = host_gateway_child_env()
+            watcher_env = {**host_gateway_child_env(), GATEWAY_PROFILE_PIN_ENV: "1"}
         else:
-            watcher_env = served_profile_child_env(
-                target_home=home, inherit_credentials=True,
-            )
+            watcher_env = gateway_child_env(home)
         watcher_env = drop_bridged_env(watcher_env)
         watcher_env.pop("_HERMES_GATEWAY", None)
         from gateway.restart_watcher_env import keep_running_checkout_importable
@@ -1939,15 +1909,10 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         return self._restart_wait_cron_counts()["wedged"]
 
     def _restart_safe_cron_count(self) -> int:
-        """Cron runs whose worker owns a restart-safe systemd scope; 0 if cron can't import.
+        """Cron workers whose independent scopes and durable delivery survive restart.
 
-        Such a worker runs outside the gateway cgroup, so neither the tool-process sweep nor
-        ``mark_running_jobs_interrupted`` reaches it, and its final send rides the durable delivery
-        queue for whichever gateway is live next. The restart after-turn wait must therefore not
-        hold the gateway in ``draining`` for it: waiting buys the run nothing and refuses new turns
-        for up to the whole cap (observed live: a 100-minute job held the gateway ~30 minutes).
-        Degraded (no user bus) workers are NOT in this set — they share the cgroup and die with a
-        systemd stop, so they keep holding the wait.
+        Degraded workers share the gateway cgroup and must still drain. Status and the SessionDB
+        close guard continue to count all live work, including workers skipped by restart waits.
         """
         return self._restart_wait_cron_counts()["restart_safe"]
 
@@ -2038,15 +2003,10 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         units.extend(uncounted_runtime_work_units(self))
         for kind, count in (("api", self._active_api_run_count()), ("deferred", self._active_deferred_agent_worker_count())):
             units.extend({"kind": kind, "pid": os.getpid()} for _ in range(count))
-        # Delegations with the parent session each reports back to (restart_when_idle). Its process
-        # and notice units are not listed: the bounded wait below does not hold for them.
-        named: set = set()
-        with suppress(Exception):
-            from gateway.restart_when_idle import background_units
-            for unit in background_units(self):
-                if unit.get("kind") == "delegation":
-                    units.append(unit)
-                    named.add(unit.get("delegation_id"))
+        from gateway.restart_when_idle import background_units
+        background = background_units(self)
+        units.extend(background)
+        named = {unit.get("delegation_id") for unit in background if unit.get("kind") == "delegation"}
         for record in self._active_async_delegation_records():
             if record.get("delegation_id") in named:
                 continue
@@ -2068,25 +2028,28 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         excluded (restart is their remedy). True when drained to zero, False when a budget elapsed,
         a force arrived or only wedged work remains (caller proceeds to ``stop()``).
         """
-        active = self._active_work_count()
-        if active <= 0:
-            return True
-        from gateway.restart_when_idle import _log_view
+        from gateway.restart_when_idle import _log_view, pending_deliveries
+        pending = pending_deliveries(self)
+        active = self._active_work_count() + pending
         force = getattr(self, "_restart_force_event", None)
         if force is not None and force.is_set():
             logger.warning("Forced restart: stopping now and interrupting: %s", _log_view(self._describe_active_work()))
             return False
+        if active <= 0:
+            return True
         delegation_timeout = float(getattr(self, "_restart_delegation_timeout", 0.0) or 0.0)
         turn_timeout = float(getattr(self, "_restart_after_turn_timeout", 0.0) or 0.0)
         delegation_count = self._active_async_delegation_count()
-        non_delegation_awaitable = max(0, self._awaitable_work_count() - delegation_count)
+        non_delegation_awaitable = max(0, self._awaitable_work_count() - delegation_count) + pending
         loop = asyncio.get_running_loop()
-        wait_started = loop.time()
+        wait_started = getattr(self, "_restart_wait_started", loop.time())
         # Each kind's deadline runs from the start of the wait whether or not that kind is live yet:
         # admission stays open, so a turn or delegation that starts mid-wait is waited for inside
         # what is left of its budget, and the wait never outlasts the longer of the two budgets.
         turn_deadline = wait_started + turn_timeout if turn_timeout > 0 else None
         delegation_deadline = wait_started + delegation_timeout if delegation_timeout > 0 else None
+        if not (non_delegation_awaitable or delegation_count):
+            return True  # still settle adapter input when only wedged or restart-safe work remains
         if not ((non_delegation_awaitable > 0 and turn_deadline is not None)
                 or (delegation_count > 0 and delegation_deadline is not None)):
             logger.warning(
@@ -2103,7 +2066,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         self._scale_to_zero_status("draining", "restart wait: status mark failed")
         last_status_at = wait_started - 10.0
         poll_interval = 0.1
-        next_poll_at = wait_started + poll_interval
+        next_poll_at = loop.time() + poll_interval
         # Past the after-turn cap, work still inside its own wait budget (a delegation) is named at
         # WARNING and keeps the wait: that budget's end or a force stops it, never this notice.
         next_warn_at = wait_started + turn_timeout if turn_timeout > 0 else None
@@ -2113,7 +2076,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                 logger.warning("Forced restart: stopping now and interrupting: %s", _log_view(self._describe_active_work()))
                 return False
             delegation_count = self._active_async_delegation_count()
-            non_delegation_awaitable = max(0, self._awaitable_work_count() - delegation_count)
+            non_delegation_awaitable = max(0, self._awaitable_work_count() - delegation_count) + pending_deliveries(self)
             now = loop.time()
             if turn_deadline is not None and now >= turn_deadline:
                 if non_delegation_awaitable:
@@ -2148,7 +2111,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                     awaitable, self._wedged_agent_count(),
                     self._restart_safe_cron_count(), ", ".join(budgets),
                     # A delegation's goal is user content: it stays out of the log.
-                    [{k: v for k, v in unit.items() if k != "goal"} for unit in self._describe_active_work()],
+                    _log_view(self._describe_active_work()),
                 )
                 self._scale_to_zero_status("draining", "restart wait: status mark failed")
                 last_status_at = now
@@ -2165,7 +2128,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             if now >= next_poll_at:
                 next_poll_at = now + poll_interval
             await asyncio.sleep(min(next_poll_at, next_deadline) - now)
-        if self._active_work_count() > 0:
+        if self._awaitable_work_count() + pending_deliveries(self) > 0:
             logger.warning(
                 "Restart deferred wait: %d work unit(s) remain outside configured wait budgets "
                 "(%d wedged, %d restart-safe external cron); "
@@ -2179,8 +2142,22 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
 
     def request_restart(self, *, detached: bool = False, via_service: bool = False,
                         reason: Optional[str] = None) -> bool:
-        from gateway.run_shutdown_handover import request_restart
-        return request_restart(self, detached=detached, via_service=via_service, reason=reason)
+        """Record the reason, then wait for a safe restart through the ordinary drain."""
+        if getattr(self, "_client_owned", False) or self._restart_task_started:
+            return False
+        from hermes_cli.restart_reason import current, note
+        self._restart_reason = reason.strip() if isinstance(reason, str) and reason.strip() else current()
+        note(self._restart_reason)
+        # Refuse new turns only once the active-work wait completes; the requesting
+        # turn and any follow-up admitted before that boundary keep being served.
+        from gateway.drain_control import open_restart_wait
+        open_restart_wait(self)  # clients may still answer a turn parked on approval/clarify (#139041)
+        # The restart's after-turn wait is a drain window too: pollers of GET /v1/runs/{id} must see
+        # the boundary from the moment new turns are refused, not only once stop() begins (#115133).
+        self._mark_api_runs_shutdown_requested()
+
+        from gateway.restart_when_idle import request_restart as schedule_restart
+        return schedule_restart(self, detached=detached, via_service=via_service)
 
     def _start_systemd_watchdog(self) -> bool:
         """Start sd_notify only after a configured gateway is truly running."""
@@ -2245,7 +2222,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                 logger.info(fmt, phase, n)
 
         def _kill_processes() -> None:
-            from tools.process_registry import process_registry
+            from terminal_backends.process_registry import process_registry
             # Host shutdown: kill even persist_on_release jobs or they become
             # PPID=1 orphans (#41225/#46778); an explicit source reaches them.
             kill_kwargs: dict[str, Any] = {"source": "gateway_shutdown"}
@@ -2272,7 +2249,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             return _interrupted
 
         def _interrupt_delegations() -> None:
-            from tools.async_delegation import interrupt_all as _interrupt_async
+            from agent.subagents.background import interrupt_all as _interrupt_async
             from tools.delegation_resume import GATEWAY_RESTART_CUT_REASON
             _count_step(
                 "Shutdown (%s): interrupted %d background delegation(s)",
@@ -2280,7 +2257,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             )
 
         def _kill_foreground_processes() -> None:
-            from tools.environments.base import kill_live_foreground_processes
+            from terminal_backends.environment_foreground import kill_live_foreground_processes
             # Only the bounded sweep (deadline/stop_event) skips TERM-wait-KILL; an ordinary graceful
             # stop keeps the SIGTERM grace so foreground command trees can unwind cleanly.
             if deadline is not None or stop_event is not None:
@@ -2298,11 +2275,11 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         _step("async interrupt_all", _interrupt_delegations)
 
         def _cleanup_environments() -> None:
-            from tools.terminal_tool_lifecycle import cleanup_all_environments
+            from terminal_backends.lifecycle import cleanup_all_environments
             cleanup_all_environments()
 
         def _cleanup_browsers() -> None:
-            from tools.browser_tool_lifecycle import cleanup_all_browsers
+            from browser.session_lifecycle import cleanup_all_browsers
             cleanup_all_browsers()
 
         _step("cleanup_all_environments", _cleanup_environments)
@@ -2348,7 +2325,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         # Fence restart-survivor pollers before agent-close/finalize drains can lose a
         # completion claimed into this gateway's in-memory queue.
         try:
-            from tools.process_registry import process_registry
+            from terminal_backends.process_registry import process_registry
             process_registry.stop_survivor_pollers()
         except Exception:
             logger.debug("Could not fence survivor pollers during shutdown", exc_info=True)
@@ -2383,11 +2360,10 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                     self._s2_note_session_keys.add(_session_key)
             except Exception:
                 continue
-        # Best-effort sends must not eat launchd's stop leash. A completed handover sends no notice.
+        # Best-effort sends must not eat launchd's stop leash.
         from gateway.run import GatewayRunner
         notice_started = time.monotonic()
-        _handover = getattr(self, "_zero_cut_handover_state", None) or {}
-        notice_task = asyncio.create_task(asyncio.sleep(0) if _handover.get("token_lock_released") and not _handover.get("failed") else self._notify_active_sessions_of_shutdown())
+        notice_task = asyncio.create_task(self._notify_active_sessions_of_shutdown())
         if not await GatewayRunner._wait_or_detach(notice_task, 3.0):
             logger.warning("Shutdown notices exceeded 3s total; continuing teardown")
         else:
@@ -2756,6 +2732,11 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         _profile_adapters.clear()
         logger.info("Shutdown phase: adapter teardown phase ended at +%.2fs", ctx.elapsed())
 
+    @staticmethod
+    def _cron_fire_admissions() -> int:
+        fires = sys.modules.get("gateway.cron_fire")  # not loaded = no fire admitted
+        return fires.admissions_in_flight() if fires is not None else 0
+
     async def _stop_release_runtime_state(self, ctx: GatewayShutdownMixin._StopContext) -> None:
         """Cancel background tasks, flush pending messages, clear per-session state, final tool kill."""
         from gateway.run import GatewayRunner
@@ -2764,10 +2745,10 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             if _task is self._stop_task or _task is self._restart_task:
                 continue
             _task.cancel()
-        # The restart orchestration task is awaiting _stop_task right now; cancelling it would propagate
-        # CancelledError into this _stop_impl and skip _shutdown_event.set() / _exit_code = 75 (#12875). It
-        # self-terminates anyway.
+        # The restart task awaits _stop_task: cancelling it skips _shutdown_event.set() / _exit_code = 75 (#12875).
         self._background_tasks.clear()
+        from gateway.run_watchers import drain_pending_cache_releases
+        drain_pending_cache_releases(self)  # cache-edge jobs just cancelled (or never scheduled) owe a release
         ctx.api_live = self._active_api_run_count()
         self.adapters.clear()
         for _session_key in list(self._running_agents):
@@ -2856,26 +2837,26 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         logger.info("Shutdown phase: executor quiesced at +%.2fs", ctx.elapsed())
         # Cron jobs (scheduler pool), API-server runs (their own unbounded executor, never joined at disconnect)
         # and deferred hygiene workers (the loop's default executor) never touch self._executor, so the join above
-        # cannot see them. A writer that outlived the drain is mid-write for the same #101093 reasons; the drain
-        # spent its budget, so no second wait — leave the handles open (#102198). The API count is the snapshot
+        # cannot see them. A writer that outlived the drain is mid-write for the same #101093 reasons; only ledger
+        # ops get a short wait from what is left — leave the handles open (#102198). The API count is the snapshot
         # taken before the adapters were released; a run whose handler task was cancelled at disconnect
         # has already left it, so that term under-counts — the live worker-scoped count below covers
         # the cancelled-handler case (#116535).
         _cron_live = self._active_cron_job_count()
         _api_live = ctx.api_live
         _api_worker_live = self._active_api_worker_count()
-        _deferred_live = ctx.deferred_count() + managed_turn_count(self)  # + authority turns/mutations
+        _deferred_live = ctx.deferred_count() + managed_turn_count(self) + GatewayRunner._delegation_ledger_ops_live(resolve_shutdown_watchdog_delay(timeout) - ctx.elapsed() - 1.0)  # + authority turns/mutations, ledger writes
         if _cron_live or _api_live or _api_worker_live or _deferred_live:
             logger.warning(
                 "Shutdown phase: %d cron job(s) / %d API-server run(s) / %d API-server worker(s) / "
-                "%d deferred/authority worker(s) still running after the executor quiesce — skipping the SessionDB "
+                "%d deferred/authority/ledger worker(s) still running after the executor quiesce — skipping the SessionDB "
                 "close/checkpoint, leaving state.db open for the live writer (#102198, #116535)",
                 _cron_live, _api_live, _api_worker_live, _deferred_live,
             )
             return
         _step = GatewayShutdownMixin._quiet_step
         # Close SQLite session DBs so --replace's new gateway does not hit 'database is locked'.
-        # ``_session_db`` is an AsyncSessionDB facade — unwrap; ``session_store`` holds ``_db``.
+        # ``_session_db`` may wrap the SessionDB it serves (``_db``): unwrap; ``session_store`` holds ``_db``.
         _self_db = getattr(self, "_session_db", None)
         _self_db = getattr(_self_db, "_db", _self_db)
         store = getattr(self, "session_store", None)
@@ -2890,13 +2871,11 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         _step("Runner SessionDB handle sweep error", lambda: GatewayRunner.close_all_session_db_handles(self))
 
         def _close_shared() -> None:
-            # Shared SessionDB instances still held by the process-wide registry (tools, cron, mirror).
-            # This is the safety net that guarantees no WAL write lock survives past gateway shutdown
-            # (#90837).
-            from hermes_state_registry import close_all
-            closed = close_all()
-            if closed:
-                logger.debug("Closed %d shared SessionDB instance(s) at shutdown", closed)
+            # Shared stores still held in the process-wide registry (tools, cron, mirror, the storage interface).
+            # This is the safety net that guarantees no WAL write lock survives past gateway shutdown (#90837).
+            from persistence_assembly import close_all_stores
+            if closed := close_all_stores():
+                logger.debug("Closed %d shared store(s) at shutdown", closed)
 
         _step("Shared SessionDB close error", _close_shared)
         logger.info("Shutdown phase: SessionDB close done at +%.2fs", ctx.elapsed())
@@ -2905,16 +2884,13 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         """Clean-shutdown marker, restart markers, terminal runtime status; process bootstrap
         releases PID/lock ownership after the writer drain."""
         from gateway.run import _hermes_home, _shutdown_gateway_health_export
-        cleanup_incognito_private_dirs()
         if getattr(self, "_startup_cleanup_only", False):  # start never ran: keep startup_failed + crash markers
             return _shutdown_gateway_health_export(self)
         if not getattr(self, "_client_owned", False):  # Only a daemon recovered prior receipts/counters.
             # Clean-shutdown marker skips crash recovery; timed-out drains leave no marker.
             if not ctx.timed_out and not getattr(self, "_suppress_clean_shutdown_receipt", False):
-                from gateway.zero_cut_standby import is_standby
-                if not is_standby():
-                    with suppress(Exception):
-                        (_hermes_home / ".clean_shutdown").touch()
+                with suppress(Exception):
+                    (_hermes_home / ".clean_shutdown").touch()
             elif not ctx.timed_out:
                 logger.info("Skipping .clean_shutdown marker — startup recovery did not complete")
             else:
@@ -2926,23 +2902,19 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             if ctx.active_agents:
                 self._increment_restart_failure_counts(set(ctx.active_agents.keys()))
             if self._restart_requested:
-                from gateway.zero_cut_standby import is_standby
-                if not is_standby():
-                    # Stamp restart intent after the drain.
-                    from gateway.restart_loop_guard import record_planned_exit
-                    record_planned_exit()
+                # Stamp restart intent after the drain.
+                from gateway.restart_loop_guard import record_planned_exit
+                record_planned_exit()
             if (self._restart_requested and self._restart_command_source is None
                     and self._home_shutdown_notice != HOME_NOTICE_MUTED):
-                from gateway.zero_cut_standby import is_standby
-                if not is_standby():
-                    # One writer for the marker (gateway/restart_notice.py): the CLI restart stamps the same
-                    # file, and a rename on either side must not strand the other's write.
-                    from gateway.restart_notice import write_planned_restart_marker
-                    with _log_suppressed(logging.DEBUG, "Failed to write planned restart notification marker: %s"):
-                        write_planned_restart_marker(
-                            via_service=bool(self._restart_via_service),
-                            detached=bool(self._restart_detached),
-                        )
+                # One writer for the marker (gateway/restart_notice.py): the CLI restart stamps the same
+                # file, and a rename on either side must not strand the other's write.
+                from gateway.restart_notice import write_planned_restart_marker
+                with _log_suppressed(logging.DEBUG, "Failed to write planned restart notification marker: %s"):
+                    write_planned_restart_marker(
+                        via_service=bool(self._restart_via_service),
+                        detached=bool(self._restart_detached),
+                    )
             if self._restart_requested and self._restart_via_service:
                 # Exit 75 + ``RestartForceExitStatus=75``: systemd replaces us without a racing helper.
                 self._exit_code = GATEWAY_SERVICE_RESTART_EXIT_CODE
@@ -3009,7 +2981,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                 _effective_watchdog_leash(self), done_event=_watchdog_done,
                 snapshot_fn=lambda: GatewayRunner._shutdown_watchdog_snapshot(self, ctx), exit_code=1,
             )
-        try:
+        with disarm_after_teardown(_watchdog_done, getattr(self, "_shutdown_event", None), owner=self):
             await GatewayRunner._stop_begin_teardown(self, ctx)
             timeout = effective_stop_drain_timeout(self)
             if timeout < self._restart_drain_timeout:
@@ -3069,10 +3041,6 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             await GatewayRunner._stop_release_runtime_state(self, ctx)
             GatewayRunner._stop_quiesce_and_close_session_dbs(self, timeout, ctx)
             await GatewayRunner._stop_persist_exit_state(self, ctx)
-        except BaseException:  # a phase error must not disarm the backstop and strand a draining process
-            logger.exception("Gateway stop failed mid-teardown; the shutdown watchdog forces the exit")
-            raise
-        _watchdog_done.set()
 
     async def stop(
         self, *, restart: bool = False, detached_restart: bool = False, service_restart: bool = False
@@ -3093,7 +3061,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         if self._stop_task is not None:
             await self._stop_task
             return
-        from tools.environments.local import process_exit_cleanup
+        from terminal_backends.local import process_exit_cleanup
         with process_exit_cleanup():
             self._stop_task = asyncio.create_task(GatewayRunner._stop_impl(self))
         await self._stop_task

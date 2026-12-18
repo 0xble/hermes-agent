@@ -1,64 +1,6 @@
-"""Phantom tool references: system-prompt blocks must not name tools the
-session can't call (Blank Slate audit, Aug 2026).
-
-Covers:
-  * HERMES_AGENT_HELP_GUIDANCE degrades to the docs-only variant when the
-    skill tools aren't loaded.
-  * execution_guidance_text() never names a web tool, and drops the
-    terminal/execute_code/read_file/search_files lines the session's toolset
-    can't back (#106506).
-  * The coding operating brief drops the `todo` sentence when the todo tool
-    isn't loaded.
-  * ESSENTIAL_SKILLS can't be disabled via config, and the CLI writer strips
-    them from persisted disabled lists.
-"""
+"""Essential skill defaults and explicit opt-out apply to readers, writers, seeding and deletion."""
 
 from pathlib import Path
-
-
-class TestExecutionGuidanceText:
-    def test_full_text_when_toolset_has_every_named_tool_or_is_unknown(self):
-        from agent.prompt_builder import OPENAI_MODEL_EXECUTION_GUIDANCE, execution_guidance_text
-        assert execution_guidance_text(None) == OPENAI_MODEL_EXECUTION_GUIDANCE
-        assert execution_guidance_text(
-            {"terminal", "execute_code", "read_file", "search_files"}
-        ) == OPENAI_MODEL_EXECUTION_GUIDANCE
-
-    def test_lean_toolset_is_not_told_to_use_absent_tools(self):
-        # #106506: a toolset with none of terminal/execute_code/read_file/search_files must not be told to
-        # reach for them (GPT models then refused plain arithmetic as "prohibited mental computation").
-        from agent.prompt_builder import execution_guidance_text
-        text = execution_guidance_text({"memory"})
-        mandatory = text.split("<mandatory_tool_use>")[1].split("</mandatory_tool_use>")[0]
-        for tool in ("terminal", "execute_code", "read_file", "search_files", "Arithmetic"):
-            assert tool not in mandatory
-        assert "an appropriate permitted retrieval/search tool" in mandatory
-        assert "run `date`" not in text.split("<act_dont_ask>")[1].split("</act_dont_ask>")[0]
-
-
-class TestCodingBriefTodoGating:
-    def _brief(self, valid_tool_names):
-        from agent.coding_context import CODING_PROFILE, RuntimeMode
-        mode = RuntimeMode(
-            profile=CODING_PROFILE, surface="cli", cwd=Path.cwd(),
-        )
-        prefix, _ws, _tr = mode.system_prompt_parts(
-            valid_tool_names=valid_tool_names
-        )
-        assert prefix, "coding profile must emit an operating brief"
-        return prefix[0]
-
-    def test_todo_kept_when_tool_available(self):
-        brief = self._brief({"todo_list", "terminal", "read_file"})
-        assert "todo_list" in brief
-
-    def test_todo_dropped_when_tool_missing(self):
-        brief = self._brief({"terminal", "read_file"})
-        assert "todo_list" not in brief
-
-    def test_unknown_toolset_keeps_full_brief(self):
-        brief = self._brief(None)
-        assert "todo_list" in brief
 
 
 class TestEssentialSkillsUndisableable:
@@ -69,8 +11,7 @@ class TestEssentialSkillsUndisableable:
             "skills:\n  disabled:\n    - hermes-agent\n    - some-other-skill\n",
             encoding="utf-8",
         )
-        monkeypatch.setattr(su, "get_config_path", lambda: cfg)
-        su._RAW_CONFIG_CACHE.clear()
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         disabled = su.get_disabled_skill_names(platform="cli")
         assert "hermes-agent" not in disabled
         assert "some-other-skill" in disabled
@@ -144,8 +85,7 @@ class TestSeedEssentialsOptOut:
         home = tmp_path / ".hermes"
         home.mkdir()
         self._config(home, "skills:\n  seed_essentials: false\n  disabled:\n    - hermes-agent\n")
-        monkeypatch.setattr(su, "get_config_path", lambda: home / "config.yaml")
-        su._RAW_CONFIG_CACHE.clear()
+        monkeypatch.setenv("HERMES_HOME", str(home))
         disabled = su.get_disabled_skill_names(platform="cli")
         assert "hermes-agent" in disabled
 
@@ -155,20 +95,17 @@ class TestSeedEssentialsOptOut:
         home = tmp_path / ".hermes"
         home.mkdir()
         self._config(home, "skills:\n  disabled:\n    - hermes-agent\n")
-        monkeypatch.setattr(su, "get_config_path", lambda: home / "config.yaml")
-        su._RAW_CONFIG_CACHE.clear()
+        monkeypatch.setenv("HERMES_HOME", str(home))
         disabled = su.get_disabled_skill_names(platform="cli")
         assert "hermes-agent" not in disabled
 
     def test_cli_writer_keeps_essential_in_opt_out_home(self, monkeypatch, tmp_path):
-        import agent.skill_utils as su
         import hermes_cli.skills_config as sc
 
         home = tmp_path / ".hermes"
         home.mkdir()
         self._config(home, "skills:\n  seed_essentials: false\n")
-        monkeypatch.setattr(su, "get_config_path", lambda: home / "config.yaml")
-        su._RAW_CONFIG_CACHE.clear()
+        monkeypatch.setenv("HERMES_HOME", str(home))
         saved = {}
         monkeypatch.setattr(sc, "save_config", lambda cfg: saved.update(cfg))
         cfg = {"skills": {"seed_essentials": False}}
@@ -176,24 +113,20 @@ class TestSeedEssentialsOptOut:
         assert cfg["skills"]["disabled"] == ["hermes-agent", "other"]
 
     def test_delete_guard_lifted_in_opt_out_home(self, monkeypatch, tmp_path):
-        import agent.skill_utils as su
         from tools.skill_manager_guards import _pinned_guard
 
         home = tmp_path / ".hermes"
         home.mkdir()
         self._config(home, "skills:\n  seed_essentials: false\n")
-        monkeypatch.setattr(su, "get_config_path", lambda: home / "config.yaml")
-        su._RAW_CONFIG_CACHE.clear()
+        monkeypatch.setenv("HERMES_HOME", str(home))
         assert _pinned_guard("hermes-agent") is None
 
     def test_delete_guard_holds_by_default(self, monkeypatch, tmp_path):
-        import agent.skill_utils as su
         from tools.skill_manager_guards import _pinned_guard
 
         home = tmp_path / ".hermes"
         home.mkdir()
-        monkeypatch.setattr(su, "get_config_path", lambda: home / "config.yaml")
-        su._RAW_CONFIG_CACHE.clear()
+        monkeypatch.setenv("HERMES_HOME", str(home))
         msg = _pinned_guard("hermes-agent")
         assert msg is not None and "essential" in msg.lower()
 
@@ -204,9 +137,7 @@ class TestSeedEssentialsOptOut:
         home.mkdir()
         (home / ss.NO_BUNDLED_SKILLS_MARKER).write_text("", encoding="utf-8")
         self._config(home, "skills:\n  seed_essentials: false\n")
-        import agent.skill_utils as su
-        monkeypatch.setattr(su, "get_config_path", lambda: home / "config.yaml")
-        su._RAW_CONFIG_CACHE.clear()
+        monkeypatch.setenv("HERMES_HOME", str(home))
 
         bundled = tmp_path / "bundled"
         d = bundled / "autonomous-ai-agents" / "hermes-agent"

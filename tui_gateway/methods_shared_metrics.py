@@ -7,6 +7,11 @@ change, through the same single writer the wizard uses.
 Bodies are rebound onto server.py's globals (method_ctx.bind_module) and reference them bare.
 """
 
+
+if False:
+    from .server import (
+        _write_config_changes,
+    )
 import logging
 
 from .method_ctx import HandlerRegistry, bind_module
@@ -165,11 +170,13 @@ def _(rid, params: dict) -> dict:
 @method("shared_metrics.desktop_onboarding")
 @_profile_scoped
 def _(rid, params: dict) -> dict:
-    """One Desktop first-run step transition, once per (step, event) per profile. Always ``{ok: true}``."""
+    """One Desktop first-run step transition, once per (step, event) per profile. ``recorded: true``
+    once settled (row and claim committed together, or already claimed) so the client stops resending;
+    false keeps it pending. ``ok`` stays for older clients, which ack on any reply."""
     from hermes_cli.observability.shared_metrics_desktop import record_desktop_onboarding
 
-    record_desktop_onboarding(step=params.get("step"), event=params.get("event"))
-    return _ok(rid, {"ok": True})
+    recorded = record_desktop_onboarding(step=params.get("step"), event=params.get("event"))
+    return _ok(rid, {"ok": True, "recorded": recorded})
 
 
 @method("shared_metrics.desktop_dislike")
@@ -196,6 +203,32 @@ def _(rid, params: dict) -> dict:
         bot_count=params.get("bot_count"),
     )
     return _ok(rid, {"recorded": recorded})
+
+
+@method("shared_metrics.desktop_long_frames")
+@_profile_scoped
+def _(rid, params: dict) -> dict:
+    """One finished Desktop day's long-frame histogram with its visible time; ``{recorded}`` as for
+    ``desktop_daily``."""
+    from hermes_cli.observability.shared_metrics_desktop import record_desktop_long_frames
+
+    recorded = record_desktop_long_frames(
+        day=params.get("day"), frames=params.get("frames"), visible_ms=params.get("visible_ms"),
+        desktop_os=params.get("desktop_os"))
+    return _ok(rid, {"recorded": recorded})
+
+
+@method("shared_metrics.desktop_connections")
+@_profile_scoped
+def _(rid, params: dict) -> dict:
+    """One finished Desktop day of saved machine connections (counts by type) and connect outcomes;
+    ``{recorded}`` as for ``desktop_daily``."""
+    from hermes_cli.observability.shared_metrics_desktop import record_desktop_connections
+
+    recorded = record_desktop_connections(
+        day=params.get("day"), inventory=params.get("inventory"), used_kinds=params.get("used_kinds"),
+        used_count=params.get("used_count"), switches=params.get("switches"))
+    return _ok(rid, {"recorded": recorded})  # ty: ignore[unresolved-reference]
 # ---- end v5 desktop ----
 
 

@@ -148,7 +148,7 @@ async def test_silent_loop_complete_on_a_human_turn_sends_exactly_one_reply(loop
     raw = "[SILENT]\nLOOP_COMPLETE"
     assert _completes_active_loop(raw, manager.session_id)  # the one-shot silence re-prompt stands down
 
-    session = SimpleNamespace(session_id=manager.session_id, incognito=False)
+    session = SimpleNamespace(session_id=manager.session_id)
     response, silent, _ = await runner._hmwa_shape_agent_response(
         {"final_response": raw, "messages": [], "api_calls": 1}, source, [], session, None,
         None, 0, manager.session_id, "discord", 0.0,

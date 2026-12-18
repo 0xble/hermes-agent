@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- file carries upstream v0.23.5 plus retained fork code from the sync; the folder extraction lands as follow-up, not inside the merge
 """S2 regressions: one durable visible note per restart-cut human turn."""
 
 import asyncio
@@ -717,13 +718,11 @@ def _configure_real_final_delivery(adapter, store):
 async def test_real_nonstream_delivery_reconciles_after_runner_clears_resume_pending(tmp_path, monkeypatch):
     """The runner returns text, clears resume_pending, then the adapter performs final delivery."""
     from gateway import run_turn
-    from gateway.run_turn import GatewayTurnMixin
-
     adapter = NoteAdapter()
     store, entry, _ = _pending_store(tmp_path, adapter)
     store.set_restart_note_message_id(entry.session_key, "note-real")
     _configure_real_final_delivery(adapter, store)
-    runner = object.__new__(GatewayTurnMixin)
+    runner = object.__new__(GatewayRunner)
     runner._delivery_adapter_for = lambda _source: adapter
     runner._should_send_voice_reply = lambda *args, **kwargs: False
     monkeypatch.setattr(run_turn, "diagnostic_wake_muted", lambda _event: False)
@@ -1309,9 +1308,9 @@ async def test_shutdown_note_batch_is_bounded_before_interrupting_agents(tmp_pat
     runner.session_store = store
     runner._async_session_store = AsyncSessionStore(store)
     runner._running_agents = {entry.session_key: object()}
-    runner._peek_session_state = lambda _key: SimpleNamespace(
-        turn=SimpleNamespace(event=MessageEvent(text="work", message_type=MessageType.TEXT, source=source))
-    )
+    event = MessageEvent(text="work", message_type=MessageType.TEXT, source=source)
+    turn = SimpleNamespace(event=event, running_event=lambda: event)
+    runner._peek_session_state = lambda _key: SimpleNamespace(turn=turn)
     runner._is_user_turn_event = lambda event: not event.internal
     adapter = NoteAdapter(send_delay=10.0)
     runner._shutdown_notification_target = AsyncMock(
@@ -1402,11 +1401,12 @@ async def test_startup_claims_ledger_answer_before_resume_snapshot(tmp_path, mon
         chat_id="chat", thread_id="thread", content="answer",
     )
     ledger.mark_attempting(obligation_id)
-    with ledger._connect() as conn:
-        conn.execute(
+    from tests.fixtures.storage_holder import raw_holder
+    with ledger._store() as ledger_store:
+        raw_holder(ledger_store)._execute_write(lambda conn: conn.execute(
             "UPDATE delivery_obligations SET owner_pid=?, owner_started_at=? WHERE obligation_id=?",
             (999999999, 1, obligation_id),
-        )
+        ))
 
     store = _store(tmp_path / "sessions")
     source = _source("startup-order")
@@ -1533,6 +1533,7 @@ def _post_delivery_turn_runner(store, source, entry):
     from gateway.run_turn import GatewayTurnMixin
 
     runner: Any = object.__new__(GatewayTurnMixin)
+    runner._hold_bot_chain_after_failure = Mock()
     runner._sessions_map = GatewayRunner._sessions_map.__get__(runner)
     runner._session_state = GatewayRunner._session_state.__get__(runner)
     runner._run_in_executor_with_context = GatewayRunner._run_in_executor_with_context.__get__(runner)

@@ -30,7 +30,7 @@ function run(...args) {
 for (const args of [
   ['--concurrency', 'banana'], ['--concurrency'], ['--concurrency', 'Infinity'],
   ['--concurrency', '0'], ['--concurrency', '-1'], ['--concurrency', '1.5'],
-  ['--skip'], ['--unknown'], ['--concurrency', '2', '--concurrency', '3'],
+  ['--skip'], ['--skip='], ['--unknown'], ['--concurrency', '2', '--concurrency', '3'],
 ]) {
   test(`rejects malformed arguments: ${args.join(' ')}`, () => {
     const result = run(...args)
@@ -51,6 +51,13 @@ test('explicit nonrelease selection can pass', () => {
   assert.equal(result.status, 0, result.stderr)
   assert.match(result.stdout, /all 1 checks passed/)
 })
+test('filters before assigning units to shards', () => {
+  const result = run('--skip', 'packages/fail', '--shard=1/1', '--list')
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /packages\/pass :: check/)
+  assert.doesNotMatch(result.stdout, /packages\/fail :: check/)
+})
+
 test('defaults to a bounded per-job budget and honors explicit concurrency', () => {
   const budgetFixture = mkdtempSync(join(tmpdir(), 'workspace-budget-'))
   try {

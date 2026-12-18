@@ -7,9 +7,9 @@ from tools.terminal_tool_guards import gateway_lifecycle_block
 
 
 def test_bootstrap_rejection_does_not_invent_keepalive(tmp_path, monkeypatch):
-    from tools import process_registry
+    from gateway import systemd_scope
 
-    monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
+    monkeypatch.setattr(systemd_scope, "_is_supervised_gateway_process", lambda: True)
     plist = tmp_path / "com.example.schedule.plist"
     plist.write_bytes(plistlib.dumps({
         "Label": "com.example.schedule",
@@ -63,8 +63,8 @@ def test_local_ci_gate_missing_relative_references_do_not_spend_remote_budget(tm
     Those misses are local filesystem results, not remote backend reads. They must not exhaust the
     remote-read budget and turn an otherwise benign gate into a lifecycle-guard refusal.
     """
-    from tools import process_registry
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends import process_registry
+    from terminal_backends.local import LocalEnvironment
 
     monkeypatch.setattr(process_registry, "_is_supervised_gateway_process", lambda: True)
     wrapper = tmp_path / "ci-gate-like"

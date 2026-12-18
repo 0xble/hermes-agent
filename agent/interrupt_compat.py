@@ -66,7 +66,10 @@ def request_hard_interrupt(
 
     New agents expose ``hard_interrupt(message=None)``; third-party agents and old test
     doubles may only expose ``interrupt(message=None)`` and must not receive keyword
-    arguments they do not know. ``tool_reason`` is a trusted, fixed category that may be
+    arguments they do not know. ``message`` is withheld from a callable whose signature shows
+    no positional parameter: a surface with a bare ``interrupt()`` (an RPC facade, a test seam)
+    is still stopped instead of raising ``TypeError`` into the shutdown that asked.
+    ``tool_reason`` is a trusted, fixed category that may be
     exposed in model-visible tool cancellation output, forwarded only when the callable
     explicitly supports it. ``delegation_reason`` is trusted producer metadata stored on
     the agent for durable delegation classification; ``interrupt_source`` marks a system

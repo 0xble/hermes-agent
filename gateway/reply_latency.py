@@ -9,17 +9,17 @@ from __future__ import annotations
 import contextvars
 import json
 import logging
+import re
 import time
 import uuid
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from agent import turn_timing
 from agent.turn_timing import TurnTiming
-from gateway.attended_model import is_genuine_user_message
 from gateway.platforms.event import turn_origin_for_event
 
 logger = logging.getLogger(__name__)
@@ -62,6 +62,68 @@ def _emit(receipt: ReplyReceipt, event: str, timestamp: float, **details: Any) -
              {**receipt.identity, "event": event, "timestamp": timestamp, **details}, time.time())
     except Exception:
         logger.debug("Could not emit reply latency record", exc_info=True)
+
+
+_RELAY_HEADER_RE = re.compile(r"\[relay from=[^\s\]]+ receipt=[^\s\]]+(?: task=[^\s\]]+)?\]")
+
+# Mirrors ~/.hermes/plugins/ask-tracking/capture.py.  Keep these local so the
+# gateway remains usable without the optional plugin installed.
+_AUTOMATION_PREFIXES = (
+    "[System:", "[CONTEXT COMPACTION", "[Conversation Summary", "[PRIOR CONTEXT —",
+    "[STILL IN PROGRESS —", "[GOAL WAKEUP", "[Goal wakeup", "[LOOP TICK", "[Loop tick",
+    "[CRON", "[Cron", "[RELAY", "[Relay", "[Continuing toward your standing goal]",
+    "[Process completed", "[Process failed", "[Background process", "[DELEGATION RESULT",
+    "[ASYNC DELEGATION ", "[IMPORTANT:", "[System note", "[SYSTEM NOTE",
+    "[INTERNAL NOTIFICATION", "[HERMES PROCESS NOTIFICATION", "[/loop", "[Loop wakeup",
+    "Review the conversation above and consider saving to memory",
+    "Review the conversation above and update the skill library",
+)
+_AUTOMATION_LINE_MARKERS = (
+    "[relay from=", "[/HERMES PROCESS NOTIFICATION]", "[HERMES PROCESS NOTIFICATION",
+    "[INTERNAL NOTIFICATION", "[System note:",
+)
+_AUTOMATION_KINDS = {
+    "async_delegation", "async_delegation_complete", "automation", "background_review", "compaction",
+    "context_summary", "cron", "delegation", "delegation_complete", "delegation_notification",
+    "goal", "goal_wakeup", "internal", "internal_notification", "loop", "loop_tick", "notification",
+    "process", "process_complete", "process_notification", "relay", "relay_delivery", "relay_fyi",
+    "subagent", "system", "synthetic",
+}
+
+
+def is_genuine_user_message(event: Any) -> bool:
+    """Return true only for a genuine human receipt eligible for reply latency tracking."""
+    if event is None or bool(getattr(event, "internal", False)):
+        return False
+    if bool(getattr(getattr(event, "source", None), "is_bot", False)):
+        return False
+    # Recovery is not arrival. A legacy spool's ordering/flush time is not a receipt.
+    if (getattr(event, "_hermes_recovered_followup", False)
+            and getattr(event, "_attended_activity_received_at", None) is None):
+        return False
+    metadata = getattr(event, "metadata", None) or {}
+    if not isinstance(metadata, Mapping):
+        metadata = {}
+    if any(bool(metadata.get(key)) for key in ("reaction", "is_reaction", "edited", "is_edit", "plain_edit")):
+        return False
+    kind_values = {
+        str(metadata.get(key) or "").strip().lower().replace("-", "_")
+        for key in ("display_kind", "event_type", "kind", "notification_type", "origin", "origin_type", "type")
+    }
+    if kind_values & _AUTOMATION_KINDS:
+        return False
+    text = str(getattr(event, "text", "") or "")
+    if _RELAY_HEADER_RE.search(text):
+        return False
+    stripped = text.lstrip()
+    if stripped.startswith(_AUTOMATION_PREFIXES):
+        return False
+    if any(line.lstrip().startswith(_AUTOMATION_LINE_MARKERS) for line in text.splitlines()):
+        return False
+    platform = getattr(getattr(event, "source", None), "platform", "")
+    if str(getattr(platform, "value", platform) or "").lower() in {"automation", "cron", "goal_wakeup", "kanban", "subagent", "system"}:
+        return False
+    return True
 
 
 def stamp_received(event: Any) -> float | None:
