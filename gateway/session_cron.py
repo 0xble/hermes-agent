@@ -282,6 +282,11 @@ def _restart_dead_drain(authority, ref):
     # Checked after the poll's read: shutdown or retirement may have begun while it waited, and its
     # one-time task join must not miss a pump started behind it. Strict check: a released handover
     # still finishes this owner's chats, but a queued fire belongs to its successor.
+    # Ordinary shutdown sets its stop task before ``_draining`` and clears ``_draining`` again after the
+    # authority join, without retiring the authority: a stop task in flight is the whole-shutdown fence.
+    runner = authority.runner
+    if getattr(runner, '_stop_task', None) is not None or getattr(runner, '_zero_cut_stop_task', None) is not None:
+        return
     from gateway.session_authorities import require_serving
     try:
         require_serving(authority)
