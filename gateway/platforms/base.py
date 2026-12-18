@@ -5473,7 +5473,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         try:
             await self._run_processing_hook("on_processing_start", event)
             event._turn_marker_handoff = self.gateway_runner is not None  # it can release the marker
-            response = await self._handle_compression_retries(event, session_key, interrupt_event)
+            try:
+                response = await self._handle_compression_retries(event, session_key, interrupt_event)
+            finally:
+                event.handled_signal().set()  # the handler's routing work is over; delivery is not
             # The handler can recover source routing (for example, a missing thread id);
             # build final transport metadata from that resolved event.
             _thread_metadata = _thread_metadata_for_event(event)

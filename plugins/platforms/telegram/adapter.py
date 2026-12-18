@@ -3698,31 +3698,46 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
                 self._accept_update()
 
     async def _settle_session_reset_command(self, event: MessageEvent) -> None:
-        """Hold the chat's update lane until an idle /stop, /new or /reset has fenced its route.
+        """Hold the chat's update lane until an idle /stop, /new or /reset has done its routing work.
 
         An idle command is handed to a background session task, so ``handle_message`` returns before
-        the runner fences the route. The chat's next update (same lane) would then capture its route
-        epoch first and be cancelled by that fence. The lane is released when the command's handler
-        reports the fence (not when its reply is delivered), or when its task ends without one
-        (refused, hook-denied). A command stalled before its fence for
-        ``_POLLING_ERROR_TASK_STUCK_TIMEOUT`` is cancelled before the lane is released, so it can
-        never fence over the next update. A busy command already ran inline, and other chats'
-        lanes are unaffected.
+        the runner fences the route and, for /new and /reset, switches it to the new session. The
+        chat's next update (same lane) would then capture its route epoch first and be cancelled by
+        that fence, or be admitted to the session being replaced. The lane is released once the
+        command's message handler has returned (every runner path, before its reply is delivered)
+        or its task has ended (refused, hook-denied, failed). Otherwise the lane never lets go while
+        the command can still fence: when it stalls for ``_POLLING_ERROR_TASK_STUCK_TIMEOUT``, or
+        this update's handler is itself cancelled, the command is cancelled first. A busy command
+        already ran inline, and other chats' lanes are unaffected.
         """
         task = self._idle_session_command_task(event)
         if task is None:
             return
-        fenced = asyncio.ensure_future(event.route_fence_event().wait())
+        handled = event.handled_signal()
+        waiter = asyncio.ensure_future(handled.wait())
         try:
-            done, _ = await asyncio.wait(
-                {task, fenced}, timeout=_POLLING_ERROR_TASK_STUCK_TIMEOUT,
-                return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({task, waiter}, timeout=_POLLING_ERROR_TASK_STUCK_TIMEOUT,
+                               return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            await self._stop_unsettled_session_command(event, task)
+            raise
         finally:
-            fenced.cancel()
-        if not done:
-            logger.warning("[%s] Idle session command stalled before its route fence; cancelling it "
-                           "so the chat's next update is not overtaken", self.name)
-            await self.cancel_session_processing(self._event_session_key(event))
+            waiter.cancel()
+        if not (handled.is_set() or task.done()):
+            logger.warning("[%s] Idle session command stalled before finishing its routing work; "
+                           "cancelling it so the chat's next update is not overtaken", self.name)
+            await self._stop_unsettled_session_command(event, task)
+
+    async def _stop_unsettled_session_command(self, event: MessageEvent, task: "asyncio.Task") -> None:
+        """Cancel an idle command whose handler has not returned, so it cannot fence the route after
+        the lane moves on."""
+        if event.handled_signal().is_set() or task.done():
+            return
+        session_key = self._event_session_key(event)
+        if self._session_tasks.get(session_key) is task:
+            await self.cancel_session_processing(session_key)
+        else:
+            task.cancel()
 
     async def _process_message_background(self, event: MessageEvent, session_key: str) -> None:
         # Label this turn's Bot API calls for the daily call counter (chat_budget.py). Bound here,

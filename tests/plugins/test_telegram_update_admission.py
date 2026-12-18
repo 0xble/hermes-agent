@@ -1194,27 +1194,37 @@ async def test_root_message_after_threaded_follow_up_stays_root_while_creation_w
 
 async def _idle_command_lane(monkeypatch, text, *, quick_commands=None, owner_profile=None,
                              routed_profile=None, quick_by_profile=None, stuck_timeout=None,
-                             fence=True, deliver_after_fence=False):
-    """Run an idle command whose handler stalls before its route fence until released, and report
-    what the chat's update lane did: ``held`` (still held while the command was before its fence),
-    ``released_at_fence`` (free right after the fence, with the command still delivering its reply),
-    and ``cancelled`` (the command was cancelled when the lane gave up waiting)."""
-    gate, started, delivery, cancelled = (asyncio.Event() for _ in range(4))
+                             start_fails=False, cancel_lane=False):
+    """Run an idle command whose message handler stalls until released (past its route fence, still
+    switching the route to the new session, as ``reset_session`` and topic rebinding do), then
+    returns a reply whose delivery also stalls. Reports what the chat's update lane did: ``held``
+    (still held while the handler had not returned), ``released_before_delivery`` (free once the
+    handler returned, with the reply still going out), ``cancelled`` (the command was cancelled,
+    and when: ``cancelled_before_release``)."""
+    gate, started, delivery, delivering, cancelled = (asyncio.Event() for _ in range(5))
     result = {}
     async with connected(monkeypatch, stub_session_start=False) as (adapter, _app, _delivered):
         async def handler(event):
             started.set()
             try:
-                await gate.wait()  # the command stalls before its route fence
-                if fence:
-                    event.mark_route_fenced()
-                if deliver_after_fence:
-                    await delivery.wait()  # ... and its reply is still going out
+                await gate.wait()
             except asyncio.CancelledError:
                 cancelled.set()
                 raise
+            return "Session reset."
+
+        async def send_final_text(*_args, **_kwargs):
+            delivering.set()
+            await delivery.wait()
 
         adapter._message_handler = handler
+        monkeypatch.setattr(adapter, "_send_final_text", send_final_text)
+        if start_fails:
+            async def failing_hook(hook, event, *args, **kwargs):
+                if hook == "on_processing_start":
+                    started.set()
+                    raise RuntimeError("reaction call failed")
+            monkeypatch.setattr(adapter, "_run_processing_hook", failing_hook)
 
         def resolve_alias(event, profile_name=None):
             # Like the runner: an explicit profile wins, else the event's routed profile.
@@ -1231,12 +1241,21 @@ async def _idle_command_lane(monkeypatch, text, *, quick_commands=None, owner_pr
         command = MessageEvent(text=text, message_type=MessageType.COMMAND, source=source, message_id="1")
         lane = asyncio.create_task(adapter.handle_message(command))
         await asyncio.wait_for(started.wait(), 5)
-        if stuck_timeout is None:
+        if cancel_lane:
+            await asyncio.sleep(0)  # the lane is parked on the command
+            lane.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(lane, 5)
+            result["cancelled_before_release"] = cancelled.is_set()
+        elif stuck_timeout is None and not start_fails:
             await asyncio.wait({lane}, timeout=0.3)  # default bound is 300s: far beyond this
             result["held"] = not lane.done()
             gate.set()
-        await asyncio.wait_for(lane, 5)
-        result["released_at_fence"] = deliver_after_fence and not delivery.is_set()
+            await asyncio.wait_for(delivering.wait(), 5)
+            await asyncio.wait({lane}, timeout=5)
+            result["released_before_delivery"] = lane.done() and not delivery.is_set()
+        if not lane.done():
+            await asyncio.wait_for(lane, 5)
         result["cancelled"] = cancelled.is_set()
         delivery.set()
         gate.set()
@@ -1253,33 +1272,42 @@ async def _idle_command_lane(monkeypatch, text, *, quick_commands=None, owner_pr
     ("/halt", {"halt": "/reset@my_bot"}),  # the runner's get_command() drops the @bot qualifier
     ("/halt", {"halt": "/RESET"}),
 ])
-async def test_update_after_idle_stop_waits_for_the_route_fence(monkeypatch, text, quick_commands):
-    """The chat's lane stays held while an idle /stop, /new or /reset (or an alias of one) is still
-    before its route fence (#7597), and is released at the fence even while the command's reply
-    is still being delivered: releasing early lets the next update capture its route epoch first
-    and be cancelled by the fence, and holding through delivery stalls the chat on a Telegram call."""
-    result = await _idle_command_lane(monkeypatch, text, quick_commands=quick_commands,
-                                      deliver_after_fence=True)
-    assert result["held"], "the lane was released before the command fenced the route"
-    assert result["released_at_fence"], "the lane waited for the command's reply delivery"
+async def test_update_after_idle_stop_waits_for_the_command_handler(monkeypatch, text, quick_commands):
+    """The chat's lane stays held until an idle /stop, /new or /reset (or an alias of one) has
+    returned from its handler (#7597): past the route fence a reset is still switching the route to
+    the new session, and the next update must neither capture the old route epoch nor land in the
+    session being replaced. It is released before the command's reply is delivered, so the chat is
+    not stalled on a Telegram call."""
+    result = await _idle_command_lane(monkeypatch, text, quick_commands=quick_commands)
+    assert result["held"], "the lane was released before the command's handler returned"
+    assert result["released_before_delivery"], "the lane waited for the command's reply delivery"
     assert not result["cancelled"]
 
 
 @pytest.mark.asyncio
-async def test_lane_is_released_when_the_command_ends_without_a_fence(monkeypatch):
-    """A refused or hook-denied command never fences; its task ending frees the lane."""
-    result = await _idle_command_lane(monkeypatch, "/stop", fence=False)
-    assert result["held"]
+async def test_lane_is_released_when_the_command_ends_without_its_handler(monkeypatch):
+    """A command task that ends before its handler runs (a failed processing-start hook) frees the
+    lane without being cancelled."""
+    result = await _idle_command_lane(monkeypatch, "/stop", start_fails=True)
     assert not result["cancelled"]
 
 
 @pytest.mark.asyncio
-async def test_command_stalled_before_its_fence_is_cancelled_before_the_lane_is_released(monkeypatch):
-    """A command that never reaches its fence must not keep the chat's lane forever, and must not
-    be left running to fence over the next update once the lane is released: the lane stops it
-    first. The stuck bound is shrunk so expiry is exercised rather than waited out."""
+async def test_command_stalled_in_its_handler_is_cancelled_before_the_lane_is_released(monkeypatch):
+    """A command that never returns must not keep the chat's lane forever, and must not be left
+    running to fence over the next update once the lane is released: the lane stops it first. The
+    stuck bound is shrunk so expiry is exercised rather than waited out."""
     result = await _idle_command_lane(monkeypatch, "/reset", stuck_timeout=0.2)
     assert result["cancelled"], "the lane was released with the command still able to fence later"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_lane_stops_the_command_before_letting_go(monkeypatch):
+    """When the update's own handler is cancelled (shutdown, stall recovery) while it holds the lane
+    for an idle command, the command is cancelled before the cancellation propagates: otherwise the
+    processor frees the lane and the next update captures the route epoch the command still fences."""
+    result = await _idle_command_lane(monkeypatch, "/stop", cancel_lane=True)
+    assert result["cancelled_before_release"], "the lane let go with the command still running"
 
 
 @pytest.mark.asyncio
@@ -1290,4 +1318,4 @@ async def test_idle_alias_resolves_against_the_routed_profile_not_the_receiving_
     result = await _idle_command_lane(
         monkeypatch, "/wipe", owner_profile="secondary", routed_profile="routed",
         quick_by_profile={"secondary": {}, "routed": {"wipe": "/reset"}})
-    assert result["held"], "the lane was released before the routed profile's /wipe (/reset) fenced"
+    assert result["held"], "the lane was released before the routed profile's /wipe (/reset) returned"
