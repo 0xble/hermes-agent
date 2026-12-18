@@ -84,7 +84,10 @@ because its own recovery lifts it. A poll that shutdown, a runtime drain or prof
 retirement overtakes re-arms nothing, so their one-time task join cannot miss a new
 pump and the row stays queued for the next owner. The durable head claim still
 decides the single start, and cancel before claim still settles the fire with no
-generation.
+generation. A cron head's claim takes the strict admission gate, inside its
+transaction too, so a released zero-cut handover that still finishes the old
+owner's chats leaves a queued fire for the successor even when its pump was
+scheduled before the release.
 
 Worker owner discovery and authentication retry pre-send lifecycle failures for
 up to 90 seconds per RPC call, rediscovering the endpoint and minting a fresh ticket after

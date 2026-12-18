@@ -240,3 +240,45 @@ async def test_a_poll_that_shutdown_or_retirement_overtakes_starts_no_pump(owner
     status = await session_cron.operation(authority, 'status', receipt)
 
     assert status['status'] == 'queued' and scheduled == []  # rows stay queued for the next owner
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('drain', ['rearmed', 'submitted'])
+async def test_a_released_handover_between_schedule_and_claim_leaves_the_fire_queued(real_drain, monkeypatch, drain):
+    """A pump scheduled while admission was open claims after the handover released its token: the
+    old owner still finishes its chats, but the queued fire is left for the successor."""
+    from gateway import session_cron
+    authority, starts, release = real_drain
+    if drain == 'rearmed':
+        receipt = await _stranded_fire(authority, monkeypatch)
+        live = authority.sessions[receipt['session_id']]
+        await live.claim_gate.acquire()
+        assert (await session_cron.operation(authority, 'status', receipt))['status'] == 'queued'
+    else:
+        schedule = authority._schedule
+        gates = []
+
+        def schedule_behind_held_gate(ref):
+            # The submit's own pump, scheduled while admission is open, waits on the claim gate.
+            gate = authority.sessions[ref.session_id].claim_gate
+            if not gates:
+                gates.append(asyncio.ensure_future(gate.acquire()))
+            schedule(ref)
+        monkeypatch.setattr(authority, '_schedule', schedule_behind_held_gate)
+        receipt = await session_cron.operation(
+            authority, 'submit', {'job_id': 'job', 'request_id': 'fire', 'extra_prompt': None})
+        await gates[0]
+        live = authority.sessions[receipt['session_id']]
+    pump = live.task
+    assert pump is not None and not pump.done()
+
+    authority.runner._draining = True
+    authority.runner._zero_cut_handover_state = {'token_lock_released': True}
+    live.claim_gate.release()
+    await async_wait_until(lambda: pump.done() or starts, what='the pump claims or stops')
+    release.set()
+    await asyncio.gather(pump, return_exceptions=True)
+
+    assert starts == []
+    status = await session_cron.operation(authority, 'status', receipt)
+    assert status['status'] == 'queued' and status['generation'] is None
