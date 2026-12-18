@@ -37,6 +37,7 @@ permissions: {}
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }}${{ matrix.category-suffix }})
+    if: github.repository == 'NousResearch/hermes-agent'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     # The slowest leg (Python) takes ~13 min on this repo; a hung extractor would otherwise bill the 6 h default.
     timeout-minutes: 45
@@ -180,7 +181,7 @@ jobs:
   drift:
     name: Alert-count drift
     needs: analyze
-    if: ${{ !cancelled() && !inputs.canaries }}
+    if: ${{ github.repository == 'NousResearch/hermes-agent' && !cancelled() && !inputs.canaries }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
     permissions:
@@ -203,7 +204,7 @@ jobs:
   notify:
     name: Report a failed run
     needs: [analyze, drift]
-    if: ${{ failure() && (github.event_name == 'schedule' || inputs.notify) }}
+    if: ${{ github.repository == 'NousResearch/hermes-agent' && failure() && (github.event_name == 'schedule' || inputs.notify) }}
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 5
     permissions:

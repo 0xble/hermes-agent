@@ -36,6 +36,7 @@ concurrency:
 jobs:
   decide:
     name: Decide trusted-tier approval
+    if: github.repository == 'NousResearch/hermes-agent'
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
