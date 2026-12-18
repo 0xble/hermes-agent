@@ -7,8 +7,10 @@ import pytest
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_holder import raw_holder
 from persistence.sqlite.authority._local import local_receipt
-from hermes_state_local import CONFIG_PREFIX, POLICY_PREFIX, decode_receipt, encode_receipt
-from hermes_state_runtime import RuntimeStoreError, _json
+from persistence.core.canonical import canonical_json
+from persistence.core.errors import AuthorityRefusal
+from persistence.sqlite._state.keys import POLICY_PREFIX
+from persistence.sqlite._state.local_receipt import CONFIG_PREFIX, decode_receipt, encode_receipt
 
 CONFIG = json.dumps({"model": {"default": "m"}, "mcp_servers": {"big": {"command": "x" * 4000}}}, sort_keys=True)
 
@@ -52,7 +54,7 @@ def test_identical_configs_are_stored_once_and_read_back_inline(db):
 
 
 def test_receipt_written_before_the_shared_form_reads_unchanged(db):
-    _store(db, POLICY_PREFIX + "local-old", _json(_receipt("local-old")))
+    _store(db, POLICY_PREFIX + "local-old", canonical_json(_receipt("local-old")))
 
     assert local_receipt(db[0], "local-old") == _receipt("local-old")
 
@@ -62,7 +64,7 @@ def test_a_ref_whose_config_row_is_missing_refuses(db):
     db[1].execute("DELETE FROM state_meta WHERE key GLOB ?", (CONFIG_PREFIX + "*",))
     db[1].commit()
 
-    with pytest.raises(RuntimeStoreError) as raised:
+    with pytest.raises(AuthorityRefusal) as raised:
         local_receipt(db[0], "local-a")
     assert raised.value.reason == "storage_unavailable"
 

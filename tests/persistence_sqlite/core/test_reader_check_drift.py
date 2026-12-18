@@ -28,8 +28,6 @@ def _lagging(name: str):
     path = _store(name)
     with closing(sqlite3.connect(path)) as conn:
         conn.execute("DROP INDEX IF EXISTS idx_sessions_effective_activity")
-        # A lagging store predates the projection trigger that names the column.
-        conn.execute("DROP TRIGGER IF EXISTS sessions_projection_update")
         omit_session_list_revision(conn)
         conn.execute("ALTER TABLE sessions DROP COLUMN last_read_at")
         conn.commit()

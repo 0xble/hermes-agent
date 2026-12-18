@@ -16,13 +16,16 @@ from tests.gateway.test_reply_latency_logs import Adapter, event
 
 
 def reader(name):
-    root = Path('/Users/brianle/Repos/scripts')
+    root = Path.home() / 'Repos' / 'scripts'
     if not root.is_dir():
-        pytest.skip('consumer integration requires /Users/brianle/Repos/scripts checkout')
+        pytest.skip('consumer integration requires ~/Repos/scripts checkout')
     path = root / 'src' / 'hermes' / f'{name}.py'
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
-    with patch.object(sys, 'dont_write_bytecode', True):
+    # Match the script entrypoint's sibling imports without leaking them to other tests.
+    with (patch.object(sys, 'dont_write_bytecode', True),
+          patch.object(sys, 'path', [str(path.parent), *sys.path]),
+          patch.dict(sys.modules)):
         spec.loader.exec_module(module)
     return module
 
@@ -86,8 +89,10 @@ async def test_factory_reader_accepts_writer_and_proves_window_coverage(monkeypa
                                        1800000000, clock[0], clock[0])
     assert evidence['errors'] == []
     assert evidence['coverage'] is True
-    assert list(evidence['replies'].values()) == [{'received': 1800000000.0,
-                                                 'first_reply': 1800000005.0}]
+    assert list(evidence['replies'].values()) == [{
+        'received': 1800000000.0, 'admitted': 1800000000.0, 'agent_start': 1800000000.0,
+        'first_visible': 1800000002.0, 'first_reply': 1800000005.0,
+    }]
 
 
 def test_idless_receipts_are_unique_and_factory_can_pair_each_reply():

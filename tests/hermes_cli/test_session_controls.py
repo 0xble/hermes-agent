@@ -1468,7 +1468,7 @@ def test_replacement_payload_must_be_fully_displayable(state, payload, code):
 
 
 def test_replacement_accepts_unlimited_budget(state):
-    from hermes_cli.goals import GoalManager, load_goal
+    from hermes_cli.goals import DEFAULT_MAX_TURNS, GoalManager, load_goal
     from hermes_cli.session_controls import apply_control
 
     GoalManager("target").set("old objective")
@@ -1478,7 +1478,7 @@ def test_replacement_accepts_unlimited_budget(state):
     installed = load_goal("target")
     assert installed is not None
     assert (installed.goal, installed.max_turns) == ("ship", 0)
-    assert result["record"]["current_max_turns"] == 20
+    assert result["record"]["current_max_turns"] == DEFAULT_MAX_TURNS
 
 
 def test_replace_record_carries_the_budget_it_replaces(state):

@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import psutil
 import pytest
 
-from terminal_backends import environment as base
+from terminal_backends import environment_foreground as base
 from terminal_backends.local import LocalEnvironment
 from tools.context import set_interrupt
 
@@ -112,7 +112,7 @@ def test_execute_gateway_shutdown_skips_descendant_scan_on_deadline_worker(monke
     def slow_children(self, recursive=False):
         # The test live-system guard snapshots descendants inside its own killpg wrapper;
         # only a scan issued by the production kill path is under test.
-        if not sys._getframe(1).f_code.co_filename.endswith(os.path.join("environments", "local.py")):
+        if not sys._getframe(1).f_code.co_filename.endswith(os.path.join("terminal_backends", "local.py")):
             return real_children(self, recursive=recursive)
         scan_threads.append(threading.current_thread().name)
         release_scan.wait(10)
@@ -202,7 +202,7 @@ def test_shutdown_escalation_rechecks_group_identity(monkeypatch, owned_group, r
     proc, signals = owned_group
     children = Mock(side_effect=AssertionError("shutdown scanned descendants"))
     monkeypatch.setattr(psutil, "Process", lambda _pid: SimpleNamespace(children=children))
-    monkeypatch.setattr("terminal_backends.local._wait_for_group_exit", lambda *_: False)
+    monkeypatch.setattr("terminal_backends.local._group_is_alive", lambda *_: True)
     monkeypatch.setattr("gateway.status.get_process_start_time",
                         lambda _pid: RECORDED + (500000 if signals and recycled_after_term else 0))
     set_interrupt(True, reason="gateway shutdown")
@@ -240,7 +240,7 @@ def test_normal_kill_still_sweeps_identity_checked_escapees(monkeypatch, owned_g
     descendant.status.return_value = psutil.STATUS_RUNNING
     children = Mock(return_value=[descendant])
     monkeypatch.setattr(psutil, "Process", lambda _pid: SimpleNamespace(children=children))
-    monkeypatch.setattr("terminal_backends.local._wait_for_group_exit", lambda _proc, _pgid, _timeout: False)
+    monkeypatch.setattr("terminal_backends.local._group_is_alive", lambda _proc, _pgid: True)
     set_interrupt(True, reason="explicit stop requested")
     try:
         object.__new__(LocalEnvironment)._kill_process(proc)

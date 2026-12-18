@@ -249,7 +249,7 @@ def test_legacy_autonomous_wake_survives_config_change(tmp_path, monkeypatch, hu
     runner, _adapter, entry, source = _setup(tmp_path, monkeypatch)
     state = GoalState(goal="old goal", created_at=1.0, last_turn_at=3.0, subgoals=["check evidence"])
     monkeypatch.setattr("hermes_cli.goals.load_goal", lambda sid, **_kwargs: state)
-    monkeypatch.setattr("hermes_cli.goals.goal_autonomy_enabled", lambda: False)
+    monkeypatch.setattr("hermes_cli.goals.manager.goal_autonomy_enabled", lambda: False)
     prompt = AUTONOMY_CONTINUATION_TEMPLATE.format(
         goal=state.goal, contract_block=state.contract.render_block(),
         subgoals_block=state.render_subgoals_block(),
@@ -401,9 +401,9 @@ def test_legacy_plain_wake_after_autonomy_enabled(tmp_path, monkeypatch, human_s
     runner, _adapter, entry, source = _setup(tmp_path, monkeypatch)
     state = GoalState(goal="old goal", created_at=1.0, last_turn_at=3.0)
     monkeypatch.setattr("hermes_cli.goals.load_goal", lambda sid, **_kwargs: state)
-    monkeypatch.setattr("hermes_cli.goals.goal_autonomy_enabled", lambda: False)
+    monkeypatch.setattr("hermes_cli.goals.manager.goal_autonomy_enabled", lambda: False)
     prompt = GoalManager._current_continuation_prompt(state)
-    monkeypatch.setattr("hermes_cli.goals.goal_autonomy_enabled", lambda: True)
+    monkeypatch.setattr("hermes_cli.goals.manager.goal_autonomy_enabled", lambda: True)
     assert prompt != GoalManager._current_continuation_prompt(state)
     event = runner._synthetic_prompt_event(
         source, prompt + human_suffix, reply_expected=False, goal_continuation=True,

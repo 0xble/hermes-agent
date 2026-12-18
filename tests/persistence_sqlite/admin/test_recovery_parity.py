@@ -48,17 +48,6 @@ def _source_state(source: Path) -> tuple:
 def _assert_same_database(admin_out: Path, legacy_out: Path, *, salvage: bool = False) -> None:
     admin = _database(admin_out)
     legacy = _database(legacy_out)
-    # Session insert triggers regenerate projection journal nonces per output. Compare the
-    # actual sequence and row IDs, and verify that neither output reuses the other's tokens.
-    nonce_sets = []
-    for database in (admin, legacy):
-        changes = database["rows"]["session_projection_changes"]
-        nonces = {nonce for _, _, nonce in changes}
-        assert len(nonces) == len(changes)
-        assert all(isinstance(nonce, bytes) and len(nonce) == 32 for nonce in nonces)
-        nonce_sets.append(nonces)
-        database["rows"]["session_projection_changes"] = [(seq, rowid) for seq, rowid, _ in changes]
-    assert nonce_sets[0].isdisjoint(nonce_sets[1])
     if salvage:
         # Page salvage cannot copy source metadata. Each output must have fresh,
         # valid identity fields. All remaining metadata must still match exactly.

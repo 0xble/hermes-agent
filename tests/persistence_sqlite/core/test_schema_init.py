@@ -241,8 +241,6 @@ class TestReconcileColumnsErrorHandling:
         seed.close()
         conn = sqlite3.connect(str(db_path))
         try:
-            # A lagging store predates the projection trigger that names the column.
-            conn.execute("DROP TRIGGER IF EXISTS sessions_projection_update")
             omit_session_list_revision(conn)
             conn.commit()
             conn.execute("ALTER TABLE sessions DROP COLUMN last_read_at")

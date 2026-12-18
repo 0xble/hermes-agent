@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
-from agent.vault_backends.local import LocalLoginBackend
+from agent.vault_backends.base import LoginBackend
 import pytest
 
 from agent.vault_origin_aliases import _configured_aliases
@@ -17,7 +17,8 @@ from agent.vault_store import VaultItemMeta
 from tools import browser_vault_tool as vault
 
 
-class _Backend(LocalLoginBackend):
+class _Backend(LoginBackend):
+    prefix = "op:"
     name = "onepassword"
     display_name = "1Password"
     needs_unlock = False
@@ -54,16 +55,19 @@ def _meta(handle="op:gusto-id", origin="https://gusto.com"):
 
 def _fill_patches(monkeypatch, backend, page_origin="https://login.gusto.com"):
     monkeypatch.setattr("agent.vault_backends.backend_for_handle", lambda _: backend)
+    monkeypatch.setattr(vault, "_page_backend", lambda _: None)
+    monkeypatch.setattr(vault, "_ensure_supervisor", lambda _: None)
     monkeypatch.setattr(vault, "_focus_bound_origin", lambda *_: None)
     monkeypatch.setattr(vault, "_current_page_origin", lambda _: page_origin)
     monkeypatch.setattr(vault, "_confirm_alias_fill", lambda *_: "accept")
     monkeypatch.setattr(vault, "_eval_js", lambda *_: {"success": True, "result": json.dumps([
-        {"type": "password", "autocomplete": "current-password", "index": 0},
+        {"type": "text", "autocomplete": "username", "index": 0, "form_index": 0},
+        {"type": "password", "autocomplete": "current-password", "index": 1, "form_index": 0},
     ])})
     # The write, then the read-back that proves the page kept it.
     monkeypatch.setattr(vault, "_eval_js_secret", lambda _task, expression: {
         "success": True, "result": json.dumps(
-            {"landed": 1, "reverted": 0, "missing": []} if "reverted" in expression else {"filled": 1}),
+            {"landed": 2, "reverted": 0, "missing": []} if "reverted" in expression else {"filled": 2}),
     })
 
 
@@ -71,9 +75,9 @@ def _recording_secret_eval(writes):
     """A secret-eval stub that records the writes and answers the read-back that follows each one."""
     def evaluate(*args):
         if "reverted" in args[1]:
-            return {"success": True, "result": json.dumps({"landed": 1, "reverted": 0, "missing": []})}
+            return {"success": True, "result": json.dumps({"landed": 2, "reverted": 0, "missing": []})}
         writes.append(args)
-        return {"success": True, "result": json.dumps({"filled": 1})}
+        return {"success": True, "result": json.dumps({"filled": 2})}
     return evaluate
 
 
@@ -549,13 +553,14 @@ def test_alias_still_present_after_confirmation_fills(monkeypatch):
 def test_saved_origin_fill_skips_prompt_and_alias_recheck(monkeypatch):
     backend = _Backend(_meta(handle="op:saved-id"))
     _fill_patches(monkeypatch, backend, page_origin="https://gusto.com")
-    prompts, loads = [], []
+    prompts = []
     monkeypatch.setattr(vault, "_confirm_alias_fill", lambda *args: prompts.append(args) or "accept")
-    # Persistence has its own config read; isolate it so this still catches alias revalidation.
-    with patch("hermes_cli.config.load_config_readonly", side_effect=lambda: loads.append(1) or {"vault": {}}), \
+    # Count only alias lookups. Other preferences also read config during a fill.
+    with patch("hermes_cli.config.load_config_readonly", return_value={"vault": {}}), \
+         patch("agent.vault_origin_aliases._configured_aliases", wraps=_configured_aliases) as lookups, \
          patch.object(vault, "_remember_login", return_value=True) as remember:
         result = json.loads(vault.browser_vault_fill(backend.meta.id, task_id="saved-only"))
     remember.assert_called_once_with("saved-only")
     assert result["success"] is True
     assert prompts == []
-    assert len(loads) == 1
+    lookups.assert_called_once_with()

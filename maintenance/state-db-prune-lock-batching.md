@@ -149,7 +149,7 @@ The state.db maintenance chore used to run every 60 housekeeping ticks, so a nig
 
 ## Source surfaces
 
-`gateway/run.py`, `gateway/state_db_maintenance.py`, `gateway/runtime_ownership.py`, `gateway/session_prune.py`, `hermes_state_prune_budget.py`, `hermes_cli/cli_auto_maintenance.py`, `hermes_cli/maintenance_window.py`, `hermes_cli/sessions_cmd.py`, `hermes_cli/web_routers/sessions.py`, `hermes_state_prune_pacing.py`, `hermes_state_mutation_retirement.py`, `hermes_state_local.py`, `hermes_state_maintenance.py`, `hermes_state.py`, `hermes_state_transactions.py`, `hermes_state_messages.py`, `hermes_state_compaction_prepare.py`, `hermes_state_coverage.py`, `hermes_state_compression.py`, `hermes_state_message_archive.py`, `hermes_state_write_metrics.py`, `hermes_state_lockowners.py`, and their focused tests.
+`gateway/run.py`, `gateway/state_db_maintenance.py`, `gateway/runtime_ownership.py`, `gateway/session_prune.py`, `hermes_state_prune_budget.py`, `hermes_cli/cli_auto_maintenance.py`, `hermes_cli/maintenance_window.py`, `hermes_cli/sessions_cmd.py`, `hermes_cli/web_routers/sessions.py`, `hermes_state_prune_pacing.py`, `persistence/sqlite/conversation/_store/retirement.py`, `persistence/sqlite/authority/_local.py`, `persistence/sqlite/admin/_maintenance.py`, `hermes_state.py`, `hermes_state_transactions.py`, `persistence/sqlite/conversation/_store/messages.py`, `persistence/sqlite/conversation/_store/compaction_prepare.py`, `persistence/sqlite/conversation/_store/coverage.py`, `persistence/sqlite/conversation/_store/compression.py`, `hermes_state_write_metrics.py`, `persistence/sqlite/_state/lockowners.py`, and their focused tests.
 
 ## Focused regression
 

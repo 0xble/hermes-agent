@@ -303,9 +303,16 @@ def test_aria_nonce_is_rechecked_at_each_event_and_yield(bridge, mutation):
         };void 0;""".replace('ACTION', actions[mutation]).replace('OPTION', restamp if mutation == 'option-restamp' else
           'setTimeout(()=>{' + restamp + '},0);' if mutation == 'option-timer-restamp' else ''))
     receipt = direct_fill(call, ready['origin'], 'cc-exp-month', '07')
-    state = call('eval', expression="[window.optionClicks,target.textContent,document.querySelectorAll('[data-hermes-vault-slot]').length]")['result']
-    assert state == [1 if mutation in {'none', 'option-restamp', 'option-timer-restamp'} else 0,
-                     'July' if mutation in {'none', 'option-restamp', 'option-timer-restamp'} else 'Month', 0]
+    # Clean up this inspection's markers while preserving a concurrent inspection's slot.
+    state = call('eval', expression="""[
+        window.optionClicks, target.textContent,
+        target.hasAttribute('data-hermes-vault-slot-synthetic'),
+        Array.from(document.querySelectorAll('[data-hermes-vault-slot]'),
+                   node => node.getAttribute('data-hermes-vault-slot'))
+    ]""")['result']
+    clicked = mutation in {'none', 'option-restamp', 'option-timer-restamp'}
+    assert state == [int(clicked), 'July' if clicked else 'Month', False,
+                     ['replacement:0'] if mutation.endswith('-restamp') else []]
     assert receipt['filled'] == (1 if mutation == 'none' else 0)
     assert receipt['fieldResults'] == [{'token': 'cc-exp-month', 'status': 'filled' if mutation == 'none' else 'missing'}]
 

@@ -8,7 +8,6 @@ from pathlib import Path
 
 from gateway.runtime_ownership import exclusive_maintenance, process_ownership
 from hermes_state import _ensure_test_isolation
-from hermes_state_runtime import begin_runtime_epoch as _begin
 
 
 def __getattr__(name):
@@ -53,7 +52,8 @@ def _begin_epoch(db, instance_id):
     runtime = getattr(db, 'runtime', None) if getattr(db, 'scope', None) is not None else None
     if runtime is not None:
         return runtime.begin_epoch(instance_id=instance_id)
-    return _begin(db, instance_id=instance_id)
+    from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch as begin_holder_epoch
+    return begin_holder_epoch(db, instance_id=instance_id)
 
 
 def begin_runtime_epoch(db, *, instance_id):

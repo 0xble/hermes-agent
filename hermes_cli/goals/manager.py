@@ -14,6 +14,7 @@ from hermes_cli.goals_relay_receipts import (
 
 import asyncio
 import contextlib
+from contextvars import ContextVar
 import json
 import logging
 import math
@@ -779,6 +780,11 @@ def _live_goal(state: Optional[GoalState]) -> GoalState:
     return state
 
 
+# Scope direct judge saves to their caller. Commands on the same manager can run
+# concurrently while the model is deciding.
+_judged_goal: ContextVar[tuple[object, str] | None] = ContextVar("judged_goal", default=None)
+
+
 class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisionsMixin, GoalContractCommandsMixin):
     """Per-session goal state + continuation decisions.
 
@@ -811,9 +817,14 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
 
     @contextlib.contextmanager
     def unless_replaced(self):
-        """Expose replacement to callers of the transactional goal evaluator."""
+        """A direct judge save cannot overwrite a newer round, even for the same goal."""
         self.superseded = False
-        yield
+        binding = (self, self._state.to_json()) if self._state is not None else None
+        token = _judged_goal.set(binding)
+        try:
+            yield
+        finally:
+            _judged_goal.reset(token)
 
     # --- introspection ------------------------------------------------
 
@@ -856,6 +867,21 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
             from hermes_cli.goals_evaluation import assert_goal_snapshot
             db, expected = snapshot
             assert_goal_snapshot(self.session_id, expected, db)
+            return self._state
+        judged = _judged_goal.get()
+        if judged is not None and judged[0] is self and self._state is not None:
+            from hermes_cli.goals_evaluation import GoalEvaluationConflict, commit_goal_snapshot
+            db = _get_session_db()
+            if db is None:
+                self.superseded = True
+                return self._state
+            try:
+                commit_goal_snapshot(self.session_id, judged[1], self._state, db, evaluation=True)
+            except GoalEvaluationConflict:
+                self.superseded = True
+                self.refresh()
+            else:
+                _judged_goal.set((self, self._state.to_json()))
             return self._state
         if self._cursor is None:
             save_goal(self.session_id, self._state)

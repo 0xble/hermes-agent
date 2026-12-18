@@ -18,7 +18,7 @@ this guard merely because test imports or PID-record checks become stricter.
 ## Adoption Rules
 
 Preserve `gateway/runtime_ownership.py::assert_runtime_epoch_owner` around the
-complete `hermes_state_runtime.py::begin_runtime_epoch` write. Authority comes
+complete `persistence/sqlite/authority/_runtime_ends.py::begin_runtime_epoch` write. Authority comes
 from the calling process's exact resolved-home reservation or the current
 thread's active exclusive-maintenance reservation. Reservation release must not
 race the write. A PID record, endpoint ticket, host lock, or another process's

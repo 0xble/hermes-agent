@@ -102,7 +102,7 @@ or how an interrupted child reports why it stopped.
   `tools/process_registry_notifications.py`, `tools/delegation_resume.py`,
   `tools/delegate_tool_registry.py` (`_handle_resume_action`,
   `_owns_durable_delegation`), `tools/delegate_tool.py` (schema + action routing),
-  `agent/tool_guardrails.py` (`_subagent_spawn_count`), `hermes_state_common.py`
+  `agent/tool_guardrails.py` (`_subagent_spawn_count`), `persistence/sqlite/_schema_ddl.py`
   (`async_delegations` resume columns).
 
 ## Verification

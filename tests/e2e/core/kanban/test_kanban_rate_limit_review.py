@@ -36,7 +36,7 @@ from tests.fakes.fake_llm_provider import Error, FakeLLMServer, Text, ToolCall
 
 pytestmark = [
     pytest.mark.skipif(sys.platform != "linux", reason="worker liveness reads /proc"),
-    # Teardown SIGKILLs the dispatcher-spawned workers (our grandchildren, outside the pytest subtree).
+    # Teardown reaps the scratch gateway and workers outside the pytest subtree.
     pytest.mark.live_system_guard_bypass,
 ]
 

@@ -104,8 +104,7 @@ def test_registration_refusal_never_submits_work(tmp_path, monkeypatch, refusal,
 
 
 def test_owner_sqlite_error_keeps_its_traceback(tmp_path, monkeypatch):
-    db, _task = _claim(tmp_path, monkeypatch)
-    from hermes_cli import kanban_worker_client
+    _claim(tmp_path, monkeypatch)
 
     async def owner(*_args, **_kwargs):
         raise sqlite3.OperationalError('owner admission failed')

@@ -2,7 +2,7 @@
 
 Load this unit when gateway async code reads or writes `state.db` or the session store, or when
 changing what a gateway restart starts at once (restart auto-resume, cron catch-up), or changing
-native active-conversation replay access paths in `hermes_state_messages.py`.
+native active-conversation replay access paths in `persistence/sqlite/conversation/_store/messages.py`.
 
 ## Required behavior
 
@@ -198,7 +198,7 @@ native active-conversation replay access paths in `hermes_state_messages.py`.
 
 ## Active replay access path
 
-Source: `hermes_state_messages.py::_fetch_conversation_rows`; proof:
+Source: `persistence/sqlite/conversation/_store/messages.py::_fetch_conversation_rows`; proof:
 `tests/persistence_sqlite/core/test_active_conversation_replay.py`. On fork base
 `54f27baa0695c9b0f8bf57ba0184944130afb8ba`, the exact public replay projection chose
 `idx_messages_session_id`, filtering 332,311 archived rows to restore 173 live rows.
@@ -271,7 +271,7 @@ Concurrency limits of the WAL background scan, accepted rather than bounded:
   scan ends; the next checkpoint after it reclaims as usual.
 - A `wal_checkpoint(TRUNCATE)` in that window waits out its connection's busy
   timeout, then returns `busy=1` without resetting (no exception). The
-  post-VACUUM TRUNCATE in `hermes_state_maintenance.py::vacuum` therefore leaves
+  post-VACUUM TRUNCATE in `persistence/sqlite/admin/_maintenance.py::vacuum` therefore leaves
   the WAL at its high-water mark until a later checkpoint. `VACUUM` itself
   succeeds beside the pinned reader (probed on SQLite 3.53.1: TRUNCATE `(1, 2423,
   213)` after 1.1 s, VACUUM ok, TRUNCATE `(0, 0, 0)` once the reader ended). Requested compaction (`_run_requested_state_db_compaction`)
@@ -322,9 +322,8 @@ disk. Upstream has no matching issue or PR (searched 2026-10-10).
 **Patch identity:** `gateway-loop-statedb-guard`. Source surfaces: `gateway/run_inbound.py`
 (reaped-session probe), `gateway/run_startup.py` (resume admission), `agent/turn_facade_lease.py` (post-expiry lock
 tolerance), `agent/turn_liveness.py`, `hermes_state.py` (checkpoint connection, write marker),
-`hermes_state_gateway.py` (routing diff), `hermes_state_health.py`,
-`hermes_state_messages.py` (off-lock historical display fold),
-`hermes_state_display_fold.py` (reuse identities on rows inserted after the fold snapshot),
+`persistence/sqlite/gateway/routing.py` (routing diff), `persistence/sqlite/_state/health.py`,
+`persistence/sqlite/conversation/_store/display_fold.py` (reuse identities on rows inserted after the fold snapshot),
 `cron/scheduler.py` and `hermes_cli/config_defaults.py` (cron bound), and the 2026-10-25 sweep
 in `gateway/run_turn.py`, `gateway/run_config_loaders.py`, `gateway/slash_commands_status.py`,
 `gateway/delivery.py`, `gateway/telegram_retire*.py`, `gateway/telegram_topic_sessions.py` and

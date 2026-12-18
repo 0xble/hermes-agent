@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import marshal
 import sqlite3
 
 from storage_errors import is_sqlite_lock_error
@@ -900,6 +901,10 @@ class SQLiteSessionMaintenance(SessionPortability):
             if own_snapshot:
                 conn.execute("BEGIN")
             try:
+                # A raw copy over a closed rollback-journal file can preserve both
+                # the schema cookie and the revision. Compare content in that mode.
+                if conn.execute("PRAGMA main.journal_mode").fetchone()[0] != "wal":
+                    return None
                 if conn.execute(
                     "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='state_meta'"
                 ).fetchone() is None:
@@ -930,8 +935,8 @@ class SQLiteSessionMaintenance(SessionPortability):
             rows = conn.execute(f"SELECT {', '.join(fields)} FROM sessions{order}")
             digest = hashlib.blake2b(digest_size=16)
             for row in rows:
-                digest.update(repr(tuple(row)).encode("utf-8", "backslashreplace"))
-                digest.update(b"\0")
+                # Process-local, binary scalar encoding without reference interning.
+                digest.update(marshal.dumps(tuple(row), 2))
             return fields, digest.digest()
 
     def retained_tree_is_live(self, worktree_path: str, *, pending_only: bool = False) -> bool:

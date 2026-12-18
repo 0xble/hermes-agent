@@ -30,8 +30,8 @@ from tests.fakes.fake_llm_provider import FakeLLMServer, Hang, Text, ToolCall
 
 pytestmark = [
     pytest.mark.skipif(not sys.platform.startswith("linux"), reason="SIGKILL + /proc liveness"),
-    # Workers are grandchildren (spawned by the dispatcher child, then reparented); the only
-    # signals sent are SIGKILLs to PIDs this module read from its own scratch board.
+    # Workers are grandchildren. The crash uses the scratch board's PID and
+    # teardown reaps only processes belonging to this board's profile.
     pytest.mark.live_system_guard_bypass,
 ]
 

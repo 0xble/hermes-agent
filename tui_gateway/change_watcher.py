@@ -432,11 +432,10 @@ def _pet_changed_payload() -> dict:
     return {"enabled": False}
 
 
-# path -> ((file identity, database/WAL mtime), session-table digest, incremental projection).
-# Journal-backed stores read only changed session rows after the first scan. The mtime guard keeps the
-# normal 0.5 s watch pass stat-only; SQLite is read only after another process actually commits (and
-# for ``utils.RACY_MTIME_WINDOW_NS`` after it, see _settled_mtime).
-_sessions_db_sig_cache: dict[str, tuple[object, tuple | None, object]] = {}
+# path -> ((file identity, database/WAL mtime), signature, whether that is a fallback). The
+# mtime guard keeps the normal 0.5 s watch pass stat-only; the store is read only after another process
+# actually commits (and for ``utils.RACY_MTIME_WINDOW_NS`` after it, see _settled_mtime).
+_sessions_db_sig_cache: dict[str, tuple[object, tuple | None, bool]] = {}
 
 
 _MTIME_FALLBACK = "mtime-fallback"
@@ -503,46 +502,11 @@ def _session_db_content_sig(db_path: Path):
     database mtime directly therefore emits sessions.changed while no session
     changed (#98005). Cache behind the DB/WAL mtime, then inspect only the
     sessions columns that drive Desktop projections. Legacy stores safely use
-    the subset of columns they have.
+    the subset of columns they have. A failed read after a good digest keeps it:
+    digest -> mtime -> digest would broadcast twice.
     """
-    mtime = _newest_mtime_ns((db_path, db_path.with_name(f"{db_path.name}-wal")))
-    cache_key = str(db_path)
-    cached = _sessions_db_sig_cache.get(cache_key)
-
-    if cached is not None and cached[0] == mtime:
-        return cached[1]
-    if not db_path.exists():
-        _sessions_db_sig_cache[cache_key] = (mtime, None, None)
-
-        return None
-
-    conn = None
-    revision = None
-    try:
-        from hermes_state import _connect_tracked_db
-        from sqlite_support import read_only_db_uri
-        from hermes_state_session_signature import session_content_signature
-
-        conn = _connect_tracked_db(read_only_db_uri(db_path), tracking_path=db_path,
-                                   uri=True, timeout=0.05)
-        # Journal bounds, changed rows and the digest must share one snapshot.
-        conn.execute("BEGIN")
-        signature, revision = session_content_signature(conn, db_path, cached[2] if cached else None)
-        if signature is None:
-            signature = ("mtime-fallback", mtime)
-    except Exception:
-        # A busy/locked read after a good one keeps the last digest and leaves the cached mtime
-        # stale so the next pass re-reads: digest -> mtime -> digest would broadcast twice.
-        if cached is not None and cached[1] is not None and cached[1][0] != "mtime-fallback":
-            return cached[1]
-        signature = ("mtime-fallback", mtime)
-    finally:
-        if conn is not None:
-            conn.close()
-
-    _sessions_db_sig_cache[cache_key] = (_settled_mtime(mtime), signature, revision)
-
-    return signature
+    return _db_content_sig(
+        db_path, _sessions_db_sig_cache, _session_rows_sig, fallback=lambda mtime: (_MTIME_FALLBACK, mtime))
 
 
 # Filesystem timestamps come from a coarse clock (~4 ms ticks; whole seconds on some filesystems) and

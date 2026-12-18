@@ -31,7 +31,10 @@ metadata-recomputation test asserted an incorrect premise and is replaced with
 these semantic and resource assertions. `test_compaction_write_metrics.py`
 checks existing amplification counters and bounded display subphase timings.
 
-Reproduce the real SQLite comparison with the repository's test Python:
+The 3 display-fold comparisons below measure the earlier mixin implementation.
+Run their commands from [the complete historical checkout](https://github.com/0xble/hermes-agent/tree/7f72c289f09790920610b600bf82c706bd47af72) with its test Python.
+They load both the benchmark code and the old database API from that revision.
+The current store's tests and insert benchmark are described under [Compaction Insert Boundaries](#compaction-insert-boundaries).
 
 ```sh
 python scripts/bench_display_fold.py --baseline c972a26e2057aa1cb082c1b2213b83c4529b6f06 --output "$TMPDIR/display-fold.json"
@@ -50,7 +53,7 @@ this workload. Clone elimination is not implemented.
 
 ## Incremental Display-Fold Contract
 
-Both watermark and named-coverage compaction preserve the existing canonical identity and smallest surviving row-id order. The fold population remains `active = 1 OR compacted = 1`, including model-only rows and excluding removed rewind rows. The newest active representative and paged display projections are unchanged. `hermes_state_display_fold.py` owns affected-group enumeration and the existing planned/full fold.
+Both watermark and named-coverage compaction preserve the existing canonical identity and smallest surviving row-id order. The fold population remains `active = 1 OR compacted = 1`, including model-only rows and excluding removed rewind rows. The newest active representative and paged display projections are unchanged. `persistence/sqlite/conversation/_store/display_fold.py` owns affected-group enumeration and the existing planned/full fold.
 
 The off-lock snapshot records each visible row's stored identity, canonical identity and order, canonical-to-stored aliases, and every group needing identity or order repair. Unrelated legacy drift is not skipped.
 
@@ -74,7 +77,7 @@ Existing attempt-local metrics emit `display_incremental=1` or `display_fallback
 
 The 3 invariant tests in `test_display_fold_incremental.py` compare randomized archives with the full-fold oracle, exercise real snapshot/writer interleavings, and bound indexed work as unrelated history grows. Coverage includes both archive paths, split generations, colliding aliases across groups and sessions, order-only drift, NULLs, oldest-member removal, gap clones, handoff normalization, stable tool identities, paging, unavailable guards, missing indexes, connection replacement and a real writer retry after the first fold rolls back. The full-index diagnostic test explicitly selects fallback so both diagnostic paths retain coverage.
 
-Reproduce measurements through the repository test environment and `semaphore`:
+Run this measurement from the same historical checkout with its test environment and `semaphore`.
 
 ```sh
 python scripts/bench_display_fold_incremental.py --base 9cc95ec4b933e877c58e15357b194e7b016b1506 --output "$TMPDIR/display-fold-incremental.json"

@@ -1804,7 +1804,9 @@ class LocalEnvironment(BaseEnvironment):
             self._kill_process(proc)
             return None
         try:
-            pending = _start_posix_group_term(proc)
+            # Only the process-wide foreground cleanup uses this batched path.
+            # A host-wide child scan per tool can exhaust the shutdown deadline.
+            pending = _start_posix_group_term(proc, snapshot_descendants=False)
         except Exception as exc:
             with contextlib.suppress(Exception):
                 proc.kill()

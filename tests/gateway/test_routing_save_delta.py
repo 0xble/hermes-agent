@@ -12,7 +12,7 @@ import json
 
 from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionSource, SessionStore
-from hermes_state_mutation_retirement import RETIRED_PREFIX
+from tests.fixtures.storage_holder import retired_session_key
 
 FULL_REPLACE_SQL = "NOT IN (SELECT key FROM json_each"
 FULL_READ_SQL = "SELECT session_key, entry_json FROM gateway_routing WHERE scope"
@@ -103,7 +103,7 @@ def test_delta_save_skips_and_reports_a_retired_route(tmp_path, monkeypatch):
         ghost = copy.copy(entries[0])
         ghost.session_id = "retired-session"
         _sqlite_holder(store)._write_sql("INSERT INTO state_meta (key, value) VALUES (?, ?)",
-                             (RETIRED_PREFIX + "retired-session", "{}"))
+                             (retired_session_key("retired-session"), "{}"))
         with store._lock:
             store._entries[ghost_key] = ghost
         statements, _ = _traced_save(store)
@@ -225,7 +225,7 @@ def test_retired_replacement_is_reported_even_if_key_exists(tmp_path, monkeypatc
         key = entries[0].session_key
         before = _rows(store)[key]
         _sqlite_holder(store)._write_sql("INSERT INTO state_meta (key, value) VALUES (?, ?)",
-                                         (RETIRED_PREFIX + "retired-session", "{}"))
+                                         (retired_session_key("retired-session"), "{}"))
         proposed = json.dumps({**json.loads(before), "session_id": "retired-session"})
         rejected = _routing(store).apply_routing_delta({key: proposed}, [], routing_scope=store._routing_scope())
         assert rejected == {key}

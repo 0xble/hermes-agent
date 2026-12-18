@@ -221,7 +221,7 @@ def test_bound_interpreter_notices_already_cleared_submitter(conn):
             'from gateway.session_kanban import _watch_submitter; '
             '_watch_submitter(Path(sys.argv[1]), int(sys.argv[2])); '
             'print("watching", flush=True); time.sleep(3)'
-        ), db, str(run)], capture_output=True, text=True, timeout=20)
+        ), db, str(run)], capture_output=True, text=True, timeout=20, check=False)
         assert 'watching' in result.stdout, result.stderr
         assert result.returncode == 1, result.stderr
     finally:

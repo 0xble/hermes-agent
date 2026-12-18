@@ -56,7 +56,7 @@ def _surface(surface, mgr, monkeypatch, prompts=None):
     return execute
 
 
-@pytest.mark.parametrize("configured,expected", [(0, 0), (7, 7), (-1, 20), ("invalid", 20), (None, 20)])
+@pytest.mark.parametrize("configured,expected", [(0, 0), (7, 7), (-1, 250), ("invalid", 250), (None, 250)])
 def test_cli_goal_manager_uses_profile_budget(tmp_path, monkeypatch, configured, expected):
     import hermes_yaml as yaml
     from hermes_cli.cli_loops_mixin import CLILoopsMixin

@@ -39,7 +39,7 @@ class _Profile:
 
     def _sig(self) -> ProfileSessionSig:
         return ProfileSessionSig(
-            db_path=self.db, db_identity=server._db_identity(self.db), sig=server._session_rows_sig(self.db, None)[0],
+            db_path=self.db, db_identity=server._db_identity(self.db), sig=server._session_db_content_sig(self.db),
         )
 
     def write(self, *statements: str) -> None:
@@ -50,6 +50,8 @@ class _Profile:
 
     def notice(self) -> dict | None:
         after = self._sig()
+        if after == self.state:
+            return None
         payload = diff_profile_sessions("default", self.state, after, self.log)
         self.state = after
         return payload
@@ -62,6 +64,17 @@ def large(tmp_path):
 
 def _hot(profile: _Profile, n: int) -> str:
     return f"UPDATE sessions SET message_count = message_count + 1, last_activity_at = 1e9 + {n} WHERE id = 's{MAX_TRACKED_ROWS + 499}'"
+
+
+def test_old_project_move_and_rename_are_separate_targeted_changes(large):
+    large.write("UPDATE sessions SET project_id = 'p1' WHERE id = 's1'")
+    assert large.notice() == {
+        "profile": "default", "seq": 1, "full_refresh": False, "tree_changed": True, "session_ids": ["s1"],
+    }
+    large.write("UPDATE sessions SET title = 'Renamed' WHERE id = 's2'")
+    assert large.notice() == {
+        "profile": "default", "seq": 2, "full_refresh": False, "tree_changed": True, "session_ids": ["s2"],
+    }
 
 
 def test_old_edits_coalesced_with_a_recent_update_are_named(large):

@@ -456,11 +456,7 @@ class GatewayTurnPersistenceMixin:
     async def _hmwa_compression_exhaustion_reset(
         self, agent_result, response, session_entry, session_key, source, event=None,
     ):
-        """Pause compression failures on their original session, never implicitly start /new.
-
-        Retain the failure response and append the existing recovery notice for messaging callers.
-        Deferred compression and API callers keep their existing response contract.
-        """
+        """Use native one-shot recovery for direct Telegram input. Keep other bindings intact."""
         if agent_result.get("compression_deferred"):
             logger.info(
                 "Compression deferred for session %s — the compression "
@@ -488,10 +484,10 @@ class GatewayTurnPersistenceMixin:
                     and getattr(source, "platform", None) == Platform.TELEGRAM):
                 if not self._hmwa_defer_exhaustion_reset(session_entry, session_key, source):
                     session_entry = await self._hmwa_rotate_exhausted_session(session_entry, session_key, source, event)
+                    self._hmwa_replay_exhausted_request(event, agent_result, session_entry, session_key, source)
                 else:  # the deferred reset evicts after settlement: return a buffered steer with this result
                     self._queue_steer_after_eviction(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                         session_key, source, self._take_steer_before_eviction(session_key, source, event))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-                self._hmwa_replay_exhausted_request(event, agent_result, session_entry, session_key, source)
                 response = (response or "") + t("gateway.session.auto_reset_context_exhausted")
             else:
                 logger.warning("Keeping session %s after compression exhaustion.", session_entry.session_id)
@@ -514,7 +510,15 @@ class GatewayTurnPersistenceMixin:
                 or agent_result.get("already_sent") or agent_result.get("response_previewed")
                 or runner._pending_event_audio_paths(event)):
             return
-        new_messages = (agent_result.get("messages") or [])[agent_result.get("history_offset", 0) or 0:]
+        from gateway.session_ingress import executing_admission
+        if executing_admission.get() and not getattr(event, "_adapter_drains_after", False):
+            return  # an authority-run row no adapter task awaits: a parked retry would never run
+        from gateway.media_repair import _current_turn_messages
+        messages = agent_result.get("messages") or []
+        offset = agent_result.get("history_offset", 0) or 0
+        new_messages = _current_turn_messages(messages, offset)
+        if offset > len(messages) and not new_messages:
+            return  # compaction kept no user message to bound the turn: what ran is unknown, resend
         if (any(m.get("role") in ("tool", "function") or m.get("tool_calls") for m in new_messages)
                 or self._hmwa_fresh_session_has_pending_input(session_entry)):
             return

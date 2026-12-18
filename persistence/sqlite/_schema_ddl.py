@@ -11,7 +11,6 @@ from persistence.housekeeping.maintenance import (
 )
 from persistence.sqlite._state.keys import CRON_PRINCIPAL_ID, POLICY_PREFIX
 from persistence.sqlite._state.common import HELD_MEDIA_WHERE
-from hermes_state_session_signature import SESSION_SIGNATURE_TABLE_SQL, SESSION_SIGNATURE_TRIGGER_SQL
 
 # Pre-split logger identity so log filtering/capture is unchanged.
 logger = logging.getLogger("hermes_state")
@@ -625,7 +624,7 @@ CREATE INDEX IF NOT EXISTS idx_session_model_usage_session ON session_model_usag
 CREATE INDEX IF NOT EXISTS idx_session_model_usage_model ON session_model_usage(model);
 CREATE INDEX IF NOT EXISTS idx_async_delegations_delivery
     ON async_delegations(delivery_state, completed_at);
-""" + SESSION_SIGNATURE_TABLE_SQL
+"""
 
 # These state_meta indexes read ``value``; create_state_meta_value_indexes builds them after _reconcile_columns.
 # Local-lineage lookup (persistence.sqlite.conversation._store.local.local_lineage_index)
@@ -686,7 +685,12 @@ def _list_revision_bump(row: str) -> str:
 
 
 _LIST_REVISION_FIELDS = ", ".join(SESSION_PROJECTION_FIELDS)
-_LIST_REVISION_CHANGES = "\n  OR ".join(f"old.{field} IS NOT new.{field}" for field in SESSION_PROJECTION_FIELDS)
+# A legacy NOCASE column can hide a rename. SQLite also compares INTEGER and
+# REAL values as equal even though the client fingerprints distinguish them.
+_LIST_REVISION_CHANGES = "\n  OR ".join(
+    f"old.{field} IS NOT new.{field} COLLATE BINARY OR typeof(old.{field}) IS NOT typeof(new.{field})"
+    for field in SESSION_PROJECTION_FIELDS
+)
 SESSIONS_LIST_REVISION_SQL = f"""
 DROP TRIGGER IF EXISTS {SESSIONS_LIST_REVISION_TRIGGERS[0]};
 CREATE TRIGGER IF NOT EXISTS {SESSIONS_LIST_REVISION_TRIGGERS[0]}
@@ -869,7 +873,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_model_config_key_live
     ON sessions(started_at DESC)
     WHERE json_extract((CASE WHEN json_valid(model_config) THEN model_config ELSE json_object() END), '$.cron_inbox') IS NOT NULL
       AND COALESCE(end_reason, '') != 'compression';
-""" + SESSION_SIGNATURE_TRIGGER_SQL
+"""
 
 
 # ── Deferred FTS rebuild bookkeeping (schema v23) ──

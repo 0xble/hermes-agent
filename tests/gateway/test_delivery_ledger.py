@@ -1291,6 +1291,13 @@ class TestFloodDeadlineExactness:
         assert [r["obligation_id"] for r in dl.sweep_failed_for_runtime("telegram", now=1000.0 + 901)] == ["ob-1"]
 
 
+@pytest.fixture
+def open_gateway_ledger(_fresh_db):
+    # GatewayRunner keeps one profile handle open. Time ledger writes and
+    # cancellation against that store without timing the initial schema build.
+    storage_handle(dl._scope().profile_dir).ready()
+
+
 class _LedgerAdapter:
     """Minimal adapter for the ledger bracket. Transport is injected per test."""
 
@@ -1435,7 +1442,7 @@ async def test_concurrent_final_sends_settle_only_their_own_obligation():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("success", [False, True])
-async def test_cancel_after_captured_send_preserves_accounting_and_settlement(success):
+async def test_cancel_after_captured_send_preserves_accounting_and_settlement(success, open_gateway_ledger):
     """Captured results are counted before cancellation, without caller failure handling."""
     import asyncio
     from concurrent.futures import ThreadPoolExecutor
@@ -1491,7 +1498,7 @@ async def test_cancel_after_captured_send_preserves_accounting_and_settlement(su
 
 
 @pytest.mark.asyncio
-async def test_blocking_outbound_stamp_cannot_strand_a_delivered_ledger():
+async def test_blocking_outbound_stamp_cannot_strand_a_delivered_ledger(open_gateway_ledger):
     """A slow transcript stamp must not sit between send success and ledger finalization."""
     import asyncio
     import threading

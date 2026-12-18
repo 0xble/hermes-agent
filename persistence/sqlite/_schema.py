@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 from hermes_startup_watchdog import report_startup_progress
 from utils import safe_json_loads
+from persistence.housekeeping.maintenance import SESSION_PROJECTION_FIELDS, SESSIONS_LIST_REVISION_TRIGGERS
 from persistence.sqlite._state.common import (
     TITLE_SOURCE_DERIVED as _TITLE_SOURCE_DERIVED, TITLE_SOURCE_LLM as _TITLE_SOURCE_LLM,
     TITLE_SOURCE_USER as _TITLE_SOURCE_USER,
@@ -910,11 +911,18 @@ def _reconcile_columns(cursor: sqlite3.Cursor, home: Path) -> None:
         # PRAGMA table_info rows: (cid, name, type, notnull, dflt_value, pk)
         live_cols = {row[1] for row in rows}
         if table_name == "sessions":
-            from hermes_state_session_signature import SESSION_SIGNATURE_FIELDS
-            if set(SESSION_SIGNATURE_FIELDS) - live_cols:
-                # SQLite reparses triggers during ALTER TABLE. A narrowed trigger naming
-                # missing columns blocks catch-up itself; schema setup restores it after ADDs.
-                cursor.execute("DROP TRIGGER IF EXISTS sessions_projection_update")
+            # Retire the fork's second journal before ALTER reparses its triggers.
+            # Leave existing rows untouched so a rollback can rebuild its projection.
+            old_triggers = cursor.execute(
+                "SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name='sessions' "
+                "AND name IN ('sessions_projection_insert', 'sessions_projection_delete', "
+                "'sessions_projection_update', 'sessions_projection_rowid_update')"
+            ).fetchall()
+            for (trigger,) in old_triggers:
+                cursor.execute(f"DROP TRIGGER IF EXISTS {_q(trigger)}")
+            if set(SESSION_PROJECTION_FIELDS) - live_cols:
+                # A trigger installed before all its columns existed can block the repair.
+                cursor.execute(f"DROP TRIGGER IF EXISTS {_q(SESSIONS_LIST_REVISION_TRIGGERS[2])}")
         for col_name, col_type in declared_cols.items():
             if col_name in live_cols:
                 continue
@@ -2100,10 +2108,7 @@ def apply_declared_schema(cursor: sqlite3.Cursor, home: Path) -> None:
     _execute_ddl_script_transactional(cursor, SCHEMA_SQL)
     _reconcile_columns(cursor, home)
     create_state_meta_value_indexes(cursor)
-    # The session projection triggers name signature columns the reconciler may just have added; a
-    # settled definition is skipped without taking the write lock.
-    from hermes_state_session_signature import SESSION_SIGNATURE_TRIGGER_SQL
-    _execute_ddl_skipping_settled_triggers(cursor, SESSION_SIGNATURE_TRIGGER_SQL)
+    _execute_ddl_skipping_settled_triggers(cursor, SESSIONS_LIST_REVISION_SQL)
 
 
 def reconcile_state_schema(conn: sqlite3.Connection, home: Path) -> None:
