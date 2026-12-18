@@ -4,6 +4,7 @@ A leaf module: adapters, helpers and the runner import it, so it must not import
 gateway.platforms.*.
 """
 
+import asyncio
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -263,6 +264,15 @@ class MessageEvent:
     _notification_reply_muted: Optional[bool] = field(default=None, init=False, repr=False, compare=False)
     # Run-owned identity of a queued chain's terminal turn, for the chain's single post-turn judge.
     _post_turn_goal_identity: Optional[dict] = field(default=None, init=False, repr=False, compare=False)
+
+    # Set once the adapter's message handler has returned for this event (or raised), before its reply
+    # is delivered: an idle /stop has then fenced its route, on every runner path.
+    _handled: Optional[asyncio.Event] = field(default=None, init=False, repr=False, compare=False)
+
+    def handled_signal(self) -> asyncio.Event:
+        if self._handled is None:
+            self._handled = asyncio.Event()
+        return self._handled
 
     def accept_interrupt(self) -> None:
         """The runner's stop/reset handler ran (past admission and slash access): the receiving adapter

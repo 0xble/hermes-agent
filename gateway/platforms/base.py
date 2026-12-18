@@ -4473,11 +4473,29 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         guard = interrupt_event or asyncio.Event()
         self._active_sessions[session_key] = guard
         task = asyncio.create_task(self._process_message_background(event, session_key))
+        with contextlib.suppress(AttributeError):
+            task._hermes_event = event  # known before the task first runs, for its starter
         if not self._track_session_task(session_key, task):
             self._session_tasks.pop(session_key, None)
             self._release_session_guard(session_key, guard=guard)
             return False
         return True
+
+    def _idle_stop_task(self, event: MessageEvent) -> Optional["asyncio.Task"]:
+        """The still-running session task that ``event`` started when it is an accepted idle /stop
+        typed as the built-in command (built-ins take precedence over quick-command aliases, so the
+        runner runs it as /stop), else None. A /stop that found the session busy already ran inline."""
+        from hermes_cli.commands import resolve_command
+        if event._gateway_accepted is not True:
+            return None
+        cmd = event.get_command()
+        cmd_def = resolve_command(cmd) if cmd else None
+        if cmd_def is None or cmd_def.name != "stop":
+            return None
+        task = self._session_tasks.get(self._event_session_key(event))
+        if task is not None and getattr(task, "_hermes_event", None) is event and not task.done():
+            return task
+        return None
 
     def _track_session_task(self, session_key: str, task: Any) -> bool:
         """Record ``task`` as the session owner and track it for shutdown; False when
@@ -5446,7 +5464,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         try:
             await self._run_processing_hook("on_processing_start", event)
             event._turn_marker_handoff = self.gateway_runner is not None  # it can release the marker
-            response = await self._handle_compression_retries(event, session_key, interrupt_event)
+            try:
+                response = await self._handle_compression_retries(event, session_key, interrupt_event)
+            finally:
+                event.handled_signal().set()  # the handler's routing work is over; delivery is not
             # The handler can recover source routing (for example, a missing thread id);
             # build final transport metadata from that resolved event.
             _thread_metadata = _thread_metadata_for_event(event)
