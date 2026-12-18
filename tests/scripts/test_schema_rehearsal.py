@@ -46,6 +46,27 @@ def v2_copy(tmp_path):
     return path
 
 
+def test_large_metadata_is_compared_in_full_without_retaining_private_payloads(rehearsal, v2_copy):
+    payload = "private content \U0001F680" * 65000
+    with sqlite3.connect(v2_copy) as conn:
+        conn.executemany("INSERT INTO state_meta(key, value) VALUES (?, ?)", [
+            ("large", payload + "a"), ("missing", None), ("binary", b"text"),
+        ])
+
+    before = rehearsal.snapshot(v2_copy)
+    assert len(json.dumps(before["meta"]["large"])) < 256
+    assert before["meta"] == rehearsal.snapshot(v2_copy)["meta"]
+    with sqlite3.connect(v2_copy) as conn:
+        conn.executemany("UPDATE state_meta SET value = ? WHERE key = ?", [
+            (payload + "b", "large"), ("", "missing"), ("text", "binary"),
+        ])
+    result = rehearsal.assess(v2_copy, before, rehearsal.snapshot(v2_copy), {}, {},
+                              {"opened": True, "exit": 0})
+    assert not result["ok"]
+    assert set(result["diff"]["metadata_changed"]) == {"large", "missing", "binary"}
+    assert "private content" not in json.dumps(result)
+
+
 @pytest.mark.parametrize('case', ['valid', 'corrupt_index', 'wrong_projection', 'lost_message',
                                   'lost_legacy_row', 'lost_metadata', 'probe_error', 'open_exit', 'integrity_error'])
 def test_rehearsal_real_transition_is_narrow(rehearsal, v2_copy, case):
