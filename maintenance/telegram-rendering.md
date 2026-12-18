@@ -113,24 +113,15 @@ ambiguous. Thread-not-found retries rich once without `message_thread_id`; any
 subsequent legacy fallback also keeps that stale routing removed. The sender
 preserves the existing success/error receipt shape and chat-id spelling.
 
-`MeteredBot` unwraps the raw endpoint and `api_kwargs` before passing a
-`do_api_request` through the existing chat budget. Rich attempts, stale-thread
-retries, and MarkdownV2 fallback all spend the same slots (45/min private,
-15/min group per process, including other metered traffic). There is no new
-limiter or producer cadence; the only retry addition is a single bounded inline
-retry after a short `RetryAfter`. Durable penalty deadlines remain shared across
-processes; the slot clock itself remains process-local, an existing limitation.
-A usual brief now spends one rich request instead of multiple chunk requests.
-Flood refusals spend no fallback request.
+Standalone sends use the native Bot API client. They have no shared
+gateway slot or daily call counter. Avoid a formatting fallback after
+a flood refusal. Gateway and standalone calls can have different pacing.
 
 **Verification:** `tests/gateway/outbound/test_send_message_tool.py::TestStandaloneTelegramRichMessages`
 drives the resolved-config dispatcher and standalone Bot API boundary with
 mocked bots only. It covers all three modes, permanent versus ambiguous errors,
 length and Desktop guards, topic routing, preview policy, media and copy blocks.
-`test_standalone_rich_send_spends_chat_budget_and_honors_flood_penalty` in
-`tests/gateway/test_telegram_chat_outbound_budget.py` drives a real `MeteredBot`
-with mocked Telegram I/O for both private and group IDs. The dispatcher rich
-regression fails on the base (a legacy receipt instead of a rich receipt).
+The dispatcher test distinguishes a rich receipt from a legacy receipt.
 
 **Upstream design preflight:** inspected upstream `main`
 `4e745c539893422cc5509b167350049702e948ee`, its guidance, sender, and rich

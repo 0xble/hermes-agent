@@ -422,19 +422,8 @@ class GatewayTurnProgressMixin:
 
     # ── editable progress bubbles (progress-queue drain) ────────────────────────────────────
 
-    # Default minimum seconds between progress edits. An adapter may raise it with
-    # ``PROGRESS_EDIT_INTERVAL`` (Telegram matches its per-chat interim-edit floor,
-    # plugins/platforms/telegram/chat_budget.EDIT_FLOOR_SECS): a producer faster than the
-    # transport delivers no extra updates, it only parks edits inside the chat's send lock.
-    _PROGRESS_EDIT_INTERVAL = 3.0
-
-    @classmethod
-    def _progress_edit_interval(cls, adapter) -> float:
-        try:
-            value = float(getattr(adapter, "PROGRESS_EDIT_INTERVAL", None) or 0.0)
-        except (TypeError, ValueError):
-            value = 0.0
-        return max(cls._PROGRESS_EDIT_INTERVAL, value)
+    # Match the native throttle for editable progress bubbles.
+    _PROGRESS_EDIT_INTERVAL = 1.5
 
     @staticmethod
     def _is_flood_refusal(result) -> bool:
@@ -476,7 +465,6 @@ class GatewayTurnProgressMixin:
         # Accepted includes durable outbox deferral without a message id. Bubble resets keep this.
         tool_progress_sent: bool = False
         skipped_edits: int = 0
-        progress_pause_logged: bool = False
         dirty: bool = False
         # (message_id, text) of bubbles a content reset closed while their update was flood-held.
         owed_bubbles: list[tuple[Any, str]] = dataclasses.field(default_factory=list)
@@ -785,16 +773,10 @@ class GatewayTurnProgressMixin:
             st.dirty = False
         return True
 
-    def _progress_interval_for_chat(self, adapter) -> float:
-        """An adapter may tighten its normal progress floor for a particular chat."""
-        floor = self._progress_edit_interval(adapter)
-        hook = getattr(type(adapter), "progress_edit_interval_for_chat", None)
-        return max(floor, hook(adapter, self._ctx.source.chat_id)) if hook is not None else floor
-
     @classmethod
     def _edit_failure_is_deferrable(cls, st, result) -> bool:
         """Keep refused edits buffered without spending calls on every consumer tick."""
-        floor = cls._progress_edit_interval(st.adapter)
+        floor = cls._PROGRESS_EDIT_INTERVAL
         if cls._is_flood_refusal(result):
             from gateway.delivery_ledger import flood_wait_seconds
             st.retry_wait = 0.0
@@ -826,12 +808,8 @@ class GatewayTurnProgressMixin:
     async def _wait_for_progress_batch(self, st, last_edit_ts: float) -> None:
         while last_edit_ts or st.defer_until or st.flood_until:
             now = time.monotonic()
-            # Initial sends retain the adapter's normal floor even without an anchor
-            # (failed or outbox-deferred sends). Pressure only widens existing-card edits.
-            interval = (self._progress_interval_for_chat(st.adapter) if st.can_edit and st.progress_msg_id is not None
-                        else self._progress_edit_interval(st.adapter))
             remaining = max(max(st.defer_until, st.flood_until) - now,
-                            interval - (now - last_edit_ts))
+                            self._PROGRESS_EDIT_INTERVAL - (now - last_edit_ts))
             if remaining <= 0:
                 st.defer_until = st.flood_until = 0.0
                 break

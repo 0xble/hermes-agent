@@ -6,18 +6,15 @@ are owned by [Telegram rendering](telegram-rendering.md).
 
 ## Required behavior
 
-- One known flood window per chat is shared across text, edits, typing, uploads,
-  rich/plain drafts, control prompts and deletions. Draft/control/delete calls recheck
-  the window under the existing per-chat send lock. A new RetryAfter from those paths
-  arms the same window, including timedelta values. Rich drafts do not fall back to a
-  plain draft after a flood refusal. Draft/control results retain `flood_control` and
-  `retry_after`; deletion returns false and retains cached status ownership for retry.
-  These are reactive guards, not a durable deletion queue. Media rate limits are
-  classified, but attachments are not durable redelivery obligations.
-- The full server `retry_after` is enforced for rich sends and edits, typing, and
-  the other guarded routes across adapter replacement and gateway restart.
-- Split sends resume after flood refusals; rejected deliveries back off and preserve
-  recovery; a partial delivery does not trigger a duplicate fallback.
+- Telegram shares a flood window per chat for text, edits, typing, uploads,
+  drafts, controls and deletion. A refused draft skips the frame. The next
+  frame or final can replace it. A rich 429 must never cause a plain retry.
+- Single deletes wait or defer. A caller that requires confirmed deletion
+  keeps ownership until success. Controls and batch deletes check the window
+  under the send lock. A failed batch keeps its IDs for cleanup.
+- Keep the server deadline across adapter replacement and gateway restart.
+  Split sends resume after a refusal. A partially delivered answer must not
+  trigger another copy. Media attachments have no durable redelivery queue.
 - Nested and multiline legacy emphasis is preserved.
 - Synthetic gateway event IDs may identify notifications but never become Telegram reply
   anchors. Numeric Telegram message IDs still anchor ordinary DM-topic replies.
@@ -209,22 +206,21 @@ restart-surviving guard was found in the inspected current fork/upstream paths.
 **Regression:** A rich 429 with a long wait must prevent another rich or plain send,
 including from a newly constructed adapter using the same profile; an unrelated chat
 must remain usable, and a completed deadline must expire. Failed rich edits must
-enforce the same window. No new Bot API calls are part of the correction. A small
-profile-local deadline record is additive; rollback can ignore it. Platform scope is
-Telegram on every Hermes host. Whether Telegram applies a given penalty to one chat or
-the whole bot remains uncertain, so this patch follows the existing per-chat contract.
+enforce the same window. No extra Bot API call is necessary. Telegram may
+also limit a whole bot. The observed evidence supports a per-chat guard.
 
-**Patch identity:** `telegram-retry-after-egress`. Source surfaces:
-`plugins/platforms/telegram/adapter.py` and `flood_state.py`; proof surface:
-`tests/gateway/test_telegram_flood_coherence.py` and the adjacent split-send/rich
-tests. SQLite stores the deadline in the profile; an atomic per-chat file preserves
-it if a SQLite write fails. A storage read error refuses requests in 60-second
-increments until the store can be read. If all profile writes fail, only the
-current process retains the deadline and durability is degraded. Retire when an
-upstream release enforces full rich and typing RetryAfter
-deadlines across restart without duplicate sends. Roll back this patch's adapter
-classification, persistence calls and `flood_state.py` together, leaving the
-earlier flood-coherence routes intact; the additive deadline DB can remain unused.
+**Patch identity:** `telegram-retry-after-egress`. The native
+`plugins/platforms/telegram/telegram_flood_cooldown.py` saves per-chat
+deadlines in the profile's `telegram_flood_cooldown_<bot-id>.json` and drains
+pending writes on disconnect. A failed write leaves only the in-process wait.
+The released 300-second clamp undercuts measured multi-hour refusals. Respect
+waits up to 24 hours, keep the later deadline for overlapping refusals and
+use the native short clamp for implausible dates restored from disk.
+Compare [upstream PR 125839](https://github.com/NousResearch/hermes-agent/pull/125839).
+Retire this change when a release passes `test_telegram_flood_coherence.py`,
+`test_telegram_flood_cooldown_restart.py` and the split-send and media cases.
+Check for outstanding waits before switching between releases that read
+different stores. Preserve the older profile database for rollback.
 
 ## Rate Boundary
 
@@ -251,170 +247,28 @@ Weaker alternatives: per-path throttles (the sum stays unbounded, the original d
 superseded previews or the durable deadline); config changes such as disabling typing or
 progress (degrade the product without bounding the sum).
 
-**Upstream (2026-10-04).** #107612 (open) tracks the missing shared budget. #99643 (open) and
-its unreviewed PR #99676 cover only typing and keep a `min()` floor that collapses to 1s.
-#107133 (open) is same-chat session fan-out, mitigated here but not fixed: N concurrent finals
-still share one chat's budget. All-state PR searches for `rate limiter telegram` and
-`per-chat budget telegram` found no implementation. Fork PR #304 (open) adds goal-notice
-retries after short flood windows. Those retries now spend the same slot, so it cannot exceed
-the budget. Checked and already native, so not ported: HERMES-085 (`delivery_ledger.py`
-and `outbox.py` treat `flood_control:<s>` as a timed deferral) and HERMES-109 (merged as #152,
-see `telegram-internal-delivery-recovery.md`).
+**Current behavior.** Use the native shared chat slot for sends and edits,
+the native draft allowance and the native flood window for drafts and deletes.
+The personal profile disables typing while leaving visible tool progress and
+cleanup enabled. No daily counter, volume-based shedding, delayed typing re-arm
+or extra Bot API rate limiter runs in the adapter. Standalone senders do not
+share the in-process slot. Keep the gateway's delivery ledger for final replies
+and the bounded retry for short refusals.
 
-**Contract.** `plugins/platforms/telegram/chat_budget.py` owns one clock per chat.
-`ChatBudgetRateLimiter` is installed on the gateway Application, and `MeteredBot` wraps the
-standalone sender's bot. Each metered request (any non-`get*` endpoint carrying `chat_id`) takes
-the chat's next slot. Deliveries (sends, final and over-cap edits, overflow continuations,
-media, controls, deletions, topic edits, reactions) wait FIFO and are never dropped. Typing and
-drafts are shed when no slot is free. Interim edits are skipped by the adapter inside the
-10.0s edit floor. The adapter pre-waits sends and final edits under the chat lock so pacing
-never eats a transport deadline. A request inside a durably recorded server penalty is refused
-locally with `RetryAfter` for every path. The durable penalty is checked again after
-`budget.take()` returns: a flood recorded while a delivery waits for its slot must
-refuse it before the callback. Regression:
-`test_penalty_recorded_while_queued_is_rechecked_before_egress`.
-Profile-scoped replacement resolution and its bounded reconnect wait live in
-`telegram_reconnect.py`, inherited by `TelegramAdapter`; reconnect-only cron
-ledger admission lives in `cron/scheduler_delivery_reconnect.py`. Moving these
-existing owners keeps the oversized adapter, startup and cron files below their
-main-branch line-count caps without duplicate implementations or re-export shims.
-A post-slot penalty refusal conservatively retains its pacing reservation:
-`take()` has no reservation token/refund API, and rolling back shared `next_at`
-can erase later concurrent reservations. This may waste one slot, not a Bot API
-request; cancellation-safe slot refunds are outside this delivery-safety patch.
-Any published `retry_after` widens that chat's gap
-2x for 10 minutes from the next call, and is persisted and logged. The inline-wait cap is
-floored at the chat's gap. Bubble cleanup uses `deleteMessages` (100 ids per request).
-`TelegramAdapter.PROGRESS_EDIT_INTERVAL` is 10.0s, the transport edit floor, and
-`TurnRunner._progress_edit_interval` uses it for Telegram progress bubbles. Other platforms keep
-the runner default (`TurnRunner._PROGRESS_EDIT_INTERVAL`, 3.0s). Telegram used 3.0s until
-2026-10-06, when the daily call counter showed progress-bubble edits were the largest share of
-typed-turn calls on a chat that hit a daily volume ban; Brian approved slower bubble updates.
-
-Progress cards widen that floor against `DailyQuota.call_pressure`: 10s below 50% of the
-effective daily call ceiling, 30s from 50% to 80%, and 60s from 80% onward. The fractions and
-multipliers live once in `daily_quota.PROGRESS_EDIT_BANDS`; a disabled call budget keeps 10s,
-and the existing recent-penalty scaling still applies. The progress consumer rechecks pressure
-between batches, sends the full accumulated text after each wait, and drains immediately at
-turn end. Overflow, reset markers and flood-refused batches retain their buffered text.
-Initial tool bubbles, cleanup, daily shedding and final-reply delivery retain their existing rules.
-Initial sends keep the normal adapter floor even after a failed or outbox-deferred send returns
-no message ID. The first event sends immediately, without absorbing pre-queued later events.
-Pressure only widens existing-card edits, so separate grouping keeps the normal adapter floor.
-Retryable edits retain their batch and back off from at least that floor, doubling to a 60s
-cap (or the floor if larger). A successful edit resets the backoff. Flood deadlines still apply.
-A transient overflow refusal first encountered during cancellation gets 1 paced retry;
-cleanup does not wait out a card that was already deferred or flooded.
-Interrupted batches discard queued events, including resets, without rendering or cancellation flushes.
-If the quota read fails, progress cadence falls back to the adapter floor.
-
-The hourly daily-volume INFO line also includes `edit classes`, counted at the existing request
-metering point. `progress` includes tool-card edits, while `unclassified` has no outbound label.
-These counters are process-local, with persisted edits from before process startup and edits from
-other writers reported as `unobserved`. They do not change the persistent ledger or its totals.
-They distinguish outbound classes, not every producer within a class. The 2026-11-06 retained
-logs had no class attribution: the call ledger could split 6,457 edits into 4,707 untagged,
-1,498 goal-triggered and 252 typed-triggered edits, but could not identify a dominant producer.
-Regression: `tests/gateway/test_telegram_progress_batch.py`, plus the existing daily-quota suite.
-
-| Path | Private worst case | Group worst case |
-| --- | --- | --- |
-| All metered calls to one chat (one shared slot) | 45/min (1.33s gap) | 15/min (4.0s gap) |
-| of which typing, at most | 15/min (4.0s) | 5/min (12.0s) |
-| of which interim edits and drafts, at most | 6/min (10.0s) | 6/min (10.0s) |
-| After a published `retry_after` (10 min) | 22.5/min | 7.5/min |
-| Ceiling (community envelope) | ~60/min | ~20/min |
-
-The sum is bounded by construction, because every path takes the same slot: 75% of each class
-ceiling regardless of concurrent sessions or topics. Not shared across processes: the slot
-clock (each process meters itself). Shared across processes: the durable penalty deadline,
-which the standalone lane now honours, so cron's standalone fallback can no longer spend
-requests or sleep for hours inside a ban. Reads (`get*`) and chat-less calls such as
-`answerCallbackQuery` are unmetered. Visible effect: with many topics active at once, typing
-indicators refresh chat-wide at most every 4s, so not every topic shows "typing" continuously,
-and progress bubbles update at most every 10s.
-
-**Daily volume shedding** (`daily_quota.py`, 2026-10-07). Per-chat message-creating calls are
-counted per Telegram day against `daily_message_soft_ceiling` (default 1500). Turns not typed by
-the user shed typing, interim edits, drafts and progress at 70% of it, and non-final notices at
-100%. Finals are never shed. Cleanup deletes are never shed either: they create no message, and
-shedding them stranded progress bubbles whenever a typed turn's cleanup ran after an in-band drain
-had relabelled the task as a background trigger (2026-10-08 to 10-10, ~170 failures/day). The
-Telegram adapter now runs post-delivery callbacks under the trigger of the turn that registered
-them. Regression: `tests/gateway/test_telegram_daily_quota.py`.
-
-**Daily call budget** (`daily_quota.py`, 2026-10-24). Messages alone did not bound the day: the
-2026-10-24 bans (2967s at 02:17 PDT, 36261s at 17:03 PDT) came after 26174 and 19875 metered calls
-while message counts (3024, 2407) were below ban-free days (3112, 4157). Typing and edits create no
-messages, so background producers spent ~9k calls overnight before the message rule engaged, and
-typed turns (10116 of the 19875) were never shed. Every metered call now also counts against
-`daily_call_soft_ceiling` (default 12000): background cosmetics shed at 50% of it, and at 100%
-typed turns shed typing, interim edits and drafts while labelled background notices shed too.
-Enabled tool progress uses `OUTBOUND_TOOL_PROGRESS` only until its first accepted send per turn,
-so a typed turn keeps 1 initial tool bubble at the call ceiling. Background tool progress retains
-both volume rules. Typed notices and all finals are never shed, and a typed turn's unlabelled
-`_interim_send` sends (/login codes, approval fallbacks, stuck warnings) are not inferred as progress.
-Untagged traffic (busy acks, button taps, restart and recovery notes, cron delivery: a few hundred
-calls a day) is outside the call rule and metered by the message rule only. Known gap: an outbox
-row persisted from an unlabelled typed `_interim_send` replays as progress (`gateway/outbox.py`
-`_outbound_class_for_payload`), so a restart can shed it once the call budget is past 50%. A penalty of 600s or more halves the call budget for the 24h
-after the penalty ends (a shorter penalty never pulls that end earlier), persisted in `daily_penalty` in `telegram-flood-state.db` and re-read on
-every flush so a penalty the standalone lane records reaches the running gateway. Visible effect: on a heavy day,
-typed turns lose the typing indicator and interim text previews late in the Telegram day, not the
-initial tool-progress bubble or final answer. All progress edits, later sends, split continuations,
-interim-bubble resets and permanent-edit fallbacks retain ordinary daily-budget shedding. Rich
-progress edits still render with `finalize=True`, but that rendering flag does not exempt them.
-The per-turn slot is spent by a successful, partially delivered or outbox-deferred initial tool send,
-including normal-budget sends and acceptances without a message id. A refused, unsent attempt may
-retry. Bubble/topic resets never rearm the slot, and replay preserves each row's classification.
-Normal-budget progress remains complete. Shared chat rate accounting, cleanup, and full server
-RetryAfter enforcement are unchanged. `0` disables the call budget
-(counting continues). Regression: the call-budget cases in
-`tests/gateway/test_telegram_daily_quota.py`, including the actual TurnRunner-to-Telegram send/edit
-path at the ceiling with typing still shed, bounded continuation/fallback paths and native outbox
-replay. Roll back the `OUTBOUND_TOOL_PROGRESS` classification and quota exemption to shed all progress.
-Rollback of the daily-call-budget feature itself: revert the `fix(telegram): bound daily
-calls` commit; the extra table is ignored by older code.
-
-**User voice echoes** (`telegram-chat-budget`). The shared gateway STT echo path
-classifies a response to a non-internal voice event as `OUTBOUND_FINAL` for budget
-priority, regardless of the queued task's inherited trigger or outbound class.
-The `_interim_send` marker remains intact for stream-is-the-message adapters;
-quota priority does not seal the running stream. Internal producers retain their
-existing classification. Failed `SendResult`s (including `daily_budget_shed`) and
-exceptions are WARNING-logged without adding transcript text to the log.
-Regression: the same daily-quota suite drives busy FIFO prefetch, overflow drain,
-and idle enrichment through the real Telegram send with goal/untagged pressure,
-checks topic routing and interim metadata, and verifies background traffic still
-sheds. Roll back by reverting the gateway echo/event binding and these tests;
-retire when an accepted upstream release protects originating-user echoes under
-an equivalent quota contract. No configuration or persistent-state changes.
-
-**Regression:** `scripts/run_tests.sh tests/gateway/test_telegram_chat_outbound_budget.py`
-pins the summed per-chat rate against each class ceiling with every path saturated at once,
-classification by id, widening on the real error path plus its scope and expiry, the
-long-penalty refusal for every endpoint, the inline-cap floor, concurrent deliveries sharing
-the slot, the edit floor and metered finals, the producer interval against the imported floor,
-batched cleanup and its flood retention, and the standalone lane. The 30-session typing case
-fails on the pre-patch base (30 chat actions instead of 1).
-
-**Rollback:** Revert the `fix(telegram): one outbound budget per chat` commit. It removes
-`chat_budget.py`, the builder `rate_limiter`, `MeteredBot` in `plugins/platforms/telegram/standalone.py`,
-`delete_messages` (base, Telegram, cleanup grouping), the inline-cap helper and the 3.0s
-producer interval, and restores the 1.0s slot helpers. No state, schema or configuration
-migration is involved.
-
-**Retirement:** Retire when released upstream meters one per-chat budget across every Bot API
-call, sized by chat class, shedding cosmetic traffic and widening on `retry_after`, and passes
-the regression above.
+**Proof.** `tests/gateway/test_telegram_chat_outbound_budget.py` exercises
+concurrent topics in one chat with a scaled slot and fake transport, verifies
+progress and separate replies, and tests cleanup batching and refusal.
+`tests/gateway/test_telegram_shared_outbound_budget.py` covers the shared
+slot. Check the private chat separately after activation. Reintroduce a
+narrower guard only if observed traffic demonstrates a gap.
 
 ## Deferred Outbound-Class Isolation
 
-**Patch identity:** `telegram-outbound-class`. Durable outbox rows preserve their outbound class
-before a deferred sweep is created, and replay binds that class explicitly. A sweep created while a
-notice or progress send is in flight therefore cannot shed a replayed final at the daily ceiling;
-legacy rows without a class default to the protected final class, while interim metadata remains
-progress. Source: `gateway/outbox.py`; proof: `tests/gateway/test_outbox_coalesced_sweep.py`.
+**Patch identity:** `telegram-outbound-class`. Durable outbox rows record
+their outbound class. Replay restores that class even if a notice or progress
+send scheduled the sweep. Legacy rows default to final unless interim metadata
+identifies progress. See `gateway/outbox.py` and
+`tests/gateway/test_outbox_coalesced_sweep.py`.
 Retire when the durable delivery owner records and restores outbound classes through an equivalent
 released upstream mechanism.
 
@@ -611,43 +465,17 @@ coherence when upstream classifies media floods and shares one per-chat window. 
 emphasis when PR 106906 merges and the candidate tag includes it. Roll back by reverting
 the logical patch; no persistent data changes.
 
-## Daily call counter (measurement only)
+## Historical call-volume evidence
 
 **Evidence (2026-10-06).** The last two bans were each a single 429 with a multi-hour wait:
 `editMessageText` at 2026-10-04 20:35 (23019s) and at 2026-10-05 17:23:52 PDT
 (`retry_after=34507.0s`, the first 429 that day). Both ended near 02:59 PDT (09:59 UTC). In the
 24 minutes before the second one the log shows only progress edits, a few `deleteMessages`
-bubble cleanups and sends, about 1 call every 4-6s, inside the 45/min budget above. So the
+bubble cleanups and sends, about 1 call every 4-6s, within the former 45/min budget. So the
 per-minute budget cannot be the binding limit. The fixed end time points to a volume window.
 Its size, and whether it applies per chat or per bot, were not known because successful calls
 were only logged at debug level.
 
-**Contract.** `ChatBudgetRateLimiter` counts every metered call that reaches Telegram in
-`DailyCallCounter`, by chat, endpoint and trigger, in hourly buckets, after the request returns so
-measurement never shifts pacing. Local penalty refusals and shed typing or drafts are not counted.
-`TelegramAdapter._process_message_background` binds the trigger (`typed`, `goal`, `loop`, `relay`,
-`process`, `delegation`, `restart`, `heartbeat`, `internal`) in a ContextVar for the turn task, and
-`get_pending_message` rebinds it when the runner drains a queued event in-band, so a turn queued
-behind a busy session is never counted under its predecessor. Calls outside a turn (cron delivery, outbox
-replay, housekeeping) are `untagged`. Counts flush additively to `call_counts` in the profile's
-`telegram-flood-state.db` at most once a minute, are kept for 30 days, and log a 24h summary hourly
-(whole hourly buckets from the first hour at or after the cutoff, never reaching back before it).
-Each counter starts one long-lived daemon worker when it is created, so a quiet profile persists
-within a minute and no send pays for a thread start. Window reads include counts a locked database
-could not store yet. Any `retry_after` of 600s or more also logs every chat's window counts for the profile, so per-chat and per-bot limits can be told apart. Each profile directory gets its own counter, resolved on the caller's context, never on the worker thread. The send path
-only updates an in-memory dict. Persistence and summaries run on the counter's own daemon thread,
-so a slow or locked database cannot delay a call. The counter never sheds or refuses a call.
-Counter failures are logged at debug level and unflushed counts are kept for the next flush.
-
-**Reading it.** `sqlite3 ~/.hermes/telegram-flood-state.db "select chat_id, endpoint, trigger,
-sum(count) from call_counts where hour >= strftime('%s','now','-1 day') group by 1,2,3"`. The
-threshold is the window total logged with the next long `retry_after`. Comparing per-chat
-totals across chats at that moment shows whether the limit is per chat or per bot.
-
-**Regression:** `scripts/run_tests.sh tests/gateway/test_telegram_daily_call_counter.py`.
-
-**Rollback:** Revert the `feat(telegram): count daily calls per chat` commit. The
-`call_counts` table can stay, because nothing else reads it.
-
-**Retirement:** Retire once the threshold is measured and upstream exposes equivalent per-chat
-call accounting, or once the early-warning cron reads another source.
+The retired counter measured endpoint and trigger activity. Existing SQLite
+counts are historical. Use observed refusals and the bot-specific deadlines
+to assess current delivery. Preserve the old database across rollback.

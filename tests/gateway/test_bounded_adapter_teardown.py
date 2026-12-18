@@ -627,7 +627,6 @@ def _make_disconnect_adapter(monkeypatch, *, events: list[str]):
     adapter = object.__new__(TelegramAdapter)
     adapter.platform = Platform.TELEGRAM
     adapter.gateway_runner = SimpleNamespace(config=SimpleNamespace())
-    adapter._telegram_daily_quota = None
     adapter._polling_generation = 0
     adapter._post_connect_task = None
     adapter._polling_error_task = None

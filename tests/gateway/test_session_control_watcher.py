@@ -211,7 +211,7 @@ async def test_watcher_settles_nonretryable_target_notice_failure(state):
     from hermes_cli.goals import GoalManager
     from hermes_cli.session_controls import _load_record, apply_control, pending_outbox
 
-    runner = _runner(state, send_success=False, send_error="daily_budget_shed", send_retryable=False)
+    runner = _runner(state, send_success=False, send_error="chat_not_found", send_retryable=False)
     GoalManager("target").set("watch the build")
     append_message(state, "requester", "user", "Please clear the target goal immediately")
     result = apply_control("goal", "clear", "target", requester_sid="requester",

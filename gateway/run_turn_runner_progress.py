@@ -1,11 +1,8 @@
 """Typed tool-progress classification and per-turn send acceptance."""
 
-import logging
 from typing import Any
 
 from gateway.platforms.base import OUTBOUND_PROGRESS, OUTBOUND_TOOL_PROGRESS, SendResult, outbound_class
-
-logger = logging.getLogger("gateway.run")
 
 
 class _ToolProgressLine(str):
@@ -16,9 +13,6 @@ async def send_progress_text(state: Any, ctx: Any, text: str) -> SendResult:
     """Protect only the first accepted tool send, including durable or partial acceptance."""
     kind = (OUTBOUND_TOOL_PROGRESS if isinstance(text, _ToolProgressLine)
             and not state.tool_progress_sent else OUTBOUND_PROGRESS)
-    formatter = getattr(type(state.adapter), "format_progress_text", None)
-    if kind == OUTBOUND_TOOL_PROGRESS and formatter is not None:
-        text = formatter(state.adapter, ctx.source.chat_id, text)
     from gateway.reply_latency import delivery_scope, record_first_reply
     receipt = getattr(ctx, "_reply_latency_receipt", None)
     with outbound_class(kind), delivery_scope(receipt, "progress_send"):
@@ -46,10 +40,4 @@ async def edit_progress_message(state: Any, ctx: Any, message_id: str, content: 
         state.retry_wait = 0.0
     if (result.raw_response or {}).get("skipped"):
         state.skipped_edits += 1
-        reason_fn = getattr(type(state.adapter), "progress_edit_pause_reason", None)
-        if not state.progress_pause_logged and reason_fn is not None:
-            reason = reason_fn(state.adapter, ctx.source.chat_id)
-            if reason:
-                logger.info("progress edits paused for %s: %s", ctx.source.chat_id, reason)
-                state.progress_pause_logged = True
     return result

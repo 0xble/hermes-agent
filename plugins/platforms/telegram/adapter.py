@@ -9,7 +9,6 @@ import hashlib
 import inspect
 import json
 import logging
-import math
 import os
 import html as _html
 import re
@@ -35,15 +34,11 @@ from gateway.outbox import durable_control, durable_egress
 from plugins.platforms.telegram.callback_routing import matching_picker_state, picker_callback
 from plugins.platforms.telegram.flood_guard import FloodRefusal, call_with_flood_guard
 from plugins.platforms.telegram.telegram_topic_owners import topic_owner_registry
-from plugins.platforms.telegram import flood_state
+from plugins.platforms.telegram import telegram_flood_window as _flood_window
 from plugins.platforms.telegram.thread_fallback import record_root_fallback, reports_thread_fallback
 from plugins.platforms.telegram.progress import TelegramProgressMixin
 from plugins.platforms.telegram.telegram_media_download import fetch_telegram_file as _fetch_telegram_file
-from plugins.platforms.telegram.daily_quota import TelegramDailyQuotaMixin, send_outbound_class
 from plugins.platforms.telegram.session_control_cards import session_control_outcome
-from plugins.platforms.telegram.chat_budget import (
-    EDIT_FLOOR_SECS, KIND_TYPING, ChatBudgetRateLimiter, ChatOutboundBudget, bind_trigger, call_counter,
-    current_trigger, keep_trigger, reset_trigger, skip_progress_edit)
 from gateway.platforms._shared import (
     decode_json_list_literal as _decode_json_list_literal,
     extra_or_secret as _extra_or_secret, get_scoped_secret as _get_scoped_secret,
@@ -185,7 +180,6 @@ from gateway.platforms.base import (
     BasePlatformAdapter, ExecApprovalPrompt, SendResult, unauthorized_action_notice,
     cache_image_from_bytes_async, cache_audio_from_bytes_async, cache_video_from_bytes_async, resolve_proxy_url, safe_proxy_url_for_log, describe_proxy_error, SUPPORTED_VIDEO_TYPES,
     SUPPORTED_DOCUMENT_TYPES, SUPPORTED_IMAGE_DOCUMENT_TYPES, _TEXT_INJECT_EXTENSIONS, utf16_len, env_proxy_for_redaction, in_ingress_consumer,
-    OUTBOUND_NOTICE, OUTBOUND_PROGRESS, OUTBOUND_TOOL_PROGRESS, SEND_SHED_BY_BUDGET, current_outbound_class,
 )
 
 _BOT_COMMAND_DESCRIPTION_LIMIT = 256  # Telegram's ``BotCommand`` description cap
@@ -251,7 +245,6 @@ from plugins.platforms.telegram.telegram_clarify_multi import handle_multi_token
 from plugins.platforms.telegram.telegram_topic_transfer import TopicTransferFn, apply_root_dm_topic_transfer
 from gateway.approval_actor import picker_refusal, update_prompt_refusal
 from gateway.platforms.helpers import caption_is_command, hand_off_split, hash_for_log, prompt_id_counter, tag_safe_display_name
-from plugins.platforms.telegram.telegram_draft_budget import claim_ai_action
 from plugins.platforms.telegram.callback_answer import TOAST_LIMIT as _TOAST_LIMIT, answer_callback, answer_or_note, refuse_tap
 from plugins.platforms.telegram.telegram_network import (
     SEED_FALLBACK_IPS, TelegramFallbackTransport, bot_api_urls, build_ptb_requests, discover_fallback_ips,
@@ -263,7 +256,7 @@ from plugins.platforms.telegram.telegram_vault_code import TelegramVaultCodeMixi
 from plugins.platforms.telegram.telegram_send_errors import LOST, classify_send_exception, explain_username_chat_not_found, is_entity_parse_error, maybe_delivered_result as _maybe_delivered_result, send_error_kind, FLOOD, UNSENT
 from plugins.platforms.telegram.telegram_send_errors import rich_failure_result
 from plugins.platforms.telegram.telegram_voice_mention import admit_media, cache_inbound_voice
-from plugins.platforms.telegram.telegram_typing_gate import typing_may_fire
+from plugins.platforms.telegram.telegram_typing_gate import claim_ai_action, typing_may_fire
 from plugins.platforms.telegram.telegram_group_observe import apply_group_observe_attribution, observed_media_note
 from plugins.platforms.telegram.telegram_picker_labels import model_button_labels
 from plugins.platforms.telegram.telegram_topic_routing import TelegramTopicRoutingMixin
@@ -276,48 +269,12 @@ from utils import env_float, env_int, is_truthy_value
 # machinery (delivery ledger, streaming fallback) owns the wait instead of the coroutine pinning its worker
 # — a 97-minute penalty on the boot path froze inbound on every platform (#91969).
 _FLOOD_INLINE_WAIT_CAP_SECS = 5.0
-# Compatibility name retained from the pre-shared-budget implementation; active pacing is owned by
-# ChatOutboundBudget/ChatBudgetRateLimiter above and uses its configured gap.
 _TELEGRAM_CHAT_OUTBOUND_BUDGET_SECS = 1.0
-# Compatibility name retained from the pre-shared-budget implementation; active pacing is owned by
-# ChatOutboundBudget/ChatBudgetRateLimiter above and uses its configured gap.
-# Sentinel: cancel typing re-arms for every topic in a chat (chat-level pause carries no metadata).
-_ALL_TOPICS: Any = object()
-# One quick retry for a keep-typing tick shed by lock contention, a timeout or an error; at a 4.5s
-# cadence a dropped tick otherwise lets the ~5s bubble lapse until the next tick.
-_TYPING_TICK_RETRY_SECS = 0.5
-_TYPING_SKIPPED_LOCK_BUSY = "lock_busy"
-
-# Shared per-chat outbound budget (#116312, #107612): Telegram counts every Bot API call to a chat
-# against ONE per-chat allowance. The clock lives in chat_budget.py and is installed at PTB's request
-# layer, so sends, interim and final edits, typing, drafts, deletions, topic edits and reactions all
-# spend the same slot (sized 45/min private, 15/min group). Here: a SEND waits for its slot outside
-# its transport deadline, an INTERIM edit is skipped when the slot is busy (the next tick shows newer
-# text), and a FINAL edit waits for its slot (never withheld, never unmetered).
-
-
-def _loop_clock() -> float:
-    """The adapter's budget runs on loop time, like its flood windows (monotonic either way)."""
-    try:
-        return asyncio.get_running_loop().time()
-    except RuntimeError:
-        return time.monotonic()
 
 
 def _flood_cap_result(wait: float) -> "SendResult":
     """The shared fail-closed SendResult for an over-cap flood wait."""
     return SendResult(success=False, error=f"flood_control:{wait}", retry_after=float(wait))
-
-
-def _over_budget(adapter: Any, chat_id: Any) -> Optional[SendResult]:
-    """Return a non-posting draft result when the shared per-chat AI-action budget is spent."""
-    from plugins.platforms.telegram.telegram_draft_budget import claim_ai_action
-    delay = claim_ai_action(adapter, chat_id)
-    if not delay:
-        return None
-    return SendResult(success=True, message_id=None, raw_response={"skipped": True}, retry_after=delay)
-
-
 
 
 def _telegram_retry_after(error: Exception) -> Optional[float]:
@@ -858,7 +815,7 @@ class _PollingStallError(RuntimeError):
     """
 
 
-class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramContactMixin, TelegramHeldInboundMixin,
+class TelegramAdapter(TelegramProgressMixin, TelegramContactMixin, TelegramHeldInboundMixin,
                       TelegramReplacementMixin, TelegramTopicRoutingMixin, TelegramPendingProbeMixin, TelegramMediaFloodMixin,
                       TelegramVaultCodeMixin, TelegramFloodCooldownMixin,
                       BasePlatformAdapter):
@@ -902,8 +859,6 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
     # edit_message applies MarkdownV2 only on finalize=True; without this flag stream_consumer skips
     # the final edit when raw text is unchanged (#25710).
     REQUIRES_EDIT_FINALIZE: bool = True
-    # Progress bubbles edit no faster than the chat's interim-edit floor (10s, chat_budget.py).
-    PROGRESS_EDIT_INTERVAL: float = EDIT_FLOOR_SECS
     FALLBACK_ON_FINAL_EDIT_FLOOD: bool = True  # retrying a final edit burns the same flood budget
     RESEND_FINAL_ON_EMPTY_STREAM_FALLBACK: bool = True  # a failed final edit may leave a partial preview
 
@@ -979,22 +934,17 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         self._allow_cjk_rich_messages: bool = self._coerce_bool_extra("allow_cjk_rich_messages", False)
         self._rich_drafts_enabled, self.DRAFT_STREAM_PREFIX_STABLE = self._coerce_bool_extra("rich_drafts", False), self._coerce_bool_extra("plain_drafts", False)
         self._rich_send_disabled = self._rich_draft_disabled = False  # latched after a capability failure
-        # Stay below Telegram's ~5s expiry while reducing steady-state sendChatAction volume.
-        self.typing_refresh_interval = self._coerce_float_extra(
-            "typing_refresh_interval_seconds", 4.5, min_value=1.0, max_value=4.75)
         # Transient sendChatAction failures recur on every keep-typing tick; back off per chat.
         self._telegram_typing_cooldown_until: dict[str, float] = {}
         self._telegram_typing_cooldown_seconds: float = self._coerce_float_extra(
             "typing_cooldown_seconds", 30.0, min_value=1.0, max_value=300.0)
-        # Post-send typing re-arm: scheduled, deduped and rate-limited per chat/topic. Awaiting a
+        # Post-send typing re-arm: scheduled, deduped and rate-limited per chat. Awaiting a
         # sendChatAction round-trip on the send path shares the loop with the getUpdates long-polls,
         # and under concurrent streaming it starved them until they rotted into CLOSE-WAIT (#111727).
-        self._telegram_typing_retrigger_tasks: dict[tuple[str, Optional[str]], asyncio.Task] = {}
-        self._telegram_typing_retrigger_trailing_tasks: dict[tuple[str, Optional[str]], asyncio.Task] = {}
-        self._telegram_typing_retrigger_at: dict[tuple[str, Optional[str]], float] = {}
-        # Telegram's bubble lasts ~5s and _keep_typing refreshes at the configured 4.5s cadence, so
-        # the re-arm covers the gap left by a landed message. 0 removes the time window; a re-arm
-        # already in flight for the topic still absorbs a burst, so there is never more than one.
+        self._telegram_typing_retrigger_tasks: dict[str, asyncio.Task] = {}
+        self._telegram_typing_retrigger_at: dict[str, float] = {}
+        # Telegram's bubble lasts ~5s and _keep_typing already refreshes every 2s, so the re-arm only
+        # has to cover the gap left by a landed message. 0 restores a call per intermediate send.
         self._telegram_typing_retrigger_interval: float = self._coerce_float_extra(
             "typing_retrigger_min_interval_seconds", 2.0, min_value=0.0, max_value=30.0)
         # Buffer album/photo bursts into a single MessageEvent instead of self-interrupting turns.
@@ -1838,8 +1788,7 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
 
     def _send_retry_is_final(self, result: SendResult) -> bool:
         """A send that may already be in the chat is never retried or re-sent as plain text."""
-        return (super()._send_retry_is_final(result)
-                or (isinstance(result.raw_response, dict) and bool(result.raw_response.get("delivery_uncertain"))))
+        return isinstance(result.raw_response, dict) and bool(result.raw_response.get("delivery_uncertain"))
 
     @staticmethod
     async def _record_sent_text(chat_id: Any, message_id: Any, content: str) -> None:
@@ -1988,18 +1937,18 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
             and self._rich_content_ok(content))
 
     async def _try_send_rich_draft(self, chat_id: str, draft_id: int, content: str, metadata: Optional[dict[str, Any]]) -> bool:
-        """Emit one rich draft. Non-flood failures permit legacy fallback; capability failures latch off."""
+        """Emit one ``sendRichMessageDraft`` frame; True on success. Frames are ephemeral, so any failure
+        returns False and the caller renders the legacy draft; capability failures latch off."""
         payload: dict[str, Any] = {
             "chat_id": normalize_telegram_chat_id(chat_id), "draft_id": int(draft_id), "rich_message": self._rich_message_payload(content)}
         payload.update(self._thread_kwargs_for_draft(chat_id, metadata))
         try:
-            return bool(await call_with_flood_guard(self, chat_id, lambda: _await_with_thread_deadline(
+            return bool(await _await_with_thread_deadline(
                 self._bot.do_api_request("sendRichMessageDraft", api_kwargs=payload),
-                timeout=_TEXT_SEND_DEADLINE, label="telegram-send", dump_on_blocked_loop=False)))
-        except FloodRefusal:
-            # A penalty is not a capability failure. Do not spend a legacy fallback call.
-            raise
+                timeout=_TEXT_SEND_DEADLINE, label="telegram-send", dump_on_blocked_loop=False))
         except Exception as exc:
+            if _flood_window.note_flood(self, chat_id, exc):
+                return False
             if self._is_rich_capability_error(exc):
                 self._rich_draft_disabled = True
                 logger.debug(
@@ -3707,34 +3656,6 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
             if getattr(event, "_gateway_accepted", False):
                 self._accept_update()
 
-    async def _process_message_background(self, event: MessageEvent, session_key: str) -> None:
-        # Label this turn's Bot API calls for the daily call counter (chat_budget.py). Bound here,
-        # where every turn runs (including busy-session events drained later from another turn's
-        # task), so a queued goal/relay/process turn is never counted under its predecessor.
-        trigger_token = bind_trigger(event)
-        try:
-            await super()._process_message_background(event, session_key)
-        finally:
-            reset_trigger(trigger_token)
-
-    def get_pending_message(self, session_key: str) -> Optional[MessageEvent]:
-        # The runner also drains a parked event in-band as the next turn of the SAME task; relabel
-        # the rest of that task so the follow-up's calls are counted under its own trigger.
-        event = super().get_pending_message(session_key)
-        if event is not None:
-            bind_trigger(event)
-        return event
-
-    def register_post_delivery_callback(
-        self, session_key: str, callback: Callable, *, generation: int | None = None,
-        first: bool = False) -> bool:
-        # Bubble cleanup fires after the in-band drain above has relabelled the task for the
-        # follow-up; keep it under the trigger of the turn that registered it.
-        if callable(callback):
-            callback = keep_trigger(callback)
-        return super().register_post_delivery_callback(
-            session_key, callback, generation=generation, first=first)
-
     def set_topic_transfer_fn(self, fn: Optional[TopicTransferFn]) -> None:
         """Install the runner's root-DM topic-transfer hook (``dm_topic_auto_transfer``); None clears."""
         self._topic_transfer_fn = fn
@@ -4011,9 +3932,6 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
                 logger.info("[%s] Using Telegram local_mode (read files from disk)", self.name)
             request, get_updates_request = await self._build_ptb_requests()
             builder = builder.request(request).get_updates_request(get_updates_request)
-            # Every request to a chat (raw do_api_request included) spends that chat's one budget.
-            # PTB builder setters mutate in place, so the rebuild-on-retry path keeps the limiter.
-            builder.rate_limiter(self._chat_rate_limiter())
             # PTB's default processor awaits each update inline, so one slow turn deafens every chat.
             # Concurrent across chats, FIFO within a chat; the builder keeps this instance, so the
             # connect-retry rebuild in _initialize_app_with_retries gets it too.
@@ -4176,13 +4094,6 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
 
     async def disconnect(self) -> None:
         """Stop polling/webhook, cancel pending delayed deliveries, and disconnect."""
-        # Persist the day's volume first (SQLite off the event loop), so a restart cannot forget the last minute of calls.
-        quota = self.__dict__.get("_telegram_daily_quota")
-        if quota is not None:
-            try:
-                await asyncio.to_thread(quota.flush)
-            except Exception:
-                logger.debug("[%s] daily volume flush on disconnect failed", self.name, exc_info=True)
         # Mark disconnected first so the drop guard short-circuits any flush that wins the race.
         self._mark_disconnected()
         self._polling_teardown_started = True
@@ -4392,10 +4303,10 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
                     # coroutine open for. Sleeping the server value verbatim pinned send() for 97 minutes in
                     # production and froze inbound on every platform when it ran on the gateway boot path
                     # (#91969).
-                    if wait > self._flood_inline_wait_cap(chat_id):
+                    if wait > _FLOOD_INLINE_WAIT_CAP_SECS:
                         logger.warning(
                             "[%s] Telegram flood control on send (retry_after=%.1fs > %.0fs); failing closed instead of sleeping: %s",
-                            self.name, wait, self._flood_inline_wait_cap(chat_id), safe_send_error)
+                            self.name, wait, _FLOOD_INLINE_WAIT_CAP_SECS, safe_send_error)
                         return self._record_send_flood_cooldown(chat_id, wait)
                     if _send_attempt < 2:
                         logger.warning(
@@ -4416,65 +4327,6 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
                     return self._record_send_flood_cooldown(chat_id, wait)
                 raise
 
-    def _typing_retrigger_task_maps(self) -> "tuple[dict[tuple[str, Optional[str]], asyncio.Task], dict[tuple[str, Optional[str]], asyncio.Task]]":
-        """Per-topic immediate and trailing re-arm task maps. Created lazily because tests build adapters
-        via ``object.__new__()`` (no ``__init__``)."""
-        tasks = cast(dict[tuple[str, Optional[str]], asyncio.Task], self.__dict__.setdefault("_telegram_typing_retrigger_tasks", {}))
-        trailing_tasks = cast(dict[tuple[str, Optional[str]], asyncio.Task], self.__dict__.setdefault(
-            "_telegram_typing_retrigger_trailing_tasks", {}))
-        return tasks, trailing_tasks
-
-    def _typing_retrigger_key(self, chat_id: str, metadata: Optional[dict[str, Any]]) -> tuple[str, Optional[str]]:
-        return str(chat_id), self._metadata_thread_id(metadata)
-
-    def _typing_retrigger_paused(self, chat_id: str, metadata=None) -> bool:
-        return self._typing_is_paused(chat_id, metadata)
-
-    def _cancel_typing_retrigger(self, chat_id: str, metadata: Any = _ALL_TOPICS) -> None:
-        """Cancel re-arms for one topic (``metadata`` given, ``None`` = the chat's non-topic lane), or for
-        every topic in the chat when no metadata is passed (chat-level pause). Safe from the sync agent
-        thread: a task owned by another thread's loop is cancelled on it."""
-        chat_key = str(chat_id)
-        topic_key = None if metadata is _ALL_TOPICS else self._typing_retrigger_key(chat_id, metadata)
-
-        def _matches(key: tuple[str, Optional[str]]) -> bool:
-            return key == topic_key if topic_key is not None else key[0] == chat_key
-
-        # The event loop may insert into these maps while this runs on the agent thread, so iterate a
-        # snapshot (``tuple(d)`` copies atomically under the GIL); a live iteration could raise
-        # "dictionary changed size" and the caller's suppress would silently skip the cancellation.
-        for task_map in self._typing_retrigger_task_maps():
-            for key in [key for key in tuple(task_map) if _matches(key)]:
-                task = task_map.pop(key, None)
-                if task is None or task.done():
-                    continue
-                task_loop = task.get_loop()
-                try:
-                    on_task_loop = asyncio.get_running_loop() is task_loop
-                except RuntimeError:
-                    on_task_loop = False
-                if on_task_loop:
-                    task.cancel()
-                else:
-                    with contextlib.suppress(RuntimeError):  # loop already closed
-                        task_loop.call_soon_threadsafe(task.cancel)
-        # Drop the rate-limit stamps too, so per-topic keys do not accumulate for the adapter's life.
-        # Done after cancellation so a stamp-cleanup failure can never preempt it.
-        sent_at = self.__dict__.get("_telegram_typing_retrigger_at")
-        if sent_at:
-            with contextlib.suppress(RuntimeError):
-                for key in [key for key in tuple(sent_at) if _matches(key)]:
-                    sent_at.pop(key, None)
-
-    def pause_typing_for_chat(self, chat_id: str, metadata=None) -> None:
-        """Pause one topic, or all topics for a metadata-free chat-wide pause."""
-        super().pause_typing_for_chat(chat_id, metadata=metadata)
-        with contextlib.suppress(Exception):
-            if metadata is None:
-                self._cancel_typing_retrigger(chat_id)
-            else:
-                self._cancel_typing_retrigger(chat_id, metadata)
-
     async def _retrigger_typing(self, chat_id: str, metadata: Optional[dict[str, Any]]) -> None:
         """Re-arm typing after an intermediate send (Telegram clears it when a message lands). Skipped on
         the FINAL reply (``notify``) and cron deliveries (``job_id``): no refresh loop, no API cancels the bubble.
@@ -4482,84 +4334,37 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         Scheduled, never awaited: ``sendChatAction`` is a fire-and-forget UI hint, and awaiting its TLS
         round-trip on the send path after *every* streamed chunk pinned the event loop the ``getUpdates``
         long-polls live on until they rotted into CLOSE-WAIT while the adapter still reported connected
-        (#111727). A request inside the limiter window (``typing_retrigger_min_interval_seconds``, default 2s)
-        gets one trailing re-arm at the window's end; further requests coalesce into it, and turn cleanup
-        or ``pause_typing_for_chat`` cancels it."""
-        key = self._typing_retrigger_key(chat_id, metadata)
-        if (metadata or {}).get("notify") or (metadata or {}).get("job_id"):
-            self._cancel_typing_retrigger(chat_id, metadata)
+        (#111727). ``_keep_typing`` already refreshes every 2s, so one in-flight re-arm per chat, at most
+        one per ``typing_retrigger_min_interval_seconds``, covers the gap a landed message leaves."""
+        final = any((metadata or {}).get(k) for k in ("notify", "job_id"))
+        if final or not getattr(getattr(self, "config", None), "typing_indicator", True):
             return
-        if not getattr(getattr(self, "config", None), "typing_indicator", True):
-            self._cancel_typing_retrigger(chat_id, metadata)
+        tasks: dict[str, asyncio.Task] = self.__dict__.setdefault("_telegram_typing_retrigger_tasks", {})
+        sent_at: dict[str, float] = self.__dict__.setdefault("_telegram_typing_retrigger_at", {})
+        key = str(chat_id)
+        in_flight = tasks.get(key)
+        if in_flight is not None and not in_flight.done():
             return
-        # Paused chats (approval/clarify waits, or the stream consumer's pre-finalize pause) get no
-        # re-arm, matching _keep_typing, which skips them on every tick.
-        if self._typing_retrigger_paused(chat_id, metadata):
-            self._cancel_typing_retrigger(chat_id, metadata)
-            return
-        tasks, trailing_tasks = self._typing_retrigger_task_maps()
-        sent_at: dict[tuple[str, Optional[str]], float] = self.__dict__.setdefault("_telegram_typing_retrigger_at", {})
         loop = asyncio.get_running_loop()
-        interval = getattr(self, "_telegram_typing_retrigger_interval", 2.0)
         now = loop.time()
-        tracked = getattr(self, "_background_tasks", None)
-
-        def _track(task: asyncio.Task, task_map: dict[tuple[str, Optional[str]], asyncio.Task]) -> None:
-            task_map[key] = task
-            task.add_done_callback(lambda done: task_map.get(key) is done and task_map.pop(key, None))
-            # Shutdown cancels _background_tasks, so a detached re-arm cannot outlive the adapter.
-            if isinstance(tracked, set):
-                tracked.add(task)
-                task.add_done_callback(tracked.discard)
-
-        active = tasks.get(key)
-        trailing = trailing_tasks.get(key)
-        if (active is not None and not active.done()) or (trailing is not None and not trailing.done()):
-            needs_trailing = True
-        else:
-            needs_trailing = now - sent_at.get(key, float("-inf")) < interval
-        if needs_trailing:
-            # Coalesce only into a trailing re-arm that is still waiting. Once its send starts it moves
-            # to ``tasks`` (below), so a message landing during that send schedules a fresh re-arm.
-            if trailing is not None and not trailing.done():
-                return
-            due_at = sent_at.get(key, now) + interval
-
-            async def _trailing() -> None:
-                try:
-                    active_task = tasks.get(key)
-                    if active_task is not None and not active_task.done():
-                        await active_task
-                    await asyncio.sleep(max(0.0, due_at - loop.time()))
-                    active_task = tasks.get(key)
-                    if active_task is not None and not active_task.done():
-                        await active_task
-                    # A pause can land while this waited (e.g. before an edit-only final reply).
-                    if self._typing_retrigger_paused(chat_id, metadata):
-                        return
-                    current = asyncio.current_task()
-                    if current is not None and trailing_tasks.get(key) is current:
-                        # Hand over from "waiting" to "in flight": still one request per key.
-                        trailing_tasks.pop(key, None)
-                        tasks[key] = current
-                        current.add_done_callback(lambda done: tasks.get(key) is done and tasks.pop(key, None))
-                    sent_at[key] = loop.time()
-                    await self.send_typing(chat_id, metadata=metadata)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.exception("[%s] Telegram typing trailing re-arm failed", self.name)
-
-            _track(loop.create_task(_trailing()), trailing_tasks)
+        # Stamped at scheduling time, not completion, so a burst of chunks cannot all pass while the
+        # first round-trip is still open.
+        if now - sent_at.get(key, float("-inf")) < getattr(self, "_telegram_typing_retrigger_interval", 2.0):
             return
-
         sent_at[key] = now
 
         async def _quiet() -> None:
             with contextlib.suppress(Exception):
                 await self.send_typing(chat_id, metadata=metadata)
 
-        _track(loop.create_task(_quiet()), tasks)
+        task = loop.create_task(_quiet())
+        tasks[key] = task
+        task.add_done_callback(lambda done: tasks.get(key) is done and tasks.pop(key, None))
+        # Shutdown cancels _background_tasks, so a detached re-arm cannot outlive the adapter.
+        tracked = getattr(self, "_background_tasks", None)
+        if isinstance(tracked, set):
+            tracked.add(task)
+            task.add_done_callback(tracked.discard)
 
     @durable_egress("send")
     @reports_thread_fallback
@@ -4568,10 +4373,6 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         """Send a message to a Telegram chat."""
         if not (isinstance(metadata, dict) and metadata.get("copy_block")):
             content = _normalize_dollar_entities(content)
-        # Copy blocks are intentionally opaque: preserve the body byte-for-byte and bypass all rich rendering.
-        outbound = send_outbound_class(current_outbound_class(), metadata, current_trigger())
-        if self._daily_sheds(chat_id, outbound):
-            return SendResult(success=False, error=SEND_SHED_BY_BUDGET)
         if not self._bot:
             live = self._replacement_telegram_adapter()
             if live is not None:
@@ -4681,9 +4482,6 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         reply_to = split_reply_anchor(self, chat_id, reply_to, metadata, prior + len(chunks))
         confirmed_at = None
         for chunk in chunks:
-            if (delivered and current_outbound_class() == OUTBOUND_TOOL_PROGRESS
-                    and self._daily_sheds(chat_id, OUTBOUND_PROGRESS)):
-                break  # Only the first bubble is protected, not its cosmetic split tail.
             outcome = await self._send_chunk_with_retries(
                 chat_id, chunk, len(delivered), reply_to, metadata, thread_id, used_thread_fallback, error_types)
             if isinstance(outcome, SendResult):
@@ -4830,22 +4628,23 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
                 "[%s] Telegram flood control still active for chat %s (%.0fs left); refusing edit without an API call",
                 self.name, chat_id, _edit_cooldown)
             return _flood_cap_result(_edit_cooldown)
-        # Flag skipped previews so the consumer does not record never-shown text as visible.
-        if skip_progress_edit(self, chat_id, content, finalize):
+        # Shared per-chat budget (#116312): an interim (preview) edit is SKIPPED when the slot is busy —
+        # the text it would show is shown by the next edit anyway, so a burst of edits can't trip flood
+        # control. A final edit is never gated (the completed answer is always delivered). Sends wait for
+        # their slot; edits defer instead. Over-cap interim edits are exempt: the saturated-preview dedup
+        # below already throttles them to one real edit per ~4096-char growth. Consumed only when the
+        # edit actually fires. The skip is flagged in raw_response so the stream consumer does not
+        # record never-shown text as the visible prefix (a later flood fallback would then drop the
+        # tail the user never saw).
+        if (
+            not finalize
+            and utf16_len(content) <= self.MAX_MESSAGE_LENGTH
+            and self._chat_outbound_slot_remaining(chat_id) > 0
+        ):
             logger.debug(
                 "[%s] skipping interim edit for chat %s (shared send+edit budget: slot busy)",
                 self.name, chat_id)
             return SendResult(success=True, message_id=message_id, raw_response={"skipped": True})
-        # Final and over-cap edits are never skipped, but they are metered: wait for the slot here,
-        # under the chat lock and outside the transport deadline, instead of firing past the budget.
-        _edit_wait = self._chat_outbound_slot_remaining(chat_id)
-        if _edit_wait > 0:
-            await asyncio.sleep(_edit_wait)
-            _edit_cooldown = self._send_flood_cooldown_remaining(chat_id)
-            if _edit_cooldown is not None:
-                return _flood_cap_result(_edit_cooldown)
-        if not finalize:
-            self._chat_budget().note_interim(chat_id)
         self._hold_chat_outbound_slot(chat_id)
         # Rich finalize (Bot API 10.1): edit the preview IN PLACE via rich_message — no fresh send + delete.
         # Before the 4,096 pre-flight because the rich cap is 32,768; falls back to legacy on rejection.
@@ -4918,11 +4717,11 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
             # to a normal final send instead of a clipped partial.
             wait = _telegram_retry_after(e)
             if wait is not None:
-                if wait > self._flood_inline_wait_cap(chat_id):
+                if wait > _FLOOD_INLINE_WAIT_CAP_SECS:
                     # Log AFTER the cap check: "waiting 33.0s" followed by no wait misled an investigation.
                     logger.warning(
                         "[%s] Telegram flood control, refusing edit (retry_after %.1fs > %.0fs inline cap)",
-                        self.name, wait, self._flood_inline_wait_cap(chat_id))
+                        self.name, wait, _FLOOD_INLINE_WAIT_CAP_SECS)
                     # Arm the shared window: an edit refusal proves the chat is penalised, and the
                     # very next send would otherwise spend another request discovering the same thing.
                     return self._record_send_flood_cooldown(chat_id, wait)
@@ -5101,25 +4900,9 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
                           raw_response={"reply_latency_confirmed_at": confirmed_at} if confirmed_at is not None else None)
 
     async def delete_message(self, chat_id: str, message_id: str) -> bool:
-        """Delete a bot-posted message (Bot API allows it within 48h); failures are non-fatal.
-
-        Used by the stream consumer's fresh-final cleanup path (ported from openclaw/openclaw#72038) to
-        remove long-lived preview messages after sending the completed reply as a fresh message. Telegram's
-        Bot API ``deleteMessage`` works for bot-posted messages in the last 48 hours. Failures are non-fatal
-        — the caller leaves the preview in place and logs at debug level. Never shed by the daily volume
-        budget (a delete creates no message); the per-minute budget and flood guard still meter it.
-        """
-        if not self._bot:
-            live = self._replacement_telegram_adapter()
-            return await live.delete_message(chat_id, message_id) if live is not None else False
-        try:
-            await call_with_flood_guard(self, chat_id, lambda: self._bot.delete_message(
-                chat_id=normalize_telegram_chat_id(chat_id), message_id=int(message_id)))
-            self._forget_status_message(chat_id, message_id)
-            return True
-        except Exception as e:
-            logger.debug("[%s] Failed to delete Telegram message %s: %s", self.name, message_id, _redact_telegram_error_text(e))
-            return False
+        """Delete a bot-posted message (Bot API allows it within 48h); failures are non-fatal (False).
+        Used by the stream consumer's fresh-final cleanup (openclaw/openclaw#72038); waits out the chat's flood window."""
+        return await _flood_window.delete_message(self, chat_id, message_id)
 
     async def delete_messages(self, chat_id: str, message_ids: list[str]) -> dict[str, bool]:
         """Batch ``deleteMessages`` (up to 100 ids per request): end-of-turn cleanup spends one slot of
@@ -5154,9 +4937,7 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
                 results[mid] = True
         return results
 
-    async def delete_message_confirmed(self, chat_id: str, message_id: str) -> bool:
-        """Delete only when confirmed immediately; unlike ordinary cleanup, never queue a delete."""
-        return await self.delete_message(chat_id, message_id)
+    delete_message_confirmed = _flood_window.delete_message_confirmed
 
     def supports_draft_streaming(self, chat_type: Optional[str] = None, metadata: Optional[dict[str, Any]] = None) -> bool:
         """sendMessageDraft works for private chats only (Bot API 9.5) and needs PTB >= 22.6; groups and
@@ -5168,67 +4949,7 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
     async def send_draft(self, chat_id: str, draft_id: int, content: str, metadata: Optional[dict[str, Any]] = None) -> SendResult:
         """Stream a partial message via ``sendRichMessageDraft`` (when rich is enabled and supported) else
         ``sendMessageDraft``; reusing ``draft_id`` animates the preview. The caller sends the final text."""
-        content = _normalize_dollar_entities(content)
-        if not self._bot:
-            return SendResult(success=False, error="not_connected")
-        # Rich draft capability/format failures may use a plain draft. Flood refusals must not retry.
-        plain_drafts = getattr(self, "DRAFT_STREAM_PREFIX_STABLE", False) is True
-        try:
-            if not plain_drafts and self._should_attempt_rich_draft(content):  # plain_drafts wins: raw text only
-                if (over := _over_budget(self, chat_id)) is not None:
-                    return over
-                if await self._try_send_rich_draft(chat_id, draft_id, content, metadata):
-                    return SendResult(success=True, message_id=None)
-        except FloodRefusal as exc:
-            return _flood_cap_result(exc.retry_after)
-        if not hasattr(self._bot, "send_message_draft"):
-            return SendResult(success=False, error="api_unavailable")
-        # Drafts share the regular-send UTF-16 length contract.
-        if utf16_len(content) <= self.MAX_MESSAGE_LENGTH:
-            text = content
-        elif plain_drafts:
-            from gateway.platforms.base import fit_prefix
-            text = fit_prefix(content, self.MAX_MESSAGE_LENGTH, utf16_len, suffix="")
-        else:
-            text = self.truncate_message(content, self.MAX_MESSAGE_LENGTH, len_fn=utf16_len, indicator_overhead=self.CHUNK_INDICATOR_OVERHEAD)[0]
-        # Same MarkdownV2 conversion as ``send`` (MarkdownV2 then plain) so the draft doesn't snap at the end. Exception: a Rich
-        # final with rich drafts disabled previews raw — the legacy formatter would turn pipe tables into bullets.
-        from gateway.copy_blocks import _has_copy_markers, render_copy_blocks_inline
-        has_copy = _has_copy_markers(text)
-        if has_copy:
-            text = self.truncate_message(text, self.MAX_MESSAGE_LENGTH, utf16_len)[0]
-        plain_rich_preview = bool(
-            not has_copy and getattr(self, "_rich_messages_enabled", False) and not getattr(self, "_rich_drafts_enabled", False)
-            and self._needs_rich_rendering(text))
-        draft_thread_kwargs = self._thread_kwargs_for_draft(chat_id, metadata)
-        plain_preview = plain_rich_preview or plain_drafts
-        for use_markdown in ((False,) if plain_preview else (True, False)):
-            kwargs: dict[str, Any] = {
-                "chat_id": normalize_telegram_chat_id(chat_id), "draft_id": int(draft_id),
-                "text": self.format_message(text) if use_markdown else render_copy_blocks_inline(text)}
-            if use_markdown:
-                kwargs["parse_mode"] = ParseMode.MARKDOWN_V2
-            kwargs.update(draft_thread_kwargs)
-            if (over := _over_budget(self, chat_id)) is not None:
-                return over
-            try:
-                if await call_with_flood_guard(self, chat_id, lambda: _await_with_thread_deadline(
-                    self._bot.send_message_draft(**kwargs), timeout=_TEXT_SEND_DEADLINE, label="telegram-send", dump_on_blocked_loop=False)):
-                    return SendResult(success=True, message_id=None)
-                return SendResult(success=False, error="draft_rejected")
-            except FloodRefusal as exc:
-                return _flood_cap_result(exc.retry_after)
-            except Exception as e:
-                # MarkdownV2 parse failure → retry once as plain text; anything else returns to the caller,
-                # which falls back to edit-based streaming for this response.
-                if use_markdown and self._is_bad_request_error(e):
-                    logger.debug(
-                        "[%s] sendMessageDraft MarkdownV2 rejected, retrying as plain text (chat=%s draft_id=%s): %s",
-                        self.name, chat_id, draft_id, _redact_telegram_error_text(e))
-                    continue
-                logger.debug("[%s] sendMessageDraft failed (chat=%s draft_id=%s): %s", self.name, chat_id, draft_id, e)
-                return SendResult(success=False, error=_redact_telegram_error_text(e))
-        return SendResult(success=False, error="draft_rejected")
+        return await _flood_window.send_draft(self, chat_id, draft_id, _normalize_dollar_entities(content), metadata)
 
     async def _send_message_with_thread_fallback(self, **kwargs):
         """Send a control-style message (approval prompts, pickers, update prompts) that can carry a stale
@@ -6480,26 +6201,9 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         return result if result.success else self._album_result(chat_id, False, undelivered=result)
 
     def _album_result(self, chat_id: str, delivered: bool, undelivered: Optional[SendResult] = None) -> SendResult:
-        """A wholly undelivered album answers with the flood contract while the chat is penalised
-        (an album refusal or a per-image fallback refusal both arm the window), so the caller can
-        reschedule instead of reading a permanent 'all images failed to send'. The wait is the
-        longer of the local window and the platform's own remaining deadline: the window is capped
-        at 300s, and reporting it for a multi-hour penalty would redeliver early and hide an absurd
-        penalty from the delivery ledger. The platform deadline is recorded for every refusal route
-        (media group, per-image fallback, animations), not just the album call."""
-        if not delivered:
-            waits = [w for w in (self._send_flood_cooldown_remaining(chat_id),) if w is not None]
-            key = str(normalize_telegram_chat_id(chat_id))
-            platform = self.__dict__.get("_telegram_platform_flood_until", {})
-            deadline = platform.get(key)
-            if deadline is not None:
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining > 0:
-                    waits.append(remaining)
-                else:
-                    platform.pop(key, None)  # expired: keep the dict bounded
-            if waits:
-                return _flood_cap_result(max(waits))
+        """Report the shared wait for failed albums, including per-image fallbacks."""
+        if not delivered and (wait := self._send_flood_cooldown_remaining(chat_id)) is not None:
+            return _flood_cap_result(wait)
         if undelivered is not None:
             if delivered and isinstance(undelivered.raw_response, dict) and undelivered.raw_response.get("ambiguous"):
                 return SendResult(success=True, raw_response={"ambiguous": True})
@@ -6721,160 +6425,34 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
                 if not getattr(lock, "_waiters", None):  # nobody queued: drop the entry (bounded dict)
                     locks.pop(key, None)
 
-    def _record_send_flood_cooldown(self, chat_id: Any, wait: float) -> SendResult:
-        """A send refused with ``retry_after=wait`` arms a per-chat window during which ``send()`` fails
-        closed locally (same ``flood_control:<s>`` result, so ledger recognition and redelivery timing are
-        unchanged) instead of firing more requests into a penalty Telegram lengthens while it is hammered."""
-        until: dict[str, float] = self.__dict__.setdefault("_telegram_send_cooldown_until", {})
-        key = str(normalize_telegram_chat_id(chat_id))
-        now = asyncio.get_running_loop().time()
-        wait = float(wait)
-        if not math.isfinite(wait) or wait <= 0:
-            wait = 1.0
-        # Any published retry_after means the chat is near its ceiling: widen its gap for a while.
-        self._chat_budget().note_retry_after(key, wait)
-        until[key] = max(until.get(key, 0.0), now + wait)
-        profile_dir = getattr(self, "_update_receipt_dir", None)
-        if profile_dir is not None:
-            try:
-                token = getattr(getattr(self, "config", None), "token", None)
-                persisted = flood_state.record_deadline(profile_dir, flood_state.storage_key(key, token), wait)
-                until[key] = max(until[key], now + max(0.0, persisted - time.time()))
-            except (OSError, ValueError, sqlite3.Error):
-                logger.warning("[%s] Could not persist Telegram flood deadline for chat %s", self.name, key, exc_info=True)
-                try:
-                    persisted = flood_state.record_fallback_deadline(profile_dir, key, wait)
-                    until[key] = max(until[key], now + max(0.0, persisted - time.time()))
-                except (OSError, ValueError):
-                    logger.error("[%s] Telegram flood deadline has no durable copy for chat %s", self.name, key, exc_info=True)
-        platform: dict[str, float] = self.__dict__.setdefault("_telegram_platform_flood_until", {})
-        platform[key] = max(platform.get(key, 0.0), until[key])
-        remaining = max(wait, until[key] - now)
-        # Keep the typed contract stable when the deadline was created from this same wait: subtracting
-        # two monotonic timestamps can otherwise turn an exact 30.0-second refusal into 30.0000000000057.
-        if math.isclose(remaining, wait, rel_tol=0.0, abs_tol=1e-6):
-            remaining = wait
-        return _flood_cap_result(remaining)
-
-    def _send_flood_cooldown_remaining(self, chat_id: Any) -> Optional[float]:
-        """Seconds left in this chat's flood window, or ``None`` when sends may go out."""
-        until: dict[str, float] = self.__dict__.setdefault("_telegram_send_cooldown_until", {})
-        key = str(normalize_telegram_chat_id(chat_id))
-        deadline = until.get(key, 0.0)
-        profile_dir = getattr(self, "_update_receipt_dir", None)
-        if profile_dir is not None:
-            storage_error = False
-            try:
-                token = getattr(getattr(self, "config", None), "token", None)
-                persisted = flood_state.remaining_seconds(profile_dir, flood_state.storage_key(key, token))
-                deadline = max(deadline, asyncio.get_running_loop().time() + persisted)
-            except (OSError, ValueError, sqlite3.Error):
-                logger.warning("[%s] Could not read Telegram flood deadline for chat %s", self.name, key, exc_info=True)
-                storage_error = True
-            try:
-                fallback = flood_state.fallback_remaining_seconds(profile_dir, key)
-                deadline = max(deadline, asyncio.get_running_loop().time() + fallback)
-            except (OSError, ValueError):
-                logger.warning("[%s] Could not read Telegram flood fallback for chat %s", self.name, key, exc_info=True)
-                storage_error = True
-            if storage_error and deadline <= asyncio.get_running_loop().time():
-                # Unknown deadline is not evidence that Telegram's penalty expired.
-                return 60.0
-        remaining = deadline - asyncio.get_running_loop().time()
-        if remaining > 0:
-            return remaining
-        until.pop(key, None)
-        return None
-
-    # --- shared per-chat outbound budget (#116312, #107612) ---------------------------------------
-    # One clock per chat (chat_budget.py) that EVERY Bot API call to the chat draws from. The live
-    # bot meters requests itself through ChatBudgetRateLimiter; the adapter's own calls below only
-    # pre-wait (so pacing never eats a transport deadline) and charge the slot directly when the
-    # bot is not metered (bare/test bots).
-
-    def _chat_budget(self) -> ChatOutboundBudget:
-        """This adapter's per-chat budget; ``_telegram_chat_outbound_slot_secs`` overrides the base gap."""
-        override = self.__dict__.get("_telegram_chat_outbound_slot_secs")
-        budget = self.__dict__.get("_telegram_chat_budget")
-        if budget is None:
-            budget = self.__dict__["_telegram_chat_budget"] = ChatOutboundBudget(
-                gap_override=None if override is None else float(override), clock=_loop_clock)
-        else:
-            budget._gap_override = None if override is None else float(override)
-        return budget
-
-    def _chat_rate_limiter(self) -> ChatBudgetRateLimiter:
-        """The PTB request-layer gate sharing this adapter's budget and durable flood deadline."""
-        limiter = self.__dict__.get("_telegram_chat_rate_limiter")
-        if limiter is None:
-            limiter = self.__dict__["_telegram_chat_rate_limiter"] = ChatBudgetRateLimiter(
-                self._chat_budget(),
-                penalty_remaining=self._send_flood_cooldown_remaining,
-                on_retry_after=lambda key, wait: self._record_send_flood_cooldown(key, wait),
-                counter=call_counter(getattr(self, "_update_receipt_dir", None)),
-                daily=self._daily_quota(),
-            )
-        return limiter
-
-    def _flood_inline_wait_cap(self, chat_id: Any) -> float:
-        """Longest server ``retry_after`` slept inline. Floored at the chat's own routine gap so a
-        group's (or a penalised chat's) ordinary spacing is waited out, never surfaced as a flood error."""
-        return max(_FLOOD_INLINE_WAIT_CAP_SECS, self._chat_budget().gap(chat_id))
-
-    def _bot_meters_chat_budget(self) -> bool:
-        return isinstance(getattr(self._bot, "rate_limiter", None), ChatBudgetRateLimiter)
-
     def _chat_outbound_slot_remaining(self, chat_id: Any) -> float:
-        """Seconds until this chat's shared outbound slot is open again (0 = may fire now)."""
-        return self._chat_budget().remaining(chat_id)
+        """Seconds until this chat's shared send+edit slot is open again (0 = may fire now)."""
+        slot_until: dict[str, float] = self.__dict__.setdefault("_telegram_chat_outbound_slot_until", {})
+        key = str(normalize_telegram_chat_id(chat_id))
+        deadline = slot_until.get(key)
+        if deadline is None:
+            return 0.0
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            slot_until.pop(key, None)  # expired — bounded dict, like the send locks
+            return 0.0
+        return remaining
 
     def _hold_chat_outbound_slot(self, chat_id: Any) -> None:
-        """Charge the slot for a call about to fire, unless the bot's request layer charges it."""
-        if not self._bot_meters_chat_budget():
-            self._chat_budget().reserve(chat_id)
+        """Arm/re-arm this chat's slot after an actual send/edit API call fires."""
+        slot_until: dict[str, float] = self.__dict__.setdefault("_telegram_chat_outbound_slot_until", {})
+        budget = getattr(self, "_telegram_chat_outbound_slot_secs", _TELEGRAM_CHAT_OUTBOUND_BUDGET_SECS)
+        slot_until[str(normalize_telegram_chat_id(chat_id))] = (
+            asyncio.get_running_loop().time() + max(0.0, budget))
 
-    def _typing_tick_retry_delay(self, result: Any, *, timed_out: bool, failed: bool) -> Optional[float]:
-        """Retry a keep-typing tick once, soon, when lock contention, a timeout or an error dropped it.
-        Budget, flood and cooldown sheds are deliberate and are not retried."""
-        if result == _TYPING_SKIPPED_LOCK_BUSY or timed_out or failed:
-            return _TYPING_TICK_RETRY_SECS
-        return None
+    async def send_typing(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> None:
+        """Send typing indicator.
 
-    def _typing_tick_anchor_before_send(self) -> bool:
-        return True
-
-    async def send_typing(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> Optional[str]:
-        """Send typing indicator. Returns ``_TYPING_SKIPPED_LOCK_BUSY`` when a delivery held the chat lock."""
+        ``typing_indicator: false`` is checked here, at the one ``sendChatAction`` call: the turn's
+        progress, proxy and follow-up paths call this directly, not through ``_keep_typing`` (#40885)."""
         if not getattr(getattr(self, "config", None), "typing_indicator", True):
-            return None
-        if not self._bot:
-            live = self._replacement_telegram_adapter()
-            if live is not None:
-                return await live.send_typing(chat_id, metadata)
-            return None
-        key = str(normalize_telegram_chat_id(chat_id))
-        # Typing is cosmetic: one chat-wide budget for every session's loop, shed (never queued)
-        # when the chat's slot or its typing share is spent.
-        if self._chat_budget().typing_blocked(key) or self._daily_sheds(key, OUTBOUND_PROGRESS):
-            return None
-        lock = self.__dict__.get("_telegram_chat_send_locks", {}).get(key)
-        owner = self.__dict__.get("_telegram_chat_send_lock_owners", {}).get(key)
-        if lock is not None and lock.locked() and owner is not asyncio.current_task():
-            # A cosmetic tick is stale by the time a real delivery releases the lock; _keep_typing
-            # retries it once shortly instead (edits never re-arm, so a dropped tick would lapse).
-            return _TYPING_SKIPPED_LOCK_BUSY
-        async with self._chat_send_lock(chat_id):
-            await self._send_typing_locked(chat_id, metadata)
-        return None
-
-    async def _send_typing_locked(self, chat_id: str, metadata: Optional[dict[str, Any]]) -> None:
-        """Keep a typing probe behind the same flood check as other outbound calls."""
-        # Transient-failure cooldown, a known flood window (a chat action during a penalty can lengthen it),
-        # or a send/edit holding the chat's slot keep typing quiet (telegram_typing_gate.py).
-        if not self._bot or not typing_may_fire(self, chat_id):
             return
-        # A metered bot sheds at the request layer; a bare bot claims the typing share here.
-        if not self._bot_meters_chat_budget() and not self._chat_budget().try_take(chat_id, KIND_TYPING):
+        if not self._bot or not typing_may_fire(self, chat_id):
             return
         _is_dm_topic: bool = False
         message_thread_id: Optional[int] = None
@@ -6887,9 +6465,7 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
             message_thread_id = self._message_thread_id_for_typing(self._metadata_thread_id(metadata))
             await _action(message_thread_id=message_thread_id)
         except Exception as e:
-            wait = _telegram_retry_after(e)
-            if wait is not None:
-                self._record_send_flood_cooldown(chat_id, wait)
+            if _flood_window.note_flood(self, chat_id, e):
                 return
             # DM topic lanes: Telegram may reject message_thread_id — retry without it so the indicator at
             # least appears in the main DM view.
@@ -6898,10 +6474,9 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
                     await _action()
                     return
                 except Exception as fallback_exc:
-                    fallback_wait = _telegram_retry_after(fallback_exc)
-                    if fallback_wait is not None:
-                        self._record_send_flood_cooldown(chat_id, fallback_wait)
-                    elif self._is_transient_typing_error(fallback_exc):
+                    if _flood_window.note_flood(self, chat_id, fallback_exc):
+                        return
+                    if self._is_transient_typing_error(fallback_exc):
                         self._record_typing_cooldown(chat_id, fallback_exc)
             elif self._is_transient_typing_error(e):
                 self._record_typing_cooldown(chat_id, e)

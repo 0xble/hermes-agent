@@ -1685,13 +1685,8 @@ def in_ingress_consumer() -> bool:
     return consumer is not None and consumer is asyncio.current_task()
 
 
-# Outbound class of the sends made in the current context. Unlabelled sends are finals, which a
-# platform's volume budget never sheds. Non-final notices and progress bubbles are labelled at their
-# call sites so a platform near a quota can spend its remaining volume on answers.
+# Keep the original send type when an outbox entry is replayed. Unlabelled sends are finals.
 OUTBOUND_FINAL = "final"
-# ``SendResult.error`` for a notice or progress send a platform's volume budget dropped on purpose:
-# final, so no retry, plain-text fallback or delivery-failure notice may spend the budget again.
-SEND_SHED_BY_BUDGET = "daily_budget_shed"
 OUTBOUND_NOTICE = "notice"
 OUTBOUND_PROGRESS = "progress"
 OUTBOUND_TOOL_PROGRESS = "tool_progress"
@@ -1701,7 +1696,7 @@ _OUTBOUND_CLASS: "_contextvars.ContextVar[Optional[str]]" = _contextvars.Context
 
 @contextlib.contextmanager
 def outbound_class(kind: str):
-    """Label sends and edits as notices, tool progress, or expendable cosmetic progress."""
+    """Label sends and edits as notices, tool progress, or cosmetic progress."""
     token = _OUTBOUND_CLASS.set(kind)
     try:
         yield
@@ -2046,9 +2041,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
     supports_code_blocks: bool = False
     # Typing indicator renders TEXT (status line); the gateway then feeds set_status_text().
     supports_status_text: bool = False
-    # Platform adapters may override the regular typing heartbeat cadence. Telegram narrows this
-    # from its own Bot API expiry window; every other adapter keeps the historical 2s default.
-    typing_refresh_interval: float = 2.0
 
     # Can wake a fresh turn AFTER a turn ends (detached-subagent completions); False for stateless
     # adapters (API server). Propagated to ``HERMES_SESSION_ASYNC_DELIVERY`` so tools never promise
@@ -3619,15 +3611,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             cleaned = cleaned.replace(raw, '')
         return list(unique), re.sub(r'\n{3,}', '\n\n', cleaned).strip()
 
-    def _typing_tick_retry_delay(self, result: Any, *, timed_out: bool, failed: bool) -> Optional[float]:
-        """Seconds before retrying one ``_keep_typing`` tick, or ``None`` to wait for the next tick.
-        The 2s default cadence already re-covers a missed tick, so the base adapter never retries."""
-        return None
-
-    def _typing_tick_anchor_before_send(self) -> bool:
-        """Whether a typing tick's deadline starts before its send request."""
-        return False
-
     async def _keep_typing(self, chat_id: str, interval: float = 2.0, metadata=None,
                            stop_event: asyncio.Event | None = None) -> None:
         """Refresh the typing indicator every ``interval`` seconds until cancelled (platform typing
@@ -3643,39 +3626,18 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             while True:
                 if stop_event is not None and stop_event.is_set():
                     return
-                deadline = loop.time() + interval if self._typing_tick_anchor_before_send() else None
                 if not self._typing_is_paused(chat_id, metadata):
-                    retry_used = False
-                    while True:
-                        timed_out = failed = False
-                        result = None
-                        try:
-                            result = await asyncio.wait_for(self.send_typing(chat_id, metadata=metadata),
-                                                           timeout=_send_typing_timeout)
-                        except TimeoutError:
-                            timed_out = True
-                        except Exception as typing_err:
-                            failed = True
-                            logger.debug("[%s] send_typing error (non-fatal): %s", self.name, typing_err)
-                        if deadline is None:
-                            deadline = loop.time() + interval
-                        retry_delay = self._typing_tick_retry_delay(
-                            result, timed_out=timed_out, failed=failed)
-                        # Retry only if the sleep plus a full bounded send still ends before the
-                        # next regular tick; otherwise low intervals send two actions back to back.
-                        remaining = deadline - loop.time()
-                        if (retry_used or retry_delay is None
-                                or remaining <= retry_delay + _send_typing_timeout):
-                            break
-                        retry_used = True
-                        await asyncio.sleep(retry_delay)
-                        if (stop_event is not None and stop_event.is_set()) or self._typing_is_paused(chat_id, metadata):
-                            break
-                if deadline is None:
-                    deadline = loop.time() + interval
+                    try:  # asyncio.timeout: 3.11's wait_for swallows a same-tick cancel (stuck "typing")
+                        async with asyncio.timeout(_send_typing_timeout):
+                            await self.send_typing(chat_id, metadata=metadata)
+                    except TimeoutError:
+                        pass  # Slow network — abandon this tick, stay on schedule.
+                    except Exception as typing_err:
+                        logger.debug("[%s] send_typing error (non-fatal): %s", self.name, typing_err)
                 if stop_event is None:
-                    await asyncio.sleep(max(0.0, deadline - loop.time()))
+                    await asyncio.sleep(interval)
                     continue
+                deadline = loop.time() + interval
                 while not stop_event.is_set():
                     remaining = deadline - loop.time()
                     if remaining <= 0:
@@ -3688,10 +3650,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         finally:
             # A retired owner leaves its live successor's status, pause, phrase and prompt intact.
             if not self._typing_owner_retired(chat_id, metadata, asyncio.current_task()):
-                cancel_retrigger = getattr(self, "_cancel_typing_retrigger", None)
-                if cancel_retrigger is not None:
-                    with contextlib.suppress(Exception):
-                        cancel_retrigger(chat_id, metadata)
                 # A send_typing after an outer stop_typing() may have recreated the platform loop.
                 await self._stop_typing_quietly(chat_id, metadata)
                 self._typing_paused.discard(scope)
@@ -3711,10 +3669,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
                 await asyncio.wait_for(asyncio.shield(typing_task), timeout=timeout)
             return
-        cancel_retrigger = getattr(self, "_cancel_typing_retrigger", None)
-        if cancel_retrigger is not None:
-            with contextlib.suppress(Exception):
-                cancel_retrigger(chat_id, metadata)
         call_typing_with_metadata(self.pause_typing_for_chat, chat_id, metadata=metadata)
         try:
             if typing_task is not None and not typing_task.done():
@@ -4159,9 +4113,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
 
     def _send_retry_is_final(self, result: SendResult) -> bool:
         """True when a failed send must be returned as-is: neither a retry nor the plain-text
-        fallback can fix it (a structured auth/target refusal, or a non-final send a platform's
-        volume budget shed on purpose)."""
-        return getattr(result, "error", None) == SEND_SHED_BY_BUDGET
+        fallback can fix it (a structured auth/target refusal). Default: never."""
+        return False
 
     @staticmethod
     def _is_partial_delivery(result: SendResult) -> bool:
@@ -5109,7 +5062,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             return None
         if getattr(event, "voice_consult", False) and not getattr(event, "voice_text_mirror", False):
             return None  # a voice-only consult's reply never posts here
-        kwargs: dict[str, Any] = {"interval": self.typing_refresh_interval, "metadata": metadata}
+        kwargs: dict[str, Any] = {"metadata": metadata}
         if self._accepts_kwarg(self._keep_typing, "stop_event", var_kw=False, unknown=True):
             kwargs["stop_event"] = interrupt_event
         return asyncio.create_task(self._keep_typing(event.source.chat_id, **kwargs))

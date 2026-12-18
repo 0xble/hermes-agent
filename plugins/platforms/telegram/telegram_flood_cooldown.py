@@ -10,14 +10,13 @@ Each window is now also written to ``telegram_flood_cooldown_<bot id>.json`` in 
 profile home (``_update_receipt_dir``, resolved when the adapter is constructed inside that
 profile's scope, because one gateway serves many profiles and bots). The first window check after
 boot loads it once. This is durable runtime state, not an ephemeral lease: it outlives the process
-on purpose, and every entry expires on its own (wall-clock deadline, capped like the in-memory
-window). A copy restored onto another machine or after a clock jump is therefore ignored or
-clamped, never a long silence.
+on purpose. The recorded expiry includes long Telegram penalties, subject to a sanity bound.
 """
 
 import asyncio
 import json
 import logging
+import math
 import time
 from typing import Any, Optional
 
@@ -26,8 +25,8 @@ from plugins.platforms.telegram.telegram_ids import normalize_telegram_chat_id
 
 logger = logging.getLogger("plugins.platforms.telegram.adapter")
 
-# Longest window armed by one refusal: longer penalties are handed to the delivery ledger's own timer.
-_MAX_WINDOW_SECONDS = 300.0
+# Telegram has issued multi-hour waits. Probing again after five minutes extends those penalties.
+_MAX_WINDOW_SECONDS = 24 * 60 * 60
 
 
 def _bot_id(adapter: Any) -> Optional[str]:
@@ -59,10 +58,11 @@ def _windows(adapter: Any) -> dict[str, float]:
         return until
     now, loop_now = time.time(), asyncio.get_running_loop().time()
     for chat, deadline in saved.items() if isinstance(saved, dict) else ():
-        if not isinstance(deadline, (int, float)) or deadline <= now:
+        if not isinstance(deadline, (int, float)) or not math.isfinite(deadline) or deadline <= now:
             continue
-        # Clamp: a wall-clock jump back must not turn a few minutes into hours of silence.
-        resumed = loop_now + min(float(deadline) - now, _MAX_WINDOW_SECONDS)
+        # Keep the native short clamp for implausible dates after a restore or clock change.
+        remaining = deadline - now
+        resumed = loop_now + (remaining if remaining <= _MAX_WINDOW_SECONDS else 300.0)
         until[str(chat)] = max(until.get(str(chat), 0.0), resumed)
         logger.warning("[Telegram] Flood window for chat %s carried over from the previous run (%.0fs left)",
                        chat, resumed - loop_now)
@@ -119,8 +119,19 @@ class TelegramFloodCooldownMixin:
         unchanged) instead of firing more requests into a penalty Telegram lengthens while it is hammered."""
         from plugins.platforms.telegram.adapter import _flood_cap_result
         until = _windows(self)
-        until[str(normalize_telegram_chat_id(chat_id))] = (
-            asyncio.get_running_loop().time() + max(1.0, min(float(wait), _MAX_WINDOW_SECONDS)))
+        key = str(normalize_telegram_chat_id(chat_id))
+        now = asyncio.get_running_loop().time()
+        seconds = float(wait)
+        if not math.isfinite(seconds) or seconds <= 0:
+            seconds = 1.0
+        # Concurrent refusals can arrive out of order. Never shorten an existing wait.
+        wait = max(seconds, until.get(key, now) - now)
+        expires = now + min(wait, _MAX_WINDOW_SECONDS)
+        if expires > until.get(key, 0.0):
+            # The profile monitor can route an alert outside a blocked chat even before the JSON flush.
+            logger.warning("[Telegram] Telegram chat %s refused with retry_after=%.3fs (until %.3f)",
+                           key, seconds, time.time() + (expires - now))
+        until[key] = expires
         _schedule_persist(self)
         return _flood_cap_result(wait)
 

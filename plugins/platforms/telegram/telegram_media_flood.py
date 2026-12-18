@@ -162,7 +162,7 @@ class TelegramMediaFloodMixin:
             return None
         if isinstance(error, _KnownFloodWindow):  # refused locally: the window is already armed
             return await self._defer_media_upload(redo, source, wait, _flood_cap_result(wait), what, (chat_id, metadata))
-        if stage == 0 and wait <= self._flood_inline_wait_cap(chat_id):
+        if stage == 0 and wait <= _FLOOD_INLINE_WAIT_CAP_SECS:
             logger.warning("[%s] Telegram flood control on %s, retrying in %.1fs", self.name, what, wait)
             if wait > 0:  # siblings queued on the chat lock must not fire into the window this one waits out
                 self._record_send_flood_cooldown(chat_id, wait)
@@ -193,7 +193,7 @@ class TelegramMediaFloodMixin:
                 if wait is None:
                     yield
                     return
-                if stage == 0 or waits >= _MAX_WINDOW_WAITS or (stage == 1 and wait > self._flood_inline_wait_cap(chat_id)):
+                if stage == 0 or waits >= _MAX_WINDOW_WAITS or (stage == 1 and wait > _FLOOD_INLINE_WAIT_CAP_SECS):
                     raise _KnownFloodWindow(wait)
             waits += 1
             await asyncio.sleep(wait)
