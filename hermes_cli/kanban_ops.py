@@ -113,6 +113,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             "rate_limited": res.rate_limited,
             "skipped_locked": res.skipped_locked,
             "memory_pressure": res.memory_pressure,
+            "load_hold": list(res.load_hold) if res.load_hold else None,
             "suppression": kbd.describe_suppression([res]),
         }, ascii=True)
         return 0

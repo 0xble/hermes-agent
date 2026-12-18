@@ -1,7 +1,7 @@
 # Kanban card dispatch hardening
 
 Fork patch identity: `kanban-card-dispatch`.
-Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/kanban_db/test_worktree_anchor.py`, `tests/hermes_cli/test_kanban_worktree_teardown.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`, `tests/hermes_cli/test_kanban_pr_acceptance_refusals.py`, `tests/hermes_cli/test_kanban_pr_acceptance_superseded.py`, `tests/gateway/test_kanban_dispatcher_cadence.py`, `tests/gateway/test_session_kanban_review_skill.py`.
+Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/test_kanban_load_guard.py`, `tests/hermes_cli/kanban_db/test_worktree_anchor.py`, `tests/hermes_cli/test_kanban_worktree_teardown.py`, `tests/hermes_cli/test_kanban_infrastructure_worker_loss.py`, `tests/hermes_cli/test_kanban_managed_worker_loss.py`, `tests/hermes_cli/test_kanban_pre_execution_loss.py`, `tests/gateway/test_kanban_notifier.py`, `tests/gateway/test_kanban_result_exit.py`, `tests/hermes_cli/test_kanban_worker_argv_safe_path.py`, `tests/hermes_cli/test_kanban_specify.py`, `tests/hermes_cli/test_kanban_pr_acceptance.py`, `tests/hermes_cli/test_kanban_pr_acceptance_refusals.py`, `tests/hermes_cli/test_kanban_pr_acceptance_superseded.py`, `tests/gateway/test_kanban_dispatcher_cadence.py`, `tests/gateway/test_session_kanban_review_skill.py`.
 
 ## Required behavior
 
@@ -30,6 +30,13 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
   are not charged. This replaces the memory-derived default (MemTotal / 512 MiB clamped to [2, 8],
   uncapped where memory was unreadable). The memory-pressure guard still holds spawns back on a
   Linux host short of memory.
+- An opt-in host-load guard holds new spawns while the 5-minute load average exceeds
+  `kanban.max_load_per_cpu` x logical CPUs (off by default, since holding spawns lowers effective
+  concurrency; 1.5 is the suggested value), because a count cap can't see how heavy
+  each worker is: on 2026-12-17 dispatch drove the 28-CPU Mac Studio from load ~8 to 55-80 under
+  `max_in_progress: 20`. Running work continues. Each held ready card gets one `load_held` event per
+  hold episode, and its next `claimed` event marks the resume. An unreadable load average holds
+  nothing, and `0` leaves the guard off.
 - A gateway-enforced Stop is reclaimed as infrastructure without charging the ticket's retry
   budget. Evidence is the system Stop exit code (79) or an exact-run `worker_lost` record from the
   owner's latched Stop. A matching terminal worker result takes precedence. An EOF or malformed
