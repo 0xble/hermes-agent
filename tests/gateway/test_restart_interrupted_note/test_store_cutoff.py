@@ -3,15 +3,88 @@
 import asyncio
 import threading
 import time
+from unittest.mock import patch
 
 import pytest
 
 from gateway.config import GatewayConfig
+from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.run_runtime import STOP_TAIL_RESERVE_SECONDS
 from gateway.run_shutdown import GatewayShutdownMixin
 from gateway.session import SessionStore
 from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("successor", [False, True])
+async def test_failed_admission_cannot_mark_a_finished_or_replaced_turn(tmp_path, successor):
+    runner, _ = make_restart_runner()
+    store = runner.session_store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    source = make_restart_source()
+    key = store.get_or_create_session(source).session_key
+    event = MessageEvent(text="hello", source=source)
+    try:
+        with patch.object(store, "_save_entry", side_effect=OSError("temporary write failure")):
+            assert not await runner._mark_durable_active_turn(event, key)
+        old = event._gateway_active_turn_token
+        current = store.mark_turn_active(key) if successor else None
+        assert await runner._clear_durable_active_turn(event) is not successor
+        assert store.mark_resume_pending_many([(key, old, True)], shutdown_deadline=time.monotonic() + 5) == []
+        assert store._entries[key].active_turn_token == current
+        assert store.get_resume_pending_marker(key) is None
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["admission", "save_timeout", "no_token"])
+async def test_interrupted_human_keeps_notice_when_marker_write_fails(tmp_path, failure):
+    runner, adapter = make_restart_runner()
+    store = runner.session_store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    source = make_restart_source(chat_id="cut")
+    entry = store.get_or_create_session(source)
+    key = entry.session_key
+    event = MessageEvent(text="hello", source=source)
+    runner._running_agents = {key: object()}
+    runner._session_state(key).turn.event = event
+    runner._s2_note_session_keys = {key, "finished"}
+    ctx = GatewayShutdownMixin._StopContext(lambda: 0, started_at=time.monotonic())
+    ctx.deadline = time.monotonic() + STOP_TAIL_RESERVE_SECONDS + 5
+    entered, release = threading.Event(), threading.Event()
+    save = store._save
+
+    def slow_save():
+        entered.set()
+        assert release.wait(10)
+        save()
+
+    try:
+        if failure == "admission":
+            with patch.object(store, "_save_entry", side_effect=OSError("temporary write failure")):
+                assert not await runner._mark_durable_active_turn(event, key)
+            assert entry.active_turn_token is None
+        elif failure == "save_timeout":
+            assert await runner._mark_durable_active_turn(event, key)
+            store._save = slow_save
+        await asyncio.wait_for(runner._prepare_interrupted_turn_recovery(ctx), 7)
+        if failure == "save_timeout":
+            assert entered.is_set() and ctx.store_recovery_owed
+        assert [chat for chat, *_ in adapter.sent_calls] == ["cut"]
+        if failure == "admission":
+            assert key in runner._s2_note_delivered_keys
+            fresh = SessionStore(store.sessions_dir, store.config)
+            try:
+                assert fresh.get_resume_pending_marker(key)
+            finally:
+                fresh.close_all_db_handles()
+        else:
+            assert runner._s2_note_claimed_keys[key] == ("fallback",)
+    finally:
+        release.set()
+        if executor := getattr(runner, "_housekeeping_executor", None):
+            executor.shutdown(wait=True)
+        store.close_all_db_handles()
 
 
 @pytest.mark.asyncio

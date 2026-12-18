@@ -201,7 +201,7 @@ class SessionLifecycleMixin:
                 if time.monotonic() >= deadline:
                     raise ShutdownStoreDeadlineExceeded("Restart note write expired before entering the store")
                 if (entry is None or not entry.resume_pending or entry.suspended
-                    or not entry.active_turn_token or entry.active_turn_token != entry.resume_turn_id
+                    or not entry.resume_turn_id or entry.turn_owner_token != entry.resume_turn_id
                     or expected != (entry.session_id, entry.resume_marker_token, entry.last_resume_marked_at)):
                     return False
             if entry is None or mutate(entry) is False:
@@ -259,18 +259,22 @@ class SessionLifecycleMixin:
         if touched is not None:
             entry.updated_at = touched
 
-    def mark_turn_active(self, session_key: str, *, human: bool = True) -> Optional[str]:
+    def mark_turn_active(self, session_key: str, *, human: bool = True, token: Optional[str] = None) -> Optional[str]:
         """Persist exact ownership of the running agent turn; returns the opaque token for
         :meth:`clear_turn_active`. Re-marking replaces the previous token so a stale asynchronous
         unwind cannot clear a newer turn."""
-        token = uuid.uuid4().hex
+        token = token or uuid.uuid4().hex
         with self._lock:
             entry = self._entry_locked(session_key)
             if entry is None:
                 return None
             # Aware UTC, unlike the local wall clock elsewhere: the next process compares it with
             # epoch transcript timestamps and may run in another zone (DST, container vs unit TZ).
+            # Admission continues on I/O failure. Retain its identity for a fenced shutdown
+            # retry, without publishing a failed write as a durable active-turn marker.
+            entry._unsaved_turn_token = token if not entry.active_turn_token else None
             self._set_turn_marker_locked(session_key, entry, token, datetime.now(UTC), human=human)
+            entry._unsaved_turn_token = None
         return token
 
     def clear_turn_active(self, session_key: str, token: str) -> bool:
@@ -278,6 +282,9 @@ class SessionLifecycleMixin:
         newer turn owns it."""
         with self._lock:
             entry = self._entry_locked(session_key)
+            if entry is not None and entry._unsaved_turn_token == token:
+                entry._unsaved_turn_token = None
+                return True
             if entry is None or entry.active_turn_token != token:
                 return False
             self._set_turn_marker_locked(session_key, entry, None, None)
@@ -446,7 +453,7 @@ class SessionLifecycleMixin:
                 entry = self._entries.get(session_key)
                 if entry is None or entry.suspended:
                     continue  # never override an explicit suspension (hard forced-wipe)
-                if shutdown_deadline is not None and (not turn_id or entry.active_turn_token != turn_id):
+                if shutdown_deadline is not None and (not turn_id or entry.turn_owner_token != turn_id):
                     continue  # a queued shutdown write no longer owns this turn
                 marked.append(session_key)
                 human = bool(human)
@@ -725,7 +732,7 @@ class SessionLifecycleMixin:
                 # A drained turn can keep its own token until delivery is ledgered; any
                 # other token belongs to a successor whose marker this clear must not touch.
                 if (not expected_turn_id or entry.resume_turn_id != expected_turn_id
-                        or entry.active_turn_token not in (None, expected_turn_id)):
+                        or entry.turn_owner_token not in (None, expected_turn_id)):
                     return False
             if not entry.resume_pending:
                 return False

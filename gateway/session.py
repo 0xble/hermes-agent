@@ -570,6 +570,8 @@ class SessionEntry:
     # Durable marker of the executing turn; CAS-cleared on normal unwind, left behind by
     # SIGKILL/OOM so unclean startup recovers the exact session instead of guessing.
     active_turn_token: Optional[str] = None
+    # Process-only ownership after a failed admission save. Never serialize it as crash evidence.
+    _unsaved_turn_token: Optional[str] = field(default=None, kw_only=True, repr=False, compare=False)
     active_turn_started_at: Optional[datetime] = None
     active_turn_human: bool = True
     # Zero-cut handover ownership; omitted from legacy JSON when unset so flag-off routing stays byte-identical.
@@ -633,6 +635,11 @@ class SessionEntry:
         "is_fresh_reset", "was_auto_reset", "auto_reset_reason", "reset_had_activity",
         "prev_session_id",
     )
+
+    @property
+    def turn_owner_token(self) -> Optional[str]:
+        """The live turn fence. Only active_turn_token survives a process exit."""
+        return self.active_turn_token or self._unsaved_turn_token
 
     def to_dict(self) -> dict[str, Any]:
         if self.incognito:

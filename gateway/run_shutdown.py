@@ -932,7 +932,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                     if getattr(_event, "_gateway_active_turn_session_key", None) == _sk:
                         _turn_id = _event._gateway_active_turn_token
                     else:
-                        logger.warning("%s skipped %s: no admitted durable turn token to fence a late write", log_prefix, _sk)
+                        logger.warning("%s skipped %s: no admitted turn token to fence a late write", log_prefix, _sk)
                         continue
                 markers.append((_sk, _turn_id, _human))
         # One awaited durable write still finishes before the drain (or interruption).
@@ -2258,11 +2258,16 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                 event._gateway_shutdown_recovery_owed = True
 
     async def _prepare_interrupted_turn_recovery(self: Any, ctx: GatewayShutdownMixin._StopContext) -> None:
-        from gateway.run import GatewayRunner
+        from gateway.run import GatewayRunner, _AGENT_PENDING_SENTINEL
 
         # Mark resume_pending BEFORE interrupting so the next message auto-resumes (stuck sessions
         # still escalate via .restart_failure_counts). CURRENT _running_agents, not the drain snapshot.
         bounded_store = getattr(ctx, "deadline", None) is not None
+        # The initial broadcast skipped these human turns. Their notice is still owed if
+        # the store cannot save a marker, but never for a drained or replaced agent.
+        suppressed = set(getattr(self, "_s2_note_session_keys", ()))
+        running = {key: agent for key, agent in self._running_agents.items()
+                   if agent is not _AGENT_PENDING_SENTINEL and key in suppressed} if bounded_store else {}
         note_markers = {}
         if bounded_store and self._running_agents:
             GatewayShutdownMixin._flag_shutdown_recovery_owed(self)
@@ -2281,21 +2286,20 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             _marked_keys = await GatewayRunner._mark_running_sessions_resume_pending(self, "mark_resume_pending")
         else:
             _marked_keys = []
-        # This is the last transport-connected phase for the interrupted human turn. It is intentionally
-        # independent of the ordinary restart-notification opt-out and is durable/deduplicated by the row.
-        # Only turns still marked resume-pending after the drain can need an interruption note. A
-        # human turn may finish during the graceful drain and be removed from _running_agents before
-        # the timeout phase; do not resurrect the pre-drain candidate as a fallback notice.
-        _s2_candidates = set(getattr(self, "_s2_note_session_keys", set())) & set(_marked_keys)
+        _s2_candidates = suppressed.intersection(_marked_keys)
+        if bounded_store:
+            _s2_candidates = {key for key, agent in running.items() if self._running_agents.get(key) is agent}
         self._s2_note_delivered_keys = set()
         self._s2_note_failed_keys = set()
         self._s2_note_claimed_keys = {}
         self._s2_note_send_started_keys = set()
         self._s2_note_ambiguous_keys = set()
+        if bounded_store:
+            self._fence_unsent_shutdown_notes(_s2_candidates.difference(_marked_keys))
         if bounded_store and _marked_keys:
             async def send_notes(deadline):
                 return await self._send_interrupted_turn_notes(
-                    _marked_keys, shutdown_fallback_keys=_s2_candidates,
+                    _marked_keys, shutdown_fallback_keys=_s2_candidates.intersection(_marked_keys),
                     timeout=max(0.01, deadline - time.monotonic() - 0.25),
                     store=GatewayShutdownMixin._shutdown_session_writer(self, note_deadline=deadline),
                     shutdown_markers=note_markers,
@@ -2304,7 +2308,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             if await wait_for_shutdown_store_phase(ctx, "interrupted-turn notes", send_notes, limit=2.0) is None:
                 # The miss pass may itself have been cut off waiting on the store lock.
                 self._fence_unsent_shutdown_notes(_s2_candidates)
-        elif _s2_candidates:
+        elif not bounded_store and _s2_candidates:
             await self._send_interrupted_turn_notes(
                 _marked_keys, shutdown_fallback_keys=_s2_candidates,
             )
