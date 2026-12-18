@@ -1186,20 +1186,9 @@ def _check_create_policy(
     ctx = contextvars.copy_context()
 
     def dispatch() -> None:
-        from agent.incognito import current_session_id, incognito_scope, is_incognito
-
-        # Off-turn calls have registry provenance but no bound storage or nested hook scope.
-        origin = current_session_id() if is_incognito() and current_session_id() else session_id
-        with incognito_scope(enabled=False, session_id=origin):
-            try:
-                for decision in invoke_hook("kanban_task_pre_create", **payload):
-                    if isinstance(decision, dict) and decision.get("action") == "block":
-                        raise ValueError(decision.get("message") or "Kanban creation refused by plugin")
-            except (Exception, asyncio.CancelledError):
-                if not is_incognito():
-                    raise
-                # Both exception diagnostics and intentional vetoes can quote the private body.
-                raise ValueError("Kanban creation refused in a private scope") from None
+        for decision in invoke_hook("kanban_task_pre_create", **payload):
+            if isinstance(decision, dict) and decision.get("action") == "block":
+                raise ValueError(decision.get("message") or "Kanban creation refused by plugin")
 
     def call() -> None:
         ctx.run(dispatch)

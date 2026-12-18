@@ -104,15 +104,11 @@ def test_local_backend_and_strict_mode_do_not_fetch(monkeypatch, tmp_path, remot
 
 
 def test_remote_fetch_uses_resolved_document_cache(monkeypatch, tmp_path, remote_env):
-    from agent.incognito import incognito_scope
-
-    private_root = tmp_path / "private-interval"
-    private_cache = private_root / "cache" / "documents"
-    monkeypatch.setattr("agent.incognito_private_dir.private_path_for_current_session", lambda: private_root)
-    monkeypatch.setattr("gateway.platforms.base.get_document_cache_dir", lambda: private_cache)
-    with incognito_scope(True, session_id="private-media"):
-        delivered = BasePlatformAdapter.filter_media_delivery_paths([("/home/agent/out/report.txt", False)])
-    assert delivered and Path(delivered[0][0]).parent == private_cache
+    cache_root = tmp_path / "custom"
+    cache_dir = cache_root / "cache" / "documents"
+    monkeypatch.setattr("gateway.platforms.base.get_document_cache_dir", lambda: cache_dir)
+    delivered = BasePlatformAdapter.filter_media_delivery_paths([("/home/agent/out/report.txt", False)])
+    assert delivered and Path(delivered[0][0]).parent == cache_dir
     assert Path(delivered[0][0]).read_bytes() == b"hello from sandbox"
 
 

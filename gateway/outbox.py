@@ -54,13 +54,10 @@ _DESCRIPTOR_ERRNOS = {errno.EMFILE, errno.ENFILE}
 
 
 def store_for(home: Path) -> Outbox:
-    from agent.incognito import is_incognito
-    private = is_incognito()
-    from gateway.incognito import private_topic
-    key = str(Path(home).resolve()) + ((":incognito:" + (private_topic() or "unbound")) if private else "")
+    key = str(Path(home).resolve())
     with _STORES_LOCK:
         if key not in _STORES:
-            _STORES[key] = Outbox(home, private=private)
+            _STORES[key] = Outbox(home)
         return _STORES[key]
 
 
@@ -706,14 +703,9 @@ class OutboxRow:
 
 
 class Outbox:
-    def __init__(self, home: Path, *, private: bool = False):
-        self._private = private
-        from gateway.incognito import private_topic
-        self._private_topic = private_topic() if private else None
+    def __init__(self, home: Path):
         self.path = Path(home) / "gateway-outbox.db"
-        # A private RAM store shares the public path only as its namespace. Process-wide
-        # sweep, recovery and in-flight registries key on identity to keep the stores apart.
-        self.identity: Any = ("private", self._private_topic, self.path) if private else self.path
+        self.identity = self.path
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._db() as db:
             db.executescript("""
@@ -785,11 +777,6 @@ class Outbox:
             yield db
 
     def _connect(self) -> sqlite3.Connection:
-        if self._private:
-            from gateway.incognito import ram_connect
-            db = ram_connect("outbox:" + str(self.path), topic=self._private_topic)
-            db.row_factory = sqlite3.Row
-            return db
         db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
         db.execute("PRAGMA busy_timeout=5000")
         # SQLite's journal-mode switch may report BUSY immediately even with a

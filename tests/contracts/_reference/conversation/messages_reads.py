@@ -233,10 +233,6 @@ class MessageReadsMixin(MessageBase):
         return _messages(conversation_dicts(rows, include_lineage=request.include_lineage, repair_alternation=request.repair_alternation,
                                             include_row_ids=request.include_row_ids, include_summary_markers=request.repair_alternation))
 
-    def read_resident_conversation(self, session_id: SessionId) -> tuple[ConversationMessage, ...]:
-        # An in-memory store is always resident, and every verb runs under the backend lock.
-        return self.read_conversation(session_id, ConversationRequest(repair_alternation=True))
-
     def read_resume_conversations(self, session_id: SessionId) -> ResumeConversations:
         scope = self._backend.scope
         pairs = self._pairs(scope, resume_lineage(self._backend, scope, str(session_id)))

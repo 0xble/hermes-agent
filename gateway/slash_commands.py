@@ -218,7 +218,6 @@ def _home_thread_from_source(source) -> Optional[str]:
     return None if synthetic else str(thread_id)
 
 
-from gateway.slash_commands_incognito import GatewayIncognitoCommandsMixin
 
 
 def _local_audio_status_lines(source) -> list[str]:
@@ -235,7 +234,6 @@ def _local_audio_status_lines(source) -> list[str]:
 class GatewaySlashCommandsMixin(
     GatewayLoginCommandsMixin,
     GatewayModelCommandsMixin,
-    GatewayIncognitoCommandsMixin,
     GatewaySessionCommandsMixin,
     GatewayStatusCommandsMixin,
     GatewayGoalCommandsMixin):

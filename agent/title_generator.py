@@ -19,13 +19,11 @@ from collections import OrderedDict
 from contextlib import suppress
 from dataclasses import dataclass
 from contextvars import Context, copy_context
-from functools import wraps
 from typing import Any, Callable, Optional
 
 from agent.auxiliary_client import call_llm
 from agent.context_compressor import LEGACY_SUMMARY_PREFIX
 from agent.delegation_context import is_dispatcher_owned_worker_context
-from agent.incognito import incognito_scope, is_incognito
 from session_rules.turns import flatten_message_text
 
 logger = logging.getLogger(__name__)
@@ -805,8 +803,6 @@ def _clean_title(text: str, source: str = "") -> Optional[str]:
 
 def _safe_callback(callback: Optional[Callable], args: tuple, log_fmt: str, label: str) -> None:
     """Invoke an optional consumer callback, never raising."""
-    if is_incognito():
-        return
     try:
         if callback is not None:
             callback(*args)
@@ -832,7 +828,7 @@ def _notify_title(
     extras (``display_title``, ``icon``) are passed only when the callback's signature binds them.
     ``fallback`` marks a title settled without the model (every title model failed): only a callback
     that declares the keyword is told, so a consumer that renders every call is not repeated."""
-    if title_callback is None or is_incognito():
+    if title_callback is None:
         return
     try:
         extras = {k: v for k, v in (("display_title", display_title), ("icon", icon)) if v is not None}
@@ -1208,18 +1204,6 @@ def _persistence_of(session_db, persistence):
     return session_db if isinstance(session_db, Persistence) else None
 
 
-def _title_session_boundary(method):
-    """Bind live session privacy before title history, auxiliaries or callbacks."""
-    @wraps(method)
-    def wrapped(session_db, session_id, *args, **kwargs):
-        with incognito_scope(False, session_id):
-            if is_incognito():
-                return None
-            return method(session_db, session_id, *args, **kwargs)
-    return wrapped
-
-
-@_title_session_boundary
 def apply_subagent_title(session_db, session_id: str, goal: str, *, persistence=None) -> Optional[str]:
     """Title a delegate run ``Subagent: <goal's first line>`` at ``derived`` authority. No model call:
     runs fan out in bulk, and the prefix alone is what tells them apart from conversations wherever
@@ -1235,7 +1219,6 @@ def apply_subagent_title(session_db, session_id: str, goal: str, *, persistence=
         return None
 
 
-@_title_session_boundary
 def apply_instant_title(
     session_db, session_id: str, user_message: str, title_callback: Optional[TitleCallback] = None,
     title_preview: str | None = None, *, persistence=None,
@@ -1358,7 +1341,6 @@ def _settle_failed_title(
     spawn_context_thread(retry_later, name="auto-title-later").start()
 
 
-@_title_session_boundary
 def auto_title_session(  # health: allow CC -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
     session_db,
     session_id: str,
@@ -1431,8 +1413,6 @@ def auto_title_session(  # health: allow CC -- carried verbatim from the v0.23.5
                 link_context=link_context, reply_excerpt=reply_excerpt, **icon_kwargs,
             )
         model_failed = _every_model_failed(title, fallback_only, runtime_validator)
-        if is_incognito(session_id):
-            return
         source = "llm"
         # The prompt's recent-name sample is not a uniqueness check: older topics still exist.
         duplicate = False
@@ -1598,22 +1578,17 @@ def defer_title_completion_retry(
     Eager attempts can abstain even when the opener passes the cheap subject heuristic.
     Wait off the turn's critical path for that attempt, then reuse the completed reply.
     """
-    if is_incognito(session_id):
-        return None
     origin = getattr(upgrade, "_hermes_title_context", None)
     if isinstance(origin, Context):
         return origin.copy().run(
             _defer_title_completion_retry, upgrade, session_db, session_id, user_message, **title_kwargs,
         )
-    with incognito_scope(False, session_id):
-        return _defer_title_completion_retry(upgrade, session_db, session_id, user_message, **title_kwargs)
+    return _defer_title_completion_retry(upgrade, session_db, session_id, user_message, **title_kwargs)
 
 
 def _defer_title_completion_retry(
     upgrade: threading.Thread, session_db, session_id: str, user_message: str, **title_kwargs,
 ) -> Optional[threading.Thread]:
-    if is_incognito(session_id):
-        return None
     if upgrade.ident is None:
         return upgrade
     history = title_kwargs.get("conversation_history")
@@ -1621,22 +1596,18 @@ def _defer_title_completion_retry(
         return None
 
     def retry_with_reply():
-        with incognito_scope(False, session_id):
-            if is_incognito():
-                return
-            upgrade.join()
-            persistence = _persistence_of(session_db, title_kwargs.get("persistence"))
-            if (is_incognito() or _has_upgraded_title(session_db, session_id, persistence=persistence)
-                    or not _latest_assistant_excerpt(history)):
-                return
-            logger.info("Retrying opening title after reply: session=%s", session_id)
-            auto_title_session(session_db, session_id, user_message, **title_kwargs)
+        upgrade.join()
+        persistence = _persistence_of(session_db, title_kwargs.get("persistence"))
+        if (_has_upgraded_title(session_db, session_id, persistence=persistence)
+                or not _latest_assistant_excerpt(history)):
+            return
+        logger.info("Retrying opening title after reply: session=%s", session_id)
+        auto_title_session(session_db, session_id, user_message, **title_kwargs)
 
     from agent.memory_provider import spawn_context_thread
     return spawn_context_thread(retry_with_reply, name="auto-title-reply")
 
 
-@_title_session_boundary
 def maybe_auto_title(
     session_db,
     session_id: str,
@@ -1714,8 +1685,7 @@ def maybe_auto_title(
     upgrade = spawn_context_thread(target, name="auto-title", args=args, kwargs=kwargs)
     if persistence is not None:
         weakref.finalize(upgrade, hold.close)
-    # The original and its completion retry belong to the same initiating work,
-    # even if retry construction happens after an entire private interval.
+    # A completion retry must run in the original caller’s context.
     setattr(upgrade, "_hermes_title_context", copy_context())
     # A self-hosted endpoint still waits for the turn. Otherwise only an opener that names no
     # subject waits, so a clear request is titled immediately and a link or image can use the reply.

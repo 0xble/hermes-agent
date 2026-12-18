@@ -159,12 +159,14 @@ def test_release_handed_off_receipts_is_one_write(store):
     assert counts == {"write": 1, "read": 1}
 
 
-def test_privacy_after_local_reset_uses_only_new_prefix(store):
+def test_handoff_after_local_reset_uses_only_new_prefix(store):
     from persistence.conversation.messages import NewMessage
 
     seed(store, reserved(make_binding()))
     store.messages.append(SessionId(SID), NewMessage(role="user", content="before reset", timestamp=1.0))
     store.bindings.reset_target(epoch=1, parent_session_id=SessionId(SID), entry=_child_entry("child-2"))
     store.messages.append(SessionId("child-2"), NewMessage(role="user", content="new prefix", timestamp=2.0))
-    result = store.runtime.enter_privacy(SID, lambda prefix: [message.content for message in prefix])
+    owner, tip = store.bindings.handoff_head(SessionId(SID))
+    assert owner == SID and tip == "child-2"
+    result = [message.content for message in store.messages.read_conversation(tip)]
     assert result == ["new prefix"]

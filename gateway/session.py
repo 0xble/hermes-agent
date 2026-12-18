@@ -604,8 +604,6 @@ class SessionEntry:
     model_role: Optional[str] = None
     attended_pinned: bool = False
     attended_pin_until: Optional[float] = None
-    incognito: bool = False
-    _incognito_persisted: Optional[dict[str, Any]] = field(default=None, repr=False)
     # Temporary progress cards still on the platform: ``{"chat_id", "message_id", "pid"}``, plus
     # ``attempts`` once a boot delete has failed. Their
     # deletion is an in-memory post-delivery callback a restart drops, so boot deletes the cards a
@@ -632,9 +630,6 @@ class SessionEntry:
     )
 
     def to_dict(self) -> dict[str, Any]:
-        if self.incognito:
-            from copy import deepcopy
-            return deepcopy(self._incognito_persisted)
         result = {
             "session_key": self.session_key, "session_id": self.session_id,
             "created_at": self.created_at.isoformat(), "updated_at": _local_iso(self.updated_at),
@@ -992,7 +987,6 @@ class AsyncSessionStore:
         return _offloaded
 
 
-from gateway.session_incognito import SessionIncognitoMixin
 
 
 class _SessionStoreLock(MemoryLock):
@@ -1006,7 +1000,7 @@ class _SessionStoreLock(MemoryLock):
 
 
 class SessionStore(
-    SessionIncognitoMixin, SessionPersistenceMixin, SessionRecoveryMixin, SessionLifecycleMixin, SessionTranscriptMixin,
+    SessionPersistenceMixin, SessionRecoveryMixin, SessionLifecycleMixin, SessionTranscriptMixin,
     SessionPromptPinMixin,
 ):
     """Session routing index + transcripts: SQLite through the storage interface, legacy JSONL fallback."""
@@ -1217,10 +1211,6 @@ class SessionStore(
         self._ensure_loaded()
         with self._lock:
             observed = self._entries.get(session_key)
-        if observed is not None and observed.incognito and not force_new:
-            return observed  # private compression and activity never rotate the durable prefix
-        if observed is not None and observed.incognito and force_new:
-            self.set_incognito(session_key, False)
         # Phase 1b (no lock): compression tip + stale check + explicit suspension.
         checks = None
         if not force_new and observed is not None:
@@ -1489,9 +1479,6 @@ class SessionStore(
             if (getattr(entry, field_name) == cleaned and
                     (cleaned is None or getattr(entry, scope_name) == scope)):
                 return "noop", None, None
-            if entry.incognito:
-                _publish(entry, None)
-                return "noop", None, None
             return "write", replace(entry, **values).to_dict(), None
 
         self._persist_entry_candidate(session_key, _prepare, _publish)
@@ -1540,12 +1527,6 @@ class SessionStore(
 
     def reset_session(self, session_key: str, display_name: Optional[str] = None) -> Optional[SessionEntry]:
         """Force reset a session, creating a new session ID."""
-        if self.incognito_enabled(session_key):
-            self.set_incognito(session_key, False)
-            from agent.incognito import is_incognito
-            if is_incognito():
-                from contextvars import Context
-                return Context().run(self.reset_session, session_key)
         self._ensure_loaded()
         with self._lock:
             old_entry = self._entries.get(session_key)

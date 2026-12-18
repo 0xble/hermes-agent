@@ -386,9 +386,6 @@ class GatewaySessionCommandsMixin:
             _sid = old_entry.session_id                    # in the owning profile's store
             await asyncio.to_thread(lambda: forget_saved(stores._persistence_for_session_id(_sid), _sid))
         await self._cleanup_old_agent_for_reset(session_key)
-        getattr(self, "_incognito_gateway_snapshots", {}).pop(session_key, None)
-        parked = getattr(self, "_incognito_parked_agents", {}).pop(session_key, None)
-        self._release_parked_incognito_agent(session_key, parked)
         self._evict_cached_agent(session_key)
         # Conversation boundary: ALL conversation-scoped per-session state + security state in one
         # funnel call (see _CONVERSATION_SCOPED_STATE in gateway/run.py).
@@ -402,24 +399,11 @@ class GatewaySessionCommandsMixin:
                                       parent_session_id=str(getattr(old_entry, "session_id", "") or ""))
             _reset_process_scoped_tool_state()
 
-            from agent.incognito import is_incognito
             from gateway.session_automation import move_route_wakes, route_owner_lock
-            was_private = is_incognito()
             async with route_owner_lock(self, old_session_id):
                 new_entry = await self.async_session_store.reset_session(session_key)
-                if was_private:
-                    from gateway.incognito import ended_private_topic
-                    with ended_private_topic(new_entry.session_id if new_entry else None):
-                        await move_route_wakes(self, session_key, old_session_id)
-                else:
-                    await move_route_wakes(self, session_key, old_session_id)
-        if not was_private:
-            return await self._finish_session_reset(event, source, session_key, old_entry, new_entry)
-        # The reset ended the private interval. Bind, title and announce the new public
-        # session outside the private ingress scope, or the next message returns to the old one.
-        from gateway.incognito import ended_private_topic
-        with ended_private_topic(new_entry.session_id if new_entry else None):
-            return await self._finish_session_reset(event, source, session_key, old_entry, new_entry)
+                await move_route_wakes(self, session_key, old_session_id)
+        return await self._finish_session_reset(event, source, session_key, old_entry, new_entry)
 
     async def _finish_session_reset(self, event: MessageEvent, source: SessionSource, session_key: str,
                                     old_entry, new_entry) -> str | EphemeralReply:
@@ -1084,17 +1068,13 @@ class GatewaySessionCommandsMixin:
         makes the NEW session durable (already published, else rewritten) so the original stays searchable;
         persist BEFORE repointing so a failed write is fatal and old history stays reachable.
         In-place compaction already archived + inserted rows, and a rewrite would DELETE the
-        archive; an unchanged id without in-place means rotation FAILED. Incognito
-        deliberately keeps its id and commits only to the RAM transcript.
+        archive. An unchanged id without in-place means rotation failed.
         Returns True when adopted/committed, False when an attached route moved on mid-summary."""
         from gateway.session_detached import detached_route_of
 
         new_session_id, sessions = tmp_agent.session_id, self.async_session_store  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         detached = detached_route_of(source) is not None
-        if session_entry.incognito:
-            if not await self.async_session_store.rewrite_transcript(session_entry.session_id, compressed):
-                raise RuntimeError("failed to update the incognito compression transcript")
-        elif new_session_id != session_entry.session_id:
+        if new_session_id != session_entry.session_id:
             if detached:
                 # Register the owner hint BEFORE persisting so secondary-profile by-id writes/reads
                 # resolve to the secondary profile's store rather than the launch home.
@@ -1285,12 +1265,7 @@ class GatewaySessionCommandsMixin:
         if redact:
             from hermes_cli.session_export_md import redact_session_data
             export_data = redact_session_data(export_data)
-        from agent.incognito_private_dir import PrivateIntervalUnavailable, private_temp_parent
-        try:
-            temp_dir = tempfile.mkdtemp(prefix="hermes_save_", dir=private_temp_parent("save"))
-        except PrivateIntervalUnavailable as e:
-            # The export is the whole private transcript: never stage it in the shared temp dir.
-            return t("gateway.save.failed", error=e)
+        temp_dir = tempfile.mkdtemp(prefix="hermes_save_")
         temp_path = os.path.join(temp_dir, filename)
         try:
             # Off-loop: render + write scale with transcript size (multi-MB) and would stall the loop.

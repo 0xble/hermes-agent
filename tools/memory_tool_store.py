@@ -364,12 +364,11 @@ class MemoryStore:
         convention) — e.g. the full text a replace overwrote (#117952). ANY dict the closure
         returns is passed through verbatim and nothing is persisted: error dicts, or the
         success payload of a read-only closure (``resolve_entry``, ``resolve_batch_entries``)."""
-        from agent.incognito import is_incognito
         from tools.context import host_feature_enabled
         if not host_feature_enabled("builtin_memory"):
             return {"success": False, "error": "Memory is not available to a hosted agent."}
-        if self.read_only or is_incognito():
-            return _error("Memory writes are disabled in incognito mode.", "incognito")
+        if self.read_only:
+            return _error("Memory writes are disabled in read-only mode.", "read_only")
         path = self._path_for(target)
         with self._file_lock(path):
             raw, read_ok = self._read_raw_checked(path)
@@ -419,9 +418,8 @@ class MemoryStore:
         Observers may reject stale transaction metadata before any write. Prompt
         snapshots remain frozen, as with ordinary memory mutations.
         """
-        from agent.incognito import is_incognito
-        if self.read_only or is_incognito():
-            return _error("Memory writes are disabled in incognito mode.", "incognito")
+        if self.read_only:
+            return _error("Memory writes are disabled in read-only mode.", "read_only")
         if target not in {"memory", "user"}:
             return _error("Invalid memory target", "invalid_args")
         from tools.memory_transactions import MemoryTransaction, observe_memory_transaction

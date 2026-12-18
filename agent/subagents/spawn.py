@@ -327,15 +327,13 @@ def _build_child_agent(
             inherit_parent_route=profile_home is None and not override_provider and not override_base_url,
         )
         parent_sid = getattr(parent_agent, "session_id", None)
-        from agent.incognito import is_incognito
-        private = (getattr(parent_agent, "incognito", False) is True) or is_incognito(parent_sid)
         # Children run provider-less. Under compression.checkpoint_required the child arms the same gate
         # (read inside the delegated profile scope, as the child reads it) and would die at its first
         # compaction, so it inherits the provider, scoped as a fork. Cost: one initialize() per spawn.
         from agent.conversation_compression_checkpoint import checkpoint_required_from_config
 
         child_checkpoint_required = checkpoint_required_from_config()
-        child_session_db = None if private else _open_child_session_db(parent_agent)
+        child_session_db = _open_child_session_db(parent_agent)
         child_persistence = None
         with delegated_child_context():
             try:
@@ -344,7 +342,7 @@ def _build_child_agent(
                     **rt, max_iterations=max_iterations, prefill_messages=getattr(parent_agent, "prefill_messages", None),
                     enabled_toolsets=child_toolsets, disabled_toolsets=child_disabled_toolsets, quiet_mode=True,
                     ephemeral_system_prompt=child_prompt, log_prefix=f"[subagent-{task_index}]", platform="subagent",
-                    side_agent=True, **({"incognito": True} if private else {}),
+                    side_agent=True,
                     skip_context_files=True, skip_memory=not child_checkpoint_required,
                     memory_agent_context="subagent", clarify_callback=None,
                     thinking_callback=(
@@ -375,11 +373,6 @@ def _build_child_agent(
             effective_requested_provider=rt.get("requested_provider"),
         )
     child._print_fn = getattr(parent_agent, "_print_fn", None)
-    if private:
-        with _quiet("Failed to bind child to parent private interval: %s"):
-            from agent.incognito_private_dir import bind_private_session, private_dir_for_session
-            parent_private_dir = private_dir_for_session(parent_sid)
-            bind_private_session(getattr(child, "session_id", None), parent_private_dir)
     # An inherited explicit pick stays explicit, so an orchestrator's own children keep it too.
     if profile_home is None and explicit_parent_reasoning(parent_agent) is not None:
         if getattr(child, "_fallback_activated", False):
@@ -696,12 +689,11 @@ def _oneshot_spawn_budget(parent_agent: Any, requested: int) -> Optional[str]:
     return None
 
 
-from agent.incognito_agent import private_delegate
 from functools import wraps
 
 
 def _refused_for_hosted_agent(method):
-    """Refuse a hosted agent before anything reads the parent agent (the incognito scope inside does)."""
+    """Refuse a hosted agent before anything reads the parent agent."""
     @wraps(method)
     def wrapped(*args, **kwargs):
         from tools.context import host_feature_refusal
@@ -712,7 +704,6 @@ def _refused_for_hosted_agent(method):
 
 
 @_refused_for_hosted_agent
-@private_delegate
 def delegate_task(
     goal: Optional[str] = None, context: Optional[str] = None, tasks: Optional[list[dict[str, Any]]] = None,
     max_iterations: Optional[int] = None, role: Optional[str] = None, background: Optional[bool] = None,
@@ -727,10 +718,6 @@ def delegate_task(
     if parent_agent is None:
         return tool_error("delegate_task requires a parent agent context.")
 
-    from agent.incognito import is_incognito
-    private = (getattr(parent_agent, "incognito", False) is True) or is_incognito(getattr(parent_agent, "session_id", None))
-    if private and (is_truthy_value(background, default=False) or (action or "").strip().lower() == "resume"):
-        return tool_error("Durable async delegation is unavailable in incognito mode.")
     normalized_action = (action or "").strip().lower()
     if normalized_action == "continue":
         from agent.subagents.continuation import continue_subagent
@@ -815,14 +802,11 @@ def delegate_task(
     _live_home = _parent_live_home(parent_agent)
 
     from agent.subagents.live_log import create_live_transcripts
-    if private:
-        live_deleg_id, live_writers, live_paths = None, [None] * len(task_list), []
-    else:
-        live_deleg_id, live_writers, live_paths = create_live_transcripts(
-            task_list, context, model=creds.get("model"), provider=creds.get("provider"),
-            home=_live_home,
-        )
-    if refused and not private:
+    live_deleg_id, live_writers, live_paths = create_live_transcripts(
+        task_list, context, model=creds.get("model"), provider=creds.get("provider"),
+        home=_live_home,
+    )
+    if refused:
         _settle_refused_transcripts(refused, live_deleg_id, live_writers, _live_home)
     _announce_batch(parent_agent, len(task_list), live_deleg_id)
     origin = _capture_origin()

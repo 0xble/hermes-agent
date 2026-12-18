@@ -136,7 +136,7 @@ class SessionTitlesMixin:
             lambda conn: self._set_session_title_in_transaction(
                 conn, session_id, title, source=source, reject_auto_collision=reject_auto_collision,
             ),
-            session_ids=(session_id,), skip_result=False))
+            skip_result=False))
 
     def _set_session_title_in_transaction(self, conn, session_id: str, title: str, *, source: str,
                                           reject_auto_collision: bool = False):
@@ -323,7 +323,7 @@ class SessionTitlesMixin:
         if source not in self._TITLE_SOURCE_RANK:
             raise ValueError(f"invalid title source: {source!r}")
         return self._write_rowcount(
-            "UPDATE sessions SET title_source = ? WHERE id = ? AND title IS NOT NULL", (source, session_id), session_ids=(session_id,)) > 0
+            "UPDATE sessions SET title_source = ? WHERE id = ? AND title IS NOT NULL", (source, session_id)) > 0
 
     def _retire_canonical_bot_chat_in_transaction(self, conn, session_id: str) -> list[str]:
         """A DELIBERATE archive (user, CLI, API, Desktop's sidebar mutation) of the canonical

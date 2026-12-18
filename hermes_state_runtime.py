@@ -199,11 +199,8 @@ def admit_session_input(db, *, epoch: int, principal_id: str, session_id: str,
         _text(value)
     if intent not in ('queue', 'steer', 'redirect'):
         raise RuntimeStoreError('invalid_params')
-    from hermes_state_runtime_privacy import execute_owned_write, input_owners, require_public, session_owners
-    from agent.incognito import is_incognito
-    owners = input_owners(session_id, payload)
-    if not is_incognito():
-        require_public(owners)
+    from persistence.authority.vocabulary import validate_input
+    validate_input(session_id, payload)
     encoded = _json(payload)
     from hermes_state_terminal import retry_terminal_admission
     retired = retry_terminal_admission(db, epoch=epoch, principal_id=principal_id, session_id=session_id,
@@ -236,11 +233,8 @@ def admit_session_input(db, *, epoch: int, principal_id: str, session_id: str,
             VALUES(?,?,?,?,?,?,?,?,'queued',?)''',
             (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), encoded, digest, intent, epoch))
         return _row(_admission(conn, admission_id))
-    if is_incognito():
-        from hermes_state_incognito import runtime_internal_write
-        with runtime_internal_write():
-            return db._execute_write(write, session_ids=(session_id, payload), skip_result={})
-    return execute_owned_write(db, write, owners, resolve=lambda conn: session_owners(conn, owners))
+    from hermes_state_transactions import execute_owned_write
+    return execute_owned_write(db, write)
 
 
 def get_session_admission(db, *, admission_id: str) -> dict | None:
@@ -334,17 +328,7 @@ def claim_session_input(db, *, epoch: int, session_id: str, _guard=None, head=_A
         # tell this turn's own failed-turn boundary from an earlier turn's (#134889 GW-21).
         claimed['transcript_mark'] = conn.execute('SELECT COALESCE(MAX(id), 0) FROM messages').fetchone()[0]
         return claimed
-    return db._execute_write(write, session_ids=(session_id,), skip_result=None)
-
-
-def _incognito_admission_ids(db, admission_id):
-    """Resolve durable input identities before admitting a delayed result transaction."""
-    from agent.incognito import is_incognito
-    if is_incognito():
-        return ()
-    from hermes_state_runtime_privacy import admission_owners
-    with db._read_ctx() as conn:
-        return admission_owners(conn, admission_id)
+    return db._execute_write(write, skip_result=None)
 
 
 def settle_session_input(db, *, epoch: int, admission_id: str, generation: int, outcome: str,
@@ -376,13 +360,8 @@ def settle_session_input(db, *, epoch: int, admission_id: str, generation: int, 
         settle_steer_transfers(conn, epoch=epoch, generation=generation, transfers=_transfers, outcome=outcome)
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
         return _row(_admission(conn, admission_id))
-    from agent.incognito import is_incognito
-    from hermes_state_runtime_privacy import admission_owners, execute_owned_write
-    if is_incognito():
-        from hermes_state_incognito import runtime_internal_write
-        with runtime_internal_write():
-            return db._execute_write(write, session_ids=(_incognito_admission_ids(db, admission_id), result,), skip_result={})
-    return execute_owned_write(db, write, (), resolve=lambda conn: admission_owners(conn, admission_id, _transfers))
+    from hermes_state_transactions import execute_owned_write
+    return execute_owned_write(db, write)
 
 
 _CANCEL_QUEUED = "UPDATE session_admissions SET status='terminal',outcome='cancelled' WHERE admission_id=?"
@@ -400,7 +379,7 @@ def cancel_session_input(db, *, epoch: int, admission_id: str) -> dict:
         if row['status'] == 'queued':
             conn.execute(_CANCEL_QUEUED, (admission_id,))
         return _row(_admission(conn, admission_id))
-    return db._execute_write(write, session_ids=(_incognito_admission_ids(db, admission_id),), skip_result={})
+    return db._execute_write(write, skip_result={})
 
 
 # A queued admission handed to its FIFO's running claim: terminal (never claimable, outside the queue
@@ -442,7 +421,7 @@ def steer_session_input(db, *, epoch: int, admission_id: str, generation: int) -
         conn.execute("UPDATE session_admissions SET status='terminal',outcome=?,owner_epoch=?,generation=? "
                      "WHERE admission_id=?", (STEERING, epoch, generation, admission_id))
         return _row(_admission(conn, admission_id)), True
-    return db._execute_write(write, session_ids=(_incognito_admission_ids(db, admission_id),), skip_result=({}, False))
+    return db._execute_write(write, skip_result=({}, False))
 
 
 def settle_steer_transfers(conn, *, epoch: int, generation: int, transfers, outcome: str) -> None:
@@ -464,7 +443,7 @@ def revert_steer_input(db, *, epoch: int, admission_id: str, generation: int) ->
     def write(conn):
         _epoch(conn, epoch)
         return _requeue_transfer(conn, admission_id=admission_id, epoch=epoch, generation=generation)
-    return db._execute_write(write, session_ids=(_incognito_admission_ids(db, admission_id),), skip_result=False)
+    return db._execute_write(write, skip_result=False)
 
 
 def requeue_unstarted_claim(db, *, epoch: int, admission_id: str, generation: int, transfers=(),
@@ -489,7 +468,7 @@ def requeue_unstarted_claim(db, *, epoch: int, admission_id: str, generation: in
             _archive_unstarted_turn(db, conn, row['target_session_id'], transcript_mark)
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
         return True
-    return db._execute_write(write, session_ids=(_incognito_admission_ids(db, admission_id),), skip_result=False)
+    return db._execute_write(write, skip_result=False)
 
 
 def _archive_unstarted_turn(db, conn, session_id: str, mark: int) -> None:
@@ -563,7 +542,7 @@ def rehome_queued_inputs(db, *, epoch: int, old_session_id: str, new_session_id:
             for sid in (old_session_id, new_session_id):
                 conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (sid,))
         return [row['admission_id'] for row in rows]
-    return db._execute_write(write, session_ids=(old_session_id, new_session_id,), skip_result=[])
+    return db._execute_write(write, skip_result=[])
 
 
 def retarget_local_automation(db, *, epoch: int, session_id: str, principal_id: str,
@@ -606,7 +585,7 @@ def retarget_local_automation(db, *, epoch: int, session_id: str, principal_id: 
         if moved:
             conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (session_id,))
         return moved
-    return db._execute_write(write, session_ids=(session_id, old_targets, new_target,), skip_result=0)
+    return db._execute_write(write, skip_result=0)
 
 
 # Each names its partial index's WHERE terms verbatim (hermes_state_common), so restart recovery reads
@@ -725,10 +704,8 @@ def mutate_runtime_session(db, *, epoch: int, principal_id: str, session_id: str
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)',
                      (key, _json({'digest': digest, 'result': result})))
         return result, event
-    from hermes_state_runtime_privacy import execute_owned_write, mutation_owners, resolve_mutation_owners
-    owners = mutation_owners(db, session_id, operation, payload, _prepared)
-    result, event = execute_owned_write(db, write, owners,
-        resolve=lambda conn: resolve_mutation_owners(conn, owners, operation, payload))
+    from hermes_state_transactions import execute_owned_write
+    result, event = execute_owned_write(db, write)
     if event is not None:
         from hermes_state_common import emit_session_deleted
         emit_session_deleted(db, event.session_ids, reason=event.reason, primary=session_id)
@@ -827,7 +804,7 @@ def import_legacy_session_admissions(db, *, epoch: int, source_path, principal_i
                 _import_legacy_row(conn, row, epoch, principal_id)
             conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (_IMPORT_KEY, marker))
             return len(rows)
-        return db._execute_write(write, session_ids=(rows, executions,), skip_result=0)
+        return db._execute_write(write, skip_result=0)
 
 
 def resolve_unknown_session_input(db, *, epoch: int, admission_id: str, generation: int,
@@ -871,7 +848,7 @@ def resolve_unknown_session_input(db, *, epoch: int, admission_id: str, generati
                      (outcome, admission_id))
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
         return _row(_admission(conn, admission_id))
-    return db._execute_write(write, session_ids=(_incognito_admission_ids(db, admission_id),), skip_result={})
+    return db._execute_write(write, skip_result={})
 
 
 def _worker_public(row):
@@ -959,8 +936,8 @@ def register_worker_execution(db, *, epoch: int, execution_id: str, session_id: 
         conn.execute("""INSERT INTO worker_executions(execution_id,session_id,kind,owner_epoch,generation,status,adoption_digest)
             VALUES(?,?,?,?,?,'registered',?)""", (execution_id, session_id, kind, epoch, generation, digest))
         return _worker_public(_worker_assignment(conn, execution_id, session_id, generation))
-    from hermes_state_runtime_privacy import execute_owned_write, session_owners
-    return execute_owned_write(db, write, (session_id,), resolve=lambda conn: session_owners(conn, (session_id,)))
+    from hermes_state_transactions import execute_owned_write
+    return execute_owned_write(db, write)
 
 
 def adopt_worker_execution(db, *, epoch: int, execution_id: str, session_id: str,
@@ -996,8 +973,8 @@ def adopt_worker_execution(db, *, epoch: int, execution_id: str, session_id: str
         if changed.rowcount != 1:
             raise RuntimeStoreError('stale_generation')
         return _worker_public(_worker_assignment(conn, execution_id, session_id, generation))
-    from hermes_state_runtime_privacy import execute_owned_write, session_owners
-    return execute_owned_write(db, write, (session_id,), resolve=lambda conn: session_owners(conn, (session_id,)))
+    from hermes_state_transactions import execute_owned_write
+    return execute_owned_write(db, write)
 
 
 _MESSAGE_FIELDS = frozenset({
@@ -1225,7 +1202,7 @@ def apply_worker_receipt(db, *, epoch, execution_id, session_id, generation, seq
             compact_terminal_receipts(conn, execution_id)
         return result
     write._state_operation = operation
-    from hermes_state_runtime_privacy import execute_owned_write, resolve_worker_owners, worker_owners
-    owners = worker_owners(session_id, operation, payload)
-    return execute_owned_write(db, write, owners, patience_s=db._TRANSCRIPT_WRITE_PATIENCE_S,
-        resolve=lambda conn: resolve_worker_owners(conn, owners, operation, payload, execution_id))
+    from hermes_state_transactions import execute_owned_write
+    from persistence.authority.vocabulary import worker_owners
+    worker_owners(session_id, operation, payload)
+    return execute_owned_write(db, write, patience_s=db._TRANSCRIPT_WRITE_PATIENCE_S)

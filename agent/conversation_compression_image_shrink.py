@@ -374,9 +374,9 @@ def _shrink_data_url(
         mime = _data_url_mime(header)
         import base64 as _b64
         raw = _b64.b64decode(data)
-        from agent.incognito_private_dir import private_temp_parent  # no interval: OSError, handled below
-        tmp = tempfile.NamedTemporaryFile(prefix="hermes_shrink_", suffix=_IMAGE_SUFFIX_BY_MIME.get(mime, ".jpg"),
-                                          delete=False, dir=private_temp_parent("image-shrink"))
+        tmp = tempfile.NamedTemporaryFile(
+            prefix="hermes_shrink_", suffix=_IMAGE_SUFFIX_BY_MIME.get(mime, ".jpg"), delete=False
+        )
         try:
             tmp.write(raw)
             tmp.close()

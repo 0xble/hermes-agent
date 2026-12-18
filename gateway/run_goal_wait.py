@@ -86,12 +86,6 @@ def _route_snapshot(authority, key):
         entry = store._entry_locked(key)
         session_id = entry.session_id if entry is not None else None
         suspended = bool(entry.suspended) if entry is not None else True
-        private = bool(entry and entry.incognito)
-    from agent.incognito import is_incognito
-    if private or is_incognito(session_id) or is_incognito(key):
-        # Incognito keeps its tail in RAM. Never persist its prompt into the FIFO
-        # or fall back to the public route that preceded the private interval.
-        raise _TerminalGoalWait('incognito')
     routing, scope = store._routing_persistence, store._routing_scope()
     if entry is not None and entry.platform == Platform.LOCAL:
         # Local chats commit their route in the authority's own store under the empty scope.
@@ -195,10 +189,7 @@ async def dispatch_goal_wait(runner, adapter, source, key, sid, manager, prompt,
     if reservation is None:
         return
 
-    # /incognito refuses while this admission is pending (gate.admission_pending), so a privacy
-    # switch cannot land between the private-session check and the durable write. One shielded
-    # task owns the fence from the marker clear through physical settlement; a cancelled
-    # observer returns at once without ending the fence early.
+    # A shielded task holds the fence until settlement even if its observer is cancelled.
     import asyncio
 
     async def fenced():
@@ -257,11 +248,7 @@ async def _dispatch_reserved(runner, authority, managed, adapter, source, key, s
         logger.info('goal wakeup: continuation for session %s admitted', sid)
     except Exception as exc:
         terminal = _terminal_detail(exc)
-        if terminal == 'incognito':
-            # A privacy switch that raced past the watcher's suspend check: the goal is only
-            # suspended while private (#1033), so retry instead of parking the wait until restart.
-            _retry_later(runner, sid, identity)
-        elif terminal is not None:
+        if terminal is not None:
             _refuse_wait(runner, sid, key, identity, terminal)
         else:
             # A producer can lose its receipt after commit. Keep capacity for that row,

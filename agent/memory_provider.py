@@ -151,8 +151,7 @@ class MemoryProvider(ABC):
 
     @property
     def read_only(self) -> bool:
-        from agent.incognito import is_incognito
-        return getattr(self, "_read_only", False) or is_incognito(getattr(self, "_session_id", None))
+        return getattr(self, "_read_only", False)
 
     @read_only.setter
     def read_only(self, enabled: bool) -> None:

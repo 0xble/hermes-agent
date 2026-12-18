@@ -1567,10 +1567,7 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
 - Preserve pending deliveries and the latest interrupted output when shutdown races a worker.
   A cancelled restart must release its polling task. See `tests/gateway/test_cancel_pending_restart.py`
   and `tests/agent/subagents/test_delegate_interrupted_partial_output.py`.
-- Filter private paths on the original sync records so the skill path survives. Keep terminal
-  masking active during private turns without persisting output to the host or remote sandbox.
-  Hosted processes must also skip local shutdown receipts. See `tests/tools/test_incognito_private_temp_sinks.py`
-  and `tests/tools/test_process_registry_exit_marker_semantics.py`.
+- Hosted processes must skip local shutdown receipts. See `tests/tools/test_process_registry_exit_marker_semantics.py`.
 - Use the selected browser session for inspection, entry and readback, even when another tab
   has the same origin. Keep the original task for authorization. See
   `tests/tools/test_browser_vault_origin_guard.py` and `tests/tools/test_browser_vault_manager_card.py`.

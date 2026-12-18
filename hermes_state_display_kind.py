@@ -38,7 +38,7 @@ class SessionDisplayKindMixin:
             conn.execute("UPDATE messages SET display_kind = ?, display_metadata = ? WHERE id = ?",
                 (_scrub_surrogates(display_kind), self._encode_display_metadata(display_metadata), row[0]))
             return True
-        return self._execute_write(_do, session_ids=(session_id,), skip_result=False)
+        return self._execute_write(_do, skip_result=False)
 
     def deactivate_messages_by_display_kind(self, session_id: str, display_kind: str) -> int:
         """Deactivate every live row of one ``display_kind`` (idempotent; returns the affected row count).
@@ -51,4 +51,4 @@ class SessionDisplayKindMixin:
             return 0
         return self._write_rowcount(
             "UPDATE messages SET active = 0 WHERE session_id = ? AND display_kind = ? AND active = 1",
-            (session_id, _scrub_surrogates(display_kind)), session_ids=(session_id,))
+            (session_id, _scrub_surrogates(display_kind)))

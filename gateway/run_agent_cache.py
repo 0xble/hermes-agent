@@ -1131,10 +1131,6 @@ class GatewayAgentCacheMixin:
         self._release_evicted_entry(session_key, evicted, state, commit_memory=commit_memory,
                                     release_after_turn=release_after_turn)
 
-    def _release_parked_incognito_agent(self, session_key: str, parked: Any) -> None:
-        """Retire the pre-incognito agent that /new will never restore, exactly as an eviction would."""
-        self._release_evicted_entry(session_key, parked, self._peek_session_state(session_key))
-
     def _release_evicted_entry(self, session_key: str, evicted: Any, state: Any, *,
                                commit_memory: bool = False, release_after_turn: bool = False) -> None:
         from gateway.run import _AGENT_PENDING_SENTINEL

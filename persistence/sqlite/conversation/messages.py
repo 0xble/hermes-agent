@@ -61,7 +61,7 @@ from ._store.transcript_paging import get_messages_page
 from ._store.transcript_repair import _active_logical_message_row, transcript_row_snapshot
 from ._errors import refusals
 from ._store import stored_reads, timeline
-from hermes_state_incognito import WITHHELD
+from hermes_state_transactions import DEFERRED
 from hermes_state_prune_budget import check_prune_budget, prune_sql
 
 __all__ = ["SQLiteMessageRepository"]
@@ -285,7 +285,7 @@ def _append_chunk(holder: StoreHolder, session_id: SessionId, messages: list[dic
                     _restore_row_identity(row, msg)
         return inserted
     return _execute_transcript_write(holder, _do, messages, session_id=session_id,
-                                     patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S, skip_result=WITHHELD)
+                                     patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S, skip_result=DEFERRED)
 
 
 def _row_outcomes(rows: Sequence[Mapping[str, Any]], count: int) -> tuple[RowOutcome, ...]:
@@ -354,7 +354,7 @@ class SQLiteMessageRepository:
                     inserted = _append_chunk(holder,
                         session_id, chunk,
                         turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds)
-                    if inserted is WITHHELD:  # a private session: no row was written
+                    if inserted is DEFERRED:
                         break
                     committed.extend(_row_outcomes(chunk, inserted))
         except BaseException as exc:
@@ -390,7 +390,7 @@ class SQLiteMessageRepository:
             if replace_messages(holder,
                     session_id, dicts, active_only=mode is ReplaceMode.PRESERVE_EXISTING_ARCHIVE,
                     archive_dropped=mode is ReplaceMode.ARCHIVE_DROPPED,
-                    reject_active_turn_lease=reject_active_turn_lease) is WITHHELD:
+                    reject_active_turn_lease=reject_active_turn_lease) is DEFERRED:
                 return ReplaceResult(rows=())
             kept = any(m.get("timestamp") is None or not m.get("message_uid") for m in dicts)
             stored = {int(r["id"]): r for r in get_messages(holder, session_id)} if kept else {}
@@ -436,7 +436,7 @@ class SQLiteMessageRepository:
                 unresolved_held=None if coverage is None else [_held_dict(m) for m in coverage.unresolved],
                 held_for_cas=None if held_for_cas is None else [_held_dict(m) for m in held_for_cas],
                 held_messages=None if held_messages is None else [_held_dict(m) for m in held_messages])
-        if active is WITHHELD:  # a private session: nothing was compacted
+        if active is DEFERRED:
             return CompactionResult(active_count=0, rows=())
         return CompactionResult(active_count=active, rows=tuple(_stamp(m, {}) for m in dicts))
 
@@ -602,23 +602,6 @@ class SQLiteMessageRepository:
                 include_inactive=request.view is TranscriptView.ALL, repair_alternation=request.repair_alternation,
                 include_row_ids=request.include_row_ids, include_compacted=request.view is TranscriptView.DISPLAY)
         return _conversation(messages)
-
-    def read_resident_conversation(self, session_id: SessionId) -> tuple[ConversationMessage, ...]:
-        from persistence import StoreContention, StoreUnavailable
-        from ._store.messages import live_conversation_on
-        holder = self._store._held  # never acquire: an observer must not open the store
-        if holder is None or holder.read_only:
-            raise StoreUnavailable("no resident store")
-        if not holder._lock.acquire(blocking=False):  # a write or the privacy boundary holds the writer
-            raise StoreContention("resident read unavailable")
-        try:
-            conn = holder._conn
-            if conn is None:
-                raise StoreUnavailable("no resident store")
-            with _refusals(holder, session_id):
-                return _conversation(live_conversation_on(holder, conn, session_id))
-        finally:
-            holder._lock.release()
 
     def read_resume_conversations(self, session_id: SessionId) -> ResumeConversations:
         holder = self._store.holder()
@@ -891,8 +874,7 @@ class SQLiteMessageRepository:
             return True
         holder = self._store.holder()
         with _refusals(holder):
-            return bool(holder._execute_write(_write, session_ids=tuple(str(sid) for sid in session_ids),
-                                              skip_result=False))
+            return bool(holder._execute_write(_write, skip_result=False))
 
     def set_failed_turn_boundary_content(self, session_id: SessionId, row_id: int, content: str) -> int:
         if (not session_id or isinstance(row_id, bool) or not isinstance(row_id, int) or row_id <= 0
@@ -907,7 +889,7 @@ class SQLiteMessageRepository:
                 "AND role = 'assistant' AND display_kind = ? AND active = 1 AND NOT EXISTS ("
                 "SELECT 1 FROM messages later WHERE later.session_id = messages.session_id AND later.active = 1 "
                 "AND later.id > messages.id AND later.role NOT IN ('session_meta', 'system'))",
-                (_encode_content(content), row_id, session_id, FAILED_TURN_DISPLAY_KIND), session_ids=(session_id,))
+                (_encode_content(content), row_id, session_id, FAILED_TURN_DISPLAY_KIND))
 
     def has_gateway_input_owner(self, session_id: SessionId, owner: str) -> bool:
         holder = self._store.holder()

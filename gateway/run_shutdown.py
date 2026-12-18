@@ -32,7 +32,6 @@ from gateway.restart import (
 from gateway.run_common import _UNSET
 from agent.async_utils import cancel_task_with_grace
 from gateway.run_runtime import interrupt_side_agents, managed_turn_count, stop_managed_turns
-from gateway.run_shutdown_incognito import cleanup_incognito_private_dirs
 from gateway.session_runtime_workers import uncounted_runtime_work_units, wedged_managed_turn_count
 from gateway.run_shutdown_home_notice import (
     HOME_NOTICE_MUTED,
@@ -2885,7 +2884,6 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         """Clean-shutdown marker, restart markers, terminal runtime status; process bootstrap
         releases PID/lock ownership after the writer drain."""
         from gateway.run import _hermes_home, _shutdown_gateway_health_export
-        cleanup_incognito_private_dirs()
         if getattr(self, "_startup_cleanup_only", False):  # start never ran: keep startup_failed + crash markers
             return _shutdown_gateway_health_export(self)
         if not getattr(self, "_client_owned", False):  # Only a daemon recovered prior receipts/counters.

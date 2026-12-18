@@ -236,18 +236,12 @@ class GatewayTurnPersistenceMixin:
             # processed" lines are new inbound messages for its turn loop (#137027).
             if automatic_notices_allowed(source):
                 response = _normalize_empty_agent_response(agent_result, response, history_len=len(history))
-            if agent_result.get("failed"):
-                from agent.incognito import log_private_failure
-                log_private_failure(logger, operation="agent turn", reason=agent_result.get("failure_reason"),
-                                    session_id=getattr(session_entry, "session_id", None))
             response = _sanitize_gateway_final_response(
                 source.platform, response, interrupted=bool(agent_result.get("interrupted")))
 
         # The agent thread already updated the contextvar; propagate to SessionEntry + _save() only
         # if the binding still points at the session this run was launched against.
-        from agent.incognito import is_incognito
-        private = getattr(session_entry, "incognito", False) or is_incognito(session_entry.session_id)
-        if not private and agent_result.get("session_id") and agent_result["session_id"] != session_entry.session_id:
+        if agent_result.get("session_id") and agent_result["session_id"] != session_entry.session_id:
             if session_entry.session_id == _run_start_session_id:
                 session_entry.session_id = agent_result["session_id"]
                 # The held turn lease follows the rotation (persistence writes to the NEW id).
@@ -654,20 +648,6 @@ class GatewayTurnPersistenceMixin:
         # serves direct callers — reading it here let a mid-turn recovery mask a no-handle turn whose
         # agent flush silently no-ops, dropping the turn from state.db entirely (#140823).
         agent_persisted = agent_result.get("agent_persisted", self._session_db is not None)
-        from agent.incognito import is_incognito
-        if is_incognito(sid):
-            if not (agent_failed_early or hidden_reasoning_incomplete or is_context_overflow_failure):
-                # The provider may have compressed the full history in-place. RAM replaces
-                # the private transcript without creating a persistent child or summary.
-                await self.async_session_store.rewrite_transcript(sid, agent_messages)
-                await self._hmwa_store_turn_prompt_tokens(
-                    store, session_entry.session_key, session_key, agent_result.get("last_prompt_tokens", 0),
-                    getattr(prepared, "hygiene_adoption_epoch", 0),
-                    touch_activity=not bool(getattr(event, "internal", False)),
-                )
-                await self._refresh_agent_cache_message_count(session_key, sid)
-                return
-            agent_persisted = False
         _user_row = self._hmwa_user_transcript_entry(event, prepared, ts)
         _proxy_user_row_persisted = bool(agent_result.get("_gateway_user_turn_persisted"))
         if _proxy_user_row_persisted:
@@ -1004,9 +984,6 @@ class GatewayTurnPersistenceMixin:
                     await adapter.send(source.chat_id, reasoning_block, metadata=self._event_thread_metadata(event, source))
                 except Exception:
                     logger.debug("trailing reasoning send failed", exc_info=True)
-            from gateway.run_turn_incognito_notice import apply_streamed_incognito_restart_notice
-            response = await apply_streamed_incognito_restart_notice(
-                self, session_entry, response, adapter, source, event)
             # Streaming delivered the body, but the footer was held back (`not already_sent` gate).
             if _footer_line and adapter and not _intentional_silence and not any(_footer_captioned):
                 try:
@@ -1047,12 +1024,7 @@ class GatewayTurnPersistenceMixin:
             # extraction, instead of promoting a possibly partial block to its own message.
             with suppress(Exception):
                 event._copy_blocks_inline_only = True
-        return self._prepend_incognito_restart_notice(session_entry, response)
-
-    def _prepend_incognito_restart_notice(self, session_entry, response):
-        """One visible line after a restart dropped the private RAM tail."""
-        from gateway.run_turn_incognito_notice import prepend_incognito_restart_notice
-        return prepend_incognito_restart_notice(getattr(self, "session_store", None), session_entry, response)
+        return response
 
     # Chat-side next steps keyed by HTTP status; Hermes commands only (/login is the gateway's own
     # sign-in, `{relogin}` the profile-aware host equivalent, filled from the turn's agent provider).
@@ -1069,9 +1041,6 @@ class GatewayTurnPersistenceMixin:
         # Retain Slack thread/workspace routing so a failed turn cannot leave its status visible.
         await self._hmwa_stop_typing_for_turn(event, source)
         logger.exception("Agent error in session %s", session_key)
-        # Other private records are redacted whole. Keep only the code-derived failure class.
-        from agent.incognito import log_private_failure
-        log_private_failure(logger, e, operation="agent turn", session_id=getattr(session_entry, "session_id", None))
         status_code = getattr(e, "status_code", None)
         from gateway.run_turn_context_overflow import is_content_policy_exception, is_context_overflow_exception
         last_prompt_tokens = getattr(session_entry, "last_prompt_tokens", 0)

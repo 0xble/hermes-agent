@@ -399,9 +399,8 @@ _YIELDED_NOTE = (
 
 def _yield_kwargs(command: str, make_yield_handler, **ctx) -> dict:
     """``env.execute`` kwargs enabling yield-to-background (local backend only)."""
-    from agent.incognito import is_incognito
-    # Neither private sessions nor scheduled turns can persist an adopted command.
-    if is_incognito() or bound_turn_origin() == "cron":
+    # Scheduled turns cannot persist an adopted command.
+    if bound_turn_origin() == "cron":
         return {}
     handler = make_yield_handler(command=command, **ctx)
     return {"yield_handler": handler} if handler is not None else {}

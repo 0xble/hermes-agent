@@ -183,38 +183,7 @@ def iter_sync_files(container_base: str = "/root/.hermes") -> list[SyncEntry]:
     files += [
         SyncEntry(entry["host_path"], entry["container_path"])
         for entry in iter_cache_files(container_base=container_base)]
-    # Private interval files are disposable, session-scoped state.  Never upload them to
-    # a remote durable home: remote stores outlive the interval and have no cleanup hook.
-    from agent.incognito import is_incognito
-
-    private = is_incognito()
-    private_prefix = None
-    private_root = None
-    try:
-        from agent.incognito_private_dir import PRIVATE_DIR_PREFIX, _configured_root
-        private_prefix = PRIVATE_DIR_PREFIX
-        private_root = _configured_root().expanduser().resolve()
-    except (ImportError, OSError, RuntimeError, TypeError, ValueError):
-        if private:
-            # Do not continue with an incomplete allowlist while a private turn is active.
-            return []
-
-    if private_root is None:
-        return files
-
-    filtered: list[SyncEntry] = []
-    for entry in files:
-        try:
-            resolved = Path(entry.host_path).expanduser().resolve()
-        except (OSError, RuntimeError, ValueError):
-            continue  # An unresolved file could point inside a private interval.
-        if resolved.is_relative_to(private_root):
-            relative = resolved.relative_to(private_root)
-            if relative.parts and private_prefix and (
-                relative.parts[0].startswith(private_prefix) or relative.parts[0] == "unattributed"):
-                continue
-        filtered.append(entry)
-    return filtered
+    return files
 
 
 def _is_pruned_skill_path(skill_path: str | None) -> bool:

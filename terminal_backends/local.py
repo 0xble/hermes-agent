@@ -1058,10 +1058,6 @@ def _make_run_env(env: dict) -> dict:
         run_env.pop("WAYLAND_DISPLAY", None)  # X11 desktop; a leaked Wayland socket flips GTK/Chromium backends
     # A `hermes chat -q` this command runs is this turn's request, not a person's (agent.turn_lineage).
     mark_turn_child_env(run_env)
-    from agent.incognito_private_dir import private_path_for_current_session
-    if private_path_for_current_session() is not None:
-        from hermes_constants import apply_scratch_tmp_env
-        apply_scratch_tmp_env(run_env)
     return run_env
 
 

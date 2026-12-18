@@ -6,21 +6,20 @@ import logging
 import os
 import sqlite3
 import threading
-import time
-from contextlib import contextmanager
 from functools import wraps
 from types import ModuleType
 from typing import Any, Callable, TypeVar
 
 from agent.message_metadata import CANONICAL_ROW, DB_ROW_SNAPSHOT
 from hermes_state_write_metrics import WriteMetrics, current_write_metrics, gc_pause_total
-from hermes_state_publication import publication_is_active, record_publication_write
 from hermes_state_write_stalls import current_observation, observe_safely
 
 
 # GC time inside one hold is named in the slow-write line only when it could matter.
 GC_NOTE_S = 0.05
 T = TypeVar("T")
+# A maintenance unit deferred by its writer budget has no committed row stamps.
+DEFERRED = object()
 _ROW_STATE_KEYS = ("_row_id", DB_ROW_SNAPSHOT, "timestamp")
 
 
@@ -32,7 +31,7 @@ def execute_prune_write(db, fn, patience_s, **kwargs):
 
 def execute_transcript_write(
     db: Any, fn: Callable[[sqlite3.Connection], T], messages: list[dict[str, Any]], *,
-    session_id: str, patience_s: float | None = None, session_ids: Any = (),
+    session_id: str, patience_s: float | None = None,
     skip_result: Any = None,
 ) -> T:
     """Restore caller row markers before each attempt and on final failure.
@@ -61,7 +60,7 @@ def execute_transcript_write(
     try:
         return db._execute_write(attempt, patience_s=patience_s,
             session_id=session_id, input_rows=len(messages),
-            session_ids=session_ids, skip_result=skip_result)
+            skip_result=skip_result)
     except BaseException:
         restore()
         raise
@@ -89,16 +88,14 @@ def finish_prune_maintenance(db: Any) -> None:
     db._try_incremental_merge_fts()
 
 
-@contextmanager
-def stamped_admission(stamps: dict[str, float], admission, clock=time, *, prepare=None):
-    """Record mutex acquisition and privacy admission; freeze any cohort before entering."""
-    stamps["mutex"] = clock.monotonic()
-    admit_members = prepare() if prepare is not None else None
-    with admission as admitted:
-        if admitted and admit_members is not None:
-            admit_members()
-        stamps["admitted"] = clock.monotonic()
-        yield admitted
+def execute_owned_write(db, write, **kwargs):
+    """A deferred maintenance write cannot acknowledge an admission or receipt."""
+    skipped = object()
+    result = db._execute_write(write, skip_result=skipped, **kwargs)
+    if result is skipped:
+        from persistence.core.errors import AuthorityRefusal
+        raise AuthorityRefusal("storage_unavailable")
+    return result
 
 
 def settle_write_transaction(
@@ -111,6 +108,9 @@ def settle_write_transaction(
     Acquisition covers this attempt's process writer guard, generation check and BEGIN.
     Either acquisition or transaction hold time can trigger the warning. No payload or SQL is logged.
     """
+    # Publication imports the admin store, which also imports the message readers.
+    # Resolve it after those modules can import the maintenance deferral marker.
+    from hermes_state_publication import publication_is_active, record_publication_write
     from persistence.sqlite._state.write import note_writer_pressure
     note_writer_pressure(acquire_s)
     started = clock.monotonic()

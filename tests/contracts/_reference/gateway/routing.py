@@ -206,8 +206,8 @@ class InMemoryRoutingRepository:
         self._index()[routing_scope] = {key: StoredRoute.of(key, text) for key, text in rows if key not in skipped}
         return skipped
 
-    def apply_routing_delta(self, upserts: Mapping[str, str], removed: Iterable[str], *, routing_scope: str = "",
-                            held: set[str] | None = None) -> set[str] | None:
+    def apply_routing_delta(self, upserts: Mapping[str, str], removed: Iterable[str], *,
+                            routing_scope: str = "") -> set[str] | None:
         now = time.time()
         upserts = {key: text for key, text in upserts.items() if key and text}
         index = self._index().setdefault(routing_scope, {})

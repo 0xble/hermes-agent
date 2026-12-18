@@ -128,9 +128,6 @@ class SQLiteRoutingRepository:
                 return False
             if not isinstance(payload, dict) or payload.get("active_turn_token") != token:
                 return False
-            from hermes_state_incognito import private_write
-            if private_write(payload):
-                return False
             payload["active_turn_token"] = None
             payload["active_turn_started_at"] = None
             payload.pop("active_turn_owner_pid", None)
@@ -158,8 +155,7 @@ class SQLiteRoutingRepository:
 
     def replace_routing_entries(self, entries: Mapping[str, str], *, routing_scope: str = "") -> set[str]:
         """Replace *routing_scope* writing only its diff inside SQLite (a per-row diff in Python held the writer
-        lock for seconds on a large index); return the retired route keys skipped. During a private interval a
-        stored private row stays byte-exact and a private entry is never written."""
+        lock for seconds on a large index). Return the retired route keys skipped."""
         now = time.time()
         routes = [(k, v) for k, v in entries.items() if k and v]
         # Every payload is serialised before the write starts: the transaction below is a fixed
@@ -168,31 +164,15 @@ class SQLiteRoutingRepository:
         keys = json.dumps([k for k, _ in routes])
 
         def _do(conn):
-            from agent.incognito import any_incognito_sessions
-            from hermes_state_incognito import private_write
-            write_batches, write_keys = batches, keys
-            if any_incognito_sessions():
-                # The all-public path stays SQL-only. During a private interval preserve stored
-                # private rows byte-exact and keep private incoming entries out of the payload,
-                # including the delete set (they are merged back as protected rows).
-                protected = {row[0]: row[1] for row in conn.execute(
-                    "SELECT session_key, entry_json FROM gateway_routing WHERE scope = ?", (routing_scope,))
-                    if private_write((row[0], row[1]))}
-                public = {key: value for key, value in routes
-                          if key not in protected and not private_write((key, value))}
-                public.update(protected)
-                save_routes = list(public.items())
-                write_batches = route_save_batches(save_routes, _SAVE_BATCH)
-                write_keys = json.dumps([key for key, _ in save_routes])
             # The predicate is re-judged every save (a fence can land between two saves), so an
             # unchanged route that was since retired still leaves the index.
             retired: list[str] = []
-            for wanted in write_batches:
+            for wanted in batches:
                 retired += json.loads(
                     conn.execute(ROUTE_RETIRED_MANY_SQL, route_retired_many_params(wanted, now)).fetchone()[0])
             skip = json.dumps(retired)
-            conn.execute(ROUTE_SAVE_DELETE_SQL, {'scope': routing_scope, 'keys': write_keys, 'retired': skip})
-            for wanted in write_batches:
+            conn.execute(ROUTE_SAVE_DELETE_SQL, {'scope': routing_scope, 'keys': keys, 'retired': skip})
+            for wanted in batches:
                 conn.execute(ROUTE_SAVE_UPSERT_SQL,
                              {'scope': routing_scope, 'now': now, 'wanted': wanted, 'retired': skip})
             return set(retired)
@@ -200,8 +180,8 @@ class SQLiteRoutingRepository:
             holder = self._store.holder()
             return holder._execute_write(_do, skip_result=set())
 
-    def apply_routing_delta(self, upserts: Mapping[str, str], removed: Iterable[str], *, routing_scope: str = "",
-                            held: Optional[set[str]] = None) -> Optional[set[str]]:
+    def apply_routing_delta(self, upserts: Mapping[str, str], removed: Iterable[str], *,
+                            routing_scope: str = "") -> set[str] | None:
         from persistence.gateway.routing import route_namespace
         upserts = {k: v for k, v in upserts.items() if k and v}
         removed = [k for k in removed if k and k not in upserts]
@@ -209,31 +189,15 @@ class SQLiteRoutingRepository:
         wanted = ("WITH wanted AS (SELECT key, json_extract(value, '$.entry') AS entry, "
                   "json_extract(value, '$.ns') AS ns FROM json_each(:payload)) ")
         retired = ROUTE_RETIRED_SQL.replace(":entry", "wanted.entry").replace(":ns", "wanted.ns")
-        held_keys: set[str] = set()
-        private = object()
 
         def _do(conn):
-            from agent.incognito import any_incognito_sessions
-            from hermes_state_incognito import private_write
-            held_keys.clear()
-            writes, gone = upserts, removed
-            if any_incognito_sessions():
-                stored = conn.execute(
-                    "SELECT session_key, entry_json FROM gateway_routing WHERE scope = ? "
-                    "AND session_key IN (SELECT value FROM json_each(?))",
-                    (routing_scope, json.dumps([*upserts, *removed])))
-                protected = {row[0] for row in stored if private_write((row[0], row[1]))}
-                hidden = {k for k, v in upserts.items() if k not in protected and private_write((k, v))}
-                held_keys.update(protected, hidden)
-                writes = {k: v for k, v in upserts.items() if k not in held_keys}
-                gone = [k for k in [*removed, *hidden] if k not in protected]
-            payload = json.dumps({k: {"entry": v, "ns": route_namespace(k)} for k, v in writes.items()},
+            payload = json.dumps({k: {"entry": v, "ns": route_namespace(k)} for k, v in upserts.items()},
                                  ensure_ascii=False)
-            write_params = {**params, "payload": payload, "gone": json.dumps(gone, ensure_ascii=False)}
-            if gone:
+            write_params = {**params, "payload": payload, "gone": json.dumps(removed, ensure_ascii=False)}
+            if removed:
                 conn.execute("DELETE FROM gateway_routing WHERE scope = :scope "
                              "AND session_key IN (SELECT value FROM json_each(:gone))", write_params)
-            if not writes:
+            if not upserts:
                 return set()
             conn.execute(
                 wanted + "INSERT INTO gateway_routing (scope, session_key, entry_json, updated_at) "
@@ -246,10 +210,7 @@ class SQLiteRoutingRepository:
                 "SELECT 1 FROM gateway_routing WHERE scope = :scope AND session_key = wanted.key "
                 "AND entry_json = wanted.entry)", write_params)}
         with translated():
-            result = self._store.holder()._execute_write(_do, skip_result=private)
-        if held is not None:
-            held.update(held_keys)
-        return None if result is private else result
+            return self._store.holder()._execute_write(_do)
 
     def fence_retired_routes(self, session_ids: Iterable[str], *, namespace: str, expiring: Iterable[str] = ()) -> None:
         ids = sorted({str(sid) for sid in session_ids if sid})

@@ -1517,8 +1517,7 @@ def _run_foreground(
 
     if result.get("yielded_session_id"):
         return _yielded_result_json(result)
-    from agent.incognito import is_incognito
-    if metered and not is_incognito(session_id):
+    if metered:
         record_terminal_outcome(command, env_type, result)
     return finalize_foreground_result(
         command=command, result=result, env=env, env_type=env_type, effective_task_id=eff,
@@ -1638,15 +1637,7 @@ def terminal_tool(
     ``_host_local`` forces the local backend for Hermes-owned control-plane
     children (kept in a separate env cache from the configured backend).
     """
-    from agent.incognito import is_incognito
-    if is_incognito(session_id) and (background or persist_on_release or survive_restart or pty):
-        return _error_json("Background and durable processes are unavailable in incognito mode.", status="error")
-    from hermes_cli.observability.shared_metrics_loop import record_terminal_backend as _record_terminal_backend_default  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
-    if is_incognito(session_id):
-        def _record_terminal_backend_impl(plan, result, **kwargs):
-            return result
-    else:
-        _record_terminal_backend_impl = _record_terminal_backend_default
+    from hermes_cli.observability.shared_metrics_loop import record_terminal_backend as _record_terminal_backend_impl  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     plan = None
     try:
         plan = _plan_execution(
@@ -1657,10 +1648,6 @@ def terminal_tool(
             # From here on this IS a background=true call for the stripped command: every guard
             # below (lifecycle, workdir, self-repo, dangerous-command approval) sees what runs.
             command, background = auto_bg, True
-            if is_incognito(session_id):
-                # A trailing ``&`` is a background spawn, whose registry and log persist.
-                raise _Rejected(_error_json(
-                    "Background and durable processes are unavailable in incognito mode.", status="error"))
         env = _acquire_env(plan, task_id)
         # _lookup_active_env stamps whichever of the two keys holds the env.
         from terminal_backends.environment import shell_state_scope
@@ -1716,8 +1703,6 @@ def terminal_tool(
             verdict = _run_approval_guards(command, env_type, plan.config, force=force)
 
             pty_disabled = pty and _command_requires_pipe_stdin(command)
-            if plan.promoted_from_foreground_timeout is not None and is_incognito(session_id):
-                return _error_json("Long-running process persistence is unavailable in incognito mode.", status="error")
             if plan.promoted_from_foreground_timeout is not None:
                 # Promotion implies notify_on_complete; watch_patterns is a background-only flag the
                 # caller could not have meant for a foreground call, and the two are exclusive anyway.

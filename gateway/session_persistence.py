@@ -421,7 +421,6 @@ class SessionPersistenceMixin(SessionStoreHost):
                 self._promote_held_routes_locked()
                 return
         deferred_reopens: list[tuple[str, str]] = []
-        privacy_records = self._read_incognito_records()
         pre_prune_entries = dict(loaded_entries)
         stale_keys, recovered_keys = self._prune_stale_entries_dict(
             loaded_entries, loaded_held, defer_reopens=deferred_reopens)
@@ -449,7 +448,6 @@ class SessionPersistenceMixin(SessionStoreHost):
             self._rows_pending.update(owner for _, owner in reopens_to_run)
             handed_back = {k: (loaded_entries[k], {f: getattr(loaded_entries[k], f) for f in _HAND_BACK_FIELDS})
                            for k, _ in reopens_to_run}
-            self._load_incognito_locked(privacy_records)
             retired_ids.clear()  # this pass has filtered its rows; later reads see the deletes
             self._loaded = True
             self._routing_db_loaded = db_load_succeeded
@@ -732,7 +730,6 @@ class SessionPersistenceMixin(SessionStoreHost):
         db_load_succeeded = self._load_routing_rows_into(self._entries, self._unparsed_routes)
         db_had_entries = db_load_succeeded and bool(self._entries)
         mirror_retired = self._import_legacy_sessions_json_into(self._entries, self._unparsed_routes, db_had_entries)
-        self._load_incognito_locked()
         self._loaded = True
         self._routing_db_loaded = db_load_succeeded
         # Heal before the fallback baseline: a heal after it reads as a caller edit, and recovery
@@ -1075,10 +1072,10 @@ class SessionPersistenceMixin(SessionStoreHost):
 
         A full replace parses and checks every route inside the state.db write lock, which held it
         for seconds on a large index and stalled every other session's write. So write only the diff
-        against ``_routing_baseline`` ({key: entry_json} as stored, None meaning unknown). With no
+        against ``_routing_baseline`` ({key: entry_json} as stored). With no
         trusted baseline (first save, a failed or skipped write, another store or scope) and every
         ``_ROUTING_RECONCILE_S``, the baseline is the stored rows, read without the write lock, which
-        restores rows other writers changed. Private keys the delta leaves alone stay unknown.
+        restores rows other writers changed.
         """
         db = getattr(replacer, "__self__", replacer)
         owner = (id(db), self._routing_scope())
@@ -1095,14 +1092,12 @@ class SessionPersistenceMixin(SessionStoreHost):
             self._routing_baseline_owner, self._routing_full_at = owner, started
         upserts = {k: v for k, v in encoded.items() if baseline.get(k) != v}
         removed = [k for k in baseline if k not in encoded]
-        held: set[str] = set()
-        retired = apply_delta(upserts, removed, routing_scope=owner[1], held=held) if upserts or removed else set()
-        if retired is None:  # a private turn: nothing written, the next save re-reads the rows
+        retired = apply_delta(upserts, removed, routing_scope=owner[1]) if upserts or removed else set()
+        if retired is None:  # deferred, read the stored rows on the next save
             return set()
         for key in removed:
-            if key not in held:
-                baseline.pop(key, None)
-        baseline.update({k: None if k in held else v for k, v in upserts.items()})
+            baseline.pop(key, None)
+        baseline.update(upserts)
         for key in retired:
             baseline.pop(key, None)
         self._routing_baseline = baseline
@@ -1126,13 +1121,10 @@ class SessionPersistenceMixin(SessionStoreHost):
         already persisted; no DB or a failed upsert falls back to the full rewrite. ``entry_data``
         persists a candidate BEFORE it is published (failure-atomic transitions)."""
         guard = contextlib.nullcontext() if lock_held else self._lock
-        from agent.incognito import is_incognito
         with guard:
             entry = self._entries.get(session_key)
             if entry is None:
                 return False
-            if getattr(entry, "incognito", False) or is_incognito(getattr(entry, "session_id", None)):
-                return True  # A private entry only publishes in memory, even for prepared writes.
             serialized = dict(entry_data) if entry_data is not None else entry.to_dict()
             entry_json = json.dumps(serialized)
             if revision is None:

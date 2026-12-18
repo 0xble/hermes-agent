@@ -315,8 +315,7 @@ def _wrap_command_script(
     relay_parent_address: str = "",
     pipe_marker: str = "", persist_env: bool = True, seed_snaps: Iterable[str] = (),
     cwd_fallback_marker: str = "", secret_fd: str = "", secret_names: Iterable[str] = (),
-    secret_gen: str = "", secret_src: str = "", secret_restore: str = "",
-    private_scratch: str = "") -> str:
+    secret_gen: str = "", secret_src: str = "", secret_restore: str = "") -> str:
     """Per-command bash script: source snapshot, cd, run, re-dump env, emit CWD marker.
     ``persist_env=False`` skips the re-dump, so every command starts from the login-time
     snapshot and exports from one command never reach the next (the CWD marker still runs).
@@ -354,13 +353,6 @@ def _wrap_command_script(
     parts += restore
     if relay_parent_address:
         parts.append(relay_parent_export_line(relay_parent_address))
-    if private_scratch:
-        # The sourced snapshot carries the public TMPDIR; a private turn re-asserts its own
-        # (*private_scratch* is the shell-quoted interval scratch directory) after it.
-        parts.append(
-            f"mkdir -p -- {private_scratch} || exit 126\n"
-            f"export TMPDIR={private_scratch} TMP={private_scratch} "
-            f"TEMP={private_scratch} HERMES_SCRATCH_DIR={private_scratch}")
     run = _eval_capturing_pipestatus(escaped) if capture else f"eval '{escaped}'"
     parts += [
         'export AI_AGENT="${AI_AGENT:-hermes-agent}" HERMES_AGENT="${HERMES_AGENT:-true}"',

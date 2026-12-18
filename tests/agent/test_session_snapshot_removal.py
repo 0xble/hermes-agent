@@ -20,7 +20,6 @@ def test_persistence_never_snapshots_but_explicit_save_works(tmp_path, monkeypat
     db = open_persistence(profile_scope(home=tmp_path))
     agent = SessionPersistenceMixin()
     agent.max_iterations = 1
-    agent.incognito = False
     _init_session_state(agent, "snapshot-removal", db, None, None, None, False, 1, 1, 1, persistence=db)
     agent.model = "fixture"
     agent.base_url = "http://127.0.0.1:1/v1"

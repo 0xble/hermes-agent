@@ -217,7 +217,7 @@ def test_storage_unavailable_answers_still_end_inside_the_budget(tmp_path, clock
         db.close()
 
 
-@pytest.mark.parametrize('refusal', ['invalid_params', 'privacy_denied', 'stale_generation'])
+@pytest.mark.parametrize('refusal', ['invalid_params', 'stale_generation'])
 def test_an_answered_refusal_ends_the_resends_and_keeps_the_entry(tmp_path, clock, refusal):
     db, owner, store = _setup(tmp_path, clock, ['lost', WorkerPersistenceError(refusal)])
     try:

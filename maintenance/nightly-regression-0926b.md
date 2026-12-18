@@ -39,8 +39,7 @@ lock before empty-file creation through schema commit and uses the tracked
 connector. Both async-delegation and delivery ledgers use it. Standalone ledger
 opens refuse an existing invalid header or unavailable lock without moving any
 bytes; SessionDB remains the sole recovery/provenance owner. Its fail-closed
-quarantine behavior and forensic backups are unchanged. Incognito RAM delivery
-continues to bypass on-disk startup.
+quarantine behavior and forensic backups are unchanged.
 
 A failed first ledger open must not strand the newly created zero-byte primary:
 subsequent ledger opens would reject it as a damaged header and SessionDB would

@@ -469,7 +469,6 @@ async def _start_gateway_start_control_socket(runner, *, home: Path | None = Non
         from gateway.run_active_work_verb import active_work_verb
         from gateway.relay.link import relay_link_verb
         from gateway.cron_fire import FIRE_VERB, RUN_NOW_VERB, cron_fire_verb, cron_run_now_verb
-        from gateway.session_snapshot import make_session_snapshot_handler
         from gateway.slash_commands import _spawn_detached_update
         from gateway.update_launcher import make_agent_update_handler
         from hermes_cli.config import is_managed
@@ -513,7 +512,6 @@ async def _start_gateway_start_control_socket(runner, *, home: Path | None = Non
                            "cancel-update-pause": _cancel_update_pause_handler,
                            "identify": _identify_runtime,
                            "agent-update": _agent_update_handler,
-                           "session-snapshot": make_session_snapshot_handler(runner, _main_loop),
                            "writer-census": lambda: census.writer_census(runner),
                            "rescan-profiles": _rescan_profiles_handler,
                            "migrate-profile-identity": migrate_profile_identity_verb(runner),

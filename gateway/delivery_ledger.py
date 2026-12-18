@@ -8,7 +8,7 @@ only on SendResult.success | mark_failed() 'failed' on a definitive rejection. C
 rejected once, restart is a retry boundary, also marked; delivered = prune. Attempts are capped
 and stale rows expire, both -> 'abandoned' (kept briefly, then pruned). Each row carries the resume
 owner of the turn it answers (session marker, turn id, supervisor check-in) back out of every claim.
-Under incognito the rows live in process memory only. Everything is best-effort: ledger failures
+Ledger operations are best-effort. Failures
 must never block a send; callers wrap every call in try/except.
 """
 
@@ -240,41 +240,9 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     _ensure_obligations_table(conn)
 
 
-def _private_obligations(conn: sqlite3.Connection):
-    """The obligation verbs on an incognito ledger: a shared in-memory SQLite database kept alive by this process,
-    so an incognito reply is never written to the launch home's store."""
-    from persistence.sqlite.gateway._delivery_ledger import DeliveryObligationVerbs
-
-    class _PrivateObligations(DeliveryObligationVerbs):
-        def _ledger_setup(self, step, *, strict_startup=False) -> None:
-            step(conn)
-
-        def _ledger_write(self, fn, *, strict_startup=False):
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                result = fn(conn)
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
-            conn.execute("COMMIT")
-            return result
-
-        def _ledger_read(self, read, *, strict_startup=False):
-            return read(conn)
-
-    return _PrivateObligations()
-
-
 @contextlib.contextmanager
 def _ledger() -> Iterator[Any]:
-    """The obligation verbs for this call: the launch home's coordination repository, or under incognito the
-    process-memory ledger."""
-    from agent.incognito import is_incognito
-    if is_incognito():
-        from gateway.incognito import ram_connect
-        with contextlib.closing(ram_connect("delivery:" + str(_db_path()), _initialize_schema)) as conn:
-            yield _private_obligations(conn)
-        return
+    """Use the launch home’s coordination repository for delivery receipts."""
     with _store() as store:
         yield store.coordination
 

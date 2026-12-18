@@ -82,7 +82,7 @@ def _set_session_title(holder: StoreHolder, session_id: str, title: Optional[str
     return bool(holder._execute_write(
         lambda conn: _set_session_title_in_transaction(
             holder, conn, session_id, title, source=source, reject_auto_collision=reject_auto_collision),
-        session_ids=(session_id,), skip_result=False))
+        skip_result=False))
 
 
 def _set_session_title_in_transaction(holder: StoreHolder, conn, session_id: str, title: Optional[str], *, source: str,

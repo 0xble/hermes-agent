@@ -45,11 +45,8 @@ def test_import_never_overwrites_existing_live_rows(store):
     assert list_session_admissions(holder, session_id='live')[0]['status'] == 'queued'
 
 # Fork cases relocated from tests/hermes_state/test_runtime_import_mutations.py.
-@pytest.mark.parametrize('private_secondary', [False, True])
 @pytest.mark.parametrize('secondary', ['secondary', 'secondary-' + 'x' * 1024])
-def test_import_handler_validates_public_errors_but_private_members_refuse_before_sql(store, private_secondary, secondary):
-    from agent.incognito import register_session
-
+def test_import_rejects_invalid_members_without_reserving_the_request(store, secondary):
     db = store.holder()
     epoch = begin_runtime_epoch(db, instance_id='owner')
     args = dict(epoch=epoch, principal_id='human', session_id='first', request_id='import',
@@ -59,18 +56,8 @@ def test_import_handler_validates_public_errors_but_private_members_refuse_befor
                     {'id': 'invalid-member', 'messages': 'not a message list'},
                 ]})
     before = tuple(db._conn.iterdump())
-    sql = []
-    register_session(secondary, private_secondary)
-    try:
-        db._conn.set_trace_callback(sql.append)
-        reason = 'privacy_denied' if private_secondary else 'invalid_params'
-        with pytest.raises(AuthorityRefusal, match=f'^{reason}$'):
-            mutate_runtime_session(db, **args)
-    finally:
-        db._conn.set_trace_callback(None)
-        register_session(secondary, False)
-    if private_secondary:
-        assert sql == []
+    with pytest.raises(AuthorityRefusal, match='^invalid_params$'):
+        mutate_runtime_session(db, **args)
     assert tuple(db._conn.iterdump()) == before
     # A rejected batch reserved neither rows nor its request identity.
     args['payload']['sessions'].pop()

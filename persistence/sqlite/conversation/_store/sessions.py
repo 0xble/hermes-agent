@@ -455,8 +455,7 @@ def _insert_session_row(
                   git_repo_root=git_repo_root, origin_json=origin_json, display_name=display_name,
                   transport_profile=transport_profile)
     holder._execute_write(lambda conn: insert_session_row_in_transaction(holder, conn, **params),
-                        patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S,
-                        session_ids=(session_id, parent_session_id))
+                        patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
 
 
 def create_session(holder: StoreHolder, session_id: str, source: str, **kwargs) -> str:
@@ -477,7 +476,7 @@ def end_session(holder: StoreHolder, session_id: str, end_reason: str) -> None:
     holder._execute_write(lambda conn: _end_and_bump(holder,
         conn, "UPDATE sessions SET ended_at = ?, end_reason = ? WHERE id = ? AND ended_at IS NULL",
         (time.time(), end_reason, session_id), session_id, end_reason,
-    ), session_ids=(session_id,))
+    ))
 
 
 def _end_and_bump(holder: StoreHolder, conn, sql: str, params: tuple, session_id: str, reason: str) -> int:
@@ -513,7 +512,7 @@ def retire_undrained_queue_rows(holder: StoreHolder, session_id: str) -> int:
     mount until the next send. Idempotent; returns the number of rows retired.
     """
     return holder._execute_write(
-        lambda conn: _retire_undrained_queue_rows_conn(conn, session_id), session_ids=(session_id,), skip_result=0)
+        lambda conn: _retire_undrained_queue_rows_conn(conn, session_id), skip_result=0)
 
 
 def reopen_session(holder: StoreHolder, session_id: str) -> None:
@@ -539,7 +538,7 @@ def reopen_session(holder: StoreHolder, session_id: str) -> None:
         )
         # Resuming re-activates the chat: drop the idle sweep's archive (never a manual one).
         _unarchive_auto_archived_lineage(conn, session_id)
-    holder._execute_write(_do, session_ids=(session_id,))
+    holder._execute_write(_do)
 
 
 def promote_to_session_reset(holder: StoreHolder, session_id: str, reason: str = "session_reset") -> bool:
@@ -561,7 +560,7 @@ def promote_to_session_reset(holder: StoreHolder, session_id: str, reason: str =
             conn, "UPDATE sessions SET ended_at = ?, end_reason = ? WHERE id = ? AND (ended_at IS NULL "
             f"OR end_reason IN ({_RECOVERABLE_END_REASONS_SQL}))",
             (now, reason, session_id), session_id, reason,
-        ), session_ids=(session_id,), skip_result=False))
+        ), skip_result=False))
     except Exception:  # health: allow BLE001 -- a failed end answers False
         return False
 
@@ -597,7 +596,7 @@ def update_session_cwd(
             "SELECT git_metadata_generation FROM sessions WHERE id = ?", (session_id,),
         ).fetchone()
         return None if row is None else int(row[0])
-    return holder._execute_write(_do, session_ids=(session_id,))
+    return holder._execute_write(_do)
 
 
 def publish_session_git_metadata(
@@ -699,8 +698,7 @@ def update_session_meta(
 
 def update_system_prompt(holder: StoreHolder, session_id: str, system_prompt: Optional[str]) -> None:
     """Store the full assembled system prompt snapshot."""
-    holder._execute_write(lambda conn: _replace_prompt_reference(holder, conn, session_id, system_prompt),
-                          session_ids=(session_id,))
+    holder._execute_write(lambda conn: _replace_prompt_reference(holder, conn, session_id, system_prompt))
 
 
 def clear_system_prompt_if_unchanged(
@@ -718,7 +716,7 @@ def clear_system_prompt_if_unchanged(
             return False
         _replace_prompt_reference(holder, conn, session_id, None)
         return True
-    return holder._execute_write(_do, session_ids=(session_id,), skip_result=False)
+    return holder._execute_write(_do, skip_result=False)
 
 
 def update_session_tool_names(holder: StoreHolder, session_id: str, pin: Any) -> None:
@@ -727,8 +725,7 @@ def update_session_tool_names(holder: StoreHolder, session_id: str, pin: Any) ->
     is stored in the same content-addressed ``system_prompts`` table and the column holds its hash
     (legacy rows: an inline JSON name list); ``get_session`` resolves either."""
     payload = json.dumps(pin) if pin is not None else None
-    holder._execute_write(lambda conn: _replace_prompt_reference(holder, conn, session_id, payload, tool_names=True),
-                          session_ids=(session_id,))
+    holder._execute_write(lambda conn: _replace_prompt_reference(holder, conn, session_id, payload, tool_names=True))
 
 
 def update_session_model(
@@ -768,7 +765,7 @@ def update_session_model(
         config = clear_fallback_markers(_parse_model_config(merged))
         conn.execute("UPDATE sessions SET model = ?, model_config = ? WHERE id = ?",
                      (model, json.dumps(config) if config else None, session_id))
-    holder._execute_write(_do, session_ids=(session_id,))
+    holder._execute_write(_do)
 
 
 def _write_model_config_patch(
@@ -783,7 +780,7 @@ def _write_model_config_patch(
         if merged is _MODEL_CONFIG_ROW_MISSING:
             return
         conn.execute(sql, params(merged) if params else (merged, session_id))
-    holder._execute_write(_do, session_ids=(session_id,))
+    holder._execute_write(_do)
 
 
 def _merge_model_config_json(
@@ -961,7 +958,7 @@ def _set_lineage_column(holder: StoreHolder, column: str, session_id: str, value
     return bool(holder._execute_write(
         lambda conn: _set_lineage_column_in_transaction(holder,
             conn, column, session_id, value, extra_set_sql=extra_set_sql),
-        session_ids=(session_id,), skip_result=False))
+        skip_result=False))
 
 
 def _set_lineage_column_in_transaction(holder: StoreHolder, conn, column: str, session_id: str, value: Any, *,
@@ -999,7 +996,7 @@ def set_session_archived(holder: StoreHolder, session_id: str, archived: bool, *
         if archived and ids:
             _retire_canonical_bot_chat_in_transaction(holder, conn, session_id)
         return ids, bool(archived and ids and row is not None and not row[0])
-    ids, newly_archived = holder._execute_write(_do, session_ids=(session_id,), skip_result=([], False))
+    ids, newly_archived = holder._execute_write(_do, skip_result=([], False))
     return bool(ids), tuple(ids) if newly_archived and notify else ()
 
 
@@ -1823,7 +1820,7 @@ def delete_session(
         stage_delete(conn, targets, sessions_dir)
         removed_ids[:] = targets
         return True
-    holder._execute_write(_do, session_ids=(session_id,), skip_result=False)
+    holder._execute_write(_do, skip_result=False)
     finish_pending_deletes(holder, required_ids=removed_ids)
     return tuple(removed_ids)
 
@@ -1841,7 +1838,7 @@ def discard_unadmitted_session(holder: StoreHolder, session_id: str, *, media_ro
         conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
         cur = conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         return (session_id,) if cur.rowcount > 0 else ()
-    result = holder._execute_write(_do, session_ids=(session_id,), skip_result=())
+    result = holder._execute_write(_do, skip_result=())
     if result is None:
         return delete_session(holder, session_id, media_root=media_root)
     return result
@@ -1882,7 +1879,7 @@ def delete_session_if_empty(holder: StoreHolder, session_id: str, sessions_dir: 
         conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         _delete_unreferenced_system_prompts(conn)
         return True
-    return (session_id,) if holder._execute_write(_do, session_ids=(session_id,), skip_result=False) else ()
+    return (session_id,) if holder._execute_write(_do, skip_result=False) else ()
 
 
 def delete_sessions(
@@ -1969,7 +1966,7 @@ def delete_sessions(
         # the dashboard toast should say "3 deleted" when the user selected
         # 3 rows, however many physical links those rows had.
         return len(existing)
-    count = holder._execute_write(_do, session_ids=(unique_ids,), skip_result=0)
+    count = holder._execute_write(_do, skip_result=0)
     finish_pending_deletes(holder, required_ids=removed_ids)
     return count, tuple(removed_ids)
 

@@ -457,9 +457,6 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         On success ``_snapshot_ready`` is set so commands source the snapshot instead of running
         under ``bash -l``. On failure, fall back to ``bash -l`` per command — unless a non-login
         probe shows login bash itself is dead, in which case prefer ``bash -c``."""
-        from agent.incognito import is_incognito
-        if is_incognito():
-            return
         bootstrap = _snapshot_bootstrap_script(
             excluded_names=self._snapshot_excluded_passthrough_names(), **self._secret_dump_args(),
             **self._snapshot_script_kwargs(self.cwd))
@@ -526,23 +523,16 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         """Full bash script: source snapshot, cd, run, re-dump env, emit CWD markers.
         ``cwd_fallback`` lets the ``cd`` walk up from a missing *cwd* (see ``execute``)."""
         from agent.delegation_context import in_process_child_relay_parent_address
-        from agent.incognito import is_incognito
         chain = self._shell_state_snapshot_paths()
         seeds = [self._quote_shell_path(p) for p in (*chain[1:], self._snapshot_path)] if chain else []
-        private_scratch = ""
-        if self.uses_host_filesystem:
-            from agent.incognito_private_dir import private_path_for_current_session
-            if (private := private_path_for_current_session()) is not None:
-                private_scratch = self._quote_shell_path(str(private / "cache" / "scratch"))
         return _wrap_command_script(
             command,
             passthrough_names=self._snapshot_excluded_passthrough_names(),
             snapshot_ready=self._snapshot_ready,
-            persist_env=self._persist_env and not is_incognito(),
+            persist_env=self._persist_env,
             relay_parent_address=in_process_child_relay_parent_address(),
             pipe_marker=self._pipe_marker,
             seed_snaps=seeds,
-            private_scratch=private_scratch,
             cwd_fallback_marker=self._cwd_fallback_marker if cwd_fallback else "",
             **self._secret_dump_args(),
             **self._snapshot_script_kwargs(cwd, chain[0] if chain else None))

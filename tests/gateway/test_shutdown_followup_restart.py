@@ -712,9 +712,6 @@ async def test_recovered_followup_real_gateway_turn_persists_recovery_id_at_turn
             self._store = self
             self.rows = []
 
-        def incognito_enabled(self, _session_key):
-            return False
-
         async def append_to_transcript(self, _session_id, row, **_kwargs):
             self.rows.append(dict(row))
 

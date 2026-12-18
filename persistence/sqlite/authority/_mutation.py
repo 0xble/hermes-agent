@@ -114,10 +114,8 @@ def mutate_runtime_session(holder, *, epoch: int, principal_id: str, session_id:
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)',
                      (key, _sqlite_text(_json({'digest': digest, 'result': result}))))
         return result, gone, False
-    from .runtime_privacy import execute_owned_write, mutation_owners, resolve_mutation_owners
-    owners = mutation_owners(holder, session_id, operation, payload, prepared)
-    outcome = execute_owned_write(holder, write, owners,
-                                  resolve=lambda conn: resolve_mutation_owners(conn, owners, operation, payload))
+    from hermes_state_transactions import execute_owned_write
+    outcome = execute_owned_write(holder, write)
     if operation == 'delete' and not prepare_only:
         # The commit retired and staged the targets; reclaim their messages in bounded pages (also on an
         # exact retry, which resumes a reclaim an interrupted first attempt left).

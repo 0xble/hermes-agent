@@ -84,9 +84,6 @@ def _write_payload(flush_dir: Path, payload: dict[str, Any], file_id: Optional[s
 
 def _flush_value(flush_dir: Path, kind: str, session_key: str, value: Any, **extra: Any) -> bool:
     """Serialise and write one pending value; return True when a payload was written."""
-    from agent.incognito import is_incognito
-    if is_incognito(session_key):
-        return False  # the live FIFO remains in RAM, restart intentionally drops it
     try:
         serialised = _serialise_value(value)
         if serialised is None or not has_user_content(serialised):
@@ -177,9 +174,6 @@ def spool_dropped_transcript_message(session_id: str, message: dict[str, Any]) -
     message under ``<hermes_home>/pending_messages/``), so a runtime cap rotation no longer silently
     discards user data while the process stays up (#78182).
     """
-    from agent.incognito import is_incognito
-    if is_incognito(session_id):
-        return None
     try:
         return _write_payload(_get_flush_dir(), {
             "session_key": session_id, "reason": TRANSCRIPT_CAP_DROP_REASON, "ts": int(time.time()),

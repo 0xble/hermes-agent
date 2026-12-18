@@ -40,7 +40,7 @@ class SessionMessagesMixin:
                 meta.pop(self.REACTIONS_METADATA_KEY, None)
             conn.execute(_SET_DISPLAY_META_SQL, (self._encode_display_metadata(meta) if meta else None, message_row_id))
             return reactions
-        return self._execute_write(_do, session_ids=(session_id,), skip_result=[])
+        return self._execute_write(_do, skip_result=[])
 
 
     def get_message_reactions(self, session_id: str, message_row_id: int) -> list[dict[str, Any]]:
@@ -97,7 +97,7 @@ class SessionMessagesMixin:
                 if changed:
                     conn.execute(_SET_DISPLAY_META_SQL, (self._encode_display_metadata(meta), row["id"]))
             return pending
-        return self._execute_write(_do, session_ids=(session_id,), skip_result=[])
+        return self._execute_write(_do, skip_result=[])
 
 
     def reply_anchor_binding(self, name: str) -> dict[str, Any] | None:

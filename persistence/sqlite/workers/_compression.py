@@ -346,10 +346,9 @@ def worker_stage(holder, conn, sid, payload):
 def unstage(conn, sid, operation, payload):
     """Rejoin staged chunks into *payload* and drop them, inside the consuming receipt's transaction.
 
-    The receipt must be the operation and owner set the chunks were staged for. Its owners are
-    privacy-resolved before this handler runs, so matching them re-checks every staged byte's owners.
+    Match each staged chunk to the consuming receipt's operation and owner set.
     """
-    from ..authority.runtime_privacy import worker_owners
+    from persistence.authority.vocabulary import worker_owners
     payload = dict(payload)
     staged = payload.pop('staged', None)
     if staged is None:

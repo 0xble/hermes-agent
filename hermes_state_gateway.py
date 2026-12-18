@@ -397,7 +397,7 @@ class SessionGatewayMixin:
                     (session_id, source, source, user_id, session_key, chat_id, chat_type, thread_id, display_name,
                      origin_json, self._own_profile_name(), transport_profile, time.time()),
                 )
-        self._execute_write(_do, session_ids=(session_id,))
+        self._execute_write(_do)
 
     def save_gateway_routing_entry(self, session_key: str, entry_json: str, *, scope: str = "") -> None:
         """Upsert one gateway routing entry (session_key -> SessionEntry JSON); ``scope``
@@ -439,9 +439,6 @@ class SessionGatewayMixin:
                 return False
             if not isinstance(payload, dict) or payload.get("active_turn_token") != token:
                 return False
-            from hermes_state_incognito import private_write
-            if private_write(payload):
-                return False
             payload["active_turn_token"] = None
             payload["active_turn_started_at"] = None
             payload.pop("active_turn_owner_pid", None)
@@ -472,21 +469,7 @@ class SessionGatewayMixin:
                   "json_extract(value, '$.ns') AS ns FROM json_each(:payload)) ")
         retired = ROUTE_RETIRED_SQL.replace(":entry", "wanted.entry").replace(":ns", "wanted.ns")
         def _do(conn):
-            from agent.incognito import any_incognito_sessions
-            from hermes_state_incognito import private_write
             write_params = params
-            if any_incognito_sessions():
-                # Keep main's SQL-only fast path when all routes are public. During
-                # a private interval, preserve the saved routing prefix byte-exact.
-                protected = {row[0]: row[1] for row in conn.execute(
-                    "SELECT session_key, entry_json FROM gateway_routing WHERE scope = ?", (scope,))
-                    if private_write((row[0], row[1]))}
-                public = {key: value for key, value in entries.items()
-                          if key and value and key not in protected and not private_write((key, value))}
-                public.update(protected)
-                write_params = {**params, "payload": json.dumps(
-                    {key: {"entry": value, "ns": route_namespace(key)} for key, value in public.items()},
-                    ensure_ascii=False)}
             conn.execute(
                 "DELETE FROM gateway_routing WHERE scope = :scope "
                 "AND session_key NOT IN (SELECT key FROM json_each(:payload))", write_params)
@@ -503,18 +486,12 @@ class SessionGatewayMixin:
 
     def apply_gateway_routing_delta(
         self, upserts: dict[str, str], removed: Iterable[str], *, scope: str = "",
-        held: Optional[set[str]] = None,
     ) -> Optional[set[str]]:
         """Write one routing-index diff the caller computed against the stored rows.
 
         ``replace_gateway_routing_entries`` parses and checks every route inside the write lock, which
         held it for seconds on a large index. This touches only *upserts* and *removed*, with the same
         retired-route skip, and returns the skipped retired keys among *upserts* as replace does.
-
-        During a private interval it applies replace's privacy rules to the diff keys only: a stored
-        private row stays byte-exact, a private entry is never written, and a stored public row whose
-        entry turned private is deleted. Keys left different from the caller's diff go into *held*.
-        Returns None, writing nothing, when the calling turn itself is private.
         """
         from hermes_state_mutation_retirement import ROUTE_RETIRED_SQL, route_namespace, route_retired_params
         upserts = {k: v for k, v in upserts.items() if k and v}
@@ -523,30 +500,15 @@ class SessionGatewayMixin:
         wanted = ("WITH wanted AS (SELECT key, json_extract(value, '$.entry') AS entry, "
                   "json_extract(value, '$.ns') AS ns FROM json_each(:payload)) ")
         retired = ROUTE_RETIRED_SQL.replace(":entry", "wanted.entry").replace(":ns", "wanted.ns")
-        held_keys: set[str] = set()
-        private = object()
 
         def _do(conn):
-            from agent.incognito import any_incognito_sessions
-            from hermes_state_incognito import private_write
-            held_keys.clear()
-            writes, gone = upserts, removed
-            if any_incognito_sessions():
-                stored = conn.execute(
-                    "SELECT session_key, entry_json FROM gateway_routing WHERE scope = ? "
-                    "AND session_key IN (SELECT value FROM json_each(?))", (scope, json.dumps([*upserts, *removed])))
-                protected = {row[0] for row in stored if private_write((row[0], row[1]))}
-                hidden = {k for k, v in upserts.items() if k not in protected and private_write((k, v))}
-                held_keys.update(protected, hidden)
-                writes = {k: v for k, v in upserts.items() if k not in held_keys}
-                gone = [k for k in [*removed, *hidden] if k not in protected]
-            payload = json.dumps({k: {"entry": v, "ns": route_namespace(k)} for k, v in writes.items()},
+            payload = json.dumps({k: {"entry": v, "ns": route_namespace(k)} for k, v in upserts.items()},
                                  ensure_ascii=False)
-            write_params = {**params, "payload": payload, "gone": json.dumps(gone, ensure_ascii=False)}
-            if gone:
+            write_params = {**params, "payload": payload, "gone": json.dumps(removed, ensure_ascii=False)}
+            if removed:
                 conn.execute("DELETE FROM gateway_routing WHERE scope = :scope "
                              "AND session_key IN (SELECT value FROM json_each(:gone))", write_params)
-            if not writes:
+            if not upserts:
                 return set()
             conn.execute(
                 wanted + "INSERT INTO gateway_routing (scope, session_key, entry_json, updated_at) "
@@ -557,10 +519,7 @@ class SessionGatewayMixin:
             return {row[0] for row in conn.execute(
                 wanted + "SELECT key FROM wanted WHERE NOT EXISTS ("
                 "SELECT 1 FROM gateway_routing WHERE scope = :scope AND session_key = wanted.key)", write_params)}
-        result = self._execute_write(_do, skip_result=private)
-        if held is not None:
-            held.update(held_keys)
-        return None if result is private else result
+        return self._execute_write(_do)
 
     def unbind_gateway_session_peer(self, session_key: str, expected_session_id: str) -> bool:
         """Finish a partial routing unbind without deleting transcript history."""
@@ -663,7 +622,7 @@ class SessionGatewayMixin:
         def _do(conn):
             from hermes_state_mutation_retirement import fence_shared_routes
             fence_shared_routes(conn, namespace, ids, expiring=expiring)
-        self._execute_write(_do, session_ids=(session_ids,), skip_result=None)
+        self._execute_write(_do, skip_result=None)
 
 
     def _delete_routing_entries_for_sessions(self, session_ids: set[str]) -> int:
@@ -681,7 +640,7 @@ class SessionGatewayMixin:
                 doomed.append((row["scope"], row["session_key"]))
         if not doomed:
             return 0
-        self._write_sql("DELETE FROM gateway_routing WHERE scope = ? AND session_key = ?", doomed, many=True, session_ids=(session_ids,))
+        self._write_sql("DELETE FROM gateway_routing WHERE scope = ? AND session_key = ?", doomed, many=True)
         return len(doomed)
 
     def prune_never_active_keyed_sessions(
@@ -898,7 +857,7 @@ class SessionGatewayMixin:
                 "end_reason = 'superseded_by_repair' WHERE id = ?",
                 (time.time(), donor_id))
             return True
-        return self._execute_write(_do, session_ids=(orphan_id, donor_id,), skip_result=False)
+        return self._execute_write(_do, skip_result=False)
 
     def increment_hygiene_failure_streak(self, session_key: str) -> int:
         """Atomically increment the session-hygiene failure streak for one chat."""
@@ -1204,7 +1163,7 @@ class SessionGatewayMixin:
             if rowcount is None or rowcount < 0:
                 rowcount = conn.execute("SELECT changes()").fetchone()[0]
             return rowcount
-        return self._execute_write(_do, session_ids=(session_id, platform), skip_result=0) > 0
+        return self._execute_write(_do, skip_result=0) > 0
 
     def get_handoff_state(self, session_id: str) -> Optional[dict[str, Any]]:
         """Return ``{"state", "platform", "error"}`` or None if the session has no handoff record."""
@@ -1235,7 +1194,7 @@ class SessionGatewayMixin:
         """Atomically transition pending → running. Returns True if claimed."""
         return self._write_rowcount(
             "UPDATE sessions SET handoff_state = 'running' WHERE id = ? AND handoff_state = 'pending'",
-            (session_id,), session_ids=(session_id,)) > 0
+            (session_id,)) > 0
 
     def has_pending_handoffs(self) -> bool:
         """Bounded existence probe for the handoff watcher's idle gate (the gate fails open on error)."""
@@ -1245,7 +1204,7 @@ class SessionGatewayMixin:
         """Mark a handoff as completed."""
         self._write_sql(
             "UPDATE sessions SET handoff_state = 'completed', handoff_error = NULL WHERE id = ?",
-            (session_id,), session_ids=(session_id,))
+            (session_id,))
 
     def fail_handoff(
         self, session_id: str, error: str, *, only_states: Optional[tuple[str, ...]] = None) -> bool:
@@ -1259,7 +1218,7 @@ class SessionGatewayMixin:
         states = tuple(only_states) if only_states else ()
         sql = _HANDOFF_FAIL_SQL + "id = ?" + (
             f" AND handoff_state IN ({', '.join('?' for _ in states)})" if states else "")
-        return self._write_rowcount(sql, (error[:500], session_id, *states), session_ids=(session_id,)) > 0
+        return self._write_rowcount(sql, (error[:500], session_id, *states)) > 0
 
     def reclaim_stale_running_handoffs(self, error: str) -> list[str]:
         """Fail every handoff stuck in ``running``; returns the ids reclaimed. Only the gateway watcher sets

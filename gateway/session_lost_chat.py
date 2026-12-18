@@ -75,7 +75,7 @@ async def settle_lost_chat(authority, ref, live):
             return current is None or current.status != 'unknown'
         logger.warning('Lost chat admission %s still paused (%s)', admission, exc.reason)
         return False
-    if not resolved:  # no durable write, e.g. an incognito session
+    if not resolved:  # no durable write
         return False
     # A retained reply was handed off by the resolver itself. Silence the original delivery
     # waiter rather than sending the same answer through its adapter lifecycle a second time.

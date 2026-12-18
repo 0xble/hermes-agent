@@ -61,7 +61,7 @@ class StateMetaRepository(Protocol):
         ...
 
     def transaction(self, fn: Callable[[StateMetaCursor], Any]) -> Any:
-        """Run ``fn(cursor)`` inside one write and return its result: every read and write through ``cursor`` commits together, or none does when ``fn`` raises. ``fn`` may run again when the write retries, so it must have no other effect. A ``set`` of a key that names an incognito session is skipped, as ``set`` skips it."""
+        """Run ``fn(cursor)`` inside one write and return its result: every read and write through ``cursor`` commits together, or none does when ``fn`` raises. ``fn`` may run again when the write retries, so it must have no other effect."""
         ...
 
     def read(self, fn: Callable[[StateMetaCursor], Any]) -> Any:

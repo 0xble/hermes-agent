@@ -41,9 +41,7 @@ def store(tmp_path):
     handle.close()
 
 
-# The read pool holds 8 connections. Each receipt's ownership preflight borrows one, and a
-# preflight past that falls back to the writer connection this helper holds, so a burst stays
-# under the pool to queue every receipt deterministically.
+# Keep the burst small enough to exercise a single batch deterministically.
 BURST = 6
 
 
@@ -73,7 +71,7 @@ def _commits(db):
 def _burst(db, calls, *, queued=None, ordered=False):
     """Queue every call behind a held writer, then release it once all are waiting.
 
-    ``queued()`` runs after every receipt passed its preflight and joined the queue, while the
+    ``queued()`` runs after every receipt joined the queue, while the
     writer is still held."""
     results: list[Any] = [None] * len(calls)
     errors: list[Any] = [None] * len(calls)
@@ -172,104 +170,8 @@ def test_per_worker_order_is_kept_across_batches(store):
     assert [row[0] for row in rows] == [1, 2, 3, 4, 5]
 
 
-def test_member_turned_private_while_queued_is_refused_and_the_rest_commit(store):
-    """The privacy boundary lands after the receipt passed its preflight and joined a batch."""
-    from agent.incognito import register_session
-    db, epoch = store
-    public = [_worker(db, epoch, f'p{i}') for i in range(2)]
-    private = _worker(db, epoch, 'private')
-    calls = [_receipt(db, scope, 1, _activity(7)) for scope in (*public, private)]
-    try:
-        results, errors = _burst(db, calls, queued=lambda: register_session('private'))
-    finally:
-        register_session('private', enabled=False)
-    assert errors[:2] == [None, None] and results[:2] == [{'value': None}] * 2
-    assert isinstance(errors[2], AuthorityRefusal) and errors[2].reason == 'privacy_denied'
-    assert _last_activity(db, 'private') is None
-    with db._read_ctx() as conn:
-        assert conn.execute('SELECT COUNT(*) FROM worker_receipts WHERE execution_id=?',
-                            (private['execution_id'],)).fetchone()[0] == 0
-
-
-def test_late_receipt_waits_for_pending_privacy_transition(store, monkeypatch):
-    from contextlib import contextmanager
-    import agent.incognito as incognito
-
-    db, epoch = store
-    leader = _worker(db, epoch, 'lead-public')
-    late = _worker(db, epoch, 'late-receipt')
-    incognito.register_session(late['session_id'], enabled=False)
-    queue = batching._queue(db)
-    admission_entered = threading.Event()
-    late_outcome: dict[str, Any] = {}
-    late_thread_holder: dict[str, threading.Thread] = {}
-    switched_thread_holder: dict[str, threading.Thread] = {}
-    original_shared = incognito._gate.shared
-    begin_seen = threading.Event()
-
-    def trace(sql):
-        if sql.strip().upper() == 'BEGIN IMMEDIATE':
-            begin_seen.set()
-
-    def boundary_pending():
-        with incognito._gate._cond:
-            return incognito._gate._pending > 0
-
-    def queued_late():
-        with queue.lock:
-            return any(member.execution_id == late['execution_id'] for member in queue.pending)
-
-    def run_late():
-        try:
-            late_outcome['result'] = _receipt(db, late, 1, _activity(8))()
-        except Exception as exc:  # the assertion below checks this receipt's answer
-            late_outcome['error'] = exc
-
-    @contextmanager
-    def shared_admission_barrier():
-        # Hook the shared gate itself. The leader's cohort has already been frozen
-        # by _prepare_admission(), but BEGIN must not run until the pending boundary
-        # and late receipt have been queued behind this shared admission.
-        with original_shared():
-            if not admission_entered.is_set():
-                admission_entered.set()
-                assert not begin_seen.is_set()
-                switched = threading.Thread(target=incognito.register_session,
-                                             args=(late['session_id'],))
-                switched.start()
-                switched_thread_holder['thread'] = switched
-                assert wait_until(boundary_pending, timeout=5)
-                late_thread = threading.Thread(target=run_late)
-                late_thread.start()
-                assert wait_until(queued_late, timeout=5)
-                assert not begin_seen.is_set()
-                late_thread_holder['thread'] = late_thread
-            yield
-
-    monkeypatch.setattr(incognito._gate, 'shared', shared_admission_barrier)
-    db._conn.set_trace_callback(trace)
-    try:
-        assert _receipt(db, leader, 1, _activity(7))() == {'value': None}
-        switched = switched_thread_holder['thread']
-        switched.join(10)
-        assert not switched.is_alive()
-        late_thread = late_thread_holder['thread']
-        late_thread.join(10)
-        assert not late_thread.is_alive()
-        assert isinstance(late_outcome.get('error'), AuthorityRefusal)
-        assert late_outcome['error'].reason == 'privacy_denied'
-    finally:
-        incognito.register_session(late['session_id'], enabled=False)
-        db._conn.set_trace_callback(None)
-    assert _last_activity(db, late['session_id']) is None
-    with db._read_ctx() as conn:
-        assert conn.execute('SELECT COUNT(*) FROM worker_receipts WHERE execution_id=?',
-                            (late['execution_id'],)).fetchone()[0] == 0
-
-
 def test_member_callback_runs_in_its_callers_context_not_the_leaders():
-    """The batched callback sees its caller's incognito scope, so its in-transaction privacy
-    check is the one the solo path would run, whichever thread leads."""
+    """A follower keeps its caller's context while sharing the leader's row metrics."""
     from hermes_state_write_metrics import WriteMetrics, add_write_rows, current_write_metrics
     scope = ContextVar('test_receipt_scope', default='leader')
     token = scope.set('follower')
@@ -277,7 +179,7 @@ def test_member_callback_runs_in_its_callers_context_not_the_leaders():
         add_write_rows('probe', 1)
         return scope.get()
     try:
-        member = batching._Member(callback, ('scoped',), 1.0, 'execution', pytest.fail)
+        member = batching._Member(callback, 1.0, 'execution', pytest.fail)
     finally:
         scope.reset(token)
     metrics = WriteMetrics()
@@ -312,8 +214,7 @@ def test_a_confirmed_rollback_settles_predecessor_before_successor(store, monkey
         assert _last_activity(db, scope['session_id']) == 3
 
 
-def test_commit_landed_with_lost_answer_is_not_replayed_through_privacy_gate(store, monkeypatch):
-    from agent.incognito import register_session
+def test_commit_landed_with_lost_answer_returns_unknown_then_replays_exact_receipt(store, monkeypatch):
     db, epoch = store
     scopes = [_worker(db, epoch, f'unknown{i}') for i in range(3)]
     real = db._execute_write
@@ -321,76 +222,17 @@ def test_commit_landed_with_lost_answer_is_not_replayed_through_privacy_gate(sto
     def lose_ack(fn, *args, **kwargs):
         result = real(fn, *args, **kwargs)
         if getattr(fn, '_state_operation', None) == 'worker.receipt_batch':
-            register_session(scopes[1]['session_id'])
             raise sqlite3.OperationalError('injected error after COMMIT')
         return result
 
-    try:
-        with monkeypatch.context() as m:
-            m.setattr(db, '_execute_write', lose_ack)
-            _, errors = _burst(db, [_receipt(db, scope, 1, _activity(5)) for scope in scopes])
-        assert [getattr(error, 'reason', None) for error in errors] == ['storage_unavailable'] * 3
-        with db._read_ctx() as conn:
-            assert conn.execute('SELECT count(*) FROM worker_receipts').fetchone()[0] == 3
-    finally:
-        register_session(scopes[1]['session_id'], enabled=False)
+    with monkeypatch.context() as m:
+        m.setattr(db, '_execute_write', lose_ack)
+        _, errors = _burst(db, [_receipt(db, scope, 1, _activity(5)) for scope in scopes])
+    assert [getattr(error, 'reason', None) for error in errors] == ['storage_unavailable'] * 3
+    with db._read_ctx() as conn:
+        assert conn.execute('SELECT count(*) FROM worker_receipts').fetchone()[0] == 3
     assert [_receipt(db, scope, 1, _activity(5))() for scope in scopes] == [{'value': None}] * 3
     assert _last_activity(db, scopes[1]['session_id']) == 5
-
-
-def test_follower_refuses_private_captured_owner_after_lineage_change(store):
-    from agent.incognito import register_session
-    db, epoch = store
-    public = _worker(db, epoch, 'public')
-    follower = _worker(db, epoch, 'follower')
-    table_update = 'UPDATE sessions SET session_key=? WHERE id=?'
-    db._write_sql(table_update, ('old-owner', 'follower'))
-
-    def change_lineage():
-        # _burst holds the non-reentrant writer mutex for this synthetic update.
-        db._conn.execute(table_update, ('new-owner', 'follower'))
-        db._conn.commit()
-        register_session('old-owner')
-
-    # The writer skips its ownership preflight while no private session exists, so another
-    # private conversation must be live for the captured owners to be recorded at all.
-    register_session('unrelated-private')
-    try:
-        _, errors = _burst(db, [_receipt(db, s, 1, _activity(5)) for s in (public, follower)],
-                           queued=change_lineage, ordered=True)
-    finally:
-        register_session('old-owner', enabled=False)
-        register_session('unrelated-private', enabled=False)
-    assert errors[0] is None and getattr(errors[1], 'reason', None) == 'privacy_denied'
-    with db._read_ctx() as conn:
-        assert conn.execute('SELECT count(*) FROM worker_receipts WHERE execution_id=?',
-                            (follower['execution_id'],)).fetchone()[0] == 0
-
-
-def test_follower_privacy_denial_is_final_after_commit(store, monkeypatch):
-    from agent.incognito import register_session
-    db, epoch = store
-    public = _worker(db, epoch, 'leader')
-    follower = _worker(db, epoch, 'private-then-public')
-    sid = follower['session_id']
-    real_write = db._execute_write
-
-    def clear_privacy_after_commit(fn, *args, **kwargs):
-        result = real_write(fn, *args, **kwargs)
-        if getattr(fn, '_state_operation', None) == 'worker.receipt_batch':
-            register_session(sid, enabled=False)
-        return result
-
-    monkeypatch.setattr(db, '_execute_write', clear_privacy_after_commit)
-    try:
-        _, errors = _burst(db, [_receipt(db, s, 1, _activity(5)) for s in (public, follower)],
-                           queued=lambda: register_session(sid), ordered=True)
-    finally:
-        register_session(sid, enabled=False)
-    assert errors[0] is None and getattr(errors[1], 'reason', None) == 'privacy_denied'
-    with db._read_ctx() as conn:
-        assert conn.execute('SELECT count(*) FROM worker_receipts WHERE execution_id=?',
-                            (follower['execution_id'],)).fetchone()[0] == 0
 
 
 def test_deadline_that_expires_during_generation_probe_refuses_write(store, monkeypatch):
@@ -581,7 +423,7 @@ class _Conn:
 
 
 def _members(count):
-    return [batching._Member(lambda conn: None, (), 30.0, f'e{i}', lambda **kw: None) for i in range(count)]
+    return [batching._Member(lambda conn: None, 30.0, f'e{i}', lambda **kw: None) for i in range(count)]
 
 
 def test_hold_budget_counts_from_mutex_acquisition_not_callback_start(monkeypatch):
@@ -600,7 +442,7 @@ def test_member_refused_at_admission_is_settled_not_deferred(monkeypatch):
     monkeypatch.setattr(batching, '_run', lambda member, conn: None)
     members = _members(4)
     batch = list(members)
-    refused = AuthorityRefusal('privacy_denied')
+    refused = AuthorityRefusal('admission_conflict')
     members[2].error = refused
     deferred = batching._execute_members(_Conn(), batch, time.monotonic() - 5.0, batching._Queue())
     assert batch == [members[0], members[2]] and members[2].error is refused
@@ -616,14 +458,14 @@ def test_deferred_receipt_times_out_while_commit_is_stalled(monkeypatch):
 
     class _Db:
         def _execute_write(self, write, *, prepare_admission, **kwargs):
-            prepare_admission()()
+            prepare_admission()
             write(_Conn())
             cut.set()
             stall.wait(10)  # COMMIT and post-commit maintenance still running
             return None
 
-    leader = batching._Member(lambda conn: None, (), 30.0, 'lead', lambda **kw: None)
-    followers = [batching._Member(lambda conn: None, (), 0.3, f'f{i}', lambda **kw: None) for i in range(2)]
+    leader = batching._Member(lambda conn: None, 30.0, 'lead', lambda **kw: None)
+    followers = [batching._Member(lambda conn: None, 0.3, f'f{i}', lambda **kw: None) for i in range(2)]
     queue = batching._Queue()
     queue.pending = [leader, *followers]
     queue.leading = leader.lead = True
@@ -675,9 +517,8 @@ def test_lead_starts_the_hold_clock_at_prepare_admission(monkeypatch):
 
     class _Db:
         def _execute_write(self, write, *, prepare_admission, **kwargs):
-            admit = prepare_admission()
+            prepare_admission()
             clock[0] += 5.0  # BEGIN waited on another writer
-            admit()
             write(_Conn())
             return None
 

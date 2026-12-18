@@ -67,14 +67,7 @@ def transcode_to_ogg_opus(path: str, *, bitrate: str = "32k", timeout: int = 60,
     if not ffmpeg:
         return None
     if output_path is None:
-        from agent.incognito_private_dir import PrivateIntervalUnavailable, private_temp_parent
-
-        try:
-            parent = private_temp_parent("voice-transcode")
-        except PrivateIntervalUnavailable:
-            logger.warning("Refusing voice transcode: private interval is unresolved")
-            return None
-        fd, ogg_path = tempfile.mkstemp(prefix="voice_transcode_", suffix=".ogg", dir=parent)
+        fd, ogg_path = tempfile.mkstemp(prefix="voice_transcode_", suffix=".ogg")
         os.close(fd)
     else:
         ogg_path = output_path
@@ -302,11 +295,8 @@ def build_auto_tts_output_path(platform) -> str:
     backends like Edge TTS. Everything else keeps the MP3 default. See #36685, #57049.
     """
     from tools.tts_tool import wants_opus_voice
-    from agent.incognito_private_dir import private_temp_parent
     ext = "ogg" if wants_opus_voice(_platform_name(platform)) else "mp3"
-    # Raises PrivateIntervalUnavailable (an OSError) for a private turn with no bound interval.
-    private_parent = private_temp_parent("hermes_voice")
-    voice_dir = Path(private_parent) if private_parent is not None else Path(tempfile.gettempdir()) / "hermes_voice"
+    voice_dir = Path(tempfile.gettempdir()) / "hermes_voice"
     audio_path = str(voice_dir / f"tts_reply_{uuid.uuid4().hex[:12]}.{ext}")
     os.makedirs(os.path.dirname(audio_path), exist_ok=True)
     return audio_path
@@ -641,22 +631,13 @@ async def read_httpx_body_with_limit(response, *, media_type: str, body=None) ->
 def _cache_dir_accessors(kind: str, constant_name: str, new_subpath: str, old_name: str):
     """``(get_<kind>_cache_dir, cleanup_<kind>_cache)`` pair. The getter resolves fresh via
     get_hermes_dir (active profile) unless a test monkeypatched the module constant away from
-    its import-time default, and creates the directory; private turns use their interval cache
-    and fail closed when no interval is bound."""
+    its import-time default, and creates the directory."""
     def get_dir() -> Path:
-        from agent.incognito import is_incognito
-        if is_incognito():
-            from agent.incognito_private_dir import PrivateIntervalUnavailable, private_path_for_current_session
-            private_root = private_path_for_current_session()
-            if private_root is None:
-                raise PrivateIntervalUnavailable("no private interval is bound to this incognito turn")
-            d = private_root / new_subpath
-        else:
-            d = get_hermes_dir(new_subpath, old_name)
-            current = globals().get(constant_name)
-            default = _CACHE_DIR_IMPORT_DEFAULTS.get(constant_name)
-            if current is not None and default is not None and current != default:
-                d = Path(current)
+        d = get_hermes_dir(new_subpath, old_name)
+        current = globals().get(constant_name)
+        default = _CACHE_DIR_IMPORT_DEFAULTS.get(constant_name)
+        if current is not None and default is not None and current != default:
+            d = Path(current)
         _secure_media_cache_dir(d)
         return d
 
@@ -945,13 +926,6 @@ def _media_delivery_allowed_roots() -> list[Path]:
         root for chunk in media_delivery_allow_dirs().split(os.pathsep)
         for raw_root in chunk.split(",")
         if (root := Path(os.path.expanduser(raw_root.strip()))).is_absolute())
-    # Private turns may only deliver files created in their own interval. Besides
-    # enforcing the boundary, returning early avoids probing public profile/kanban roots.
-    from agent.incognito import is_incognito
-    from agent.incognito_private_dir import private_path_for_current_session
-    private_root = private_path_for_current_session()
-    if is_incognito():
-        return [private_root / "cache"] if private_root is not None else []
 
     roots = [*map(Path, MEDIA_DELIVERY_SAFE_ROOTS), *_profile_cache_roots(),
              *_kanban_attachment_roots(), *operator_roots]
@@ -2806,9 +2780,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         """Session- and sender-scoped key for text batching (an override keeps the sender in it)."""
         return self._event_session_key(event) + dm_thread_batch_suffix(event.source, self.config.extra) + shared_sender_suffix(event)
 
-    from gateway.incognito import private_ingress as _private_text_ingress
-
-    @_private_text_ingress
     def _enqueue_text_event(self, event: MessageEvent) -> None:
         """Buffer a text event (merging into a pending one) and restart the flush timer."""
         if self._drop_unresolved(event):
@@ -4454,9 +4425,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         """Cancel a busy session only after the runner accepts the interrupt."""
         from gateway.platforms.base_session_command import dispatch_active_session_command
         await dispatch_active_session_command(self, event, session_key, cmd)
-    from gateway.incognito import private_ingress as _private_ingress
-
-    @_private_ingress
     async def handle_message(self, event: MessageEvent) -> None:
         """Process an incoming message; returns quickly by spawning a background
         task so new messages (and interrupts) can arrive while an agent runs."""
@@ -4473,12 +4441,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
 
         if event.allow_gateway_control:
             coerce_plaintext_gateway_command(event)
-        from gateway.incognito import slash_refusal
-        refusal = slash_refusal(event)
-        if refusal is not None:
-            await self.send(event.source.chat_id, refusal, reply_to=event.message_id,
-                            metadata={"thread_id": event.source.thread_id})
-            return
         # Identity FIRST: every key below (routing check, guard lookup, batch lane) derives from it.
         if self._drop_unresolved(event):
             return
@@ -5353,12 +5315,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         _spoken_text = self._spoken_reply_text(extracted)
         if self._wants_auto_tts(
                 event, session_key, interrupt_event, _spoken_text, media_files):
-            # This block runs after the handler's own scope and session vars ended, and a drain
-            # started outside ingress never had them: re-enter the private lane so the spoken
-            # copy of a private reply is staged in its interval, never in public temp.
-            from gateway.incognito import private_lane_scope
-            with private_lane_scope(session_key):
-                _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(_spoken_text, event.source)
+            _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(_spoken_text, event.source)
         # TTS plays before text; generated files are removed afterwards.
         _tts_caption_delivered = False
         for _tts_index, _tts_path in enumerate(_tts_paths):

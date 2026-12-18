@@ -16,7 +16,7 @@ from persistence.sqlite.conversation._store.sql_common import (
     _COMPRESSION_LOCK_ROW_SQL as _LOCK_ROW_SQL, _ENDED_ROW_SQL, _PUBLISHED_CONTINUATION_SQL,
     _SUBAGENT_CHILD_CLAUSE, _sql_session_last_active,
 )
-from hermes_state_incognito import WITHHELD
+from hermes_state_transactions import DEFERRED
 from persistence.sqlite._holder import ReadHolder, StoreHolder
 
 
@@ -196,7 +196,7 @@ def reopen_if_explicitly_closed(
             "WHERE id = ? AND ended_at = ? AND end_reason = ?",
             (session_id, row["ended_at"], reason))
         return str(reason)
-    reason = holder._execute_write(_do, patience_s=patience_s, session_ids=(session_id,))
+    reason = holder._execute_write(_do, patience_s=patience_s)
     if reason is not None:
         logger.warning(
             "Session %s carried a stale %r end stamp while %s; cleared so the conversation can "
@@ -292,7 +292,7 @@ def reopen_orphaned_compression_session(holder: StoreHolder, session_id: str) ->
         # rowcount==1 is guaranteed by the parent SELECT in this same txn. A False return added past
         # this point must raise instead: the lease DELETE above commits unless _do raises.
         return updated.rowcount == 1
-    return bool(holder._execute_write(_do, session_ids=(session_id,), skip_result=False))
+    return bool(holder._execute_write(_do, skip_result=False))
 
 
 def _publish_child_session_row(holder: StoreHolder, conn, parent, *, parent_session_id, child_session_id, source,
@@ -383,7 +383,7 @@ def publish_compression_child(
         cwd=cwd, profile_name=profile_name, compression_lock_holder=compression_lock_holder,
         require_compression_lease=require_compression_lease, require_lease_refresh=require_lease_refresh,
         lease_ttl_seconds=lease_ttl_seconds, watermark=watermark, watermark_ceiling=watermark_ceiling), messages,
-        session_id=child_session_id, session_ids=(parent_session_id, child_session_id), skip_result=WITHHELD)
+        session_id=child_session_id, skip_result=DEFERRED)
     # The caller adopts the committed handoff in memory: one dict per message_uid, as stored.
     messages[:] = _newest_message_uid_rows(messages)
     return result
@@ -534,8 +534,8 @@ def restore_compression_failure_cooldown_row(holder: StoreHolder, session_id: st
             "UPDATE sessions SET compression_failure_cooldown_until = ?, "
             "compression_failure_error = ? WHERE id = ?", (deadline, error, session_id))
         return cursor.rowcount == 1
-    written = holder._execute_write(_do, session_ids=(session_id,), skip_result=WITHHELD)
-    if written is WITHHELD:
+    written = holder._execute_write(_do, skip_result=DEFERRED)
+    if written is DEFERRED:
         return
     if not written:
         logger.warning("compression cooldown rollback session missing: %s", session_id)
@@ -641,7 +641,7 @@ def increment_compression_overload_streak(holder: StoreHolder, session_id: str) 
             "UPDATE sessions SET compression_overload_streak = compression_overload_streak + 1"
             " WHERE id = ? RETURNING compression_overload_streak", (session_id,)).fetchone()
         return None if row is None else int(row[0])
-    return holder._execute_write(_do, session_ids=(session_id,))
+    return holder._execute_write(_do)
 
 
 def _session_turn_lease_key_on_conn(holder: StoreHolder, conn, session_id: str) -> str:

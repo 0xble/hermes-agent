@@ -2010,36 +2010,27 @@ class GatewayInboundMixin(
 
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         from agent.delegation_context import top_level_delegation_context
-        from gateway.incognito import event_scope, transition_pending, slash_refusal
         from gateway.outbox import scoped_turn_entry, restore_turn, store_for
         # Preflight resets the task's session identity for this fresh turn, so it runs
         # inside the scope that restores an inline caller's identity afterward.
         with top_level_delegation_context():
             if not self._hm_preflight_event(event):
                 return None
-            async with event_scope(self, event):
-                refusal = slash_refusal(event)
-                if refusal is not None:
-                    return refusal
-                key_for = getattr(self, "_session_key_for_source", None)
-                key = key_for(event.source) if callable(key_for) else None
-                if isinstance(key, str) and transition_pending(key):
-                    return "Incognito is switching. Retry this message after the confirmation."
-                token = scoped_turn_entry()
-                result = None
+            token = scoped_turn_entry()
+            result = None
+            try:
+                result = await self._handle_admitted_message(event)
+                return result
+            finally:
+                turn_id = getattr(event, "_outbox_turn_id", None)
                 try:
-                    result = await self._handle_admitted_message(event)
-                    return result
+                    if (turn_id and not getattr(event, "_outbox_duplicate", False)
+                            and not getattr(event, "_gateway_compression_deferred", False)):
+                        await asyncio.to_thread(
+                            store_for(event._outbox_home).finish_admission,
+                            turn_id, "completed" if result is not None else "empty")
                 finally:
-                    turn_id = getattr(event, "_outbox_turn_id", None)
-                    try:
-                        if (turn_id and not getattr(event, "_outbox_duplicate", False)
-                                and not getattr(event, "_gateway_compression_deferred", False)):
-                            await asyncio.to_thread(
-                                store_for(event._outbox_home).finish_admission,
-                                turn_id, "completed" if result is not None else "empty")
-                    finally:
-                        restore_turn(token)
+                    restore_turn(token)
 
 
     async def _hm_authority_admission(
@@ -2049,11 +2040,6 @@ class GatewayInboundMixin(
         (preempted, plugin-consumed or admitted to its durable FIFO); ``(False, None)`` to continue
         on the in-process path. Raises ``AuthorityRefusal('profile_mismatch')`` for a scope this
         process does not serve."""
-        # Durable admission stores the full input envelope. Private lanes retain the
-        # normal in-process serialization and RAM session/outbox owners instead.
-        from agent.incognito import is_incognito
-        if is_incognito():
-            return False, None
         # The message handler entered the routed profile's scope; its authority owns this turn.
         from gateway.session_authorities import active_authority
         from gateway.session_ingress import executing_admission

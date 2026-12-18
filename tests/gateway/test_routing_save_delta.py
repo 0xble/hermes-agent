@@ -187,44 +187,6 @@ def test_failed_write_forces_the_next_save_to_reread_the_stored_rows(tmp_path, m
         store.close_all_db_handles()
 
 
-def test_private_interval_writes_the_public_diff_and_keeps_private_rows_byte_exact(tmp_path, monkeypatch):
-    from agent.incognito import register_session
-
-    store, entries = _make_store(tmp_path, monkeypatch, count=4)
-    private_sid = entries[0].session_id
-    try:
-        store._save_entries()
-        private_key, changed, removed, quiet = (e.session_key for e in entries)
-        stored_private = _rows(store)[private_key]
-        register_session(private_sid)
-        with store._lock:
-            store._entries[private_key].last_prompt_tokens = 31337
-            store._entries[changed].last_prompt_tokens = 4242
-            del store._entries[removed]
-        store._routing_baseline = None  # a first save, or a reconcile, during the private interval
-        statements, row_changes = _traced_save(store)
-
-        assert _full_table(statements) == [], statements
-        assert all(quiet not in s for s in statements)
-        assert all(private_key not in s for s in _routing_writes(statements)), "a private route is never written"
-        assert row_changes == 2
-        rows = _rows(store)
-        assert rows[private_key] == stored_private
-        assert json.loads(rows[changed])["last_prompt_tokens"] == 4242
-        assert removed not in rows and quiet in rows
-
-        # A private route dropped from the index keeps its stored row until the interval ends.
-        with store._lock:
-            del store._entries[private_key]
-        statements, _ = _traced_save(store)
-        assert _full_table(statements) == []
-        assert _rows(store)[private_key] == stored_private
-        register_session(private_sid, False)
-        _traced_save(store)
-        assert private_key not in _rows(store)
-    finally:
-        register_session(private_sid, False)
-        store.close_all_db_handles()
 
 
 def test_delayed_full_save_does_not_regress_a_newer_fast_save(tmp_path, monkeypatch):

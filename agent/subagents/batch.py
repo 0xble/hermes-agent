@@ -261,9 +261,7 @@ def _execute_and_aggregate(batch: _Batch, *, honor_parent_interrupt: bool = True
         results.extend(batch.refused)
         results.sort(key=lambda r: r["task_index"])
     update_manifest_statuses(batch.live_deleg_id, results, home=batch.live_home)
-    from agent.incognito import is_incognito
-    if getattr(batch.parent_agent, "incognito", False) is not True and not is_incognito():
-        finish_delegation_unit(batch.task_list, results, background=not honor_parent_interrupt)
+    finish_delegation_unit(batch.task_list, results, background=not honor_parent_interrupt)
 
     combined: dict[str, Any] = {"results": results, "total_duration_seconds": total_duration}
     # The desktop delegate card joins live subagent state by this id; without it
@@ -730,11 +728,9 @@ def _run_batch(batch: _Batch, background: bool) -> str:
     if not background and (rejection := _reject_inline_recovery(batch)):
         return rejection
     # Every unit of this call shares task_list, so its last joined unit emits the call's one row.
-    from agent.incognito import is_incognito
-    if getattr(batch.parent_agent, "incognito", False) is not True and not is_incognito():
-        begin_delegation_run(
-            batch.task_list, subagents=len(batch.children), depth=getattr(batch.parent_agent, "_delegate_depth", 0) + 1,
-        )
+    begin_delegation_run(
+        batch.task_list, subagents=len(batch.children), depth=getattr(batch.parent_agent, "_delegate_depth", 0) + 1,
+    )
     if batch.detached_only or (background and not session_joins_delegation(batch.parent_agent)):
         return _dispatch_background(batch)
     return json.dumps(_execute_and_aggregate(batch), ensure_ascii=False)

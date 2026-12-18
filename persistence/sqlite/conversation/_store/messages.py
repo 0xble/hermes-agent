@@ -14,7 +14,7 @@ from session_rules.turns import (
     restates_inflight_request, sidecar_steer_text, STEER_DISPLAY_KIND,
 )
 from persistence.sqlite._state.common import _ended_by_compression, _json_or
-from hermes_state_incognito import WITHHELD
+from hermes_state_transactions import DEFERRED
 from hermes_state_write_metrics import add_write_rows, current_write_metrics, timed_write_phase, write_phase
 from persistence.sqlite._holder import ReadHolder, StoreHolder
 from persistence.sqlite._schema_ddl import (
@@ -47,7 +47,7 @@ from persistence.sqlite.conversation._store.messages_sql import (
     _DISPLAY_ACTIVE_CLAUSE, _DISPLAY_INDEX_MISSING_SQL, _DISPLAY_META_ROW_SQL, _INSERT_MESSAGE_SQL, _INVALID,
     _LIVE_IDENTITY_SQL, _MESSAGE_SCHEMA_KEYS, _MESSAGE_WRITE_COLUMNS, _RESET_COUNTERS_SQL, _SET_CODEX_REASONING_SQL,
     _SET_COUNTERS_SQL, _SET_DISPLAY_META_SQL, _SHADOWED_CHECKPOINT_ROWS_SQL, _TURN_LEASE_ROW_SQL, _coerce_timestamp,
-    _lineage_rows_sql, _parse_tool_calls, _replay_order, _scrub_surrogates, _stale_holder, _tool_calls_count, _tool_calls_len, logger,
+    _lineage_rows_sql, _parse_tool_calls, _scrub_surrogates, _stale_holder, _tool_calls_count, _tool_calls_len, logger,
 )
 from persistence.sqlite.conversation._store.rules import (
     CANONICAL_ROW, DATA_USE, DB_ROW_SNAPSHOT, TOOL_CALL_UID, _is_checkpoint_item, _newest_checkpoint_carrier,
@@ -389,8 +389,7 @@ def append_message(
             turn_lease_ttl_seconds=turn_lease_ttl_seconds)
     # THE critical write (failure aborts the turn): long patience so a sibling legitimately
     # holding the lock for seconds (VACUUM, checkpoint) can't kill it.
-    return holder._execute_write(_do, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S, session_ids=(session_id,),
-                                 skip_result=0)
+    return holder._execute_write(_do, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S, skip_result=0)
 
 
 def append_messages_batch(
@@ -487,7 +486,7 @@ def set_latest_matching_message_display_kind(holder: StoreHolder, session_id: st
         conn.execute("UPDATE messages SET display_kind = ?, display_metadata = ? WHERE id = ?",
             (_scrub_surrogates(display_kind), _encode_display_metadata(display_metadata), row[0]))
         return True
-    return holder._execute_write(_do, session_ids=(session_id,), skip_result=False)
+    return holder._execute_write(_do, skip_result=False)
 
 
 def _reaction_list(holder: StoreHolder, meta: Optional[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -520,7 +519,7 @@ def set_message_reaction(holder: StoreHolder, session_id: str, message_row_id: i
             meta.pop(REACTIONS_METADATA_KEY, None)
         conn.execute(_SET_DISPLAY_META_SQL, (_encode_display_metadata(meta) if meta else None, message_row_id))
         return reactions
-    return holder._execute_write(_do, session_ids=(session_id,), skip_result=[])
+    return holder._execute_write(_do, skip_result=[])
 
 
 def _reaction_row_query(holder: StoreHolder, session_id: str, message_row_id: int) -> tuple[str, tuple]:
@@ -564,7 +563,7 @@ def take_unseen_reactions(holder: StoreHolder, session_id: str, *, author: str =
             if changed:
                 conn.execute(_SET_DISPLAY_META_SQL, (_encode_display_metadata(meta), row["id"]))
         return pending
-    return holder._execute_write(_do, session_ids=(session_id,), skip_result=[])
+    return holder._execute_write(_do, skip_result=[])
 
 
 def latest_message_row_id(holder: StoreHolder, session_id: str, *, role: str = "user", offset: int = 0,
@@ -692,7 +691,7 @@ def replace_messages(holder: StoreHolder, session_id: str, messages: list[dict[s
         replace_messages_in_transaction(holder,
             conn, session_id, messages, active_only=active_only, archive_dropped=archive_dropped,
             reject_active_turn_lease=reject_active_turn_lease)
-    return _execute_transcript_write(holder, _do, messages, session_id=session_id, skip_result=WITHHELD)
+    return _execute_transcript_write(holder, _do, messages, session_id=session_id, skip_result=DEFERRED)
 
 
 def clear_messages(holder: StoreHolder, session_id: str) -> None:
@@ -700,7 +699,7 @@ def clear_messages(holder: StoreHolder, session_id: str) -> None:
     def _do(conn):
         conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
         conn.execute(_RESET_COUNTERS_SQL, (session_id,))
-    holder._execute_write(_do, session_ids=(session_id,))
+    holder._execute_write(_do)
 
 
 def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str, messages: list[dict[str, Any]], *,
@@ -980,7 +979,7 @@ def archive_and_compact(holder: StoreHolder, session_id: str, compacted_messages
                 prepared=prepared, fold_plan=fold_plan, **proof_options)
         commit.__qualname__ = "archive_and_compact"
         return _execute_transcript_write(holder, commit, compacted_messages, session_id=session_id,
-                                         skip_result=WITHHELD)
+                                         skip_result=DEFERRED)
 
     inserted = execute_prepared_compaction(holder, write, session_id, proof_options)
     # The caller adopts the committed generation in memory: one dict per message_uid, as stored.
@@ -1313,7 +1312,7 @@ def _ensure_display_order(holder: StoreHolder, session_id: str) -> bool:
         _reconcile_display_orders(holder, conn, session_id)
         return True
 
-    return bool(holder._execute_write(_do, session_ids=(session_id,), skip_result=False))
+    return bool(holder._execute_write(_do, skip_result=False))
 
 
 def _row_to_message_dict(holder: StoreHolder, row, *, warn_context: str, summary_flag: bool) -> dict[str, Any]:
@@ -1586,18 +1585,6 @@ def get_messages_as_conversation(holder: StoreHolder, session_id: str, include_a
     return _rows_to_conversation(holder, rows, session_id=session_id, include_ancestors=include_ancestors,
         repair_alternation=repair_alternation, include_row_ids=include_row_ids,
         include_summary_markers=repair_alternation, display=display)
-
-
-def live_conversation_on(holder: StoreHolder, conn, session_id: str) -> list[dict[str, Any]]:
-    """``get_messages_as_conversation(session_id, repair_alternation=True)`` read on the caller's own connection
-    (*conn*, already held), taking no store lock and no pooled reader."""
-    active = _active_clause(False, False)
-    rows = conn.execute(f"SELECT {_CONVERSATION_ROW_COLUMNS} FROM messages WHERE session_id = ?"
-                        f"{active} ORDER BY {_replay_order(active)}", (session_id,)).fetchall()
-    # The live replay read's rule: an already-corrupt session names each message_uid once.
-    rows = _newest_message_uid_rows(rows)
-    return _rows_to_conversation(holder, rows, session_id=session_id, include_ancestors=False,
-                                 repair_alternation=True, include_row_ids=False, include_summary_markers=True)
 
 
 def conversation_revision(holder: StoreHolder, session_id: str, include_ancestors: bool = False) -> tuple:
@@ -1922,7 +1909,7 @@ def rewind_to_message(holder: StoreHolder, session_id: str, target_message_id: i
         replacement_uid = replacement_id and conn.execute(
             "SELECT message_uid FROM messages WHERE id = ?", (replacement_id,)).fetchone()[0]
         return target_row, ids, head_id, replacement_id, replacement_uid
-    written = holder._execute_write(_do, session_ids=(session_id,))
+    written = holder._execute_write(_do)
     if written is None:
         return {}
     target_row, rewound, new_head_id, replacement_message_id, replacement_message_uid = written

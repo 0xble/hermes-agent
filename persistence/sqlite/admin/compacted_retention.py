@@ -134,7 +134,7 @@ def _trim(db, sid, cutoff, rows, pacer):
         return deleted, batch[-1]
 
     return run_prune_write(
-        lambda: db._execute_write(delete_compacted_history, session_ids=(sid,), skip_result=_REFUSED,
+        lambda: db._execute_write(delete_compacted_history, skip_result=_REFUSED,
                                   input_rows=min(len(rows), pacer.size)),
         shrink=lambda: pacer.shrink(len(rows)), defer=lambda: _TOO_SLOW, label="compacted history batch")
 

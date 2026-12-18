@@ -3031,12 +3031,7 @@ _aux_unhealthy_reason: dict[Any, str] = {}
 
 
 def _local_health_caches() -> tuple[dict[Any, float], dict[Any, float], dict[Any, str]]:
-    from agent.incognito import private_state
-    private = private_state("auxiliary_client_health")
-    if private is None:
-        return _aux_unhealthy_until, _aux_unhealthy_logged_at, _aux_unhealthy_reason
-    return (private.setdefault("until", {}), private.setdefault("logged", {}),
-            private.setdefault("reasons", {}))
+    return _aux_unhealthy_until, _aux_unhealthy_logged_at, _aux_unhealthy_reason
 
 # resolved_provider / explicit-config names → chain labels.
 _AUX_UNHEALTHY_LABEL_ALIASES = {

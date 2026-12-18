@@ -1291,9 +1291,6 @@ def cronjob(
     grace_minutes: Optional[int | str] = None) -> str:
     """Unified cron job management tool."""
     a = dict(locals())
-    from agent.incognito import is_incognito
-    if is_incognito(session_id):
-        return tool_error("Durable cron operations are unavailable in incognito mode.", success=False)
     try:
         normalized = (action or "").strip().lower()
         handler = _JOBLESS_ACTIONS.get(normalized)

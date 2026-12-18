@@ -459,7 +459,6 @@ class GatewayPluginInjectionMixin:
         check refusing it (``admission_conflict``: the key was reset or resumed away) is reported as
         ``session_mismatch``. A conflict on ``request_id`` (this identity was already admitted with another
         payload) stays indeterminate."""
-        from agent.incognito import is_incognito
         from hermes_cli.plugin_injection import active_delivery
         # The reaction producer names each reaction by its dedupe key (``seen:<sha256>``) as the
         # injection's correlation id. That key becomes the committed identity, so replay and restart
@@ -470,8 +469,6 @@ class GatewayPluginInjectionMixin:
         reaction_id = getattr(delivery, "correlation_id", None) if reaction else None
         if reaction and (not session_id or not _reaction_key(reaction_id)):
             return False
-        if is_incognito(session_id):
-            return False if reaction else None
         from gateway.session_authorities import active_authority
         authority = active_authority(self)
         if authority is None:

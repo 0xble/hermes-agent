@@ -18,7 +18,6 @@ import queue
 import threading
 import time
 from agent.i18n import t
-from agent.incognito import log_private_failure
 from agent.notice_style import ContextNotice
 from agent.error_classifier import is_context_overflow_reason
 from agent.session_activity import AwakeIdleMeter, format_iteration_progress

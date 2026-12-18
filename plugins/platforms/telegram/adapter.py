@@ -33,9 +33,6 @@ from agent.deadline import run_bounded_async
 from agent.ssl_verify import platform_ssl_context
 from gateway.outbox import durable_control, durable_egress
 from plugins.platforms.telegram.callback_routing import matching_picker_state, picker_callback
-from plugins.platforms.telegram.private_ingress import (
-    private_application_class, private_telegram_ingress,
-)
 from plugins.platforms.telegram.flood_guard import FloodRefusal, call_with_flood_guard
 from plugins.platforms.telegram.telegram_topic_owners import topic_owner_registry
 from plugins.platforms.telegram import flood_state
@@ -3547,7 +3544,6 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
             if self._post_connect_task is asyncio.current_task():
                 self._post_connect_task = None
 
-    @private_telegram_ingress
     async def _on_platform_update(self, update, context) -> None:
         """Catch-all PTB handler (group 99) firing ``gateway_platform_event`` per inbound update with a
         stable envelope (no raw SDK objects) and an internal auth source. Never raises into PTB."""
@@ -3998,9 +3994,13 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
             if not self._acquire_platform_lock('telegram-bot-token', self.config.token, 'Telegram bot token'):
                 return False
             mark_live_gate_baseline(self)
-            from plugins.platforms.telegram.update_admission import TelegramApplication, build_update_processor
+            from plugins.platforms.telegram.update_admission import (
+                TelegramApplication, build_update_processor, load_retired_topics,
+            )
+            self._retired_topics = await asyncio.to_thread(load_retired_topics, self)
+            self._retirement_notices = {}
             builder = Application.builder().token(self.config.token)
-            builder.application_class(private_application_class(TelegramApplication), {"adapter": self})
+            builder.application_class(TelegramApplication, {"adapter": self})
             if custom_urls := bot_api_urls(self.config.extra):
                 builder = builder.base_url(custom_urls["base_url"]).base_file_url(custom_urls["base_file_url"])
                 logger.info("[%s] Using custom Telegram base_url: %s", self.name, custom_urls["base_url"])
@@ -4634,14 +4634,8 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
                     # Telegram cannot carry this body as one text message. Preserve it intact in a
                     # UTF-8 .txt document instead of adding chunk suffixes or altering the body.
                     temp_path = None
-                    from agent.incognito_private_dir import PrivateIntervalUnavailable, private_temp_parent
                     try:
-                        copy_parent = private_temp_parent("telegram-copy")
-                    except PrivateIntervalUnavailable:
-                        # Private turn with no bound interval: never stage the body in public temp.
-                        return SendResult(success=False, error="copy block document unavailable: private interval is unresolved")
-                    try:
-                        with tempfile.NamedTemporaryFile(mode="wb", suffix=".txt", delete=False, dir=copy_parent) as copy_file:
+                        with tempfile.NamedTemporaryFile(mode="wb", suffix=".txt", delete=False) as copy_file:
                             copy_file.write(content.encode("utf-8"))
                             temp_path = copy_file.name
                         # Native upload only: the generic fallback sends a warning text whose success
@@ -5830,7 +5824,6 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         await answer_callback(query, denial_text)
         return False
 
-    @private_telegram_ingress
     async def _handle_callback_query(self, update: "Update", context: "ContextTypes.DEFAULT_TYPE") -> None:
         """Dispatch inline keyboard button clicks on the callback_data prefix."""
         query = update.callback_query
@@ -6296,12 +6289,9 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
                 scale = self._IMG_MAX_DIMENSION / max_dim
                 img = img.resize((int(max_w * scale), int(max_h * scale)), Image.LANCZOS)
 
-            from agent.incognito_private_dir import private_temp_parent
-            # A private turn with no bound interval raises OSError: caught below, original is uploaded.
             fd, tmp = tempfile.mkstemp(
                 suffix=".jpg",
                 prefix="tg_compress_",
-                dir=private_temp_parent("telegram-compress"),
             )
             os.close(fd)
 
@@ -7507,10 +7497,6 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
             return False
         return not self._message_matches_mention_patterns(message)
 
-    def incognito_target_refusal(self, source):
-        from .private_ingress import incognito_target_refusal
-        return incognito_target_refusal(self, source)
-
     def _telegram_group_observe_shared_source(self, source):
         """Return a chat/topic-scoped source for observed Telegram group context."""
         return dataclasses.replace(source, user_id=None, user_name=None, user_id_alt=None, shared_session=True)
@@ -7791,7 +7777,6 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         await self._cache_replied_media(msg, event)
         return self._apply_telegram_group_observe_attribution(event)
 
-    @private_telegram_ingress
     async def _handle_text_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle incoming text (or text-less ``rich_message`` blocks); buffers client-split chunks into one event."""
         msg = self._effective_update_message(update)
@@ -7808,7 +7793,6 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         await self._ensure_forum_commands(update.message)
         await self._prepare_text_event(await self._build_triggered_event(msg, update, MessageType.TEXT))
 
-    @private_telegram_ingress
     async def _handle_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle incoming command messages."""
         msg = self._effective_update_message(update)
@@ -7829,7 +7813,6 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
             return
         await self.handle_message(event)
 
-    @private_telegram_ingress
     async def _handle_location_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle incoming location/venue pin messages."""
         msg = self._effective_update_message(update)
@@ -7856,7 +7839,6 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         event.text = "\n".join(parts)
         await self.handle_message(self._apply_telegram_group_observe_attribution(event))
 
-    @private_telegram_ingress
     async def _handle_rich_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Normalize one inbound Bot API Rich Message into the ordinary text pipeline."""
         msg = self._effective_update_message(update)
@@ -7920,7 +7902,6 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
             fields.update(str(k) for k, v in api_kwargs.items() if _present(v))
         return sorted(fields)[:32]
 
-    @private_telegram_ingress
     async def _handle_unmatched_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Surface message families no handler claims (content never logged). Edits and service
         messages also land here, so this only logs and never dispatches."""
@@ -8198,7 +8179,6 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
             await self._surface_media_cache_failure(msg, event, "attachment", e, display_name=getattr(doc, "file_name", None) or None)
         return False
 
-    @private_telegram_ingress
     @tracking_album_items
     async def _handle_media_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Handle incoming media messages, downloading images to local cache."""
@@ -8359,7 +8339,6 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
                 icons = self._manual_topic_icons = {}
             icons[f"{chat_id}:{thread_id}"] = str(custom_emoji_id)
 
-    @private_telegram_ingress
     async def _handle_forum_topic_service_message(self, update, context) -> None:
         """Record a user-chosen topic icon from forum_topic_created/edited service messages."""
         await self._handle_forum_topic_created(update, context)

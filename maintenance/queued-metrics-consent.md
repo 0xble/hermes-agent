@@ -11,7 +11,7 @@ the export-worker join before the final shutdown flush, busy-store latch and exp
 idle WAL anchor connection, the parked export-flush fixture adaptation and their exclusive tests,
 including `tests/hermes_cli/test_shared_metrics_shutdown_worker.py`.
 `hermes_cli/observability/shared_metrics.py`, `shared_metrics_subscriber.py` and
-`relay_shared_metrics.py` match upstream `v0.23.2`, apart from the incognito collection gate. The
+`relay_shared_metrics.py` match upstream `v0.23.2`. The
 exit-flush test keeps its subscriber drain before the revocation baseline, a test-only guard against
 a counter landing between the baseline snapshot and exit. This record stays so published
 `Fork-Patch` trailers keep an accountable owner.

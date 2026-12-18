@@ -431,7 +431,7 @@ class SessionMessagesMixin(SessionMessageReactionsMixin, DisplayFoldMixin, Sessi
                 turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds)
         # THE critical write (failure aborts the turn): long patience so a sibling legitimately
         # holding the lock for seconds (VACUUM, checkpoint) can't kill it.
-        return self._execute_write(_do, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S, session_ids=(session_id,), skip_result=0)
+        return self._execute_write(_do, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S, skip_result=0)
 
     def _append_messages_in_transaction(self, conn, session_id, messages, *,
             compression_lock_holder=None, turn_lease_holder=None, turn_lease_ttl_seconds=300.0):
@@ -492,7 +492,7 @@ class SessionMessagesMixin(SessionMessageReactionsMixin, DisplayFoldMixin, Sessi
             conn.execute("UPDATE messages SET display_kind = ?, display_metadata = ? WHERE id = ?",
                 (_scrub_surrogates(display_kind), self._encode_display_metadata(display_metadata), row[0]))
             return True
-        return self._execute_write(_do, session_ids=(session_id,), skip_result=False)
+        return self._execute_write(_do, skip_result=False)
 
 
 
@@ -872,12 +872,11 @@ class SessionMessagesMixin(SessionMessageReactionsMixin, DisplayFoldMixin, Sessi
         if display_metadata is None:
             return self._write_rowcount(
                 f"UPDATE messages SET content = ? WHERE {_VISIBLE_MESSAGE_SQL} AND id = ? AND session_id = ? AND role = 'user' AND active = 1",
-                (self._encode_content(content), row_id, session_id), session_ids=(session_id,))
+                (self._encode_content(content), row_id, session_id))
         return self._write_rowcount(
             f"UPDATE messages SET content = ?, api_content = NULL, display_metadata = {_MERGE_DISPLAY_META} "
             f"WHERE {_VISIBLE_MESSAGE_SQL} AND id = ? AND session_id = ? AND role = 'user' AND active = 1",
-            (self._encode_content(content), self._encode_display_metadata(display_metadata), row_id, session_id),
-            session_ids=(session_id,))
+            (self._encode_content(content), self._encode_display_metadata(display_metadata), row_id, session_id))
 
     def deactivate_message(self, session_id: str, row_id: int) -> int:
         """Deactivate ONE known row (id-addressed, idempotent; returns the affected row count). Used by
@@ -889,7 +888,7 @@ class SessionMessagesMixin(SessionMessageReactionsMixin, DisplayFoldMixin, Sessi
             return 0
         return self._write_rowcount(
             "UPDATE messages SET active = 0 WHERE id = ? AND session_id = ?",
-            (row_id, session_id), session_ids=(session_id,))
+            (row_id, session_id))
 
     def resolve_active_row_id(self, session_id: str, row_id: int) -> Optional[int]:
         """The active row that still carries *row_id*'s message: *row_id* itself while active, else the one
@@ -1028,7 +1027,7 @@ class SessionMessagesMixin(SessionMessageReactionsMixin, DisplayFoldMixin, Sessi
             self._reconcile_display_orders(conn, session_id)
             return True
 
-        return bool(self._execute_write(_do, session_ids=(session_id,), skip_result=False))
+        return bool(self._execute_write(_do, skip_result=False))
 
     def _legacy_display_page(self, session_id: str, *, active_clause: str, limit: Optional[int], offset: int,
                              latest: bool) -> list[Any]:
@@ -1805,7 +1804,7 @@ class SessionMessagesMixin(SessionMessageReactionsMixin, DisplayFoldMixin, Sessi
                     "SELECT message_uid FROM messages WHERE id = ? AND session_id = ?",
                     (replacement_id, session_id)).fetchone()[0]
             return target_row, ids, head_id, replacement_id, replacement_uid
-        written = self._execute_write(_do, session_ids=(session_id,))
+        written = self._execute_write(_do)
         if written is None:
             return {}
         target_row, rewound, new_head_id, replacement_id, replacement_uid = written
@@ -1935,7 +1934,7 @@ class SessionMessagesMixin(SessionMessageReactionsMixin, DisplayFoldMixin, Sessi
         def _do(conn):
             conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
             conn.execute(_RESET_COUNTERS_SQL, (session_id,))
-        self._execute_write(_do, session_ids=(session_id,))
+        self._execute_write(_do)
 
     def purge_stale_tool_call_markers(self, *, dry_run: bool = False, backup: bool = True) -> dict[str, Any]:
         """Permanently clear bare tool-call marker content ("[memory]") left by pre-fix sessions

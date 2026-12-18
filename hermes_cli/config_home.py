@@ -66,11 +66,6 @@ def initialize_home(
     managed_subdirs: tuple[str, ...] = MANAGED_REQUIRED_SUBDIRS,
 ) -> None:
     from hermes_cli.config import _ensure_default_soul_md, is_managed
-    from agent.incognito import is_incognito
-
-    # Reading a private route must not seed notes or mark a home initialized.
-    if is_incognito():
-        return
 
     managed = is_managed()
     old_umask = os.umask(0o007) if managed else None

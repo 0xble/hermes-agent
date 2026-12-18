@@ -202,13 +202,7 @@ def _transcribe_openai(
             if not is_server_error and not any(k in str(exc).lower() for k in ("unsupported", "corrupted", "invalid file")):
                 raise
             # Newer models reject containers whisper-1 accepted (Ogg/Opus voice notes): transcode, retry once.
-            # The scratch dir exists only for the retry; a private turn with no interval fails closed here.
-            from agent.incognito_private_dir import PrivateIntervalUnavailable, private_temp_parent
-            try:
-                retry_parent = private_temp_parent("stt-retry")
-            except PrivateIntervalUnavailable:
-                return _error_result("Cannot retry STT: private interval is unresolved")
-            with tempfile.TemporaryDirectory(prefix="hermes-stt-", dir=retry_parent) as work_dir:
+            with tempfile.TemporaryDirectory(prefix="hermes-stt-") as work_dir:
                 converted_path, transcode_error = _transcode_audio_for_stt(file_path, work_dir)
                 if transcode_error:
                     if is_server_error:

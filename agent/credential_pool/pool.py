@@ -36,7 +36,6 @@ from agent.credential_pool.providers import get_pool_strategy
 from agent.credential_pool_admin import CredentialPoolAdminMixin
 from agent.credential_pool_errors import (
     _normalize_error_context,
-    _withhold_private_error_text,
     bench_fields,
     redact_error_text,
 )
@@ -490,7 +489,7 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
 
     def _adopt(self, entry: PooledCredential, *, persist: bool = True, **updates: Any) -> PooledCredential:
         """``replace(entry, **updates)``, swap it into the pool, optionally persist."""
-        updated = replace(entry, **_withhold_private_error_text(updates))
+        updated = replace(entry, **updates)
         self._replace_entry(entry, updated)
         if persist:
             self._persist()

@@ -252,12 +252,11 @@ def memory_tool(action: str | None = None, target: str = "memory", content: str 
     """Tool entry point; returns a JSON string. Single op (action + content/old_text)
     or batch (``operations``, atomic against the final budget). ``new_text``
     aliases ``content``."""
-    from agent.incognito import is_incognito
     from tools.context import reaction_memory_refusal
     if refusal := reaction_memory_refusal(action, operations):
         return tool_error(refusal, success=False)
-    if is_incognito() or getattr(store, "read_only", False) is True:
-        return tool_error("Memory writes are disabled in incognito mode.", success=False)
+    if getattr(store, "read_only", False) is True:
+        return tool_error("Memory writes are disabled in read-only mode.", success=False)
     if store is None:
         return tool_error("Memory is not available. It may be disabled in config or this environment.", success=False)
     token = FAILURE_CLASS.set("other")

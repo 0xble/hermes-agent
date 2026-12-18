@@ -77,7 +77,7 @@ async def _owner_turn(h, event, finals):
         persist_user_display_kind=kind, event_message_id=None, inbound_message_id=None)
     shaped = await h.runner._hmwa_shape_agent_response(
         result, event.source, history=[],
-        session_entry=SimpleNamespace(session_id=result.get("session_id"), incognito=False), session_key=None,
+        session_entry=SimpleNamespace(session_id=result.get("session_id")), session_key=None,
         _quick_key=SESSION_KEY, run_generation=1, _run_start_session_id=result.get("session_id"),
         _platform_name="telegram", _msg_start_time=0.0, reply_expected=event.reply_expected,
         persist_user_display_kind=kind)

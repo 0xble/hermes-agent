@@ -92,7 +92,7 @@ def test_policy_commit_keeps_the_shared_form(tmp_path):
             snapshot = local_snapshot(db, conn, sid)
         changed = {**snapshot['receipt']['policy'], 'model': 'other'}
         prepared = {'snapshot': snapshot, 'policy': changed}
-        db._execute_write(lambda conn: _commit_policy(db, conn, sid, prepared), session_ids=(sid,))
+        db._execute_write(lambda conn: _commit_policy(db, conn, sid, prepared))
 
         stored = _raw_policy(db, sid)
         assert 'config_json' not in stored and len(stored['config_ref']) == 64
@@ -111,11 +111,10 @@ def test_lineage_commit_of_a_legacy_inline_receipt_stores_the_shared_form(tmp_pa
         # A receipt written before the shared form: inline config, no ref.
         legacy = local_receipt(db, sid)
         db._execute_write(lambda conn: conn.execute(
-            'UPDATE state_meta SET value=? WHERE key=?', (_json(legacy), POLICY_PREFIX + sid)), session_ids=(sid,))
+            'UPDATE state_meta SET value=? WHERE key=?', (_json(legacy), POLICY_PREFIX + sid)))
         assert 'config_json' in _raw_policy(db, sid)
 
-        db._execute_write(lambda conn: _commit_local_target(conn, legacy, legacy['entry']),
-                          session_ids=(sid,))
+        db._execute_write(lambda conn: _commit_local_target(conn, legacy, legacy['entry']))
 
         stored = _raw_policy(db, sid)
         assert 'config_json' not in stored and len(stored['config_ref']) == 64
@@ -128,7 +127,7 @@ def test_branch_copies_the_shared_config_instead_of_a_second_inline_copy(tmp_pat
     with _open(tmp_path) as db:
         epoch = _begin_owned_runtime_epoch(db, instance_id='owner')
         sid, policy = _create(db, epoch, 'r1')
-        _, result = db._execute_write(lambda conn: branch_in_transaction(db, conn, sid, {}), session_ids=(sid,))
+        _, result = db._execute_write(lambda conn: branch_in_transaction(db, conn, sid, {}))
         child = result['branched_session_id']
 
         stored = _raw_policy(db, child)

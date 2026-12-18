@@ -90,24 +90,6 @@ def _retryable_failure(result):
             and result.get("failure_reason") not in {"context_overflow", "content_policy_blocked"})
 
 
-def _goal_suspended_while_private(session_entry) -> bool:
-    """A goal neither judges nor changes during a private interval and resumes untouched after it.
-
-    The judge would send the private reply to the auxiliary goal_judge provider, and every goal
-    write is withheld from state.db while private anyway.
-    """
-    return bool(getattr(session_entry, "incognito", False)) or session_private(
-        getattr(session_entry, "session_id", None), getattr(session_entry, "session_key", None),
-    )
-
-
-def session_private(*identities) -> bool:
-    """Suspend background work for private sessions, including an in-flight privacy switch."""
-    from agent.incognito import is_registered
-    from gateway.incognito import transition_pending
-    return any(is_registered(identity) or transition_pending(identity) for identity in identities)
-
-
 # A reply is delivered before its goal/loop bookkeeping; until that deferred pass finishes, its
 # session still has a turn owner for the loop watcher and goal wakeups (not for new admissions).
 POST_TURN_DELIVERY_WAIT_S = 60.0
@@ -744,7 +726,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
 
     async def _revive_blocked_goal_for_user_turn(self, session_entry, source, event) -> None:
         """Resume only after turn admission, independently of model success or delivery."""
-        if not self._is_user_turn_event(event) or _goal_suspended_while_private(session_entry):
+        if not self._is_user_turn_event(event):
             return
         from hermes_cli.goals import GoalManager
 
@@ -915,21 +897,14 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         # The adapter slot would jump ahead of already durable human rows.
         from gateway.session_route_wake import admit_route_wake_receipt
         from persistence.authority.admissions import GoalContinuation
-        from persistence.core.errors import AuthorityRefusal
-        if _goal_suspended_while_private(session_entry):
-            return True, None
         event.metadata.update(gateway_session_strict=True, gateway_session_id=mgr.session_id)
         identity = json.dumps(["goal-continuation", route, uuid.uuid4().hex], separators=(",", ":"))
-
-        def check():
-            if session_private(mgr.session_id, route):
-                raise AuthorityRefusal('admission_conflict', field='incognito')
 
         try:
             guard = GoalContinuation(mgr.session_id, mgr.state.to_json())
             receipt = await admit_route_wake_receipt(self, adapter, source, prompt, "goal-continuation",
                                                      event=event, identity=identity,
-                                                     goal_wait_factory=lambda: guard, check=check)
+                                                     goal_wait_factory=lambda: guard)
         except Exception:  # health: allow BLE001 -- the watcher handoff owns every refusal
             logger.warning("goal continuation: admission failed for session %s; handing to goal watcher",
                            mgr.session_id, exc_info=True)
@@ -1347,8 +1322,7 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                 goal_kwargs["goal_instance"] = instance
             if invalidation_epoch is not None:
                 goal_kwargs["invalidation_epoch"] = invalidation_epoch
-            if not _goal_suspended_while_private(session_entry):
-                hooks.insert(0, ("goal continuation", self._post_turn_goal_continuation, goal_kwargs))
+            hooks.insert(0, ("goal continuation", self._post_turn_goal_continuation, goal_kwargs))
         for label, hook, hook_kwargs in hooks:
             if hook == self._post_turn_goal_continuation and invalidation_epoch is not None and (
                 self._session_invalidation_epoch(self._session_key_for_source(source))
@@ -1974,8 +1948,6 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         if entry is None or getattr(entry, "origin", None) is None or getattr(entry, "suspended", False):
             forget_goal_wait(self, sid)
             return  # no live route (reset, compressed away, CLI/TUI-owned): nothing to wake here
-        if _goal_suspended_while_private(entry):
-            return  # the barrier clear is withheld while private, so waking would repeat every scan
         assert store is not None
         source = self._restored_source(entry)
         if source is None:
@@ -2019,10 +1991,6 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         from gateway.wake import automatic_route_available
 
         if not await automatic_route_available(self, source, idle_backoff=True):
-            return
-        # Recheck after every async eligibility probe. The existing background reservation
-        # then fences /incognito through claim/admission without holding a reentrant route lock.
-        if _goal_suspended_while_private(entry):
             return
         # A marker absent from the initial snapshot may be created while the barrier check runs.
         # The live SessionEntry is the generation fence for that narrow race: defer to the next

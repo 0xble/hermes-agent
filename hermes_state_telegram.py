@@ -611,7 +611,7 @@ class SessionTelegramTopicsMixin:
                 ON CONFLICT(profile_name, chat_id, thread_id) {on_conflict}
                 """, (profile_name, chat_id, thread_id, user_id, session_key, session_id, managed_mode, now, now))
             return True
-        return self._execute_write(_do, session_ids=(session_id,))
+        return self._execute_write(_do)
 
     def is_telegram_session_linked_to_topic(self, *, session_id: str) -> bool:
         """True if the session is bound to any Telegram DM topic (absent tables → False)."""
