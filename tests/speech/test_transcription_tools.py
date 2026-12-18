@@ -533,7 +533,7 @@ class TestTranscribeLocalExtended:
         import platform
         if platform.machine().lower() not in {"arm64", "aarch64"}:
             pytest.skip("requires native Apple Silicon")
-        from tools.transcription_local import _load_local_whisper_model
+        from speech.transcription.local import _load_local_whisper_model
         with patch("faster_whisper.WhisperModel") as model:
             _load_local_whisper_model("base", device="cpu", compute_type="float32")
         model.assert_called_once_with("base", local_files_only=True, device="cpu", compute_type="int8")

@@ -126,8 +126,8 @@ def test_cache_break_rederives_gateway_mode_from_current_config(initial_inline, 
     """Prompt refresh and compaction boundaries adopt a changed gateway_mode in both directions."""
     from agent.conversation_compression import _refresh_agent_tool_definitions
     from agent.delegation_backends import refresh_gateway_delegation_mode
-    from agent.subagents.spawn import session_joins_delegation
     from agent.tool_snapshot import refresh_agent_mcp_tools
+    from tools.delegate_task_tool import session_joins_delegation
 
     agent = _built(inline=initial_inline)
     agent._notification_config = {"delegation": {"gateway_mode": current_mode}}

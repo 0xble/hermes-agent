@@ -6,28 +6,14 @@ import time
 import unittest
 from unittest.mock import MagicMock, patch
 
+from tools.builtin.files.models import ReadResult
 from tools.builtin.files.tool import read_file_tool, write_file_tool
 from tools.builtin.files.tracking import _read_tracker
 
 
-class _FakeReadResult:
-    """Minimal stand-in for FileOperations.read_file return value."""
-    def __init__(self, content="line1\nline2\n", total_lines=2, file_size=100):
-        self.content = content
-        self._total_lines = total_lines
-        self._file_size = file_size
-
-    def to_dict(self):
-        return {
-            "content": self.content,
-            "total_lines": self._total_lines,
-            "file_size": self._file_size,
-        }
-
-
 def _make_fake_ops(content="hello\n", total_lines=1, file_size=6):
     fake = MagicMock(env=None)
-    fake.read_file = lambda path, offset=1, limit=500: _FakeReadResult(
+    fake.read_file = lambda path, offset=1, limit=500: ReadResult(
         content=content, total_lines=total_lines, file_size=file_size,
     )
     return fake
@@ -62,7 +48,7 @@ class TestFileDedup(unittest.TestCase):
         from tools.code_execution_rpc import _handle_rpc_request
 
         fake = _make_fake_ops(content="line one\nline two\n", file_size=20)
-        fake.write_file = MagicMock(return_value=_FakeReadResult())
+        fake.write_file = MagicMock(return_value=ReadResult())
         mock_ops.return_value = fake
         path = self._tmpfile
 
@@ -104,7 +90,7 @@ class TestFileDedup(unittest.TestCase):
                 where="test",
             ))
 
-        with patch("model_tools.handle_function_call",
+        with patch("tools.calls.handle_function_call",
                    side_effect=lambda name, args, task_id, tool_call_id: read_file_tool(
                        args["path"], task_id=task_id)):
             first, second = run_nested(), run_nested()

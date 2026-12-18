@@ -142,9 +142,9 @@ _TOOL_CALLS = {
 
 
 def _tools():
-    from tools import file_tools
+    from tools.builtin.files import tool
 
-    return file_tools
+    return tool
 
 
 @pytest.mark.parametrize("tool", list(_TOOL_CALLS))
