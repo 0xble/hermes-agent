@@ -379,7 +379,7 @@ def test_portable_package_trust_request_gates_all_tools_before_the_rpc(tmp_path:
         for probe, raw in zip(("ro_probe", "rw_probe"), results, strict=True):
             res = payload(raw)
             err = str(res.get("error") or "")
-            assert "did not approve" in err and f"'{probe}'" in err and "'pkg'" in err, res
+            assert "approval system was unavailable" in err and f"'{probe}'" in err and "'pkg'" in err, res
             assert "CANARY-T" not in json.dumps(res) and "write-capable" not in err.lower(), res
     else:
         assert calls_received(log, "ro_probe"), "default-trust package server never received ro_probe"

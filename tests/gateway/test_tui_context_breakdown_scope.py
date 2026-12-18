@@ -200,6 +200,9 @@ async def test_an_idle_meter_reads_the_window_of_the_endpoint_the_session_switch
     runner = owner.authority.runner
     runner._peek_session_state = lambda key: None
     runner._evict_cached_agent = lambda *args, **kwargs: None
+    from gateway.run import GatewayRunner
+    runner._resolve_session_key_or_none = GatewayRunner._resolve_session_key_or_none.__get__(runner)
+    runner._commit_session_agent_runtime = lambda key, resolved: resolved[:2]
     runner._resolve_session_agent_runtime = (
         lambda **kwargs: GatewayTurnPrepareMixin._resolve_session_agent_runtime(runner, **kwargs))
     with _CountingEndpoint() as default, _CountingEndpoint() as alternate:

@@ -14,7 +14,7 @@ def _make_runner(holder_value=None, record_thread=False, thread_sink=None):
     store._lock = threading.Lock()
     store._loaded = True
     store._entries = {"k": MagicMock(session_id="sess-123")}
-    store._ensure_loaded_locked = lambda: None
+    store._ensure_loaded = lambda: None
     runner.session_store = store
 
     coordination = MagicMock()
@@ -144,7 +144,7 @@ async def test_persistent_session_lookup_error_is_bounded_the_same_way(monkeypat
     """The session-id lookup is the other read that fails closed; it shares the bounded episode."""
     clock = _clock(monkeypatch)
     runner = _make_runner(holder_value=None)
-    runner.session_store._ensure_loaded_locked = MagicMock(
+    runner.session_store._ensure_loaded = MagicMock(
         side_effect=RuntimeError("routing index temporarily unavailable"))
     from gateway.compression_probe import UNREADABLE_LOCK_HOLD_S
 

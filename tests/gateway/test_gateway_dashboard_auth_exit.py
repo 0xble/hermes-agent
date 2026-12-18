@@ -65,7 +65,7 @@ def _run_gateway_through_the_listener(monkeypatch, capsys):
         # The real listener start: binds the private loopback listener, whose dashboard mount the gate refuses.
         runner = types.SimpleNamespace(session_authority=None, session_control_server=None,
                                        session_runtime_descriptor={})
-        await run_bootstrap._start_gateway_listener_and_runner(runner, [False], idle_exit=True)
+        await run_bootstrap._start_gateway_listener_and_runner(runner, [False], idle_exit=True, client_owned=False)
         return True
 
     monkeypatch.setattr(gateway_run, "start_gateway", start_gateway)

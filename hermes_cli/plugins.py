@@ -313,6 +313,9 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         self._saw_home = os.path.isdir(self.home_path)
         self._discovery_lock = threading.RLock()
         self._discovered: bool = False
+        # The plugin tree the last sweep ran against (``plugin_tree_signature`` under ``owner_home``); None
+        # before the first.
+        self.tree_signature: Optional[tuple] = None
         self._discovery_complete: bool = False
         # True once a discovery re-applied plugin secret sources for this home: the per-home snapshot and
         # the installed scope may then hold plugin-supplied names, and a later discovery that finds NO
@@ -515,6 +518,8 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
             # ``on_plugins_reloaded`` reports previously-loaded plugins whose module was replaced or unloaded
             # so live adapters re-wire even when no newcomer appeared (#166360).
             loaded_before = {k: p.module for k, p in self._plugins.items() if not p.error and not p.deferred}
+            # Read before the scan: a tree that moves while the sweep runs differs at the next compare.
+            self.tree_signature = plugin_tree_signature()
             self._discovery_complete = False
             if force:
                 self.unload()  # the ledger owns teardown of process-global registries

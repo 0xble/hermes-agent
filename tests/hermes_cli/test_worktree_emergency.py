@@ -34,9 +34,7 @@ def _tree(repo, name, *, deps=True):
 
 
 @pytest.fixture
-def repo(tmp_path, monkeypatch):
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    (tmp_path / "home").mkdir()
+def repo(tmp_path, isolated_machine_home):
     repo = tmp_path / "repo"
     _git(["init", "-b", "main", str(repo)], tmp_path)
     (repo / ".gitignore").write_text("node_modules/\n.venv/\n__pycache__/\nbuild/\n.worktrees/\n")
@@ -68,6 +66,11 @@ def test_only_reinstallable_directories_of_idle_trees_are_deleted(repo):
     (repo / "node_modules" / "own.js").write_text("the checkout's own install\n")
     linked = _tree(repo, "hermes-linked", deps=False)
     (linked / "node_modules").symlink_to(repo / "node_modules", target_is_directory=True)
+    # Keep this checkout through tree reclaim so the dependency pass must
+    # leave its link in place. A second, clean checkout tests link archival.
+    (linked / "pkg" / "mod.py").write_text("x = 'pending change'\n")
+    clean = _tree(repo, "hermes-clean-link", deps=False)
+    (clean / "node_modules").symlink_to(repo / "node_modules", target_is_directory=True)
 
     assert _prune_emergency("--repo", str(repo)) == 0
 
@@ -76,6 +79,12 @@ def test_only_reinstallable_directories_of_idle_trees_are_deleted(repo):
     assert (idle / "notes.txt").exists() and (idle / "build" / "report.html").exists()
     assert all((kept / rel).exists() for kept in (live, kanban) for rel in _DEPS)
     assert (linked / "node_modules").is_symlink() and (repo / "node_modules" / "own.js").exists()
+    from hermes_constants import get_hermes_home
+    archive = get_hermes_home() / "archive" / "worktree-prune"
+    saved, = archive.glob("hermes-clean-link-*/node_modules")
+    assert saved.is_symlink() and os.readlink(saved) == str(repo / "node_modules")
+    assert not clean.exists()
+    assert (repo / "node_modules" / "own.js").read_text() == "the checkout's own install\n"
 
 
 def test_a_dry_run_lists_what_it_would_delete_and_deletes_nothing(repo, capsys):

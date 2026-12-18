@@ -430,11 +430,21 @@ def _shutdown_backend_atexit() -> None:
 
 # ── Dispatch ────────────────────────────────────────────────────────────────
 def handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
-    from tools.computer_use.node_routing import handle_on_node
-    return handle_on_node(args, _handle_computer_use, **kwargs)
+    from tools.computer_use.node_routing import current_node, handle_on_node
+    # health: allow PLC0415 -- the device binding reaches terminal_tool's POSIX-only chain; computer_use import stays light
+    from tools.user_device.binding import device_task_for
+
+    # An authorized Desktop app call already has a destination. The node
+    # default applies only to calls without that binding.
+    if device_task := device_task_for(kwargs.get("task_id")):
+        if args.get("node") is not None or current_node() is not None:
+            return json.dumps({"ok": False, "code": "conflicting_targets",
+                               "error": 'Choose either device="user" or a named node.'})
+        return _handle_computer_use(args, device_task=device_task, **kwargs)
+    return handle_on_node(args, _handle_computer_use, device_task=None, **kwargs)
 
 
-def _handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
+def _handle_computer_use(args: dict[str, Any], *, device_task: Optional[str], **kwargs) -> Any:
     """Main entry point (tools.registry): a JSON string (text-only) or a dict marked `_multimodal`. Order: hard
     blocks (_reject_unsafe) -> approval scopes (destructive action, then 'bring_to_front' — persistent focus is a
     separate visible side effect with its own scope) -> backend -> dispatch under the session call lock."""
@@ -448,11 +458,7 @@ def _handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
     def _refused(e: Exception) -> str:
         return json.dumps({"ok": False, "action": action, "code": "human_has_control", "error": str(e)})
     from tools.computer_use.node_routing import current_node
-    # health: allow PLC0415 -- the device binding reaches terminal_tool's POSIX-only chain; computer_use import stays light
-    from tools.user_device.binding import device_task_for
-    # A node call drives that node's screen, device="user" the user's own: this machine's Bot Desktop lease and
-    # screen say nothing about either.
-    device_task = None if current_node() is not None else device_task_for(kwargs.get("task_id"))
+    # Neither a bound device nor a named node uses this machine's Bot Desktop.
     local_desktop = current_node() is None and not device_task
     try:
         admitted = _bd_lease.assert_agent_may_act() if local_desktop else None

@@ -538,7 +538,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
     def _record_failure(self, exc):
         """Remember why writes stopped, whether the owner link was lost, and whether a later call
         may re-probe (only a refusal raised before the request left this process)."""
-        self.failure = str(exc)
+        self.failure = str(exc) or type(exc).__name__
         self.failure_link_lost = owner_link_lost(exc)
         self._failure_retryable = isinstance(exc, WorkerRPCRefused)
 

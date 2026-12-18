@@ -32,6 +32,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import subprocess
 import uuid
 from dataclasses import dataclass
@@ -527,7 +528,9 @@ def check_oversized_results_stay_in_sandbox(provider: RecordingSandboxProvider, 
     assert writes and all(c.sandbox == _identity(a) for c in writes), "the result did not go to A's sandbox"
     assert not [c for c in provider.calls if c.sandbox == _identity(b) and secret in c.stdin]
     digest = hashlib.sha256(_identity(a).key.encode("utf-8")).hexdigest()[:16]
-    assert PERSISTED_MARK in stub and f"{digest}-same-id" in stub, stub
+    assert PERSISTED_MARK in stub, stub
+    saved = stub.split(PERSISTED_MARK, 1)[1].splitlines()[0].strip()
+    assert re.fullmatch(rf"{digest}-[0-9a-f]{{16}}-same-id\.txt", Path(saved).name), stub
 
 
 PERSISTED_MARK = "Full output saved to:"

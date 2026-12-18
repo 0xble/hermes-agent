@@ -119,12 +119,21 @@ def reconcile_checkpoint(conn, event, result, expected_state, terminal_status=No
     """
     lifecycle = terminal_status is None
     base = event.get("status", "completed") if lifecycle else terminal_status
-    row = conn.execute("SELECT task_json, result_json FROM async_delegations WHERE delegation_id=? AND state=?",
+    row = conn.execute("SELECT task_json, result_json, delivery_state FROM async_delegations WHERE delegation_id=? AND state=?",
                        (event["delegation_id"], expected_state)).fetchone()
     if row is None or result is None:
         return base
     task, partial = json.loads(row[0] or "{}"), json.loads(row[1] or "{}")
     task.setdefault("is_batch", bool(event.get("is_batch")))
+    if row[2] == "dropped":
+        from persistence.authority.coordination import cancelled_delegation_payload
+
+        stopped_event, stopped_result = cancelled_delegation_payload(event, result)
+        _, partial = cancelled_delegation_payload({}, partial)
+        event.clear()
+        event.update(stopped_event)
+        result.clear()
+        result.update(stopped_result)
     recorded = (partial or {}).get("results") or []
     if recorded:
         _checkpoint_results(task, result, recorded)

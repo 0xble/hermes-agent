@@ -158,8 +158,8 @@ async def send_draft(adapter: Any, chat_id: str, draft_id: int, content: str, me
     # Drafts share the regular-send UTF-16 length contract (astral characters count twice).
     # ``plain_drafts`` keeps the raw text, never reformatted, so each frame extends the last one
     # (MarkdownV2 re-renders earlier text as a fence or emphasis closes); the final keeps its format.
-    from gateway.copy_blocks import _has_copy_markers, render_copy_blocks_inline
-    has_copy = _has_copy_markers(content)
+    from .copy_quotes import has_copy_markers, render_copy_blocks_inline
+    has_copy = has_copy_markers(content)
     if has_copy and plain_drafts:
         # Remove delimiters before truncation so a partial marker cannot appear on the wire.
         text = fit_prefix(render_copy_blocks_inline(content), adapter.MAX_MESSAGE_LENGTH, utf16_len, suffix="")

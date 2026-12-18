@@ -274,6 +274,14 @@ def _install_secondary_reconnect_context(
     monkeypatch.setattr(runner, "_create_adapter", lambda platform, config: adapter)
 
 
+def _observe_secondary_handoff(monkeypatch):
+    from gateway import run_adapters_recovery
+
+    carry = MagicMock(wraps=run_adapters_recovery.carry_inbound_dedup)
+    monkeypatch.setattr(run_adapters_recovery, "carry_inbound_dedup", carry)
+    return carry
+
+
 def _stub_secondary_start(monkeypatch, runner):
     async def connect(adapter, platform):
         return True
@@ -378,6 +386,7 @@ class TestSecondaryProfileFatalRecovery:
         self, monkeypatch
     ):
         runner = _secondary_recovery_runner()
+        carry = _observe_secondary_handoff(monkeypatch)
         stale = _SecondaryRecoveryAdapter()
         replacement = _SecondaryRecoveryAdapter()
         runner._profile_adapters["reviewer"] = {Platform.DISCORD: stale}
@@ -386,8 +395,8 @@ class TestSecondaryProfileFatalRecovery:
             monkeypatch, runner, replacement, scoped_homes
         )
 
-        async def connect(adapter, platform, *, is_reconnect=False, predecessor=None):
-            assert predecessor is stale
+        async def connect(adapter, platform, *, is_reconnect=False):
+            carry.assert_called_once_with(stale, adapter)
             assert adapter is replacement
             assert platform is Platform.DISCORD
             assert is_reconnect is True
@@ -505,14 +514,15 @@ class TestSecondaryProfileFatalRecovery:
         self, monkeypatch, connect_result
     ):
         runner = _secondary_recovery_runner()
+        carry = _observe_secondary_handoff(monkeypatch)
         runner._profile_failed_platforms["reviewer"] = {}
         replacement = _SecondaryRecoveryAdapter()
         _install_secondary_reconnect_context(monkeypatch, runner, replacement)
         connect_started = asyncio.Event()
         release_connect = asyncio.Event()
 
-        async def connect(adapter, platform, *, is_reconnect=False, predecessor=None):
-            assert predecessor is None
+        async def connect(adapter, platform, *, is_reconnect=False):
+            carry.assert_called_once_with(None, adapter)
             connect_started.set()
             await release_connect.wait()
             return connect_result
@@ -542,6 +552,7 @@ class TestSecondaryStartupFailureRecovery:
         self, monkeypatch
     ):
         runner = _secondary_recovery_runner()
+        carry = _observe_secondary_handoff(monkeypatch)
         failed = _SecondaryRecoveryAdapter()
         replacement = _SecondaryRecoveryAdapter()
         scoped_homes: list[Path] = []
@@ -562,8 +573,8 @@ class TestSecondaryStartupFailureRecovery:
             runner, "_connect_initial_adapter_with_timeout", fail_initial_connect
         )
 
-        async def reconnect_ok(adapter, platform, *, is_reconnect=False, predecessor=None):
-            assert predecessor is failed
+        async def reconnect_ok(adapter, platform, *, is_reconnect=False):
+            carry.assert_called_once_with(failed, adapter)
             assert is_reconnect is True
             assert adapter is replacement
             return True
@@ -612,6 +623,7 @@ class TestSecondaryStartupFailureRecovery:
         self, monkeypatch
     ):
         runner = _secondary_recovery_runner()
+        carry = _observe_secondary_handoff(monkeypatch)
         failed = _SecondaryRecoveryAdapter()
         replacement = _SecondaryRecoveryAdapter()
         _install_secondary_reconnect_context(monkeypatch, runner, replacement)
@@ -626,8 +638,8 @@ class TestSecondaryStartupFailureRecovery:
 
         monkeypatch.setattr(runner, "_connect_initial_adapter_with_timeout", explode)
 
-        async def reconnect_ok(adapter, platform, *, is_reconnect=False, predecessor=None):
-            assert predecessor is failed
+        async def reconnect_ok(adapter, platform, *, is_reconnect=False):
+            carry.assert_called_once_with(failed, adapter)
             return True
 
         monkeypatch.setattr(runner, "_connect_adapter_with_timeout", reconnect_ok)

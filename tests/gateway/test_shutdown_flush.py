@@ -350,12 +350,13 @@ def test_empty_pending_text_is_never_spooled(tmp_path, monkeypatch):
 
 
 def test_draining_follow_up_is_spooled_for_startup_recovery(tmp_path, monkeypatch):
+    from gateway.run_busy import GatewayBusySessionMixin
     from gateway.run_turn import GatewayTurnMixin
 
     flush_dir = _make_flush_dir(tmp_path)
     monkeypatch.setattr("gateway.shutdown_flush._get_flush_dir", lambda: flush_dir)
 
-    class Runner(GatewayTurnMixin):
+    class Runner(GatewayTurnMixin, GatewayBusySessionMixin):
         _draining = True
 
         def _take_wake_admitted_before_drain(self, key, adapter):
@@ -388,12 +389,13 @@ def test_draining_follow_up_is_spooled_for_startup_recovery(tmp_path, monkeypatc
 ])
 def test_system_interrupt_is_not_preserved_as_a_user_followup(tmp_path, monkeypatch, caplog, reason, source):
     """Shutdown-owned interrupt text is control flow, never a durable user message."""
+    from gateway.run_busy import GatewayBusySessionMixin
     from gateway.run_turn import GatewayTurnMixin
 
     flush_dir = _make_flush_dir(tmp_path)
     monkeypatch.setattr("gateway.shutdown_flush._get_flush_dir", lambda: flush_dir)
 
-    class Runner(GatewayTurnMixin):
+    class Runner(GatewayTurnMixin, GatewayBusySessionMixin):
         _draining = True
 
         def _take_wake_admitted_before_drain(self, key, adapter):
@@ -422,6 +424,7 @@ def test_shutdown_does_not_replace_pending_user_interrupt(tmp_path, monkeypatch,
     """A shutdown arriving after a user message keeps that message durable."""
     from agent.interrupt_compat import request_hard_interrupt
     from agent.interrupt_control import interrupt_issuer
+    from gateway.run_busy import GatewayBusySessionMixin
     from gateway.run_turn import GatewayTurnMixin
     from gateway.config import Platform
     from gateway.session import SessionSource
@@ -442,7 +445,7 @@ def test_shutdown_does_not_replace_pending_user_interrupt(tmp_path, monkeypatch,
     issuer = interrupt_issuer(agent)
     assert issuer is None, "the user's interrupt stays the recorded cause"
 
-    class Runner(GatewayTurnMixin):
+    class Runner(GatewayTurnMixin, GatewayBusySessionMixin):
         _draining = True
         def _take_wake_admitted_before_drain(self, key, adapter): return None
         def _promote_queued_event(self, key, adapter, event): return event
@@ -461,9 +464,10 @@ def test_shutdown_does_not_replace_pending_user_interrupt(tmp_path, monkeypatch,
 
 def test_draining_follow_up_spool_initialization_failure_does_not_abort_turn(monkeypatch, caplog):
     """A failed spool mkdir must not replace an already-completed agent turn with an exception."""
+    from gateway.run_busy import GatewayBusySessionMixin
     from gateway.run_turn import GatewayTurnMixin
 
-    class Runner(GatewayTurnMixin):
+    class Runner(GatewayTurnMixin, GatewayBusySessionMixin):
         _draining = True
 
         def _take_wake_admitted_before_drain(self, key, adapter):

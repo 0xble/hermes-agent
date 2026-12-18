@@ -6,6 +6,7 @@ own model work did not. Other plugin turns keep their FIFO place.
 """
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -43,6 +44,7 @@ def _person_row(admission_id, message_id, media=()):
 def _no_retry_clock(monkeypatch):
     monkeypatch.setattr(retry, 'retry_state', lambda store, admission_id: {})
     monkeypatch.setattr(retry, 'authority_persistence', lambda authority: None)
+    return SimpleNamespace(sessions={})
 
 
 @pytest.mark.asyncio
@@ -50,11 +52,11 @@ async def test_queued_relay_notes_yield_to_the_person_behind_them(_no_retry_cloc
     relay_a = _plugin_row('relay-a', 'session-relay', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
     relay_b = _plugin_row('relay-b', 'session-relay', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
     photo = _person_row('photo', 'm-photo', media=['image/jpg'])
-    row, passing, _ = await retry.claimable_head(object(), [relay_a, relay_b, photo])
+    row, passing, _ = await retry.claimable_head(_no_retry_clock, [relay_a, relay_b, photo])
     assert row is photo
     assert passing == ('relay-a', 'relay-b')
     # The relay notes run, in order, once the person's input is gone.
-    row, passing, _ = await retry.claimable_head(object(), [relay_a, relay_b])
+    row, passing, _ = await retry.claimable_head(_no_retry_clock, [relay_a, relay_b])
     assert row is relay_a and passing == ()
 
 
@@ -63,7 +65,7 @@ async def test_people_keep_their_own_order_ahead_of_a_relay(_no_retry_clock):
     relay = _plugin_row('1', 'session-relay', 'a')
     photo = _person_row('2', 'm1', media=['image/jpg'])
     text = _person_row('3', 'm2')
-    row, passing, _ = await retry.claimable_head(object(), [relay, photo, text])
+    row, passing, _ = await retry.claimable_head(_no_retry_clock, [relay, photo, text])
     assert row is photo and passing == ('1',)
 
 
@@ -73,11 +75,11 @@ async def test_unproven_input_does_not_pass_a_relay(_no_retry_clock):
     unknown = _person_row('2', 'm1')
     del unknown['payload']['native_text_v1']['attended_activity']
     person = _person_row('3', 'm2')
-    assert await retry.claimable_head(object(), [relay, unknown, person]) == (relay, (), None)
+    assert await retry.claimable_head(_no_retry_clock, [relay, unknown, person]) == (relay, (), None)
     identity = '["completion","job",123]'
     note = {'admission_id': '4', 'status': 'queued', 'principal_id': 'automation:local',
             'request_id': identity, 'payload': {'local_automation_v1': {'identity': identity}}}
-    assert await retry.claimable_head(object(), [relay, note, person]) == (relay, (), None)
+    assert await retry.claimable_head(_no_retry_clock, [relay, note, person]) == (relay, (), None)
 
 
 @pytest.mark.asyncio
@@ -85,20 +87,20 @@ async def test_deferred_relay_still_allows_desktop_submission(_no_retry_clock, m
     relay = _plugin_row('1', 'session-relay', 'a')
     local = {'admission_id': '2', 'principal_id': 'desktop', 'request_id': 'submit',
              'status': 'queued', 'payload': {'text': 'help'}}
-    assert await retry.claimable_head(object(), [relay, local]) == (relay, (), None)
+    assert await retry.claimable_head(_no_retry_clock, [relay, local]) == (relay, (), None)
     monkeypatch.setattr(retry, 'retry_state', lambda store, admission_id: {'due_at': float('inf')})
-    assert await retry.claimable_head(object(), [relay, local]) == (local, ('1',), float('inf'))
+    assert await retry.claimable_head(_no_retry_clock, [relay, local]) == (local, ('1',), float('inf'))
 
 
 @pytest.mark.asyncio
 async def test_other_plugin_turns_keep_their_fifo_place(_no_retry_clock):
     other = _plugin_row('1', 'desk', 'a')
     person = _person_row('2', 'm1')
-    row, passing, _ = await retry.claimable_head(object(), [other, person])
+    row, passing, _ = await retry.claimable_head(_no_retry_clock, [other, person])
     assert row is other and passing == ()
     # A relay behind a non-yielding plugin turn never lets a person jump that turn.
     relay = _plugin_row('3', 'session-relay', 'b')
-    row, passing, _ = await retry.claimable_head(object(), [relay, other, person])
+    row, passing, _ = await retry.claimable_head(_no_retry_clock, [relay, other, person])
     assert row is relay and passing == ()
 
 

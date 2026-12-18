@@ -101,7 +101,7 @@ def test_untrusted_server_refuses_destructive_tool_before_the_rpc(untrusted: dic
         "a destructiveHint tool on a trust: untrusted server reached the server without approval")
     rw = payload(untrusted["results"][1])
     err = str(rw.get("error") or "")
-    assert "did not approve" in err and "'rw_probe'" in err and f"'{SERVER}'" in err, rw
+    assert "approval system was unavailable" in err and "'rw_probe'" in err and f"'{SERVER}'" in err, rw
     assert untrusted["canary"] not in json.dumps(rw) and "write-capable" not in err.lower(), rw
 
 
@@ -110,7 +110,7 @@ def test_untrusted_server_gates_read_only_tool_until_approved(untrusted: dict[st
         "a readOnlyHint=true tool on a trust: untrusted server reached the server without approval")
     ro = payload(untrusted["results"][0])
     err = str(ro.get("error") or "")
-    assert "did not approve" in err and "'ro_probe'" in err and f"'{SERVER}'" in err, ro
+    assert "approval system was unavailable" in err and "'ro_probe'" in err and f"'{SERVER}'" in err, ro
     assert untrusted["canary"] not in json.dumps(ro) and "write-capable" not in err.lower(), ro
 
     log = tmp_path / "approved.jsonl"

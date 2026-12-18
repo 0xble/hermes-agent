@@ -28,7 +28,7 @@ async def test_maintenance_routes_refuse_live_owner_without_changing_rows(tmp_pa
                         ('POST', 'bulk-delete', {'ids': ['ended-empty']}, 503),
                         ('DELETE', 'empty', None, 503),
                         ('POST', 'owner-backfill', {}, 409),
-                        ('POST', 'prune', {'older_than_days': 1}, 503)]:
+                        ('POST', 'prune', {'older_than_days': 1, 'now': True}, 503)]:
                     response = await client.request(method, '/api/sessions/' + path, json=body)
                     assert response.status_code == expected_status, (path, response.text)
                     detail = response.json()['detail']

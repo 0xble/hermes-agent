@@ -77,7 +77,7 @@ class _CallbackRecordingAdapter(_RecordingAdapter):
         self.callback_registrations: list = []
         self._active_sessions: dict = {}
 
-    def register_post_delivery_callback(self, session_key, callback, *, generation=None):
+    def register_post_delivery_callback(self, session_key, callback, *, generation=None, first=False):
         self.callback_registrations.append((session_key, generation, callback))
 
 

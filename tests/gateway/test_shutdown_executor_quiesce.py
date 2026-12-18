@@ -102,7 +102,7 @@ class _FakeGateway:
     async def _drain_active_agents(self, timeout, cron_timeout=None):
         return {}, False
 
-    async def _finalize_shutdown_agents(self, agents):
+    async def _finalize_shutdown_agents(self, agents, *, interrupted=False, stop_event=None, deadline=None):
         pass
 
     def _cleanup_agent_resources(self, agent):

@@ -180,6 +180,11 @@ def test_migrate_config_serializes_with_path_write_lock_and_skips_missing_config
 def test_readonly_home_with_effects_acquires_config_lock_before_commit_read(tmp_path, monkeypatch, quiet):
     home = tmp_path / "ro-home"
     home.mkdir()
+    # Container mounts intentionally retain their host's modes. Exercise
+    # owner-only permissions on an ordinary unmanaged home, even in Docker CI.
+    for key in ("HERMES_CONTAINER", "HERMES_SKIP_CHMOD", "HERMES_HOME_MODE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("hermes_constants._detect_container", lambda: False)
     monkeypatch.setenv("HERMES_HOME", str(home))
     (home / "config.yaml").write_text("_config_version: 30\n", encoding="utf-8")
     (home / ".env").write_text("TERMINAL_VERCEL_RUNTIME=node24\n", encoding="utf-8")

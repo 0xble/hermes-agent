@@ -526,7 +526,7 @@ from gateway.platforms.typing_state import (
 )
 from gateway.platforms.helpers import (
     append_text as _append_text, consume_detached_handler_exception,
-    fence_state_after, reply_file_off, try_reply_file, typing_metadata_for_turn, sender_may_see_activity, typing_pause_key,
+    reply_file_off, try_reply_file, typing_metadata_for_turn, sender_may_see_activity, typing_pause_key,
     typing_refresh_wanted, hash_for_log)
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, TextBatchKey, shared_sender_suffix, text_batch_slot
 from gateway.warning_notifications import diagnostic_wake_muted
@@ -5678,71 +5678,5 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         at the chunk end and reopens it (same language tag) in the next; multi-chunk output gets
         ``(1/3)`` indicators. ``len_fn`` overrides ``len`` (``utf16_len`` for Telegram).
         ``indicator_overhead`` reserves additional length units for caller-side suffix encoding."""
-        from gateway.platforms.base_chunking import safe_markdown_split
-        from gateway.platforms.helpers import table_header_to_repeat, table_rollback_point, table_row_start
-        _len = len_fn or len
-        if _len(content) <= max_length:
-            return [content]
-        # Every split consumes a source codepoint, so len(content) bounds both indicator numbers.
-        INDICATOR_RESERVE = _len(f" ({len(content)}/{len(content)})") + indicator_overhead
-        FENCE_CLOSE = "\n```"
-        chunks: list[str] = []
-        remaining = content
-        carry_lang: Optional[str] = None  # language tag ("" ok) when previous chunk ended mid-fence
-        carry_header: Optional[str] = None
-        while remaining:
-            prefix = f"```{carry_lang}\n" if carry_lang is not None else ""
-            if carry_header:
-                prefix = f"{carry_header}\n"
-            # Body budget after prefix/fence/indicator; floored so a tiny max_length can't stall.
-            headroom = max_length - INDICATOR_RESERVE - _len(prefix) - _len(FENCE_CLOSE)
-            if headroom < 1:
-                headroom = max(1, max_length // 2)
-            # Remainder can only be final if it fits before any synthesized closing fence;
-            # avoid rescanning the entire remainder on every non-final iteration.
-            final_budget = max_length - INDICATOR_RESERVE
-            if _len(prefix) + _len(remaining) <= final_budget:
-                # Reserve a close only for a reopened fence that remains open at the end.
-                final_close = ""
-                if carry_lang is not None and fence_state_after(remaining, True, carry_lang)[0]:
-                    final_close = FENCE_CLOSE
-                if _len(prefix) + _len(remaining) + _len(final_close) <= final_budget:
-                    chunks.append(prefix + remaining + final_close)
-                    break
-            # Natural split (newline, then space); a custom _len budget maps to a codepoint offset.
-            _cp_limit = (
-                _custom_unit_to_cp(remaining, headroom, _len) if _len is not len else headroom)
-            region = remaining[:_cp_limit]
-            split_at = region.rfind("\n")
-            if split_at < _cp_limit // 2:
-                split_at = region.rfind(" ")
-            if split_at < 1:
-                # Floor at one codepoint: a zero _cp_limit (max_length 0/1, or a surrogate pair
-                # wider than the utf16 budget) would never shrink ``remaining``; overshooting beats
-                # a hang.
-                split_at = max(1, _cp_limit)
-            split_at = safe_markdown_split(remaining, split_at, _cp_limit)
-            # Pipe tables: move a split that lands mid-table to before the header when the
-            # whole table fits a fresh chunk; a larger table splits between rows and the next
-            # chunk repeats its header (``carry_header``). Fenced pipes are not tables.
-            if not fence_state_after(remaining[:split_at], carry_lang is not None, carry_lang or "")[0]:
-                # A continuation chunk's header lives only in ``prefix``; let the row check see it.
-                if carry_header:
-                    row_start = table_row_start(prefix + remaining, len(prefix) + split_at) - len(prefix)
-                    split_at = row_start if row_start >= 1 else split_at  # first row of remaining: oversized
-                else:
-                    split_at = table_row_start(remaining, split_at)
-                split_at = table_rollback_point(
-                    remaining, split_at, lambda t: _len(t) <= max_length - INDICATOR_RESERVE)
-            chunk_body = remaining[:split_at]
-            remaining = remaining[split_at:].lstrip()
-            full_chunk = prefix + chunk_body
-            # Walk only chunk_body (not the prepended prefix) for the fence state.
-            in_code, lang = fence_state_after(chunk_body, carry_lang is not None, carry_lang or "")
-            carry_lang = lang if in_code else None
-            carry_header = None if in_code else table_header_to_repeat(full_chunk, remaining, max_length // 4, _len)
-            # Close the orphaned fence so the chunk stands alone.
-            chunks.append(full_chunk + FENCE_CLOSE if in_code else full_chunk)
-        if len(chunks) > 1:
-            chunks = [f"{chunk} ({i + 1}/{len(chunks)})" for i, chunk in enumerate(chunks)]
-        return chunks
+        from gateway.platforms.base_chunking import chunk_markdown_message
+        return chunk_markdown_message(content, max_length, len_fn, indicator_overhead=indicator_overhead)

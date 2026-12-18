@@ -44,13 +44,21 @@ async def test_discord_command_past_the_chunk_cap_gets_a_deny_only_card(pending,
     command it would post is clipped: the card must not keep Allow Once."""
     from plugins.platforms.discord.adapter import ExecApprovalView
 
-    removed = []  # the test double for discord.ui.View has no remove_item; record what the view drops
-    monkeypatch.setattr(ExecApprovalView, "remove_item", lambda self, item: removed.append(item.__name__),
-                        raising=False)
+    # Use the SDK's real removal when installed. The gateway stub has only bound methods.
+    if not hasattr(ExecApprovalView, "remove_item"):
+        removed = []
+        monkeypatch.setattr(ExecApprovalView, "remove_item", lambda self, item: removed.append(item.__name__),
+                            raising=False)
+    else:
+        removed = None
     adapter, sent = _discord_adapter()
     command = "echo " + "A" * 20000 + " && rm -rf /tmp/example"
     await adapter.send_exec_approval(chat_id="555", command=command, session_key="sk", request_id="r1")
-    assert sorted(removed) == ["allow_always", "allow_once", "allow_session"]
+    if removed is None:
+        view, = [card["view"] for card in sent if card.get("view") is not None]
+        assert view.children == [view.deny]
+    else:
+        assert sorted(removed) == ["allow_always", "allow_once", "allow_session"]
     assert "rm -rf /tmp/example" not in "".join(s.get("content", "") for s in sent)
 
 

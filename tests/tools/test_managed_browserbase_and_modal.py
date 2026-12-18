@@ -2,6 +2,7 @@ import os
 import sys
 import threading
 import types
+from contextlib import nullcontext
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from unittest.mock import patch
@@ -208,6 +209,7 @@ def _install_fake_tools_package():
     sys.modules["terminal_backends.environment"] = types.SimpleNamespace(
         BaseEnvironment=_DummyEnvironment,
         EnvironmentConnectionError=_DummyConnectionError,
+        shell_state_scope=nullcontext,
     )
     sys.modules["terminal_backends.local"] = types.SimpleNamespace(LocalEnvironment=_DummyEnvironment)
     sys.modules["terminal_backends.ssh"] = types.SimpleNamespace(SSHEnvironment=_DummyEnvironment)

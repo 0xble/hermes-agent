@@ -49,7 +49,7 @@ async def probe():
 
     def resolved(profile):
         with _profile_runtime_scope(profile, hydrate_secrets=False):
-            return browser_session_cdp._get_cdp_override_raw()
+            return browser_session_cdp.get_cdp_override_raw()
     receipt = {'home_key': hermes_home_key(home)}
     cdp = ThreadingHTTPServer(('127.0.0.1', 0), _Cdp)
     threading.Thread(target=cdp.serve_forever, daemon=True).start()

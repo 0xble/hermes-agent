@@ -87,10 +87,12 @@ DAEMON_STRIPPED_ENV = (
 
 
 def strip_supervisor_markers(env: dict) -> dict:
-    """Drop supervisor markers from a detached gateway environment in place."""
-    from terminal_backends.local_env_policy import GATEWAY_PROFILE_PIN_ENV, carry_gateway_profile_pin
-    carry_gateway_profile_pin(env)
+    """Drop :data:`SUPERVISOR_MARKER_ENV` and process-private flags from a detached gateway's env, in place."""
+    from terminal_backends.local_env_policy import GATEWAY_PROFILE_PIN_ENV, strip_supervised_process_identity
+    strip_supervised_process_identity(env)  # preserves profile pin; drops HERMES_SERVE_HEADLESS + supervisor identity
     if env.get("INVOCATION_ID"):
+        # A `gateway run` under INVOCATION_ID skips the sticky active_profile (_under_gateway_supervisor):
+        # without the pin a default respawn (no --profile) would boot the active named profile instead.
         env[GATEWAY_PROFILE_PIN_ENV] = "1"
     for key in SUPERVISOR_MARKER_ENV:
         env.pop(key, None)

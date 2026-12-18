@@ -84,14 +84,13 @@ async def test_auto_resume_still_runs_for_a_session_with_no_saved_reply():
     save_reply("agent:main:telegram:dm:other")
 
     assert runner._schedule_resume_pending_sessions(platform=Platform.TELEGRAM) == 1
-    await asyncio.sleep(0)
-
+    await asyncio.wait_for(runner._replay_resume_tasks[SESSION_KEY], timeout=10)
     adapter.handle_message.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_auto_resume_runs_again_once_the_saved_reply_is_delivered():
-    runner, _ = resume_runner()
+    runner, adapter = resume_runner()
     pending_session(runner)
     save_reply()
     assert runner._schedule_resume_pending_sessions(platform=Platform.TELEGRAM) == 0
@@ -99,6 +98,8 @@ async def test_auto_resume_runs_again_once_the_saved_reply_is_delivered():
     ledger.mark_delivered("owed")
 
     assert runner._schedule_resume_pending_sessions(platform=Platform.TELEGRAM) == 1
+    await asyncio.wait_for(runner._replay_resume_tasks[SESSION_KEY], timeout=10)
+    adapter.handle_message.assert_awaited_once()
 
 
 def test_owed_reply_probe_creates_nothing():
@@ -132,8 +133,7 @@ async def test_auto_resume_runs_while_this_process_is_writing_another_reply():
     finally:
         release.set()
         thread.join(10)
-    await asyncio.sleep(0)
-
+    await asyncio.wait_for(runner._replay_resume_tasks[SESSION_KEY], timeout=10)
     adapter.handle_message.assert_awaited_once()
 
 

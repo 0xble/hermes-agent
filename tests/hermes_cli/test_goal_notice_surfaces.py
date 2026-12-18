@@ -70,6 +70,7 @@ def test_cli_barrier_lift_keeps_wake_and_cleanup(monkeypatch, enabled):
     client = cli_loops_mixin.CLILoopsMixin()
     client._get_goal_manager = lambda: manager
     client._pending_input = queue.Queue()
+    manager.blocker_check_due.return_value = False
     monkeypatch.setattr(cli_loops_mixin, "goal_notices_enabled", lambda: enabled)
     with patch("cli._cprint") as output:
         client._maybe_resume_parked_goal()

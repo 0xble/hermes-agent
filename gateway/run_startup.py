@@ -694,7 +694,10 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
         relay = self._primary_adapters().get(Platform.RELAY) if platform == Platform.RELAY else None
         fronts = getattr(relay, "fronts_platform", None)
         try:
+            from gateway.delivery_ledger import ledger_enabled, pending_resume_sessions
             self.session_store._ensure_loaded()
+            # Recovery already owes a saved answer. Never start a second turn for it.
+            owed = pending_resume_sessions() if ledger_enabled() else set()
             with self.session_store._lock:
                 candidates = ResumeCandidates([
                     entry for entry in self.session_store._entries.values()
@@ -702,6 +705,7 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
                     and not entry.suspended
                     and entry.origin is not None
                     and entry.resume_reason in self._AUTO_RESUME_REASONS
+                    and entry.session_key not in owed
                     and (platform is None or getattr(entry.origin, "platform", None) == platform
                          or (callable(fronts) and fronts(getattr(entry.origin, "platform", None))))
                 ])

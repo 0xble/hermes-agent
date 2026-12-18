@@ -60,7 +60,7 @@ def test_gateway_restart_cannot_reclaim_live_worker_claim(
     """The adopting worker re-stamps the claim under its own pid, so the replacement gateway's
     tick loses the claim race instead of re-firing the job under the live worker."""
     from cron import scheduler
-    from cron.executions import create_execution, mark_execution_handoff_pending
+    from cron.executions import create_execution, finish_execution, mark_execution_handoff_pending
     from cron.jobs import claim_job_for_fire, create_job, get_job
 
     job = create_job(prompt="x", schedule="every 5m", name="worker-adopt")
@@ -89,6 +89,7 @@ def test_gateway_restart_cannot_reclaim_live_worker_claim(
         store_claim = get_job(running_job["id"])["fire_claim"]
         seen["store_owner"] = store_claim["by"]
         seen["adopted_by"] = store_claim.get("adopted_by")
+        assert finish_execution(running_job["execution_id"], success=True, require_running=True)
         return True
 
     monkeypatch.setattr(scheduler, "run_one_job", probe_run_one_job)

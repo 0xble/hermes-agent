@@ -849,11 +849,16 @@ def _record_delivery_verification(job: dict, unverified_targets: list) -> None:
     queued = {target: receipt for target, receipt in
               job.get("_bot_chat_delivery_receipts", {}).items()
               if receipt["status"] in ("queued", "claimed")} or None
-    reached_none = job.pop("_delivery_reached_none", None) or None
+    # Only the result itself establishes reach. A separate failure notice can
+    # share its execution ID, but goes to a different destination.
+    reached_none = job.pop("_delivery_reached_none", None)
+    reach = {} if reached_none is None else {
+        "last_delivery_reached_none": reached_none or None,
+        "last_delivery_reached_none_execution_id": job.get("execution_id") if reached_none else None,
+    }
     values = {key: value for key, value in {
         "last_delivery_unverified": new_value, "last_delivery_queued": queued,
-        "last_delivery_reached_none": reached_none,
-        "last_delivery_reached_none_execution_id": job.get("execution_id") if reached_none else None,
+        **reach,
         "last_delivery_formatting_degraded": list(job.get("_formatting_degraded_targets") or []) or None,
     }.items() if (job.get(key) or None) != value}
     if not values:
@@ -1471,7 +1476,6 @@ def _deliver_standalone(
         if media_files:
             payloads.append(("", media_files, False))
     combined_warnings = []
-    partial = False
     result = None
     err = None
     for index, (payload_content, payload_media, is_copy_block) in enumerate(payloads):
@@ -1481,10 +1485,8 @@ def _deliver_standalone(
             result, err = _standalone_send(t, payload_content, payload_media)
         if err is None and result and result.get("error"):
             err = f"delivery error: {result['error']} (target {t.where})"
-            from gateway.platforms._shared import NONE, PARTIAL, delivery_state
-            state = delivery_state(result)
-            partial = state == PARTIAL
-            t.standalone_in_flight = t.standalone_in_flight or state != NONE
+            from gateway.platforms._shared import NONE, delivery_state
+            t.standalone_in_flight = t.standalone_in_flight or delivery_state(result) != NONE
             logger.error("Job '%s': %s", job["id"], err)
         if err is not None:
             break
@@ -1512,8 +1514,7 @@ def _deliver_standalone(
                 copy_blocks=[text for text, _, is_copy in unsent if is_copy],
                 in_flight=in_flight)
         reached = index or t.live_delivered_text or t.live_delivered_copy_count or queued
-        uncertain = in_flight and (result is None or result.get("delivery") == "uncertain")
-        return bool(reached or uncertain or partial)
+        return bool(reached or in_flight)
     _mark_formatting_degraded(t)
     # Standalone senders report per-file attachment failures in ``warnings`` while returning
     # success; surface them so a vanished attachment doesn't mark the run ok.
@@ -1685,7 +1686,8 @@ def _deliver_result(
     if not targets:
         from cron.scheduler_delivery_origin import unresolved_delivery_outcome
         outcome = unresolved_delivery_outcome(job, for_failure, skipped)
-        job["_delivery_reached_none"] = outcome is not None  # picked up by _record_delivery_verification
+        if not for_failure:
+            job["_delivery_reached_none"] = outcome is not None
         _record_delivery_verification(job, [])
         return outcome
 
@@ -1872,7 +1874,8 @@ def _deliver_result(
         lost_targets += bool(policy_drop_errors)
     # Every error is a result the reconnect ledger holds for redelivery: the owner hears nothing yet.
     job["_delivery_deferred_only"] = bool(delivery_errors) and not lost_targets
-    job["_delivery_reached_none"] = bool(delivery_errors) and not reached
+    if not for_failure:
+        job["_delivery_reached_none"] = bool(delivery_errors) and not reached
     _record_delivery_verification(job, unverified_targets)
     return "; ".join(delivery_errors) if delivery_errors else None
 

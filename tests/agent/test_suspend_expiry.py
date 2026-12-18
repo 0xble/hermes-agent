@@ -18,10 +18,11 @@ _SUSPEND_CLOCK = time.CLOCK_MONOTONIC if sys.platform == "darwin" else getattr(t
 
 
 def _advance_suspend(monkeypatch):
-    # Advance ONLY the suspend-inclusive clock, as a real suspend does: a consumer
-    # reading any other clock sees no time pass and keeps the stale value.
-    clock = time.clock_gettime
+    # A real suspend advances wall time (persistent cache and provider reset
+    # epochs) and the suspend-inclusive deadline clock, but not execution time.
+    clock, wall = time.clock_gettime, time.time
     offset = [0.0]
+    monkeypatch.setattr(time, "time", lambda: wall() + offset[0])
     monkeypatch.setattr(time, "clock_gettime", lambda clock_id: clock(clock_id) + (
         offset[0] if clock_id == _SUSPEND_CLOCK else 0.0))
     return offset

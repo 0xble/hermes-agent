@@ -108,9 +108,12 @@ def test_boot_heal_never_lets_a_stale_mirror_overwrite_newer_routing_state(tmp_p
         return real_load(*args, **kwargs)
 
     monkeypatch.setattr(routing, 'load_routing_entries', flaky)
-    store.lookup_by_session_key(key)  # boot: routing read fails, the mirror is imported
+    fallback = store.lookup_by_session_key(key)  # boot: routing read fails, the mirror is imported
+    assert len(calls) == 1 and not fallback.suspended
     recovered = store.lookup_by_session_key(key)  # DB is back: recovery merges its rows
-    assert len(calls) == 2
+    # Reconcile reads the durable rows, then the first delta write reads its own trusted baseline.
+    assert len(calls) == 3
+    assert json.loads(store._routing_baseline[key])["suspended"] is True
     assert recovered.suspended is True and recovered.origin is not None
     with store._lock:
         store._save()

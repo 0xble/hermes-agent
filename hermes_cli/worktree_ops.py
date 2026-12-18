@@ -423,7 +423,7 @@ def _worktree_add(repo_root: str, wt_path: Path, branch_name: str, base_ref: str
         branch_existed = True
         branch_created = False
         probe = _git(["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
-                     repo_root, stdin=subprocess.DEVNULL, env=env)
+                     repo_root, stdin=subprocess.DEVNULL, env=env, executable=git)
         if probe.returncode not in (0, 1):
             raise RuntimeError(f"cannot establish ownership of branch {branch_name}")
         branch_existed = probe.returncode == 0
@@ -438,7 +438,7 @@ def _worktree_add(repo_root: str, wt_path: Path, branch_name: str, base_ref: str
         # atomically refuses a name acquired by a concurrent launcher.
         try:
             result = _git([*cfg, "branch", branch_name, base_ref], repo_root, timeout=120,
-                          stdin=subprocess.DEVNULL, env=env, tree_timeout=True)
+                          stdin=subprocess.DEVNULL, env=env, tree_timeout=True, executable=git)
         except (OSError, subprocess.SubprocessError):
             # Git may have committed the ref before the bounded process wrapper timed out.
             # Reconcile the ref itself before cleanup, but only claim it when it still points
@@ -446,9 +446,9 @@ def _worktree_add(repo_root: str, wt_path: Path, branch_name: str, base_ref: str
             # preserves the ref for a later operator check.
             try:
                 created = _git(["rev-parse", "--verify", f"refs/heads/{branch_name}"],
-                               repo_root, timeout=5, stdin=subprocess.DEVNULL, env=env)
+                               repo_root, timeout=5, stdin=subprocess.DEVNULL, env=env, executable=git)
                 base = _git(["rev-parse", base_ref], repo_root, timeout=5,
-                            stdin=subprocess.DEVNULL, env=env)
+                            stdin=subprocess.DEVNULL, env=env, executable=git)
                 branch_created = (created.returncode == 0 and base.returncode == 0
                                   and created.stdout.strip() == base.stdout.strip())
             except (OSError, subprocess.SubprocessError):

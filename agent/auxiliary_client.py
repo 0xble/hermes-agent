@@ -2552,6 +2552,7 @@ def _relay_sync_completion(
 async def _relay_async_completion(
     client: Any, kwargs: dict[str, Any], *, provider: str | None = None,
     api_mode: str | None = None, create: Callable[[dict[str, Any]], Any] | None = None,
+    classification_provider: str | None = None,
 ) -> Any:
     from agent.auxiliary_wire import prepare_aux_request, relay_chat_metadata
 
@@ -2575,7 +2576,8 @@ async def _relay_async_completion(
                 kwargs, callback, name=provider_name, model_name=model_name,
                 metadata=relay_chat_metadata(metadata), defer_logical_completion=True,
             ),
-            aux_task=str(metadata.get("auxiliary_task") or ""), metadata=metadata, client=client, kwargs=kwargs,
+            aux_task=str(metadata.get("auxiliary_task") or ""), client=client, kwargs=kwargs,
+            metadata={**metadata, "classification_provider": classification_provider},
             provider=provider_name, model=model_name, api_mode=str(metadata.get("api_mode") or ""),
         )
     except Exception as exc:
@@ -4162,6 +4164,7 @@ async def _call_fallback_candidate_async(
         return await asyncio.to_thread(
             _validate_llm_response,
             await _relay_async_completion(client, request_kwargs, provider=dest.provider, api_mode=dest.api_mode,
+                                          classification_provider=provider,
                                           create=lambda req: _acreate_with_progress(client, req, task, provider=provider)),
             task,
         )
@@ -4723,9 +4726,10 @@ def _classification_provider(client: Any, fallback: str, main_runtime: Optional[
 
 def _to_async_client(sync_client, model: str, is_vision: bool = False):
     """Sync client → async counterpart, preserving Codex routing (``is_vision`` keeps the endpoint's vision headers)."""
-    from openai import AsyncOpenAI
     if isinstance(sync_client, _AuxProbeClientStub):
         return sync_client, model
+
+    from openai import AsyncOpenAI
     if isinstance(sync_client, CodexAuxiliaryClient):
         return AsyncCodexAuxiliaryClient(sync_client), model
     if isinstance(sync_client, AnthropicAuxiliaryClient):
@@ -6864,7 +6868,7 @@ def _complete_relay_auxiliary_call(*, outcome: str = "success", error_class: Opt
 
 
 class _RelayAttempt(NamedTuple):
-    """A logical call's latest failed attempt, kept for its completion record; recovery never reads it."""
+    """The current attempt's verdict, shared by observability and recovery for this call."""
     error: Exception
     provider: str
     model: str
@@ -7573,6 +7577,13 @@ def _classify_failure(exc: Exception, provider: Optional[str], client: Any, mode
                       base_url: Optional[str] = None, main_runtime: Optional[dict[str, Any]] = None) -> aux_errors.Failure:
     if isinstance(exc, _ClassifiedAttempt):
         return exc.failure
+    # A stream rejection can reach the observer already judged, whereas a
+    # plain failure reaches the observer before the recovery ladder.
+    context = _RELAY_AUX_CALL_CONTEXT.get()
+    noted = context.get("attempt") if context else None
+    if (noted is not None and noted.error is exc and noted.attempt == context.get("attempt_count")
+            and noted.failure is not None and noted.failure.client is client):
+        return noted.failure
     provider = _classification_provider(client, provider or "", main_runtime)
     verdict = aux_errors.classify_attempt(exc, provider, client, model, base_url)
     failure = aux_errors.Failure(exc, verdict, any(rung[0](exc) for rung in _parameter_rungs(client, 0)), client)

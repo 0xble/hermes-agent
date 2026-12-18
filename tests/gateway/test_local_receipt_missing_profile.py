@@ -63,6 +63,7 @@ async def test_secondary_receipt_restores_without_losing_its_owner(tmp_path, mon
                 'cwd': str(tmp_path), 'model': 'frozen', 'toolsets': []})
         receipt = _receipt(authority.persistence, ref.session_id)
         original = json.loads(json.dumps(receipt))
+        original_policy = authority.persistence.bindings.receipt(ref.session_id).policy
         if variant != 'current':
             receipt['entry']['origin'].pop('profile')
             (_legacy_main if variant == 'legacy_main_ended' else _AGED[variant])(receipt, root)
@@ -98,7 +99,8 @@ async def test_secondary_receipt_restores_without_losing_its_owner(tmp_path, mon
         assert live.source.profile == 'alpha'
         assert live.route == original['route']
         assert second.session_authorities.launch.persistence.sessions.get(ref.session_id) is None
-        assert restored.persistence.bindings.receipt(ref.session_id).policy == original['policy']
+        assert restored.persistence.bindings.receipt(ref.session_id).policy == original_policy
+        assert _receipt(restored.persistence, ref.session_id)['policy'] == original['policy']
         if variant.startswith('legacy_main'):
             # The promotion is a read-time decision; the durable receipt stays as the old build
             # wrote it so a downgrade still owns the row.

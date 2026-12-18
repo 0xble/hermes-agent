@@ -107,6 +107,14 @@ def _sent_view(channel):
     return channel.send.call_args.kwargs["view"]
 
 
+def _click_enter_code(view, interaction):
+    # discord.py binds the decorated method to a Button. The gateway stub keeps the method.
+    button = view.enter_code
+    if hasattr(button, "callback"):
+        return button.callback(interaction)
+    return button(interaction, None)
+
+
 def _enter_code_page(seen):
     """Patches for a page with one OTP field; ``seen['expr']`` is the JS that writes the code."""
     from tools import browser_vault_tool
@@ -143,10 +151,14 @@ def test_author_enters_the_code_through_the_modal_and_it_is_never_posted_or_logg
     assert "login.example.com" in channel.send.call_args.kwargs["content"]
 
     click = _interaction(AUTHOR)
-    _run(loop, view.enter_code(click, None))
+    _run(loop, _click_enter_code(view, click))
     modal = click.response.send_modal.call_args.args[0]
-    modal.code.value = f" {CODE} "
     submit = _interaction(AUTHOR)
+    if hasattr(modal.code, "_refresh_state"):
+        # discord.py exposes a read-only value populated from a modal submit.
+        modal.code._refresh_state(submit, {"value": f" {CODE} "})
+    else:
+        modal.code.value = f" {CODE} "
     _run(loop, modal.on_submit(submit))
     worker.join(10)
 
@@ -166,7 +178,7 @@ def test_another_allowlisted_user_cannot_open_or_submit_the_modal(loop):
     view = _sent_view(channel)
 
     stranger = _interaction(OTHER)
-    _run(loop, view.enter_code(stranger, None))
+    _run(loop, _click_enter_code(view, stranger))
     stranger.response.send_modal.assert_not_awaited()
     assert stranger.response.send_message.call_args.kwargs["ephemeral"] is True
     forged = _interaction(OTHER)

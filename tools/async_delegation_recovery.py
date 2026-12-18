@@ -29,15 +29,18 @@ def recover_abandoned_delegations() -> int:
     plan = plan_recovery(_db_path(), alive)
     # ``{subagent_id: (record as stored, its resumable write)}``, built before the write lock is taken.
     stopped = stopped_records(plan)
-    recovered_records = {sid: record for sid, (record, _write) in stopped.items()}
+    from agent.subagents.auto_resume import waiting_on_resume
+    from persistence.sqlite.authority.subagents import OWED_SQL
+    from persistence.authority.coordination import cancelled_delegation_payload
     promised_ids: set[str] = set()
     with _DB_LOCK, _transaction() as conn:
         rows = conn.execute("""SELECT delegation_id, origin_session, origin_ui_session_id,
                       parent_session_id, dispatched_at, owner_pid,
-                      owner_started_at, task_json, origin_session_id, result_json, state
+                      owner_started_at, task_json, origin_session_id, result_json, state, updated_at
                FROM async_delegations WHERE state IN ('queued','admitted','running','finalizing')""").fetchall()
         for row in rows:
-            delegation_id, session_key, origin_ui, parent_id, dispatched_at, pid, started, task_json, origin_sid, result_json, last_state = row
+            (delegation_id, session_key, origin_ui, parent_id, dispatched_at, pid,
+             started, task_json, origin_sid, result_json, last_state, updated_at) = row
             if alive(pid, started):
                 continue
             task = json.loads(task_json or "{}")
@@ -126,20 +129,50 @@ def recover_abandoned_delegations() -> int:
                 diagnostics["transcript_tails"] = tails
             if hint := git_state_hint(task.get("owner_cwd")):
                 diagnostics["git_state_hint"] = hint
+            # Lock after the owner liveness and recovery hint probes. A new
+            # checkpoint or owner invalidates the original recovery snapshot.
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute(
+                "SELECT delivery_state FROM async_delegations WHERE delegation_id=? AND state=? "
+                "AND updated_at=? AND owner_pid IS ? AND owner_started_at IS ?",
+                (delegation_id, last_state, updated_at, pid, started),
+            ).fetchone()
+            if current is None:
+                continue
+            cancelled = current[0] == "dropped"
+            cancelled_error = error + " Parent session stopped."
+            # Expiry ends manual continuation but does not erase the scheduler's one report.
+            owed = {sid: json.loads(document) for sid, document in conn.execute(
+                "SELECT subagent_id, record_json FROM resumable_subagents "
+                f"WHERE state IN ('resumable', 'expired') AND {OWED_SQL} "
+                "AND json_extract(record_json, '$.unit_id')=?", (delegation_id,),
+            )}
             silent = False
-            if continuable := _continuable(conn, delegation_id, stopped):
+            promised, records = {}, {}
+            if not cancelled and (records := _continuable(conn, delegation_id, stopped)):
+                continuable = list(records)
                 diagnostics["resumable_subagent_ids"] = continuable
                 from agent.subagents.auto_resume import boot_notice
-                notice, promised = boot_notice(continuable, recovered_records)
+                notice, promised = boot_notice(records, stopped)
                 promised_ids.update(promised)
                 error += notice or (
                     " Its subagents can be continued on their own conversation and worktree: "
                     "delegate_task(action='continue', subagent_id=..., message=...); check git state and the "
                     "last tool before re-running side effects.")
+            reports = {**owed, **{sid: records[sid] for sid in promised}}
+            if reports:
+                # A child still running at owner exit has no partial to identify its slot.
+                slots = {r["task_index"]: r for r in recovered_results or () if r.get("status") == "unknown"}
+                for sid, record in reports.items():
+                    if entry := slots.get(record.get("task_index")):
+                        entry.update(subagent_id=sid, waiting_to_resume=True)
+                        if auto := promised.get(sid):
+                            entry["auto_resume"] = auto
                 n_tasks = len(task.get("task_indexes") or task.get("goals") or [0])
-                finished = any(r.get("status") != "unknown" for r in recovered_results or ())
-                silent = len(promised) >= n_tasks and not finished  # the scheduler reports each child: no wake
-                diagnostics.update({"waiting_to_resume": promised} if silent else {})
+                finished = any(r.get("status") != "unknown" and not waiting_on_resume(r) for r in recovered_results or ())
+                silent = len(reports) >= n_tasks and not finished  # the scheduler reports each child: no wake
+                diagnostics.update({"waiting_to_resume": list(reports)} if silent else {})
             event = {
                 "type": "async_delegation", "delegation_id": delegation_id, "session_key": session_key,
                 "origin_ui_session_id": origin_ui, "origin_session_id": origin_sid or "",
@@ -152,11 +185,22 @@ def recover_abandoned_delegations() -> int:
                 **{k: task[k] for k in _ROUTING_KEYS if task.get(k)}}
             result = {"status": "unknown", "summary": None, "error": event["error"], **diagnostics,
                       **({"results": recovered_results} if recovered_results else {})}
+            # A concurrent session stop needs the original outcomes, not the notice's waiting labels.
+            if recovered_results:
+                visible = [r for r in recovered_results
+                           if not waiting_on_resume(r) or not r.get("subagent_id") or r["subagent_id"] in promised]
+                # Removing a dismissed or already reported child must not wake the parent just to announce waits.
+                silent = silent or all(waiting_on_resume(r) for r in visible)
+                event["results"] = [{**r, "status": "waiting_to_resume"} if waiting_on_resume(r) else r for r in visible]
+            delivery = "delivered" if silent else "pending"
+            if cancelled:
+                event, result = cancelled_delegation_payload(event, result, cancelled_error)
+                delivery = "dropped"
             event, result = redact_completion_event(event), redact_child_result(result)
             conn.execute("""UPDATE async_delegations SET state='unknown', completed_at=?,
                    updated_at=?, event_json=?, result_json=?, delivery_state=?
                    WHERE delegation_id=?""", (now, now, json.dumps(event), json.dumps(result),
-                                              "delivered" if silent else "pending", delegation_id))
+                                              delivery, delegation_id))
             recovered += 1
         # The subagent half lands in this same transaction: each record still held by its dead owner becomes
         # resumable, ``auto_promised`` stamped on the ids the scheduler will report on.
@@ -164,17 +208,19 @@ def recover_abandoned_delegations() -> int:
     return recovered
 
 
-def _continuable(conn, unit_id: str, recovered: dict[str, Any]) -> list[str]:
+def _continuable(conn, unit_id: str, recovered: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Every child of the async unit *unit_id* its parent can continue once this recovery lands: the ones it
     finishes (*recovered*), and the ones that recorded their own resumable stop before the owner exited; oldest
     first, a record whose TTL already passed left out (the recovery's limits pass retires it)."""
     import time  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
+    import json
     now, rows = time.time(), {}
-    for sid, created, expires in conn.execute(
-            "SELECT subagent_id, created_at, expires_at FROM resumable_subagents WHERE state='resumable' AND COALESCE("
-            "json_extract(record_json, '$.unit_id'), json_extract(record_json, '$.delegation_id'))=?", (unit_id,)):
+    for sid, created, expires, raw in conn.execute(
+            "SELECT subagent_id, created_at, expires_at, record_json FROM resumable_subagents "
+            "WHERE state='resumable' AND COALESCE(json_extract(record_json, '$.unit_id'), "
+            "json_extract(record_json, '$.delegation_id'))=?", (unit_id,)):
         if sid not in recovered:
-            rows[sid] = (created, expires)
+            rows[sid] = (created, expires, json.loads(raw or "{}"))
     for sid, (record, (document, columns)) in recovered.items():
         unit = document.get("unit_id") if document.get("unit_id") is not None else document.get("delegation_id")
         if columns["state"] == "resumable" and unit == unit_id:
@@ -183,9 +229,9 @@ def _continuable(conn, unit_id: str, recovered: dict[str, Any]) -> list[str]:
                                "AND state IN ('running','claimed') AND owner_pid IS ? AND owner_started_at IS ?",
                                (sid, record.get("owner_pid"), record.get("owner_started_at"))).fetchone()
             if got is not None:
-                rows[sid] = (got[0], columns["expires_at"])
-    live = [(created, sid) for sid, (created, expires) in rows.items() if expires is None or expires > now]
-    return [sid for _created, sid in sorted(live)]
+                rows[sid] = (got[0], columns["expires_at"], record)
+    live = [(created, sid) for sid, (created, expires, _) in rows.items() if expires is None or expires > now]
+    return {sid: rows[sid][2] for _created, sid in sorted(live)}
 
 
 def restore_undelivered_completions(target_queue) -> int:

@@ -86,7 +86,6 @@ def persist_turn_cwd(runner, session_key: str | None, token: object | None) -> N
             lambda e: (
                 e.created_at == token and not e.metadata.update({_METADATA_KEY: cwd})
             ),
-            metadata_only=True,
         )
     except Exception as exc:  # health: allow BLE001 -- runs in the turn's finally: a failed save must not fail the finished turn
         logger.warning("Could not save the terminal cwd of %s: %s", session_key, exc)

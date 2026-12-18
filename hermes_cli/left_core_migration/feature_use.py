@@ -1,6 +1,5 @@
 """Predicates for features that left core other than platforms and providers: bundled plugins
-(Spotify, Langfuse, Google Meet, the Teams pipeline), the Singularity terminal backend, agent imports and
-Camofox.
+(Spotify, Langfuse, Google Meet, the Teams pipeline), the Singularity terminal backend and agent imports.
 """
 
 from __future__ import annotations
@@ -11,10 +10,18 @@ from pathlib import Path
 from typing import Optional
 
 from hermes_cli.left_core_migration.homes import (
-    _auth_store, _bundled_plugin_selected, _home_env, _plugin_lists, _plugins_listed, _read_config, _toolset_listed,
+    _auth_store, _bundled_plugin_selected, _plugin_lists, _plugins_listed, _read_config, _toolset_listed,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def advanced_delegation_in_use(home: Path, *, process_env: bool = False) -> bool:
+    """The migrated backend, or fork routes an update has not converted yet."""
+    delegation = _read_config(home).get("delegation")
+    return isinstance(delegation, dict) and (
+        delegation.get("backend") in {"model_map", "profile_routes"}
+        or any(key in delegation for key in ("model_preset", "by_parent", "subagents")))
 
 
 def spotify_in_use(home: Path, *, process_env: bool = False) -> bool:
@@ -94,25 +101,3 @@ def agent_imports_in_use(home: Path, *, process_env: bool = False) -> bool:
     which scheduled syncs read). A one-shot import leaves no other trace, and installing the plugin
     for every home would add a command nobody asked for; the old spelling names the install."""
     return (home / "import-sync.json").is_file()
-
-
-def camofox_in_use(home: Path, *, process_env: bool = False) -> bool:
-    """What made core run its Camofox backend for *home*, read the way core selected it
-    (``tools/browser_camofox.is_camofox_mode``): a CDP endpoint (``browser.cdp_url`` or
-    ``BROWSER_CDP_URL``) won over Camofox; a stored selection (``browser.cloud_provider``, or
-    ``use_gateway`` = the managed row) decided alone, Camofox only when it names ``camofox``; with
-    none stored, ``CAMOFOX_URL`` in its dotenv layers (the process env too for the launch home with
-    *process_env*). ``browser.camofox`` settings never selected it: a leftover block without an
-    address ran browser_exec. Config is the raw config.yaml, as core read it; read-only."""
-    from utils import is_truthy_value
-    browser = _read_config(home).get("browser")
-    browser = browser if isinstance(browser, dict) else {}
-    if str(browser.get("cdp_url") or "").strip() or _home_env(home, "BROWSER_CDP_URL", process_env=process_env):
-        return False
-    if is_truthy_value(browser.get("use_gateway")):
-        return False
-    provider = browser.get("cloud_provider")
-    selected = str(provider).strip().lower() if provider is not None else ""
-    if selected:
-        return selected == "camofox"
-    return bool(_home_env(home, "CAMOFOX_URL", process_env=process_env))

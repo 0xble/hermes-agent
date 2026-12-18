@@ -61,11 +61,15 @@ def test_cmd_shim_routes_eval_and_multiline_text_losslessly(monkeypatch):
 def test_bundled_js_eval_payload_constants_are_single_line():
     """Every ``*_JS`` string constant in ``tools/browser_*`` is one line — the fixed
     ``_GET_IMAGES_JS`` and any future payload handed to the CLI ``eval`` as one argv element."""
+    from hermes_agent.compat.finder import current_name
+    from hermes_agent.compat.moves import MOVES
+
     seen = []
     for mod_info in pkgutil.iter_modules(tools.__path__):
         if not mod_info.name.startswith("browser_"):
             continue
-        module = importlib.import_module(f"tools.{mod_info.name}")
+        name = f"tools.{mod_info.name}"
+        module = importlib.import_module(current_name(name, MOVES) or name)
         for name, value in vars(module).items():
             if name.endswith("_JS") and isinstance(value, str):
                 seen.append((mod_info.name, name))

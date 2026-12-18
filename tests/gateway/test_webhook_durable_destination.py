@@ -62,6 +62,7 @@ async def test_profile_bound_dynamic_webhook_admits_from_listener_store(tmp_path
     from gateway.config import GatewayConfig, Platform
     from gateway.run import GatewayRunner
     from gateway.run_runtime import _build_profile_authority
+    from gateway.runtime_ownership import process_ownership
     from gateway.session_authorities import SessionAuthorities
     from persistence_assembly import close_stores_under
 
@@ -83,6 +84,7 @@ async def test_profile_bound_dynamic_webhook_admits_from_listener_store(tmp_path
     runner.session_authorities = SessionAuthorities(owner, multiplexed=True)
     runner.session_runtime_descriptor = {"instance_id": "webhook-route-test", "parked_profiles": {}}
     adapter = None
+    process_ownership.reserve([owner, worker])
     try:
         primary = await _build_profile_authority(runner, "default", owner, register=True)
         routed = await _build_profile_authority(runner, "worker", worker, register=False)
@@ -107,14 +109,18 @@ async def test_profile_bound_dynamic_webhook_admits_from_listener_store(tmp_path
         assert [row["request_id"] for row in rows] == ["profile-bound-dynamic"]
         assert not raw_holder(primary.persistence)._read_all("SELECT request_id FROM session_admissions")
     finally:
-        if adapter is not None:
-            for task in list(adapter._background_tasks):
-                task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
-        for authority in runner.session_authorities:
-            authority.persistence.close()
-        close_stores_under(owner)
+        try:
+            if adapter is not None:
+                for task in list(adapter._background_tasks):
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+            for authority in runner.session_authorities:
+                authority.persistence.close()
+            close_stores_under(owner)
+        finally:
+            process_ownership.release(worker)
+            process_ownership.release(owner)
 
 
 def test_dynamic_webhook_routes_follow_pinned_launch_home_under_mirrored_env_and_scope(tmp_path, monkeypatch):

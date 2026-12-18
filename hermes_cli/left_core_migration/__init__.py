@@ -34,7 +34,7 @@ Modules:
 
 * ``homes``: read-only reads of one home (config, platform blocks, ``.env``, plugin lists and trees).
 * ``platform_use``: gateway-platform "this home uses it" predicates and their notices.
-* ``feature_use``: predicates for bundled plugins, the Singularity backend, agent imports and Camofox.
+* ``feature_use``: predicates for bundled plugins, the Singularity backend and agent imports.
 * ``provider_use``: inference-provider and host predicates over every route a home configures.
 * ``rows``: :class:`LeftCoreFeature` and the :data:`LEFT_CORE` table.
 * ``hints``: install hints and reserved names other modules print or check.
@@ -51,7 +51,7 @@ from hermes_cli.left_core_migration.platform_use import (
     qqbot_in_use, wecom_callback_in_use, wecom_in_use, weixin_in_use, yuanbao_in_use,
 )
 from hermes_cli.left_core_migration.feature_use import (
-    agent_imports_in_use, camofox_in_use, google_meet_in_use, langfuse_in_use, singularity_in_use, spotify_in_use,
+    advanced_delegation_in_use, agent_imports_in_use, google_meet_in_use, langfuse_in_use, singularity_in_use, spotify_in_use,
     teams_pipeline_in_use, teams_pipeline_selected,
 )
 from hermes_cli.left_core_migration.provider_use import (
@@ -78,8 +78,8 @@ __all__ = [
     "LEFT_CORE_TERMINAL_KEYS",
     "CredField",
     "LeftCoreFeature",
+    "advanced_delegation_in_use",
     "agent_imports_in_use",
-    "camofox_in_use",
     "claim_kept_notices",
     "copilot_in_use",
     "copilot_relogin_notice",

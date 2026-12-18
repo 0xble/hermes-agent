@@ -480,7 +480,7 @@ async def test_cancelled_finalize_preserves_held_process_completion_batch(bare_r
 
     started = asyncio.Event()
 
-    async def slow_finalize(_active, *, stop_event=None, deadline=None):
+    async def slow_finalize(_active, *, interrupted=False, stop_event=None, deadline=None):
         del stop_event, deadline
         started.set()
         await asyncio.Event().wait()

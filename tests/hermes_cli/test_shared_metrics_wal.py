@@ -8,7 +8,7 @@ import warnings
 
 import pytest
 
-from hermes_cli.observability import shared_metrics as shared_metrics_module
+from hermes_cli.observability.shared_metrics import store as shared_metrics_module
 from hermes_cli.observability.shared_metrics import SharedMetricsStore
 
 

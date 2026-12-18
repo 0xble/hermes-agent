@@ -174,6 +174,11 @@ def test_patch_keys_allows_package_manager_install_and_preserves_lkg_and_0600(is
     import os
     import stat
 
+    # Container mounts intentionally retain their host's modes. Exercise
+    # owner-only permissions on an ordinary unmanaged home, even in Docker CI.
+    for key in ("HERMES_CONTAINER", "HERMES_SKIP_CHMOD", "HERMES_HOME_MODE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("hermes_constants._detect_container", lambda: False)
     config_path = isolated_home / "config.yaml"
     store = ConfigStore.active()
     store.set_key("display.skin", "noir")

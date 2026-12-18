@@ -13,7 +13,7 @@ from unittest.mock import patch, MagicMock, AsyncMock
 import pytest
 
 from gateway.config import Platform
-from tests.gateway.update_fixtures import _make_event, _make_runner
+from tests.gateway.update_fixtures import _make_event, _make_runner, finalize_update
 
 
 # ---------------------------------------------------------------------------
@@ -772,7 +772,8 @@ async def test_a_routed_chat_gets_the_prompt_and_result_from_the_receiving_bot(t
         assert target is not None and target.adapter is receiving
         await target.send("Continue? [Y/n]")
         (hermes_home / ".update_output.txt").write_text("✓ Update complete!")
-        (hermes_home / ".update_exit_code").write_text("0")
+        finalize_update(hermes_home)
         assert await runner._send_update_notification() is True
-    sent = [call.args[1] for call in receiving.send.call_args_list]
-    assert sent[0] == "Continue? [Y/n]" and len(sent) == 2
+    prompt, phase, output, result = [call.args[1] for call in receiving.send.call_args_list]
+    assert prompt == "Continue? [Y/n]" and "Updating" in phase
+    assert "✓ Update complete!" in output and "Update Complete" in result

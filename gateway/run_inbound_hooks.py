@@ -127,7 +127,9 @@ class GatewayInboundHooksMixin:
             consumed, reply = await self._hm_post_admission_consume(event, source, session_key)
             if consumed:
                 return True, reply
-        if not await hold_for_inflight_compression(self, session_key, run_generation):
+        # Retry-capable owners already checked the lock before claiming the slot.
+        if (not self._can_defer_compression(source)
+                and not await hold_for_inflight_compression(self, session_key, run_generation)):
             return True, None
         return False, None
 

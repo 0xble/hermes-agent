@@ -827,4 +827,4 @@ def test_recovery_does_not_advertise_deleted_or_reassigned_children():
         plan = {sid: ({"owner_pid": 1, "owner_started_at": 10},
                       ({"unit_id": "job"}, {"state": "resumable", "expires_at": None}))
                 for sid in ("still-ours", "reassigned", "gone")}
-        assert _continuable(conn, "job", plan) == ["still-ours"]
+        assert _continuable(conn, "job", plan) == {"still-ours": plan["still-ours"][0]}

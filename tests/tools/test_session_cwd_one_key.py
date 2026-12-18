@@ -66,11 +66,13 @@ def test_a_gateway_chats_cd_moves_its_scripts_and_relative_file_paths(tmp_path):
     written = chat.call("write_file", {"path": "notes.txt", "content": "x"})
     assert (tmp_path / "project" / "notes.txt").read_text() == "x", written
     assert not (tmp_path / "notes.txt").exists()
+    (tmp_path / "outside.txt").write_text("outside the chat directory")
     for expire in (False, True):  # also after the idle cleanup dropped the terminal environment
         if expire:
             cleanup_vm(_resolve_container_task_id(chat.session_id))
-        found = json.dumps(chat.call("search_files", {"pattern": "*.txt", "target": "files"}))
-        assert "notes.txt" in found and "project/notes.txt" not in found, (expire, found)  # from where the chat is
+        found = chat.call("search_files", {"pattern": "*.txt", "target": "files"})
+        assert found.get("total_count") == 1 and len(found.get("files", [])) == 1, (expire, found)
+        assert os.path.samefile(found["files"][0], tmp_path / "project" / "notes.txt"), (expire, found)
     assert os.path.samefile(chat.bound(_ssh_remote_anchor, chat.session_id), tmp_path / "project")
     # Compression gives the chat a new session id: the directory is the chat's, not that id's.
     assert os.path.samefile(_GatewayChat("101", "20261205_111111_bbbbbb").script_directory(), tmp_path / "project")

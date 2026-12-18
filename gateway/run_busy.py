@@ -614,6 +614,15 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
         except Exception:  # health: allow BLE001 -- fail-safe boundary: any read error means assume compression active; episodes.failed logs the traceback
             return episodes.failed(session_key, "lock holder for session", session_id)
 
+    def _can_defer_compression(self, source: Any) -> bool:
+        """Only a durable admission or a drainable adapter queue can safely retain an input."""
+        from gateway.session_ingress import executing_admission
+        if executing_admission.get():
+            return True
+        adapter = self._delivery_adapter_for(source)
+        return (isinstance(getattr(adapter, "_pending_messages", None), dict)
+                and callable(getattr(adapter, "_start_session_processing", None)))
+
     async def _defer_compression_locked_event(
         self, session_key: str, event: MessageEvent, *, prepend: bool = False,
     ) -> bool:
@@ -624,6 +633,8 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
         Keep distinct events intact: their control fences and provenance must not
         be combined with another wake or a human message.
         """
+        if not self._can_defer_compression(event.source):
+            return False
         if not await self._session_has_compression_in_flight(session_key):
             return False
         from gateway.session_results import record_compression_deferral

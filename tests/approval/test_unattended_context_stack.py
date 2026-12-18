@@ -130,6 +130,29 @@ def test_write_refusal_in_a_kanban_wake_turn_names_what_started_it(monkeypatch):
     assert "approvals.unattended_mode" in write and "Do NOT retry" in write
 
 
+def test_nested_turn_restores_background_producer_denial(monkeypatch):
+    from gateway.config import Platform
+    from gateway.platforms.event import MessageEvent
+    from gateway.session import SessionSource
+    from gateway.session_context import preserved_session_context
+
+    _prepare(monkeypatch, unattended="deny")
+    event = MessageEvent(text="result", source=SessionSource(platform=Platform.TELEGRAM, chat_id="1"), internal=True)
+    event.set_turn_origin("delegation_result")
+    outer = set_session_vars(platform="telegram", turn_origin="process", turn_event=event)
+    try:
+        with preserved_session_context():
+            inner = set_session_vars(platform="telegram", turn_origin="user")
+            try:
+                assert approval_context._unattended_turn_starter() is None
+            finally:
+                clear_session_vars(inner)
+        result = approval.check_execute_code_guard("import os", "local")
+        assert result["approved"] is False and "unattended_mode" in result["message"]
+    finally:
+        clear_session_vars(outer)
+
+
 def test_first_deny_supplies_the_block_message(monkeypatch):
     """When several contexts deny, the earliest one is the one named."""
     _prepare(monkeypatch, single_query="deny", cron="deny")

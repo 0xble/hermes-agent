@@ -99,7 +99,7 @@ def test_ordinary_daemon_slash_skill_uses_durable_fifo(tmp_path):
             assert 'Busy slash title' in busy_title['result']['output'], busy_title
             listing = await rpc(ws, 'session.list')
             assert next(r for r in listing['result']['sessions'] if r['id'] == sid)['title'] == 'Busy slash title'
-            refused = await command(command='codex-runtime')
+            refused = await command(command='model --runtime')
             from agent.i18n import t
             assert refused['result']['output'] == t('gateway.busy.reject_codex_runtime'), refused
             for params, reason in [({'command': 'help', 'profile': 'foreign'}, 'profile_mismatch'),

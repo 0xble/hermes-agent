@@ -17,7 +17,8 @@ def _authority():
     stream = SessionEvents()
     stream.observers.add(lambda frame: published.append((frame['params']['type'], frame['params']['payload'])))
     live = SimpleNamespace(event_stream=stream)
-    authority = SimpleNamespace(epoch=1, executing={}, sessions={'s': live}, _publish_pending=lambda ref: None)
+    authority = SimpleNamespace(epoch=1, executing={}, sessions={'s': live}, queued_preemptions={},
+                                _publish_pending=lambda ref: None)
     return authority, live, published
 
 

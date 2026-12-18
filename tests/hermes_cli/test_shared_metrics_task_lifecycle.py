@@ -29,6 +29,7 @@ def _home_fixture(tmp_path, monkeypatch, loader=None):
     relay_runtime._reset_for_tests()
     manager = PluginManager()
     manager._discovered = True  # a runtime with zero plugins loaded (#64178)
+    manager._discovery_complete = True  # this fixture models a finished, empty discovery sweep
     monkeypatch.setattr(plugins, "_plugin_manager", manager)
 
 

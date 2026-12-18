@@ -16,6 +16,15 @@ from browser import launcher
 
 
 @pytest.fixture(autouse=True)
+def _no_chromium_download(monkeypatch):
+    """Exercise the real launcher. Only test-local PM requests and the sealed local mirror are allowed."""
+    import pm.client
+
+    monkeypatch.setattr(pm.client, "_request", lambda *a, **kw: pytest.fail("unexpected PM acquisition"))
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _isolated_pm_checkout(tmp_path, monkeypatch):
     # Package resolution may inspect manifest/install metadata beside its source
     # checkout; never let a checkout under the real Hermes home select host state.

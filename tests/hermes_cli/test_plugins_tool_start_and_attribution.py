@@ -73,6 +73,7 @@ def test_pre_tool_call_timeout_and_suppressed_name_real_plugin_for_partial(monke
             res1 = mgr.invoke_hook("pre_tool_call", tool_name="terminal", args={"command": "ls"}, tool_call_id="c1")
             assert started.wait(timeout=2.0)
             res2 = mgr.invoke_hook("pre_tool_call", tool_name="terminal", args={"command": "ls"}, tool_call_id="c2")
+            res3 = mgr.invoke_hook("pre_tool_call", tool_name="terminal", args={"command": "ls"}, tool_call_id="c3")
 
         assert len(res1) == 1 and res1[0]["action"] == "block"
         assert "slow-guard" in res1[0]["message"]
@@ -81,10 +82,12 @@ def test_pre_tool_call_timeout_and_suppressed_name_real_plugin_for_partial(monke
         assert len(res2) == 1 and res2[0]["action"] == "block"
         assert "slow-guard" in res2[0]["message"]
 
+        assert len(res3) == 1 and res3[0]["action"] == "block"
+        assert "slow-guard" in res3[0]["message"] and "callback_hung" in res3[0]["message"]
         timeout_logs = [r.getMessage() for r in caplog.records if "timed out" in r.getMessage()]
-        skipped_logs = [r.getMessage() for r in caplog.records if "skipped after previous" in r.getMessage()]
-        assert timeout_logs and all("slow-guard" in m and "functools" not in m for m in timeout_logs)
-        assert skipped_logs and all("slow-guard" in m and "functools" not in m for m in skipped_logs)
+        skipped_logs = [r.getMessage() for r in caplog.records if "callback_hung" in r.getMessage()]
+        assert len(timeout_logs) == 2 and len(skipped_logs) == 1
+        assert all("slow-guard" in m and "functools" not in m for m in timeout_logs + skipped_logs)
     finally:
         release.set()
 
@@ -95,19 +98,18 @@ def test_pre_tool_call_abandoned_cap_and_worker_start_failure_name_real_plugin(m
     started = threading.Event()
     release = threading.Event()
     mgr = PluginManager()
-    mgr._hook_timeout_suppression_seconds = 0.0
     ctx = PluginContext(PluginManifest(name="hung-policy"), mgr)
     cb = functools.partial(_wait_on_event, "abandoned", started, release)
     ctx.register_hook("pre_tool_call", cb)
 
     try:
         with caplog.at_level(logging.WARNING, logger="hermes_cli.plugins"):
-            for i in range(dispatch._HOOK_MAX_ABANDONED_WORKERS + 1):
+            for i in range(dispatch._HOOK_ABANDONED_LIMIT + 1):
                 res = mgr.invoke_hook("pre_tool_call", tool_name="read_file", args={}, tool_call_id=f"ab-{i}")
                 assert len(res) == 1 and res[0]["action"] == "block"
                 assert "hung-policy" in res[0]["message"]
 
-        abandoned_logs = [r.getMessage() for r in caplog.records if "abandoned worker(s) still running" in r.getMessage()]
+        abandoned_logs = [r.getMessage() for r in caplog.records if "callback_hung" in r.getMessage()]
         assert abandoned_logs and all("hung-policy" in m and "functools" not in m for m in abandoned_logs)
     finally:
         release.set()

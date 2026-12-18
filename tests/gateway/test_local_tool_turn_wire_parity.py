@@ -87,6 +87,7 @@ def _run_local_tool_turn(
     authority.profile_id = "p"
     authority.sessions = {"sid": live}
     authority.executing = {}
+    authority.queued_preemptions = {}
     authority.adopt_agent = lambda *a, **k: None
     authority._publish_pending = lambda ref: None
     authority._api_observers = {}

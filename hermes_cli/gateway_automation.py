@@ -103,6 +103,7 @@ class GatewayGoalManager(_Remote):
     render_subgoals = _Local.render_subgoals
     render_gates = _Local.render_gates
     render_contract = _Local.render_contract
+    _current_continuation_prompt = staticmethod(_Local._current_continuation_prompt)
     next_continuation_prompt = _Local.next_continuation_prompt
     is_parked = _Local.is_parked
     render_removable_items = _Local.render_removable_items

@@ -61,13 +61,20 @@ async def test_store_lookup_preserves_hermes_home_contextvar(tmp_path):
 async def _assert_async_entry_yields(task_factory, lock, entered, release):
     lock.acquire()
     task = asyncio.create_task(task_factory())
-    assert await asyncio.to_thread(entered.wait)
-    tick = asyncio.Event()
-    asyncio.get_running_loop().call_soon(tick.set)
-    await tick.wait()
-    assert not task.done()
-    release.set()
-    lock.release()
+    try:
+        # A failure before lock acquisition must surface as that failure, not strand a worker.
+        while not entered.is_set():
+            if task.done():
+                await task
+                pytest.fail("operation returned without entering the store")
+            await asyncio.sleep(0.001)
+        tick = asyncio.Event()
+        asyncio.get_running_loop().call_soon(tick.set)
+        await tick.wait()
+        assert not task.done()
+    finally:
+        release.set()
+        lock.release()
     return await task
 
 
@@ -94,12 +101,13 @@ async def test_check_native_route_yields_while_store_lock_is_held(monkeypatch):
     runner = SimpleNamespace(
         session_store=Store(),
         _adapter_for_source=lambda _source: adapter,
+        _authorization_home_for_source=lambda _source: None,
     )
     payload = {"native_text_v1": {"source": {}, "route": "route"}}
     monkeypatch.setattr("gateway.session_envelope.restore_native", lambda *_args: event)
     monkeypatch.setattr(envelope, "_validate_native", lambda *args: None)
     async def reauthorize_roles(*_args):
-        return False
+        return False, False
 
     monkeypatch.setattr("gateway.session_ingress_context.reauthorize_roles", reauthorize_roles)
     result = await _assert_async_entry_yields(

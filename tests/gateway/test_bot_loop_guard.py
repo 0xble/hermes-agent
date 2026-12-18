@@ -103,7 +103,7 @@ async def test_ingress_gate_counts_an_authorized_bot_once_and_drops_it_when_refu
     runner._hm_pre_gateway_dispatch_hook = _passthrough_hook
     runner._is_user_authorized_for_source = lambda source, **kw: True
     admitted = []
-    runner._admit_bot_message = lambda source: admitted.append(source.user_id) or source.user_id != BOT_B
+    runner._admit_bot_message = lambda source, *, charge=None: admitted.append(source.user_id) or source.user_id != BOT_B
 
     event = MessageEvent(text="hi", message_id="m1", source=_bot(BOT_A))
     assert (await runner._hm_admit_event(event))[0] is event
@@ -146,7 +146,7 @@ async def test_busy_path_counts_a_bot_message_once_before_steering(monkeypatch, 
         return event
     runner._hm_pre_gateway_dispatch_hook = _passthrough_hook
     runner._is_user_authorized_for_source = lambda source, **kw: True
-    runner._admit_bot_message = lambda source: pytest.fail("the busy path already charged this event")
+    runner._admit_bot_message = lambda source, *, charge=None: pytest.fail("the busy path already charged this event")
     assert (await runner._hm_admit_event(events[0]))[0] is events[0]
 
 

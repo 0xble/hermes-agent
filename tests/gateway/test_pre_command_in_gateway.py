@@ -403,7 +403,7 @@ def test_a_command_ink_answers_itself_fires_once_in_the_gateway_when_observed(tm
 @pytest.mark.platforms("linux")
 def test_commands_refused_during_a_turn_fire_nothing(tmp_path):
     """Safe settings dispatch while busy and fire once per command. A rejecting registry command
-    (``/codex-runtime``) and a new loop fire nothing, while ``/goal status`` fires."""
+    (``/model --runtime``) and a new loop fire nothing, while ``/goal status`` fires."""
     from agent.i18n import t
     with _gateway(tmp_path) as (_proc, desc, home, work, _env, log, peer):
         wire = _Wire(home, desc)
@@ -413,8 +413,8 @@ def test_commands_refused_during_a_turn_fire_nothing(tmp_path):
             assert peer.blocked.wait(30)
             replies = [wire.call('slash.exec', session_id=sid, command='/reasoning high'),
                        wire.call('command.dispatch', session_id=sid, name='reasoning', arg='high')]
-            refused = [wire.call('slash.exec', session_id=sid, command='/codex-runtime'),
-                       wire.call('command.dispatch', session_id=sid, name='codex-runtime', arg='')]
+            refused = [wire.call('slash.exec', session_id=sid, command='/model --runtime'),
+                       wire.call('command.dispatch', session_id=sid, name='model', arg='--runtime')]
             variants = [wire.call('command.dispatch', session_id=sid, name='loop', arg='every 5m check ci')]
             wire.call('slash.exec', session_id=sid, command='/goal status')
             wire.call('command.dispatch', session_id=sid, name='loop', arg='status')
@@ -482,7 +482,7 @@ class _HeldJudge(Model):
 
 @pytest.mark.platforms("linux")
 def test_goal_replaced_while_its_judge_runs_keeps_the_replacement(tmp_path):
-    """#165903 review: a local ``/goal <text>`` accepted while the old goal's judge is still out is
+    """#165903 review: a local ``/goal replace <text>`` accepted while the old goal's judge is still out is
     not overwritten by that judge's stale verdict, and no continuation is queued for the old goal."""
     import sqlite3
     with _gateway(tmp_path, model=_HeldJudge) as (_proc, desc, home, work, _env, _log, peer):
@@ -493,7 +493,7 @@ def test_goal_replaced_while_its_judge_runs_keeps_the_replacement(tmp_path):
             kickoff = wire.call('slash.exec', session_id=sid, command='/goal old objective')
             wire.call('prompt.submit', session_id=sid, input_id='old-kickoff', text=kickoff['message'])
             assert peer.judging.wait(60)
-            reply = wire.call('slash.exec', session_id=sid, command='/goal new objective')
+            reply = wire.call('slash.exec', session_id=sid, command='/goal replace new objective')
             peer.verdict.set()
 
             def settled():

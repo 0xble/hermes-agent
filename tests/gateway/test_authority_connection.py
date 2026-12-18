@@ -209,7 +209,7 @@ async def test_a_full_disk_is_named_beside_the_retryable_wire_error(tmp_path):
     retry on it); ``cause`` tells them what to say."""
     db = storage_handle(tmp_path)
     try:
-        epoch = db.runtime.begin_epoch(instance_id='test')
+        epoch = begin_runtime_epoch(db, instance_id='test')
         authority = SessionAuthority(SimpleNamespace(), profile_id='test', instance_id='test',
                                      persistence=db, epoch=epoch)
 

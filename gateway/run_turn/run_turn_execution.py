@@ -777,13 +777,10 @@ class GatewayTurnExecutionMixin:
             if pending_event is not None:
                 pending_event._gateway_accepted = True
         elif adapter and hasattr(adapter, "queue_message"):
-            try:
-                adapter.queue_message(
-                    session_key, pending, reply_expected=turn_ctx.reply_expected,
-                    internal=turn_ctx.internal, metadata=dict(turn_ctx.event_metadata or {}),
-                )
-            except TypeError:
-                adapter.queue_message(session_key, pending)
+            adapter.queue_message(
+                session_key, pending, reply_expected=turn_ctx.reply_expected,
+                internal=turn_ctx.internal, metadata=dict(turn_ctx.event_metadata or {}),
+            )
         return turn_ctx.result_holder[0] or {"final_response": response, "messages": history}
 
     async def _deliver_queued_followup_response(

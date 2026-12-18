@@ -625,6 +625,8 @@ def _manual_run_completion(
     delivery_note = _manual_run_delivery_note(deliver, refreshed) if not execution_id else (
         " (output saved locally only)" if not deliver or deliver == "local" else
         " (delivery FAILED for this execution)" if delivery_status == "failed" else
+        " (output queued for delivery, completion unverified, do not resend)"
+        if delivery_status in {"queued", "pending"} else
         f" (delivery status: {delivery_status})")
     label = "ok" if state == "completed" else "unknown" if state == "unknown" else "FAILED"
     lines = [

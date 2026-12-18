@@ -75,10 +75,13 @@ def _build_rig(monkeypatch, tmp_path, request, surface_a, mode):
 
 
 def _transfer_to_parent(rig, leg):
-    assert rig.registry.transfer_ownership(
-        leg.proc.id, from_owner="sa-child", to_owner="parent-owner", to_task_id="parent-owner",
-        to_session_key=leg.entry.session_key, note="finish build",
-    ) is leg.proc
+    from gateway.run import _profile_runtime_scope
+
+    with _profile_runtime_scope(rig.homes[leg.name]):
+        assert rig.registry.transfer_ownership(
+            leg.proc.id, from_owner="sa-child", to_owner="parent-owner", to_task_id="parent-owner",
+            to_session_key=leg.entry.session_key, note="finish build",
+        ) is leg.proc
 
 
 async def _for_each_leg(rig, owner, surface_a, path, consume):
@@ -101,12 +104,12 @@ async def _for_each_leg(rig, owner, surface_a, path, consume):
             child = f"worker-{name}-{leg_index}"
             seed_session(db, child, "subagent", model_config={"_delegate_from": entry.session_id})
             before = {sid: session_row(db, sid) for sid in (entry.session_id, child)}
-        proc = ProcessSession(
-            id=f"proc_{name}{leg_index}abcd", command="build",
-            owner_task_id="parent-owner" if owner == "foreground" else "sa-child",
-            task_id="container-parent", session_key=entry.session_key,
-            parent_session_id=child, notify_on_complete=True, output_buffer="READY\n", started_at=1.0,
-        )
+            proc = ProcessSession(
+                id=f"proc_{name}{leg_index}abcd", command="build",
+                owner_task_id="parent-owner" if owner == "foreground" else "sa-child",
+                task_id="container-parent", session_key=entry.session_key,
+                parent_session_id=child, notify_on_complete=True, output_buffer="READY\n", started_at=1.0,
+            )
         registry._running[proc.id] = proc
         watcher = {
             "session_id": proc.id, "check_interval": 0, "platform": "telegram", "chat_id": "123",

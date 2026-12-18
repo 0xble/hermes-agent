@@ -17,14 +17,13 @@ from agent.subagents import spawn
 from persistence.core.errors import DiskFull
 
 
-def _route() -> SimpleNamespace:
-    """The shape ``_route_overrides`` reads from a resolved task route."""
-    return SimpleNamespace(
-        error=None,
+def _route():
+    from agent.subagents.routes import TaskRoute
+
+    return TaskRoute(
         creds={"provider": "p", "base_url": "b", "api_key": "k", "api_mode": "m",
                "request_overrides": None, "command": None, "args": None, "model": "model"},
         routing_cfg={}, reasoning_effort=None, profile_home=None,
-        report=lambda: None,
     )
 
 

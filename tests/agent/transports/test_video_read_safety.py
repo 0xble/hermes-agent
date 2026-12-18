@@ -71,12 +71,17 @@ def test_a_tool_free_summary_request_carries_frames_not_a_video_reference(tmp_pa
     messages = [{"role": "user", "content": [{"type": "text", "text": "what happens?"}, _label(clip), _IMG, _IMG]}]
     sent: list[dict] = []
     agent = SimpleNamespace(
+        model="gpt-6.3-astra", provider="openai-api", session_api_calls=0,
         _build_api_kwargs=lambda msgs: ResponsesApiTransport().build_kwargs(
             "gpt-6.3-astra", msgs, tools=None, base_url="https://api.openai.com/v1", provider="openai-api"),
         _interruptible_api_call=lambda kwargs: sent.append(kwargs) or SimpleNamespace(),
-        _get_transport=lambda: SimpleNamespace(normalize_response=lambda r: SimpleNamespace(tool_calls=[], content="ok")),
+        _get_transport=lambda: SimpleNamespace(
+            validate_response=lambda response: response is not None,
+            normalize_response=lambda r: SimpleNamespace(tool_calls=[], content="ok"),
+        ),
     )
     assert _codex_summary_attempt(agent, messages, "req")(0) == "ok"
+    assert agent.session_api_calls == 1
     (kwargs,) = sent
     assert "tools" not in kwargs
     user = next(item for item in kwargs["input"] if item.get("role") == "user")

@@ -373,7 +373,7 @@ def _emit_parent_console(parent_agent, line: str) -> None:
         with _quiet(None):
             printer(line)
             return
-    print(line)
+    logger.info("%s", line)
 
 def _print_completion_line(parent_agent: Any, spinner_ref: Any, line: str, console_line: Optional[str] = None) -> None:
     """Above-spinner line when a spinner exists (console fallback if it raises), else console

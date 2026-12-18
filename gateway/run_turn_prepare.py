@@ -1126,11 +1126,6 @@ class GatewayTurnPrepareMixin:
             self._clear_session_env(_session_env_tokens)
             return None, _session_env_tokens
 
-        # A detached hygiene worker still owns the old transcript until its compression lock clears.
-        if await self._defer_compression_locked_event(session_key, event, prepend=True):
-            self._clear_session_env(_session_env_tokens)
-            return None, _session_env_tokens
-
         await self._hmwa_first_contact_notes(source, history, turn_sidecar_notes, internal=event.internal)
 
         # Voice channel state rides the user message ONLY when changed (in the system prompt it

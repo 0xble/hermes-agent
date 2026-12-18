@@ -17,7 +17,7 @@ from hermes_cli.left_core_migration.platform_use import (
     homeassistant_in_use, qqbot_in_use, wecom_callback_in_use, wecom_in_use, weixin_in_use, yuanbao_in_use,
 )
 from hermes_cli.left_core_migration.feature_use import (
-    agent_imports_in_use, camofox_in_use, google_meet_in_use, langfuse_in_use, singularity_in_use, spotify_in_use,
+    advanced_delegation_in_use, agent_imports_in_use, google_meet_in_use, langfuse_in_use, singularity_in_use, spotify_in_use,
     teams_pipeline_in_use,
 )
 from hermes_cli.left_core_migration.provider_use import (
@@ -60,8 +60,7 @@ class LeftCoreFeature:
     # *off_platforms* is derived, every other platform core knows plus every platform a LEFT_CORE row moved
     # out (:func:`_derive_off_platforms`), so the order two platform moves land in cannot leave one stale.
     own_platform_only: bool = False
-    # Core-era toolsets the plugin's toolsets replace while core keeps the name for something else
-    # (core's ``browser`` is browser_exec now; Camofox's tools live in the plugin's ``camofox``). The
+    # Core-era toolsets the plugin's toolsets replace while core keeps the name for something else. The
     # one-time scope conversion treats them as the plugin's toolsets for "did core carry it" and turns
     # them off in the home: a saved platform list naming one names the plugin's toolsets instead, and
     # ``agent.disabled_toolsets`` takes them for platforms on a default composite.
@@ -141,6 +140,11 @@ class LeftCoreFeature:
 
 LEFT_CORE: tuple[LeftCoreFeature, ...] = (
     LeftCoreFeature(
+        plugin="advanced-delegation", label="Advanced Delegation", in_use=advanced_delegation_in_use,
+        unchanged="your migrated model_aliases and model_map routes remain configured; "
+                  "named delegation routes now use the official plugin",
+    ),
+    LeftCoreFeature(
         plugin="homeassistant", label="Home Assistant", in_use=homeassistant_in_use,
         unchanged="HASS_TOKEN/HASS_URL, platforms.homeassistant and the ha_* tool names are unchanged",
         secret_env=("HASS_TOKEN",), private_env=("HASS_URL",),
@@ -185,17 +189,6 @@ LEFT_CORE: tuple[LeftCoreFeature, ...] = (
         plugin="mcp-serve", label="Hermes as an MCP server", in_use=lambda home, **_: False,
         unchanged="the conversation tools keep their names; MCP clients change their args to [\"mcp-serve\"]",
         command="mcp-serve", old_command="hermes mcp serve",
-    ),
-    LeftCoreFeature(
-        # CAMOFOX_URL is an address, not a credential: core kept it out of children only through its
-        # `category: tool` OPTIONAL_ENV_VARS entry (the Tier 2 provider blocklist), as HASS_URL. The
-        # bearer token is a credential.
-        plugin="camofox", label="Camofox browser backend", in_use=camofox_in_use,
-        unchanged="CAMOFOX_URL, the browser.camofox settings and the browser_navigate/browser_click/... tool "
-                  "names are unchanged; they are the `camofox` toolset now, and core's `browser` toolset "
-                  "(browser_exec) is turned off in this profile",
-        secret_env=("CAMOFOX_API_KEY",), private_env=("CAMOFOX_URL",),
-        toolsets=("camofox",), off_platforms=("webhook",), replaces_toolsets=("browser",), left_at=52,
     ),
     LeftCoreFeature(
         plugin="singularity", label="Singularity/Apptainer terminal backend", in_use=singularity_in_use,

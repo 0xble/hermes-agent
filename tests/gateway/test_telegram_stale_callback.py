@@ -129,8 +129,10 @@ class TestExpiredCallbackAnswer:
         adapter._model_picker_state["12345"] = _picker_state()
         query = _RefusingQuery(EDIT_GONE)
 
-        with pytest.raises(Exception, match="message to edit not found"):
+        expected = _error(EDIT_GONE)
+        with pytest.raises(type(expected)) as raised:
             await adapter._handle_model_picker_callback(query, "mc:0", "12345")
+        assert str(raised.value) == str(expected)
 
     @pytest.mark.asyncio
     async def test_answer_callback_reports_whether_the_answer_landed(self):

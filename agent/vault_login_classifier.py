@@ -490,10 +490,10 @@ def build_otp_fills(otp_controls: list[ClassifiedLoginControl], code: str) -> li
 
 # Open shadow roots belong to the same document/origin. Never traverse frames:
 # their origin would need a separate binding check at the mutation boundary.
+# A control may be reachable through several shadow roots. Stamp each control once
+# to preserve its nonce binding. Keep the eval argument on one line for Windows.
 _QUERY_ALL_JS = """const queryAll = (selector) => {
     const roots = new Set([document]), matches = new Set();
-    // Synthetic shadow DOM can expose a root or control through multiple paths.
-    // Stamp each control once: duplicate indices would overwrite its nonce binding.
     for (const root of roots) {
       for (const element of root.querySelectorAll(selector)) matches.add(element);
       for (const element of root.querySelectorAll('*')) {
@@ -501,7 +501,7 @@ _QUERY_ALL_JS = """const queryAll = (selector) => {
       }
     }
     return Array.from(matches);
-  };"""
+  };""".replace("\n", " ")
 
 
 def build_form_probe_js(selector: str) -> str:

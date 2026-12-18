@@ -32,6 +32,7 @@ def _make_runner():
 def test_cached_desktop_agent_adopts_native_settings_without_rebuilding(tmp_path, monkeypatch):
     from agent.native_compaction import native_compaction_context_management
     from gateway.run_turn_runner import TurnRunner
+    from gateway.turn_context import TurnContext
     from gateway.session_policy import build_policy, policy_scope
 
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -41,8 +42,8 @@ def test_cached_desktop_agent_adopts_native_settings_without_rebuilding(tmp_path
     runner = _make_runner()
     runner._refresh_fallback_model = lambda: None
     runner._idle_compact_after_for_source = lambda *_: 0
-    ctx = SimpleNamespace(session_key="desktop", session_id="chat", source=None, _interrupt_depth=0,
-                          user_config=frozen, enabled_toolsets=[])
+    ctx = TurnContext(session_key="desktop", session_id="chat", source=None, _interrupt_depth=0,
+                      user_config=frozen, enabled_toolsets=[])
     turn = TurnRunner(runner, ctx)
     runtime = {"api_mode": "codex_responses", "provider": "openai-codex", "base_url": "https://chatgpt.com/backend-api/codex"}
     route = {"model": "gpt-6.3-astra-900k", "runtime": runtime}
