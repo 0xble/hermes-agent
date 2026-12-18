@@ -407,6 +407,21 @@ def _worker_alive(pid: Optional[int], started_at) -> bool:
     return not _pid_recycled(pid, started_at)
 
 
+def _worker_exit_confirmed(pid: int, started_at) -> bool:
+    """An unsafe signal target is not necessarily gone. Require absence or proven PID reuse."""
+    if not _kb._pid_alive(pid):
+        return True
+    from gateway.status import get_process_start_time, start_time_fingerprints_match
+
+    # Legacy rows contain only the start tick. A missing boot witness or small
+    # clock adjustment must not turn the same live process into an exit.
+    recorded = str(started_at).rpartition("|")[2]
+    if not recorded.isdecimal() or len(recorded) > 20 or int(recorded) <= 0:
+        return False
+    current = get_process_start_time(pid)
+    return current is not None and current > 0 and not start_time_fingerprints_match(recorded, current)
+
+
 def _pid_recycled(pid: Optional[int], started_at) -> bool:
     """True when a live ``pid`` is NOT the process fingerprinted at spawn (or the fingerprint can no
     longer be read). Signalling it would hit a stranger. ``None`` fingerprint = legacy row, never
@@ -556,6 +571,8 @@ def _reap_terminal_worker_row(conn, row, host_prefix: str, signal_fn, reaped: li
             pid, row["claim_lock"], signal_fn=signal_fn, started_at=fingerprint)
         if not termination["terminated"]:
             return  # still alive: try again next tick
+    if not _worker_exit_confirmed(pid, fingerprint):
+        return  # A failed identity read must not erase evidence needed by cancellation.
     with _kb.write_txn(conn):
         conn.execute(
             "UPDATE task_runs SET worker_pid = NULL, worker_started_at = NULL "

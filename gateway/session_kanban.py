@@ -354,16 +354,26 @@ def _watch_submitter(db, run_id):
     Exiting hard leaves no ``worker_result``, so the dead-worker sweep books this run's crash.
     The run row is re-read each tick: the dispatcher records the pid only after its spawn returns."""
     import os
-    from hermes_cli.kanban_db_dispatch import _worker_alive
+    import time
+    from hermes_cli.kanban_db_dispatch import TERMINAL_WORKER_REAP_GRACE_SECONDS, _worker_alive
 
     def watch():
         with closing(sqlite3.connect(db.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
             while not _TURNS_DONE.wait(1.0):
                 try:
-                    row = conn.execute('SELECT worker_pid, worker_started_at FROM task_runs WHERE id=?', (run_id,)).fetchone()
+                    row = conn.execute('SELECT worker_pid, worker_started_at, ended_at FROM task_runs WHERE id=?', (run_id,)).fetchone()
                 except sqlite3.Error:
                     continue
-                if row and row[0] and row[0] != os.getpid() and not _worker_alive(row[0], row[1]):
+                # The reaper can kill and clear the submitter between ticks. A missing
+                # PID on an open run still means registration may be in progress.
+                if not row:
+                    continue
+                pid, started, ended = row
+                if pid is None:
+                    gone = ended is not None and ended + TERMINAL_WORKER_REAP_GRACE_SECONDS <= time.time()
+                else:
+                    gone = pid != os.getpid() and not _worker_alive(pid, started)
+                if gone and not _TURNS_DONE.is_set():
                     with _RESULT_PHASE:
                         if not _TURNS_DONE.is_set():
                             os._exit(1)

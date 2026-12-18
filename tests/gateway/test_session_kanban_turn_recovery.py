@@ -40,7 +40,9 @@ class _Agent:
         self.api_mode = "chat_completions"
         self.provider = "custom:openai-proxy"
         self.base_url = "https://proxy.example.test/v1"
-        self.classes.append(apply_turn_request_class(self, {})["extra_headers"][HEADER])
+        # The shared agent also runs in steer tests without an ambient proxy route.
+        with _proxy_config():
+            self.classes.append(apply_turn_request_class(self, {})["extra_headers"][HEADER])
         return self.results.pop(0)
 
 
