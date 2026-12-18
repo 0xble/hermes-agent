@@ -6,16 +6,24 @@ import logging
 import os
 import time
 import uuid
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone, UTC
 from typing import TYPE_CHECKING, Optional
 
 from hermes_state_ids import new_session_id
+from gateway.run_shutdown_deadlines import ShutdownStoreDeadlineExceeded
 
 if TYPE_CHECKING:
     from gateway.session import SessionEntry, SessionSource
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.session")
+
+# Set only by the tracked shutdown note writer. Check after acquiring the lock:
+# cancelling the async waiter cannot stop a thread already waiting on it.
+shutdown_note_write_fence: ContextVar[Optional[tuple[float, tuple]]] = ContextVar(
+    "shutdown_note_write_fence", default=None,
+)
 
 
 def _now() -> datetime:
@@ -187,6 +195,15 @@ class SessionLifecycleMixin:
         the single-entry upsert after the lock is released."""
         with self._lock:
             entry = self._entry_locked(session_key)
+            fence = shutdown_note_write_fence.get()
+            if fence is not None:
+                deadline, expected = fence
+                if time.monotonic() >= deadline:
+                    raise ShutdownStoreDeadlineExceeded("Restart note write expired before entering the store")
+                if (entry is None or not entry.resume_pending or entry.suspended
+                    or not entry.resume_turn_id or entry.turn_owner_token != entry.resume_turn_id
+                    or expected != (entry.session_id, entry.resume_marker_token, entry.last_resume_marked_at)):
+                    return False
             if entry is None or mutate(entry) is False:
                 return False
             if not metadata_only:
@@ -242,18 +259,22 @@ class SessionLifecycleMixin:
         if touched is not None:
             entry.updated_at = touched
 
-    def mark_turn_active(self, session_key: str, *, human: bool = True) -> Optional[str]:
+    def mark_turn_active(self, session_key: str, *, human: bool = True, token: Optional[str] = None) -> Optional[str]:
         """Persist exact ownership of the running agent turn; returns the opaque token for
         :meth:`clear_turn_active`. Re-marking replaces the previous token so a stale asynchronous
         unwind cannot clear a newer turn."""
-        token = uuid.uuid4().hex
+        token = token or uuid.uuid4().hex
         with self._lock:
             entry = self._entry_locked(session_key)
             if entry is None:
                 return None
             # Aware UTC, unlike the local wall clock elsewhere: the next process compares it with
             # epoch transcript timestamps and may run in another zone (DST, container vs unit TZ).
+            # Admission continues on I/O failure. Retain its identity for a fenced shutdown
+            # retry, without publishing a failed write as a durable active-turn marker.
+            entry._unsaved_turn_token = token if not entry.active_turn_token else None
             self._set_turn_marker_locked(session_key, entry, token, datetime.now(UTC), human=human)
+            entry._unsaved_turn_token = None
         return token
 
     def clear_turn_active(self, session_key: str, token: str) -> bool:
@@ -261,6 +282,9 @@ class SessionLifecycleMixin:
         newer turn owns it."""
         with self._lock:
             entry = self._entry_locked(session_key)
+            if entry is not None and entry._unsaved_turn_token == token:
+                entry._unsaved_turn_token = None
+                return True
             if entry is None or entry.active_turn_token != token:
                 return False
             self._set_turn_marker_locked(session_key, entry, None, None)
@@ -407,6 +431,7 @@ class SessionLifecycleMixin:
 
     def mark_resume_pending_many(
         self, markers: list[tuple[str, Optional[str], bool]], reason: str = "restart_timeout",
+        *, shutdown_deadline: Optional[float] = None, snapshots: Optional[dict] = None,
     ) -> list[str]:
         """Durably mark ``(key, turn_id, human)`` requests with one locked full save.
 
@@ -422,10 +447,14 @@ class SessionLifecycleMixin:
         previous = []
         with self._lock:
             self._ensure_loaded_locked()
+            if shutdown_deadline is not None and time.monotonic() >= shutdown_deadline:
+                raise ShutdownStoreDeadlineExceeded("Resume marker write expired before entering the session store")
             for session_key, turn_id, human in markers:
                 entry = self._entries.get(session_key)
                 if entry is None or entry.suspended:
                     continue  # never override an explicit suspension (hard forced-wipe)
+                if shutdown_deadline is not None and (not turn_id or entry.turn_owner_token != turn_id):
+                    continue  # a queued shutdown write no longer owns this turn
                 marked.append(session_key)
                 human = bool(human)
                 same_turn = bool(turn_id and entry.resume_pending and entry.resume_turn_id == turn_id)
@@ -458,6 +487,11 @@ class SessionLifecycleMixin:
                             entry.resume_predecessor_turn_id, entry.last_resume_marked_at,
                         ) = state
                     raise
+            if snapshots is not None:
+                snapshots.update({
+                    key: (entry.session_id, entry.resume_marker_token, entry.last_resume_marked_at)
+                    for key in marked if (entry := self._entries.get(key)) is not None
+                })
         return marked
 
     def get_resume_pending_marker(self, session_key: str) -> Optional[tuple]:
@@ -683,6 +717,7 @@ class SessionLifecycleMixin:
     def clear_resume_pending(
         self, session_key: str, *, expected_marker: Optional[tuple] = None,
         expected_turn_id: Optional[str] = None,
+        shutdown_deadline: Optional[float] = None,
     ) -> bool:
         """Clear the resume-pending flag after a successful resumed turn; True if cleared.
 
@@ -691,6 +726,14 @@ class SessionLifecycleMixin:
         marker while still refusing a marker belonging to a later turn.
         """
         def _apply(entry: SessionEntry):
+            if shutdown_deadline is not None:
+                if time.monotonic() >= shutdown_deadline:
+                    raise ShutdownStoreDeadlineExceeded("Resume marker clear expired before entering the session store")
+                # A drained turn can keep its own token until delivery is ledgered; any
+                # other token belongs to a successor whose marker this clear must not touch.
+                if (not expected_turn_id or entry.resume_turn_id != expected_turn_id
+                        or entry.turn_owner_token not in (None, expected_turn_id)):
+                    return False
             if not entry.resume_pending:
                 return False
             current = (entry.session_id, entry.resume_marker_token, entry.last_resume_marked_at)

@@ -8,6 +8,7 @@ crash-turn recovery is skipped and orphan turn markers are discarded.
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 
 from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionSource, SessionStore
@@ -33,8 +34,9 @@ def _make_store(tmp_path):
 class TestCleanShutdownMarker:
     """Test that the marker file controls session suspension on startup."""
 
-    def test_marker_written_on_graceful_stop(self, tmp_path, monkeypatch):
-        """stop() should write .clean_shutdown marker."""
+    @pytest.mark.parametrize("store_recovery_owed", [False, True])
+    def test_marker_written_only_after_clean_stop(self, tmp_path, monkeypatch, store_recovery_owed):
+        """An otherwise clean drain must not hide an expired store phase from boot recovery."""
         monkeypatch.setattr("gateway.run._hermes_home", tmp_path)
         marker = tmp_path / ".clean_shutdown"
         assert not marker.exists()
@@ -59,8 +61,11 @@ class TestCleanShutdownMarker:
         runner.adapters = {}
         runner.config = GatewayConfig()
 
+        async def drain(self, timeout, ctx):
+            ctx.store_recovery_owed = store_recovery_owed
+
         # Mock heavy dependencies
-        with patch("gateway.run.GatewayRunner._drain_active_agents", new_callable=AsyncMock, return_value=([], False)), \
+        with patch("gateway.run.GatewayRunner._stop_drain_active_work", drain), \
              patch("gateway.run.GatewayRunner._finalize_shutdown_agents"), \
              patch("gateway.run.GatewayRunner._update_runtime_status"), \
              patch("gateway.status.remove_pid_file"), \
@@ -75,7 +80,7 @@ class TestCleanShutdownMarker:
 
         final_cleanup.assert_awaited_once_with("final-cleanup", timeout=None, restart=False)
 
-        assert marker.exists(), ".clean_shutdown marker should exist after graceful stop"
+        assert marker.exists() is not store_recovery_owed
 
 
 # ---------------------------------------------------------------------------

@@ -51,6 +51,24 @@ housekeeping, while an explicitly configured `TMPDIR` remains caller-owned.
 Verify `tests/gateway/test_process_exit_after_stop.py`, gateway process-exit,
 bounded-adapter and shutdown-kill tests, plus `tests/tools/test_local_temp_dir.py`.
 
+Pre-drain and post-drain resume writes, completed-marker clears, and interruption
+note store access must leave the settlement tail of that same leash intact.
+The existing housekeeping executor tracks a save that was already in flight so
+DB close does not race it. Queued writes recheck the deadline and the captured
+turn or marker under the SessionStore lock. An unfinished cut retains its
+active-turn token for boot recovery, including after a native FIFO turn hands
+its marker to the adapter event that sends the reply; a claim requeued unstarted
+waives that recovery. An expired store phase cannot write a clean-shutdown
+receipt. Shutdown notices read the already-loaded session index in place, so a
+fallback notice never queues on the store lock. A note with a durable `sending`
+claim remains ambiguous and is not retried. Follow [upstream off-loop work](https://github.com/NousResearch/hermes-agent/pull/116711)
+for guidance, but retain this fence until upstream also bounds these waits and
+preserves the same recovery contract. Regression coverage lives in
+`tests/gateway/test_shutdown_resume_marker_batch.py`,
+`tests/gateway/test_shutdown_recovery_marker_handoff.py`,
+`tests/gateway/test_restart_interrupted_note/test_store_cutoff.py` and
+`tests/gateway/test_clean_shutdown_marker.py`.
+
 ## Shutdown Notice Routing
 
 Use upstream's `_delivery_target_key` for active chats, served home channels,

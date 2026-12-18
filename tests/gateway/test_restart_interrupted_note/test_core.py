@@ -589,7 +589,7 @@ async def test_interrupted_notes_render_in_each_owning_profile_scope(tmp_path, m
             current_locale.reset(token)
 
     monkeypatch.setattr("gateway.run._async_profile_runtime_scope", profile_scope)
-    monkeypatch.setattr("gateway.run_shutdown.t", lambda key: f"{current_locale.get()}:{key}")
+    monkeypatch.setattr("gateway.run_interrupted_notes.t", lambda key: f"{current_locale.get()}:{key}")
 
     assert await runner._send_interrupted_turn_notes(
         [entry_en.session_key, entry_fr.session_key],

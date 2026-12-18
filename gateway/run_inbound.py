@@ -20,6 +20,7 @@ import json
 import os
 import re
 import time
+import uuid
 from contextlib import suppress
 from pathlib import Path
 
@@ -2824,21 +2825,22 @@ class GatewayInboundMixin(
         return paths
 
     async def _mark_durable_active_turn(self, event: MessageEvent, session_key: str) -> bool:
-        """Persist the exact resolved routing key for this running turn."""
+        """Keep the event's ownership token even if only the in-memory store accepted it."""
+        attempted = uuid.uuid4().hex
         try:
             token = await self.async_session_store.mark_turn_active(
-                session_key, human=bool(getattr(self, "_is_attended_turn_event", lambda _event: not event.internal)(event))
+                session_key, token=attempted,
+                human=bool(getattr(self, "_is_attended_turn_event", lambda _event: not event.internal)(event)),
             )
         except Exception as exc:
             logger.warning("Could not persist active-turn marker for %s: %s", session_key, exc)
+            token = None
+        entry = getattr(getattr(self, "session_store", None), "_entries", {}).get(session_key) if not token else None
+        if not token and getattr(entry, "turn_owner_token", None) != attempted:
             return False
-        if not token:
-            return False
-        # Private event attributes are process-local ownership state: keep the token out of public
-        # metadata, transcripts, and platform payloads.
         event._gateway_active_turn_session_key = session_key
-        event._gateway_active_turn_token = token
-        return True
+        event._gateway_active_turn_token = token or attempted
+        return bool(token)
 
     async def _clear_durable_active_turn(self, event: MessageEvent) -> bool:
         """Best-effort CAS clear of the marker owned by *event* (3 attempts; never blocks agent/lease
@@ -2847,6 +2849,11 @@ class GatewayInboundMixin(
         token = getattr(event, "_gateway_active_turn_token", None)
         try:
             if not session_key or not token:
+                return False
+            from gateway.session_ingress import shutdown_recovery_owed
+            if shutdown_recovery_owed(event):
+                # The shutdown marker save may not have finished. Leave this exact token for
+                # unclean-start recovery rather than clearing the only durable interruption evidence.
                 return False
             last_error: Optional[Exception] = None
             for attempt in range(1, 4):
