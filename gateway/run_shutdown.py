@@ -2248,6 +2248,15 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                 except Exception as _e:
                     logger.debug("clear_resume_pending after drain failed for %s: %s", _sk, _e)
 
+    def _flag_shutdown_recovery_owed(self: Any) -> None:
+        """A slow write can miss the interrupt entirely. Do not let a cancelled turn erase the only
+        already-durable crash marker in its unwind; the flag follows the marker across handoffs."""
+        for key in list(self._running_agents):
+            state = self._peek_session_state(key)
+            event = getattr(getattr(state, "turn", None), "event", None)
+            if event is not None:
+                event._gateway_shutdown_recovery_owed = True
+
     async def _prepare_interrupted_turn_recovery(self: Any, ctx: GatewayShutdownMixin._StopContext) -> None:
         from gateway.run import GatewayRunner
 
@@ -2256,13 +2265,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         bounded_store = getattr(ctx, "deadline", None) is not None
         note_markers = {}
         if bounded_store and self._running_agents:
-            # A slow write can miss the interrupt entirely. Do not let a cancelled turn
-            # erase the only already-durable crash marker in its unwind.
-            for key in list(self._running_agents):
-                state = self._peek_session_state(key)
-                event = getattr(getattr(state, "turn", None), "event", None)
-                if event is not None:
-                    event._gateway_shutdown_recovery_owed = True
+            GatewayShutdownMixin._flag_shutdown_recovery_owed(self)
 
             async def mark_remaining(deadline):
                 snapshots = {}

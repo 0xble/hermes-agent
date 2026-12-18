@@ -54,11 +54,14 @@ class InterruptionNotesMixin:
         source = None
         try:
             store = getattr(self, "session_store", None)
-            if store is not None:
+            if store is not None and not getattr(store, "_loaded", False):
+                # Once loaded, the index is read in place: a shutdown notice must never queue on
+                # the store lock behind a slow save (the case its fallback exists for).
                 if async_store is None:
                     async_store = getattr(self, "async_session_store", None)
                 if async_store is not None:
                     await async_store._ensure_loaded()
+            if store is not None:
                 entry = getattr(store, "_entries", {}).get(session_key)
                 source = getattr(entry, "origin", None) if entry else None
         except Exception as e:

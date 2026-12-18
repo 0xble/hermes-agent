@@ -98,6 +98,8 @@ async def requeue_shutdown_unstarted(authority, ref, live, row):
             logger.debug('clear_resume_pending after requeue failed for %s', live.route, exc_info=True)
     if authority.sessions.get(ref.session_id) is live:
         authority._publish_pending(ref)
+    from gateway.session_ingress import waive_shutdown_recovery
+    waive_shutdown_recovery(authority, admission_id)
     await deliver_settled(authority, admission_id)  # nothing to send: releases a held crash marker
     await authority._resolve_settled_waiter(admission_id, '')
     return True

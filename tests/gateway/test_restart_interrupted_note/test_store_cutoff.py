@@ -1,22 +1,30 @@
 """Interrupted-turn notes when the bounded note phase loses the session-store race."""
 
 import asyncio
+import threading
 import time
 
 import pytest
 
+from gateway.config import GatewayConfig
 from gateway.run import GatewayRunner
 from gateway.run_runtime import STOP_TAIL_RESERVE_SECONDS
 from gateway.run_shutdown import GatewayShutdownMixin
-from tests.gateway.restart_test_helpers import make_restart_runner
+from gateway.session import SessionStore
+from tests.gateway.restart_test_helpers import make_restart_runner, make_restart_source
 
 
 @pytest.mark.asyncio
-async def test_bounded_note_phase_expiry_still_sends_one_fallback(monkeypatch):
-    """When the note phase expires before its miss pass reads the store, unsent lanes still
-    get the ordinary notice and a lane that reached the transport does not."""
-    runner, _adapter = make_restart_runner()
-    unsent, sending = "agent:main:telegram:dm:unsent", "agent:main:telegram:dm:sending"
+async def test_bounded_note_phase_expiry_still_sends_one_fallback(monkeypatch, tmp_path):
+    """When the note phase expires before its miss pass reads the store, unsent lanes still get
+    the ordinary notice through the real adapter while a save keeps holding the store lock, and a
+    lane that reached the transport does not."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    runner, adapter = make_restart_runner()
+    store = SessionStore(tmp_path / "sessions", GatewayConfig())
+    unsent = store.get_or_create_session(make_restart_source(chat_id="unsent-chat")).session_key
+    sending = store.get_or_create_session(make_restart_source(chat_id="sending-chat")).session_key
+    runner.session_store = store
     runner._s2_note_session_keys = {unsent, sending}
     runner._running_agents = {unsent: object(), sending: object()}
     runner._peek_session_state = lambda _key: None
@@ -33,18 +41,27 @@ async def test_bounded_note_phase_expiry_still_sends_one_fallback(monkeypatch):
 
     monkeypatch.setattr(GatewayRunner, "_mark_running_sessions_resume_pending", mark)
     runner._send_interrupted_turn_notes = notes_stuck_on_store
-    fallback_calls = []
-
-    async def fallback_notice(keys, *, include_home_channels):
-        fallback_calls.append((set(keys), include_home_channels))
-
-    runner._notify_active_sessions_of_shutdown = fallback_notice
     ctx = GatewayShutdownMixin._StopContext(lambda: 0, started_at=time.monotonic())
     ctx.deadline = time.monotonic() + STOP_TAIL_RESERVE_SECONDS + 3.0
 
-    await asyncio.wait_for(GatewayShutdownMixin._prepare_interrupted_turn_recovery(runner, ctx), 10)
+    held, release = threading.Event(), threading.Event()
 
-    assert fallback_calls == [({unsent}, False)]
+    def slow_save():
+        with store._lock:  # a note-claim save still holding the lock through the fallback
+            held.set()
+            release.wait(30)
+
+    holder = threading.Thread(target=slow_save, daemon=True)
+    holder.start()
+    assert held.wait(5)
+    try:
+        await asyncio.wait_for(GatewayShutdownMixin._prepare_interrupted_turn_recovery(runner, ctx), 10)
+    finally:
+        release.set()
+        holder.join(5)
+        store.close_all_db_handles()
+
+    assert [chat_id for chat_id, _text, _meta in adapter.sent_calls] == ["unsent-chat"]
     assert runner._s2_note_claimed_keys.get(unsent) == ("fallback",)
     assert sending not in runner._s2_note_claimed_keys
     assert ctx.store_recovery_owed

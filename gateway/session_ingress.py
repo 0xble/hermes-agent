@@ -2,7 +2,7 @@
 import asyncio
 import logging
 from contextvars import ContextVar
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 from functools import partial
 
@@ -303,17 +303,40 @@ async def _hand_over_turn_marker(authority, admission_id, event):
         _move_marker(event, adopter)
         adopter._hermes_run_generation = getattr(event, '_hermes_run_generation', None)
         return
-    if admission_id in authority.pending_deliveries:
+    if admission_id in authority.pending_deliveries or shutdown_recovery_owed(event):
         # Released by ``deliver_settled``, also when settlement failed and dropped the delivery.
+        # A marker shutdown may still need for boot recovery waits there too, so a requeue
+        # (``waive_shutdown_recovery``) can still release it.
         _held_markers(authority)[admission_id] = event
         return
     await _release_turn_marker(authority, event)
+
+
+_RECOVERY_OWED = '_gateway_shutdown_recovery_owed'
+
+
+def shutdown_recovery_owed(event):
+    """Shutdown flagged this turn's marker as the only durable interruption evidence and the turn
+    did not succeed: whichever event holds the token must not clear it."""
+    return bool(getattr(event, _RECOVERY_OWED, False)) and not getattr(event, '_agent_turn_succeeded', False)
+
+
+def waive_shutdown_recovery(authority, admission_id):
+    """A claim requeued unstarted replays from its FIFO place, so its marker owes no boot recovery."""
+    for holder in (_held_markers(authority).get(admission_id), _marker_adopters(authority).get(admission_id)):
+        if holder is not None:
+            setattr(holder, _RECOVERY_OWED, False)
 
 
 def _move_marker(source, target):
     for name in ('_reply_latency_receipt', '_terminal_reply_latency_receipt'):
         if hasattr(source, name):
             setattr(target, name, getattr(source, name))
+    if hasattr(source, '_gateway_active_turn_token'):
+        # The shutdown recovery decision belongs to the token, not to the event that ran the turn.
+        setattr(target, _RECOVERY_OWED, shutdown_recovery_owed(source))
+        with suppress(AttributeError):
+            delattr(source, _RECOVERY_OWED)
     # The UID follows the owed answer, including when settlement takes it back from the waiter.
     for name in _MARKER_FIELDS:
         if hasattr(source, name):
