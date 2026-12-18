@@ -699,3 +699,53 @@ def test_save_failures_past_the_retry_cap_block_with_a_clear_reason(board):
     payload = _gave_up(board, "t_broken")
     assert payload["reason"] == "retry_budget"
     assert f"{limit + 1} times in a row" in payload["error"]
+
+
+def test_an_adoption_the_owner_could_not_store_is_an_owner_loss_before_binding(monkeypatch, tmp_path):
+    """``worker.adopt`` is the worker's first owner call, before it binds to the card or builds an
+    agent. An owner whose state.db write failed there answers ``storage_unavailable``: nothing of
+    the card ran, so the loss is the owner's (the bounded, uncharged pre-bind retry), never a crash.
+    Any other refusal of the adoption stays a card crash."""
+    import json
+
+    from agent.managed_worker import adopt_execution, worker_error_reason
+    from agent.runtime_session_store import WorkerPersistenceError
+
+    answers = iter(["storage_unavailable", "permission_denied"])
+
+    def owner(ws):
+        request = json.loads(ws.recv())
+        ws.send(json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                            "error": {"code": 5001, "message": next(answers)}}))
+
+    rpc, server = _owner_rpc(monkeypatch, tmp_path, owner)
+    scope = {"session_id": "s", "execution_id": "e", "generation": 1, "epoch": 3}
+    try:
+        with pytest.raises(WorkerPersistenceError) as unstored:
+            adopt_execution(rpc, scope)
+        rpc.close()
+        with pytest.raises(WorkerPersistenceError) as refused:
+            adopt_execution(rpc, scope)
+    finally:
+        server.shutdown()
+    assert worker_error_reason(unstored.value) == "managed_worker_failed"
+    assert worker_error_reason(refused.value) == "managed_worker_exception"
+
+
+def test_a_storage_failure_after_a_boot_recovered_restart_is_parked_not_a_restart(board):
+    """A turn cut short by an owner restart returns exit 1 after boot recovery noted the restart.
+    When that same result carries a terminal storage failure, the park wins: the run is booked a
+    crash on the infrastructure path (no charge, no owner-restart streak slot)."""
+    from tests.hermes_cli.test_kanban_managed_worker_loss import _absent_pid
+    tid = "t_restart_storage"
+    run = _storage_result(board, tid, pid=_absent_pid(base=3_990_000))
+    lock = board.state(tid)["claim_lock"]
+    board.event(tid, run, "worker_lost", dict(reason="owner restarted", claim_lock=lock, run_id=run,
+                                              pid=None, bound=True, restart=True), 3)
+    board.conn.commit()
+    board.tick()
+    row, meta = board.state(tid), json.loads(board.run(run)["metadata"] or "{}")
+    assert (row["status"], row["consecutive_failures"]) == ("blocked", 0)
+    assert meta["terminal_storage_failure"] and meta["infrastructure"]
+    assert "owner_restart" not in meta
+    assert row["last_failure_error"]

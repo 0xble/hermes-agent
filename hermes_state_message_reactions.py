@@ -1,8 +1,11 @@
-"""Message reaction storage and next-turn announcements on the visible session lineage."""
+"""Message reaction storage, next-turn announcements and reply-anchor binding on the visible lineage."""
 
 from __future__ import annotations
 
+import sqlite3
 from typing import Any, Optional
+
+from hermes_state_common import REPLY_ANCHOR_BUILD_HINT, REPLY_ANCHOR_INDEX, REPLY_ANCHOR_ROWS_SQL
 
 
 class SessionMessagesMixin:
@@ -95,3 +98,23 @@ class SessionMessagesMixin:
                     conn.execute(_SET_DISPLAY_META_SQL, (self._encode_display_metadata(meta), row["id"]))
             return pending
         return self._execute_write(_do, session_ids=(session_id,), skip_result=[])
+
+
+    def reply_anchor_binding(self, name: str) -> dict[str, Any] | None:
+        """Binding for a reply anchor name, or None (rules: ``gateway.reply_anchor.bind_reply_anchor``)."""
+        from gateway.reply_anchor import MAX_ANCHOR_CANDIDATES, bind_reply_anchor, is_reply_anchor
+        from hermes_state_messages import _VISIBLE_MESSAGE_SQL, logger
+        if not is_reply_anchor(name):
+            return None
+        # INDEXED BY also protects a read-only plugin opened before the offline upgrade:
+        # never fall back to scanning the transcript to rule out another match.
+        try:
+            rows = self._read_all(REPLY_ANCHOR_ROWS_SQL.format(visible=_VISIBLE_MESSAGE_SQL),
+                                  (name, MAX_ANCHOR_CANDIDATES))
+        except sqlite3.OperationalError as exc:
+            if str(exc) != f"no such index: {REPLY_ANCHOR_INDEX}":
+                raise
+            logger.warning("Reply binding disabled for %s: %s is missing. Close every holder, then run %s",
+                           self.db_path, REPLY_ANCHOR_INDEX, REPLY_ANCHOR_BUILD_HINT)
+            return None
+        return bind_reply_anchor(name, rows, self.get_compression_chain)

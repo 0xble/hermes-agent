@@ -477,7 +477,11 @@ async def test_waiting_absent_topic_keeps_unsettled_work(runtime, monkeypatch, b
 
     await retire.advance(r.runner, r.source)
 
-    assert await retire.load(r.runner, r.source) == r.state
+    state = await retire.load(r.runner, r.source)
+    if block == "merge":
+        # A merge without its saved destination and context receipt surfaces, unbound and unsent.
+        assert state.pop("disposition")["status"] == "merge_receipt_missing"
+    assert state == r.state
     assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is not None
     assert r.runner.session_store.peek_session_id(r.entry.session_key) == r.entry.session_id
     prepare.assert_not_awaited()
@@ -547,3 +551,218 @@ async def test_failed_retirement_of_a_replaced_conversation_is_not_retried(runti
     await retire.resume_all(r.runner)
     state = await retire.load(r.runner, r.source)
     assert state["phase"] == "failed" and state["generation"] == "gen" and not state.get("auto_retries")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["failed", "pending"])
+async def test_absent_merge_without_saved_destination_surfaces_missing_receipt(runtime, phase):
+    """471004: a gone topic whose requested merge has no saved destination pin is surfaced, not left
+    silently pending or marked done. Nothing is sent, unbound or retried, and the phase is unchanged."""
+    r = runtime
+    context = {"item": {"id": "context:next", "kind": "context"}, "receipt_id": "r1", "moved": True,
+               "address": "hermes:default/next", "destination": {"session_id": "next", "thread_id": "18"}}
+    r.state.update(phase=phase, target="Successor", handoffs={"context:next": context},
+                   error="Preparation failed", failed_at=time.time() - 3600)
+    await retire.save(r.runner, r.source, r.state)
+    for _ in range(2):
+        await retire.resume_all(r.runner)
+    state = await retire.load(r.runner, r.source)
+    assert state["phase"] == phase and state["generation"] == "gen" and not state.get("auto_retries")
+    assert state["disposition"]["status"] == "merge_receipt_missing"
+    assert state["disposition"]["generation"] == "gen" and "Successor" in state["disposition"]["message"]
+    assert state["handoffs"] == {"context:next": context}
+    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is not None
+    assert r.db.get_session(r.entry.session_id)["session_key"] == r.entry.session_key
+    observed = state["disposition"]["observed_at"]
+    await retire.resume_all(r.runner)
+    assert (await retire.load(r.runner, r.source))["disposition"]["observed_at"] == observed
+    r.adapter.send.assert_not_awaited()
+    r.bot.send_message.assert_not_awaited()
+    r.bot.delete_forum_topic.assert_not_awaited()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["pending", "failed"])
+async def test_missing_merge_holds_across_activity_and_probe_failures(runtime, phase, monkeypatch):
+    r = runtime
+    r.state.update(target="Successor", phase=phase, auto_retries=2)
+    await retire.save(r.runner, r.source, r.state)
+    stale = await retire.load(r.runner, r.source)
+    await retire.resume_all(r.runner)
+    marker = (await retire.load(r.runner, r.source))["disposition"]
+    if phase == "failed":
+        stale["user_active_at"] = time.time()
+        await retire.save(r.runner, r.source, stale)
+    probe = AsyncMock(side_effect=TimeoutError("probe timed out"))
+    monkeypatch.setattr(retire, "_probe_deleted", probe)
+    await retire.resume_all(r.runner)
+    state = await retire.load(r.runner, r.source)
+    assert state["disposition"] == marker and state["phase"] == phase
+    probe.assert_not_awaited()
+    r.adapter.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("callback", ["admit", "refuse", "decide", "cancel", "tool_cancel"])
+async def test_missing_merge_fences_queued_preparation(runtime, callback, monkeypatch):
+    r = runtime
+    r.state.update(target="Successor", phase="waiting", preparation={"items": []})
+    await retire.save(r.runner, r.source, r.state)
+    event = SimpleNamespace(source=r.source, internal=True, metadata={
+        "gateway_session_id": r.entry.session_id, "retirement_generation": "gen"})
+    await retire.resume_all(r.runner)
+    held = await retire.load(r.runner, r.source)
+    assert held["disposition"]["status"] == "merge_receipt_missing"
+    if callback == "admit":
+        assert await retire.intercept(r.runner, event) == ""
+    elif callback == "refuse":
+        await retire.record_preparation_refusal(r.runner, event, "busy")
+    elif callback == "tool_cancel":
+        from tools import telegram_topic_tool as topic
+
+        async def dispatch(runner, make_coro, error):
+            return await make_coro()
+
+        monkeypatch.setattr("gateway.outbound.send._dispatch_on_gateway_loop", dispatch)
+        monkeypatch.setattr(topic, "_live_runner", lambda: r.runner)
+        monkeypatch.setattr(topic, "_calling_source", lambda _: r.source)
+        from gateway.session_state import TurnState
+        r.runner._session_state = lambda _: SimpleNamespace(turn=TurnState(event=event))
+        result = json.loads(await topic.telegram_topic_tool({"action": "cancel_retire"}))
+        assert "superseded" in result.get("error", ""), result
+    else:
+        with pytest.raises(retire.TopicRequestError, match="superseded"):
+            await retire.request(r.runner, r.source, generation="gen", reason="changed", cancel=callback == "cancel")
+    assert await retire.load(r.runner, r.source) == held
+    await retire.request(r.runner, r.source, cancel=True)
+    assert (await retire.load(r.runner, r.source))["phase"] == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running", ["preparation", "operator"])
+async def test_tool_fences_the_running_follow_up_not_the_chain_opener(runtime, running, monkeypatch):
+    from gateway.platforms.base import MessageEvent
+    from gateway.session_state import TurnState
+    from tools import telegram_topic_tool as topic
+
+    r = runtime
+    r.state.update(target="Successor", phase="waiting", preparation={"items": []})
+    await retire.save(r.runner, r.source, r.state)
+    await retire.resume_all(r.runner)
+    held = await retire.load(r.runner, r.source)
+    assert held["disposition"]["status"] == "merge_receipt_missing"
+    preparation = MessageEvent(text="prepare", source=r.source, internal=True,
+                               metadata={"retirement_generation": "gen"})
+    operator = MessageEvent(text="cancel the retirement", source=r.source)
+    turn = TurnState(event=operator if running == "preparation" else preparation)
+
+    async def dispatch(runner, make_coro, error):
+        return await make_coro()
+
+    monkeypatch.setattr("gateway.outbound.send._dispatch_on_gateway_loop", dispatch)
+    monkeypatch.setattr(topic, "_live_runner", lambda: r.runner)
+    monkeypatch.setattr(topic, "_calling_source", lambda _: r.source)
+    r.runner._session_state = lambda _: SimpleNamespace(turn=turn)
+    with turn.running_follow_up(preparation if running == "preparation" else operator):
+        result = json.loads(await topic.telegram_topic_tool({"action": "cancel_retire"}))
+    if running == "preparation":
+        assert "superseded" in result.get("error", ""), result
+        assert await retire.load(r.runner, r.source) == held
+    else:
+        assert result.get("status") == "cancelled", result
+        assert (await retire.load(r.runner, r.source))["phase"] == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["waiting", "pending", "failed"])
+async def test_held_row_refuses_late_input_quietly_in_every_phase(runtime, phase):
+    from gateway.platforms.base import MessageEvent
+
+    r = runtime
+    r.state.update(target="Successor", phase=phase, preparation={"items": []}, auto_retries=5)
+    await retire.save(r.runner, r.source, r.state)
+    user = MessageEvent(text="late message", source=r.source)
+    # Positive control: an ordinary failure admits the user so the agent can retry or cancel.
+    assert await retire.intercept(r.runner, user) == (None if phase == "failed" else retire.NOTICE)
+    await retire.resume_all(r.runner)
+    held = await retire.load(r.runner, r.source)
+    assert held["disposition"]["status"] == "merge_receipt_missing" and held["phase"] == phase
+    assert await retire.intercept(r.runner, user) == ""
+    assert await retire.load(r.runner, r.source) == held
+    r.adapter.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_failed_row_input_read_before_the_hold_commits_is_refused_quietly(runtime, monkeypatch):
+    """The absence hold may commit between intercept's read and its activity save."""
+    from gateway.platforms.base import MessageEvent
+
+    r = runtime
+    r.state.update(target="Successor", phase="failed", preparation={"items": []}, auto_retries=5)
+    await retire.save(r.runner, r.source, r.state)
+    stale = await retire.load(r.runner, r.source)
+    await retire.resume_all(r.runner)
+    held = await retire.load(r.runner, r.source)
+    assert held["disposition"]["status"] == "merge_receipt_missing" and "disposition" not in stale
+    real_load = retire.load
+    reads = iter([stale])
+
+    async def interleaved(runner, source):
+        return next(reads, None) or await real_load(runner, source)
+
+    monkeypatch.setattr(retire, "load", interleaved)
+    user = MessageEvent(text="late message", source=r.source)
+    assert await retire.intercept(r.runner, user) == ""
+    after = await real_load(r.runner, r.source)
+    assert after["disposition"] == held["disposition"] and after["phase"] == "failed"
+    r.adapter.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", [True, False])
+async def test_in_band_drain_drops_a_preparation_queued_before_the_hold(runtime, held, monkeypatch):
+    """The in-band follow-up drain bypasses admission: it must recheck the queued preparation."""
+    from gateway import run_turn_followup_ack as ack
+    from gateway.platforms.base import MessageEvent, ProcessingOutcome
+    from gateway.run_turn import GatewayTurnMixin
+    from gateway.session_state import TurnState
+    from gateway.turn_context import TurnContext
+
+    r = runtime
+    r.state.update(target="Successor", phase="waiting", preparation={"items": []})
+    await retire.save(r.runner, r.source, r.state)
+    preparation = MessageEvent(text="prepare", source=r.source, internal=True, message_id="m1",
+                               metadata={"retirement_generation": "gen"})
+    if held:
+        await retire.resume_all(r.runner)
+        assert (await retire.load(r.runner, r.source))["disposition"]["status"] == "merge_receipt_missing"
+    hooks = []
+
+    async def hook(adapter, event, name, *args):
+        hooks.append((event, name, *args))
+
+    async def in_executor(fn, *args):
+        return fn(*args)
+
+    monkeypatch.setattr(ack, "_run_followup_processing_hook", hook)
+    turn = TurnState(event=preparation)
+    runner = r.runner
+    runner._MAX_INTERRUPT_DEPTH = 5
+    runner._session_state = lambda _: SimpleNamespace(turn=turn, conversation=SimpleNamespace())
+    runner._run_in_executor_with_context = in_executor
+    runner._prepare_profile_scoped_inbound_message_text = AsyncMock(side_effect=lambda **kw: kw["event"].text)
+    runner._reply_anchor_for_event = lambda event: None
+    runner._pinned_channel_inputs = lambda key, prompt, source, **kw: (prompt, source)
+    runner._persist_prompt_pins = AsyncMock()
+    runner._intake_adapter_for = lambda source: r.adapter
+    runner._quiet_turn_progress = lambda event: True
+    runner._refresh_agent_cache_message_count = AsyncMock()
+    runner._post_turn_goal_identity = lambda event, **_: {}
+    runner._run_agent = AsyncMock(return_value={"final_response": "", "messages": []})
+    ctx = TurnContext(source=r.source, session_key=r.entry.session_key, session_id=r.entry.session_id,
+                      run_generation=1, history=[])
+    await GatewayTurnMixin._run_agent_queued_followup(
+        runner, ctx, r.adapter, preparation.text, preparation, "", {"interrupted": True, "messages": []}, None)
+    assert runner._run_agent.await_count == (0 if held else 1)
+    assert hooks[0][1] == "on_processing_start"
+    assert hooks[-1][1:] == ("on_processing_complete", ProcessingOutcome.SUCCESS)
+    r.adapter.send.assert_not_awaited()

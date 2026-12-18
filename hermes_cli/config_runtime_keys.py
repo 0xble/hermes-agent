@@ -34,6 +34,7 @@ CORE_RUNTIME_KEYS: dict[str, str] = {
     # Open dict read by available_personalities(); root ``personalities`` is the schema twin.
     "agent.personalities": "hermes_cli/personality.py available_personalities()",
     "dashboard.sessions": "hermes_cli/web_server_session_relay.py sessions_mode() (legacy|gateway; unset = gateway, legacy on Hermes Cloud)",
+    "auxiliary.review.fallback_chain": "agent/review_engine.py _load_review_credentials_cfg() (unset = no review override)",
 }
 
 

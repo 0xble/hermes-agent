@@ -647,6 +647,19 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         agent.request_overrides = overrides
         agent._gateway_turn_request_overrides = turn_overrides
 
+    def _apply_attended_fallback_chain(self, agent, decision, config):
+        """Install the chain for the route the agent serves, from the boundary's own snapshot; an
+        attended route falls back to the configured primary first. Not called while a fallback serves
+        the turn, so the active entry and the untried ones after it keep their positions."""
+        from gateway.attended_model import attended_fallback_chain, serving_route
+        from gateway.session_api_turn import api_runtime_locked
+        from hermes_cli.fallback_config import get_fallback_chain
+        if api_runtime_locked() is not None:
+            return
+        self._runner._apply_fallback_chain_to_agent(agent, attended_fallback_chain(
+            get_fallback_chain(config), decision, config, serving_route(agent)))
+        agent._gateway_attended_chain_decision = decision
+
     def _apply_attended_before_api_call(self, agent, loop_state=None, *, commit=True):
         """Apply a changed desired route at the real request boundary, never on fallback retries."""
         runner = self._runner
@@ -702,6 +715,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                 agent._gateway_attended_decision_key = desired_key
                 return
             if desired_key == previous_key:
+                self._apply_attended_fallback_chain(agent, decision, boundary_config)
                 _persist_committed_route_marker()
                 return
 
@@ -788,6 +802,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                     source=ctx.source, session_key=ctx.session_key, model=model,
                     user_config=boundary_config, assignment=assignment,
                 )
+            self._apply_attended_fallback_chain(agent, decision, boundary_config)
             _persist_committed_route_marker()
             agent._gateway_attended_decision_key = desired_key
             if ctx.session_key:

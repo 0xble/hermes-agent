@@ -18,6 +18,7 @@ from persistence.authority.admissions import (
     CapturedResult,
     AdmissionGate,
     ClaimedAdmission,
+    GoalContinuation,
     GoalWaitAck,
     QueuedFold,
     QueuedReplacement,
@@ -78,7 +79,7 @@ class SQLiteAdmissionRepository:
               replaces: QueuedReplacement | None = None, supersedes: str | None = None,
               api_target: ApiTargetClaim | None = None, rewrite: TranscriptRewrite | None = None,
               hosted: HostedMemberGuard | None = None, fold: QueuedFold | None = None,
-              goal_wait: GoalWaitAck | None = None, unique_request: bool = False) -> tuple[AdmissionRecord, bool]:
+              goal_wait: GoalWaitAck | GoalContinuation | None = None, unique_request: bool = False) -> tuple[AdmissionRecord, bool]:
         with refused():
             row, created = store.admit_session_input(
                 self._store.holder(), epoch=epoch, principal_id=principal_id, session_id=session_id,

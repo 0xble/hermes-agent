@@ -63,7 +63,12 @@ _HOOK_CALL_IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
 }
 
 # Policy hooks: timeout / still-running must fail closed (block the tool).
-_HOOK_TIMEOUT_FAIL_CLOSED_HOOKS: set[str] = {"pre_tool_call"}
+_HOOK_TIMEOUT_FAIL_CLOSED_HOOKS: set[str] = {"pre_tool_call", "kanban_task_pre_create"}
+# Policy hooks a privacy refusal must not turn into permission: the callback is withheld the
+# payload and the action is refused instead.
+_HOOK_PRIVACY_FAIL_CLOSED_HOOKS: set[str] = {"kanban_task_pre_create"}
+_PRIVACY_REFUSAL_BLOCK = {"action": "block",
+                          "message": "Policy plugin is not incognito-safe; refused in a private scope."}
 # Documented parent-thread serialization contract — never run on a timeout worker (hooks.md).
 _HOOK_CALLER_THREAD_HOOKS: set[str] = {"subagent_stop"}
 # Separate hung and live limits: the abandoned threshold must not throttle healthy parallel
@@ -76,6 +81,13 @@ _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE = (
     "pre_tool_call plugin callback timed out or is still running. "
     "Do not retry the same tool call in this turn."
 )
+
+
+def _fail_closed_block_message(hook_name: str, reason: str) -> str:
+    """Block text for a policy callback that timed out or was skipped, named for its hook."""
+    if hook_name == "pre_tool_call" and reason in {"callback_timeout", "callback_already_running"}:
+        return _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE
+    return f"{hook_name} plugin callback refused: {reason}. The action was not authorized."
 
 
 class PluginDiscoveryIncomplete(RuntimeError):
@@ -503,7 +515,19 @@ class PluginDispatchMixin:
         # unrelated adapter payloads into one monolithic compatibility contract.
         if hook_name != "gateway_platform_event":
             kwargs.setdefault("telemetry_schema_version", OBSERVER_SCHEMA_VERSION)
-        return self._run_hook_callbacks(hook_name, self._hooks.get(hook_name, []) if _callbacks is None else _callbacks, kwargs)
+        if _callbacks is None and hook_name == "kanban_task_pre_create":
+            # A reload or self-disposal must not silently drop a later veto. Never
+            # hold the discovery lock while calling plugin code.
+            if not self._discovery_lock.acquire(timeout=30.0):
+                raise PluginDiscoveryIncomplete("Cannot snapshot Kanban policies during plugin reload")
+            try:
+                if not self._discovered or not self._discovery_complete:
+                    raise PluginDiscoveryIncomplete("Cannot authorize creation from a partial registry")
+                _callbacks = self.iter_hook_callbacks(hook_name)
+            finally:
+                self._discovery_lock.release()
+        callbacks = self._hooks.get(hook_name, []) if _callbacks is None else _callbacks
+        return self._run_hook_callbacks(hook_name, callbacks, kwargs)
 
     def _tracked_hook_owner(self, hook_name: str, cb: Callable) -> Optional[str]:
         """Return the owning plugin id recorded by :meth:`track_hook`, or ``None`` if untracked."""
@@ -542,6 +566,8 @@ class PluginDispatchMixin:
         fail_closed = hook_name in _HOOK_TIMEOUT_FAIL_CLOSED_HOOKS
         for cb in callbacks:
             if not callback_allowed(self, cb, kwargs):
+                if hook_name in _HOOK_PRIVACY_FAIL_CLOSED_HOOKS:
+                    results.append(dict(_PRIVACY_REFUSAL_BLOCK))
                 continue
             cb_timeout, cb_fail_closed = timeout, fail_closed
             try:
@@ -568,12 +594,11 @@ class PluginDispatchMixin:
                         if failed is not None:
                             failed.append(cb)
                         if cb_fail_closed:  # policy hook: fail closed with a block directive
-                            message = (_PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE
-                                       if ret.reason in {
-                                           "callback_timeout", "callback_already_running"} else
-                                       f"{hook_name} plugin callback refused: {ret.reason}. "
-                                       "This tool call was not authorized.")
-                            results.append({"action": "block", "message": message})
+                            results.append({"action": "block",
+                                            "message": (self._pre_tool_call_timeout_block_message(hook_name, cb)
+                                                        if hook_name == "pre_tool_call" and ret.reason in
+                                                        {"callback_timeout", "callback_already_running"} else
+                                                        _fail_closed_block_message(hook_name, ret.reason))})
                         continue
                 else:
                     ret = self._invoke_hook_callback(cb, kwargs)
@@ -629,8 +654,10 @@ class PluginDispatchMixin:
         """
         callback_name = _callback_identity(cb)
         callback_key = (hook_name, id(cb))
-        gate_key = (*callback_key, _hook_call_identity(kwargs, hook_name))
         token = object()
+        # Independent inserts on different boards can overlap without a session or tool call ID.
+        identity = token if hook_name == "kanban_task_pre_create" else _hook_call_identity(kwargs, hook_name)
+        gate_key = (*callback_key, identity)
         with self._hook_timeout_lock:
             abandoned = self._hook_abandoned.get(callback_key)
             if abandoned and len(abandoned) >= _HOOK_ABANDONED_LIMIT:
@@ -669,6 +696,8 @@ class PluginDispatchMixin:
         def _invoke_private_aware():
             if callback_allowed(self, cb, kwargs):
                 return self._invoke_hook_callback(cb, kwargs)
+            if hook_name in _HOOK_PRIVACY_FAIL_CLOSED_HOOKS:
+                return dict(_PRIVACY_REFUSAL_BLOCK)
             return None
 
         def _runner() -> None:
@@ -919,6 +948,8 @@ class PluginDispatchMixin:
         callbacks = self._hooks.get(hook_name, []) if _callbacks is None else _callbacks
         for cb in callbacks:
             if not callback_allowed(self, cb, kwargs):
+                if hook_name in _HOOK_PRIVACY_FAIL_CLOSED_HOOKS:
+                    results.append(dict(_PRIVACY_REFUSAL_BLOCK))
                 continue
             callback_name = getattr(cb, "__name__", repr(cb))
             try:
@@ -934,7 +965,8 @@ class PluginDispatchMixin:
                 if fail_closed:  # policy hook: fail closed with a block directive
                     results.append({
                         "action": "block",
-                        "message": self._pre_tool_call_timeout_block_message(hook_name, cb),
+                        "message": (self._pre_tool_call_timeout_block_message(hook_name, cb)
+                                    if hook_name == "pre_tool_call" else _fail_closed_block_message(hook_name, "callback_timeout")),
                     })
             except (Exception, SystemExit) as exc:
                 # Same isolation + failure contract as the sync path (#111922 warn-once, #109624

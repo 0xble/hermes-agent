@@ -137,7 +137,7 @@ def _review_input_budget_exhausted(agent: Any) -> bool:
     budget = getattr(agent, "_review_input_token_budget", None)
     if not isinstance(budget, int) or isinstance(budget, bool) or budget <= 0:
         return False
-    used = getattr(agent, "session_input_tokens", 0)
+    used = getattr(agent, "session_prompt_tokens", getattr(agent, "session_input_tokens", 0))
     return isinstance(used, int) and not isinstance(used, bool) and used >= budget
 
 
@@ -1627,6 +1627,11 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
     Returns a turn result dict when a phase ends the turn, else None once the loop is left
     (success, a restart armed on ``s._retry``, interrupt, or retries exhausted)."""
     while s.retry_count < s.max_retries:
+        if _review_input_budget_exhausted(agent):
+            # begin_iteration gates each iteration's first send; an in-loop re-send (a
+            # truncated tool call retried on the same route) is billed too, so gate it here.
+            s._turn_exit_reason = "review_input_budget_exhausted"
+            return _finalize_from_state(agent, s)
         _ng = _run_phase(nous_rate_limit_guard, agent, s)
         if _ng.action == "return":
             return _ng.result

@@ -57,6 +57,7 @@ from tools.delegate_tool_tasks import (
 from agent.subagents.tuning import pin_child_service_tier
 from agent.subagents.toolsets import (
     DELEGATE_BLOCKED_TOOLS, _expand_parent_toolsets, _resolve_child_toolsets, _strip_blocked_tools,
+    gate_browser_on_vision,
 )
 from agent.subagents.results import (
     _apply_summary_budget, _build_child_preserving_parent_tools, _run_child_lifecycle, _summarize_tool_arguments,
@@ -305,12 +306,19 @@ def _build_child_agent(
         )
         # An inherited route re-resolves from the parent, which may have switched provider since: its transcript
         # must not continue on another backend (or send another provider's key to its endpoint).
-        if expect_endpoint is not None and endpoint_identity(rt["provider"], rt["base_url"]) != tuple(expect_endpoint):
+        if expect_endpoint is not None and endpoint_identity(
+                rt["provider"], rt["base_url"], rt.get("requested_provider")) != tuple(expect_endpoint):
             raise ValueError(
                 f"Subagent '{subagent_id}' ran on provider '{expect_endpoint[0]}', and its route now resolves to "
                 f"provider '{rt['provider']}' or a different endpoint (the parent switched since), so its "
                 "conversation cannot continue on the same backend. Spawn a new task instead."
             )
+        child_toolsets, child_disabled_toolsets, rt["fallback_model"] = gate_browser_on_vision(
+            child_toolsets, child_disabled_toolsets, toolsets, rt.get("fallback_model"),
+            provider=str(rt.get("provider") or ""), model=str(rt.get("model") or ""),
+            requested_provider=str(rt.get("requested_provider") or ""), base_url=str(rt.get("base_url") or ""))
+        if child_progress_cb is not None and hasattr(child_progress_cb, "toolsets"):
+            child_progress_cb.toolsets = child_toolsets  # events advertise the post-gate toolsets
         child_route = dict(child_model=rt.get("model"), child_provider=rt.get("provider"),
                            child_base_url=rt.get("base_url"), child_api_key=rt.get("api_key"))
         rt["service_tier"] = override_service_tier or _resolve_child_service_tier(
@@ -377,8 +385,12 @@ def _build_child_agent(
             bind_private_session(getattr(child, "session_id", None), parent_private_dir)
     # An inherited explicit pick stays explicit, so an orchestrator's own children keep it too.
     if profile_home is None and explicit_parent_reasoning(parent_agent) is not None:
-        rc = child.reasoning_config
-        child.reasoning_override = dict(rc) if isinstance(rc, dict) else rc
+        if getattr(child, "_fallback_activated", False):
+            # Constructor cooldown already switched the child to its spare.
+            child._pre_fallback_reasoning_override = rt["reasoning_config"]
+        else:
+            rc = child.reasoning_config
+            child.reasoning_override = dict(rc) if isinstance(rc, dict) else rc
     # An inherited launch key stays the child's credential too (#142362); a different key never matches it.
     child._launch_api_key = getattr(parent_agent, "_launch_api_key", None)
     _apply_child_cache_ttl(child)
@@ -426,9 +438,15 @@ def _build_child_agent(
     child._delegate_resume = {  # for action='continue'
         "goal": goal, "context": context, "toolsets": list(child_toolsets),
         "quota_admission": pin_payload(quota_admission),
-        "endpoint": endpoint_identity(rt["provider"], rt["base_url"]),  # a digest: the URL may carry a key
+        # a digest: the URL may carry a key
+        "endpoint": endpoint_identity(rt["provider"], rt["base_url"], rt.get("requested_provider")),
+        # The model this route resolved, not child.model: construction may already have adopted a cooled
+        # primary's spare, and a continue rebuilds on the primary route, endpoint and credentials.
+        "model": rt["model"],
     }
-    if child_pool is not None:
+    # Construction may already have adopted a cooled primary's spare and bound that route's pool;
+    # the primary-route pool must not replace it, or the startup lease swaps a primary key into the spare.
+    if child_pool is not None and getattr(child, "_fallback_activated", False) is not True:
         child._credential_pool = child_pool
 
     _attach_child(parent_agent, child)  # interrupt propagation
@@ -636,9 +654,12 @@ def _routes_for(task_list: list[dict[str, Any]], cfg: dict[str, Any], credential
                 parent_agent: Any) -> tuple[list[Any], Optional[str]]:
     """Per-task routes: an internal caller's explicit ``credentials_cfg`` (e.g. /review → auxiliary.review) owns
     every task's route; otherwise the active delegation provider decides each one."""
-    from agent.subagents.routes import resolve_task_routes, route_for_config
+    from agent.subagents.routes import resolve_task_routes, route_for_config, with_route_policy
     if credentials_cfg is None:
         return resolve_task_routes(task_list, cfg, parent_agent)
+    if credentials_cfg.get("_policy_only"):
+        routes, err = resolve_task_routes(task_list, cfg, parent_agent)
+        return [with_route_policy(r, credentials_cfg) for r in routes], err
     try:
         route = route_for_config(credentials_cfg, parent_agent)
     except ValueError as exc:

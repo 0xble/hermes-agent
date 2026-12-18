@@ -985,6 +985,15 @@ class GatewayTurnExecutionMixin:
                     await _run_followup_processing_hook(
                         _hook_adapter, _turn_event, "on_processing_complete", ProcessingOutcome.SUCCESS)
                     return result
+            if pending_event is not None:
+                # The in-band drain bypasses admission, so a queued retirement preparation is
+                # rechecked here against the row's current generation and hold.
+                from gateway.telegram_retire import preparation_is_current
+                if not await preparation_is_current(self, pending_event):
+                    logger.info("Discarding queued retirement preparation superseded for %s", session_key or "?")
+                    await _run_followup_processing_hook(
+                        _hook_adapter, pending_event, "on_processing_complete", ProcessingOutcome.SUCCESS)
+                    return result
 
             # Each drained follow-up is its own turn: bind its origin, not the chain head's.
             _head_origin = bound_turn_origin()
@@ -1070,7 +1079,7 @@ class GatewayTurnExecutionMixin:
                     if pending_event is not None and pending_event.internal else None),
                 # The chain's single post-turn judge evaluates the TERMINAL turn's response, so it
                 # must see that turn's goal-continuation identity and origin, not the head's.
-                "queued_terminal_goal_identity": self._post_turn_goal_identity(pending_event),
+                "queued_terminal_goal_identity": self._post_turn_goal_identity(pending_event, queued=True),
             }
         return merged
 

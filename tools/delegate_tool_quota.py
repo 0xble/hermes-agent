@@ -37,11 +37,13 @@ def _chain(route: Any, task: Mapping[str, Any], config: Mapping[str, Any]) -> qr
     return qr.single_chain(str(route.creds.get("provider") or ""), str(route.creds.get("model") or ""), config, _role(task, route))
 
 
-def resolve_pin(route: Any, target: qr.Route, parent_agent: Any) -> Any:
+def resolve_pin(route: Any, target: qr.Route, parent_agent: Any, *, identity: Any) -> Any:
     from agent.subagents.routes import route_for_config
     expected = (target.provider, target.model)
-    if route is not None and (route.creds.get("provider"), route.creds.get("model")) == expected:
+    if identity is not None and (identity.creds.get("provider"), identity.creds.get("model")) == expected:
         return route
+    if route is not None and route.routing_cfg.get("_review_chain"):
+        raise qr.RouteRefused("Cannot bind a different quota route without losing the review policy")
     cfg = {"provider": target.provider, "model": target.model, "fallback_providers": [], "_model_pinned": True}
     resolved = route_for_config(cfg, parent_agent)
     provider = resolved.creds.get("requested_provider") or resolved.creds.get("provider")
@@ -50,6 +52,23 @@ def resolve_pin(route: Any, target: qr.Route, parent_agent: Any) -> Any:
     if route is None:
         return resolved
     return replace(route, creds=resolved.creds, routing_cfg=resolved.routing_cfg, reasoning_effort=target.reasoning_effort)
+
+
+def _admission_identity(route: Any, parent: Any, config: Mapping[str, Any]) -> Any:
+    """Classify review inheritance without binding new credentials or replacing the review policy."""
+    if not route.routing_cfg.get("_review_chain"):
+        return route
+    creds = route.creds
+    model = creds.get("model") or getattr(parent, "model", None)
+    provider = creds.get("provider") or getattr(parent, "provider", None)
+    requested = creds.get("requested_provider")
+    if not (creds.get("provider") or creds.get("base_url") or creds.get("acp_command")):
+        requested = getattr(parent, "requested_provider", None)
+    # A named endpoint can resolve to generic `custom`. Prefer its own quota
+    # rule, but do not drop an applicable runtime-provider rule if none exists.
+    if requested and qr.route_for(requested, model, config):
+        provider = requested
+    return replace(route, creds={**creds, "provider": provider, "model": model})
 
 
 def admit_child(parent_agent: Any, task: Mapping[str, Any], index: int, route: Any,
@@ -63,7 +82,8 @@ def admit_child(parent_agent: Any, task: Mapping[str, Any], index: int, route: A
     role = _role(task, route)
     if explicit:
         return route, {}
-    chain = _chain(route, task, config)
+    identity = _admission_identity(route, parent_agent, config)
+    chain = _chain(identity, task, config)
     parent_key = _parent_key(parent_agent)
     key = (*parent_key, deleg_id, str(index)) if parent_key and deleg_id else ()
     db = getattr(parent_agent, "_session_db", None)
@@ -81,7 +101,7 @@ def admit_child(parent_agent: Any, task: Mapping[str, Any], index: int, route: A
         if target is None:
             return route, ({"child_session_db": store} if store is not None else {})
         pin = qr.agent_pin(admitted, config, key)
-        route = resolve_pin(route, target, parent_agent)
+        route = resolve_pin(route, target, parent_agent, identity=identity)
     except BaseException:
         if store is not None:
             store.close()
@@ -126,11 +146,15 @@ def resume_pin(spec: Mapping[str, Any], parent_agent: Any, route: Any = None) ->
     pin = qr.pin_from_payload(spec.get("quota_admission"), _full_config())
     if pin is None or pin.route is None or not qr.Fence(pin.route, pin.config).allows(pin.route.provider, pin.route.model):
         raise qr.RouteRefused("The delegated session's admitted route is no longer available")
-    resolved = resolve_pin(route, pin.route, parent_agent)
-    request = spec.get("route_request") or resolved.request or {}
+    identity = _admission_identity(route, parent_agent, pin.config) if route is not None else None
+    resolved = resolve_pin(route, pin.route, parent_agent, identity=identity)
+    # Preserve even the default {} request for a subsequent durable continue.
+    if isinstance(spec.get("route_request"), dict):
+        resolved = replace(resolved, request=spec["route_request"])
+    request = resolved.request or {}
     if name := request.get("option"):
         chain = qr.chain_for_mapping(name, pin.config, pin.route.provider)
-        resolved = replace(resolved, request=request, routing_cfg={**resolved.routing_cfg,
+        resolved = replace(resolved, routing_cfg={**resolved.routing_cfg,
                            "fallback_providers": chain.fallbacks(pin.route)})
     return pin, resolved
 

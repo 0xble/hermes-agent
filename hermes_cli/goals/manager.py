@@ -1130,7 +1130,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
             if state.waiting_on_session is not None:
                 state.waiting_on_session_live_at_park = _session_waiting(state.waiting_on_session)
             state.waiting_reason = (reason or "").strip() or None
-            state.waiting_since = time.time()
+            state.waiting_since = state.last_wake_control_at = time.time()
             # A live barrier's first recheck is derived from waiting_since below rather than
             # persisted here.  The three goal surfaces can park the same state in separate
             # calls, so storing a wall-clock value at park time makes their state snapshots
@@ -1178,17 +1178,6 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
             waiting_on_delegations=max(0, int(on_delegations)), waiting_seconds=seconds,
             waiting_explicit=bool(explicit) and not on_delegations,
         )
-
-    @snapshot_control
-    def stop_waiting(self) -> bool:
-        """Clear any active wait barrier (pid / session / time). Returns True if one was cleared."""
-        def _apply(s):
-            if s is None or (s.waiting_on_pid is None and s.waiting_on_session is None
-                             and not s.waiting_on_user_message and not s.waiting_until):
-                return False
-            s.clear_wait()
-            return True
-        return self._mutate_current(_apply)
 
     @snapshot_control
     def mark_automatic_continuation_dispatched(

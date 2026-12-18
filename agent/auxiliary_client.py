@@ -127,10 +127,10 @@ def aux_probe_mode():
 
 from agent.credential_pool import credential_pool_entry_serves_endpoint, load_pool
 from agent.credential_pool_model_cooldowns import pool_failure_reason
-from agent.auxiliary_wire import record_route_info
 from agent.credential_pool_plugin import external_process_client_credentials, main_pool_row, pool_runtime_api_key as _pool_runtime_api_key
 from agent.custom_entry_pool import builtin_pool_address, custom_header_name, entry_scoped_pool, pool_for_aux_provider, runtime_header_name
 from agent.message_metadata import data_use_requirement, without_data_use
+from agent.auxiliary_wire import native_reasoning_config, record_route_info
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, get_model_context_length
 from tools.connectors.data_use import bind_session_data_use, session_data_use
 from hermes_cli.config import get_hermes_home
@@ -1241,10 +1241,13 @@ class _CodexStreamGuard:
             _close_quietly(self._client, "owner-thread close after timeout failed")
 
 
-def _responses_fields_from_extra_body(extra_body: Any, model: str, host: str, route: Any, is_xai: bool) -> dict[str, Any]:
+def _responses_fields_from_extra_body(
+    kwargs: dict[str, Any], model: str, host: str, route: Any, is_xai: bool, provider: str | None,
+) -> dict[str, Any]:
     """Responses fields carried by chat ``extra_body``; Codex rejects max_output_tokens/temperature (400), so neither maps."""
+    extra_body = kwargs.get("extra_body")
     if not isinstance(extra_body, dict):
-        return {}
+        extra_body = {}
     fields: dict[str, Any] = {}
     # service_tier (fast mode) is a top-level Responses field; xAI's endpoint rejects it.
     service_tier = extra_body.get("service_tier")
@@ -1252,19 +1255,17 @@ def _responses_fields_from_extra_body(extra_body: Any, model: str, host: str, ro
         fields["service_tier"] = service_tier.strip()
     if isinstance(extra_body.get("provider"), dict):
         fields["extra_body"] = {"provider": dict(extra_body["provider"])}
-    reasoning_cfg = extra_body.get("reasoning")
+    reasoning_cfg = native_reasoning_config(kwargs)
     if isinstance(reasoning_cfg, dict):
-        # Shared per-model vocabulary with the main transport ("minimal"/"ultra" clamp to a listed level; ``()`` = no
-        # ``reasoning`` field at all, #76255); ``enabled: False`` is ``effort: none`` where listed (#75227).
-        from agent.reasoning_effort import clamp_effort
-        from agent.transports.codex import _codex_efforts_for_route
-        supported = _codex_efforts_for_route(model, host, is_codex_backend=route.is_codex_backend)
-        if supported and reasoning_cfg.get("enabled") is not False:
-            # Truthy-only: Codex 400s on e.g. {"effort": null}, so falsy → default.
-            effort = clamp_effort(reasoning_cfg.get("effort") or "medium", supported)
+        from agent.transports.codex import _resolve_reasoning
+        effort, enabled = _resolve_reasoning(model, {
+            "provider": provider, "base_url": host, "is_codex_backend": route.is_codex_backend,
+            "is_xai_responses": is_xai, "reasoning_config": reasoning_cfg,
+        })
+        if enabled and effort:
             fields["reasoning"] = {"effort": effort, "summary": "auto"}
             fields["include"] = ["reasoning.encrypted_content"]
-        elif "none" in supported and not is_xai:
+        elif effort == "none" and not is_xai:
             fields["reasoning"] = {"effort": "none"}
     return fields
 
@@ -1359,7 +1360,10 @@ class _CodexCompletionsAdapter:
             resp_kwargs["timeout"] = timeout
         if isinstance(kwargs.get("extra_headers"), dict) and kwargs["extra_headers"]:
             resp_kwargs["extra_headers"] = dict(kwargs["extra_headers"])
-        resp_kwargs.update(_responses_fields_from_extra_body(kwargs.get("extra_body"), model, host, route, is_xai))
+        resp_kwargs.update(_responses_fields_from_extra_body(
+            kwargs, model, host, route, is_xai,
+            kwargs.get("_aux_provider") or getattr(self._client, "_hermes_aux_effective_provider", None),
+        ))
         if wire_tools:
             resp_kwargs["tools"] = wire_tools
         if wire_aliases:
@@ -1578,10 +1582,7 @@ class _AnthropicCompletionsAdapter:
         # extra_body.reasoning; build_anthropic_kwargs translates to ``thinking``.
         reasoning_cfg = kwargs.get("_reasoning_config")
         if reasoning_cfg is None:
-            _eb = kwargs.get("extra_body")
-            _rc = _eb.get("reasoning") if isinstance(_eb, dict) else None
-            if isinstance(_rc, dict):
-                reasoning_cfg = _rc
+            reasoning_cfg = native_reasoning_config(kwargs)
         # OpenAI tool_choice (str or dict) → Anthropic-style name/mode string.
         tool_choice = kwargs.get("tool_choice")
         if isinstance(tool_choice, dict):
@@ -1605,7 +1606,7 @@ class _AnthropicCompletionsAdapter:
         if temperature is not None:
             from agent.anthropic_adapter import _forbids_sampling_params
             if not _forbids_sampling_params(model):
-                anthropic_kwargs["temperature"] = temperature
+                anthropic_kwargs.setdefault("temperature", temperature)
         # Per-request HTTP headers (OpenCode session affinity); Messages create/stream accept them too.
         if isinstance(kwargs.get("extra_headers"), dict) and kwargs["extra_headers"]:
             anthropic_kwargs["extra_headers"] = {

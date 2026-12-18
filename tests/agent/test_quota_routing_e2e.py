@@ -575,6 +575,56 @@ def _parent(db):
     return SimpleNamespace(session_id="parent", _session_db=db, _quota_owner_key=("board", "t_1", "1"))
 
 
+@pytest.mark.parametrize("named", [False, True])
+def test_review_admits_inherited_primary_without_replacing_its_policy(db, serve, monkeypatch, named):
+    from agent.subagents.routes import with_route_policy
+
+    admit_child, resolved = _delegation(monkeypatch)
+    serve(pool("sol", 90), pool("claude", 10))
+    parent = _parent(db)
+    parent.provider, parent.model = ("custom" if named else SOL_P), "gpt-6.2-sol"
+    parent.requested_provider = SOL_P if named else "auto"
+    review = with_route_policy(_task_route(None, None), {
+        "_review_chain": True, "reasoning_effort": "none",
+        "fallback_providers": [{"provider": GLM_P, "model": "glm-5"}],
+    })
+    route, kwargs = admit_child(parent, {"goal": "review"}, 0, review, "deleg_review")
+    assert kwargs["quota_admission"].route.family == "sol"
+    assert route is review and not resolved
+
+    from tools.delegate_tool_quota import resume_pin
+    spec = {"route": route, "quota_admission": qr.pin_payload(kwargs["quota_admission"])}
+    pin, resumed = resume_pin(spec, parent, route)
+    assert pin.route == kwargs["quota_admission"].route
+    assert resumed is review and not resolved
+
+    parent.model = "gpt-6.3-astra"
+    with pytest.raises(qr.RouteRefused, match="review policy"):
+        resume_pin(spec, parent, route)
+    assert not resolved
+
+
+def test_quota_resume_requires_reconstructible_review_policy(db, serve, monkeypatch):
+    from dataclasses import replace
+    from agent.subagents.continuation import _durable_spec
+    from agent.subagents.resumable import _spec
+    from agent.subagents.routes import with_route_policy
+
+    admit_child, _ = _delegation(monkeypatch)
+    serve(pool("sol", 90), pool("claude", 10))
+    parent = _parent(db)
+    ordinary = replace(_task_route(), request={})
+    review = with_route_policy(ordinary, {"reasoning_effort": "none", "fallback_providers": []})
+    route, kwargs = admit_child(parent, {"goal": "review"}, 0, review, "deleg_review")
+    build = {"route": route, "quota_admission": qr.pin_payload(kwargs["quota_admission"])}
+    record = _spec(SimpleNamespace(_delegate_resume=build, session_id=kwargs["session_id"]))
+    assert record is not None and record["quota_admission"] is not None
+    spec, err = _durable_spec("review", record, parent)
+    assert spec is None and err and "cannot be rebuilt" in err
+    spec, err = _durable_spec("ordinary", dict(record, route_request={}), parent)
+    assert not err and spec is not None and spec["route"].request == {}
+
+
 def test_each_delegation_child_is_its_own_admission_and_pins_are_untouched(db, serve, monkeypatch):
     admit_child, resolved = _delegation(monkeypatch)
     costs(claude=(1.0, 40))

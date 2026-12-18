@@ -397,7 +397,8 @@ def _arm_rate_limit_cooldown(
     agent._rate_limit_backoff_count = backoff_count + 1
     provider_delay = _provider_reset_delay(reset_at)
     if provider_delay is not None:
-        backoff_seconds = math.ceil(provider_delay)
+        from agent.shared_primary_cooldown import _MAX_STORED_RESET_SECONDS
+        backoff_seconds = math.ceil(min(provider_delay, _MAX_STORED_RESET_SECONDS))
         source = "provider reset"
     else:
         # The same ceiling as the shared record: this ladder only runs when that record cannot

@@ -51,8 +51,10 @@ KANBAN_SHOW_SCHEMA = _schema(
     "kanban_show",
     (
         "Read a task's full state: body, assignee, parent handoffs, attempts, comments. "
-        "It also carries the title and recent events. Use this to (re)orient yourself before "
-        "starting work, especially on retries. The response includes a "
+        "It also carries the title and recent events. Use this to orient yourself before "
+        "starting work when your first message does not already carry this task's "
+        "``# Kanban task`` context, and to recheck state that may have changed since spawn "
+        "before a consequential write. The response includes a "
         "pre-formatted ``worker_context`` string suitable for inclusion "
         "verbatim in your reasoning. Outside a dispatcher-spawned worker "
         "there is no default task: a bare call returns a pointer to "

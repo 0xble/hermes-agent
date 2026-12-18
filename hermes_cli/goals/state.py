@@ -182,6 +182,14 @@ class GoalState:
     waiting_seconds: int = 0
     waiting_reason: Optional[str] = None
     waiting_since: float = 0.0
+    # Failed-turn retries already spent by a shutdown-flushed wake handed to the idle watcher.
+    waiting_retry_count: int = 0
+    waiting_failed_wake_at: float = 0.0  # Only a failed turn can exhaust a late retry spool.
+    # A late retry spool can arrive after the immutable wake has already been admitted.
+    spent_retry_wake_at: float = 0.0
+    last_wake_control_at: float = 0.0  # Controls that supersede a wake without evaluating a turn.
+    # Spool ids already handed to the watcher (capped): fences a spool whose unlink failed.
+    handed_off_wakes: list[str] = field(default_factory=list)
     # True for a timed wait an agent or user chose (``goal_set wait``). A typed message does not
     # lift it; the automatic backoff and gap waits leave it False and still yield to input.
     waiting_explicit: bool = False
@@ -220,16 +228,19 @@ class GoalState:
     def from_json(cls, raw: str) -> GoalState:
         data = json.loads(raw)
         raw_subgoals = data.get("subgoals") or []
+        wakes = data.get("handed_off_wakes")
         ints = {k: int(data.get(k) or 0) for k in (
             "turns_used", "consecutive_parse_failures", "consecutive_transport_failures",
             "waiting_on_delegations", "waiting_seconds", "consecutive_no_progress", "backoff_level",
-            "consecutive_continuation_failures", "blocker_checks")}
+            "consecutive_continuation_failures", "waiting_retry_count", "blocker_checks")}
         floats = {k: float(data.get(k) or 0.0) for k in (
             "created_at", "last_turn_at", "waiting_until", "waiting_since",
+            "waiting_failed_wake_at", "spent_retry_wake_at", "last_wake_control_at",
             "last_automatic_continuation_at", "next_blocker_check_at")}
         return cls(
             goal=data.get("goal", ""),
             mutation_id=str(data.get("mutation_id") or ""),
+            handed_off_wakes=[w for w in wakes if isinstance(w, str)] if isinstance(wakes, list) else [],
             status=data.get("status", "active"),
             max_turns=normalize_goal_max_turns(data.get("max_turns", DEFAULT_MAX_TURNS)),
             last_verdict=data.get("last_verdict"),
@@ -311,6 +322,8 @@ class GoalState:
         self.waiting_seconds = 0
         self.waiting_reason = None
         self.waiting_since = 0.0
+        self.waiting_retry_count = 0
+        self.waiting_failed_wake_at = 0.0
         self.waiting_explicit = False
         if not preserve_notice_key:
             self.last_wait_notice_key = None

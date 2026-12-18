@@ -108,7 +108,22 @@ def acknowledge_goal_wait(conn, ack) -> None:
     """``GoalWaitAck`` inside the admission's write: every read and write on this connection, never a nested save."""
     from hermes_cli.goals import GoalState, _meta_key
     from hermes_cli.session_controls import _definition_fingerprint, _wake_session_matches, compression_successor
+    from persistence.authority.admissions import GoalContinuation
+    if isinstance(ack, GoalContinuation):
+        from hermes_cli.goals_evaluation import continuation_pending
+        row = conn.execute('SELECT value FROM state_meta WHERE key=?', (_meta_key(ack.session_id),)).fetchone()
+        current = GoalState.from_json(row[0]) if row and row[0] else None
+        if not continuation_pending(current, GoalState.from_json(ack.decided)):
+            raise AuthorityRefusal('admission_conflict', field='goal_continuation')
+        return
     session_id, stamped = ack.session_id, ack.stamped_session_id
+    # A human admission between the busy probe and this transaction owns the next turn.
+    if ack.human_owners:
+        marks = ','.join('?' * len(ack.human_owners))
+        if conn.execute(f"SELECT 1 FROM session_admissions WHERE target_session_id IN ({marks}) "
+                        "AND status IN ('queued','started') "
+                        "AND principal_id NOT LIKE 'automation:%' LIMIT 1", ack.human_owners).fetchone():
+            raise AuthorityRefusal('admission_conflict', field='goal_human_turn')
     if ack.route_in_store:
         row = conn.execute('SELECT entry_json FROM gateway_routing WHERE scope=? AND session_key=?',
                            (ack.route_scope, ack.route_key)).fetchone()
@@ -131,6 +146,7 @@ def acknowledge_goal_wait(conn, ack) -> None:
     state = GoalState.from_json(raw) if raw else None
     if (state is None or state.status != 'active' or state.created_at != ack.instance
             or state.waiting_since != ack.waiting_since or ack.waiting_since <= 0
+            or state.waiting_retry_count != ack.retry_count
             or _definition_fingerprint('goal', raw) != ack.fingerprint):
         raise AuthorityRefusal('admission_conflict', field='goal_wait')
     state.last_automatic_continuation_at = max(state.last_automatic_continuation_at, time.time())

@@ -97,8 +97,21 @@ def hermes_home(tmp_path, monkeypatch):
     goals._DB_CACHE.clear()
 
 
+@pytest.fixture
+def gateway_store(tmp_path, monkeypatch):
+    # The running gateway holds its profile store open across both deliveries.
+    # Exercise the real ledger without rebuilding SQLite for every ledger write.
+    from gateway import delivery_ledger
+    from persistence_assembly import open_persistence, profile_scope
+
+    scope = profile_scope(home=tmp_path)
+    monkeypatch.setattr(delivery_ledger, "_scope", lambda: scope)
+    with open_persistence(scope, eager=True) as store:
+        yield store
+
+
 @pytest.mark.asyncio
-async def test_fifo_enqueued_continuation_is_drained_without_new_user_message():
+async def test_fifo_enqueued_continuation_is_drained_without_new_user_message(gateway_store):
     """A continuation placed in the adapter pending slot during the handler
     frame (exactly what _post_turn_goal_continuation does via _enqueue_fifo)
     must start a second turn automatically."""
@@ -184,6 +197,9 @@ async def test_runner_goal_hook_enqueues_into_the_key_the_adapter_drains(hermes_
     adapter = _DrainProbeAdapter()
     runner.adapters = {Platform.SLACK: adapter}
 
+    task = asyncio.current_task()
+    assert task is not None
+    adapter._session_tasks[adapter_key] = task
     GoalManager(session_entry.session_id).set("ship it")
     with patch(
         "hermes_cli.goals.manager.judge_goal",

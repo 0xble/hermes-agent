@@ -8,6 +8,19 @@ The legacy `model.compact_before_switch_tokens` key is still accepted for compat
 
 When the attended configuration is unset or disabled, all attended activity tracking, route resolution, notices, compaction, and model-switch hooks are no-ops. Existing gateway call shapes and default model behavior remain unchanged.
 
+## Fallback chain while attended
+
+An attended route goes in front of the configured route instead of replacing it. While the agent serves the attended model, its fallback chain is the configured primary followed by `fallback_providers`, with the attended and primary routes removed from the rest. Default and role decisions, and an attended decision the agent does not actually serve (an unavailable attended provider that kept the default model, or a switch not yet applied), keep the configured chain unchanged. `attended_fallback_chain` in `gateway/attended_model.py` owns the composition, and `tests/gateway/test_attended_turn_runner.py` pins it.
+
+The configured primary joins the chain only when the ordinary fallback path binds it exactly as configured, so it is written as `{provider, model}`, the same as a hand-written `fallback_providers` entry:
+
+- Both routes must use `custom:<name>` entries in `providers:`. The served model and endpoint must match the attended definition. Bare names can trigger a live config read, and the legacy `custom_providers:` list can lose credential fields during lookup.
+- The primary must declare its transport (`chat_completions`, `anthropic_messages` or `codex_responses`) and supply a resolved key (`api_key` or a set `key_env`). The primary checks its pool first, but the fallback prefers the definition’s key. Mixed inline and environment keys, pool rows other than static copies of that key, and `custom:actual` (which rewrites the fallback URL) leave the chain unchanged.
+- No entry is added for a primary whose `model:` block carries its own `base_url`, `api_mode`, `transport`, `openai_runtime` or credential, an alias that brings its own endpoint or key, a name a built-in branch claims (`custom:openrouter`), a definition with a `key_cmd`, `extra_headers` or URL query parameters, or an unset or `auto` provider. The configured chain then stays as it is.
+- Entries are compared by provider, model and explicit endpoint, so a backup at another endpoint is kept.
+
+Each request boundary installs the chain from its own config snapshot after any route switch, and the reuse path at turn start composes it from the decision that boundary installed and the agent's live model and endpoint, so the chain and its unavailable-route memo stay the same across turns. A rejected switch-back keeps the attended chain. Neither path rewrites a boundary-installed chain while a fallback serves the turn, so the active entry and the untried ones after it keep their positions. A confirmed API runtime lock or a model pin leaves the chain alone.
+
 ## Switch Cards
 
 `model.attended.notices` (boolean, default true) controls the persistent "⇄ Switched to {model} while you're active." and "⇄ Back to {model} after Nm idle." cards. When it is false, attended switching and switch-back still happen at the same boundaries, but no card is staged for a queued turn or posted mid-turn. A non-boolean value logs a warning and keeps the cards. The model-pick expiry notice is not a switch card and is unaffected.

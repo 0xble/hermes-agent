@@ -354,7 +354,7 @@ class IterationStart:
 def begin_iteration(
     agent: Any, *, messages: Any, conversation_history: Any, original_user_message: Any,
     api_call_count: Any, interrupted: Any, _turn_exit_reason: Any,
-    active_system_prompt: Any = None, restart_count: Any = 0,
+    active_system_prompt: Any = None, restart_count: Any = 0, current_turn_user_idx: Any = None,
 ) -> IterationStart:
     """Iteration entry in the original order: apply a pending redirect, reset the checkpoint
     dedup, then the interrupt / review-budget / iteration-budget exits. ``api_call_count`` is
@@ -403,12 +403,20 @@ def begin_iteration(
 
     # Aggregate input budget for detached auxiliary forks bounds the whole review, not
     # each request; checked between iterations so the crossing request's writes landed.
+    if getattr(agent, "_turn_origin", None) == "background_review" and hasattr(agent, "_review_max_input_tokens"):
+        from agent.background_review import _review_input_token_budget, prepare_review_fallback
+
+        active_system_prompt = prepare_review_fallback(agent, messages, current_turn_user_idx, active_system_prompt)
+        # A tool round may have spent more than the newly selected spare allows.
+        agent._review_input_token_budget = _review_input_token_budget(
+            {"max_input_tokens": agent._review_max_input_tokens}, agent,
+        )
     if _review_input_budget_exhausted(agent):
         _turn_exit_reason = "review_input_budget_exhausted"
         if not agent.quiet_mode:
             agent._safe_print(
                 f"\n⏹️  Review input budget exhausted "
-                f"({int(agent.session_input_tokens):,} tokens) — stopping "
+                f"({int(agent.session_prompt_tokens):,} tokens) — stopping "
                 f"the review tool loop before the next provider call.", diagnostic=True,
             )
         return _verdict("break")

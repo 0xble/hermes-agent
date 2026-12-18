@@ -6,6 +6,7 @@ from time import monotonic
 
 from gateway.session_persistence import authority_persistence
 from persistence.core.errors import AuthorityRefusal
+from gateway.config import Platform
 
 logger = logging.getLogger(__name__)
 # Strong references for fenced admissions whose observer was cancelled.
@@ -16,6 +17,46 @@ def _settled(task):
     _SETTLING.discard(task)
     if not task.cancelled():
         task.exception()  # the observer may already have been cancelled
+
+
+def settlement_event(event):
+    """Keep the delivery anchor intact, but never retry a chain's opener for its tail's failure."""
+    identity = getattr(event, "_post_turn_goal_identity", None)
+    if not isinstance(identity, dict):
+        return event
+    wake = identity.get("terminal_wake")
+    if not wake:
+        return None
+    terminal = copy.copy(event)
+    terminal.metadata = dict(wake)
+    return terminal
+
+
+def pause_failed_goal(session_id, metadata, reason):
+    from hermes_cli.goals import GoalManager, _get_session_db
+    from hermes_cli.session_controls import _wake_session_matches, compression_successor
+
+    stamped = metadata.get("goal_continuation_session_id")
+    instance = metadata.get("goal_continuation_instance")
+    if not stamped or not session_id or instance is None:
+        return
+
+    def settle(conn):
+        if not _wake_session_matches(stamped, session_id, cursor=conn):
+            return
+        target = compression_successor(session_id, cursor=conn) or session_id
+        manager = GoalManager(target, cursor=conn)
+        state = manager.state
+        stamp = metadata.get("goal_continuation_created_at", 0)
+        if (state is not None and state.status == "active" and state.created_at == instance
+                and not state.waiting_since and type(stamp) in (int, float)
+                and max(state.last_turn_at, state.last_wake_control_at) <= stamp):
+            manager.pause(reason, by="system")
+
+    db = _get_session_db()
+    if db is None:
+        raise RuntimeError("goal store unavailable during retry settlement")
+    db.state_meta.transaction(settle)
 
 
 def goal_wait_identity(authority, session_id, state):
@@ -52,6 +93,9 @@ def _route_snapshot(authority, key):
         # or fall back to the public route that preceded the private interval.
         raise _TerminalGoalWait('incognito')
     routing, scope = store._routing_persistence, store._routing_scope()
+    if entry is not None and entry.platform == Platform.LOCAL:
+        # Local chats commit their route in the authority's own store under the empty scope.
+        routing, scope = authority_persistence(authority), ""
     if routing is None:
         raise _TerminalGoalWait('missing_durable_route')
     raw = routing.routing.load_routing_entries(routing_scope=scope).get(key)
@@ -73,10 +117,15 @@ def goal_wait_ack(authority, event):
     metadata = copy.deepcopy(event.metadata)
     key = metadata.get('gateway_session_key')
     session_id, scope, same_store = _route_snapshot(authority, key)
+    owners = {session_id, authority.logical_owner(session_id)}
+    if event.source.platform == Platform.LOCAL and event.source.chat_id:
+        owners.add(event.source.chat_id)
     return GoalWaitAck(session_id=session_id, route_scope=scope, route_key=key, route_in_store=same_store,
                        stamped_session_id=metadata.get('goal_continuation_session_id'),
                        instance=metadata.get('goal_continuation_instance'),
                        waiting_since=metadata.get('goal_waiting_since', 0),
+                       human_owners=tuple(sorted(owners)),
+                       retry_count=metadata.get("gateway_internal_retry_count", 0),
                        fingerprint=metadata.get('goal_continuation_fingerprint'))
 
 
@@ -134,6 +183,14 @@ async def dispatch_goal_wait(runner, adapter, source, key, sid, manager, prompt,
     event.metadata.update(gateway_session_key=key, gateway_session_id=sid, gateway_session_strict=True,
                           goal_continuation_created_at=state.waiting_since,
                           goal_waiting_since=state.waiting_since)
+    # A still-parked wait can survive an edit. Its stable id stays tied to the wait,
+    # but its eventual turn must reflect the decision the watcher actually observed.
+    decision = max(state.last_turn_at, state.last_wake_control_at)
+    if decision > state.waiting_since:
+        event.metadata.update(goal_wait_decision_at=decision, goal_continuation_created_at=decision)
+    if state.waiting_retry_count:
+        # A handed-off failed-turn retry: a second failure pauses instead of retrying again.
+        event.metadata['gateway_internal_retry_count'] = state.waiting_retry_count
     reservation = runner._reserve_background_turn(key, event)
     if reservation is None:
         return
@@ -181,9 +238,14 @@ async def _dispatch_reserved(runner, authority, managed, adapter, source, key, s
                 return
             # Classify unfenceable routes even if capture cannot borrow provenance.
             await runner._run_in_executor_with_context(_route_snapshot, authority, key)
+            def check():
+                from gateway.session_viewer_automation import viewer_driven
+                if source.platform == Platform.LOCAL and viewer_driven(authority, source.chat_id):
+                    raise AuthorityRefusal('admission_conflict', field='goal_viewer')
+
             receipt = await admit_route_wake_receipt(
                 runner, adapter, source, prompt, 'goal-wait', event=event, identity=identity,
-                goal_wait_factory=lambda: goal_wait_ack(authority, event))
+                goal_wait_factory=lambda: goal_wait_ack(authority, event), check=check)
             if receipt is None:
                 _retry_later(runner, sid, identity)
                 return
