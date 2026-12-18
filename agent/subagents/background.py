@@ -927,7 +927,7 @@ def _dispatch_admitted(
         from tools.delegation_resume import RetryAdmissionError
         logger.error("Failed to persist new async delegation %s", delegation_id, exc_info=True)
         no_inline_fallback = managed_recovery or isinstance(exc, RetryAdmissionError)
-        error = f"Failed to persist async delegation{label}: {exc}"
+        error = f"Failed to schedule async delegation{label}: {exc}"
         if managed_recovery:
             error += "; recovery was not started"
         if retry_rearmed:

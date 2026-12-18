@@ -192,11 +192,8 @@ it('keeps an accepted plain send accepted when the journal write fails after it'
     throw new Error('ENOSPC')
   })
 
-  let sent: Promise<boolean> = Promise.resolve(false)
-
   await act(async () => {
-    sent = plain.send('plain words', { composerScope: 'stored-a' })
-    expect(await sent).toBe(true)
+    expect(await plain.send('plain words', { composerScope: 'stored-a' })).toBe(true)
   })
 
   expect(plain.submits()).toHaveLength(1)

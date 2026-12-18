@@ -26,10 +26,10 @@ from gateway.platforms.event import (
     MessageType,
     is_goal_continuation_event,
 )
-from hermes_cli.goal_notices import HIDDEN, notice_level
+from hermes_cli.goal_notices import notice_level
 from gateway.run_background_admission import BACKGROUND_RESERVATION_ATTR
 from gateway.run_loop_acceptance import LOOP_TICK_METADATA, claim_of_identity, loop_tick_id
-from gateway.run_goal_notices import _goal_notice_kind, _goal_notice_outbound_class
+from gateway.run_goal_notices import GatewayGoalNoticeMixin, _goal_notice_kind, _goal_notice_outbound_class
 from gateway.run_goal_wait import pause_failed_goal, settlement_event
 from gateway.session_persistence import authority_persistence
 from gateway.shutdown_goal_wakes import track_goal_settlement
@@ -53,13 +53,6 @@ _GOAL_STOP_PAUSE_REASON = "user-interrupted (/stop)"
 
 # A long loop cadence should not give a runnable but idle goal hours of priority.
 _IDLE_GOAL_LOOP_GRACE_SECONDS = 15 * 60
-
-# The retry runs as a tracked background task so post-delivery callbacks and the next turn do not
-# wait on Telegram's flood window. The shared short-wait helper owns the 15s budget and 0.5s slack;
-# this attempt cap bounds additional traffic when Telegram keeps extending the penalty.
-_GOAL_NOTICE_MAX_ATTEMPTS = 3
-# Goal card kinds that mean the goal stopped making progress. Hidden ones wake the session.
-_STALL_KINDS = frozenset({"blocked", "paused", "failed"})
 
 
 def _admission_row_exists(conn, *, key) -> bool:
@@ -107,7 +100,7 @@ def post_turn_bookkeeping_pending(runner, session_key) -> bool:
     return bool(session_key) and getattr(runner, "_pending_post_turn_bookkeeping", {}).get(session_key, 0) > 0
 
 
-class GatewayGoalsMixin(GatewayLoopWakeMixin):
+class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
     """Goal/heartbeat continuation, post-turn hooks and loop-wakeup watcher methods for GatewayRunner."""
 
     # ── /goal — persistent cross-turn goals (Ralph-style loop) ──────────
@@ -386,112 +379,6 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                 task.add_done_callback(_bg.discard)
         except Exception:
             logger.debug("Failed to start heartbeat poller", exc_info=True)
-
-    def _goal_notice_adapter(self, source: Any):
-        adapter = self._delivery_adapter_for(source)
-        if not adapter:
-            logger.debug("goal continuation: no adapter for %s", getattr(source, "platform", None))
-        return adapter
-
-    def _log_goal_status_notice_failure(
-        self, message: str, error: Any, attempts: int, *, notice_kind: Optional[str] = None,
-    ) -> None:
-        logger.warning(
-            "goal continuation: status send failed notice_kind=%s attempts=%d: %s",
-            notice_kind or _goal_notice_kind(message), attempts, error or "unknown error",
-        )
-
-    def _track_goal_notice_retry(self, task: asyncio.Task) -> None:
-        retain = getattr(self, "_retain_background_task", None)
-        if callable(retain):
-            retain(task)
-            return
-        tasks = getattr(self, "_background_tasks", None)
-        if not isinstance(tasks, set):
-            tasks = self._background_tasks = set()
-        tasks.add(task)
-        task.add_done_callback(tasks.discard)
-
-    async def _hidden_card(self, source: Any, message: str, section: str, stall: Optional[bool]) -> None:
-        """A card ``<section>.notices`` keeps out of chat. Under ``hidden``, a stall card durably
-        wakes the session (hermes_cli/lifecycle_wakes.py) so a stuck goal or loop never goes
-        silent. Other hidden cards only log: the goal or loop row keeps the outcome."""
-        if stall is None:
-            stall = _goal_notice_kind(message) in _STALL_KINDS
-        if not stall or notice_level(section) != HIDDEN:
-            logger.info("%s card hidden: %s", section, message)
-            return
-        session_key = None
-        with suppress(Exception):
-            session_key = self._session_key_for_source(source)
-        store = getattr(self, "session_store", None)
-        if not session_key or store is None:
-            logger.warning("%s stall card hidden with no session to wake: %s", section, message)
-            return
-
-        def record() -> bool:
-            from hermes_cli import lifecycle_wakes
-            entry = store.lookup_by_session_key(session_key)
-            if entry is None:
-                return False
-            return lifecycle_wakes.record_stall(session_key=session_key, session_id=entry.session_id,
-                                                section=section, message=str(message))
-
-        try:
-            queued = await self._run_in_executor_with_context(record)
-        except Exception:
-            logger.warning("%s stall card wake could not be recorded: %s", section, message, exc_info=True)
-            return
-        logger.info("%s stall card hidden; %s: %s", section,
-                    "session wake queued" if queued else "already woke recently", message)
-
-    async def _retry_goal_status_notice(
-        self, source: Any, message: str, metadata: Any, wait: float, already_waited: float,
-        attempts: int, notice_kind: Optional[str] = None, *, section: str = "goals",
-    ) -> None:
-        from gateway.delivery_ledger import short_flood_wait
-
-        error: Any = "retry attempts exhausted"
-        while attempts < _GOAL_NOTICE_MAX_ATTEMPTS:
-            try:
-                await asyncio.sleep(wait)
-            except asyncio.CancelledError:
-                logger.warning(
-                    "goal continuation: status retry cancelled notice_kind=%s attempts=%d",
-                    notice_kind or _goal_notice_kind(message), attempts,
-                )
-                raise
-            if notice_level(section) != "all":
-                return
-            adapter = self._goal_notice_adapter(source)
-            if not adapter:
-                self._log_goal_status_notice_failure(
-                    message, "delivery adapter unavailable", attempts, notice_kind=notice_kind,
-                )
-                return
-            try:
-                from gateway.platforms.base import outbound_class
-                # The retry task runs after the first send's class context exited.
-                with outbound_class(_goal_notice_outbound_class(message, notice_kind)):
-                    result = await adapter.send(source.chat_id, message, metadata=metadata)
-            except Exception as exc:
-                error = exc
-                result = None
-            else:
-                if result is None or getattr(result, "success", True):
-                    return
-                error = getattr(result, "error", "unknown error")
-            attempts += 1
-            next_wait = short_flood_wait(error, already_waited)
-            if next_wait is None:
-                self._log_goal_status_notice_failure(
-                    message, error, attempts, notice_kind=notice_kind,
-                )
-                return
-            already_waited += next_wait
-            wait = next_wait
-
-        self._log_goal_status_notice_failure(message, error, attempts, notice_kind=notice_kind)
 
     async def _send_goal_status_notice(
         self, source: Any, message: str, *, notice_kind: Optional[str] = None, section: str = "goals",

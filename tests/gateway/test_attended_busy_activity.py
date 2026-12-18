@@ -112,15 +112,16 @@ async def test_only_human_receipts_are_stamped_without_blocking(busy_activity, m
     runner, event, key, state = busy_activity
     if path == "command":
         event.text = "/status"
-    if kind == "relay":
-        event.text = "[relay from=hermes:default/other]\nFYI"
-        event.metadata = {"notification_origin": "relay_delivery"}
-    elif kind == "goal":
-        event.internal = True
-    elif kind == "process":
-        event.metadata = {"kind": "process_notification"}
-    elif kind == "bot":
-        event.source.is_bot = True
+    match kind:
+        case "relay":
+            event.text = "[relay from=hermes:default/other]\nFYI"
+            event.metadata = {"notification_origin": "relay_delivery"}
+        case "goal":
+            event.internal = True
+        case "process":
+            event.metadata = {"kind": "process_notification"}
+        case "bot":
+            event.source.is_bot = True
     before = time.time()
     await _receive(busy_activity, path, mode, monkeypatch)
     received = time.time()

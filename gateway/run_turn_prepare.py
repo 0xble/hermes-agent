@@ -343,6 +343,45 @@ def load_runtime_for_source(runner, **kwargs):
     return runner._load_session_agent_runtime(**kwargs, config=config)
 
 
+def _pinned_fallback_route(override, user_config):
+    """Look for the same explicit model on another configured provider."""
+    from hermes_cli.fallback_config import get_fallback_chain, same_model_fallbacks
+    from hermes_cli.fallback_config import (
+        effective_runtime_provider, pre_agent_fallback_notice, resolve_entry_api_key,
+    )
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    from gateway.run import _runtime_agent_kwargs
+    for fallback in same_model_fallbacks(get_fallback_chain(user_config), override["model"]):
+        try:
+            fallback_kwargs = {
+                "requested": fallback["provider"], "target_model": fallback["model"],
+            }
+            if fallback.get("base_url"):
+                fallback_kwargs["explicit_base_url"] = fallback["base_url"]
+            if fallback_key := resolve_entry_api_key(fallback):
+                fallback_kwargs["explicit_api_key"] = fallback_key
+            resolved_fallback = resolve_runtime_provider(**fallback_kwargs)
+            resolved_fallback["provider"] = effective_runtime_provider(fallback, resolved_fallback)
+            fallback_runtime = {
+                **_runtime_agent_kwargs(resolved_fallback),
+                "capabilities": dict(resolved_fallback.get("capabilities") or {}),
+            }
+        except Exception as exc:  # health: allow BLE001 -- malformed or unavailable fallback entries are skipped
+            logger.debug("Pinned same-model fallback entry unavailable: %s", exc)
+            continue
+        fallback_runtime["model_pinned"] = True
+        fallback_runtime["_preflight_fallback"] = {
+            "requested_model": override["model"],
+            "fallback_model": fallback["model"],
+            "fallback_reason": "credentials_unavailable",
+        }
+        notice = pre_agent_fallback_notice(
+            override.get("provider"), override["model"],
+            fallback.get("provider"), fallback["model"])
+        return fallback["model"], fallback_runtime, notice, False
+    return None
+
+
 def load_session_agent_runtime(*, runner=None, source, skey, user_config, config, override, last_model, model_role=None):
     """Resolve a detached route snapshot; the caller owns the session-state commit."""
     from gateway.run import (
@@ -368,40 +407,9 @@ def load_session_agent_runtime(*, runner=None, source, skey, user_config, config
             # Never pair an explicitly picked model with the default provider's credentials.
             logger.warning("Session /model override provider %s unavailable: %s", override["provider"], exc)
             if override.get("model"):
-                from hermes_cli.fallback_config import get_fallback_chain, same_model_fallbacks
-                from hermes_cli.fallback_config import (
-                    effective_runtime_provider, pre_agent_fallback_notice, resolve_entry_api_key,
-                )
-                from hermes_cli.runtime_provider import resolve_runtime_provider
-                from gateway.run import _runtime_agent_kwargs
-                for fallback in same_model_fallbacks(get_fallback_chain(user_config), override["model"]):
-                    try:
-                        fallback_kwargs = {
-                            "requested": fallback["provider"], "target_model": fallback["model"],
-                        }
-                        if fallback.get("base_url"):
-                            fallback_kwargs["explicit_base_url"] = fallback["base_url"]
-                        if fallback_key := resolve_entry_api_key(fallback):
-                            fallback_kwargs["explicit_api_key"] = fallback_key
-                        resolved_fallback = resolve_runtime_provider(**fallback_kwargs)
-                        resolved_fallback["provider"] = effective_runtime_provider(fallback, resolved_fallback)
-                        fallback_runtime = {
-                            **_runtime_agent_kwargs(resolved_fallback),
-                            "capabilities": dict(resolved_fallback.get("capabilities") or {}),
-                        }
-                    except Exception as exc:  # health: allow BLE001 -- malformed or unavailable fallback entries are skipped
-                        logger.debug("Pinned same-model fallback entry unavailable: %s", exc)
-                        continue
-                    fallback_runtime["model_pinned"] = True
-                    fallback_runtime["_preflight_fallback"] = {
-                        "requested_model": override["model"],
-                        "fallback_model": fallback["model"],
-                        "fallback_reason": "credentials_unavailable",
-                    }
-                    notice = pre_agent_fallback_notice(
-                        override.get("provider"), override["model"],
-                        fallback.get("provider"), fallback["model"])
-                    return fallback["model"], fallback_runtime, notice, False
+                selected = _pinned_fallback_route(override, user_config)
+                if selected is not None:
+                    return selected
                 raise  # An explicit model has no eligible same-model route.
             unavailable_override, override = override, None
     ch = _channel_override(config, source)

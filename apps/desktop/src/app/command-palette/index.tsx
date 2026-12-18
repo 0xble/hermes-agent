@@ -708,6 +708,26 @@ function usePaletteInputs() {
   }
 }
 
+function usePaletteSelectModifiers() {
+  // cmdk's onSelect doesn't forward the triggering event — keep the last
+  // click/keydown modifiers so session rows can honour ⌘-Enter / ⌘-click.
+  const lastSelectMods = useRef<{ ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }>({
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false
+  })
+
+  const noteSelectMods = (event: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }) => {
+    lastSelectMods.current = {
+      ctrlKey: event.ctrlKey,
+      metaKey: event.metaKey,
+      shiftKey: event.shiftKey
+    }
+  }
+
+  return { lastSelectMods, noteSelectMods }
+}
+
 function CommandPaletteBody({ onExited }: { onExited: () => void }) {
   useEnsurePaletteProjects()
   const { t, locale } = useI18n()
@@ -739,21 +759,7 @@ function CommandPaletteBody({ onExited }: { onExited: () => void }) {
 
   const updateVersionLabel = useUpdateRowLabel()
 
-  // cmdk's onSelect doesn't forward the triggering event — keep the last
-  // click/keydown modifiers so session rows can honour ⌘-Enter / ⌘-click.
-  const lastSelectMods = useRef<{ ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }>({
-    ctrlKey: false,
-    metaKey: false,
-    shiftKey: false
-  })
-
-  const noteSelectMods = (event: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }) => {
-    lastSelectMods.current = {
-      ctrlKey: event.ctrlKey,
-      metaKey: event.metaKey,
-      shiftKey: event.shiftKey
-    }
-  }
+  const { lastSelectMods, noteSelectMods } = usePaletteSelectModifiers()
 
   const modHeld = useModHeld()
 

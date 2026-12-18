@@ -37,6 +37,17 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("gateway.run")
 
+
+def _reset_followup_tts(adapter, session_key, run_generation) -> None:
+    # Clear the prior turn's streaming-TTS completion marker so the recursive turn isn't suppressed (#60671).
+    _completed_turns = getattr(adapter, "_streaming_tts_completed_turns", None)
+    _prior_key = getattr(adapter, "_streaming_tts_turn_key", None)
+    if _completed_turns is not None and callable(_prior_key) and session_key and run_generation is not None:
+        _pk = _prior_key(session_key, run_generation)
+        if _pk:
+            _completed_turns.discard(_pk)
+
+
 class GatewayTurnExecutionMixin:
     def _run_agent_build_turn_context(
         self, disp: GatewayRunner._RunAgentDisplay, AIAgent: Any, *, message: str, source: SessionSource,
@@ -935,14 +946,8 @@ class GatewayTurnExecutionMixin:
         next_display_kind = prepared["next_display_kind"]
         next_reply_expected = prepared["next_reply_expected"]
 
-        # Clear the prior turn's streaming-TTS completion marker so the recursive turn isn't suppressed (#60671).
         _clear_adapter = self._delivery_adapter_for(source)
-        _completed_turns = getattr(_clear_adapter, "_streaming_tts_completed_turns", None)
-        _prior_key = getattr(_clear_adapter, "_streaming_tts_turn_key", None)
-        if _completed_turns is not None and callable(_prior_key) and session_key and run_generation is not None:
-            _pk = _prior_key(session_key, run_generation)
-            if _pk:
-                _completed_turns.discard(_pk)
+        _reset_followup_tts(_clear_adapter, session_key, run_generation)
 
         # Restart the typing indicator; the outer typing task may be stale. A machine follow-up (cron,
         # kanban, goal wake) drained behind a busy session stays quiet, like the idle-adapter start.

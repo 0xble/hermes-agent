@@ -602,8 +602,8 @@ def migrate_goal_to_session(old_session_id: str, new_session_id: str, *, reason:
             return False
         logger.debug("GoalManager: migrated goal %s -> %s (%s)", old_session_id, new_session_id, reason or "rotation")
         return True
-    except Exception as exc:  # pragma: no cover - defensive
-        logger.debug("GoalManager: goal migration failed: %s", exc)
+    except Exception:  # pragma: no cover - defensive
+        logger.debug("GoalManager: goal migration failed", exc_info=True)
         return False
 
 

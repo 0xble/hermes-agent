@@ -413,12 +413,13 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
         has_assistant_detail = role == "assistant" and any(m.get(key) for key in _HISTORY_ASSISTANT_DETAIL_KEYS)
         if not content_text.strip() and not has_assistant_detail:
             continue
+        msg = {"role": role, "text": content_text}
         if role == "assistant":
             # Display projection only: stored context keeps its markers, the reader sees the
             # block bodies in place, exactly as the live reply rendered them.
             from gateway.copy_blocks import render_copy_blocks_inline
-            content_text = render_copy_blocks_inline(content_text)
-        msg = {"role": role, "text": content_text}
+            msg["text"] = content_text = render_copy_blocks_inline(content_text)
+            msg.update((key, m[key]) for key in _HISTORY_ASSISTANT_DETAIL_KEYS if m.get(key) is not None)
         # Authoring time (Unix seconds) for display.timestamps; display-only.
         # Display-only: never fed back into model context. See #41531.
         ts = m.get("timestamp")
@@ -431,8 +432,6 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
         invocation = _skill_scaffold_projection(content_text) if role == "user" else ""
         if invocation:
             msg.update(text=invocation, display_kind="skill_invocation")
-        if role == "assistant":
-            msg.update((key, m[key]) for key in _HISTORY_ASSISTANT_DETAIL_KEYS if m.get(key) is not None)
         # Display-only timeline metadata (model switches, delegation events).
         display_kind = m.get("display_kind") or _legacy_display_kind(role, content_text)
         if display_kind:

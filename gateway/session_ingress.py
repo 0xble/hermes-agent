@@ -603,6 +603,24 @@ async def execute_admission(authority, ref, row):
         return await _execute_claimed(authority, ref, row)
 
 
+def _route_post_delivery(authority, admission_id, post_delivery, *, native):
+    waiter = authority.waiters.get(admission_id)
+    if post_delivery is not None and native and waiter is not None and not waiter.done():
+        # The live waiter sends this reply, so its sender fires the cleanup after that send.
+        # Every waiter does, not only the first message's adapter lifecycle: a busy follow-up's
+        # observer (``dispatch_shared_busy``) never unwinds one (2026-10-31, stale tool cards).
+        _registry(authority, 'waiter_post_deliveries')[admission_id] = post_delivery
+        _claim(post_delivery)
+    elif post_delivery is not None and native:
+        # The waiter was already released (a pause, /stop) and claims nothing now.
+        _fire_post_delivery(post_delivery)
+    elif post_delivery is not None:
+        # Even a silent or failed handler still awaits the drain's terminal commit. Keep its
+        # cleanup owned until settlement, rather than firing while the admission is started.
+        _registry(authority, 'post_deliveries')[admission_id] = post_delivery
+        _claim(post_delivery)
+
+
 async def _execute_claimed(authority, ref, row):
     raw = authority.take_admission_raw(row['admission_id'])  # every path below ends the row
     answered, answer = await _resume_or_note(authority, ref, row)
@@ -740,22 +758,7 @@ async def _execute_claimed(authority, ref, row):
             return response
     finally:
         _take_post_delivery(authority, row['admission_id'], event, route, native=native)
-        post_delivery = captured.get('post_delivery')
-        waiter = authority.waiters.get(row['admission_id'])
-        if post_delivery is not None and native and waiter is not None and not waiter.done():
-            # The live waiter sends this reply, so its sender fires the cleanup after that send.
-            # Every waiter does, not only the first message's adapter lifecycle: a busy follow-up's
-            # observer (``dispatch_shared_busy``) never unwinds one (2026-10-31, stale tool cards).
-            _registry(authority, 'waiter_post_deliveries')[row['admission_id']] = post_delivery
-            _claim(post_delivery)
-        elif post_delivery is not None and native:
-            # The waiter was already released (a pause, /stop) and claims nothing now.
-            _fire_post_delivery(post_delivery)
-        elif post_delivery is not None:
-            # Even a silent or failed handler still awaits the drain's terminal commit. Keep its
-            # cleanup owned until settlement, rather than firing while the admission is started.
-            _registry(authority, 'post_deliveries')[row['admission_id']] = post_delivery
-            _claim(post_delivery)
+        _route_post_delivery(authority, row['admission_id'], captured.get('post_delivery'), native=native)
         if not handed:
             await _release_turn_marker(authority, event)
         executing_admission.reset(token)

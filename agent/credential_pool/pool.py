@@ -642,8 +642,8 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
                 )
                 self._replace_entry(entry, stored)
                 return stored
-        except Exception as exc:
-            logger.debug("Failed to sync %s OAuth entry from credential pool: %s", display, exc)
+        except Exception as exc:  # health: allow BLE001 -- an unreadable provider row leaves the in-memory entry intact. Provider errors may contain tokens
+            logger.debug("Failed to sync %s OAuth entry from credential pool: %s", display, type(exc).__name__)
         return entry
 
     _sync_anthropic_entry_from_pool_store = _sync_entry_from_pool_store
@@ -802,8 +802,8 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
                 else:
                     _store_provider_state(auth_store, self.provider, state, set_active=False)
                     _save_auth_store(auth_store)
-        except Exception as exc:
-            logger.debug("Failed to sync %s pool entry back to auth store: %s", self.provider, exc)
+        except Exception as exc:  # health: allow BLE001 -- best-effort writeback must not discard an already rotated in-memory token. Provider errors may contain tokens
+            logger.debug("Failed to sync %s pool entry back to auth store: %s", self.provider, type(exc).__name__)
         return True
 
     def _apply_entry_to_singleton_state(self, entry: PooledCredential, state: dict[str, Any]) -> bool:
@@ -1303,8 +1303,8 @@ class CredentialPool(CredentialPoolSelectionMixin, CredentialPoolAdminMixin, Cre
         try:
             row = persisted_row(read_credential_pool(self.provider), entry.id)
             cleared = _parse_absolute_timestamp(row.get("status_cleared_at"))
-        except Exception as exc:
-            logger.debug("Pool entry %s: could not read reset marker: %s", entry.id, exc)
+        except Exception as exc:  # health: allow BLE001 -- an unavailable reset marker cannot authorize clearing a cooldown. Provider errors may contain tokens
+            logger.debug("Pool entry %s: could not read reset marker: %s", entry.id, type(exc).__name__)
             return None
         if not cleared or cleared <= (entry.last_status_at or 0.0):
             return None

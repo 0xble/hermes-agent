@@ -95,7 +95,7 @@ async def _skip_retired_input(adapter, update: Update) -> bool:
                     chat_id=chat.id, message_thread_id=thread,
                     text="Incognito mode has been retired. I skipped this message. Start a new topic for a saved conversation.",
                 )
-            except Exception:
+            except Exception:  # health: allow BLE001 -- suppress the retired input even if the notice fails, without logging private request data
                 logger.warning("[Telegram] Could not send the retirement notice")
     return True
 

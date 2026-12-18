@@ -73,6 +73,30 @@ The v1.0.0 merge raised the hosted ratchet on lines the fork did not author. Eac
 - **Desktop TypeScript CC (3 functions).** The code is upstream's, unmodified. Each is annotated
   `# health: allow CC` and retires with the next upstream decomposition of that file.
 
+## Release integration boundaries
+
+Keep goal notice retries and hidden-card handling in `gateway/run_goal_notices.py`.
+The runner inherits those methods. The session query filters use the same
+`escape_like` function as their callers. The background dispatch summary, prior
+turn speech reset, pinned provider fallback, post-delivery cleanup and empty-session
+reap each preserve the caller's ordering and failure behavior. The desktop palette
+keeps the same modifier key state across renders. Its send test asserts the actual
+success value even when the underlying result type also permits a dropped message.
+
+A provider callback or Telegram request can raise with a credential or private
+payload in its text. The narrow catch boundaries in the credential pool, provider
+status and Telegram handlers deliberately avoid raw tracebacks. Pool diagnostics
+identify the error type. A failed retirement notice cannot admit a private message.
+Goal migration failures retain their traceback.
+
+Contract tests: `tests/tools/test_async_delegation_child_recovery.py`,
+  `tests/gateway/test_goal_status_notice.py`,
+  `tests/gateway/test_attended_busy_activity.py`,
+  `tests/gateway/test_pre_agent_fallback_notice.py`,
+  `tests/gateway/test_execute_claimed_cancel_stamp.py`,
+  `tests/persistence_sqlite/housekeeping/test_auto_prune_and_vacuum.py` and
+  `tests/contracts/conversation/test_sessions_contract.py`.
+
 ## Retirement and rollback
 
 Retire when a later frozen upstream baseline includes equivalent decomposition.

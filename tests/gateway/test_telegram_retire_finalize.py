@@ -571,8 +571,8 @@ async def test_absent_merge_without_saved_destination_surfaces_missing_receipt(r
     assert state["disposition"]["status"] == "merge_receipt_missing"
     assert state["disposition"]["generation"] == "gen" and "Successor" in state["disposition"]["message"]
     assert state["handoffs"] == {"context:next": context}
-    assert r.db.get_telegram_topic_binding(chat_id="101", thread_id="17") is not None
-    assert r.db.get_session(r.entry.session_id)["session_key"] == r.entry.session_key
+    assert r.db.routing.get_topic_binding(chat_id="101", thread_id="17") is not None
+    assert r.db.sessions.get(r.entry.session_id).session_key == r.entry.session_key
     observed = state["disposition"]["observed_at"]
     await retire.resume_all(r.runner)
     assert (await retire.load(r.runner, r.source))["disposition"]["observed_at"] == observed
@@ -746,8 +746,16 @@ async def test_in_band_drain_drops_a_preparation_queued_before_the_hold(runtime,
     monkeypatch.setattr(ack, "_run_followup_processing_hook", hook)
     turn = TurnState(event=preparation)
     runner = r.runner
+    from types import MethodType
+    from gateway.run_busy import GatewayBusySessionMixin
+    from gateway.run_inbound import GatewayInboundMixin
+
+    for method in ("_follow_up_turn_scope", "_follow_up_turn_event", "_rotate_durable_active_turn", "_turn_resume_skipped"):
+        setattr(runner, method, MethodType(getattr(GatewayBusySessionMixin, method), runner))
+    runner._reply_is_private = MethodType(GatewayInboundMixin._reply_is_private, runner)
     runner._MAX_INTERRUPT_DEPTH = 5
-    runner._session_state = lambda _: SimpleNamespace(turn=turn, conversation=SimpleNamespace())
+    session = SimpleNamespace(turn=turn, conversation=SimpleNamespace())
+    runner._session_state = runner._peek_session_state = lambda _: session
     runner._run_in_executor_with_context = in_executor
     runner._prepare_profile_scoped_inbound_message_text = AsyncMock(side_effect=lambda **kw: kw["event"].text)
     runner._reply_anchor_for_event = lambda event: None

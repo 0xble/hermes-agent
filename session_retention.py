@@ -207,6 +207,26 @@ def _seconds_since(now: float, raw) -> Optional[float]:
         return None
 
 
+def _reap_empty_sessions(store, store_home, sessions_dir, media_root: str) -> int:
+    # Stale open-empty reconciliation before the orphan sweep: an empty row of a fire-driven
+    # source holds nothing to resume, so it is deleted outright (past STALE_OPEN_EMPTY_MIN_AGE,
+    # under the write guards) instead of waiting out the sweep's retention-day window while its
+    # open row keeps weighing on every live-session iteration. Isolated like the VACUUM step:
+    # a failing reap must not starve the sweep or the throttle stamp below it.
+    try:
+        reaped = store.maintenance.prune_stale_open_empty_sessions(media_root=media_root)
+    except Exception as exc:  # health: allow BLE001 -- a failing reap never blocks the sweep
+        reaped = getattr(exc, "committed_ids", ())
+        logger.warning("state.db stale open-empty reap failed: %s", exc)
+    if reaped:
+        logger.info("state.db auto-maintenance: deleted %d stale open empty session(s)", len(reaped))
+        try:
+            _finish_prune(store, store_home, sessions_dir, reaped)
+        except Exception as exc:  # health: allow BLE001 -- cleanup must not block the orphan sweep
+            logger.warning("state.db stale open-empty reap failed: %s", exc)
+    return len(reaped)
+
+
 def run_auto_prune_and_vacuum(
     store, admin: StoreAdmin | AdminUnsupported | None, *, store_home, media_root: str, retention_days: int = 90, min_interval_hours: int = 24, vacuum: bool = True,
     sessions_dir: Optional[Path] = None, min_vacuum_interval_days: int = 30,
@@ -283,24 +303,8 @@ def run_auto_prune_and_vacuum(
         if outcome.incomplete:
             result["incomplete"] = True
             return result
-        # Stale open-empty reconciliation before the orphan sweep: an empty row of a fire-driven
-        # source holds nothing to resume, so it is deleted outright (past STALE_OPEN_EMPTY_MIN_AGE,
-        # under the write guards) instead of waiting out the sweep's retention-day window while its
-        # open row keeps weighing on every live-session iteration. Isolated like the VACUUM step:
-        # a failing reap must not starve the sweep or the throttle stamp below it.
         report_startup_progress(900.0, phase="state_db_auto_open_empty_reap")
-        try:
-            reaped = store.maintenance.prune_stale_open_empty_sessions(media_root=media_root)
-        except Exception as exc:  # health: allow BLE001 -- a failing reap never blocks the sweep
-            reaped = getattr(exc, "committed_ids", ())
-            logger.warning("state.db stale open-empty reap failed: %s", exc)
-        if reaped:
-            logger.info("state.db auto-maintenance: deleted %d stale open empty session(s)", len(reaped))
-            try:
-                _finish_prune(store, store_home, sessions_dir, reaped)
-            except Exception as exc:  # health: allow BLE001 -- cleanup must not block the orphan sweep
-                logger.warning("state.db stale open-empty reap failed: %s", exc)
-        result["reaped_open_empty"] = reaped_count = len(reaped)
+        result["reaped_open_empty"] = reaped_count = _reap_empty_sessions(store, store_home, sessions_dir, media_root)
         report_startup_progress(900.0, phase="state_db_auto_sweep")
         closed = store.maintenance.sweep_orphaned_sessions(
             max_idle_seconds=float(retention_days) * 86400.0,

@@ -6473,7 +6473,7 @@ class TelegramAdapter(TelegramProgressMixin, TelegramContactMixin, TelegramHeldI
                 try:  # the retry is a second request: it spends its own slot of the shared draft budget
                     await _action()
                     return
-                except Exception as fallback_exc:
+                except Exception as fallback_exc:  # health: allow BLE001 -- cosmetic fallback, never expose a bot request URL in a traceback
                     if _flood_window.note_flood(self, chat_id, fallback_exc):
                         return
                     if self._is_transient_typing_error(fallback_exc):

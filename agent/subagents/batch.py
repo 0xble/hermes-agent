@@ -579,6 +579,30 @@ def _reject_inline_recovery(batch: _Batch) -> Optional[str]:
     return json.dumps({"status": "rejected", "error": error}, ensure_ascii=False)
 
 
+def _background_dispatch_result(
+    batch: _Batch, dispatched: list[tuple[_Batch, str]], queued: list[tuple[_Batch, str]], inline_results: list[dict],
+) -> str:
+    if queued and not dispatched:
+        payload = _dispatched_payload(batch, queued, include_controls=False)
+        if len(queued) == 1:
+            payload["delegation_id"] = queued[0][1]
+        payload["queued_units"] = [uid for _, uid in queued]
+        payload["status"] = "queued"
+        payload["note"] = (
+            "The delegation is queued because the async pool is at capacity. It will start automatically "
+            "when a slot frees, and its result will re-enter the conversation. Do not poll or re-dispatch it. "
+            "Queued units are controlled by their delegation_id, not a subagent_id. " + _WAITING_USER_NOTE
+        )
+        payload["queue_reason"] = "async pool capacity"
+        return json.dumps(payload, ensure_ascii=False)
+    payload = _dispatched_payload(batch, dispatched, include_controls=not queued)
+    if queued:
+        payload["queued_units"] = [uid for _, uid in queued]
+    if inline_results:
+        payload["inline_results"] = inline_results
+    return json.dumps(payload, ensure_ascii=False)
+
+
 def _dispatch_background(batch: _Batch) -> str:
     """Dispatch the call as independent async units (see ``_units_of``) and return the tool result JSON. Every unit
     of one call shares ONE pool slot (``slot_key``), so grouping never changes capacity accounting. A full pool
@@ -690,25 +714,7 @@ def _dispatch_background(batch: _Batch) -> str:
                        k + 1, len(units), dispatch.get("error"))
         _restore_parent_cancellation(unit)
         inline_results.extend(_execute_and_aggregate(unit)["results"])
-    if queued and not dispatched:
-        payload = _dispatched_payload(batch, queued, include_controls=False)
-        if len(queued) == 1:
-            payload["delegation_id"] = queued[0][1]
-        payload["queued_units"] = [uid for _, uid in queued]
-        payload["status"] = "queued"
-        payload["note"] = (
-            "The delegation is queued because the async pool is at capacity. It will start automatically "
-            "when a slot frees, and its result will re-enter the conversation. Do not poll or re-dispatch it. "
-            "Queued units are controlled by their delegation_id, not a subagent_id. " + _WAITING_USER_NOTE
-        )
-        payload["queue_reason"] = "async pool capacity"
-        return json.dumps(payload, ensure_ascii=False)
-    payload = _dispatched_payload(batch, dispatched, include_controls=not queued)
-    if queued:
-        payload["queued_units"] = [uid for _, uid in queued]
-    if inline_results:
-        payload["inline_results"] = inline_results
-    return json.dumps(payload, ensure_ascii=False)
+    return _background_dispatch_result(batch, dispatched, queued, inline_results)
 
 def _refuse_detached_only(batch: _Batch, why: str, *, cleaned: bool = False) -> str:
     """A detached-only batch that cannot detach: nothing ran, its children are released."""
