@@ -280,11 +280,12 @@ def _restart_dead_drain(authority, ref):
     if task.exception() is None or isinstance(task.exception(), RuntimeStoreError):
         return
     # Checked after the poll's read: shutdown or retirement may have begun while it waited, and its
-    # one-time task join must not miss a pump started behind it.
+    # one-time task join must not miss a pump started behind it. Strict check: a released handover
+    # still finishes this owner's chats, but a queued fire belongs to its successor.
     from gateway.session_authorities import require_serving
     try:
         require_serving(authority)
-        authority._require_admission_open(owned_work=True)
+        authority._require_admission_open()
     except RuntimeStoreError:
         return
     logging.getLogger(__name__).warning('Restarting dead drain for queued cron session %s', ref.session_id)

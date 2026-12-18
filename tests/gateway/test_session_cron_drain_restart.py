@@ -209,7 +209,7 @@ async def test_cancel_and_rearmed_start_never_both_run_the_fire(real_drain, monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('stopping', ['retiring', 'retired', 'draining'])
+@pytest.mark.parametrize('stopping', ['retiring', 'retired', 'draining', 'handover'])
 async def test_a_poll_that_shutdown_or_retirement_overtakes_starts_no_pump(owner, monkeypatch, stopping):
     from gateway import session_cron
     authority, scheduled = owner
@@ -223,6 +223,11 @@ async def test_a_poll_that_shutdown_or_retirement_overtakes_starts_no_pump(owner
         # Retirement's one-time task join runs while the poll waits on its read.
         if stopping == 'draining':
             authority.runner._draining = True
+        elif stopping == 'handover':
+            # A zero-cut handover released its token lock and has no stop task yet: it still
+            # finishes its own chats, but the queued fire is left for the successor.
+            authority.runner._draining = True
+            authority.runner._zero_cut_handover_state = {'token_lock_released': True}
         else:
             setattr(authority, stopping, True)
         return read(*args)
