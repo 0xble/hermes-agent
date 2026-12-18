@@ -148,8 +148,11 @@ def test_dry_run_writes_no_event(kanban_home, all_assignees_spawnable, monkeypat
 
 
 def test_admission_names_host_load(kanban_home, all_assignees_spawnable, monkeypatch):
-    monkeypatch.setattr(kbd, "_host_load_sample", lambda: (90.0, 28))
-    monkeypatch.setattr(kbd, "configured_max_load_per_cpu", lambda: 1.5)
+    # ready_admission imports the dispatcher at call time; other tests reload it, so patch the live module.
+    import importlib
+    live = importlib.import_module("hermes_cli.kanban_db_dispatch")
+    monkeypatch.setattr(live, "_host_load_sample", lambda: (90.0, 28))
+    monkeypatch.setattr(live, "configured_max_load_per_cpu", lambda: 1.5)
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="t", assignee="worker")
         admission = kba.ready_admission(conn)
