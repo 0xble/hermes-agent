@@ -19,7 +19,7 @@ from terminal_backends.backends import (
     _local_config_from_config,
     _ssh_config_from_config,
 )
-from terminal_backends.config import _quiet
+from terminal_backends.config import _is_container_backend, _quiet
 from terminal_backends.environment_foreground import kill_live_foreground_processes
 from terminal_backends.teardown_scope import owner_scope, wait_for_finalizers
 
@@ -34,7 +34,6 @@ def _create_configured_env(
     """``_create_environment`` with the ssh/local/container kwargs shaped from *config*
     (shared by the terminal tool, the file tools and the lazy :func:`ensure_task_env` bring-up)."""
     from terminal_backends.backends import _create_environment
-    from terminal_backends.config import _is_container_backend
     ssh_cfg = None
     if env_type == "ssh":
         if overrides is None:
