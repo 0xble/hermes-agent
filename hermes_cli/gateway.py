@@ -2043,13 +2043,32 @@ def _systemd_operational(system: bool = False) -> bool:
     return result.stdout.strip().lower() in {"running", "degraded", "starting", "initializing"}
 
 
+def _configured_bus_available(address: str | None) -> bool:
+    """An explicit local D-Bus path may be stale. Leave other transports to systemctl."""
+    if not address:
+        return False
+    if address.startswith("unix:path=/") and not any(c in address for c in ",;%"):
+        return _path_exists_safe(Path(address.removeprefix("unix:path=")))
+    return True
+
+
 def supports_systemd_services() -> bool:
     if not is_linux() or is_termux() or shutil.which("systemctl") is None:
         return False
     if is_wsl():
         return _wsl_systemd_operational()
     if is_container():
-        # A container whose init is systemd (nspawn, some k8s pods) behaves like a host.
+        # Bare containers can ship systemctl without any service manager. A CLI
+        # auto-start must not contact one just to discover that no bus exists.
+        if not (
+            _user_systemd_socket_ready()
+            or _configured_bus_available(os.environ.get("DBUS_SESSION_BUS_ADDRESS"))
+            or _configured_bus_available(os.environ.get("DBUS_SYSTEM_BUS_ADDRESS"))
+            or _path_exists_safe(Path("/run/systemd/system"))
+            or _path_exists_safe(Path("/run/dbus/system_bus_socket"))
+            or _path_exists_safe(Path("/run/systemd/private"))
+        ):
+            return False
         return _systemd_operational(system=False) or _systemd_operational(system=True)
     return True
 
@@ -3489,7 +3508,7 @@ def _gateway_timeout_setting(env_var: str, key: str, parse) -> float:
     env_raw = os.getenv(env_var)
     if env_raw is not None and str(env_raw).strip() != "":
         return parse(env_raw)
-    cfg = read_raw_config()
+    cfg = gateway_service_writes.timeout_config(read_raw_config)
     gateway_cfg = cfg.get("gateway", {}) if isinstance(cfg, dict) else {}
     if isinstance(gateway_cfg, dict) and key in gateway_cfg:
         return parse(gateway_cfg.get(key))

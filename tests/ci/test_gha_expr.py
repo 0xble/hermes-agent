@@ -1,12 +1,11 @@
 """The workflow expression evaluator models format() and object filters as Actions does."""
-from pathlib import Path
-
 import pytest
 from ruamel.yaml import YAML
 
 from tests.ci import _gha_expr as gha
+from tests.ci.workflow_steps import workflow_path
 
-DOCKER = Path(__file__).resolve().parents[2] / ".github/workflows/docker.yml"
+DOCKER = workflow_path("docker.yml")
 
 
 def test_format_substitutes_positional_values():

@@ -8,7 +8,6 @@ Docker and publication jobs, planners, and jobs that are green or absent are nev
 """
 import json
 import re
-from pathlib import Path
 
 import pytest
 
@@ -24,23 +23,6 @@ CI_JOB = "Full CI pipeline / Python tests / Run tests (1/6)"
 REQUIRED = ["admit", "ci", "install-e2e", "candidates-win32-x64"]
 COMMIT = "c" * 40
 RUN_ID = 777
-
-
-@pytest.fixture(autouse=True)
-def release_workflows(monkeypatch):
-    """Use the pinned upstream graph on forks without the release controller."""
-    if (workflow_jobs.WORKFLOWS / workflow_jobs.ROOT).is_file():
-        yield
-        return
-    fixtures = Path(__file__).resolve().parents[1] / "fixtures/upstream_release_workflows"
-    monkeypatch.setattr(workflow_jobs, "WORKFLOWS", fixtures)
-    workflow_jobs.jobs_of.cache_clear()
-    workflow_jobs.root.cache_clear()
-    try:
-        yield
-    finally:
-        workflow_jobs.jobs_of.cache_clear()
-        workflow_jobs.root.cache_clear()
 
 
 def _waiver(**overrides) -> dict:

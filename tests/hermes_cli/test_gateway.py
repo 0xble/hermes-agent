@@ -309,9 +309,19 @@ class TestContainerSystemdSupport:
         monkeypatch.setattr(gateway, "is_wsl", lambda: False)
         monkeypatch.setattr(gateway, "is_container", lambda: True)
         monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/systemctl")
+        monkeypatch.setattr(gateway, "_user_systemd_socket_ready", lambda: True)
         monkeypatch.setattr(gateway, "_systemd_operational", lambda system=False: not system)
 
         assert gateway.supports_systemd_services() is True
+
+
+def test_local_bus_address_requires_a_live_path(tmp_path):
+    bus = tmp_path / "bus"
+    assert not gateway._configured_bus_available(f"unix:path={bus}")
+    bus.touch()
+    assert gateway._configured_bus_available(f"unix:path={bus}")
+    assert gateway._configured_bus_available("unix:abstract=system")
+    assert gateway._configured_bus_available(f"unix:path={bus};unix:abstract=system")
 
 
 def test_spawn_detached_gateway_timestamps_stderr(monkeypatch, tmp_path):
@@ -1166,6 +1176,8 @@ def test_install_if_missing_only_installs_when_no_service_exists(monkeypatch, in
 
     installs = []
     monkeypatch.setattr(gateway, "is_managed", lambda: False)
+    monkeypatch.setattr("hermes_cli.config.is_managed", lambda: False)
+    monkeypatch.setattr("hermes_constants.is_container", lambda: False)
     monkeypatch.setattr(gateway, "_is_service_installed", lambda: installed)
     monkeypatch.setattr(gateway_setup_service, "_recorded_choice", lambda: None)
     monkeypatch.setattr(gateway_setup_service, "ensure_gateway_service",

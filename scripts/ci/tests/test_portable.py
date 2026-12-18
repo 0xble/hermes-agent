@@ -35,6 +35,22 @@ class PortableGateTests(unittest.TestCase):
                 self.assertTrue(_discover_files([ci.ROOT / relative]),
                                 f'nightly selector has no executable tests: {relative}')
 
+    def test_node_gate_compares_the_whole_fork_delta(self):
+        for base, release, common, expected in [
+            ('fork', 'upstream', 'older', 'upstream'),
+            ('fork', 'upstream', 'upstream', 'fork'),
+            ('fork', None, None, 'fork'),
+            ('head', 'upstream', 'upstream', None),
+        ]:
+            with (
+                self.subTest(base=base, release=release, common=common),
+                patch.object(ci, 'git', side_effect=[base, 'head', common]),
+                patch.object(ci, 'python', return_value='py'),
+                patch('scripts.ci.release_baseline.accepted_release_baseline', return_value=release),
+            ):
+                environment = ci.node_environment({'OXLINT_WARN_BASE': 'stale'})
+                self.assertEqual(environment.get('OXLINT_WARN_BASE'), expected)
+
     def test_fork_history_email_scan_stays_on_first_parent(self):
         with patch.object(ci, 'git', return_value='fork@example.invalid\n') as git:
             self.assertEqual(ci.fork_commit_emails('base', 'release'), ['fork@example.invalid'])

@@ -30,6 +30,22 @@ def test_runner_bounds_compilation_and_forwards_default_to_clean_env(tmp_path, w
                             env=env, capture_output=True, text=True, timeout=30, check=False)
     assert result.returncode == 0, result.stderr
     compilation, runner = [json.loads(line) for line in log.read_text().splitlines()]
-    assert compilation["args"][:5] == ["-m", "compileall", "-q", "-j", expected]
+    assert compilation["args"] == ["scripts/run_tests/precompile.py"]
+    assert compilation["workers"] == expected
     assert runner["workers"] == expected
     assert runner["args"][1:] == ["tests/example.py"]
+
+
+def test_compiler_honors_the_worker_budget(monkeypatch):
+    from io import BytesIO
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from scripts.run_tests import precompile
+
+    pool = MagicMock()
+    monkeypatch.setenv("HERMES_TEST_WORKERS", "2")
+    monkeypatch.setattr(precompile, "ProcessPoolExecutor", pool)
+    monkeypatch.setattr(precompile.sys, "stdin", SimpleNamespace(buffer=BytesIO()))
+    assert precompile.main() == 0
+    pool.assert_called_once_with(max_workers=2)

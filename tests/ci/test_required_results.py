@@ -9,6 +9,8 @@ import sys
 import urllib.parse
 from pathlib import Path
 
+from tests.ci.workflow_steps import workflow_path
+
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "ci" / "required_results.py"
 
 _spec = importlib.util.spec_from_file_location("required_results", SCRIPT)
@@ -329,11 +331,11 @@ def test_release_rejects_allow_superseded(monkeypatch, capsys):
 
 
 def test_gate_scripts_run_from_the_gate_jobs_sparse_checkout(tmp_path):
-    """The gate job checks out only its sparse list; a script import outside it would turn the
-    required check red on every PR, and the report steps' failure would pass silently."""
+    """The gate job checks out only its sparse list; the retained verdict script
+    must work there without the upstream-only timing reporter."""
     yaml = pytest.importorskip("hermes_yaml")
     root = SCRIPT.parents[2]
-    gate = yaml.safe_load((root / ".github/workflows/ci.yaml").read_text(encoding="utf-8"))["jobs"]["all-checks-pass"]
+    gate = yaml.safe_load(workflow_path("ci.yaml").read_text(encoding="utf-8"))["jobs"]["all-checks-pass"]
     sparse = next(s["with"]["sparse-checkout"] for s in gate["steps"] if "sparse-checkout" in s.get("with", {}))
     for rel in sparse.split():
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -342,13 +344,10 @@ def test_gate_scripts_run_from_the_gate_jobs_sparse_checkout(tmp_path):
         else:
             shutil.copy2(root / rel, tmp_path / rel)
     scripts = [s["run"] for s in gate["steps"] if "python3 scripts/" in s.get("run", "")]
-    assert any("required_results.py" in run for run in scripts) and any("timings_report.py" in run for run in scripts)
+    assert any("required_results.py" in run for run in scripts)
     # -I -S: only the sparse tree, never the repo or an installed copy, as on the runner.
     env = {k: v for k, v in os.environ.items() if k != "GITHUB_OUTPUT"}
     verdict = subprocess.run([sys.executable, "-I", "-S", "scripts/ci/required_results.py"], cwd=tmp_path, env=env,
                              input=json.dumps({"tests": {"result": "success"}}), capture_output=True,
                              text=True, timeout=60, check=False)
     assert verdict.returncode == 0, verdict.stderr
-    report = subprocess.run([sys.executable, "-I", "-S", "scripts/ci/timings_report.py", "--help"], cwd=tmp_path, env=env,
-                            capture_output=True, text=True, timeout=60, check=False)
-    assert report.returncode == 0, report.stderr

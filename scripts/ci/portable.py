@@ -1199,10 +1199,29 @@ def native_os(env: dict[str, str], workers: int) -> None:
         raise RuntimeError('Native OS checks failed.')
 
 
+def node_environment(env: dict[str, str]) -> dict[str, str]:
+    """Compare the entire PR, including on a synthetic queue merge.
+
+    Compare a release sync to its verified upstream ancestor. Ordinary PRs
+    use the fork merge base. On main retain the normal first-parent diff.
+    """
+    from scripts.ci.release_baseline import accepted_release_baseline
+
+    result = dict(env, HERMES_PYTHON=python(env))
+    result.pop('OXLINT_WARN_BASE', None)
+    base = git('merge-base', 'origin/main', 'HEAD').strip()
+    if base != git('rev-parse', 'HEAD').strip():
+        release = accepted_release_baseline(ROOT, 'HEAD')
+        if release and git('merge-base', base, release).strip() != release:
+            base = release
+        result['OXLINT_WARN_BASE'] = base
+    return result
+
+
 def node_gate(env: dict[str, str], workers: int) -> None:
     # Admit fast cross-workspace checks on every PR; the full nine-unit Node
     # profile, including desktop UI and TUI suites, runs in nightly.
-    env = dict(env, HERMES_PYTHON=python(env))
+    env = node_environment(env)
     # CI disables Vitest's shared worker pool. Bound each concurrent workspace
     # on macOS so process-start and event-loop probes still get CPU time.
     if sys.platform == 'darwin':
@@ -1218,7 +1237,7 @@ def node_gate(env: dict[str, str], workers: int) -> None:
 
 
 def node(env: dict[str, str], workers: int) -> None:
-    env = dict(env, HERMES_PYTHON=python(env))
+    env = node_environment(env)
     require_tools(('node', 'pnpm'), env)
     run(['node', '--test', 'scripts/ci/tests/workspace-checks.test.mjs'], env=env)
     command = ['node', 'scripts/run-workspace-checks.mjs', '--concurrency', str(workers), '--skip', 'check:test:desktop:all']

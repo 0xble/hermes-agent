@@ -17,6 +17,13 @@ from hermes_platform.resolver import LookupContext, locate_command
 from tests.ci import _gha_expr as gha
 
 
+def workflow_path(name: str) -> Path:
+    """Read a live workflow when present, otherwise the imported release's inactive fixture."""
+    root = Path(__file__).resolve().parents[2]
+    live = root / ".github/workflows" / name
+    return live if live.is_file() else root / "tests/fixtures/upstream_release_workflows" / name
+
+
 # Intercept launch/activation boundaries, not selection logic. The unit lane
 # need not have the upgrade job's venv; the Desktop monitor must not outlive us.
 _RECEIPTS = r'''
