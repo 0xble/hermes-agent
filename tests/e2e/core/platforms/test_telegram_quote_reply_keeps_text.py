@@ -26,7 +26,9 @@ def _quote_reply_reaches_model(rig: C.Rig, tag: str, user: str, **answer_kw) -> 
     rig.director.script(token, C.answer(aid, f"The deploy window is Tuesday {tag}", **answer_kw))
     first = rig.drv.dm(f"when is the deploy? [in:{token}]", user_id=user)
     C.wait_reply(rig, first.chat_id, aid)
-    rig.gw.wait_idle()
+    # The answer is visible before the adapter's send returns, and the sent-text index is written at
+    # the end of that send. Order the quote after the turn's delivery, not just after the agent run.
+    C.barrier(rig, f"b-{tag}", user_id=user, attempts=2)
     shown = [v for v in rig.drv.visible(first.chat_id) if not v.deleted and C.foot(aid) in C.norm(v.text)]
     assert len(shown) == 1, rig.ctx()
 
