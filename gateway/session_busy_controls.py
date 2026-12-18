@@ -214,6 +214,8 @@ async def correct(connection, ref, params, *, verb):
         if not callable(method):
             raise RuntimeStoreError('execution_not_ready')
         accepted = method(params['text'], human=params.get('human', True))
+        if accepted and params.get('human', True):
+            live.steered_generation = generation
         return {'status': ({'steer': 'queued', 'redirect': 'redirected'}[verb] if accepted else 'rejected'),
                 'text': params['text'], 'execution_generation': generation,
                 'authority_epoch': authority.epoch}
