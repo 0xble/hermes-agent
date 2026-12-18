@@ -106,17 +106,18 @@ const createSubmissionHarness = (
     tokensRef: { current: [] as ComposerToken[] }
   } as unknown as ComposerRefs
 
-  const state = {
+  const state: ComposerState = {
     compIdx: 0,
     compReplace: 0,
     completions: [],
     historyIdx: null,
     input: '',
     inputBuf: [],
+    pasteExpanded: false,
     queueEditIdx: null,
     queuedDisplay: [],
     tokens: []
-  } as ComposerState
+  }
 
   const gw = { request } as unknown as GatewayClient
   const appendMessage = vi.fn()

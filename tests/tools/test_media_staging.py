@@ -167,7 +167,7 @@ def caf_stt(monkeypatch):
         out.write_bytes(b"wav")
         return str(out)
 
-    monkeypatch.setattr(transcription_tools, "_load_stt_config", lambda: {})
+    monkeypatch.setattr(transcription_tools, "_load_stt_config", dict)
     monkeypatch.setattr(transcription_tools, "is_stt_enabled", lambda _cfg=None: True)
     monkeypatch.setattr(transcription_tools, "_get_provider", lambda _cfg: "mistral")
     monkeypatch.setattr(transcription_tools, "_is_local_stt_provider", lambda *_a: False)
@@ -439,7 +439,7 @@ def cua_cli(monkeypatch):
     monkeypatch.setattr(cua._driver, "resolve_cua_driver_cmd", lambda: "cua-driver")
     monkeypatch.setattr(cua, "_cli_run_json", fake_run)
     monkeypatch.setattr(cua, "_cli_result", lambda parsed, shot: {"ok": True})
-    monkeypatch.setattr("tools.computer_use.cua_backend.cua_driver_child_env", lambda: {})
+    monkeypatch.setattr("tools.computer_use.cua_backend.cua_driver_child_env", dict)
     return cua, seen
 
 

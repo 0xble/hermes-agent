@@ -10,7 +10,7 @@ import pytest
 
 import gateway.platforms.base as platform_base
 import plugins.platforms.telegram.telegram_media_flood as media_flood
-import terminal_backends.file_sync as file_sync
+from terminal_backends import file_sync
 import speech.transcription.audio as transcription_audio
 import speech.transcription.chunking as transcription_chunking
 from hermes_constants import get_hermes_dir

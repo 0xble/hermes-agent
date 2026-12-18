@@ -2,6 +2,7 @@
 
 import asyncio
 import datetime as dt
+from itertools import pairwise
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -80,9 +81,9 @@ async def test_concurrent_topics_keep_each_reply_and_progress_without_typing(pro
     # The native slot starts before formatting, so transport arrival times include variable preparation.
     assert len(seen) == len(reserved) == 12
     minimum = 0.995 if production_slot else 0.025
-    assert all(b - a >= minimum for a, b in zip(reserved, reserved[1:])), reserved
+    assert all(b - a >= minimum for a, b in pairwise(reserved)), reserved
     if production_slot:
-        assert all(b - a >= 0.95 for a, b in zip(arrivals, arrivals[1:])), arrivals
+        assert all(b - a >= 0.95 for a, b in pairwise(arrivals)), arrivals
     adapter._bot.send_chat_action.assert_not_awaited()
     assert adapter._bot.delete_messages.await_count == 6
 

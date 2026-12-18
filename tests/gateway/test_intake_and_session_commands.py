@@ -98,7 +98,7 @@ def test_ingress_preflight_uses_canonical_intake_policy_not_runtime_bot(harness,
 @pytest.mark.asyncio
 async def test_internal_slack_event_bypasses_channel_gate(harness, monkeypatch):
     from gateway.config import PlatformConfig
-    runner, store, _original, _config, _event, _db = harness
+    runner, _store, _original, _config, _event, _db = harness
     runner.config = GatewayConfig(platforms={
         Platform.SLACK: PlatformConfig(enabled=True, extra={"ignored_channels": ["C_PRIVATE"]}),
     })
