@@ -181,6 +181,33 @@ def test_reopen_needs_matching_result_for_live_binding(conn):
     assert kb._task_status(conn, tid) == "triage"
 
 
+@pytest.mark.parametrize("closed", [False, True])
+def test_missing_submitter_does_not_end_registration_or_finalization(conn, monkeypatch, closed):
+    from unittest.mock import Mock
+    from gateway import session_kanban
+
+    tid = kb.create_task(conn, title="Finishing", assignee="coder")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id())
+    run = kb._current_run_id(conn, tid)
+    if closed:
+        assert kb.block_task(conn, tid, reason="finishing")
+    row = conn.execute("SELECT worker_pid, ended_at FROM task_runs WHERE id=?", (run,)).fetchone()
+    assert row[0] is None and (row[1] is not None) == closed
+    # Run a single tick synchronously, without a race against teardown or a real exit.
+    done = Mock()
+    done.wait.side_effect = [False, True]
+    done.is_set.return_value = False
+    monkeypatch.setattr(session_kanban, "_TURNS_DONE", done)
+    threads = Mock()
+    threads.Thread.side_effect = lambda *, target, **kw: Mock(start=target)
+    monkeypatch.setattr(session_kanban, "threading", threads)
+    monkeypatch.setattr(os, "_exit", lambda code: pytest.fail(f"premature worker exit {code}"))
+    if closed:
+        monkeypatch.setattr(time, "time", lambda: row[1] + kbd.TERMINAL_WORKER_REAP_GRACE_SECONDS - 1)
+    session_kanban._watch_submitter(Path(conn.execute("PRAGMA database_list").fetchone()["file"]), run)
+    assert done.wait.call_count == 2
+
+
 def test_bound_interpreter_notices_already_cleared_submitter(conn):
     # The reaper can clear the PID between any two watcher ticks.
     proc = _sleeper()

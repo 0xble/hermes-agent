@@ -10,9 +10,9 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
   the submitter or its bound interpreter can still work on the ticket. Blocking closes
   the run, but does not prove either process stopped. A live PID with unreadable
   identity or an unmatched remote binding holds the ticket. Check the reported
-  run on the original host. Do not infer exit from a failed identity probe.
-  After the reaper clears the
-  submitter PID, the interpreter exits at the end of the existing grace period.
+  run on the original host. There is no manual override for missing exit evidence.
+  The reaper clears the submitter PID only after the grace period. A bound
+  interpreter still working then exits on the next watcher tick.
   See `tests/hermes_cli/test_kanban_cli.py`, `tests/hermes_cli/test_kanban_terminal_worker_reaper.py`
   and `tests/plugins/test_kanban_workflow_matrix.py`.
 - The embedded dispatcher keeps its 60 s cadence when the gateway loop's default thread pool
