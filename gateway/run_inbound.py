@@ -1089,15 +1089,21 @@ class GatewayInboundMixin(
                     await authority.cancel_queued(actor, ref, row['admission_id'])
         if authority is None or sid not in authority.sessions:
             return
+        stamp = None
+        if not paused and not reset:
+            # /new carries route wakes forward. An explicit /stop also ends pending re-offers: stamped
+            # before the snapshot, so a re-offer claimed earlier is interrupted below and a later
+            # claim reads the stamp.
+            from gateway.session_automation_retry import note_route_stop
+            stamp = note_route_stop(authority, ref)
         handle = authority._handle(ref)
         if handle.execution_state == 'running':
             # The claim can settle between the snapshot and this generation-fenced Stop.
             with suppress(RuntimeStoreError):
                 await authority.interrupt(actor, ref, handle.execution_generation)
-        if not paused and not reset:
-            # /new carries route wakes forward. An explicit /stop also ends pending retries.
-            from gateway.session_automation_retry import stop_exhausted_re_offers
-            await stop_exhausted_re_offers(authority, ref, actor)
+        if stamp is not None:
+            from gateway.session_automation_retry import persist_route_stop
+            await persist_route_stop(authority, ref, stamp)
 
     def _hm_in_telegram_grace(self, event: MessageEvent, source: SessionSource, _quick_key: str) -> bool:
         """A Telegram text or voice follow-up inside the post-start grace window (it waits, never interrupts).

@@ -61,7 +61,6 @@ def held_runtime_refusal(event, result):
 async def defer_claimed_refusal(authority, ref, row, result, *, event=None):
     if not is_automation(row):
         return
-    from gateway.session_runtime_workers import tracked_write
     from gateway.run_interrupt_cause import unstarted_shutdown
     from gateway.session_results import execution_result
     captured = execution_result.get()
@@ -81,27 +80,19 @@ async def defer_claimed_refusal(authority, ref, row, result, *, event=None):
     if not (runtime_refusal or unseen or exhausted):
         # A claim does not prove execution. Keep the attempt count until the executor
         # succeeds, so repeated refusals grow the same admission's backoff.
-        try:
-            if await asyncio.to_thread(_clock_cleanup_due, authority.db, row['admission_id']):
-                await tracked_write(authority, lambda: _clear_refusal(authority, row))
-        except Exception:
-            # The turn already ran: its result settles whatever happens to this metadata. A clock
-            # left behind belongs to a settled admission, which nothing claims again, and the next
-            # automation settle sweeps it (``_clear_refusal``).
-            logging.getLogger(__name__).warning(
-                'Retry clock of admission %s not cleared; the next settle sweeps it',
-                row['admission_id'], exc_info=True)
+        await _cleanup_clock(authority, row)
         return
     if runtime_refusal and (result.get('api_calls') or result.get('tools') or result.get('messages')):
         raise AssertionError('only a proven pre-execution refusal may requeue an admission')
-    if not await _commit_refusal(authority, ref, row, result if exhausted else None):
+    since = getattr(event, '_retry_claimed_at', None)
+    if not await _commit_refusal(authority, ref, row, result if exhausted else None, since=since):
         # A Stop this claim accepted ends the work: it settles interrupted, never retried later
         # when the model or credentials recover.
         result.pop('failed', None)
         result.update(interrupted=True, completed=False)
+        if exhausted:
+            result['automation_retry_stopped'] = True  # its recovery note says the Stop ended it
         return
-    if _stop_accepted(authority, ref, row):
-        raise AutomationRuntimeDeferred()
     if unseen:
         logging.getLogger(__name__).info('Requeued unseen delegation completion admission=%s', row['admission_id'])
     if exhausted:
@@ -111,6 +102,20 @@ async def defer_claimed_refusal(authority, ref, row, result, *, event=None):
     raise AutomationRuntimeDeferred()
 
 
+async def _cleanup_clock(authority, row):
+    from gateway.session_runtime_workers import tracked_write
+    try:
+        if await asyncio.to_thread(_clock_cleanup_due, authority.db, row['admission_id']):
+            await tracked_write(authority, lambda: _clear_refusal(authority, row))
+    except Exception:
+        # The turn already ran (or a Stop ended it): its result settles whatever happens to this
+        # metadata. A clock left behind belongs to a settled admission, which nothing claims again,
+        # and the next automation settle sweeps it (``_clear_refusal``).
+        logging.getLogger(__name__).warning(
+            'Retry clock of admission %s not cleared; the next settle sweeps it',
+            row['admission_id'], exc_info=True)
+
+
 def _close_for_deferral(authority, ref, row, *, intervened=False):
     # A deferred claim skips settlement. Close the receiving generation under the same
     # lock as steer registration, or a transfer could be left in 'steering' forever.
@@ -118,7 +123,7 @@ def _close_for_deferral(authority, ref, row, *, intervened=False):
     with live.event_stream.lock:
         if intervened or _steer_reached_claim(authority, ref, row):
             return False
-        live.deferring_generation, live.deferring_admission = row['generation'], row['admission_id']
+        live.deferring_generation, live.deferring_request = row['generation'], _request_key(row)
         if authority.executing.get(ref.session_id) == row['generation']:
             authority.executing.pop(ref.session_id)
         return True
@@ -139,8 +144,10 @@ def _producer(row):
 
 
 def re_offer_eligible(row) -> bool:
-    """An unattended FIFO admission whose one exhaustion re-offer this module owns."""
-    return is_automation(row) and _producer(row) not in _OWNED_RETRY_PRODUCERS
+    """An unattended FIFO admission whose one exhaustion re-offer this module owns. The row's own
+    provenance verdict must agree: a restored envelope that records a person's activity is attended."""
+    from gateway.session_unattended_unknown import is_unattended
+    return is_automation(row) and _producer(row) not in _OWNED_RETRY_PRODUCERS and is_unattended(row)
 
 
 def _steer_reached_claim(authority, ref, row) -> bool:
@@ -193,116 +200,154 @@ def _captured_chain() -> bool:
     return captured is not None and bool(captured.get('chained'))
 
 
-# A Stop on a pending re-offer is durable: the retry clock carries ``stopped`` and is made due now,
-# and the claim that picks it up settles interrupted without running (``claim_exhaustion_state``). Nothing withdraws a row behind the claim's back: a
-# claim, a requeue and this mark all serialize on the one state.db writer, and whichever lands
-# first, the next claim of that admission sees the mark.
-def _mark_stopped(conn, admission_id):
-    old = conn.execute('SELECT value FROM state_meta WHERE key=?', (_PREFIX + admission_id,)).fetchone()
-    state = {**(json.loads(old[0]) if old else {}), 'stopped': True, 'due_at': 0}
-    conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
-                 'ON CONFLICT(key) DO UPDATE SET value=excluded.value', (_PREFIX + admission_id, json.dumps(state)))
+# The Stop fence. A pending retry never runs again once a Stop postdates the claim that requeued it.
+# Two stamps record a Stop: the route's (an explicit /stop ends its pending exhaustion re-offers whose
+# failed claim began at or before it, ``since``) and the request's (a Stop accepted while one claim's
+# requeue was committing ends that retry, of any kind). Both are keyed by identities a route move
+# keeps (the route, the producer's request), set on the loop before anything awaits, never removed
+# for the life of the process, and written to state.db for the next one. Only the claim reads them
+# (``read_claim_retry``): a claim that read before a Stop was already running, and the Stop
+# interrupts it like any running turn.
+_STOP_PREFIX = 'automation_stop:'
+_STOP_TTL_S = 7 * 86400  # far past any re-offer's life; bounds the stamps a busy route leaves behind
 
 
-def _stop_pending_re_offers(conn, epoch, session_id):
-    """Mark every pending re-offer of the session stopped; return the generations already claimed."""
-    _epoch(conn, epoch)
-    rows = conn.execute(
-        "SELECT a.admission_id, a.status, a.generation, m.value FROM session_admissions a "
-        "JOIN state_meta m ON m.key = ? || a.admission_id "
-        "WHERE a.target_session_id=? AND a.status IN ('queued','started')", (_PREFIX, session_id)).fetchall()
-    claimed = []
-    for admission_id, status, generation, value in rows:
-        if not json.loads(value).get('exhausted'):
-            continue
-        _mark_stopped(conn, admission_id)
-        if status == 'started':
-            claimed.append(generation)
-    return claimed
+def _request_key(row) -> str:
+    return 'request:' + json.dumps([row.get('principal_id'), row.get('request_id')])
+
+
+def _route_key(route) -> str:
+    return f'route:{route}'
+
+
+def _stops(authority) -> dict:
+    stops = getattr(authority, '_automation_retry_stops', None)
+    if stops is None:
+        stops = authority._automation_retry_stops = {}
+    return stops
+
+
+def _note_stop(authority, key) -> float:
+    stops = _stops(authority)
+    stops[key] = max(stops.get(key, 0.0), time.time())
+    return stops[key]
 
 
 def _durable_write(authority, write):
     return authority.db._execute_write(write)
 
 
-def _stop_fences(authority) -> dict:
-    """Loop-side Stops whose durable mark is still being written: fence key -> outstanding count.
-    A key is a session id (every pending exhaustion re-offer of it) or an admission id."""
-    fences = getattr(authority, '_automation_retry_stop_fences', None)
-    if fences is None:
-        fences = authority._automation_retry_stop_fences = {}
-    return fences
-
-
-def _stop_fenced(authority, row, state) -> bool:
-    fences = _stop_fences(authority)
-    return (row['admission_id'] in fences
-            or (bool(state.get('exhausted')) and row.get('target_session_id') in fences))
-
-
-async def _fence_stop(authority, write, fence, then=None):
-    """A Stop's durable mark and its loop-side follow-up as 1 tracked, shielded task. The mark is
-    retried through transient storage failure, during shutdown too (retirement joins the task): an
-    accepted Stop never leaves a runnable retry behind. The write is idempotent. Until it commits,
-    the loop-side *fence* makes every claim of the affected re-offer settle interrupted unrun
-    (``claim_exhaustion_state``), so a cooldown expiring during a retry backoff cannot run it."""
+async def _persist_stop(authority, key, stamp):
+    """The stamp's durable copy: 1 tracked, shielded task, retried through transient storage failure
+    (during shutdown too: retirement joins it). Idempotent. The loop-side stamp already fences this
+    process, so a slow write never leaves a window."""
     from gateway.session_runtime_workers import track_mutation
-    fences = _stop_fences(authority)
-    fences[fence] = fences.get(fence, 0) + 1  # before any await: the claim reads it on the loop
+
+    def write(conn):
+        conn.execute("INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value="
+                     "CASE WHEN CAST(value AS REAL) < CAST(excluded.value AS REAL) THEN excluded.value ELSE value END",
+                     (_STOP_PREFIX + key, repr(stamp)))
+        conn.execute(f"DELETE FROM state_meta WHERE key>'{_STOP_PREFIX}' AND key<'{_STOP_PREFIX[:-1]};' "
+                     "AND CAST(value AS REAL) < ?", (stamp - _STOP_TTL_S,))
 
     async def run():
         backoff = 0.0
+        while True:
+            try:
+                return await asyncio.to_thread(_durable_write, authority, write)
+            except (OSError, sqlite3.OperationalError) as exc:
+                backoff = min(max(backoff * 2, _WRITE_RETRY_MIN_S), _WRITE_RETRY_MAX_S)
+                logging.getLogger(__name__).warning(
+                    'Stop of an automation retry not recorded (%r); retrying in %.1fs', exc, backoff)
+                await asyncio.sleep(backoff)
+
+    await asyncio.shield(track_mutation(authority, run()))
+
+
+def note_route_stop(authority, ref) -> float:
+    """An explicit Stop on *ref*'s route, stamped before the caller snapshots the running claim."""
+    stamp = _note_stop(authority, _route_key(authority.sessions[ref.session_id].route))
+    authority._schedule(ref)  # a stopped re-offer is due now and settles interrupted at its claim
+    return stamp
+
+
+async def persist_route_stop(authority, ref, stamp):
+    await _persist_stop(authority, _route_key(authority.sessions[ref.session_id].route), stamp)
+
+
+def note_claim_stop(authority, request) -> float:
+    """A Stop accepted while a claim's requeue commits (``SessionAuthority.interrupt``)."""
+    return _note_stop(authority, request)
+
+
+async def persist_claim_stop(authority, request, stamp):
+    await _persist_stop(authority, request, stamp)
+
+
+def _retry_stopped(authority, route, row, state, durable=None) -> bool:
+    """A waiting retry a Stop ended: one stamped for its request, or, for an exhaustion re-offer,
+    for its route at or after its failed claim began. *durable*: the stamps state.db holds."""
+    if not state:
+        return False
+    stops, durable = _stops(authority), durable or {}
+    request = _request_key(row)
+    if request in stops or durable.get(request) is not None:
+        return True
+    since = state.get('since')
+    if not state.get('exhausted') or not isinstance(since, (int, float)) or route is None:
+        return False
+    key = _route_key(route)
+    return max(stops.get(key, 0.0), durable.get(key) or 0.0) >= since
+
+
+def _claim_view(db, admission_id, keys):
+    """The retry clock and the durable Stop stamps for *keys*, in 1 read."""
+    with db._read_ctx() as conn:
+        clock = conn.execute('SELECT value FROM state_meta WHERE key=?', (_PREFIX + admission_id,)).fetchone()
+        stamps = {key: conn.execute('SELECT CAST(value AS REAL) FROM state_meta WHERE key=?',
+                                    (_STOP_PREFIX + key,)).fetchone() for key in keys}
+    return (json.loads(clock[0]) if clock else {}), {key: (row[0] if row else None) for key, row in stamps.items()}
+
+
+async def read_claim_retry(authority, ref, row):
+    """The claim's retry view, read once before anything routes the claim (a completion note
+    included): None for a non-automation claim, else ``{'state', 'claimed_at', 'stopped'}``. The
+    read retries through transient storage failure: an unreadable clock is not an executed failure.
+    A drain stopping meanwhile leaves the claim started for the next owner's recovery, as
+    ``_commit_refusal`` does."""
+    if not is_automation(row):
+        return None
+    claimed_at = time.time()
+    route = getattr(authority.sessions.get(ref.session_id), 'route', None)
+    keys = (_request_key(row),) + ((_route_key(route),) if route is not None else ())
+    backoff = 0.0
+    while True:
         try:
-            while True:
-                try:
-                    result = await asyncio.to_thread(_durable_write, authority, write)
-                    break
-                except (OSError, sqlite3.OperationalError) as exc:
-                    backoff = min(max(backoff * 2, _WRITE_RETRY_MIN_S), _WRITE_RETRY_MAX_S)
-                    logging.getLogger(__name__).warning(
-                        'Stop of an automation retry not recorded (%r); retrying in %.1fs', exc, backoff)
-                    await asyncio.sleep(backoff)
-        finally:
-            if fences.get(fence, 0) <= 1:
-                fences.pop(fence, None)
-            else:
-                fences[fence] -= 1
-        return await then(result) if then is not None else result
-
-    return await asyncio.shield(track_mutation(authority, run()))
+            state, durable = await asyncio.to_thread(_claim_view, authority.db, row['admission_id'], keys)
+            break
+        except (OSError, sqlite3.OperationalError) as exc:
+            if authority._drain_stopping(ref, authority.sessions.get(ref.session_id)):
+                raise AutomationRuntimeDeferred() from exc
+            backoff = min(max(backoff * 2, _WRITE_RETRY_MIN_S), _WRITE_RETRY_MAX_S)
+            logging.getLogger(__name__).warning(
+                'Retry clock of admission %s unreadable (%r); retrying in %.1fs', row['admission_id'], exc, backoff)
+            await asyncio.sleep(backoff)
+    # The loop-side stamps are read after the clock and never removed: a Stop stamped before this
+    # line is seen whatever the read returned; one after it finds this claim running.
+    stopped = _retry_stopped(authority, route, row, state, durable)
+    if stopped:
+        logging.getLogger(__name__).info('Stopped automation retry admission=%s at its claim', row['admission_id'])
+    return {'state': state, 'claimed_at': claimed_at, 'stopped': stopped}
 
 
-async def stop_exhausted_re_offers(authority, ref, actor):
-    """A stopped route may be idle because a prior turn is waiting for the provider: its re-offer
-    never runs. A re-offer already claimed is also interrupted by its exact generation, inside the
-    same tracked task, so a cancelled Stop caller still reaches a claim that read the clock first."""
-    def write(conn):
-        return _stop_pending_re_offers(conn, authority.epoch, ref.session_id)
-
-    async def interrupt_claimed(claimed):
-        authority._schedule(ref)  # a marked re-offer is due now and settles interrupted at its claim
-        for generation in claimed:
-            await _interrupt_claimed(authority, ref, actor, generation)
-        return claimed
-
-    await _fence_stop(authority, write, ref.session_id, then=interrupt_claimed)
-
-
-async def stop_deferring_claim(authority, admission_id):
-    """A Stop accepted while a claim's deferral is committing: mark the claim's retry clock stopped,
-    whichever of this write and the requeue lands first."""
-    def write(conn):
-        _epoch(conn, authority.epoch)
-        if _admission(conn, admission_id)['status'] in ('queued', 'started'):
-            _mark_stopped(conn, admission_id)
-    await _fence_stop(authority, write, admission_id)
-
-
-async def _interrupt_claimed(authority, ref, actor, generation):
-    try:
-        await authority.interrupt(actor, ref, generation)
-    except RuntimeStoreError:
-        pass  # settled meanwhile: it already ran to its end
+async def settle_stopped_retry(authority, row):
+    """Settle a claimed retry a Stop ended, unrun: interrupted, with a recovery note
+    (``stopped_retry_notice``), since its input was archived at the requeue."""
+    await _cleanup_clock(authority, row)
+    authority.pending_results[row['admission_id']] = {'result': {
+        'final_response': '', 'messages': [], 'interrupted': True, 'completed': False, 'api_calls': 0,
+        'automation_retry_stopped': True}, 'usage': {}}
+    return ''
 
 
 def exhausted_re_offer(event, result) -> bool | None:
@@ -419,34 +464,17 @@ def _proven_unexecuted(result: dict) -> bool:
     return api_calls == 0 or (boundaries == 1 and api_calls == 1)
 
 
-async def claim_exhaustion_state(authority, ref, row, event):
-    """Stamp an automation claim with whether its one exhaustion re-offer is already spent, and
-    with whether a Stop marked (or is still marking) its retry, so the claim settles interrupted
-    before anything runs. The clock read retries through transient storage failure: an unreadable
-    clock is not an executed failure. A drain stopping meanwhile leaves the claim started for the
-    next owner's recovery, as ``_commit_refusal`` does."""
-    if not is_automation(row):
+def claim_exhaustion_state(event, row, view):
+    """Stamp an automation claim's event from its retry view (``read_claim_retry``): whether its one
+    exhaustion re-offer is already spent, and when the claim began (a later requeue's ``since``)."""
+    if view is None:
         return
-    backoff = 0.0
-    while True:
-        try:
-            state = await asyncio.to_thread(retry_state, authority.db, row['admission_id'])
-            break
-        except (OSError, sqlite3.OperationalError) as exc:
-            if authority._drain_stopping(ref, authority.sessions.get(ref.session_id)):
-                raise AutomationRuntimeDeferred() from exc
-            backoff = min(max(backoff * 2, _WRITE_RETRY_MIN_S), _WRITE_RETRY_MAX_S)
-            logging.getLogger(__name__).warning(
-                'Retry clock of admission %s unreadable (%r); retrying in %.1fs', row['admission_id'], exc, backoff)
-            await asyncio.sleep(backoff)
+    event._retry_claimed_at = view['claimed_at']
     if _producer(row) == 'internal-failure-retry' or (
             (getattr(event, 'metadata', None) or {}).get('gateway_internal_retry_count', 0) >= 1):
         event._exhausted_reoffer_spent = True  # this row IS the legacy path's one copy
     elif re_offer_eligible(row):
-        event._exhausted_reoffer_spent = bool(state.get('exhausted'))
-    if state.get('stopped') or _stop_fenced(authority, row, state):
-        event._automation_retry_stopped = True  # execute_admission settles it interrupted, unrun
-        logging.getLogger(__name__).info('Stopped automation retry admission=%s at its claim', row['admission_id'])
+        event._exhausted_reoffer_spent = bool(view['state'].get('exhausted'))
 
 
 def provider_exhausted_unexecuted(result: object) -> bool:
@@ -482,8 +510,8 @@ def exhausted_automation_notice(result: object, row) -> str | None:
 
 def stopped_retry_notice(result: object, row) -> str | None:
     """The transcript notice for an automation retry a Stop ended before it ran again
-    (``_run_unless_stopped``), else None: its input was archived at the requeue, so without it the
-    transcript would not say why the work never ran."""
+    (``settle_stopped_retry``, or a Stop that won the requeue), else None: a re-offer's input was
+    archived at the requeue, so without it the transcript would not say why the work never ran."""
     if not (isinstance(result, dict) and result.get('automation_retry_stopped')):
         return None
     from agent.turn_failure_copy import automation_retry_stopped_notice
@@ -541,7 +569,7 @@ def _turn_unexecuted(result: dict) -> bool:
                for m in messages[offset:])
 
 
-async def _commit_refusal(authority, ref, row, exhausted=None):
+async def _commit_refusal(authority, ref, row, exhausted=None, *, since=None):
     """``_record_refusal`` through transient storage failure. The input never executed, so a held
     writer or full disk must not settle it ``failed``: retry in place like the drain's claim. A
     write can commit before reporting failure, so a retry first recognizes its own requeue instead
@@ -552,12 +580,12 @@ async def _commit_refusal(authority, ref, row, exhausted=None):
     async def commit():
         # The write and its storage retries are one tracked, shielded task: a drain cancelled
         # mid-write still finishes or abandons it as a unit. A Stop accepted after the in-write
-        # check marks the requeued clock itself (``stop_deferring_claim``).
+        # check stamps this request (``note_claim_stop``); the next claim reads it.
         backoff, retried = 0.0, False
         while True:
             try:
                 return await asyncio.to_thread(
-                    _record_refusal, authority, ref, row, retried=retried, exhausted=exhausted)
+                    _record_refusal, authority, ref, row, retried=retried, exhausted=exhausted, since=since)
             except (OSError, sqlite3.OperationalError) as exc:
                 if authority._drain_stopping(ref, authority.sessions.get(ref.session_id)):
                     raise AutomationRuntimeDeferred() from exc
@@ -605,22 +633,21 @@ class AutomationRuntimeDeferred(Exception):
     claim for recovery to fence), not an executed or unknown turn."""
 
 
-def _record_refusal(authority, ref, row, *, retried=False, exhausted=None):
+def _record_refusal(authority, ref, row, *, retried=False, exhausted=None, since=None):
     """Requeue the refused claim with its next backoff: True. False, writing only the cleared
     retry clock, when a Stop was accepted for the claim; it is checked inside the write, so a Stop
     that lands while the write waits for the writer lock is honored too. ``retried``: an earlier
-    attempt reported failure; finding the claim already requeued means that attempt committed."""
+    attempt reported failure; finding the claim already requeued means that attempt committed.
+    *since*: when the failed claim began; an exhaustion re-offer keeps its first one."""
     def write(conn):
         _epoch(conn, authority.epoch)
         current = _admission(conn, row['admission_id'])
         old = conn.execute('SELECT value FROM state_meta WHERE key=?', (_PREFIX + row['admission_id'],)).fetchone()
         prior = json.loads(old[0]) if old else {}
-        stopped = _stop_accepted(authority, ref, row) or bool(prior.get('stopped'))
+        stopped = _stop_accepted(authority, ref, row)
         if (retried and current['status'] == 'queued' and current['owner_epoch'] is None
                 and current['generation'] is None and old is not None):
-            if stopped:
-                _mark_stopped(conn, row['admission_id'])  # the earlier attempt committed: fence its requeue
-            return True
+            return True  # the earlier attempt committed; a Stop since then stamped this request
         if (current['status'] != 'started' or current['owner_epoch'] != authority.epoch
                 or current['generation'] != row['generation']):
             raise RuntimeStoreError('stale_generation')
@@ -634,10 +661,11 @@ def _record_refusal(authority, ref, row, *, retried=False, exhausted=None):
             attempt = min(4, int(prior.get('attempt', 0)) + 1) if old else 1
             state = {'attempt': attempt, 'due_at': now + min(60.0, 10.0 * 2 ** (attempt - 1))}
             if prior.get('exhausted'):
-                state['exhausted'] = True
+                state.update(exhausted=True, since=prior.get('since', since if since is not None else now))
         else:
             from hermes_state_runtime import _archive_unstarted_turn
             state = {'attempt': int(prior.get('attempt', 0)) + 1, 'exhausted': True,
+                     'since': prior.get('since', since if since is not None else now),
                      'due_at': now + _exhaustion_cooldown(exhausted.get('failure_resets_at'), now)}
             if type(row.get('transcript_mark')) is int:
                 _archive_unstarted_turn(authority.db, conn, row['target_session_id'], row['transcript_mark'])
@@ -728,4 +756,8 @@ async def retry_ready(authority, row):
     if not is_automation(row):
         return True
     state = await asyncio.to_thread(retry_state, authority.db, row['admission_id'])
-    return state.get('due_at', 0) <= time.time()
+    if state.get('due_at', 0) <= time.time():
+        return True
+    # A Stop makes a waiting retry due now; its claim settles it (``read_claim_retry``).
+    live = authority.sessions.get(row.get('target_session_id'))
+    return _retry_stopped(authority, getattr(live, 'route', None), row, state)

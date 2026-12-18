@@ -518,17 +518,6 @@ def row_turn_author(policy, row):
     return forward_author(policy)
 
 
-async def _run_unless_stopped(authority, ref, row, event, captured):
-    """Run the claim, unless a Stop marked its automation retry while it waited
-    (``claim_exhaustion_state``): then it settles interrupted and never runs."""
-    if getattr(event, '_automation_retry_stopped', False):
-        captured['result'] = captured['terminal_result'] = {
-            'final_response': '', 'messages': [], 'interrupted': True, 'completed': False, 'api_calls': 0,
-            'automation_retry_stopped': True}
-        return None
-    return await _handle_compression_deferred_admission(authority, ref, row, event, captured)
-
-
 async def _handle_compression_deferred_admission(authority, ref, row, event, captured):
     """Keep an unexecuted native claim started, ahead of the durable FIFO.
 
@@ -574,16 +563,23 @@ async def _handle_compression_deferred_admission(authority, ref, row, event, cap
             await asyncio.sleep(0.1)
 
 
-async def _resume_or_note(authority, ref, row):
+async def _resume_or_note(authority, ref, row, retry=None):
     """``(True, answer)`` when the claim is answered before the source routes, else ``(False, None)``.
 
     A spared detached worker already started this turn under the previous owner, so it resumes
     before any route (a completion note, cron) can settle the admission under the running worker.
+    *retry* is the claim's retry view (``read_claim_retry``): a retry a Stop ended settles
+    interrupted unrun before any note, and a re-offer is the same wake its first claim already
+    decided, not a new one.
     """
     from gateway.session_detached_workers import has_resume
     if not has_resume(authority, row):
+        if retry is not None and retry['stopped']:
+            from gateway.session_automation_retry import settle_stopped_retry
+            return True, await settle_stopped_retry(authority, row)
         from gateway.session_completion_notes import note_if_unviewed
-        noted = await note_if_unviewed(authority, ref, row)  # #134889 LC-7: no viewer, no turn
+        noted = await note_if_unviewed(  # #134889 LC-7: no viewer, no turn
+            authority, ref, row, re_offer=retry is not None and bool(retry['state']))
         return noted is not None, noted
     from gateway.session_managed_worker import managed_policy, admit_managed
     policy = managed_policy(authority, ref)
@@ -604,7 +600,9 @@ async def execute_admission(authority, ref, row):
             and getattr(event, '_outbox_admission_id', None) != admission_id
         ]
     busy_turn_started(row['admission_id'])
-    answered, answer = await _resume_or_note(authority, ref, row)
+    from gateway.session_automation_retry import claim_exhaustion_state, read_claim_retry
+    retry = await read_claim_retry(authority, ref, row)
+    answered, answer = await _resume_or_note(authority, ref, row, retry)
     if answered:
         return answer
     from gateway.session_policy import policy_for_source
@@ -640,8 +638,7 @@ async def execute_admission(authority, ref, row):
     # The claim's generation is part of it: a claim a shutdown requeued unrun
     # (``requeue_unstarted_claim``) runs again under the next generation, not as a duplicate.
     event._outbox_admission_id = f"admission:{row['admission_id']}:{row['generation']}"
-    from gateway.session_automation_retry import claim_exhaustion_state
-    await claim_exhaustion_state(authority, ref, row, event)
+    claim_exhaustion_state(event, row, retry)
     # The claim passed the admission gate, which refuses once a drain begins: a wake claimed here was
     # receipted before any drain and is never re-sent, so a drain starting now runs it rather than
     # answering it with the drain notice and settling it completed unrun (#138123, authority route).
@@ -692,7 +689,7 @@ async def execute_admission(authority, ref, row):
                     event.text = '\n'.join(part['text'] for part in prepared['content'] if part.get('type') == 'text')
                 event.allow_gateway_control = False
                 event.internal = True  # trust comes from the private binding and preclaim, never client JSON
-            response = await _run_unless_stopped(authority, ref, row, event, captured)
+            response = await _handle_compression_deferred_admission(authority, ref, row, event, captured)
             result = captured.get('terminal_result', captured.get('result'))
             from gateway.session_automation_retry import defer_claimed_refusal
             await defer_claimed_refusal(authority, ref, row, result, event=event)
