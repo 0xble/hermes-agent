@@ -65,6 +65,24 @@ here; move a section into a behavior-specific unit when that unit starts owning 
   and the turn still settles with its response. A settled admission is never claimed again, so its
   leftover clock is inert, and the next automation settle sweeps every clock whose admission is no
   longer queued, started or steered.
+- Fork patch identity: `provider-exhausted-automation-retry`. A failed provider call counts as an
+  API call, so a turn that ended on rate-limit, billing or overload exhaustion fell outside the
+  `api_calls == 0` proof and was never re-offered. The same FIFO requeues it once, after a
+  cooldown floored at the provider's reset, when its own messages hold only the input and the
+  failed-turn boundary. The input is archived so the replay writes it once, a Stop still settles
+  the claim `interrupted`, and a second exhaustion settles failed with a recovery note. A Stop
+  ends a pending retry through one fence: a stamp keyed by the route (an explicit `/stop` ends the
+  route's re-offers whose failed claim began before it) or by the producer's request (a Stop
+  landing while that claim's requeue commits). Both identities survive a `/new` move, the stamps
+  are set on the loop before anything awaits, never removed in-process, and persisted to
+  `state_meta`; only the claim reads them, before any completion-note decision, and settles a
+  stopped retry interrupted with a recovery note. A re-offer is not a second unattended wake.
+  A turn that ran a tool, a queued chain, a turn a person
+  steered into, and any result whose own messages do not positively show the single failed call
+  are never replayed. Goal and loop wakes keep their own retry owner, and the legacy one-copy
+  synthetic retry shares the same single budget: a legacy copy is never re-offered, a re-offer is
+  never copied, and the legacy path copies only a turn proven to have run no tool.
+- **Contract tests:** `tests/gateway/test_provider_exhausted_automation.py::test_the_226344_receipt_is_requeued_with_backoff_then_delivered_once`, `tests/gateway/test_provider_exhausted_automation.py::test_a_failed_turn_that_ran_tools_is_not_requeued_and_leaves_a_recovery_note`.
 - Source: `gateway/session_automation_retry.py`, `gateway/session_authority.py`,
   `gateway/session_ingress.py`, `gateway/session_automation.py`, `gateway/run_turn.py`,
   `gateway/run_turn_runner.py`.
