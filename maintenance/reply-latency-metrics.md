@@ -14,8 +14,8 @@ Contribution route: keep this local log contract until upstream offers an
 unconditional receipt-to-confirmed-text event pair with message-level identity.
 Upstream disposition: not submitted. Fork delivery: source patch only, runtime
 activation remains a separate decision. The gateway now owns a local JSONL
-reader, `python -m gateway.reply_latency_report --since 7d`. The earlier
-responsiveness reader in `0xble/scripts` remains a separate consumer.
+reader, `python -m gateway.reply_latency_report --since 7d`. The KPI reader in
+`0xble/scripts` consumes the same JSONL records.
 
 ## Update Boundary
 
@@ -50,9 +50,8 @@ The `gateway.log` contract remains exactly `received`, `agent_start` and
 `first_reply`, where `first_reply` means confirmed assistant text. Progress never
 ends that clock. Only JSONL receives `admitted`, `first_visible`, `final_delivery`,
 `no_reply`, `instrumentation_start` and `coverage`. Both outputs keep text-only
-`first_reply` semantics. The scripts consumer `src/hermes/report-reply-latency.py`
-parses the log contract, and `src/hermes/factory_kpis.py::reply_evidence` consumes
-the JSONL contract. Unknown JSONL events are ignored by the KPI reader.
+`first_reply` semantics. `src/hermes/factory_kpis.py::reply_evidence`
+reads the JSONL contract and ignores unknown events.
 
 `gateway.log` also carries 1 `gateway_turn_timing` JSON line per human turn,
 emitted at final delivery or intentional silence. It names the turn by profile,

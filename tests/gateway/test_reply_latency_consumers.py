@@ -12,7 +12,7 @@ from unittest.mock import patch
 import pytest
 
 from gateway import reply_latency as latency
-from tests.gateway.test_reply_latency_logs import Adapter, event
+from tests.gateway.test_reply_latency_logs import Adapter, event, records
 
 
 def reader(name):
@@ -37,8 +37,9 @@ def sink_rows(home=None):
 
 
 @pytest.mark.asyncio
-async def test_gateway_log_remains_accepted_by_external_text_reader(caplog, tmp_path):
-    consumer = reader('report-reply-latency')
+async def test_progress_is_visible_before_a_confirmed_text_reply(caplog):
+    from gateway.reply_latency_report import read_records
+
     caplog.set_level('INFO', logger='gateway.reply_latency')
     adapter = Adapter()
     incoming = event(adapter, 'inbound')
@@ -46,14 +47,14 @@ async def test_gateway_log_remains_accepted_by_external_text_reader(caplog, tmp_
     latency.bind_agent_start(incoming)
     receipt = latency.current_receipt()
     latency.record_first_reply(receipt, 'Working', kind='progress_send')
+    assert [r['event'] for r in records(caplog)] == ['received', 'agent_start']
     await adapter.send_final_ledgered(incoming, 'route', 'Answer', {}, reply_to=None)
-    lines = [r.message for r in caplog.records if r.message.startswith(consumer.MARKER)]
-    parsed = [consumer.parse_record(line.partition(consumer.MARKER)[2]) for line in lines]
+    parsed = records(caplog)
     assert [r['event'] for r in parsed] == ['received', 'agent_start', 'first_reply']
-    assert all(r.get('delivery_kind', 'text_send').startswith('text_') for r in parsed)
-    log = tmp_path / 'gateway.log'
-    log.write_text('\n'.join(lines))
-    assert consumer.main(['--json', str(log)]) == 0
+    assert all(r['message_id'] == 'inbound' for r in parsed)
+    row, = read_records()
+    assert row['first_visible_kind'] == 'progress_send'
+    assert row['first_visible'] <= row['final_delivery'] == parsed[-1]['timestamp']
     assert {'admitted', 'first_visible', 'final_delivery'} <= {r['event'] for r in sink_rows()}
     assert [r['delivery_kind'] for r in sink_rows() if r['event'] == 'first_reply'] == ['text_send']
 
