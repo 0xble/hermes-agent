@@ -10,7 +10,7 @@ ratchet without changing runtime behavior, suppressing findings, or deleting tes
 Existing helpers moved into topical siblings retain original import/patch bindings:
 `agent/turn_recovery_entitlement.py`, `cron/scheduler_delivery_results.py`,
 `gateway/run_adapters_scope.py`, `gateway/run_notifications_process.py`,
-`gateway/run_startup_secrets.py`, `gateway/run_turn_pending.py`,
+`gateway/run_startup_secrets.py`,
 `gateway/run_turn_runner_receipts.py`, `hermes_cli/update_cmd_fleet_receipts.py`,
 and `hermes_state_sessions_workspace.py`. Phase extractions preserve ordering,
 exception boundaries, and facade dependencies. Existing mixin methods remain

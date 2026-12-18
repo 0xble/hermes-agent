@@ -191,17 +191,17 @@ native_fifo = fifo.native  # the shared real-authority fixture, registered here 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("native_fifo", [Platform.TELEGRAM, Platform.DISCORD], indirect=True)
 @pytest.mark.parametrize("replayed", [True, False], ids=["request-replayed", "request-not-replayed"])
-async def test_exhaustion_reset_carries_the_buffered_steer_to_the_fresh_session(native_fifo, monkeypatch, replayed):
-    """Real GatewayRunner, DiscordAdapter and SessionAuthority drain: a steer still buffered on the
-    agent when the reset evicts it runs on the fresh session, after the replayed request when there
-    is one, and is never parsed as a command."""
+async def test_exhaustion_carries_the_buffered_steer_to_the_next_turn(native_fifo, monkeypatch, replayed):
+    """Deliver the steer once on both a fresh Telegram session and a retained Discord session.
+    Only a fresh session can replay the dropped request ahead of the steer."""
     from gateway.session_results import execution_result
     native = native_fifo
     runner, authority, adapter = native.runner, native.authority, native.adapter
     _event, admission = await fifo._admit(native, "plan my week")
     authority.native_waiters.add(admission.admission_id)  # an adapter task awaits the reply
-    agent, queued = SteerAgent(), []
+    agent, queued, sessions = SteerAgent(), [], []
 
     async def turn(event, source, session_key, run_generation):
         entry = runner.session_store.lookup_by_session_key(session_key)
@@ -210,14 +210,17 @@ async def test_exhaustion_reset_carries_the_buffered_steer_to_the_fresh_session(
         result = {"failed": True, "compression_exhausted": True, "messages": [],
                   **({} if replayed else {"already_sent": True})}
         execution_result.get()["result"] = result
-        await runner._hmwa_compression_exhaustion_reset(result, "copy", entry, session_key, source, event=event)
+        _, after = await runner._hmwa_compression_exhaustion_reset(result, "copy", entry, session_key, source, event=event)
+        sessions.append(after.session_id)
         slot = adapter._pending_messages.get(session_key)
         queued.extend([slot, *runner._session_state(session_key).conversation.queued_events])
         return "copy"
 
     monkeypatch.setattr(runner, "_handle_message_with_agent", turn)
     await authority._drain(admission.ref)
-    expected = ["plan my week", "/help"] if replayed else ["/help"]
+    rotates = native.source.platform == Platform.TELEGRAM
+    assert len(sessions) == 1 and (sessions[0] != admission.ref.session_id) is rotates
+    expected = ["plan my week", "/help"] if replayed and rotates else ["/help"]
     assert [e.text for e in queued] == expected
     assert queued[-1].get_command() is None and agent._pending_steer is None
 
@@ -230,6 +233,7 @@ def _receipt(authority, admission_id):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("native_fifo", [Platform.TELEGRAM, Platform.DISCORD], indirect=True)
 @pytest.mark.parametrize("path", ["content-policy", "exhaustion"])
 @pytest.mark.parametrize("prior", ["", "/help"], ids=["no-prior", "same-text-prior"])
 async def test_undrained_row_returns_the_buffered_steer_on_its_receipt(native_fifo, monkeypatch, path, prior):
@@ -266,7 +270,8 @@ async def test_undrained_row_returns_the_buffered_steer_on_its_receipt(native_fi
                 response="refusal", agent_failed_early=True, hidden_reasoning_incomplete=False,
                 is_context_overflow_failure=False)
         runner._defer_past_failed_settlement(dict(result), adapter, source, session_key, None)  # the copy
-        assert session_key not in runner._agent_cache  # evicted as before
+        retained = path == "exhaustion" and source.platform == Platform.DISCORD
+        assert (session_key in runner._agent_cache) is retained
         assert adapter._pending_messages.get(session_key) is None
         assert not runner._session_state(session_key).conversation.queued_events
         return "copy"

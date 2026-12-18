@@ -35,7 +35,6 @@ from gateway.platforms.event import MessageEvent, turn_origin_for_event
 from gateway.platforms.typing_state import call_typing_with_metadata
 from gateway.session_context import bound_turn_origin, scoped_turn_actor, set_turn_origin
 from gateway.run_turn_hygiene import hygiene_no_commit_reason
-from gateway.run_turn_pending import _drain_leftover_steer
 from gateway.run_loop_wake import GatewayLoopWakeMixin
 from gateway.run_turn_persistence import GatewayTurnPersistenceMixin, _acp_launch
 from gateway.platforms.helpers import hash_for_log, typing_metadata_for_turn

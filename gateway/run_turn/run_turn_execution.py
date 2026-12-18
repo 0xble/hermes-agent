@@ -24,7 +24,6 @@ from gateway.run_turn import (
     _unexpected_silence_reply,
 )
 from gateway.run_turn_final_reconcile import edit_streamed_message, owns_reconcilable_preview
-from gateway.run_turn_pending import _drain_leftover_steer
 from gateway.run_turn_stream_delivery import stream_confirmed_final_delivery
 from gateway.session_context import bound_turn_origin, set_turn_origin
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted
@@ -612,9 +611,7 @@ class GatewayTurnExecutionMixin:
             if not owns_queue():  # /stop or /new during voice transcription
                 return None, None
 
-        pending_event, pending = _drain_leftover_steer(
-            self, result, adapter, source, session_key, pending_event, pending, logger=logger,
-        )
+        pending_event, pending = self._merge_leftover_steer(result, adapter, source, session_key, pending_event, pending)
 
         pending_event, pending = self._discard_pending_command(result, pending_event, pending)
 

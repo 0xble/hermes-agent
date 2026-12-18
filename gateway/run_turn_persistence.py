@@ -478,16 +478,16 @@ class GatewayTurnPersistenceMixin:
             if guidance not in (response or ""):
                 response = f"{response}\n\n{guidance}" if response else guidance
         elif agent_result.get("compression_exhausted") and session_entry and session_key:
-            # Telegram retries the dropped request on the fresh session. LOCAL Bot Chat retains
-            # the original session and reports the typed hygiene failure instead.
-            if (event is not None
-                    and getattr(source, "platform", None) == Platform.TELEGRAM):
-                if not self._hmwa_defer_exhaustion_reset(session_entry, session_key, source):
-                    session_entry = await self._hmwa_rotate_exhausted_session(session_entry, session_key, source, event)
-                    self._hmwa_replay_exhausted_request(event, agent_result, session_entry, session_key, source)
-                else:  # the deferred reset evicts after settlement: return a buffered steer with this result
-                    self._queue_steer_after_eviction(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-                        session_key, source, self._take_steer_before_eviction(session_key, source, event))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            reset = event is not None and getattr(source, "platform", None) == Platform.TELEGRAM
+            if reset and not self._hmwa_defer_exhaustion_reset(session_entry, session_key, source):
+                session_entry = await self._hmwa_rotate_exhausted_session(session_entry, session_key, source, event)
+                self._hmwa_replay_exhausted_request(event, agent_result, session_entry, session_key, source)
+            elif event is not None:
+                # Without an immediate reset, settle the accepted steer on this turn. It goes
+                # to the adapter's next turn or to the receipt when no adapter is waiting.
+                self._queue_steer_after_eviction(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                    session_key, source, self._take_steer_before_eviction(session_key, source, event))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            if reset:
                 response = (response or "") + t("gateway.session.auto_reset_context_exhausted")
             else:
                 logger.warning("Keeping session %s after compression exhaustion.", session_entry.session_id)

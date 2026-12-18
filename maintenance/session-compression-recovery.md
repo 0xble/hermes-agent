@@ -10,7 +10,10 @@ Use the upstream turn boundary and refuse replay if the boundary is unknown.
 Voice, internal and detached events do not get this retry.
 
 Other messaging sessions keep the transcript, topic binding, manual title and
-scoped settings. Accepted FIFO input stays with the same owner. Explicit
+scoped settings. Accepted FIFO input stays with the same owner. On both paths,
+a buffered steer follows a safe replay as literal input, or returns on the
+receipt if no adapter is waiting. A steer never runs as a slash command.
+Explicit
 `/new` and requested resets retain their existing behavior.
 
 A non-deferred failure on a retained messaging session keeps the agent's failure response and appends
@@ -317,4 +320,4 @@ needed. A source rollback restores the old unsafe auto-reset behavior, so pause
 oversized-topic traffic until the parent confirms a safe route. Never restart,
 deploy or roll back from a source worker.
 
-Contract tests: `tests/gateway/test_exhaustion_replay_order.py`, `tests/e2e/core/platforms/test_telegram_exhausted_request_replayed.py`, `tests/gateway/test_compression_exhaustion_keeps_context.py`, `tests/gateway/test_native_fifo_context_exhaustion.py`, `tests/gateway/test_api_session_compression_exhaustion.py`, `tests/gateway/test_model_role_lifecycle.py`, `tests/gateway/test_auto_reset_clean_context.py`, `tests/agent/test_native_preflight_estimate.py`.
+Contract tests: `tests/gateway/test_leftover_steer_hosts.py`, `tests/gateway/test_exhaustion_replay_order.py`, `tests/e2e/core/platforms/test_telegram_exhausted_request_replayed.py`, `tests/gateway/test_compression_exhaustion_keeps_context.py`, `tests/gateway/test_native_fifo_context_exhaustion.py`, `tests/gateway/test_api_session_compression_exhaustion.py`, `tests/gateway/test_model_role_lifecycle.py`, `tests/gateway/test_auto_reset_clean_context.py`, `tests/agent/test_native_preflight_estimate.py`.

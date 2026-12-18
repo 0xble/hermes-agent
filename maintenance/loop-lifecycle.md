@@ -117,8 +117,11 @@ profile-scoped `hermes_cli.goals_autonomy.autonomy_enabled` helper. When it is t
   reason, row kept. Clearing stays user-only through `/loop stop`, `/loop clear` or an approved
   control.
 
-The external `loop-lifecycle` plugin owns the `loop_set` tool. Its pause, resume and stop
-actions reach these controls through `apply_control`. Residual: the plugin's `set` refuses only
+The external `loop-lifecycle` plugin owns `loop_set`. Targeted `revise` and `replace` use
+`apply_control` only with `loops.autonomy` enabled. They apply without a quote or approval
+card and store a schedule receipt in the same transaction. Local loop controls and user-only
+clear are unchanged. `tests/hermes_cli/test_session_controls_remote_edit.py` verifies this path.
+The plugin also uses `apply_control` for pause, resume and stop. Residual: its `set` refuses only
 an active or paused loop, so after the agent finishes a loop, a new `set` starts a fresh tick
 budget.
 
@@ -153,4 +156,4 @@ Native behavior tests cover cancellation after admission, during preparation, af
 
 This is a fork-only core adaptation for the external `loop_set` plugin contract. An upstream PR is a follow-up once the plugin contract and native `/loop` lifecycle API have stabilized. Retire this unit only when released upstream behavior provides the same versioned revisions, authority split, cross-surface cache freshness, and receipt registry contract; remove the fork implementation and tests after equivalent upstream coverage is verified.
 
-Contract tests: `tests/gateway/test_authority_automation.py`, `tests/gateway/test_loop_queued_turn.py`, `tests/hermes_cli/test_loop_settlement.py`, `tests/hermes_cli/test_loop_control_atomic.py`, `tests/hermes_cli/test_loop_autonomy.py`, `tests/gateway/test_loop_interruption_recovery.py`, `tests/gateway/test_loop_tick_native_settlement.py`, `tests/gateway/test_loop_tick_reset.py`.
+Contract tests: `tests/hermes_cli/test_session_controls_remote_edit.py`, `tests/gateway/test_authority_automation.py`, `tests/gateway/test_loop_queued_turn.py`, `tests/hermes_cli/test_loop_settlement.py`, `tests/hermes_cli/test_loop_control_atomic.py`, `tests/hermes_cli/test_loop_autonomy.py`, `tests/gateway/test_loop_interruption_recovery.py`, `tests/gateway/test_loop_tick_native_settlement.py`, `tests/gateway/test_loop_tick_reset.py`.
