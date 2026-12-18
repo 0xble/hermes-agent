@@ -230,7 +230,6 @@ async def test_create_binds_a_new_session_with_every_setting_and_starts_it(home)
     assert home.db.sessions.get_title(sid) == "Planning Room"
     assert home.db.sessions.get_title_source(sid).value == "user"
     assert home.db.routing.get_topic_icon_state(chat_id=CHAT, thread_id="4242").owner == "manual"
-    assert await home.db.aio.routing.recent_topic_icons(chat_id=CHAT) == ("💡",)
     # The brief is shown in the topic and admitted as the session's first turn, never as a command.
     expected_origin = "Split from [🧵 Calling Topic](https://t.me/hermes_test_bot/297206/297206)"
     assert cast(Any, TelegramAdapter).format_message(None, expected_origin) == expected_origin
@@ -309,17 +308,16 @@ async def test_unsupported_icon_creates_the_topic_once_with_a_warning(home):
 
 
 @pytest.mark.asyncio
-async def test_unsupported_icon_falls_back_to_a_fitting_catalog_icon(home):
+async def test_unsupported_icon_is_not_guessed_from_the_title(home):
     adapter = FakeTelegram()
     runner = _runner(home, adapter)
 
     result = await create_topic_session(runner, _source(), TopicSpec(name="Brainstorm launch ideas", icon="🔑"))
 
-    assert adapter.created == [{"chat_id": int(CHAT), "name": "Brainstorm launch ideas", "icon": "icon-idea"}]
-    assert result["icon"] == "💡"
+    assert adapter.created == [{"chat_id": int(CHAT), "name": "Brainstorm launch ideas", "icon": None}]
+    assert result["icon"] is None
     assert any("'🔑'" in warning and "💡" in warning for warning in result["warnings"])
-    # A fallback is not the caller's pick, so automatic icon selection may still replace it.
-    assert home.db.routing.get_topic_icon_state(chat_id=CHAT, thread_id="4242").owner == "auto"
+    assert home.db.routing.get_topic_icon_state(chat_id=CHAT, thread_id="4242") is None
 
 
 @pytest.mark.asyncio
@@ -355,8 +353,8 @@ async def test_create_without_an_available_icon_set_warns_and_reports_no_icon(ho
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("icon", "failed_write"), [("💡", "record_topic_icon"), ("", "record_topic_icon_history")])
-async def test_icon_storage_failure_does_not_lose_or_repeat_the_opening(home, monkeypatch, icon, failed_write):
+async def test_icon_storage_failure_does_not_lose_or_repeat_the_opening(home, monkeypatch):
+    icon, failed_write = "💡", "record_topic_icon"
     adapter = FakeTelegram()
     runner = _runner(home, adapter)
     original = getattr(type(home.db.routing), failed_write)
@@ -376,7 +374,8 @@ async def test_icon_storage_failure_does_not_lose_or_repeat_the_opening(home, mo
     monkeypatch.setattr(type(home.db.routing), failed_write, original)
     await edit_topic_session(runner, _source(), "4242", TopicSpec(icon="💡"))
     assert len(adapter.created) == len(adapter.sent) == len(adapter.admitted) == 1
-    assert await home.db.aio.routing.recent_topic_icons(chat_id=CHAT) == ("💡",)
+    state = await home.db.aio.routing.get_topic_icon_state(chat_id=CHAT, thread_id="4242")
+    assert (state.emoji, state.owner) == ("💡", "manual")
 
 
 @pytest.mark.asyncio
@@ -970,8 +969,9 @@ async def test_tool_creates_once_with_an_unsupported_icon(home, monkeypatch):
     monkeypatch.setattr(tool, "_live_runner", lambda: runner)
     monkeypatch.setattr(tool, "_calling_source", lambda _runner: _source())
 
-    result = json.loads(await tool.telegram_topic_tool({"action": "create", "name": "Build toolkit", "icon": "🔑"}))
+    result = json.loads(await tool.telegram_topic_tool({"action": "create", "name": "Équipe 東京", "icon": "🔑"}))
     assert "error" not in result and result["thread_id"] == "4242"
+    assert adapter.created[0]["name"] == "Équipe 東京"
     assert any("'🔑'" in warning for warning in result["warnings"])
     assert len(adapter.created) == 1
 

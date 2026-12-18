@@ -1,7 +1,4 @@
-"""Every title model failing must not leave a topic with a bare derived title and no icon forever.
-
-The failed attempt settles the topic once (derived title + keyword icon through the platform's own
-rename lane) and schedules a bounded number of later retries that can still land the model title."""
+"""When title generation fails, use the derived title once and allow bounded retries."""
 
 from __future__ import annotations
 
@@ -133,8 +130,7 @@ def test_two_argument_callbacks_never_see_the_settle_notification(db, monkeypatc
 
 
 def test_telegram_lane_renames_the_topic_when_every_model_failed():
-    """The gateway callback forwards a fallback settle (derived title, no model icon) to the rename
-    lane, where the keyword chooser picks the icon, and still ignores a plain derived title."""
+    """Publish a fallback name without guessing an icon or forwarding the original message."""
     renames = []
     runner = types.SimpleNamespace(
         _is_telegram_topic_lane=lambda src: True,
@@ -153,4 +149,4 @@ def test_telegram_lane_renames_the_topic_when_every_model_failed():
     agent._on_session_title("debug the login crash", "derived")
     assert renames == []
     agent._on_session_title("debug the login crash", "derived", display_title="debug the login crash", fallback=True)
-    assert renames == [("debug the login crash", {"user_message": OPENER, "model_icon": None})]
+    assert renames == [("debug the login crash", {"model_icon": None})]

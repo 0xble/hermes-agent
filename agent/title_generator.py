@@ -205,7 +205,7 @@ _TASK_TITLE_PROMPT_TEMPLATE = (
     "__REPLY_RULE__"
 )
 _REPLY_TITLE_ONLY = 'Reply with JSON only: {"title": "...", "abstain": false}'
-_REPLY_TITLE_AND_ICON = 'Reply with JSON only: {"title": "...", "abstain": false, "icons": ["...", "..."]}'
+_REPLY_TITLE_AND_ICON = 'Reply with JSON only: {"title": "...", "abstain": false, "icon": "..."}'
 
 _LANGUAGE_RULE_MATCH_USER = "- Write the title in the same language as the user's message."
 _LANGUAGE_RULE_PINNED = "- Write the title in {language}."
@@ -220,14 +220,14 @@ _TITLE_RESPONSE_FORMAT = {
         "properties": {"title": {"type": "string"}, "abstain": {"type": "boolean"}},
         "required": ["title", "abstain"], "additionalProperties": False}},
 }
-# With icons requested, a strict title-only schema would make enforcing providers drop the icons field.
-_TITLE_AND_ICONS_RESPONSE_FORMAT = {
+# With icons requested, a strict title-only schema would make enforcing providers drop the icon field.
+_TITLE_AND_ICON_RESPONSE_FORMAT = {
     "type": "json_schema",
-    "json_schema": {"name": "session_title_and_icons", "strict": True, "schema": {
+    "json_schema": {"name": "session_title_and_icon", "strict": True, "schema": {
         "type": "object",
         "properties": {"title": {"type": "string"}, "abstain": {"type": "boolean"},
-                       "icons": {"type": "array", "items": {"type": "string"}}},
-        "required": ["title", "abstain", "icons"], "additionalProperties": False}},
+                       "icon": {"type": "string"}},
+        "required": ["title", "abstain", "icon"], "additionalProperties": False}},
 }
 
 # Control-tag wrappers around machine-authored content inside a nominal "user" message (Codex CLI's
@@ -944,7 +944,6 @@ def generate_title(
     avoid_titles=None,
     recent_titles=None,
     icon_options=None,
-    recent_icons=None,
     icon_instructions: str = "",
     icon_callback: Optional[Callable[[Optional[str], str], None]] = None,
     title_preview: str | None = None,
@@ -984,14 +983,9 @@ def generate_title(
     icon_rule = ""
     if icon_allowed:
         from agent.topic_icons import DEFAULT_ICON_GUIDANCE, allowed_icon_list
-        # The whole catalog every time: withholding recently used icons made the best match
-        # unavailable and forced unrelated picks. Ranked alternatives let code skip recently used
-        # icons without ever landing on one the model did not judge relevant.
-        icon_rule = ("- Also pick icons for the topic from exactly this list: "
-                     f"{' '.join(allowed_icon_list(icon_allowed))}")
-        icon_rule += f" Icon guidance: {(str(icon_instructions or '').strip() or DEFAULT_ICON_GUIDANCE)[:1000]}"
-        icon_rule += (" Return up to 3 icons ranked best fit first; after the best one, add the next icons that"
-                      " also depict this topic's subject, skipping any that would not. The icons must not change the title.")
+        guidance = str(icon_instructions or "").strip() or DEFAULT_ICON_GUIDANCE
+        icon_rule = ("- Also pick 1 icon from this list, or an empty string when none fits. "
+                     f"{' '.join(allowed_icon_list(icon_allowed))} {guidance[:1000]}")
     has_link_context = bool(isinstance(link_context, str) and link_context.strip()
                             and not (isinstance(title_preview, str) and title_preview.strip()))
     prompt = _title_prompt(language=language, recent_titles=recent_titles or avoid_titles, prefs=prefs,
@@ -1012,7 +1006,7 @@ def generate_title(
             # replies that would have been garbage anyway. temperature=None: omitted from the wire so
             # default-only reasoning models accept the first request (#72351).
             max_tokens=TITLE_MAX_TOKENS, temperature=None, timeout=timeout, main_runtime=main_runtime,
-            extra_body={"response_format": _TITLE_AND_ICONS_RESPONSE_FORMAT if icon_allowed else _TITLE_RESPONSE_FORMAT},
+            extra_body={"response_format": _TITLE_AND_ICON_RESPONSE_FORMAT if icon_allowed else _TITLE_RESPONSE_FORMAT},
             # The module contract above promises thinking-disabled operation,
             # but nothing enforced it: with the aux default reasoning_effort
             # "" (provider default), Gemini enables internal thinking and
@@ -1052,21 +1046,6 @@ def generate_title(
         title_value = payload.get("title") if isinstance(payload, dict) else None
         raw_title = _extract_title_text(title_value or raw_content) or _title_from_reasoning(choice.message)
         title = _clean_title(raw_title, user_snippet)
-        if icon_allowed and icon_callback is not None:
-            from agent.topic_icons import choose_topic_icon_deterministic, pick_ranked_icon, validate_ranked_icons
-            proposed = None
-            if isinstance(payload, dict):
-                # "icon" is the pre-ranking single-pick shape; a model may still answer that way.
-                proposed = payload.get("icons") if payload.get("icons") else payload.get("icon")
-            ranked = validate_ranked_icons(proposed, icon_allowed)
-            icon = pick_ranked_icon(ranked, recent_icons)
-            icon_source = "model" if icon == (ranked[0] if ranked else None) else "model-alternate"
-            if icon is None:
-                icon = choose_topic_icon_deterministic(title or "", user_snippet, icon_allowed, recent_icons)
-                icon_source = "keyword" if icon else "none"
-            logger.info("Topic icon %s via %s (model proposed %r)", icon, icon_source, proposed)
-            with suppress(Exception):
-                icon_callback(icon, "llm" if title else "fallback")
         if title is None or not any(char.isalnum() for char in title):
             return None
         title = _restore_name_aliases(title, prefs["name_aliases"])
@@ -1083,6 +1062,11 @@ def generate_title(
         if _is_prompt_example_echo(title, title_style):
             logger.debug("Rejecting prompt-example echo title: %r", title)
             return None
+        if icon_allowed and icon_callback is not None:
+            from agent.topic_icons import validate_model_icon
+            proposed = payload.get("icon") if isinstance(payload, dict) else None
+            with suppress(Exception):
+                icon_callback(validate_model_icon(proposed, icon_allowed), "llm")
         return title
     except Exception as e:
         # WARNING so it shows in agent.log without debug mode; stack at debug.
@@ -1112,7 +1096,7 @@ def pick_topic_icon(title: str, icon_options, *, instructions: str = "", timeout
     guidance = (str(instructions or "").strip() or DEFAULT_ICON_GUIDANCE)[:1000]
     prompt = (
         "You pick the icon for a chat topic from its title.\n"
-        f"Choose exactly one icon from this list: {' '.join(allowed_icon_list(allowed))}\n"
+        f"Choose 1 icon or an empty string when none fits from this list: {' '.join(allowed_icon_list(allowed))}\n"
         f"Icon guidance: {guidance}\n"
         'Reply with JSON only: {"icon": "..."}'
     )
@@ -1298,7 +1282,7 @@ def _settle_failed_title(
     retry_kwargs: dict, *, model_failed: bool, source: str, persistence=None,
 ) -> None:
     """Every title model failed and the derived title stands: tell the consumer once so it can settle
-    the topic (keyword icon included) instead of waiting for a model title that may never come, and
+    the topic instead of waiting for a model title that may never come, and
     schedule the bounded later retries. A no-op unless the derived title stands after a model failure."""
     if not (model_failed and source == "derived") or _has_upgraded_title(session_db, session_id, persistence=persistence):
         return
@@ -1389,7 +1373,7 @@ def auto_title_session(  # health: allow CC -- carried verbatim from the v0.23.5
         icon_kwargs: dict = {}
         if isinstance(icon_context, dict) and icon_context.get("options"):
             icon_kwargs = dict(
-                icon_options=icon_context.get("options"), recent_icons=icon_context.get("recent"),
+                icon_options=icon_context.get("options"),
                 icon_instructions=str(icon_context.get("instructions") or ""),
                 icon_callback=lambda icon, _how: chosen_icon.append(icon),
             )

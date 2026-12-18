@@ -415,24 +415,14 @@ _TOPIC_TABLES = (
                     PRIMARY KEY (profile_name, chat_id, thread_id)
                 """,
     ),
-    (
-        "telegram_topic_icon_history",
-        "profile_name, chat_id, emoji, custom_emoji_id, selected_at",
-        """
-                    profile_name TEXT NOT NULL DEFAULT 'default', chat_id TEXT NOT NULL,
-                    emoji TEXT NOT NULL, custom_emoji_id TEXT, selected_at REAL NOT NULL
-                """,
-    ),
 )
 
 
-def _rebuild_legacy_icon_tables(conn) -> None:
-    """Rebuild icon tables left by the archived fork, whose shapes differ from this one, inside the caller's write.
+def _rebuild_legacy_icon_state(conn) -> None:
+    """Migrate legacy icon ownership inside the caller's transaction.
 
-    Legacy ``telegram_topic_icon_state`` used ``ownership IN ('auto','manual','default')`` and ``observed_at`` with no
-    ``emoji``; legacy ``telegram_topic_icon_history`` had a NOT NULL ``custom_emoji_id`` in its primary key.
-    ``CREATE TABLE IF NOT EXISTS`` would keep those shapes and every write would fail on constraints. Manual ownership
-    is the only state worth carrying forward; ``default`` collapses to ``auto`` and history is rebuilt from scratch."""
+    Preserve manual choices and map the old default to auto. Leave archived history untouched.
+    """
     def _columns(table: str) -> set:
         return {row[1] for row in conn.execute(f"PRAGMA table_info('{table}')")}
 
@@ -457,10 +447,6 @@ def _rebuild_legacy_icon_tables(conn) -> None:
         """)
         conn.execute("DROP TABLE telegram_topic_icon_state")
         conn.execute("ALTER TABLE telegram_topic_icon_state_new RENAME TO telegram_topic_icon_state")
-    if _columns("telegram_topic_icon_history"):
-        info = conn.execute("PRAGMA table_info('telegram_topic_icon_history')").fetchall()
-        if any(row[1] == "custom_emoji_id" and row[3] for row in info) or any(row[5] for row in info):
-            conn.execute("DROP TABLE telegram_topic_icon_history")
 
 
 def _topic_schema_settled(conn) -> bool:
@@ -489,7 +475,7 @@ def apply_telegram_topic_migration(holder) -> None:
     def _do(conn):
         if _topic_schema_settled(conn):
             return  # a sibling process finished the migration between the read and this write
-        _rebuild_legacy_icon_tables(conn)
+        _rebuild_legacy_icon_state(conn)
         for table, columns, ddl in _TOPIC_TABLES:
             conn.execute(f"CREATE TABLE IF NOT EXISTS {table} ({ddl})")
             have = {row[1] for row in conn.execute(f"PRAGMA table_info('{table}')")}

@@ -58,31 +58,29 @@ async def test_icon_lane_reads_and_writes_through_the_real_async_facade(tmp_path
     with warnings.catch_warnings():
         warnings.simplefilter("error", RuntimeWarning)  # "coroutine ... was never awaited"
         await runner._rename_telegram_topic_for_session_title(
-            _source(), "sess-1", "Fix auth bug", user_message="debug the login test failure")
+            _source(), "sess-1", "Fix auth bug", model_icon="🔥")
 
     adapter.rename_dm_topic.assert_awaited_once()
     kwargs = adapter.rename_dm_topic.await_args.kwargs
     assert kwargs["name"] == "Fix auth bug"
     assert kwargs["icon_custom_emoji_id"] == "id-bug", "name and icon must ride one Bot API call"
-    # State and history landed only after the confirmed rename, and are readable via the sync DB.
+    # The confirmed edit is now readable through the sync DB.
     assert db.routing.get_topic_icon_state(chat_id=CHAT, thread_id=THREAD).owner == "auto"
-    assert list(db.routing.recent_topic_icons(chat_id=CHAT)) == ["🔥"]
 
 
 @pytest.mark.anyio
 async def test_failed_rename_records_no_icon_state(tmp_path):
     runner, adapter, db = _runner(tmp_path, extra={"auto_topic_icons": True})
     adapter.rename_dm_topic = AsyncMock(side_effect=RuntimeError("telegram down"))
-    await runner._rename_telegram_topic_for_session_title(_source(), "sess-1", "Fix auth bug")
+    await runner._rename_telegram_topic_for_session_title(_source(), "sess-1", "Fix auth bug", model_icon="🔥")
     assert db.routing.get_topic_icon_state(chat_id=CHAT, thread_id=THREAD) is None
-    assert list(db.routing.recent_topic_icons(chat_id=CHAT)) == []
 
 
 @pytest.mark.anyio
-async def test_model_icon_wins_over_heuristic_when_allowed(tmp_path):
+async def test_model_icon_is_used_when_allowed(tmp_path):
     runner, adapter, _ = _runner(tmp_path, extra={"auto_topic_icons": True})
     await runner._rename_telegram_topic_for_session_title(
-        _source(), "sess-1", "Fix auth bug", user_message="debug", model_icon="📈")
+        _source(), "sess-1", "Fix auth bug", model_icon="📈")
     assert adapter.rename_dm_topic.await_args.kwargs["icon_custom_emoji_id"] == "id-chart"
 
 
@@ -104,21 +102,32 @@ def test_icon_context_is_none_until_the_adapter_has_cached_the_catalog(tmp_path)
 
 
 @pytest.mark.anyio
-async def test_unmatched_topic_keeps_its_icon_instead_of_getting_an_arbitrary_one(tmp_path):
+@pytest.mark.parametrize("proposal", [None, "🔑", ""])
+async def test_missing_or_invalid_proposal_keeps_the_existing_icon(tmp_path, proposal):
     runner, adapter, db = _runner(tmp_path, extra={"auto_topic_icons": True})
-    await runner._rename_telegram_topic_for_session_title(_source(), "sess-1", "Quiet Afternoon", user_message="hello")
+    db.routing.record_topic_icon(chat_id=CHAT, thread_id=THREAD, custom_emoji_id="id-chart", emoji="📈", owner="auto")
+    await runner._rename_telegram_topic_for_session_title(_source(), "sess-1", "Fix login bug", model_icon=proposal)
     kwargs = adapter.rename_dm_topic.await_args.kwargs
-    assert kwargs["name"] == "Quiet Afternoon"
+    assert kwargs["name"] == "Fix login bug"
     assert "icon_custom_emoji_id" not in kwargs
-    assert db.routing.get_topic_icon_state(chat_id=CHAT, thread_id=THREAD) is None
+    assert db.routing.get_topic_icon_state(chat_id=CHAT, thread_id=THREAD).emoji == "📈"
+
+
+@pytest.mark.anyio
+async def test_unknown_icon_ownership_allows_only_the_name_change(tmp_path, monkeypatch):
+    runner, adapter, db = _runner(tmp_path, extra={"auto_topic_icons": True})
+    monkeypatch.setattr(type(db.routing), "get_topic_icon_state", MagicMock(side_effect=OSError("unavailable")))
+    await runner._rename_telegram_topic_for_session_title(_source(), "sess-1", "Fix login bug", model_icon="🔥")
+    kwargs = adapter.rename_dm_topic.await_args.kwargs
+    assert kwargs["name"] == "Fix login bug" and "icon_custom_emoji_id" not in kwargs
 
 
 @pytest.mark.anyio
 async def test_recently_used_icon_is_still_chosen_when_it_is_the_match(tmp_path):
     runner, adapter, db = _runner(tmp_path, extra={"auto_topic_icons": True})
-    db.routing.record_topic_icon_history(chat_id=CHAT, emoji="🔥", custom_emoji_id="id-bug")
+    db.routing.record_topic_icon(chat_id=CHAT, thread_id="previous", emoji="🔥", custom_emoji_id="id-bug", owner="auto")
     await runner._rename_telegram_topic_for_session_title(
-        _source(), "sess-1", "Fix auth bug", user_message="debug the crash")
+        _source(), "sess-1", "Fix auth bug", model_icon="🔥")
     assert adapter.rename_dm_topic.await_args.kwargs["icon_custom_emoji_id"] == "id-bug"
 
 
@@ -143,22 +152,22 @@ async def test_explicit_title_changes_icon_in_the_same_rename(tmp_path, monkeypa
 
 
 @pytest.mark.anyio
-async def test_explicit_title_replaces_a_manually_chosen_icon(tmp_path, monkeypatch):
+async def test_explicit_title_alone_keeps_a_manually_chosen_icon(tmp_path, monkeypatch):
     runner, adapter, db = _runner(tmp_path, extra={"auto_topic_icons": True})
     db.routing.record_topic_icon(chat_id=CHAT, thread_id=THREAD, custom_emoji_id="id-bug", emoji="🔥", owner="manual")
     type(adapter).get_manual_topic_icon = lambda self, chat, thread: "id-bug"
     monkeypatch.setattr("agent.title_generator.pick_topic_icon", lambda *a, **k: "📈")
     assert await runner._rename_telegram_topic_explicit(_source(), "sess-1", "Quarterly Revenue") is True
-    assert adapter.rename_dm_topic.await_args.kwargs["icon_custom_emoji_id"] == "id-chart"
+    assert "icon_custom_emoji_id" not in adapter.rename_dm_topic.await_args.kwargs
     state = db.routing.get_topic_icon_state(chat_id=CHAT, thread_id=THREAD)
-    assert (state.emoji, state.owner) == ("📈", "auto")
+    assert (state.emoji, state.owner) == ("🔥", "manual")
 
 
 @pytest.mark.anyio
 async def test_automatic_rename_still_keeps_a_manually_chosen_icon(tmp_path):
     runner, adapter, db = _runner(tmp_path, extra={"auto_topic_icons": True})
     db.routing.record_topic_icon(chat_id=CHAT, thread_id=THREAD, custom_emoji_id="id-bug", emoji="🔥", owner="manual")
-    icon_id, _, _, owner = await runner._select_telegram_topic_icon(
+    icon_id, _, owner = await runner._select_telegram_topic_icon(
         _source(), adapter, "Quarterly Revenue", model_icon="📈",
         options=await adapter.get_forum_topic_icon_options())
     assert icon_id is None and owner == "auto"
@@ -200,7 +209,6 @@ async def test_explicit_title_renames_without_icon_when_pick_overruns_deadline(t
     monkeypatch.setattr(run_topics, "_EXPLICIT_TITLE_ICON_TIMEOUT_S", 0.2)
     monkeypatch.setattr("agent.title_generator.pick_topic_icon",
                         lambda *a, **k: (release.wait(5), "📈")[1])  # ignores any per-request timeout
-    # A keyword-matching title: an overrun must not fall through to the keyword chooser either.
     try:
         assert await runner._rename_telegram_topic_explicit(_source(), "sess-1", "Fix Login Bug") is True
     finally:

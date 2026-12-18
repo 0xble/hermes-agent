@@ -33,7 +33,6 @@ __all__ = [
     "OrphanReport",
     "RecoveredPeerSession",
     "RoutingRepository",
-    "TOPIC_ICON_HISTORY_LIMIT",
     "TopicAlreadyLinked",
     "TopicBinding",
     "TopicIconState",
@@ -63,8 +62,6 @@ BARE_BILLING_PROVIDERS: frozenset[str] = frozenset({"auto", "custom"})
 #: The ``state_meta`` key ``prepare_topic_storage`` sets to ``"3"``.
 TOPIC_SCHEMA_META_KEY = "telegram_dm_topic_schema_version"
 
-#: Icon picks ``record_topic_icon_history`` keeps per (profile, chat), newest first.
-TOPIC_ICON_HISTORY_LIMIT = 12
 
 
 def route_namespace(session_key: Optional[str]) -> str:
@@ -416,10 +413,6 @@ class RoutingRepository(Protocol):
         """Upsert the topic's applied icon; ``owner`` other than ``auto`` or ``manual`` raises ``ValueError``."""
         ...
 
-    def record_topic_icon_history(self, *, chat_id: str, emoji: str, custom_emoji_id: str | None = None, profile_name: str = "default") -> None:
-        """Append one icon pick for the chat and keep only the newest :data:`TOPIC_ICON_HISTORY_LIMIT` of them."""
-        ...
-
     # ── reads ───────────────────────────────────────────────────────────────
 
     def route_retired(self, session_key: str, entry_json: str) -> bool:
@@ -509,8 +502,4 @@ class RoutingRepository(Protocol):
 
     def get_topic_icon_state(self, *, chat_id: str, thread_id: str, profile_name: str = "default") -> TopicIconState | None:
         """The topic's applied icon, or ``None``."""
-        ...
-
-    def recent_topic_icons(self, *, chat_id: str, limit: int = TOPIC_ICON_HISTORY_LIMIT, profile_name: str = "default") -> tuple[str, ...]:
-        """The chat's most recent icon picks (emoji), newest first, at most ``limit`` (at least 1)."""
         ...

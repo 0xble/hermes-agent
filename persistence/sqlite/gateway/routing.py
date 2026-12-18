@@ -16,7 +16,7 @@ from persistence.sqlite._state.errors import StateDbReplacedError
 from persistence import JsonValue, SessionId, SessionRowMissing
 from persistence.core.artifacts import SessionArtifacts
 from persistence.gateway.routing import (
-    ORPHAN_ADOPTION_MAX_GAP_S, TOPIC_ICON_HISTORY_LIMIT, NeverActivePrune, NeverActiveSession, OrphanReport,
+    ORPHAN_ADOPTION_MAX_GAP_S, NeverActivePrune, NeverActiveSession, OrphanReport,
     RecoveredPeerSession, TopicAlreadyLinked, TopicBinding, TopicIconState, TopicOwner, TopicOwnerConflict,
     TopicTitleCandidate, normalize_topic_profile_name,
 )
@@ -531,26 +531,6 @@ class SQLiteRoutingRepository:
             """, (normalize_topic_profile_name(profile_name), str(chat_id), str(thread_id), custom_emoji_id, emoji,
                   owner, time.time()))
 
-    def record_topic_icon_history(self, *, chat_id: str, emoji: str, custom_emoji_id: str | None = None,
-                                  profile_name: str = "default") -> None:
-        profile_name, chat_id = normalize_topic_profile_name(profile_name), str(chat_id)
-        self.prepare_topic_storage()  # the icon tables are created on first write, as the topic owners are
-
-        def _do(conn):
-            conn.execute("INSERT INTO telegram_topic_icon_history(profile_name,chat_id,emoji,custom_emoji_id,selected_at) "
-                         "VALUES(?,?,?,?,?)", (profile_name, chat_id, str(emoji), custom_emoji_id, time.time()))
-            conn.execute(
-                """DELETE FROM telegram_topic_icon_history
-                   WHERE profile_name=? AND chat_id=? AND rowid NOT IN (
-                       SELECT rowid FROM telegram_topic_icon_history
-                       WHERE profile_name=? AND chat_id=?
-                       ORDER BY selected_at DESC, rowid DESC LIMIT ?
-                   )""",
-                (profile_name, chat_id, profile_name, chat_id, TOPIC_ICON_HISTORY_LIMIT),
-            )
-        with translated():
-            self._store.holder()._execute_write(_do)
-
     # ── reads ───────────────────────────────────────────────────────────────
 
     def route_retired(self, session_key: str, entry_json: str) -> bool:
@@ -934,16 +914,5 @@ class SQLiteRoutingRepository:
                 (normalize_topic_profile_name(profile_name), str(chat_id), str(thread_id)),
             )
         return TopicIconState(**dict(row)) if row else None
-
-    def recent_topic_icons(self, *, chat_id: str, limit: int = TOPIC_ICON_HISTORY_LIMIT,
-                           profile_name: str = "default") -> tuple[str, ...]:
-        with translated():
-            rows = self._topic_read_all(
-                "SELECT emoji FROM telegram_topic_icon_history WHERE profile_name=? AND chat_id=? "
-                "ORDER BY selected_at DESC, rowid DESC LIMIT ?",
-                (normalize_topic_profile_name(profile_name), str(chat_id), max(1, int(limit))),
-            )
-        return tuple(row[0] for row in rows if row[0])
-
 
 register_repository("routing", SQLiteRoutingRepository)

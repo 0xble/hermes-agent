@@ -59,23 +59,6 @@ def _icon_choices(options) -> str:
     return " ".join(str(item.get("emoji")) for item in options if item.get("emoji"))
 
 
-# Joiners, variation selectors and skin-tone modifiers are not base identities.
-_NON_BASE_CODEPOINTS = frozenset({"\u200d", "\ufe0e", "\ufe0f"} | {chr(c) for c in range(0x1F3FB, 0x1F400)})
-
-
-def _closest_icon(valid, normalized: str) -> Optional[str]:
-    """Catalog icon sharing the most base codepoints with the input, else None."""
-    from agent.topic_icons import normalize_emoji
-
-    wanted = set(normalized) - _NON_BASE_CODEPOINTS
-    best, best_shared = None, 0
-    for item in valid:
-        shared = len(wanted & (set(normalize_emoji(item)) - _NON_BASE_CODEPOINTS))
-        if shared > best_shared:
-            best, best_shared = item["emoji"], shared
-    return best
-
-
 def _valid_icons(options) -> list:
     return [item for item in options if item.get("emoji") and item.get("custom_emoji_id")]
 
@@ -88,15 +71,11 @@ def _find_icon(valid, emoji: str) -> Optional[dict]:
 
 
 def _match_icon(options, emoji: str) -> str:
-    from agent.topic_icons import normalize_emoji
-
     valid = _valid_icons(options)
     match = _find_icon(valid, emoji)
     if match is None:
-        closest = _closest_icon(valid, normalize_emoji(emoji))
-        hint = f". Closest spelling: {closest}" if closest else ""
         raise TopicRequestError(
-            f"Unsupported topic icon {emoji!r}{hint}. Available icons: {_icon_choices(valid) or 'none'}")
+            f"Unsupported topic icon {emoji!r}. Available icons: {_icon_choices(valid) or 'none'}")
     return str(match["custom_emoji_id"])
 
 
@@ -107,20 +86,15 @@ async def topic_icon_id(adapter, emoji: str) -> str:
 
 @dataclasses.dataclass(frozen=True)
 class CreateIcon:
-    """The icon a create applies. ``fallback`` marks one the caller did not ask for."""
+    """The requested icon if available, with a warning if omitted."""
 
     custom_emoji_id: Optional[str] = None
     emoji: Optional[str] = None
-    fallback: bool = False
     warnings: tuple[str, ...] = ()
 
 
-async def _create_icon(adapter, emoji: str, name: str = "") -> CreateIcon:
-    """The icon a create applies. The icon never blocks a create: a topic is not worth losing, or a
-    long brief re-sending, over decoration (#6710). A missing or unsupported icon falls back to the
-    closest catalog spelling, then a keyword match on the name, else no icon, and warns."""
-    from agent.topic_icons import choose_topic_icon_deterministic, normalize_emoji
-
+async def _create_icon(adapter, emoji: str) -> CreateIcon:
+    """Create once even without an icon. Retrying creation can duplicate the opening brief."""
     try:
         options = list(await adapter.get_forum_topic_icon_options() or [])
     except Exception:
@@ -133,16 +107,10 @@ async def _create_icon(adapter, emoji: str, name: str = "") -> CreateIcon:
     match = _find_icon(valid, emoji) if emoji else None
     if match is not None:
         return CreateIcon(str(match["custom_emoji_id"]), emoji)
-    pick = (_closest_icon(valid, normalize_emoji(emoji)) if emoji else None) or \
-        choose_topic_icon_deterministic(name, "", valid)
-    fallback = _find_icon(valid, pick) if pick else None
     dropped = f"Topic icon '{emoji}' is not in Telegram's topic icon set" if emoji else "No topic icon was given"
-    applied = f"so the topic uses {fallback['emoji']} instead" if fallback else "so the topic has no icon"
-    warning = (f"{dropped}, {applied}. Change it with action=edit icon=<emoji>. "
+    warning = (f"{dropped}, so the topic has no icon. Change it with action=edit icon=<emoji>. "
                f"Available icons: {_icon_choices(valid)}")
-    if fallback is None:
-        return CreateIcon(warnings=(warning,))
-    return CreateIcon(str(fallback["custom_emoji_id"]), str(fallback["emoji"]), True, (warning,))
+    return CreateIcon(warnings=(warning,))
 
 
 def _parse_reasoning(effort: str) -> Optional[dict]:
@@ -222,19 +190,16 @@ def _set_title_in_lineage(store, session_id: str, title: str) -> str:
 
 
 async def _record_icon(
-    runner, source: SessionSource, thread_id: str, emoji: str, icon_id: str, *, owner: str = "manual",
+    runner, source: SessionSource, thread_id: str, emoji: str, icon_id: str,
 ) -> None:
-    """Record an applied icon. An explicitly chosen one is manual so automatic renames keep it; a
-    create fallback is auto so automatic icon selection may still replace it."""
+    """Keep a caller's explicit icon across automatic renames."""
     store = await asyncio.to_thread(runner._sync_session_db)
     if store is None:
         return
     profile = runner._telegram_topic_profile_name(source)
     await store.aio.routing.record_topic_icon(
         chat_id=str(source.chat_id), thread_id=str(thread_id),
-        custom_emoji_id=icon_id, emoji=emoji, owner=owner, profile_name=profile)
-    await store.aio.routing.record_topic_icon_history(
-        chat_id=str(source.chat_id), emoji=emoji, custom_emoji_id=icon_id, profile_name=profile)
+        custom_emoji_id=icon_id, emoji=emoji, owner="manual", profile_name=profile)
 
 
 async def set_topic_appearance(
@@ -553,7 +518,7 @@ async def create_topic_session(runner, source: SessionSource, spec: TopicSpec) -
     icon, model and reasoning, and optionally start it with an opening brief."""
     from gateway.telegram_retire import load as load_retirement
     adapter = _adapter(runner, source, "_create_dm_topic")
-    icon = await _create_icon(adapter, spec.icon, spec.name)
+    icon = await _create_icon(adapter, spec.icon)
     icon_id, warnings = icon.custom_emoji_id, list(icon.warnings)
     retirement = await load_retirement(runner, source)
     if retirement and retirement.get("phase") in {"pending", "waiting"}:
@@ -600,8 +565,7 @@ async def create_topic_session(runner, source: SessionSource, spec: TopicSpec) -
     # the icon, so a local write failure must not invite a second create or lose the brief.
     if icon_id:
         try:
-            await _record_icon(runner, dest, str(thread_id), str(icon.emoji), icon_id,
-                               owner="auto" if icon.fallback else "manual")
+            await _record_icon(runner, dest, str(thread_id), str(icon.emoji), icon_id)
         except Exception:
             logger.warning("Telegram topic %s icon storage failed", thread_id, exc_info=True)
             warnings.append("Telegram applied the icon, but local icon storage failed. Do not retry creation.")

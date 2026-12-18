@@ -43,7 +43,6 @@ def _topic_snapshot(conn):
 
 @pytest.mark.parametrize("legacy, action, target", [
     (True, sqlite3.SQLITE_DROP_TABLE, "telegram_topic_icon_state"),
-    (True, sqlite3.SQLITE_DROP_TABLE, "telegram_topic_icon_history"),
     (True, sqlite3.SQLITE_CREATE_INDEX, "idx_telegram_dm_topic_bindings_user"),
     (True, sqlite3.SQLITE_INSERT, "state_meta"),
     (False, sqlite3.SQLITE_CREATE_INDEX, "idx_telegram_dm_topic_bindings_user"),
@@ -84,8 +83,10 @@ def test_topic_migration_failure_preserves_schema_rows_and_retries(tmp_path, leg
             assert routing.get_topic_icon_state(chat_id="chat", thread_id="2", profile_name="other").owner == "auto"
             assert routing.get_topic_icon_state(chat_id="chat", thread_id="2") is None
             assert routing.get_topic_icon_state(chat_id="chat", thread_id="3").owner == "auto"
-        assert list(store.routing.recent_topic_icons(chat_id="chat")) == []
-        store.routing.record_topic_icon_history(chat_id="chat", emoji="new")
-        assert list(store.routing.recent_topic_icons(chat_id="chat")) == ["new"]
+        # A retry must leave the operator's archived rows and their original schema intact.
+        table = "telegram_topic_icon_history"
+        schema, rows = _topic_snapshot(db._conn)
+        assert dict(schema).get(table) == dict(before[0]).get(table)
+        assert rows.get(table) == before[1].get(table)
     finally:
         store.close()

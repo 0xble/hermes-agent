@@ -1385,7 +1385,7 @@ class TestForkTitleContracts:
 
     def test_icon_payload_abstain_is_respected(self):
         response = MagicMock(); response.choices = [MagicMock()]
-        response.choices[0].message.content = '{"title": "Unspecified Subject", "abstain": true, "icons": []}'
+        response.choices[0].message.content = '{"title": "Unspecified Subject", "abstain": true, "icon": ""}'
         with patch("agent.title_generator.call_llm", return_value=response), \
              patch("agent.title_generator._title_link_context", return_value=None):
             assert generate_title("look at this", icon_options=["🧪"], icon_callback=lambda *_: None) == ""
@@ -1400,22 +1400,22 @@ class TestForkTitleContracts:
              patch("hermes_cli.config.load_config_readonly", return_value=cfg):
             generate_title("testing topic icons", icon_options=["🧪", "📊"], icon_callback=lambda *_: None)
         prompt = call.call_args.kwargs["messages"][0]["content"]
-        assert prompt.index("pick icons") < prompt.index("Bad: {") < prompt.index("Reply with JSON only")
-        assert prompt.rstrip().endswith('{"title": "...", "abstain": false, "icons": ["...", "..."]}')
+        assert prompt.index("pick 1 icon") < prompt.index("Bad: {") < prompt.index("Reply with JSON only")
+        assert prompt.rstrip().endswith('{"title": "...", "abstain": false, "icon": "..."}')
         assert 'Good: {"title": "iCloud+ 2TB Subscription Review"}' in prompt
         assert "subscription review" not in prompt  # sentence-case pairs are not mixed in
 
-    def test_icon_request_offers_the_whole_catalog_even_when_icons_were_used_recently(self):
+    def test_icon_request_offers_the_whole_catalog(self):
         """Withholding recent icons made the best match unavailable; recency must not shrink the choice."""
         response = MagicMock(); response.choices = [MagicMock()]
         response.choices[0].message.content = '{"title": "Airbnb Refund", "icon": "💸"}'
         catalog = [{"emoji": e, "custom_emoji_id": e} for e in ["💸", "🏠", "💻", "📚", "🔥", "📈", "💡", "🧪", "🤖"]]
         chosen = []
         with patch("agent.title_generator.call_llm", return_value=response) as call:
-            generate_title("refund for the airbnb stay", icon_options=catalog, recent_icons=["💸", "🏠"],
+            generate_title("refund for the airbnb stay", icon_options=catalog,
                            icon_callback=lambda icon, _how: chosen.append(icon))
         prompt = call.call_args.kwargs["messages"][0]["content"]
-        icon_line = next(line for line in prompt.splitlines() if "pick icons" in line)
+        icon_line = next(line for line in prompt.splitlines() if "pick 1 icon" in line)
         assert all(item["emoji"] in icon_line for item in catalog)
         assert chosen == ["💸"]
 
@@ -1432,31 +1432,18 @@ class TestForkTitleContracts:
         assert DEFAULT_ICON_GUIDANCE in prompts[0]
         assert "Use food icons only." in prompts[1] and DEFAULT_ICON_GUIDANCE not in prompts[1]
 
-    def test_ranked_icons_skip_recent_ones_but_never_leave_the_models_picks(self):
-        """The cooldown moves to the model's next fitting pick; it never invents an unranked icon,
-        and a lone or all-recent ranking keeps the model's top choice."""
-        catalog = [{"emoji": e, "custom_emoji_id": e} for e in ["🤖", "🧠", "💻", "📚", "🔥"]]
-
-        def pick(content, recent):
-            response = MagicMock(); response.choices = [MagicMock()]
-            response.choices[0].message.content = content
-            chosen = []
-            with patch("agent.title_generator.call_llm", return_value=response) as call:
-                generate_title("agent memory recall", icon_options=catalog, recent_icons=recent,
-                               icon_callback=lambda icon, _how: chosen.append(icon))
-            return chosen[0], call.call_args.kwargs["extra_body"]["response_format"]
-
-        ranked = '{"title": "Agent Memory", "icons": ["🤖", "🧠", "📚"]}'
-        assert pick(ranked, [])[0] == "🤖"
-        assert pick(ranked, ["🤖"])[0] == "🧠"
-        assert pick(ranked, ["🤖", "🧠", "📚"])[0] == "🤖"
-        assert pick('{"title": "Agent Memory", "icons": ["🤖"]}', ["🤖"])[0] == "🤖"
-        assert pick('{"title": "Agent Memory", "icon": "🧠"}', [])[0] == "🧠"  # pre-ranking reply shape
-        # Beyond the cooldown window an icon is fresh again.
-        assert pick(ranked, ["💻", "🔥", "💻", "🔥", "💻", "🤖"])[0] == "🤖"
-        # The structured-output schema must admit the icons, or enforcing providers drop them.
-        schema = pick(ranked, [])[1]["json_schema"]["schema"]
-        assert "icons" in schema["properties"] and "icons" in schema["required"]
+    def test_title_and_icon_share_one_structured_request(self):
+        response = MagicMock()
+        response.choices = [MagicMock()]
+        response.choices[0].message.content = '{"title": "Agent Memory", "icon": "🧠", "abstain": false}'
+        chosen = []
+        with patch("agent.title_generator.call_llm", return_value=response) as call:
+            generate_title("agent memory recall", icon_options=["🤖", "🧠", "📚"],
+                           icon_callback=lambda icon, how: chosen.append((icon, how)))
+        call.assert_called_once()
+        assert chosen == [("🧠", "llm")]
+        schema = call.call_args.kwargs["extra_body"]["response_format"]["json_schema"]["schema"]
+        assert schema["properties"]["icon"]["type"] == "string" and "icon" in schema["required"]
 
 
 def test_pick_topic_icon_accepts_only_catalog_icons():
