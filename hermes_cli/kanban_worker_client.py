@@ -226,7 +226,12 @@ def _submit() -> Optional[int]:
         params = {'board': os.environ['HERMES_KANBAN_BOARD'], 'task_id': os.environ['HERMES_KANBAN_TASK'],
             'run_id': int(os.environ['HERMES_KANBAN_RUN_ID']), 'claim_lock': os.environ['HERMES_KANBAN_CLAIM_LOCK']}
         board_db = os.environ['HERMES_KANBAN_DB']
-        if not _register_worker(params, board_db):
+        try:
+            registered = _register_worker(params, board_db)
+        except (sqlite3.Error, RuntimeError) as exc:
+            print(f'Kanban owner refused: {exc}', file=sys.stderr)
+            return 1
+        if not registered:
             # No exit trailer: the task log now belongs to the run that replaced this one.
             print("kanban: this worker's run was reclaimed before it started; exiting", file=sys.stderr)
             return None
@@ -238,7 +243,7 @@ def _submit() -> Optional[int]:
         for key in ('HERMES_SESSION_SOURCE', 'HERMES_TENANT', 'TERMINAL_CWD'):
             os.environ.pop(key, None)
         return asyncio.run(run(params, board_db))
-    except (KeyError, ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
+    except (KeyError, ValueError, OSError) as exc:
         print(f'Kanban owner refused: {exc}', file=sys.stderr)
         return 1
 
