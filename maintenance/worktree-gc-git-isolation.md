@@ -101,12 +101,13 @@ process group is killed and reaped before cleanup probes holders. Live/unknown
 holders and another launcher's Hermes lock are preserved. Failed-add cleanup
 targets only the reserved worktree with `git worktree remove --force`. A
 repository-wide prune would also drop registrations for temporarily moved
-[scratch worktrees](scratch-prune-hold.md). The add refuses a path that any
-registration already names, even one whose directory was moved away, so the
-registration at the reserved path is always the attempt's own. When the first
-remove fails or times out, cleanup deletes any remaining directory and repeats the
-targeted remove, because a surviving registration keeps the branch checked out
-and blocks the retry.
+[scratch worktrees](scratch-prune-hold.md). Before that remove, cleanup records
+the admin entry its own `.git` file names, with the entry's inode. If the remove
+fails or times out, cleanup deletes the directory and that one admin entry only
+while the same entry still exists, because a surviving registration keeps the
+branch checked out and blocks the retry. A path is never proof of ownership: it
+can also name a worktree moved away from it (in any letter case on a
+case-insensitive filesystem), or a new checkout once Git's remove completed.
 
 Each attempt records whether its branch already exists. An existing branch
 without a tree is refused with a clear "branch already exists" message, just as

@@ -153,6 +153,29 @@ class TestCleanupFailedWorktreeAdd:
         assert retry.returncode == 0, f"retry failed: {retry.stderr}"
 
     @pytest.mark.platforms("posix")
+    def test_remove_reported_as_timeout_spares_checkout_that_reused_the_path(self, repo, monkeypatch):
+        """Git finished the remove but reported a timeout; a new checkout at the path is not ours."""
+        from hermes_cli import worktree_ops as ops
+
+        wt = self._simulate_timed_out_add(repo)
+        git = ops._git
+
+        def remove_then_path_reused(args, cwd, **kwargs):
+            if args[:2] == ["worktree", "remove"]:
+                git(args, cwd, **kwargs).check_returncode()
+                _git(repo, "worktree", "add", "-b", "rival", str(wt))
+                (wt / "work.txt").write_text("uncommitted\n", encoding="utf-8")
+                raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+            return git(args, cwd, **kwargs)
+
+        monkeypatch.setattr(ops, "_git", remove_then_path_reused)
+        ops._cleanup_failed_worktree_add(str(repo), wt, "hermes/hermes-dead00")
+
+        assert (wt / "work.txt").read_text(encoding="utf-8") == "uncommitted\n"
+        assert _git(wt, "branch", "--show-current").stdout.strip() == "rival"
+        assert not _git(repo, "branch", "--list", "hermes/hermes-dead00").stdout.strip()
+
+    @pytest.mark.platforms("posix")
     def test_abandoned_initializing_add_is_swept_only_when_idle_and_old(self, repo):
         from hermes_cli.worktree_sweep import execute_plan, plan_sweep
 
@@ -564,6 +587,20 @@ class TestCleanupFailedWorktreeAdd:
         assert not _git(repo, "branch", "--list", "hermes/failed").stdout.strip()
         held.rename(wt)
         assert _git(wt, "branch", "--show-current").stdout.strip() == "held"
+
+    @pytest.mark.platforms("macos")
+    def test_failed_add_preserves_worktree_moved_from_a_differently_cased_path(self, repo):
+        """macOS's default filesystem treats both spellings as one path, and so does Git."""
+        from hermes_cli import worktree_ops as ops
+
+        original = repo / ".worktrees" / "Failed"
+        _git(repo, "worktree", "add", "-b", "held", str(original))
+        held = original.rename(repo.parent / "hold")
+        wt = repo / ".worktrees" / "failed"
+        assert ops._worktree_add(str(repo), wt, "hermes/failed", "HEAD", "HEAD") is None
+        assert not wt.exists()
+        held.rename(original)
+        assert _git(original, "branch", "--show-current").stdout.strip() == "held"
 
     def test_branch_timeout_preserves_concurrent_same_base_branch(self, repo, monkeypatch):
         from hermes_cli import worktree_ops as ops

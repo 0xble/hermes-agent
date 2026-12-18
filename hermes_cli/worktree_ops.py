@@ -138,6 +138,42 @@ def release_lsp_clients(wt_path: str) -> None:
         logger.debug("LSP release for worktree %s failed: %s", wt_path, e)
 
 
+def _attempt_admin_entry(repo_root: str, wt_path: Path) -> Optional[tuple[Path, int]]:
+    """``(admin dir, inode)`` named by *wt_path*'s ``.git`` file, or None when it names none.
+
+    The inode tells this registration apart from a later one Git gives the same name.
+    """
+    from hermes_cli._early_recovery import _git_dir
+    common = common_git_dir(repo_root)
+    try:
+        if common is None or not (wt_path / ".git").is_file():
+            return None
+        admin = _git_dir(wt_path).resolve()
+        if admin.parent != (common / "worktrees").resolve():
+            return None
+        return admin, admin.stat().st_ino
+    except OSError:
+        return None
+
+
+def _admin_entry_intact(entry: tuple[Path, int]) -> bool:
+    try:
+        return entry[0].stat().st_ino == entry[1]
+    except OSError:
+        return False
+
+
+def _drop_orphaned_admin_entry(entry: tuple[Path, int], wt_path: Path) -> None:
+    """``git worktree prune`` for this one entry: its checkout is gone and nobody holds it.
+
+    A stale registration keeps its branch checked out, so ``branch -D`` and a same-name
+    retry would both fail. A repository-wide prune would also drop moved, restorable trees.
+    """
+    if (_admin_entry_intact(entry) and not (wt_path / ".git").exists()
+            and not (entry[0] / "locked").exists()):
+        shutil.rmtree(entry[0], ignore_errors=True)
+
+
 def _cleanup_failed_worktree_add(repo_root: str, wt_path: Path, branch_name: str,
                                  *, branch_existed: bool = False,
                                  branch_created: Optional[bool] = None) -> None:
@@ -161,25 +197,25 @@ def _cleanup_failed_worktree_add(repo_root: str, wt_path: Path, branch_name: str
                 branch_created = (_git_dir(wt_path) / "HEAD").read_text(encoding="utf-8-sig").strip() == f"ref: refs/heads/{branch_name}"
             except OSError:
                 pass
-        # Target this registration even if its directory is gone. A repository-wide
-        # prune would also discard temporarily moved, restorable worktrees.
-        # _worktree_add refuses a path another worktree is registered at, so any
-        # registration here is this attempt's, even once its directory is gone.
-        remove = ["worktree", "remove", "--force", str(wt_path)]
+        # Record this attempt's own registration before anything removes it. Only this
+        # entry is ever dropped by hand: a path can also name a moved-away worktree,
+        # or a new checkout once Git's remove completes.
+        admin = _attempt_admin_entry(repo_root, wt_path)
         try:
-            removed = _git(remove, repo_root, timeout=15, stdin=subprocess.DEVNULL,
-                           env=noninteractive_git_env()).returncode == 0
+            removed = _git(["worktree", "remove", "--force", str(wt_path)], repo_root, timeout=15,
+                           stdin=subprocess.DEVNULL, env=noninteractive_git_env()).returncode == 0
         except (subprocess.SubprocessError, OSError) as e:
             logger.debug("failed-add worktree remove: %s", e)
             removed = False
-        if not removed:
+        # A remove that reports failure may still have finished. Once its admin entry
+        # is gone, whatever occupies the path belongs to someone else.
+        if not removed and (admin is None or _admin_entry_intact(admin)):
             if wt_path.exists():
                 if not _unlock_owned_worktree(repo_root, str(wt_path), timeout=15, failed_add=True):
                     return  # Git may have refused removal because another tool just locked it.
                 shutil.rmtree(wt_path, ignore_errors=True)
-            # A refused or interrupted remove can leave the registration, which keeps the
-            # branch checked out. Git removes a registration whose directory is gone.
-            _git_quiet(remove, repo_root, timeout=15, stdin=subprocess.DEVNULL, env=noninteractive_git_env())
+            if admin is not None:
+                _drop_orphaned_admin_entry(admin, wt_path)
         # A ref update runs the repository's reference-transaction hook (core.hooksPath).
         if branch_created and not branch_existed:
             _git_quiet(["branch", "-D", branch_name], repo_root, timeout=15,
@@ -404,16 +440,6 @@ def _print_worktree_add_error(reason: str) -> None:
     _cprint(f"\033[31m✗ Failed to create worktree: {reason}\033[0m")
 
 
-def _worktree_registered_at(repo_root: str, wt_path: Path, env: dict) -> bool:
-    """Whether any registration, including one whose directory is missing, names *wt_path*."""
-    listing = _git(["worktree", "list", "--porcelain"], repo_root, stdin=subprocess.DEVNULL, env=env)
-    if listing.returncode != 0:
-        raise RuntimeError(f"cannot list worktrees to reserve {wt_path}")
-    target = os.path.normcase(os.path.realpath(wt_path))
-    return any(os.path.normcase(os.path.realpath(_normalize_git_bash_path(line[len("worktree "):]))) == target
-               for line in listing.stdout.splitlines() if line.startswith("worktree "))
-
-
 def _worktree_add(repo_root: str, wt_path: Path, branch_name: str, base_ref: str, base_label: str,
                   *, on_error: Callable[[str], None] = _print_worktree_add_error):
     """``git worktree add`` with a local-HEAD retry -> ``(base_ref, base_label)``, or None on failure.
@@ -450,9 +476,6 @@ def _worktree_add(repo_root: str, wt_path: Path, branch_name: str, base_ref: str
         branch_existed = probe.returncode == 0
         if branch_existed:
             raise FileExistsError(f"branch already exists: {branch_name}; choose a different worktree name")
-        if _worktree_registered_at(repo_root, wt_path, env):
-            # A moved-away worktree can stay registered here; cleanup must never claim it.
-            raise FileExistsError(f"another worktree is registered at {wt_path}; choose a different worktree name")
         # Atomically reserve even the unlocked interval before Git installs its
         # initializing lock. A losing named launch must never clean this path.
         wt_path.mkdir(parents=True)
