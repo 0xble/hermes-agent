@@ -48,6 +48,10 @@ KANBAN_DEFAULTS = {
     # default (12); the memory-pressure guard still holds spawns back on a Linux host that runs
     # short of memory.
     "max_in_progress": DEFAULT_KANBAN_MAX_IN_PROGRESS,
+    # Host-load guard: hold new spawns while the 5-minute load average exceeds this multiple of
+    # logical CPUs (1.5 on 28 CPUs = 42). Running work continues; held ready cards get one
+    # load_held event per episode. 0 turns it off; an unreadable load average holds nothing.
+    "max_load_per_cpu": 1.5,
     # Per-profile cap: positive int = no single profile runs more than N workers even if the
     # global caps allow; blocked tasks defer to the next tick. None = no per-profile cap. Useful
     # when fan-out would saturate one profile's model/API quota/browser pool.

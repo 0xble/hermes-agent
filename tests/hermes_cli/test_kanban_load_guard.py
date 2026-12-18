@@ -1,0 +1,103 @@
+"""Host-load kanban dispatch guard: hold new spawns while the 5-minute load average exceeds
+``kanban.max_load_per_cpu`` x logical CPUs, record one ``load_held`` event per held card per
+episode, and resume once load drops. Fails open when the load average can't be read."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_admission as kba
+from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_db_dispatch as kbd
+
+
+@pytest.fixture
+def kanban_home(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    kb.init_db()
+    return home
+
+
+def _spawner(spawned):
+    def fake_spawn(task, workspace, board=None):
+        spawned.append(task.id)
+        return 42
+    return fake_spawn
+
+
+def _events(conn, task_id, kind):
+    return conn.execute(
+        "SELECT kind, payload FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id",
+        (task_id, kind),
+    ).fetchall()
+
+
+def test_hold_and_resume(kanban_home, all_assignees_spawnable, monkeypatch):
+    load = {"sample": (90.0, 28)}
+    monkeypatch.setattr(kbd, "_host_load_sample", lambda: load["sample"])
+    monkeypatch.setattr(kbd, "configured_max_load_per_cpu", lambda: 1.5)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="t", assignee="worker")
+        spawned: list[str] = []
+        for _ in range(3):
+            res = kbd.dispatch_once(conn, spawn_fn=_spawner(spawned))
+            assert res.load_hold == (90.0, 28, 42.0)
+            assert res.spawned == []
+        assert "load_hold=1" in kbd.describe_suppression([res])
+        held = _events(conn, tid, "load_held")
+        assert len(held) == 1, "one event per hold episode, not per tick"
+        assert kb.get_task(conn, tid).status == "ready"
+
+        load["sample"] = (20.0, 28)
+        res = kbd.dispatch_once(conn, spawn_fn=_spawner(spawned))
+        assert res.load_hold is None
+        assert spawned == [tid]
+        assert len(_events(conn, tid, "claimed")) == 1
+
+
+def test_fails_open_when_load_unreadable(kanban_home, all_assignees_spawnable, monkeypatch):
+    monkeypatch.setattr(kbd, "_host_load_sample", lambda: None)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="t", assignee="worker")
+        spawned: list[str] = []
+        res = kbd.dispatch_once(conn, spawn_fn=_spawner(spawned))
+        assert res.load_hold is None
+        assert spawned == [tid]
+
+
+def test_disabled_guard_never_holds(kanban_home, all_assignees_spawnable, monkeypatch):
+    monkeypatch.setattr(kbd, "_host_load_sample", lambda: (500.0, 4))
+    monkeypatch.setattr(kbd, "configured_max_load_per_cpu", lambda: None)
+    assert kbd._host_load_hold() is None
+
+
+def test_dry_run_writes_no_event(kanban_home, all_assignees_spawnable, monkeypatch):
+    monkeypatch.setattr(kbd, "_host_load_sample", lambda: (90.0, 28))
+    monkeypatch.setattr(kbd, "configured_max_load_per_cpu", lambda: 1.5)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="t", assignee="worker")
+        res = kbd.dispatch_once(conn, spawn_fn=_spawner([]), dry_run=True)
+        assert res.load_hold is not None
+        assert _events(conn, tid, "load_held") == []
+
+
+def test_admission_names_host_load(kanban_home, all_assignees_spawnable, monkeypatch):
+    monkeypatch.setattr(kbd, "_host_load_sample", lambda: (90.0, 28))
+    monkeypatch.setattr(kbd, "configured_max_load_per_cpu", lambda: 1.5)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="t", assignee="worker")
+        admission = kba.ready_admission(conn)
+        assert admission[tid]["reason"] == "host_load"
+
+
+@pytest.mark.parametrize("raw,expected", [(None, 1.5), ("2", 2.0), (0, None), (-1, None), ("x", 1.5)])
+def test_configured_max_load_per_cpu(monkeypatch, raw, expected):
+    from hermes_cli import config as cfg
+    monkeypatch.setattr(cfg, "load_config_readonly", lambda: {"kanban": {"max_load_per_cpu": raw}})
+    assert kbd.configured_max_load_per_cpu() == expected

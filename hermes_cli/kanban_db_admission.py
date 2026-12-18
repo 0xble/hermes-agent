@@ -24,6 +24,7 @@ ADMISSION_REASONS = (
     "spawn_budget",
     "memory_pressure",
     "writer_pressure",
+    "host_load",
     "profile_cap",
     "cooldown",
     "guarded",
@@ -106,6 +107,9 @@ def ready_admission(
         hold = ("board_cap", "waiting on board cap ({}/{} running)".format(*result.board_cap))
     elif result.writer_pressure:
         hold = ("writer_pressure", "waiting on state.db writer pressure")
+    elif result.load_hold is not None:
+        hold = ("host_load", "waiting on host load ({:.1f} > {:.1f} on {} CPUs)".format(
+            result.load_hold[0], result.load_hold[2], result.load_hold[1]))
     elif not may_spawn:
         hold = ("memory_pressure", f"waiting on {result.memory_pressure or 'host'} memory pressure")
 
