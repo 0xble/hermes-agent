@@ -95,8 +95,6 @@ def _backend_with_windows(raw_windows):
                     "screenshot_mime_type": "image/png",
                 }
             }
-        if name == "get_window_state":  # pixels leave only with real accessibility labels
-            return {"structuredContent": {"elements": [{"element_index": 1, "role": "AXButton", "label": "Reload"}]}}
         return {}
 
     session.call_tool.side_effect = _call_tool

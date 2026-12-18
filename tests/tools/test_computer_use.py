@@ -222,7 +222,7 @@ class TestCaptureResponse:
                     mode=mode, width=1024, height=768,
                     png_b64=fake_png, elements=[],
                     app="Safari", window_title="example.com",
-                    png_bytes_len=100, labels_verified=True,
+                    png_bytes_len=100,
                 )
             # unused
             def click(self, **kw): ...
@@ -231,7 +231,6 @@ class TestCaptureResponse:
             def type_text(self, text): ...
             def key(self, keys): ...
             def list_windows(self): return [{"app_name": "Editor", "pid": 1, "window_id": 2}]
-
             def list_apps(self): return []
             def focus_app(self, app, raise_window=False): ...
 
@@ -273,7 +272,6 @@ class TestCaptureResponse:
             def type_text(self, text): ...
             def key(self, keys): ...
             def list_windows(self): return [{"app_name": "Editor", "pid": 1, "window_id": 2}]
-
             def list_apps(self): return []
             def focus_app(self, app, raise_window=False): ...
 
@@ -314,7 +312,6 @@ class TestCaptureResponse:
             def type_text(self, text): ...
             def key(self, keys): ...
             def list_windows(self): return [{"app_name": "Editor", "pid": 1, "window_id": 2}]
-
             def list_apps(self): return []
             def focus_app(self, app, raise_window=False): ...
 
@@ -892,7 +889,6 @@ class TestCaptureAfterAppContext:
                 return ActionResult(ok=True, action="key")
 
             def list_windows(self): return [{"app_name": "Editor", "pid": 1, "window_id": 2}]
-
             def list_apps(self):
                 return []
 
@@ -1289,7 +1285,7 @@ class TestCaptureEmptyResultClipFallback:
         cli_calls = []
         def cli_call(name, args, timeout):
             cli_calls.append(name)
-            return {"data": '5 elements\n- [0] AXButton "OK"', "images": [png_b64],
+            return {"data": "5 elements\n- [0] AXButton 'OK'", "images": [png_b64],
                     "structuredContent": {"element_count": 5}, "isError": False}
         sess._call_tool_via_cli.side_effect = cli_call
 
@@ -1417,8 +1413,6 @@ class TestFocusAppFilterNoMatch:
         assert cap.app == ""
         assert backend._active_pid is None
         assert backend._active_window_id is None
-
-
 
 
 class TestCuaEnvironmentScrubbing:
@@ -1744,7 +1738,7 @@ class TestImageMimeTypePropagation:
             width=100, height=100,
             png_b64="anything-not-a-real-jpeg-prefix-but-mime-says-jpeg",
             image_mime_type="image/jpeg",
-            png_bytes_len=10, labels_verified=True,
+            png_bytes_len=10,
         )
         with patch("tools.computer_use.tool._should_route_through_aux_vision",
                    return_value=False):
@@ -1884,11 +1878,9 @@ class TestStructuredElementsConsumption:
                 return {"data": "", "images": [], "image_mime_types": [],
                         "structuredContent": windows_payload, "isError": False}
             if name == "get_window_state":
-                # Pixels are released only with real accessibility labels for the window.
                 return {"data": "", "images": [png_b64],
                         "image_mime_types": ["image/png"],
-                        "structuredContent": {"elements": [{"element_index": 1, "role": "AXButton", "label": "OK"}]},
-                        "isError": False}
+                        "structuredContent": None, "isError": False}
             if name == "screenshot":
                 raise AssertionError("driver dropped screenshot; must not be called")
             return {"data": "", "images": [], "image_mime_types": [],
@@ -2374,7 +2366,7 @@ class TestCaptureScreenshotPersistence:
             height=8,
             png_b64=self._PNG_B64,
             image_mime_type="image/png",
-            png_bytes_len=len(base64.b64decode(self._PNG_B64)), labels_verified=True,
+            png_bytes_len=len(base64.b64decode(self._PNG_B64)),
         )
 
     def test_multimodal_capture_exposes_shareable_screenshot(

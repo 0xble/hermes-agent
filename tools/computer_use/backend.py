@@ -55,9 +55,6 @@ class CaptureResult:
     # ``max_elements`` the backend asked the driver's AX walk to stop at (0 = unbounded / not applicable);
     # ``len(elements) >= ax_max_elements > 0`` means the tree may be truncated.
     ax_max_elements: int = 0
-    # The backend read real content labels for this frame's window before releasing pixels. Vision captures discard
-    # their elements, so this carries the evidence; without it, pixels need labelled elements in ``elements``.
-    labels_verified: bool = False
 
 
 @dataclass

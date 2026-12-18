@@ -43,7 +43,7 @@ class _FakeSession:
         self.capabilities_discovered = True
 
     def _has_tool(self, name: str) -> bool:
-        return name in {"get_desktop_state", "screenshot", "list_windows", "get_window_state"}
+        return name in {"get_desktop_state", "screenshot", "list_windows"}
 
     def call_tool(self, name: str, args: dict[str, Any], timeout: float = 30.0):
         self.calls.append((name, dict(args or {})))
@@ -64,8 +64,7 @@ class _FakeSession:
                 "data": "desktop state",
                 "images": images,
                 "image_mime_types": ["image/png"] if images else [],
-                "structuredContent": {"screen_width": 8, "screen_height": 8,
-                                      "elements": [{"element_index": 1, "role": "AXButton", "label": "Save"}]},
+                "structuredContent": {"screen_width": 8, "screen_height": 8},
                 "isError": False,
             }
         if name == "list_windows":
@@ -75,9 +74,6 @@ class _FakeSession:
                 "structuredContent": {"windows": self._windows},
                 "isError": False,
             }
-        if name == "get_window_state":
-            return {"data": "", "images": [], "isError": False,
-                    "structuredContent": {"elements": [{"element_index": 1, "role": "AXButton", "label": "Trash"}]}}
         if name == "screenshot":
             return {
                 "data": "",
@@ -113,7 +109,7 @@ class TestFullScreenLane:
         assert session.called("get_desktop_state"), (
             f"app={sentinel!r} must use the composited desktop lane"
         )
-        # Every visible window is in the composite, so the lane enumerates to check owners and titles.
+        # Every visible window is in the composite, so the lane enumerates to check their owners.
         assert session.called("list_windows")
         assert cap.png_b64 == _PNG_B64
         assert cap.elements == []
@@ -223,7 +219,7 @@ class TestNoteInSummary:
             mode="vision", width=8, height=8, png_b64=_PNG_B64,
             elements=[], app="screen",
             window_title="Full screen (composited)",
-            png_bytes_len=len(base64.b64decode(_PNG_B64)), labels_verified=True,
+            png_bytes_len=len(base64.b64decode(_PNG_B64)),
             note="full-screen capture has no interactable elements; "
                  "call capture(app='desktop') for the desktop shell",
         )

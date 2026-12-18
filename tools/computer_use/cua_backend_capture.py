@@ -17,18 +17,17 @@ from tools.computer_use.backend import ActionResult, CaptureResult, UIElement
 from tools.computer_use.cua_backend_input import _BTF_UNSUPPORTED_MSG
 from tools.computer_use.cua_backend_parse import (
     _apps_from_windows, _image_dimensions_from_bytes, _image_from_tool_result, _ingest_windows, _is_placeholder_id,
-    _ELEMENT_LINE_RE, _is_real_app_window, _parse_elements_from_structured, _parse_elements_from_tree,
-    _parse_xprop_net_active_window,
+    _is_real_app_window, _parse_elements_from_structured, _parse_elements_from_tree, _parse_xprop_net_active_window,
     _positive_int, _split_tree_text, _windows_from_tool_result, _z_index_uninformative,
 )
-
-from tools.computer_use.vault_guard import WINDOW_ROLES as _WINDOW_ROLES, check_inventory, check_rows
+from tools.computer_use.vault_guard import (
+    FULL_SCREEN_APPS as _FULL_SCREEN_SENTINELS, NO_WINDOWS, VaultWindowError, check_inventory, check_rows,
+)
 
 logger = logging.getLogger("tools.computer_use.cua_backend")
 
 # Whole-screen intents: app="screen"/... -> composited `get_desktop_state` (pixels only); app="desktop" -> the OS
 # shell window via list_windows, WITH interactable elements (icons, taskbar).
-_FULL_SCREEN_SENTINELS = {"screen", "fullscreen", "full screen", "all"}
 _DESKTOP_SHELL_SENTINELS = {"desktop"}
 # Shell window identifiers (substring of app_name + title, case-insensitive). Windows: Progman/WorkerW =
 # desktop, Shell_TrayWnd = taskbar; macOS: Finder/Dock. The backdrop subset is preferred over the taskbar.
@@ -92,12 +91,9 @@ def _select_capture_target(windows: list[dict[str, Any]], *, app_requested: bool
     return pool[0] if pool else windows[0]
 
 def _visible_rows(out: dict[str, Any]) -> list[dict[str, Any]]:
-    """Every reported window row, targetable or not, frontmost first. X11 popups with a null PID are kept here: the
-    owner guard and enrollment classification must see what is on screen, not only what can be targeted."""
-    rows = [{"app_name": str(w.get("app_name") or w.get("app") or w.get("owner") or ""), "title": str(w.get("title") or ""),
-             "z_index": z if isinstance((z := w.get("z_index")), (int, float)) and not isinstance(z, bool) else 0}
-            for w in _windows_from_tool_result(out) if isinstance(w, dict) and w.get("is_on_screen") is not False]
-    return sorted(rows, key=lambda w: w["z_index"], reverse=True)
+    """Every reported on-screen row, targetable or not. X11 popups with a null PID are kept: the vault owner check
+    must see what is on screen, not only what can be targeted."""
+    return [w for w in _windows_from_tool_result(out) if isinstance(w, dict) and w.get("is_on_screen") is not False]
 
 def _sorted_windows(out: dict[str, Any]) -> list[dict[str, Any]]:
     """Normalised list_windows rows, ``z_index`` DESCENDING (frontmost first = default capture/focus target)."""
@@ -126,27 +122,6 @@ def _png_metrics(png_b64: str, width: int, height: int) -> tuple[int, int, int]:
 
 def _is_desktop_window(w: dict[str, Any], names: tuple[str, ...] = _DESKTOP_WINDOW_NAMES) -> bool:
     return any(name in f"{w.get('app_name', '')} {w.get('title', '')}".lower() for name in names)
-
-
-def _labels(out: dict[str, Any]) -> list[str]:
-    """Nonblank accessibility content labels. Unlabeled containers, window and application titles, ``id=`` metadata
-    and status text are not evidence that the window's content was inspected."""
-    raw = (out.get("structuredContent") or {}).get("elements")
-    labels = [e["label"].strip() for e in raw if isinstance(e, dict) and isinstance(e.get("label"), str)
-              and str(e.get("role") or "").strip().lower() not in _WINDOW_ROLES] if isinstance(raw, list) else []
-    tree = _tree_and_title(out)[0]
-    labels += [(m.group(3) or m.group(4) or m.group(5) or "").strip() for m in _ELEMENT_LINE_RE.finditer(tree or "")
-               if m.group(2).lower() not in _WINDOW_ROLES]
-    return [label for label in labels if label]
-
-
-def _cue_text(out: dict[str, Any]) -> str:
-    """Every text field of a capture result, for classification only. Never the encoded image bytes."""
-    return str((out.get("structuredContent") or {}).get("elements") or "") + "\n" + str(out.get("data") or "")
-
-
-_ENROLLMENT_HIDDEN = "Authenticator enrollment hidden"
-from tools.computer_use.vault_guard import NO_LABELS_HIDDEN as _NO_LABELS_HIDDEN
 
 
 _NOT_IN_INVENTORY = "<capture target pid/window_id is not an identified window in the current window inventory>"
@@ -197,34 +172,25 @@ class _CaptureMixin:
         return None
 
     def _fetch_or_refetch(self, name: str, args: dict[str, Any], timeout: float, what: str,
-                          empty: Callable[[dict[str, Any]], bool], warning: str, *warning_args: Any) -> dict[str, Any]:
+                          empty: Callable[[dict[str, Any]], bool], warning: str, *warning_args: Any,
+                          inspect: Callable[[dict[str, Any]], None] = lambda out: None) -> dict[str, Any]:
         """``_call_capture_tool`` whose result, when *empty*, is replaced by a non-empty CLI re-fetch (the
-        MCP result stands when the CLI fails too)."""
-        out = self._call_capture_tool(name, args)
-        if name == "list_windows":  # every fresh inventory is checked before a retry can replace it
-            self._seen_rows = _visible_rows(out)
-            check_rows(self._seen_rows)
+        MCP result stands when the CLI fails too). *inspect* sees every response, including one that is replaced."""
+        inspect(out := self._call_capture_tool(name, args))
         cli_out = self._cli_refetch(name, args, timeout, what, warning, *warning_args) if empty(out) else None
-        # Every response consulted, so a replaced one is still classified with the frame.
-        self._consulted = [out, *([cli_out] if cli_out is not None else [])]
-        if cli_out is not None and name == "list_windows":
-            check_rows(_visible_rows(cli_out))
-            self._seen_rows += _visible_rows(cli_out)
+        if cli_out is not None:
+            inspect(cli_out)
         return cli_out if cli_out is not None and not empty(cli_out) else out
 
-    def list_windows(self) -> list[dict[str, Any]]:
-        """Visible windows frontmost-first, re-fetching over the CLI transport when MCP returns nothing. Every read
-        checks the raw rows, untargetable ones included, so no caller sees an inventory with 1Password in front."""
-        out = self._fetch_or_refetch(
+    def list_windows(self, *, full: bool = False) -> list[dict[str, Any]]:
+        """Visible windows frontmost-first, re-fetching over the CLI transport when MCP returns nothing. Every
+        response is checked for a 1Password owner on its raw rows, untargetable ones included: the frontmost rows,
+        or every row when *full* (a full-screen composite shows them all)."""
+        return _sorted_windows(self._fetch_or_refetch(
             "list_windows", {"on_screen_only": True, "session": self._session_id}, 20.0, "list_windows",
             lambda out: not _sorted_windows(out),
-            "cua-driver list_windows returned no windows over MCP; re-fetching via CLI transport")
-        # Rows from a discarded transport response stay visible to title classification.
-        current = _visible_rows(out)
-        self._visible = [*current, *(r for r in getattr(self, "_seen_rows", []) or [] if r not in current)]
-        self._seen_rows, self._consulted = [], []
-        check_rows(current)
-        return _sorted_windows(out)
+            "cua-driver list_windows returned no windows over MCP; re-fetching via CLI transport",
+            inspect=lambda out: check_rows(_visible_rows(out), full=full)))
 
     def _match_windows_for_app(self, windows: list[dict[str, Any]], app: str) -> list[dict[str, Any]]:
         """Resolve ``app=``: exact window names, then exact list_apps aliases (Linux ``list_windows`` can
@@ -274,17 +240,15 @@ class _CaptureMixin:
                 return self._failed_capture(mode, "<capture targeting requires both pid and window_id>")
             if (target_pid := _positive_int(pid)) is None or (target_window_id := _positive_int(window_id)) is None:
                 return self._failed_capture(mode, "<capture targeting requires positive integer pid and window_id>")
-            # The latest inventory decides the owner and title, never the caller's app label, so the owner check
-            # and enrollment classification see the real window. An unknown or ownerless pair is not captured.
+            # The latest inventory supplies the owner, never the caller's app label, so the vault check sees the
+            # real window. A pair the inventory does not list is not captured.
             with self._disarming():
                 rows = self.list_windows()
                 check_inventory(rows)
-            known = next((w for w in rows if str(w.get("pid")) == str(target_pid)
-                          and str(w.get("window_id")) == str(target_window_id)), None)
-            if known is None or not str(known.get("app_name") or "").strip():
+            known = next((w for w in rows if w["pid"] == target_pid and w["window_id"] == target_window_id), None)
+            if known is None:
                 return self._failed_capture(mode, _NOT_IN_INVENTORY)
-            return [{"app_name": known["app_name"], "pid": target_pid, "window_id": target_window_id,
-                     "off_screen": False, "title": known.get("title") or "", "z_index": 0}]
+            return [{**known, "off_screen": False, "z_index": 0}]
         with self._disarming():
             windows = self.list_windows()
             if windows:
@@ -326,43 +290,33 @@ class _CaptureMixin:
         """Pixels only, ``elements`` always empty: ``(png_b64, mime, [], window_title)``. Drivers advertising the
         cheaper standalone ``screenshot`` tool use it; current drivers folded PNG capture into ``get_window_state``
         (tree DISCARDED here). Before discovery ran we still try ``screenshot`` first and fall back, so the path
-        self-heals on any driver version. Every result consulted is kept in ``_frame_outs`` so ``capture`` can
-        classify the whole frame and require real labels before releasing pixels."""
-        png_b64, image_mime_type, window_title, outs = None, None, "", []
+        self-heals on any driver version."""
+        png_b64, image_mime_type, window_title = None, None, ""
         if self._session._has_tool("screenshot") or not self._session.capabilities_discovered:
-            outs.append(self._call_capture_tool("screenshot", {
+            png_b64, image_mime_type = _image_from_tool_result(self._call_capture_tool("screenshot", {
                 "window_id": self._active_window_id, "format": "jpeg", "quality": 85, "session": self._session_id}))
-            png_b64, image_mime_type = _image_from_tool_result(outs[-1])
-        if not png_b64 or not _labels(outs[-1]):
-            # "Unknown tool: screenshot", an empty image part, or a screenshot without labels -> get_window_state
-            # for the image and the window's labels. `elements` stays empty by contract.
-            outs.append(gws_out := self._call_capture_tool("get_window_state", self._gws_args()))
-            window_title = _tree_and_title(gws_out)[1]
-            if not png_b64:
-                png_b64, image_mime_type = _image_from_tool_result(gws_out)
         if not png_b64:
-            outs.append(cli_out := self._cli_refetch(
+            # "Unknown tool: screenshot" or an empty image part -> get_window_state. The title is cheap
+            # and useful; `elements` stays empty by contract.
+            gws_out = self._call_capture_tool("get_window_state", self._gws_args())
+            (png_b64, image_mime_type), (_, window_title) = _image_from_tool_result(gws_out), _tree_and_title(gws_out)
+        if not png_b64:
+            cli_out = self._cli_refetch(
                 "get_window_state", self._gws_args(), 30.0, "vision screenshot",
                 "cua-driver vision capture returned no image over MCP (window_id=%s); re-fetching via CLI transport",
-                self._active_window_id) or {})
-            window_title = window_title or _tree_and_title(cli_out)[1]
+                self._active_window_id) or {}
             if cli_out.get("images"):
                 png_b64, image_mime_type = cli_out["images"][0], "image/png"
-        self._frame_outs = outs
         return png_b64, image_mime_type, [], window_title
 
     def _capture_window_state(self) -> tuple[Optional[str], Optional[str], list[UIElement], str]:
         """AX tree + screenshot. Returns ``(png_b64, mime, elements, window_title)``."""
         # A flaky bridge can return a degenerate result (no screenshot AND no parseable tree) WITHOUT raising
         # — a silent 0x0 to the model. Distinct from the EAGAIN path handled in call_tool: here MCP "succeeded".
-        self._consulted = []
         gws_out = self._fetch_or_refetch(
             "get_window_state", self._gws_args(), 30.0, "get_window_state", _gws_is_empty,
             "cua-driver get_window_state returned an empty result over MCP (pid=%s window_id=%s); re-fetching via CLI "
             "transport", self._active_pid, self._active_window_id)
-        # A response replaced by the CLI retry is still frame evidence, even if too incomplete to return.
-        consulted, self._consulted = getattr(self, "_consulted", None) or [], []
-        self._frame_outs = [*(o for o in consulted if o is not gws_out), gws_out]
         tree, window_title = _tree_and_title(gws_out)
         # Prefer the canonical structuredContent.elements (real frames); the markdown regex fallback yields
         # (0,0,0,0) bounds.
@@ -400,51 +354,23 @@ class _CaptureMixin:
         # to the frontmost window.
         if app or not self._last_app:
             self._last_app = app_name or app or ""
-        from agent.redact_enrollment import enrollment_frame
-        discovered = str(target.get("title") or "")
-        if enrollment_frame(discovered):  # discovery metadata, before any pixels
-            return self._failed_capture(mode, _ENROLLMENT_HIDDEN)
-        self._frame_outs: list[dict[str, Any]] = []
-        try:
-            png_b64, image_mime_type, elements, window_title = (
-                self._capture_vision() if mode == "vision" else self._capture_window_state())
-        finally:
-            # The transport responses (pixels and accessibility text) stay local to this capture, never on the backend.
-            outs, self._frame_outs = self._frame_outs, []
-        # One frame, one decision: discovery metadata and every capture result are classified together on every
-        # transport, and pixels leave only when real accessibility labels were read for this window.
-        labels = [label for out in outs for label in _labels(out)]
-        if enrollment_frame("\n".join([discovered, window_title, *labels, *map(_cue_text, outs)])):
-            self._snapshot_tokens = {}
-            return self._failed_capture(mode, _ENROLLMENT_HIDDEN)
-        note = ""
-        if png_b64 and not labels:
-            png_b64, image_mime_type, note = None, None, _NO_LABELS_HIDDEN
-        window_title = window_title or discovered
+        png_b64, image_mime_type, elements, window_title = (
+            self._capture_vision() if mode == "vision" else self._capture_window_state())
         png_bytes_len, width, height = _png_metrics(png_b64, 0, 0) if png_b64 else (0, 0, 0)
         return CaptureResult(mode=mode, width=width, height=height, png_b64=png_b64, elements=elements, app=app_name,
                              window_title=window_title, png_bytes_len=png_bytes_len, image_mime_type=image_mime_type,
-                             ax_max_elements=0 if mode == "vision" else self._gws_args().get("max_elements", 0),
-                             note=note, labels_verified=bool(png_b64 and labels))
-
-    def _visible_after(self, rows: list[dict[str, Any]]) -> list[str]:
-        """Check a full-screen inventory read and return every visible title. The raw rows that read recorded are
-        preferred, so untargetable windows count too; the targetable rows stand in when no raw rows were recorded."""
-        visible, self._visible = getattr(self, "_visible", None), None
-        check_inventory(rows, full=True)
-        check_rows(visible or rows, full=True)
-        return [str(w.get("title") or "") for w in (visible or rows)]
+                             ax_max_elements=0 if mode == "vision" else self._gws_args().get("max_elements", 0))
 
     def _capture_full_screen(self, mode: str) -> CaptureResult:
         """Composited PrtScn-style grab via `get_desktop_state` (the shell window would only show wallpaper + icons).
-        Enumerates only to classify visible window titles before releasing pixels. Pixels only — `elements` is empty and `note` points
-        the model at the interactive lanes. ``capture_scope`` is switched to desktop for the call and restored afterwards.
+        Pixels only — `elements` is empty and `note` points the model at the interactive lanes. ``capture_scope`` is
+        switched to desktop for the call and restored afterwards.
 
+        The composite shows every visible window, so the lane enumerates before and after the grab and refuses when
+        any of them is owned by 1Password (one may come forward during the grab).
         """
         self._clear_active_target()
-        # Every visible window is in the composite, so every owner is checked before any capture call, and every
-        # title seen before and after the grab is classified with the frame.
-        before = self._visible_after(self.list_windows())
+        self._check_composite()
         previous_scope: Optional[str] = None
         try:
             sc = self._session.call_tool("get_config", {"session": self._session_id}, timeout=10.0).get("structuredContent")
@@ -463,24 +389,21 @@ class _CaptureMixin:
                     _set_scope(previous_scope)
                 except Exception as e:
                     logger.debug("cua-driver restore capture_scope failed: %s", e)
-        # The composite shows every visible window, so a fresh inventory is checked again and its titles classified
-        # with the result's text. Like a window frame, pixels leave only with real content labels.
-        titles = "\n".join([*before, *self._visible_after(self.list_windows())])
-        from agent.redact_enrollment import enrollment_frame
-        labels = _labels(out)
-        if enrollment_frame("\n".join([_cue_text(out), titles, *labels])):
-            return self._failed_capture(mode, _ENROLLMENT_HIDDEN)
+        self._check_composite()
         png_b64, image_mime_type = _image_from_tool_result(out)
         if not png_b64:
             return self._failed_capture(mode, _NO_DESKTOP_IMAGE_MSG)
-        if not labels:
-            return self._failed_capture(mode, _NO_LABELS_HIDDEN)
         sc = out.get("structuredContent") or {}
         png_bytes_len, width, height = _png_metrics(png_b64, int(sc.get("screenshot_width") or sc.get("screen_width") or 0),
                                                     int(sc.get("screenshot_height") or sc.get("screen_height") or 0))
         return CaptureResult(mode="vision", width=width, height=height, png_b64=png_b64, app="screen",
                              window_title="Full screen (composited)", png_bytes_len=png_bytes_len,
-                             image_mime_type=image_mime_type, note=_FULL_SCREEN_NOTE, labels_verified=True)
+                             image_mime_type=image_mime_type, note=_FULL_SCREEN_NOTE)
+
+    def _check_composite(self) -> None:
+        if not (rows := self.list_windows(full=True)):
+            raise VaultWindowError(NO_WINDOWS)  # nothing shows which windows the composite contains
+        check_rows(rows, full=True)
 
     def list_apps(self) -> list[dict[str, Any]]:
         out = self._session.call_tool("list_apps", {"session": self._session_id})
@@ -503,7 +426,8 @@ class _CaptureMixin:
         and uses the standalone ``bring_to_front`` tool."""
         with self._disarming():
             windows = self.list_windows()
-            check_inventory(windows)
+            if windows:
+                check_inventory(windows)
             matched = self._match_windows_for_app(windows, app)
         # No silent fallback to the frontmost window: that hides the real failure (often a localized macOS
         # app-name mismatch).

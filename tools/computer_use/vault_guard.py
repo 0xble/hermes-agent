@@ -1,4 +1,10 @@
-"""Never drive a vault window, even by an indirect desktop selector."""
+"""Never capture or drive a 1Password desktop window, even by an indirect selector.
+
+Windows are identified by their owning application as the driver reports it, never by window title. A row with no
+reported owner is not refused: cua-driver on Linux reports an empty ``app_name`` for ordinary windows, so failing
+closed on it would disable computer use there. An empty inventory is refused, since nothing then shows what the
+frontmost window is.
+"""
 import re
 
 from tools.computer_use.cua_backend_parse import _is_placeholder_id
@@ -6,18 +12,24 @@ from tools.computer_use.cua_backend_parse import _is_placeholder_id
 REFUSAL = ("1Password desktop automation is blocked. Use onepass or browser_vault. "
            "Hand unsupported edits to the user. Use only the browser route for passkey selection.")
 
+FULL_SCREEN_APPS = frozenset({"screen", "fullscreen", "full screen", "all"})
 
-# Generated diagnostics must carry no enrollment cue word, or the classifier would read them as frame evidence.
-NO_LABELS_HIDDEN = ("<screenshot withheld: the window exposed no accessibility labels, so its content could not be "
-                    "checked; the pixels stay hidden>")
+
+# Inventories that cannot show the owner of the window an action would reach.
+NO_WINDOWS = ("No windows are listed (the desktop may be locked, or this backend cannot list windows), so the "
+              "owner of the frontmost window cannot be checked.")
+UNIDENTIFIED = ("The window this action would reach is not in the current window list, so its owner cannot be "
+                "checked. Capture without pid/window_id to get current ids.")
 
 
 class VaultWindowError(Exception):
-    pass
+    def __init__(self, message: str = REFUSAL):
+        super().__init__(message)
 
 
 def vault_app(name: object) -> bool:
-    return "1password" in re.sub("[^a-z0-9]", "", str(name).casefold())
+    """True for a 1Password owner: app name, bundle id (``com.1password.1password``) or bundle path."""
+    return "1password" in re.sub("[^a-z0-9]", "", str(name or "").casefold())
 
 
 def _owner(row: dict) -> str:
@@ -39,50 +51,34 @@ def _front(rows: list) -> list:
     return [row for row in rows if _z(row) == top]
 
 
-def check_inventory(windows: list, *, pid=None, wid=None, full: bool = False) -> None:
-    """Refuse unless the frontmost window and any window tied with it, every targeted window and, for a
-    full-screen request, every window has a known owner that is not 1Password.
-    Every fresh inventory goes through this check, so a vault window that comes forward between dispatch
-    and capture is still refused."""
-    if not windows:
-        raise VaultWindowError(REFUSAL)
-    if pid is not None and wid is not None and not any(
-            str(row.get("pid")) == str(pid) and str(row.get("window_id")) == str(wid) and _owner(row)
-            for row in windows):
-        raise VaultWindowError(REFUSAL)
-    front_ids = {id(row) for row in _front(windows)}
-    for row in windows:
-        if (id(row) in front_ids or full
-                or (pid is not None and str(row.get("pid")) == str(pid))
-                or (wid is not None and str(row.get("window_id")) == str(wid))):
-            if not _owner(row) or vault_app(_owner(row)):
-                raise VaultWindowError(REFUSAL)
-
-
-# Window and application rows name a window; they are not evidence that its content was read.
-WINDOW_ROLES = {"axwindow", "window", "frame", "axapplication", "application"}
-
-
 def check_rows(rows: list, *, full: bool = False) -> None:
-    """Every visible row, targetable or not (X11 null-PID popups included). A frontmost or tied row refuses when it
-    is owned by 1Password, or has no known owner while any other window is visible (behind it or tied with it, as
-    X11 often reports equal z_index values), since filtering would promote another row in its place. Any 1Password
-    row refuses for a full-screen composite. A lone ownerless desktop row and ownerless background rows are
-    tolerated: they cannot be targeted, and their titles are still classified."""
-    if not rows:
-        return
-    front_ids = {id(row) for row in _front(rows)}
-    others = len(rows) > 1
-    for row in rows:
-        is_front = id(row) in front_ids
-        if (is_front and others and not _owner(row)) or ((full or is_front) and vault_app(_owner(row))):
+    """Refuse when the frontmost window, or any window tied with it, is owned by 1Password. A full-screen composite
+    shows every visible window, so there any 1Password row refuses."""
+    for row in (rows if full else _front(rows)):
+        if vault_app(_owner(row)):
+            raise VaultWindowError(REFUSAL)
+
+
+def check_inventory(windows: list, *, pid=None, wid=None, full: bool = False) -> None:
+    """``check_rows`` plus the targeted window: a requested pid/window pair must be in the inventory, and neither
+    it nor any window of the requested pid may be owned by 1Password."""
+    if not windows:
+        raise VaultWindowError(NO_WINDOWS)
+    check_rows(windows, full=full)
+    if pid is not None and wid is not None and not any(
+            str(row.get("pid")) == str(pid) and str(row.get("window_id")) == str(wid) for row in windows):
+        raise VaultWindowError(UNIDENTIFIED)
+    for row in windows:
+        if ((pid is not None and str(row.get("pid")) == str(pid))
+                or (wid is not None and str(row.get("window_id")) == str(wid))) and vault_app(_owner(row)):
             raise VaultWindowError(REFUSAL)
 
 
 def guard_desktop(backend, args: dict, *, sticky: bool) -> None:
+    """Checked before every dispatch and follow-up capture, on the inventory of the node that will act."""
     if vault_app(args.get("app")) or (sticky and vault_app(getattr(backend, "_last_app", None))):
         raise VaultWindowError(REFUSAL)
-    windows = backend.list_windows()  # on the target node
+    windows = backend.list_windows()
     # The caller's pair is what a capture requests. A sticky action also checks the pair input would reach:
     # the active one, else the backend's recorded exact target.
     pairs = [(args.get("pid"), args.get("window_id"))]
@@ -93,7 +89,7 @@ def guard_desktop(backend, args: dict, *, sticky: bool) -> None:
             if any(x is not None and not _is_placeholder_id(x) for x in pair):
                 pairs.append(pair)
                 break
-    full = str(args.get("app", "")).strip().lower() in {"screen", "fullscreen", "full screen", "all"}
+    full = str(args.get("app") or "").strip().lower() in FULL_SCREEN_APPS
     for pair in pairs:
         pid, wid = (None if _is_placeholder_id(x) else x for x in pair)
         check_inventory(windows, pid=pid, wid=wid, full=full)

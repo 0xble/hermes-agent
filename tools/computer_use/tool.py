@@ -8,14 +8,11 @@ from __future__ import annotations
 import atexit
 import base64
 import contextlib
-import dataclasses
 import hashlib
 import json
 import logging
 import os
 import re
-
-from tools.computer_use.vault_guard import NO_LABELS_HIDDEN as _NO_LABELS_HIDDEN, REFUSAL, WINDOW_ROLES, VaultWindowError, check_rows, guard_desktop, vault_app
 import sys
 import threading
 import uuid
@@ -26,7 +23,9 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from hermes_dir_acl import make_user_dir
 
 from agent.image_eviction_policy import image_dimensions_from_bytes
+from agent.redact_enrollment import redact_enrollment
 from tools.computer_use.backend import ActionResult, CaptureResult, ComputerUseBackend, UIElement
+from tools.computer_use.vault_guard import VaultWindowError, check_rows, guard_desktop, vault_app
 from tools.nodes import Node
 
 logger = logging.getLogger(__name__)
@@ -307,7 +306,23 @@ def _shutdown_backend_atexit() -> None:
 # ── Dispatch ────────────────────────────────────────────────────────────────
 def handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
     from tools.computer_use.node_routing import handle_on_node
-    return handle_on_node(args, _handle_computer_use, **kwargs)
+    return _scrub_output(handle_on_node(args, _handle_computer_use, **kwargs))
+
+
+def _scrub_output(value: Any) -> Any:
+    """Mask enrollment URIs in every text surface of a result (JSON text, multimodal text parts and summaries,
+    action payloads, error text) without touching image data."""
+    if isinstance(value, str):
+        return redact_enrollment(value)
+    if isinstance(value, list):
+        return [_scrub_output(item) for item in value]
+    if isinstance(value, dict):
+        return {k: v if k == "image_url" else _scrub_output(v) for k, v in value.items()}
+    return value
+
+
+def _vault_refusal(e: VaultWindowError) -> str:
+    return json.dumps({"ok": False, "code": "vault_window", "error": str(e)})
 
 
 def _handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
@@ -316,7 +331,7 @@ def _handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
     separate visible side effect with its own scope) -> backend -> dispatch under the session call lock."""
     action = (args.get("action") or "").strip().lower()
     if vault_app(args.get("app")):
-        return json.dumps({"ok": False, "code": "vault_window", "error": REFUSAL})
+        return _vault_refusal(VaultWindowError())
     if not action:
         return json.dumps({"error": "missing `action`"})
     session_id = str(kwargs.get("session_id") or "")  # approval-state / daemon-mode isolation key
@@ -382,10 +397,9 @@ def _handle_computer_use(args: dict[str, Any], **kwargs) -> Any:
             _fence()
             result = _dispatch(backend, action, args, fence=_fence, session_id=session_id or None)
             _fence()
-            from agent.redact import redact_sensitive_text
-            return redact_sensitive_text(result) if isinstance(result, str) else result
-    except VaultWindowError:
-        return json.dumps({"ok": False, "code": "vault_window", "error": REFUSAL})
+            return result
+    except VaultWindowError as e:
+        return _vault_refusal(e)
     except _bd_lease.HumanHasControl as e:
         return _refused(e)
     except Exception as e:
@@ -714,22 +728,10 @@ def _capture_digest(cap: CaptureResult) -> str:
 
 def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEMENTS,
                       session_id: Optional[str] = None) -> Any:
-    from agent.redact_enrollment import enrollment_frame
-    # Every backend crosses this boundary. A resolved 1Password owner, on the capture or on any returned element,
-    # is refused first so the caller gets the structured vault refusal and its supported route.
+    # Every backend crosses this boundary: a frame owned by 1Password, as the capture or any returned element
+    # reports it, is refused before any spill, deduplication or vision call.
     if vault_app(cap.app) or any(vault_app(e.app) for e in cap.elements):
-        raise VaultWindowError(REFUSAL)
-    # Withhold the entire frame before any spill, deduplication or vision call.
-    labels = "\n".join([cap.app or "", cap.window_title or "", cap.note or "",
-                        *(e.label or "" for e in cap.elements)])
-    if enrollment_frame(labels):
-        return json.dumps({"error": "Authenticator enrollment hidden. Hand setup to the user."})
-    # Pixels leave only with evidence that the window's content labels were read, carried by the backend or
-    # present in the elements.
-    if cap.png_b64 and not cap.labels_verified and not any(
-            (e.label or "").strip() and (e.role or "").strip().lower() not in WINDOW_ROLES for e in cap.elements):
-        cap = dataclasses.replace(cap, png_b64=None, image_mime_type=None, png_bytes_len=0,
-                                  note=_NO_LABELS_HIDDEN)
+        raise VaultWindowError()
     v = _capture_view(cap, max_elements)
     lines = _capture_summary_lines(v)
     summary, extra = "\n".join(lines), None  # multimodal/aux paths use this; text paths append notes and rebuild
@@ -772,9 +774,9 @@ def _capture_response(cap: CaptureResult, max_elements: int = _DEFAULT_MAX_ELEME
                      "elements_file — read_file/search_files it, or pass app= to narrow scope)")
     return _text_capture_payload(v, "\n".join(lines), extra)
 
-def _vault_follow_up(res: ActionResult) -> str:
+def _vault_follow_up(res: ActionResult, e: VaultWindowError) -> str:
     # The action already completed; only its follow-up frame is refused. Do not repeat the action.
-    return json.dumps({**_action_payload(res), "capture_after": {"ok": False, "code": "vault_window", "error": REFUSAL}})
+    return json.dumps({**_action_payload(res), "capture_after": json.loads(_vault_refusal(e))})
 
 def _maybe_follow_capture(backend: ComputerUseBackend, res: ActionResult, do_capture: bool,
                           fence: Callable[[], None] = lambda: None, session_id: Optional[str] = None) -> Any:
@@ -782,22 +784,23 @@ def _maybe_follow_capture(backend: ComputerUseBackend, res: ActionResult, do_cap
     if not do_capture or not res.ok:
         return _text_response(res)
     try:
-        # Recapture by ID: unrelated Linux windows may share an app name.
+        # Recapture the exact window when known: on Linux several unrelated windows may share an app name, so
+        # app-only recapture can switch targets.
         exact = {k: (getattr(backend, "_last_target", None) or {}).get(k) for k in ("pid", "window_id")}
         target = exact if None not in exact.values() else {"app": getattr(backend, "_last_app", None)}
         guard_desktop(backend, target, sticky=True)  # the target capture uses (full-screen included) and the sticky input pair
         fence()
         cap = backend.capture(mode=_capture_after_mode(), **target)
-    except VaultWindowError:
-        return _vault_follow_up(res)
+    except VaultWindowError as e:
+        return _vault_follow_up(res, e)
     except Exception as e:
         logger.warning("follow-up capture failed: %s", e)
         return _text_response(res)
     fence()  # a frame taken after a takeover never reaches the dedup cache nor the model
     try:
         resp, payload = _capture_response(cap, session_id=session_id), _action_payload(res)
-    except VaultWindowError:
-        return _vault_follow_up(res)
+    except VaultWindowError as e:
+        return _vault_follow_up(res, e)
     if isinstance(resp, dict) and resp.get("_multimodal"):
         # Keep the evidence/verdict contract visible alongside the image — it governs whether input may repeat.
         resp["content"][0]["text"] = resp["text_summary"] = json.dumps(payload) + "\n\n" + resp["text_summary"]
