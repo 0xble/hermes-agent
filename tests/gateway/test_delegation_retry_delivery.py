@@ -77,7 +77,7 @@ def _store_over(get_session, *, tip=None):
     def _row(value):
         return None if value is None else SimpleNamespace(
             id=value.get("id", ""), ended_at=value.get("ended_at"), end_reason=value.get("end_reason"),
-            model_config={}, source="")
+            model_config={}, source="", created_source=value.get("created_source"))
 
     async def _get(session_id):
         return _row(get_session(session_id))

@@ -403,6 +403,7 @@ _read_board = coalesced_read(get_board)
 
 @router.get("/board")
 async def get_board_endpoint(
+    include_cancelled: bool = Query(False),
     tenant: Optional[str] = Query(None, description="Filter to a single tenant"),
     include_archived: bool = Query(False),
     board: Optional[str] = _BOARD_Q,
@@ -410,13 +411,18 @@ async def get_board_endpoint(
     current_step_key: Optional[str] = Query(None, description="Restrict to tasks at this workflow step key"),
 ):
     # Resolve selection before keying so a board switch cannot join an older read.
-    return await _read_board(
+    snapshot = await _read_board(
         tenant=tenant,
         include_archived=include_archived,
         board=board or kanban_db.get_current_board(),
         workflow_template_id=workflow_template_id,
         current_step_key=current_step_key,
     )
+    # Older clients create a ready task before moving it to an unfamiliar lane.
+    # Show this lane only to clients that know it is locked.
+    if include_cancelled:
+        return snapshot
+    return {**snapshot, "columns": [col for col in snapshot["columns"] if col["name"] != "cancelled"]}
 
 
 # --- GET /tasks/:id ---------------------------------------------------------
@@ -800,7 +806,7 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
         prev = conn.execute(
             "SELECT status, current_run_id, worker_pid, claim_lock, worker_started_at FROM tasks WHERE id = ?",
             (task_id,)).fetchone()
-        if prev is None:
+        if prev is None or prev["status"] == "cancelled":
             return False
         if prev["status"] == "running" and new_status == "ready":
             resume_status = kanban_db._retry_status_for_run(conn, task_id, prev["current_run_id"])

@@ -2068,7 +2068,7 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
 # --- Claim / complete / block ---
 
 def _parents_satisfied(conn: sqlite3.Connection, task_id: str) -> bool:
-    """Return whether every direct parent is terminal for dependency gating."""
+    """Return whether every parent is satisfied. Cancellation never releases a dependency."""
     return conn.execute(
         "SELECT 1 FROM task_links l "
         "JOIN tasks p ON p.id = l.parent_id "
@@ -3705,10 +3705,35 @@ def invalidate_descendants_for_parent_reopen(
     return {"invalidated": invalidated, "terminations": terminations}
 
 
+# An operator must reassess the previous hold before a reopened ticket can run.
+# Comments and edits do not clear it. Check again under the write lock in case
+# cancellation and reopening both happened while the decomposer was running.
+_TRIAGE_HOLD_ID = """(
+    SELECT CASE WHEN kind = 'reopened' THEN id END FROM task_events WHERE task_id = tasks.id
+    AND kind IN ('reopened', 'specified', 'promoted_manual', 'decomposed')
+    ORDER BY id DESC LIMIT 1
+)"""
+
+
+def sweep_triage_ids(conn: sqlite3.Connection, tenant: Optional[str], *, limit: int = -1) -> list[str]:
+    rows = conn.execute(
+        f"SELECT id FROM tasks WHERE status = 'triage' AND {_TRIAGE_HOLD_ID} IS NULL "
+        "AND (? IS NULL OR tenant = ?) ORDER BY priority DESC, created_at ASC LIMIT ?",
+        (tenant, tenant, limit),
+    )
+    return [row[0] for row in rows]
+
+
+def triage_hold_id(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+    """The exact reopen pending reassessment, independent of audit authorship."""
+    row = conn.execute(f"SELECT {_TRIAGE_HOLD_ID} FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    return row[0] if row else None
+
+
 def specify_triage_task(
     conn: sqlite3.Connection, task_id: str, *, title: Optional[str] = None,
     body: Optional[str] = None, assignee: Optional[str] = None, author: Optional[str] = None,
-    expected: Optional[Task] = None,
+    expected: Optional[Task] = None, reviewed_reopen: Optional[int] = None,
 ) -> bool:
     """Update title/body/assignee (when given) and move ``triage -> todo`` in one
     txn; False when not in triage. Lands in ``todo`` (not ``ready``) so parent
@@ -3723,7 +3748,7 @@ def specify_triage_task(
             "SELECT title, body, assignee FROM tasks WHERE id = ? AND status = 'triage'",
             (task_id,),
         ).fetchone()
-        if existing is None:
+        if existing is None or triage_hold_id(conn, task_id) != reviewed_reopen:
             return False
         if expected is not None and (
             existing["title"] != expected.title or existing["body"] != expected.body
@@ -3757,6 +3782,59 @@ def specify_triage_task(
     return True
 
 
+def cancel_task(
+    conn: sqlite3.Connection, task_id: str, *, reason: str,
+    replacement: Optional[str] = None, actor: Optional[str] = None,
+) -> list[str]:
+    """Retire unclaimed work. A replacement is evidence, never a dependency waiver."""
+    if not reason.strip():
+        raise ValueError("cancellation requires a reason")
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT status, tenant, scheduled_until FROM tasks WHERE id = ? "
+            "AND status IN ('triage','todo','scheduled','ready','blocked','review') "
+            "AND current_run_id IS NULL AND claim_lock IS NULL AND worker_pid IS NULL "
+            "AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = tasks.id AND ended_at IS NULL)",
+            (task_id,),
+        ).fetchone()
+        if not row:
+            raise ValueError(f"cannot cancel {task_id}: expected an open task with no active run or claim")
+        if replacement is not None:
+            target = conn.execute(
+                "SELECT id FROM tasks WHERE id = ? AND tenant IS ? AND status NOT IN ('archived','cancelled')",
+                (replacement, row["tenant"]),
+            ).fetchone()
+            if not target or _would_cycle(conn, replacement, task_id):
+                raise ValueError("replacement must be a surviving task in the same tenant, not self or a descendant")
+        held = child_ids(conn, task_id)
+        conn.execute("UPDATE tasks SET status = 'cancelled', scheduled_until = NULL WHERE id = ?", (task_id,))
+        _append_event(conn, task_id, "cancelled", {
+            "reason": reason.strip(), "actor": actor, "replacement": replacement,
+            "from": row["status"], "scheduled_until": row["scheduled_until"], "children": held,
+        })
+    notify_task_updated(conn, task_id, ("status",))
+    return held
+
+
+def reopen_cancelled_task(
+    conn: sqlite3.Connection, task_id: str, *, reason: str, actor: Optional[str] = None,
+) -> None:
+    """Require triage to reassess old holds rather than immediately replaying a cancelled job."""
+    if not reason.strip():
+        raise ValueError("reopening requires a reason")
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'triage' WHERE id = ? AND status = 'cancelled' "
+            "AND current_run_id IS NULL AND claim_lock IS NULL AND worker_pid IS NULL", (task_id,),
+        )
+        if cur.rowcount != 1:
+            raise ValueError(f"cannot reopen {task_id}: expected a cancelled task")
+        _append_event(conn, task_id, "reopened", {
+            "from": "cancelled", "status": "triage", "reason": reason.strip(), "actor": actor,
+        })
+    notify_task_updated(conn, task_id, ("status",))
+
+
 def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> bool:
     """Archive a task; a *running* task's host-local worker is terminated.
 
@@ -3783,7 +3861,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
         cur = conn.execute(
             "UPDATE tasks SET status = 'archived', "
             "    claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
-            "WHERE id = ? AND status != 'archived'", (task_id,),
+            "WHERE id = ? AND status NOT IN ('archived', 'cancelled')", (task_id,),
         )
         if cur.rowcount != 1:
             return False

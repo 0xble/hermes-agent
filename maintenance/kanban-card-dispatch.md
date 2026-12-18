@@ -5,6 +5,9 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
 
 ## Required behavior
 
+- Cancelling unclaimed work records a reason without satisfying a dependency or
+  claiming delivery. Reopening returns it to triage. See `tests/hermes_cli/test_kanban_cli.py`
+  and `tests/plugins/test_kanban_workflow_matrix.py`.
 - The embedded dispatcher keeps its 60 s cadence when the gateway loop's default thread pool
   is saturated. Its reap, auto-decompose and tick hops run on a private single-thread executor,
   because turn housekeeping can park every default worker on the state.db writer mutex and a hop

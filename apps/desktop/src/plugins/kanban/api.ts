@@ -153,8 +153,18 @@ function eventsUrl(slug: string, since: number | undefined): string {
   return query ? `/events?${query}` : '/events'
 }
 
-function boardSnapshotPath(slug: string): string {
-  return slug ? `/board?board=${encodeURIComponent(slug)}` : '/board'
+function boardSnapshotPath(slug: string, archived = false): string {
+  const params = new URLSearchParams({ include_cancelled: 'true' })
+
+  if (archived) {
+    params.set('include_archived', 'true')
+  }
+
+  if (slug) {
+    params.set('board', slug)
+  }
+
+  return `/board?${params}`
 }
 
 /** Cache-scope id for the active connection — the segment every query key
@@ -428,8 +438,7 @@ export const orchestrationKey = (scope: string) => ['kanban', 'orchestration', s
 
 // ── reads ─────────────────────────────────────────────────────────────────────
 
-export const fetchBoard = (archived: boolean) =>
-  call<KanbanBoard>(withBoard('/board', archived ? { include_archived: 'true' } : {}))
+export const fetchBoard = (archived: boolean) => call<KanbanBoard>(boardSnapshotPath($boardSlug.get(), archived))
 
 export const fetchTask = async (id: string) => {
   const downloadAttachment = captureGatewayFileDownload()
