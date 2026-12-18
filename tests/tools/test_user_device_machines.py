@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent.conversation_loop import _stored_prompt_matches_runtime
+from agent.delegation_context import delegated_child_context
 from agent.user_device_prompt import CONNECTED_MACHINES_HEADER, agent_user_device_block
 from hermes_cli import gateway_connections as store
 from terminal_backends.backends import _build_ssh_env, bound_env_type, task_env_type
@@ -212,6 +213,18 @@ def test_machine_children_share_transport_but_inherit_private_shell_and_cwd(mach
     sibling_cwd, sibling_paths = run("sibling")
     assert sibling_cwd == "/project" and sibling_paths[1:] == ["root.sh"]
     assert len({paths[0], nested_paths[0], sibling_paths[0], "root.sh"}) == 4
+
+
+def test_delegated_machine_uses_the_transport_root_only_once(machine_terminal):
+    run, _ = machine_terminal
+    run("chat", "cd /project")
+    with delegated_child_context("child"):
+        cwd, paths = run("child", "cd /work")
+        assert cwd == "/project" and paths[1:] == ["root.sh"]
+        with delegated_child_context("nested"):
+            cwd, nested_paths = run("nested")
+            assert cwd == "/work" and nested_paths[1:] == paths
+    assert run("chat") == ["/project", ["root.sh"]]
 
 
 @pytest.mark.parametrize("owners", [("child", "chat"), ("chat", "child")])

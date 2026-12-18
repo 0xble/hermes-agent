@@ -128,7 +128,7 @@ def _check_all_guards(command: str, env_type: str,
                                   has_host_access=has_host_access)
 
 
-from terminal_backends.environment import EnvironmentConnectionError
+from terminal_backends.environment import EnvironmentConnectionError, shell_state_scope
 
 
 # Tool description for LLM
@@ -369,31 +369,28 @@ def _resolve_container_alias(task_id: str) -> str:
     return key
 
 
-def _shell_state_chain(task_id: Optional[str]) -> tuple[str, ...]:
-    """*task_id* plus its aliased ancestors, root excluded: a delegated child reads and
-    writes its own shell snapshot, seeded from the nearest ancestor's (the root's is the
-    environment's own). Empty for a task with no alias (#84536)."""
+def _shell_state_chain(task_id: Optional[str], *, local: bool = False) -> tuple[str, ...]:
+    """Shared backends supply their own root snapshot. Only local children need
+    the root's separate environment and an active delegation to read ancestors."""
     if bound := machine_shell_chain(task_id):
         return bound
     chain: list[str] = []
     key = task_id
-    from agent.delegation_context import is_delegated_child_context
     with _container_alias_lock:
-        if not is_delegated_child_context():
+        if local and not is_delegated_child_context():
             if key and key in _container_aliases:
                 chain.append(key)
             return tuple(chain)
         while key and key in _container_aliases and key not in chain:
             chain.append(key)
             key = _container_aliases[key]
-        if key and key != "default" and key not in chain:
+        if local and key and key != "default" and key not in chain:
             chain.append(key)
     return tuple(chain)
 
 
-def _shell_state_paths(task_id: Optional[str], env: Any) -> tuple[str, ...]:
-    """Return snapshot paths from each task's owning local environment, not task-id hashing."""
-    chain = _shell_state_chain(task_id)
+def _shell_state_paths(chain: tuple[str, ...], env: Any) -> tuple[str, ...]:
+    """Return snapshot paths from each task's owning local environment."""
     if not chain:
         return ()
     paths: list[str] = []
@@ -1650,9 +1647,10 @@ def terminal_tool(
             command, background = auto_bg, True
         env = _acquire_env(plan, task_id)
         # _lookup_active_env stamps whichever of the two keys holds the env.
-        from terminal_backends.environment import shell_state_scope
+        local = plan.env_type == "local"
+        chain = _shell_state_chain(task_id, local=local)
         with _call_in_flight(plan.effective_task_id, task_id), shell_state_scope(
-            _shell_state_chain(task_id), _shell_state_paths(task_id, env)
+            chain, _shell_state_paths(chain, env) if local else ()
         ):
             env_type, cwd, effective_task_id = plan.env_type, plan.cwd, plan.effective_task_id
             if survive_restart and (not background or pty or env_type != "local"):
