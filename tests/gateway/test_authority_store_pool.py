@@ -16,7 +16,7 @@ import pytest
 
 from gateway import session_worker
 from gateway.platforms.api_server_drain import DrainGate, wrap_store_aio
-from gateway.session_authority import SessionAuthority
+from gateway.session_authority import LiveSession, SessionAuthority
 from persistence.core.aio import AwaitableStore
 
 _STORE_POOL = "authority-store"
@@ -130,34 +130,44 @@ def test_drained_store_proxy_forwards_and_counts_aio_call():
         store.executor.shutdown(wait=True)
 
 
-def test_receipt_reads_its_admission_on_the_store_pool():
-    threads = []
+def test_receipt_reads_its_admission_on_the_store_pool(monkeypatch):
+    from gateway.session_contract import SessionRef
+    from gateway.session_controls import AuthorityConnection
+
+    threads = {}
 
     class _Admissions:
         def get(self, *, admission_id):
-            threads.append(threading.current_thread().name)
-            return {"target_session_id": "s1", "principal_id": "p1", "status": "terminal"}
+            threads["admission"] = threading.current_thread().name
+            return {"target_session_id": "s1", "principal_id": "p1", "status": "terminal", "outcome": "done",
+                    "seq": 1, "owner_epoch": 1, "generation": 1, "admission_id": admission_id}
+
+        def settled_result(self, *, admission_id):
+            threads["result"] = threading.current_thread().name
+            return types.SimpleNamespace(result={"result": admission_id})
 
     store = _store(admissions=_Admissions())
-    authority = types.SimpleNamespace(
-        persistence=store, _receipt=lambda row: row, authorize=lambda *args: None,
-        sessions={"s1": types.SimpleNamespace(settling={}, shown={},
-                                              event_stream=types.SimpleNamespace(lock=threading.Lock()))})
+    authority = types.SimpleNamespace(profile_id="default", persistence=store, authorize=lambda *args: None,
+                                      sessions={"s1": LiveSession(source=None, route="s1")})
+    authority._receipt = SessionAuthority._receipt.__get__(authority)
+    authority.receipt = SessionAuthority.receipt.__get__(authority)
     actor = types.SimpleNamespace(subject="p1", capabilities={"session:control"})
+    viewer = types.SimpleNamespace(authority=authority, actor=actor)
 
     async def scenario():
         async with _saturated_default_pool():
-            return await asyncio.wait_for(
-                SessionAuthority.receipt(cast(Any, authority), actor, types.SimpleNamespace(session_id="s1"), "adm-1"), 10)
+            request = AuthorityConnection.receipt(cast(Any, viewer), SessionRef("default", "s1"),
+                                                  {"admission_id": "adm-1", "include_result": True})
+            return await asyncio.wait_for(request, 10)
 
+    monkeypatch.setattr("gateway.session_authority.admission_row", lambda record: record)
+    monkeypatch.setattr("gateway.session_retirement.restore_retired", lambda *args: None)
     try:
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr("gateway.session_authority.admission_row", lambda record: record)
-            patch.setattr("gateway.session_retirement.restore_retired", lambda *args: None)
-            assert asyncio.run(scenario())["status"] == "terminal"
+        receipt = asyncio.run(scenario())
     finally:
         store.executor.shutdown(wait=True)
-    assert _on_store_pool(threads), threads
+    assert receipt["status"] == "terminal" and receipt["result"] == "adm-1"
+    assert set(threads) == {"admission", "result"} and _on_store_pool(threads.values()), threads
 
 
 def test_worker_persist_claims_verifies_and_writes_on_the_store_pool(monkeypatch):
@@ -170,7 +180,7 @@ def test_worker_persist_claims_verifies_and_writes_on_the_store_pool(monkeypatch
         return step
 
     store = _store(worker_executions=types.SimpleNamespace(persist_operation=record("persist", {"value": 1})))
-    authority = types.SimpleNamespace(profile_id="p", epoch=7, retired=False, sessions={},
+    authority = types.SimpleNamespace(profile_id="p", epoch=7, retired=False, sessions={}, worker_persist_flights={},
                                       wake_after_worker=lambda session_id: None)
     connection = types.SimpleNamespace(authority=authority, actor=types.SimpleNamespace(
         profile_id="p", subject="w", capabilities=frozenset({"worker:adopt"})))
@@ -178,8 +188,8 @@ def test_worker_persist_claims_verifies_and_writes_on_the_store_pool(monkeypatch
               "birth": 1.0, "secret": "s" * 32, "epoch": 7, "sequence": 1, "operation": "execution.step",
               "payload": {}}
     monkeypatch.setattr(session_worker, "authority_persistence", lambda authority: store)
-    monkeypatch.setattr(session_worker, "_claim", record("claim", "claim"))
-    monkeypatch.setattr(session_worker, "_verify", record("verify"))
+    monkeypatch.setattr(session_worker, "worker_identity_claim", record("claim", "claim"))
+    monkeypatch.setattr(session_worker, "verify_worker_identity_claim", record("verify"))
 
     async def scenario():
         async with _saturated_default_pool():
@@ -211,23 +221,13 @@ def test_claim_next_lists_and_claims_on_the_store_pool_while_default_is_saturate
     store = _store(admissions=_Admissions())
     stamped = []
 
-    async def no_classic_hold(_route):
-        return False
-
-    authority = types.SimpleNamespace(
-        persistence=store, epoch=1, _mutation_tasks=set(), _retired=False,
-        _classic_turn_holds=no_classic_hold, _require_admission_open=lambda: None,
-        gate_refusal=lambda: None,
-        _stamp_claim=lambda ref, live, row: stamped.append(row) or row,
-    )
+    authority = SessionAuthority(types.SimpleNamespace(_draining=False), profile_id="p", instance_id="test",
+                                 epoch=1, persistence=store)
+    authority._stamp_claim = lambda ref, live, row: stamped.append(row) or row
     ref = types.SimpleNamespace(session_id="s1")
 
     async def scenario():
-        live = types.SimpleNamespace(
-            claim_gate=asyncio.Lock(), mutation_lock=asyncio.Lock(),
-            source=types.SimpleNamespace(platform=Platform.TELEGRAM),
-            detached=False, held_requests=set(), rescan=False, route="r1",
-        )
+        live = LiveSession(source=types.SimpleNamespace(platform=Platform.TELEGRAM), route="r1")
         async with _saturated_default_pool():
             return await asyncio.wait_for(SessionAuthority._claim_next(cast(Any, authority), ref, live), 10)
 
@@ -257,7 +257,7 @@ async def _real_local_session(tmp_path, monkeypatch):
     from gateway import run, session_local
     from gateway.config import GatewayConfig
     from gateway.session import SessionStore
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_contract import SessionActor
     monkeypatch.setattr(run, "_load_gateway_config", dict)
     monkeypatch.setattr(session_local, "local_session_info", lambda *a: {})
@@ -361,20 +361,13 @@ def test_api_turn_reopens_on_the_store_pool_while_default_is_saturated():
 
     store = _store(admissions=_Admissions(), sessions=_Sessions())
 
-    async def no_classic_hold(_route):
-        return False
-
-    authority = types.SimpleNamespace(
-        persistence=store, epoch=1, _mutation_tasks=set(), _retired=False,
-        _classic_turn_holds=no_classic_hold, _require_admission_open=lambda: None,
-        gate_refusal=lambda: None, physical_target=lambda ref: "phys", _stamp_claim=lambda ref, live, row: row)
+    authority = SessionAuthority(types.SimpleNamespace(_draining=False), profile_id="p", instance_id="test",
+                                 epoch=1, persistence=store)
+    authority.physical_target = lambda ref: "phys"
     ref = types.SimpleNamespace(session_id="s1")
 
     async def scenario():
-        live = types.SimpleNamespace(
-            claim_gate=asyncio.Lock(), mutation_lock=asyncio.Lock(),
-            source=types.SimpleNamespace(platform=Platform.API_SERVER),
-            detached=False, held_requests=set(), rescan=False, route="r1")
+        live = LiveSession(source=types.SimpleNamespace(platform=Platform.API_SERVER), route="r1")
         async with _saturated_default_pool():
             return await asyncio.wait_for(SessionAuthority._claim_next(cast(Any, authority), ref, live), 10)
 
@@ -431,18 +424,16 @@ def test_worker_child_reserve_writes_on_the_store_pool(monkeypatch):
         return types.SimpleNamespace(child=types.SimpleNamespace(session_id="c", execution_id="e/c", generation=1))
 
     store = _store(worker_executions=types.SimpleNamespace(reserve_child=reserve_child))
-    authority = types.SimpleNamespace(_require_admission_open=lambda: None)
+    authority = types.SimpleNamespace(_require_admission_open=lambda: None, persistence=store, profile_id="p")
     connection = types.SimpleNamespace(authority=authority, actor=types.SimpleNamespace(
-        subject="w", capabilities=frozenset({"worker:adopt"})))
+        profile_id="p", subject="w", capabilities=frozenset({"worker:adopt"})))
     params = {key: 1 for key in session_worker._SCOPE} | {
         "epoch": 7, "sequence": 1, "operation": "child.reserve", "payload": {"secret": "x"}}
-    params.update(execution_id="e", session_id="s")
-    monkeypatch.setattr(session_worker_child, "authority_persistence", lambda authority: store)
+    params.update(execution_id="e", session_id="s", profile_id="p")
     monkeypatch.setattr(session_worker_child, "delegation_limits", limits)
     monkeypatch.setattr(session_worker_child, "WorkerDelegationPayload", lambda payload: payload)
-    monkeypatch.setattr(session_worker, "_claim", lambda *a: "claim")
-    monkeypatch.setattr(session_worker, "_verify", lambda *a: None)
-    monkeypatch.setattr("gateway.session_authorities.require_serving", lambda authority: None)
+    monkeypatch.setattr(session_worker, "worker_identity_claim", lambda *a: "claim")
+    monkeypatch.setattr(session_worker, "verify_worker_identity_claim", lambda *a: None)
     try:
         got = asyncio.run(session_worker_child.worker_child_request(connection, "ref", params))
     finally:

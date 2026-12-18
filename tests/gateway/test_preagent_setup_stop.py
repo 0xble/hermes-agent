@@ -124,7 +124,11 @@ async def test_ended_setup_never_reenters_stalled_session_lookup(monkeypatch, st
     runner.adapters = {Platform.TELEGRAM: _Adapter()}
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="42", chat_type="dm", user_id="42")
     if stop:
-        event = runner._loop_tick_event(source, "hello", "claim", "loop-owner", quiet=False)
+        from gateway.run_loop_acceptance import LOOP_TICK_METADATA
+        # The adapter-path claim, after wake scheduling, as in the native stop test.
+        event = runner._synthetic_prompt_event(source, "hello", internal=True)
+        event.metadata = {**(event.metadata or {}), LOOP_TICK_METADATA: "claim"}
+        event._loop_session_id = "loop-owner"
     else:
         event = MessageEvent(text="hello", source=source)
     completed = []
@@ -165,7 +169,7 @@ async def test_stop_during_setup_ack_fences_the_waiting_followup(monkeypatch):
     import time
     from unittest.mock import AsyncMock
 
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
 
     monkeypatch.setenv("HERMES_SESSION_STALL_TIMEOUT", "60")
     monkeypatch.setenv("HERMES_GATEWAY_BUSY_ACK_ENABLED", "true")

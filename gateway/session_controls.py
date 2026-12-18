@@ -1115,8 +1115,8 @@ class AuthorityConnection:
             if live is not None:
                 with live.event_stream.lock:
                     pending = live.shown.get(receipt.admission_id, (None, None))[1]
-            saved = await asyncio.to_thread(
-                admission_result, authority_persistence(self.authority), receipt.admission_id) or pending
+            store = authority_persistence(self.authority)
+            saved = await store.aio.call(admission_result, store, receipt.admission_id) or pending
             if saved is not None:
                 out['result'] = saved['result']
                 out['usage'] = saved.get('usage') or {}

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 import pytest_asyncio
 
-from gateway.session_authority import initialize_session_authority
+from tests.fakes.runtime_owner import initialize_session_authority
 from gateway.session_controls import AuthorityConnection
 
 # 0.1 seconds of silence, AAC/ADTS generated with ffmpeg (8 kHz mono).
@@ -281,7 +281,12 @@ async def test_multiplexed_refusals_are_typed(tmp_path, monkeypatch, case, reaso
         conn = env.connect()
         await env.resume(conn)
         if case == 'unserved-route':
-            env.authority.sessions['conversation'].source.profile = 'unserved'
+            # A restored lane is pinned to its authenticated home. A new route
+            # is resolved only after invalidating the old routing result.
+            from gateway.session_identity import clear_identity
+            source = env.authority.sessions['conversation'].source
+            clear_identity(source)
+            source.profile = 'unserved'
         else:
             (env.home / 'config.yaml').write_text('terminal: [unclosed')
         reply = await env.attach(conn)

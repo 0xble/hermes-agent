@@ -11,7 +11,7 @@ from persistence.authority.runtime import parse_mutation
 from persistence.conversation.sessions import SessionQuery, SessionWindow, TitleSource
 from persistence.core.errors import AuthorityRefusal
 from persistence.sqlite.authority import _mutation
-from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch
+from tests.fakes.runtime_owner import begin_runtime_epoch
 from persistence.sqlite.conversation._store.sessions import (
     count_empty_sessions, create_session, end_session, get_session, list_sessions_rich,
 )

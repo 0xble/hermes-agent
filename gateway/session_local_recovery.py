@@ -535,8 +535,8 @@ async def prepare_history(authority, ref):
     """``local_history``'s lineage read, off the owner loop; the locked part re-reads only the live tip.
     ``display_rows`` is storage reads plus the in-process cached resume limit, so it runs on the store's own
     pool: an attach never queues behind slow work on asyncio.to_thread's shared one."""
-    target = await asyncio.to_thread(transcript_target, authority, ref)
     store = authority_persistence(authority)
+    target = await store.aio.call(transcript_target, authority, ref)
     return target, await store.aio.call(display_rows, store, target)
 
 

@@ -13,8 +13,6 @@ from hermes_cli.goals_relay_receipts import (
 
 
 import asyncio
-import contextlib
-from contextvars import ContextVar
 import json
 import logging
 import math
@@ -57,7 +55,7 @@ from hermes_cli.goals_autonomy import (
     acted_tools_row, autonomous_verdict, retire_goal,
 )
 from hermes_cli.goals_status import GoalStatusMixin
-from hermes_cli.goals_evaluation import render_background_block
+from hermes_cli.goals_evaluation import judge_snapshot, render_background_block, save_during_evaluation
 from hermes_cli.goals_peers import GoalPeersMixin, parse_pending_peers, validate_peer_completion
 from hermes_cli.goals_authoring_refs import (
     _goal_authoring_is_labeled_reference, _goal_authoring_is_ordinal_hash,
@@ -780,11 +778,6 @@ def _live_goal(state: Optional[GoalState]) -> GoalState:
     return state
 
 
-# Scope direct judge saves to their caller. Commands on the same manager can run
-# concurrently while the model is deciding.
-_judged_goal: ContextVar[tuple[object, str] | None] = ContextVar("judged_goal", default=None)
-
-
 class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisionsMixin, GoalContractCommandsMixin):
     """Per-session goal state + continuation decisions.
 
@@ -815,16 +808,9 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         self.refresh()
         self.superseded = False
 
-    @contextlib.contextmanager
     def unless_replaced(self):
         """A direct judge save cannot overwrite a newer round, even for the same goal."""
-        self.superseded = False
-        binding = (self, self._state.to_json()) if self._state is not None else None
-        token = _judged_goal.set(binding)
-        try:
-            yield
-        finally:
-            _judged_goal.reset(token)
+        return judge_snapshot(self)
 
     # --- introspection ------------------------------------------------
 
@@ -862,26 +848,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
     # --- mutation -----------------------------------------------------
 
     def _save(self) -> Optional[GoalState]:
-        snapshot = getattr(self, "_evaluation_snapshot", None)
-        if snapshot is not None:
-            from hermes_cli.goals_evaluation import assert_goal_snapshot
-            db, expected = snapshot
-            assert_goal_snapshot(self.session_id, expected, db)
-            return self._state
-        judged = _judged_goal.get()
-        if judged is not None and judged[0] is self and self._state is not None:
-            from hermes_cli.goals_evaluation import GoalEvaluationConflict, commit_goal_snapshot
-            db = _get_session_db()
-            if db is None:
-                self.superseded = True
-                return self._state
-            try:
-                commit_goal_snapshot(self.session_id, judged[1], self._state, db, evaluation=True)
-            except GoalEvaluationConflict:
-                self.superseded = True
-                self.refresh()
-            else:
-                _judged_goal.set((self, self._state.to_json()))
+        if save_during_evaluation(self):
             return self._state
         if self._cursor is None:
             save_goal(self.session_id, self._state)

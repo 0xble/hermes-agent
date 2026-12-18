@@ -1654,7 +1654,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         from gateway.session_envelope import check_native_route
         # Cancellation or a move during authorization invalidates either verdict, not just success.
         async def queued_here():
-            row = await asyncio.to_thread(store.admissions.get, admission_id=first['admission_id'])
+            row = await store.aio.admissions.get(admission_id=first['admission_id'])
             return row is not None and row.status == 'queued' and row.target_session_id == ref.session_id
         try:
             await check_native_route(self.runner, first['payload'], self.physical_target(ref), live.source,
@@ -1680,7 +1680,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
             await apply_deferred_pick(self, ref, live)
         if first is not None and live.source.platform == Platform.LOCAL:
             from gateway.session_local_recovery import restore_local_session
-            await asyncio.to_thread(restore_local_session, self, ref.session_id)
+            await store.aio.call(restore_local_session, self, ref.session_id)
             if first['request_id'].startswith('hosted:'):
                 from gateway.session_hosted_transport import check_remote_hosted_admission
                 if not await asyncio.to_thread(check_remote_hosted_admission, self, ref, first):
@@ -1690,14 +1690,14 @@ class SessionAuthority(SessionAuthorityDrainMixin):
                     await asyncio.to_thread(service.check_admission, ref, first)
                 # Cancellation may advance the FIFO while the source owner is awaited;
                 # the successor must earn its own reauthorization, not inherit this one.
-                current = await asyncio.to_thread(store.admissions.get, admission_id=first['admission_id'])
+                current = await store.aio.admissions.get(admission_id=first['admission_id'])
                 if current is None or current.status != 'queued':
                     return False
             if 'local_automation_v1' in first['payload']:
                 await self._check_local_automation(ref, first, route=live.route)
                 # Cancellation may advance the FIFO while reauthorization reads the store.
                 # Only this head earned the verdict, never its queued successor.
-                current = await asyncio.to_thread(store.admissions.get, admission_id=first['admission_id'])
+                current = await store.aio.admissions.get(admission_id=first['admission_id'])
                 if current is None or current.status != 'queued':
                     return False
             else:
@@ -1727,7 +1727,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
             from gateway.session_api import reopen_api_session
             from gateway.session_api_turn import check_api_turn
             from gateway.session_runtime_workers import tracked_write
-            await tracked_write(self, partial(check_api_turn, self, ref, first['payload']))
+            await tracked_write(self, partial(check_api_turn, self, ref, first['payload']), runner=store.aio.call)
             await tracked_write(self, partial(reopen_api_session, self, ref), runner=store.aio.call)
         elif first is not None and live.detached:
             # The chat's /new ended its row; the app's turn makes it live again, as an API row's

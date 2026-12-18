@@ -150,6 +150,7 @@ async def test_crash_left_reply_ledger_loads_the_index_off_the_lock(tmp_path, ra
     judged = []
     runner = SimpleNamespace(session_store=store, async_session_store=AsyncSessionStore(store),
                              _crash_left_reply=lambda *a, active_token, **k: judged.append(active_token))
+    runner._snapshot_active_turns_for_recovery = GatewayRunner._snapshot_active_turns_for_recovery.__get__(runner)
     assert await GatewayRunner._ledger_crash_left_replies(runner, 3600) == 0
     assert judged == [token]
 
@@ -159,7 +160,7 @@ async def test_local_session_restores_prove_their_route_off_the_lock(tmp_path, m
     """Startup preparation (``_prepare``) and both ``publish_local_session`` branches load the index
     and run the stray-route check (a state.db read) before taking ``SessionStore._lock``."""
     from gateway import run
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_contract import SessionActor
     from gateway.session_local import create_local_session
     from gateway.session_local_recovery import restore_local_session

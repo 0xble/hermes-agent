@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 import logging
 import time
@@ -75,6 +77,49 @@ def _matches_evaluation(current: GoalState | None, expected: str) -> bool:
     original = type(current).from_json(expected)
     return replace(current, handed_off_wakes=original.handed_off_wakes,
                    spent_retry_wake_at=original.spent_retry_wake_at).to_json() == expected
+
+
+# Commands can use the same manager while the model decides. Only the caller
+# performing that evaluation should compare against its starting snapshot.
+_judged_goal: ContextVar[tuple[GoalManager, str] | None] = ContextVar("judged_goal", default=None)
+
+
+@contextmanager
+def judge_snapshot(manager: GoalManager):
+    manager.superseded = False
+    state = manager.state
+    token = _judged_goal.set((manager, state.to_json()) if state is not None else None)
+    try:
+        yield
+    finally:
+        _judged_goal.reset(token)
+
+
+def save_during_evaluation(manager: GoalManager) -> bool:
+    """Handle an evaluator's save. Return False only for ordinary command writes."""
+    snapshot = getattr(manager, "_evaluation_snapshot", None)
+    if snapshot is not None:
+        db, expected = snapshot
+        assert_goal_snapshot(manager.session_id, expected, db)
+        return True  # the evaluator publishes the result at its outer commit
+    judged = _judged_goal.get()
+    state = manager.state
+    if judged is None or judged[0] is not manager or state is None:
+        return False
+    from hermes_cli.goals.manager import _get_session_db
+
+    db = _get_session_db()
+    if db is None:
+        manager.superseded = True
+        return True
+    try:
+        commit_goal_snapshot(manager.session_id, judged[1], state, db, evaluation=True)
+    except GoalEvaluationConflict:
+        manager.superseded = True
+        manager.refresh()
+    else:
+        _judged_goal.set((manager, state.to_json()))
+    return True
 
 
 def assert_goal_snapshot(session_id: str, expected: str, db: SessionDB) -> None:

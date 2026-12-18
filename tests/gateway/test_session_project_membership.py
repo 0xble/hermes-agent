@@ -279,7 +279,7 @@ async def test_move_to_project_rehomes_a_chat_whose_folder_is_gone(tmp_path, mon
     every turn is refused with copy that names Move to project as the way out. Assigning such a chat to
     a project moves it into that project's folder; a chat whose folder still exists keeps it, because
     a project assignment stays membership metadata."""
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_controls import AuthorityConnection
     from gateway.session_local import create_local_session
     from gateway.session_mutations import mutate_session
@@ -329,7 +329,7 @@ async def test_replayed_older_assignment_rehomes_into_the_current_project(tmp_pa
     whose folder then disappears, must not move into A's folder when the A request is replayed (an
     exact retry answers with its stored receipt) while the sidebar shows B. The answer carries the
     post-repair revision, so the client's next write is not refused as stale."""
-    from gateway.session_authority import initialize_session_authority
+    from tests.fakes.runtime_owner import initialize_session_authority
     from gateway.session_controls import AuthorityConnection
     from gateway.session_local import create_local_session
     from gateway.session_mutations import mutate_session
