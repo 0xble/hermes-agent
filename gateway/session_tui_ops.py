@@ -273,7 +273,7 @@ async def rollback(connection, ref, params, *, kind):
                 from gateway.session_persistence import authority_persistence
                 from persistence.conversation.messages import ConversationRequest
                 from agent.checkpoints.undo_hint import undo_hint_payload, undo_span_start
-                kept, transcript = [], transcript_target(authority, ref)
+                kept, transcript = [], transcript_target(authority, ref, live)
                 if (cut := params.get('undo_message_id')) is not None:
                     kept = [m for m in (row.as_openai_message() for row in authority_persistence(
                         authority).messages.read_conversation(transcript, ConversationRequest(include_row_ids=True)))

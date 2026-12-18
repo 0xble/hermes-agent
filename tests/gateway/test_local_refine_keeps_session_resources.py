@@ -45,7 +45,7 @@ async def test_cold_refine_keeps_the_sessions_terminal(tmp_path, monkeypatch):
     # AIAgent.close, task-resource cleanup, registry and LocalEnvironment are real.
     monkeypatch.setattr(refine, '_local_session', lambda r, s: (authority, live))
     monkeypatch.setattr(session_policy, 'policy_for_source', lambda r, s: policy)
-    monkeypatch.setattr(session_local_recovery, 'transcript_target', lambda a, r: sid)
+    monkeypatch.setattr(session_local_recovery, 'transcript_target', lambda a, r, live=None: sid)
     monkeypatch.setattr(session_tui_side, '_side_scope', lambda *a: nullcontext())
     def side_agent(*args, **kwargs):
         agent = object.__new__(AIAgent)

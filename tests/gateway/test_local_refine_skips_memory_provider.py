@@ -43,7 +43,7 @@ async def test_cold_refine_builds_no_memory_provider(tmp_path, monkeypatch):
     policy = SimpleNamespace(ignore_rules=False)
     monkeypatch.setattr(refine, '_local_session', lambda r, s: (authority, live))
     monkeypatch.setattr(session_policy, 'policy_for_source', lambda r, s: policy)
-    monkeypatch.setattr(session_local_recovery, 'transcript_target', lambda a, r: sid)
+    monkeypatch.setattr(session_local_recovery, 'transcript_target', lambda a, r, live=None: sid)
     monkeypatch.setattr(session_tui_side, '_side_scope', lambda *a: nullcontext())
     built = []
 
