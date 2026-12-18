@@ -180,9 +180,11 @@ class CapturedResult:
 
 @dataclass(frozen=True, slots=True)
 class QueuedReplacement:
-    """``admit`` replaces the still-queued ``admission_id``."""
+    """Replace a queued input. A route move names its source and carries its retry clock
+    with the same automation principal and request into the new session."""
 
     admission_id: str
+    source_session_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -354,8 +356,21 @@ class AdmissionRepository(Protocol):
         """Point the queued ``principal_id`` automation rows whose ``local_automation_v1.target`` is in ``old_targets`` at ``new_target``, re-keying their digests; nothing moves behind an ``unknown`` row; the revision bumps when any moved."""
         ...
 
-    def defer_refused(self, *, epoch: int, admission_id: str, generation: int, retried: bool, stop_accepted: Callable[[], bool]) -> bool:
-        """Requeue a started automation claim its executor refused before execution, with the next retry clock (attempt capped at 4, due after ``min(60, 10 * 2 ** (attempt - 1))`` seconds): True. ``stop_accepted()`` is answered inside the write: when True the clock is dropped, nothing requeues and the result is False. ``retried``: an earlier attempt reported failure, so a row already back in the queue with no owner, no generation and a clock means it committed (True). Otherwise the row must be ``started`` by ``epoch`` at ``generation``, else ``stale_generation``."""
+    def defer_refused(self, *, epoch: int, admission_id: str, generation: int, retried: bool,
+                      stop_accepted: Callable[[], bool], exhaustion_due_at: float | None = None,
+                      since: float | None = None, transcript_mark: int | None = None) -> bool:
+        """Requeue a proven refusal with bounded backoff. An exhaustion deadline spends the one re-offer,
+        archives the unexecuted turn after the transcript mark and preserves the claim start for Stop.
+        An accepted Stop clears the clock and returns False. A retry recognizes an already committed requeue.
+        Otherwise the admission must still be started under this epoch and generation."""
+        ...
+
+    def record_retry_stop(self, *, epoch: int, key: str, stamp: float) -> None:
+        """Keep the latest Stop for a producer request or route and expire old stamps."""
+        ...
+
+    def retry_view(self, *, admission_id: str, keys: Sequence[str]) -> tuple[Mapping[str, Any], Mapping[str, float]]:
+        """Read the automation retry clock and any requested Stop stamps together."""
         ...
 
     def clear_retry_clock(self, *, epoch: int, admission_id: str) -> None:

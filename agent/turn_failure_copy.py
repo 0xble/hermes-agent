@@ -117,6 +117,22 @@ AUTOMATION_INTERRUPTED_NOTICE = (
 )
 
 
+def automation_provider_exhausted_notice(name: Optional[str]) -> str:
+    """Transcript copy for an unattended turn that ended on a provider rate or credit limit and
+    will not run again (it ran tools, or the outage outlived the retry window)."""
+    subject = f"{name[:1].upper()}{name[1:]}" if name else "An automated delivery"
+    return (f"{subject} stopped on a provider rate or credit limit and was not run again. Some "
+            "actions may already have run; verify their effects and re-dispatch if still needed.")
+
+
+def automation_retry_stopped_notice(name: Optional[str]) -> str:
+    """Transcript copy for an unattended turn waiting to be retried (after a provider limit or a
+    runtime refusal) that a Stop ended before it ran again."""
+    subject = f"{name[:1].upper()}{name[1:]}" if name else "An automated delivery"
+    return (f"{subject} was waiting to be retried and was stopped, so it was not run again. "
+            "Re-dispatch it if still needed.")
+
+
 def automation_interrupted_notice(name: Optional[str]) -> str:
     """``AUTOMATION_INTERRUPTED_NOTICE`` naming the automation that stopped (a cron job, goal, loop,
     process or delegation), so the reader knows which work to check or restart; the generic copy

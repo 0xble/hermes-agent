@@ -143,6 +143,10 @@ class DispatchResult:
     writer_pressure: bool = False
     """True when this tick spawned nothing because the in-process state.db writer was
     convoyed (a write waited 10 s or more). Deferred tasks stay queued."""
+    load_hold: Optional[tuple[float, int, float]] = None
+    """``(load5, logical_cpus, limit)`` when this tick spawned nothing because the 5-minute
+    load average exceeded ``kanban.max_load_per_cpu`` x logical CPUs. Deferred tasks stay
+    queued; each held ready card gets one ``load_held`` event per hold episode."""
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
@@ -170,6 +174,8 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
             pressures.add(res.memory_pressure)
         if res.writer_pressure:
             counts["writer_pressure"] = counts.get("writer_pressure", 0) + 1
+        if res.load_hold is not None:
+            counts["load_hold"] = counts.get("load_hold", 0) + 1
     parts = [f"{k}={v}" for k, v in sorted(counts.items())]
     parts.extend(f"{name}={running}/{limit}" for name, (running, limit) in caps.items())
     parts.extend(f"memory_pressure={p}" for p in sorted(pressures))
@@ -1952,6 +1958,86 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
     return total
 
 
+# Off unless configured: holding spawns lowers effective concurrency, an operator decision.
+DEFAULT_MAX_LOAD_PER_CPU = 0.0
+
+
+def configured_max_load_per_cpu() -> Optional[float]:
+    """``kanban.max_load_per_cpu``: the 5-minute load average, per logical CPU, above which the
+    dispatcher holds new spawns. A missing or unreadable value is the default (off); ``0`` or a
+    negative value turns the guard off (None)."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        raw = (load_config_readonly() or {}).get("kanban", {}).get("max_load_per_cpu", DEFAULT_MAX_LOAD_PER_CPU)
+    except (ImportError, OSError, ValueError, AttributeError):
+        _kb._log.warning("kanban config unreadable; using the default load guard", exc_info=True)
+        raw = DEFAULT_MAX_LOAD_PER_CPU
+    try:
+        value = float(DEFAULT_MAX_LOAD_PER_CPU if raw is None else raw)
+    except (TypeError, ValueError):
+        value = DEFAULT_MAX_LOAD_PER_CPU
+    return value if value > 0 else None
+
+
+def _host_load_sample() -> Optional[tuple[float, int]]:
+    """``(5-minute load average, logical CPUs)``, or None when either can't be read.
+
+    Module-level so tests patch one seam (conftest pins it to None: no restriction)."""
+    try:
+        load5 = float(os.getloadavg()[1])
+        cpus = os.cpu_count()
+    except (AttributeError, OSError):
+        return None
+    return (load5, cpus) if cpus else None
+
+
+def _host_load_hold(sample: Optional[tuple[float, int]] = None) -> Optional[tuple[float, int, float]]:
+    """``(load5, cpus, limit)`` when load exceeds the configured multiple of CPUs, else None.
+
+    Fails open: an unreadable load or CPU count, or a disabled guard, holds nothing."""
+    per_cpu = configured_max_load_per_cpu()
+    if per_cpu is None:
+        return None
+    if sample is None:
+        sample = _host_load_sample()
+    if not sample:
+        return None
+    load5, cpus = sample
+    limit = per_cpu * cpus
+    return (load5, cpus, limit) if load5 > limit else None
+
+
+def _record_load_holds(
+    conn: sqlite3.Connection, hold: tuple[float, int, float], default_assignee: Optional[str] = None,
+) -> None:
+    """One ``load_held`` event per held ready card per hold episode.
+
+    Only cards this home would route and claim are recorded: an unassigned card with no usable
+    default, or an assignee outside ``kanban.dispatch_profiles``, would not spawn at any load,
+    and on a shared board it belongs to another home. Assignments are never written here.
+    An episode ends when the card is claimed or changes lane, so a card held across many ticks
+    gets one row, and the ``claimed`` event that follows marks the resume."""
+    load5, cpus, limit = hold
+    payload = {"load5": round(load5, 2), "cpus": cpus, "limit": round(limit, 2)}
+    profile_exists = _profile_exists_fn()
+    fallback = _resolve_default_assignee(default_assignee)
+    for row in _lane_rows(conn, "ready"):
+        assignee = row["assignee"] or fallback
+        if not assignee or (profile_exists is not None and not profile_exists(assignee)):
+            continue
+        with _kb.write_txn(conn):
+            last = conn.execute(
+                "SELECT kind FROM task_events WHERE task_id = ? AND kind IN "
+                "('load_held', 'claimed', 'review_claimed', 'status', 'blocked', 'unblocked', "
+                "'promoted', 'review_requested', 'review_reopened', 'changes_requested') "
+                "ORDER BY id DESC LIMIT 1", (row["id"],),
+            ).fetchone()
+            if last and last["kind"] == "load_held":
+                continue
+            if _kb._task_status(conn, row["id"]) == "ready":
+                _kb._append_event(conn, row["id"], "load_held", payload)
+
+
 def _memory_pressure_level(sample: Optional[Mapping[str, Any]] = None) -> str:
     """Classify system memory pressure: ok/elevated/critical/unknown.
 
@@ -2320,6 +2406,16 @@ def _tick_spawn_budget(
         )
         return False, None
 
+    # Host-load guard: a count cap can't see how heavy each worker is. Hold new spawns while the
+    # 5-minute load average exceeds kanban.max_load_per_cpu x logical CPUs; running work goes on.
+    if (load_hold := _host_load_hold()) is not None:
+        result.load_hold = load_hold
+        _kb._log.warning(
+            "kanban dispatch: 5-min load %.1f exceeds %.1f (%d CPUs); spawning no new workers "
+            "(deferred, not dropped)", load_hold[0], load_hold[2], load_hold[1],
+        )
+        return False, None
+
     # Memory-pressure guard: a static cap can't see the host's actual state.
     # critical -> spawn nothing this tick; elevated -> at most one new worker.
     # Reclaim/promotion already ran, so bookkeeping stays live; deferred tasks
@@ -2438,6 +2534,11 @@ def _dispatch_once_locked(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
     if not may_spawn:
+        if result.load_hold is not None and not dry_run:
+            try:
+                _record_load_holds(conn, result.load_hold, default_assignee)
+            except sqlite3.Error:
+                _kb._log.warning("kanban dispatch: recording load holds failed", exc_info=True)
         return result
 
     ready_rows = _lane_rows(conn, "ready")

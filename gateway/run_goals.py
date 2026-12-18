@@ -935,6 +935,9 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin, GatewayGoalNoticeMixin):
             return False  # loop settlement schedules the next due tick
         if not _retryable_failure(agent_result):
             return False
+        from gateway.session_automation_retry import legacy_retry_verdict
+        if (verdict := legacy_retry_verdict(event, agent_result)) is not None:
+            return verdict  # the FIFO owns the one re-offer; a turn that may have run tools never replays
         try:
             key = self._session_key_for_source(source)
             if invalidation_epoch is not None:

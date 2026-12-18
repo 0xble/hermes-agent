@@ -21,12 +21,16 @@ __all__ = [
     "adopt_captured",
     "clear_retry_clock",
     "defer_refused",
+    "record_retry_stop",
     "refusal_held",
+    "retry_view",
     "retry_clock",
     "retry_clock_cleanup_due",
 ]
 
 REFUSAL_PREFIX = 'automation_refusal:'
+_STOP_PREFIX = 'automation_stop:'
+_STOP_TTL_S = 7 * 86400
 
 # Clocks no claim can read again: their admission settled (or is gone). A row back in the FIFO (``queued``), under a
 # live claim (``started``) or handed to one as a steer, which can return to its FIFO place, keeps its clock.
@@ -59,7 +63,29 @@ def clear_retry_clock(holder, *, epoch, admission_id) -> None:
     holder._execute_write(write)
 
 
-def defer_refused(holder, *, epoch, admission_id, generation, retried, stop_accepted) -> bool:
+def record_retry_stop(holder, *, epoch, key, stamp) -> None:
+    def write(conn):
+        _epoch(conn, epoch)
+        conn.execute("INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value="
+                     "CASE WHEN CAST(value AS REAL) < CAST(excluded.value AS REAL) THEN excluded.value ELSE value END",
+                     (_STOP_PREFIX + key, repr(stamp)))
+        conn.execute(f"DELETE FROM state_meta WHERE key>'{_STOP_PREFIX}' AND key<'{_STOP_PREFIX[:-1]};' "
+                     "AND CAST(value AS REAL) < ?", (stamp - _STOP_TTL_S,))
+    holder._execute_write(write)
+
+
+def retry_view(holder, *, admission_id, keys) -> tuple[dict, dict[str, float]]:
+    """One snapshot for the clock and the Stop stamps fencing it."""
+    clock = REFUSAL_PREFIX + admission_id
+    wanted = [clock, *(_STOP_PREFIX + key for key in keys)]
+    with holder._read_ctx() as conn:
+        values = dict(conn.execute(f"SELECT key, value FROM state_meta WHERE key IN ({','.join('?' * len(wanted))})",
+                                   wanted))
+    return json.loads(values.pop(clock, '{}')), {k.removeprefix(_STOP_PREFIX): float(v) for k, v in values.items()}
+
+
+def defer_refused(holder, *, epoch, admission_id, generation, retried, stop_accepted, exhaustion_due_at=None,
+                  since=None, transcript_mark=None) -> bool:
     """Requeue the refused claim with its next backoff (True); False, writing only the cleared clock, when
     ``stop_accepted()`` answers True inside the write, so a Stop that lands while the write waits is honored."""
     def write(conn):
@@ -77,8 +103,19 @@ def defer_refused(holder, *, epoch, admission_id, generation, retried, stop_acce
         conn.execute("UPDATE session_admissions SET status='queued',owner_epoch=NULL,generation=NULL "
                      "WHERE admission_id=?", (admission_id,))
         old = conn.execute('SELECT value FROM state_meta WHERE key=?', (REFUSAL_PREFIX + admission_id,)).fetchone()
-        attempt = min(4, int(json.loads(old[0]).get('attempt', 0)) + 1) if old else 1
-        state = {'attempt': attempt, 'due_at': time.time() + min(60.0, 10.0 * 2 ** (attempt - 1))}
+        prior = json.loads(old[0]) if old else {}
+        now = time.time()
+        attempt = int(prior.get('attempt', 0)) + 1
+        if exhaustion_due_at is None:
+            attempt = min(4, attempt)
+            state = {'attempt': attempt, 'due_at': now + min(60.0, 10.0 * 2 ** (attempt - 1))}
+        else:
+            from ._admission_store import _archive_unstarted_turn
+            state = {'attempt': attempt, 'due_at': exhaustion_due_at}
+            if type(transcript_mark) is int:
+                _archive_unstarted_turn(conn, current['target_session_id'], transcript_mark)
+        if exhaustion_due_at is not None or prior.get('exhausted'):
+            state.update(exhausted=True, since=prior.get('since', since if since is not None else now))
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
                      'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                      (REFUSAL_PREFIX + admission_id, json.dumps(state)))

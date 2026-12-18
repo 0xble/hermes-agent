@@ -117,6 +117,10 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
             target_session_id,lineage_json,payload_json,payload_digest,intent,status,owner_epoch)
             VALUES(?,?,?,?,?,?,?,?,'queued',?)''',
             (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), stored_payload, digest, intent, epoch))
+        if replaces is not None and replaces.source_session_id is not None:
+            from ._automation_retry import REFUSAL_PREFIX
+            conn.execute('UPDATE state_meta SET key=? WHERE key=?',
+                         (REFUSAL_PREFIX + admission_id, REFUSAL_PREFIX + replaces.admission_id))
         return _row(_admission(conn, admission_id)), True
     from hermes_state_transactions import execute_owned_write
     return execute_owned_write(holder, write)

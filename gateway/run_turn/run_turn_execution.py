@@ -1026,6 +1026,8 @@ class GatewayTurnExecutionMixin:
                 with self._follow_up_turn_scope(next_session_key, source, _turn_event, pending or "", private=_private):
                     loop_completion_identity = await self._run_in_executor_with_context(
                         loop_completion.capture_loop_identity, session_id)
+                    from gateway.session_automation_retry import mark_chain_followup
+                    mark_chain_followup()  # the opener ran: its claim is never re-offered
                     # A late steer shares the admission. Seal the visible reply when its follow-up starts.
                     if seal := getattr(turn_ctx, "seal_streamed_reply", None):
                         seal()
@@ -1088,7 +1090,8 @@ class GatewayTurnExecutionMixin:
                 # must see that turn's goal-continuation identity and origin, not the head's.
                 "queued_terminal_goal_identity": self._post_turn_goal_identity(pending_event, queued=True),
             }
-        return merged
+        from gateway.session_automation_retry import mark_chain_result
+        return mark_chain_result(merged)
 
     async def _run_agent_cleanup_turn_tasks(
         self, turn_ctx: TurnContext, *, progress_task: Any, log_task: Any, interrupt_monitor: asyncio.Task,

@@ -672,6 +672,17 @@ def _neutralize_kanban_memory_guard(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _neutralize_kanban_load_guard(monkeypatch):
+    """Pin the dispatcher's host-load sample to "unreadable" (no hold) so dispatch tests don't
+    depend on how loaded the runner is. Load-guard tests patch ``_host_load_sample`` themselves."""
+    try:
+        from hermes_cli import kanban_db_dispatch as _kbd_mod
+    except Exception:
+        return
+    monkeypatch.setattr(_kbd_mod, "_host_load_sample", lambda: None, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _neutralize_git_safe_directory_read(request, monkeypatch):
     """Skip the ``git config --get-all safe.directory`` pre-read in ``noninteractive_git_env()``.
 

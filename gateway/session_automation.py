@@ -1012,6 +1012,33 @@ async def _cancel_reset_pinned_wake(authority, row, new_session_id):
     return True
 
 
+async def _move_route_wake(authority, old, new, row):
+    """Retire the old wake only when its replacement and retry state commit together."""
+    from functools import partial
+    from gateway.session_authority import admission_row
+    from gateway.session_runtime_workers import tracked_write
+    from persistence.authority.admissions import QueuedReplacement
+
+    payload = deepcopy(row.payload)
+    payload['native_text_v1']['automation']['owner'] = new.session_id
+    # restore_synthetic replaces the ordinary automation metadata. Strict pins are never rewritten.
+    synthetic = payload['native_text_v1'].get('synthetic')
+    if synthetic and not synthetic['metadata'].get('gateway_session_strict'):
+        synthetic['metadata']['gateway_session_id'] = new.session_id
+
+    def admitted(result):
+        replacement, created = result
+        if created:
+            authority._settle_cancelled(old, row.admission_id)
+        return authority._admitted(new, None, admission_row(replacement))
+
+    await tracked_write(authority, partial(
+        authority_persistence(authority).admissions.admit, epoch=authority.epoch, principal_id=row.principal_id,
+        session_id=new.session_id, request_id=row.request_id, payload=payload, gate=authority.gate_refusal(),
+        replaces=QueuedReplacement(row.admission_id, source_session_id=old.session_id)),
+        then=admitted, ordered=True, after=partial(authority._schedule_admitted, new))
+
+
 async def move_route_wakes(runner, session_key, old_session_id):
     """After the route rotated (/new, /reset, compression-exhaustion reset), carry the old owner's
     still-queued route wakes to the fresh session, as main's #114456 kept a parked internal wake
@@ -1024,12 +1051,9 @@ async def move_route_wakes(runner, session_key, old_session_id):
     if authority is None or entry is None or not old_session_id:
         return
     import asyncio
-    from functools import partial
     from gateway.session_authority import LiveSession, admission_row
-    from gateway.session_contract import SessionActor
     from gateway.session_detached import lane_source
     from gateway.run_plugin_injection import reaction_admission
-    from gateway.session_runtime_workers import tracked_write
     old = SessionRef(authority.profile_id, authority.logical_owner(old_session_id))
     new = SessionRef(authority.profile_id, authority.logical_owner(entry.session_id))
     if old.session_id not in authority.sessions or old == new:
@@ -1044,7 +1068,6 @@ async def move_route_wakes(runner, session_key, old_session_id):
             await withdraw_queued(authority, row)
     if any(row.status == 'unknown' for row in rows):
         return
-    actor = SessionActor('messaging-control', authority.profile_id, frozenset({'session:submit', 'session:control'}), 'reset')
     for row in queued:
         if reaction_admission(admission_row(row)):
             continue
@@ -1055,19 +1078,15 @@ async def move_route_wakes(runner, session_key, old_session_id):
         if await _cancel_reset_pinned_wake(authority, row, entry.session_id):
             continue
 
-        try:
-            await authority.cancel_queued(actor, old, row.admission_id)
-        except AuthorityRefusal:
-            continue  # claimed meanwhile: it runs where it is
-        payload = deepcopy(row.payload)
-        payload['native_text_v1']['automation']['owner'] = new.session_id
         # The old conversation left the route at its rotation (gateway/session_detached.py).
         authority.sessions.setdefault(new.session_id, LiveSession(lane_source(authority.sessions[old.session_id].source),
                                                                   session_key))
-        await tracked_write(authority, lambda row=row, payload=payload: admission_row(store.admissions.admit(
-            epoch=authority.epoch, principal_id=row.principal_id, session_id=new.session_id,
-            request_id=row.request_id, payload=payload, gate=authority.gate_refusal())[0]),
-            then=partial(authority._admitted, new, None), ordered=True, after=partial(authority._schedule_admitted, new))
+        try:
+            await _move_route_wake(authority, old, new, row)
+        except AuthorityRefusal as exc:
+            if exc.reason != 'admission_started':
+                raise
+            # Claimed or cancelled meanwhile: no replacement was admitted.
 
 
 def _local_owner(authority, session_key):

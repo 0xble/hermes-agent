@@ -114,6 +114,11 @@ class AdmitMixin:
                 "lineage": [session_id], "payload": canonical, "digest": digest, "intent": intent, "status": "queued", "outcome": None,
                 "owner_epoch": epoch, "generation": None, "seq": meta["admissions_seq"],
             }
+            if replaces is not None and replaces.source_session_id is not None:
+                from .admissions_retry import _clock_key
+                clock = meta.pop(_clock_key(replaces.admission_id), None)
+                if clock is not None:
+                    meta[_clock_key(admission_id)] = clock
             return rows.record(row), True
 
     def _run_extras(self, authority: dict[str, Any], principal_id: str, session_id: str, request_id: str, replaces: QueuedReplacement | None, supersedes: str | None,
@@ -122,7 +127,11 @@ class AdmitMixin:
             replaced = rows.admission(authority, replaces.admission_id)
             if replaced["status"] != "queued":
                 raise AuthorityRefusal("admission_started")
-            if replaced["target_session_id"] != session_id:
+            source = replaces.source_session_id
+            if source is not None and (not principal_id.startswith("automation:") or source == session_id
+                                       or replaced["principal_id"] != principal_id or replaced["request_id"] != request_id):
+                raise AuthorityRefusal("admission_conflict")
+            if replaced["target_session_id"] != (session_id if source is None else source):
                 raise AuthorityRefusal("admission_conflict")
             replaced.update(status="terminal", outcome="cancelled")
             authority["meta"][_replacement_binding(principal_id, session_id, request_id)] = json.dumps(replaces.admission_id)

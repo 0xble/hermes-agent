@@ -156,6 +156,11 @@ class LiveSession:
     pause_notified: bool = False
     # Failed-delegation wakes run in a row with no viewer (session_completion_notes.UNATTENDED_WAKE_LIMIT).
     unattended_wakes: int = 0
+    # Unlike pending_steers, this survives adoption until the claim decides whether to retry.
+    steered_generation: int | None = None
+    # Steering closes before a retry is saved. Stop still targets that claim until it commits.
+    deferring_generation: int | None = None
+    deferring_request: str | None = None
     # Count committed overtakes of the same queue head, never preflight reads or stopped claims.
     passed_head: tuple[str, int] = ('', 0)
     mutation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -1348,13 +1353,19 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         handle = self._handle(ref)
         if handle.execution_generation != generation:
             raise AuthorityRefusal('stale_generation')
-        live, agent = self.sessions[ref.session_id], None
+        live, agent, deferring = self.sessions[ref.session_id], None, False
         if handle.execution_state == 'running':
             # Latches are written under the lock adopt_agent takes on the executor thread, BEFORE the
             # agent is called: an adoption racing the call consumes them. The agent is called outside it.
             with live.event_stream.lock:
                 adopted_generation, agent = self.adopted.get(ref.session_id, (None, None))
-                if adopted_generation != generation:
+                if live.deferring_generation == generation:
+                    self.pending_stops[ref.session_id] = generation
+                    # The worker returned, only its pending retry needs stopping. Stamped before
+                    # anything awaits: the requeue may already be past its in-write check.
+                    from gateway.session_automation_retry import note_claim_stop
+                    agent, deferring = None, note_claim_stop(self, live.deferring_request)
+                elif adopted_generation != generation:
                     # Its execution returned and only the settlement is left: nothing to stop, and the route's
                     # agent may already be the NEXT turn's (own-agent runs install it before their claim).
                     returned = (live.event_stream.execution.get('execution_generation') == generation
@@ -1373,6 +1384,10 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         wake_background_wait(self, ref, person_input=True)  # a Stop never sits out a plugin turn's grace
         if agent is not None:
             request_hard_interrupt(agent)
+        if deferring:
+            # The in-memory stamp dies with the process: state.db carries the Stop too.
+            from gateway.session_automation_retry import persist_claim_stop
+            await persist_claim_stop(self, live.deferring_request, deferring)
         return self._handle(ref)
 
     async def _classic_turn_holds(self, route):
@@ -1410,6 +1425,10 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         latched for the agent this generation adopts (adopt_agent, under the same lock):
         ``(None, True)``. A claim with no steer seam (cron, managed worker) latches nothing."""
         from gateway.run_plugin_injection import wake_background_wait
+        live = self.sessions[ref.session_id]
+        if (live.event_stream.execution.get('execution_generation') == generation
+                and self.executing.get(ref.session_id) != generation):
+            return None, False  # execution has returned, even if settlement is still writing
         wake_background_wait(self, ref, person_input=True)  # a steer/redirect ends a plugin turn's grace
         adopted_generation, agent = self.adopted.get(ref.session_id, (None, None))
         if adopted_generation != generation:
@@ -1445,6 +1464,8 @@ class SessionAuthority(SessionAuthorityDrainMixin):
                 request_hard_interrupt(agent)
             latched, steers = self.pending_steers.pop(session_id, (None, ()))
             latched_human = self.pending_steer_human.pop(session_id, True)
+            if live is not None and latched == generation and steers and latched_human:
+                live.steered_generation = generation
             for text, voice in steers if latched == generation else ():
                 agent.steer(text, human=latched_human, **({'voice': voice} if voice else {}))
 
