@@ -13,6 +13,9 @@ from hermes_cli import kanban_db_admission as kba
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 
+# Captured at import, before the autouse conftest fixture pins the sampler to None.
+_REAL_LOAD_SAMPLE = kbd._host_load_sample
+
 
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):
@@ -62,13 +65,70 @@ def test_hold_and_resume(kanban_home, all_assignees_spawnable, monkeypatch):
 
 
 def test_fails_open_when_load_unreadable(kanban_home, all_assignees_spawnable, monkeypatch):
+    monkeypatch.setattr(kbd, "configured_max_load_per_cpu", lambda: 1.5)
     monkeypatch.setattr(kbd, "_host_load_sample", lambda: None)
+    assert kbd._host_load_hold() is None
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="t", assignee="worker")
         spawned: list[str] = []
         res = kbd.dispatch_once(conn, spawn_fn=_spawner(spawned))
         assert res.load_hold is None
         assert spawned == [tid]
+
+
+def test_fails_open_when_cpu_count_unreadable(monkeypatch):
+    monkeypatch.setattr(kbd, "_host_load_sample", _REAL_LOAD_SAMPLE)
+    monkeypatch.setattr(kbd, "configured_max_load_per_cpu", lambda: 1.5)
+    monkeypatch.setattr(kbd.os, "getloadavg", lambda: (500.0, 500.0, 500.0))
+    monkeypatch.setattr(kbd.os, "cpu_count", lambda: None)
+    assert kbd._host_load_sample() is None
+    assert kbd._host_load_hold() is None
+
+
+def test_fails_open_when_getloadavg_raises(monkeypatch):
+    def boom():
+        raise OSError("unavailable")
+    monkeypatch.setattr(kbd, "_host_load_sample", _REAL_LOAD_SAMPLE)
+    monkeypatch.setattr(kbd, "configured_max_load_per_cpu", lambda: 1.5)
+    monkeypatch.setattr(kbd.os, "getloadavg", boom)
+    assert kbd._host_load_hold() is None
+
+
+def test_records_only_cards_this_home_can_claim(kanban_home, all_assignees_spawnable, monkeypatch):
+    (kanban_home / "config.yaml").write_text(
+        "kanban:\n  dispatch_profiles:\n    - sage\n", encoding="utf-8",
+    )
+    monkeypatch.setattr(kbd, "_host_load_sample", lambda: (90.0, 28))
+    monkeypatch.setattr(kbd, "configured_max_load_per_cpu", lambda: 1.5)
+    with kbc.connect() as conn:
+        mine = kb.create_task(conn, title="mine", assignee="sage")
+        foreign = kb.create_task(conn, title="foreign", assignee="default")
+        unassigned = kb.create_task(conn, title="unassigned")
+        res = kbd.dispatch_once(conn, spawn_fn=_spawner([]), default_assignee="default")
+        assert res.load_hold is not None
+        assert len(_events(conn, mine, "load_held")) == 1
+        assert _events(conn, foreign, "load_held") == []
+        assert _events(conn, unassigned, "load_held") == []
+        assert kb.get_task(conn, unassigned).assignee is None
+
+
+def test_unassigned_card_with_usable_default_is_recorded(kanban_home, all_assignees_spawnable, monkeypatch):
+    monkeypatch.setattr(kbd, "_host_load_sample", lambda: (90.0, 28))
+    monkeypatch.setattr(kbd, "configured_max_load_per_cpu", lambda: 1.5)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="unassigned")
+        kbd.dispatch_once(conn, spawn_fn=_spawner([]), default_assignee="worker")
+        assert len(_events(conn, tid, "load_held")) == 1
+        assert kb.get_task(conn, tid).assignee is None
+
+
+def test_real_sampler_reads_host(monkeypatch):
+    monkeypatch.setattr(kbd.os, "getloadavg", lambda: (1.0, 90.0, 3.0))
+    monkeypatch.setattr(kbd.os, "cpu_count", lambda: 28)
+    assert _REAL_LOAD_SAMPLE() == (90.0, 28)
+    monkeypatch.setattr(kbd, "_host_load_sample", _REAL_LOAD_SAMPLE)
+    monkeypatch.setattr(kbd, "configured_max_load_per_cpu", lambda: 1.5)
+    assert kbd._host_load_hold() == (90.0, 28, 42.0)
 
 
 def test_disabled_guard_never_holds(kanban_home, all_assignees_spawnable, monkeypatch):

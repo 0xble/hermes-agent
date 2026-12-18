@@ -2121,14 +2121,24 @@ def _host_load_hold(sample: Optional[tuple[float, int]] = None) -> Optional[tupl
     return (load5, cpus, limit) if load5 > limit else None
 
 
-def _record_load_holds(conn: sqlite3.Connection, hold: tuple[float, int, float]) -> None:
+def _record_load_holds(
+    conn: sqlite3.Connection, hold: tuple[float, int, float], default_assignee: Optional[str] = None,
+) -> None:
     """One ``load_held`` event per held ready card per hold episode.
 
+    Only cards this home would route and claim are recorded: an unassigned card with no usable
+    default, or an assignee outside ``kanban.dispatch_profiles``, would not spawn at any load,
+    and on a shared board it belongs to another home. Assignments are never written here.
     An episode ends when the card is claimed or changes lane, so a card held across many ticks
     gets one row, and the ``claimed`` event that follows marks the resume."""
     load5, cpus, limit = hold
     payload = {"load5": round(load5, 2), "cpus": cpus, "limit": round(limit, 2)}
+    profile_exists = _profile_exists_fn()
+    fallback = _resolve_default_assignee(default_assignee)
     for row in _lane_rows(conn, "ready"):
+        assignee = row["assignee"] or fallback
+        if not assignee or (profile_exists is not None and not profile_exists(assignee)):
+            continue
         with _kb.write_txn(conn):
             last = conn.execute(
                 "SELECT kind FROM task_events WHERE task_id = ? AND kind IN "
@@ -2657,7 +2667,7 @@ def _dispatch_once_locked(
     if not may_spawn:
         if result.load_hold is not None and not dry_run:
             try:
-                _record_load_holds(conn, result.load_hold)
+                _record_load_holds(conn, result.load_hold, default_assignee)
             except sqlite3.Error:
                 _kb._log.warning("kanban dispatch: recording load holds failed", exc_info=True)
         return result
