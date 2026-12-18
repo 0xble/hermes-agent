@@ -77,8 +77,6 @@ async def worker_child_request(connection, ref, params):
         child = reservation.child
         if child is None:
             return {'refused': reservation.refused}
-        wire = {'session_id': child.session_id, 'execution_id': child.execution_id, 'generation': child.generation}
-        if child.quota is not None:
-            wire['quota'] = child.quota
-        return {'child': wire}
+        return {'child': {'session_id': child.session_id, 'execution_id': child.execution_id,
+                          'generation': child.generation}}
     return await store.aio.call(reserve)

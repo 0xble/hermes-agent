@@ -251,8 +251,6 @@ def _build_child_agent(
     subagent_id: Optional[str] = None,
     session_id: Optional[str] = None,
     expect_endpoint: Optional[tuple] = None,  # endpoint_identity it first ran on; a different one refuses
-    quota_admission: Any = None,  # agent.quota_routing.AgentPin from the child's own admission
-    child_session_db: Any = None,  # a worker child's store, already reserved with its quota admission
 ):
     """Build (don't run) a child AIAgent on the main thread. override_* (from delegation config) replace parent
     inheritance so children can run on a different provider:model pair. ``profile_home`` builds (and later runs,
@@ -331,17 +329,17 @@ def _build_child_agent(
         parent_sid = getattr(parent_agent, "session_id", None)
         from agent.incognito import is_incognito
         private = (getattr(parent_agent, "incognito", False) is True) or is_incognito(parent_sid)
-        if child_session_db is None and not private:
-            child_session_db = _open_child_session_db(parent_agent)
         # Children run provider-less. Under compression.checkpoint_required the child arms the same gate
         # (read inside the delegated profile scope, as the child reads it) and would die at its first
         # compaction, so it inherits the provider, scoped as a fork. Cost: one initialize() per spawn.
         from agent.conversation_compression_checkpoint import checkpoint_required_from_config
 
         child_checkpoint_required = checkpoint_required_from_config()
-        child_persistence = _open_child_persistence(child_session_db)
+        child_session_db = None if private else _open_child_session_db(parent_agent)
+        child_persistence = None
         with delegated_child_context():
             try:
+                child_persistence = _open_child_persistence(child_session_db)
                 child = AIAgent(
                     **rt, max_iterations=max_iterations, prefill_messages=getattr(parent_agent, "prefill_messages", None),
                     enabled_toolsets=child_toolsets, disabled_toolsets=child_disabled_toolsets, quiet_mode=True,
@@ -356,7 +354,6 @@ def _build_child_agent(
                     session_db=child_session_db, persistence=child_persistence, parent_session_id=parent_sid,
                     request_overrides=request_overrides or {},
                     session_id=session_id or getattr(child_session_db, "reserved_session_id", None),
-                    quota_admission=quota_admission,
                     tool_progress_callback=child_progress_cb,
                     iteration_budget=None,  # fresh budget per subagent
                     # A profile route carries that profile's identity (its SOUL.md under the bound home).
@@ -434,10 +431,8 @@ def _build_child_agent(
         child._session_init_model_config["_delegate_from"] = parent_sid
         child._session_init_model_config[SUBAGENT_ID_KEY] = subagent_id
     child._delegate_profile_home = profile_home  # _ChildRun.await_child runs the conversation in this scope
-    from agent.quota_routing import pin_payload
     child._delegate_resume = {  # for action='continue'
         "goal": goal, "context": context, "toolsets": list(child_toolsets),
-        "quota_admission": pin_payload(quota_admission),
         # a digest: the URL may carry a key
         "endpoint": endpoint_identity(rt["provider"], rt["base_url"], rt.get("requested_provider")),
         # The model this route resolved, not child.model: construction may already have adopted a cooled
@@ -604,23 +599,19 @@ def _build_children(
             continue  # refused by its backend: no child; its result entry is the refusal
         _task_schema = task_schemas[i] if i < len(task_schemas) else None
         _child_context = t.get("context")
-        _quota_kwargs: dict[str, Any] = {}
         try:
             if _task_schema is not None:
                 _child_context = append_output_contract(_child_context, _task_schema)
-            from tools.delegate_tool_quota import admit_child
-            route, _quota_kwargs = admit_child(parent_agent, t, i, route, live_deleg_id) if rebuild is None else (route, {})
             child = _build_child_preserving_parent_tools(
                 task_index=i, goal=t["goal"], context=_child_context, max_iterations=max_iterations,
                 task_count=len(task_list), parent_agent=parent_agent, role=_normalize_role(t.get("role") or top_role),
                 **_route_overrides(route),
                 # A spawn always inherits the parent's toolsets; a continued child keeps its own.
-                **{"toolsets": None, "model": route.creds["model"], **_quota_kwargs, **(rebuild[i] if rebuild else {})},
+                **{"toolsets": None, "model": route.creds["model"], **(rebuild[i] if rebuild else {})},
             )
             # Registered before any post-build setup: a failure below (a route report, a progress
             # tee, a resumed child's route write) must release child ``i`` too, not only 0..i-1.
             children.append((i, t, child))
-            _quota_kwargs.pop("child_session_db", None)  # the built child now owns this reservation
             pin_child_service_tier(child, route.creds)
             if isinstance(getattr(child, "_delegate_resume", None), dict):
                 child._delegate_resume["route"] = route
@@ -654,12 +645,6 @@ def _build_children(
             # leaves the same reservations behind; nothing runs, so release every sibling first.
             _discard_built_children(children, parent_agent)
             raise
-        finally:
-            reserved = _quota_kwargs.get("child_session_db")
-            if reserved is not None:
-                with _quiet("Failed to retire an unused child reservation"):
-                    if not reserved._outbox_owner.closed:
-                        reserved.close()
     return children, None
 
 

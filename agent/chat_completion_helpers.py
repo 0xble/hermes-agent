@@ -1984,39 +1984,33 @@ def _should_skip_fallback_candidate(
     still tries (``fallback_attended_route``); every other reason to skip still
     applies to it.
     """
-    from agent.fallback_attribution import note_skipped_route
-
-    def skipped(reason: str) -> bool:
-        note_skipped_route(agent, fb_provider, fb_model, reason)
-        return True
-
     if fb_key in unavailable:
         logger.debug("Fallback skip: %s previously marked unavailable", fb_key)
-        return skipped("previously unavailable")
+        return True
     if not fb_provider or not fb_model:
-        return skipped("incomplete route")
+        return True
     from agent.route_binding import resolve_route_identity
     from agent.fallback_endpoint_domain import failed_connection_domain
     fb_ident = resolve_route_identity(fb)
     if failed_connection_domain(agent, fb_ident):
-        return skipped("endpoint unavailable")
+        return True
     from agent.fallback_cooldown import _is_entitlement_rejected
     if _is_entitlement_rejected(agent, fb_provider, fb_model):
         logger.info("Fallback skip: %s/%s was rejected as unentitled for this account", fb_provider, fb_model)
-        return skipped("entitlement rejected")
+        return True
     if _candidate_pool_exhausted(agent, fb_provider, fb_model):
         logger.warning("Fallback skip: %s/%s credential pool is exhausted (every entry in cooldown)", fb_provider, fb_model)
-        return skipped("credential pool exhausted")
+        return True
     if fb_key != force_shared_retry_key:
         from agent.shared_primary_probe_runtime import fallback_route_is_active
         if fallback_route_is_active(fb_provider, fb.get("base_url"), fb_model):
             logger.info("Fallback skip: %s/%s has an active shared cooldown", fb_provider, fb_model)
-            return skipped("shared cooldown")
+            return True
     local_skip_reason = _fallback_entry_unavailable_without_network(agent, fb)
     if local_skip_reason:
         unavailable.add(fb_key)
         logger.warning("Fallback skip: %s/%s is not locally usable (%s); suppressing for this session", fb_provider, fb_model, local_skip_reason)
-        return skipped("locally unavailable")
+        return True
     # Identity semantics (axes, shim aliases, credential surfaces, multi-endpoint pools)
     # are owned by agent.backend_identity — do not re-implement comparisons here.
     # Skip same-label entries on the failed backend; different labels retain their bounded retry.
@@ -2029,7 +2023,7 @@ def _should_skip_fallback_candidate(
         logger.warning(
             "Fallback skip: chain entry %s/%s resolves to the same backend as the current one (%s)",
             fb_provider, fb_model, current_ident.base_url or current_ident.provider)
-        return skipped("same backend")
+        return True
     return False
 
 
@@ -2213,9 +2207,6 @@ def try_activate_fallback(
         cooldown_seconds = remaining
     else:
         cooldown_seconds = _arm_rate_limit_cooldown(agent, reason, reset_at=reset_at)
-    from agent.fallback_attribution import note_skipped_route
-    note_skipped_route(agent, getattr(agent, "provider", None), getattr(agent, "model", None),
-                       getattr(reason, "value", None) or "retry exhausted")
     while True:
         if agent._fallback_index >= len(agent._fallback_chain):
             # An attended turn gets one real request on a route the shared breaker still
@@ -2259,8 +2250,6 @@ def _bind_fallback_candidate(
         from agent.spare_guards import reserve_fallback_route
         reservation = reserve_fallback_route(agent, fb)
         if not reservation:
-            from agent.fallback_attribution import note_skipped_route
-            note_skipped_route(agent, fb_provider, fb_model, "spare capacity reserved")
             return False
     except Exception:
         logger.debug("Spare fallback admission check failed; keeping the route available", exc_info=True)
@@ -2280,14 +2269,9 @@ def _bind_fallback_candidate(
                 # Policy, not a broken provider: a pinned session fails over only to its own model.
                 logger.info("Fallback to %s/%s skipped: session pinned to %s",
                             fb_provider, fb_model, agent._pinned_fallback_model)
-            elif bind.refusal == "fenced":
-                pass  # recovery_allowed already logged the quota fence's refusal
             else:
                 logger.warning("Fallback to %s failed: provider not configured", fb_provider)
                 unavailable.add(fb_key)
-            from agent.fallback_attribution import note_skipped_route
-            note_skipped_route(agent, fb_provider, fb_model,
-                               "model pinned" if bind.refusal == "pinned" else "route unavailable")
             _release_spare_lease(agent, reservation)
             return False
         old_model, old_provider = bound

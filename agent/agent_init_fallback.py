@@ -23,17 +23,9 @@ def _fallback_entries(fallback_model) -> list[dict[str, Any]]:
     ]
 
 
-def _pin_init_fallbacks(agent, fallback_model, model_pinned, fallback_chain_owned=False, quota_admission=None):
+def _pin_init_fallbacks(agent, fallback_model, model_pinned, fallback_chain_owned=False):
     from hermes_cli.fallback_config import same_model_fallbacks
 
-    if quota_admission is not None:
-        from agent.quota_routing import install
-        install(agent, quota_admission)  # the fence must exist before the chain below is filtered
-    fence = getattr(agent, "_quota_fence", None)
-    if fence is not None:
-        # The mapping owns the fallback chain. The billing fence, not a model pin, guards each bind.
-        agent._pinned_fallback_model = None
-        return fence.filter(_fallback_entries(fallback_model))
     allow_billing_fallback = bool(getattr(agent, "allow_billing_fallback", False))
     agent._pinned_fallback_model = agent.model if model_pinned and not fallback_chain_owned else None
     # A route owner may explicitly provide its own fallback chain. That chain is already scoped
@@ -48,9 +40,6 @@ def _bind_init_fallback(agent, provider, model, client, *, entry=None, explicit_
     from agent.fallback_attribution import note_fallback
     from hermes_cli.fallback_config import same_fallback_model
 
-    from agent.quota_routing import recovery_allowed
-    if not recovery_allowed(agent, provider, model):
-        return False, False
     pinned = getattr(agent, "_pinned_fallback_model", None)
     if isinstance(pinned, str) and pinned and not same_fallback_model(pinned, model) and not getattr(agent, "_billing_fallback_attempt", False):
         return False, False

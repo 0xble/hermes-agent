@@ -211,28 +211,17 @@ def test_an_inherited_route_refuses_once_the_parent_switched_named_provider_on_a
     assert model.builds[1]["requested_provider"] == "custom:a"
 
 
-def test_a_quota_admitted_inherited_review_keeps_its_pin_and_policy_only_under_its_named_owner(monkeypatch):
-    """/review's policy-only route inherits the parent's named endpoint; only generic ``custom`` has a quota rule.
-
-    The continue must reinstall the original admission and review policy, refuse before any build once the
-    parent's named owner changed on the shared URL, and resume on the same owner's refreshed key."""
-    from agent import quota_pacing as qp
-    from hermes_cli import config as config_mod
-    from hermes_constants import get_hermes_home
+def test_inherited_review_preserves_policy_and_named_endpoint_owner():
+    """A review can resume with a refreshed key only under the original named endpoint owner."""
     from agent.subagents.spawn import delegate_task
 
     spare = {"provider": "custom:claude-proxy", "model": "claude-opus-5-5"}
-    (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump({"quota_routing": {
-        "enabled": True, "pools": {"url": "http://cpa.invalid/pools"},
-        "routes": [{"provider": "custom", "model": "parent-model", "family": "sol", "lane": "included"}]}}))
-    config_mod._RAW_CONFIG_CACHE.clear()
-    monkeypatch.setattr(qp, "_fetch", lambda config: {"pools": []})
     review = {"_policy_only": True, "_review_chain": True, "reasoning_effort": "none", "fallback_providers": [spare]}
 
     model = _ScriptedModel()
     parent = _parent()
     parent.provider, parent.base_url, parent.requested_provider = "custom", "https://gw.invalid/v1", "custom:a"
-    parent.api_key, parent._quota_owner_key, parent.incognito = "a-key", ("board", "t_r", "1"), False
+    parent.api_key = "a-key"
     with patch("run_agent.AIAgent", side_effect=model):
         out = json.loads(delegate_task(goal="review the diff", background=True, parent_agent=parent,
                                        credentials_cfg=review))
@@ -240,8 +229,7 @@ def test_a_quota_admitted_inherited_review_keeps_its_pin_and_policy_only_under_i
         _completion(out["delegation_id"])
         sid = out["subagent_ids"][0]
         first = model.builds[0]
-        pin = first["quota_admission"]
-        assert (pin.route.provider, pin.route.model) == ("custom", "parent-model")
+        assert (first["model"], first["requested_provider"]) == (parent.model, "custom:a")
 
         parent.requested_provider, parent.api_key = "custom:b", "b-key"
         out = json.loads(delegate_task(action="continue", subagent_id=sid, message="more", background=True,
@@ -254,9 +242,8 @@ def test_a_quota_admitted_inherited_review_keeps_its_pin_and_policy_only_under_i
                                        parent_agent=parent))
         assert out.get("status") == "dispatched", out
         _completion(out["delegation_id"])
-    config_mod._RAW_CONFIG_CACHE.clear()
     again = model.builds[1]
-    assert again["quota_admission"].execution_id == pin.execution_id
+    assert model.turns[1]["session_id"] == model.turns[0]["session_id"]
     assert (again["requested_provider"], again["api_key"]) == ("custom:a", "a-key-refreshed")
     for key in ("fallback_model", "reasoning_config"):
         assert again[key] == first[key], key

@@ -83,7 +83,12 @@ The gateway administrator command `/model reset --all` clears model, role and
 reasoning overrides. An in-flight turn keeps its assignment until it finishes.
 
 Fork patch identities: `model-pick-expiry`, `live-model-preset-roles`.
-Retired fork patch identity: `attended-model-switching`.
+Retired fork patch identities: `attended-model-switching`, `quota-routing`.
+
+Background sessions use their configured mapping and ordinary fallback rules.
+The optional pacing experiment no longer assigns a model by quota or records
+provider admissions. Explicit pins and the proxy request class still apply.
+
 Fork-Patch-Backfill: cd3d18e27b6e7bf54a5f3bb22d81c571e3e2e95d; live-model-preset-roles
 
 Contract tests: `tests/gateway/test_model_pick_expiry.py`, `tests/gateway/test_model_role_hold.py`, `tests/gateway/test_model_role_lifecycle.py`, `tests/gateway/test_topic_model_readback.py`, `tests/gateway/test_session_store_lock_io.py`, `tests/tui_gateway/test_tui_gateway_server.py`.
@@ -109,7 +114,7 @@ Contract tests: `tests/gateway/test_model_pick_expiry.py`, `tests/gateway/test_m
   and fallback chain, which the worker owns as a cross-model chain. A mapping the config no longer
   defines blocks the card (`needs_input`). A card with no mapping and no model pin runs on
   `kanban.default_mapping` and records a `mapping_defaulted` event. A raw `model_override` replaces
-  the mapping's model as an escape hatch. A mapped card is an explicit pin for quota routing.
+  the mapping's model as an escape hatch.
   Brian asked for this on 2026-12-06 (issue #6917). A profile with no roles runs an unpinned card
   on the subagent route instead: `delegation.model` with its provider, effort and
   `fallback_providers`, or the profile's route when `delegation.model` is unset. Brian moved card

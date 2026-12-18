@@ -1,5 +1,4 @@
 """Trusted dispatcher claims enter the ordinary owner's durable admission queue."""
-import asyncio
 import contextlib
 from contextlib import closing
 from dataclasses import asdict, replace
@@ -46,7 +45,6 @@ def build_kanban_policy(connection, params, config):
             # Only with the launch check on does a P0 or P1 card spend the proxy's reserve.
             card_level = (klc.level_for(klc.effective_priority(conn, task.id, task.priority))
                           if klc.enabled(config) else None)
-            checkpoint = _prior_checkpoint(conn, task)
             skills = list(task.skills or ())
             if kb._retry_status_for_run(conn, task.id, task.current_run_id) == 'review':
                 # Same rule as the dispatcher's review lane: the reviewer always loads kanban.review_skill.
@@ -75,30 +73,6 @@ def build_kanban_policy(connection, params, config):
                                             'fallback_model': None})
     private = {}
     policy = kanban_launch_policy(task, cwd, config, private, path=path, pin=(pin_model, pin_provider, effort))
-    if checkpoint is not None and checkpoint.get('uncertain'):
-        # Never resume a tool whose external effect cannot be proved. Park for reconciliation.
-        from hermes_cli.kanban_db_connect import connect_closing
-        with connect_closing(path) as conn:
-            kb.block_task(conn, task.id, kind='needs_input', expected_run_id=task.current_run_id,
-                          reason=f"quota defer left an uncertain tool effect in session {checkpoint.get('session_id')}: "
-                                 'reconcile it, then unblock')
-        raise AuthorityRefusal('stale_kanban_claim', detail='uncertain_checkpoint_parked')
-    quota = (checkpoint['quota_admission'] if checkpoint is not None
-             and checkpoint.get('quota_admission') is not None
-             else _admit_kanban(connection, params, board, task, policy, config, mapped=mapped))
-    paced = quota['route'] if quota is not None else None
-    if paced is not None and (paced['provider'], paced['model']) != (policy.provider, policy.model):
-        # A replay can outlive config edits. Do not carry the old alias's endpoint, key or effort
-        # onto the admitted provider when adopting the stored route.
-        paced_fields = _paced_launch_fields(cwd, paced, task.reasoning_effort)
-        private = {}
-        policy = kanban_launch_policy(task, cwd, config, private, path=path, pin=(None, None, None),
-                                      route={k: v for k, v in paced_fields.items() if k not in ('source', 'cwd')})
-        if mapped is not None and not task.model_override:
-            # The paced entry leads; the rest of the mapping's chain, first entry included, is its fallback.
-            from agent import quota_routing as qr
-            mapping_chain = qr.chain_for_route(mapped, config, str(policy.provider or '')).fallbacks(
-                qr.route_for(paced['provider'], paced['model'], config) or qr.Route('', paced['provider'], paced['model'], qr.Lane.UNKNOWN))
     context = dict(params, workspace=cwd, branch=task.branch_name, tenant=task.tenant,
         profile=task.assignee, workspaces_root=str(kb.workspaces_root(board=board).resolve()),
         skills=skills, goal_mode=task.goal_mode, goal_max_turns=task.goal_max_turns,
@@ -106,11 +80,8 @@ def build_kanban_policy(connection, params, config):
         max_runtime_seconds=task.max_runtime_seconds, accept_hooks=True,
         background_request_class=(isinstance(config.get('kanban'), dict)
                                   and config['kanban'].get('background_request_class') is True), card_level=card_level,
-        **({'quota_admission': quota} if quota is not None else {}),
         **({'mapping': mapped.name} if mapped is not None else {}),
-        **({'fallback_chain': mapping_chain} if mapping_chain is not None else {}),
-        **({'resume_session_id': checkpoint['session_id'], 'quota_first_defer_at': checkpoint.get('first_defer_at')}
-           if checkpoint is not None else {}))
+        **({'fallback_chain': mapping_chain} if mapping_chain is not None else {}))
     context['db'] = str(path)
     request = json.loads(policy.request_json)
     request.update(source='kanban', board=board, task_id=task.id, run_id=task.current_run_id)
@@ -118,13 +89,12 @@ def build_kanban_policy(connection, params, config):
                    request_json=json.dumps(request, sort_keys=True), kanban_json=json.dumps(context)), private
 
 
-def kanban_launch_policy(task, cwd, config, private=None, *, path=None, route=None, pin=None):
+def kanban_launch_policy(task, cwd, config, private=None, *, path=None, pin=None):
     """The launch policy a claimed card runs, its model resolved by ``task_model`` (shared with the
     dispatcher's pre-spawn refusal). Refuses ``invalid_params`` (field ``model``) only when nothing
     can name one, before a receipt or a worker exists. A card pinned to ``@<alias>`` runs the alias's
     live route; an alias the owner no longer defines blocks the card on its board ``path`` (when
-    given) and refuses ``invalid_kanban_claim``. ``route`` (provider and model) is the quota
-    admission's pick for an unpinned card and replaces the profile default. ``pin`` is the
+    given) and refuses ``invalid_kanban_claim``. ``pin`` is the
     ``(model, provider, reasoning_effort)`` the card's mapping resolved to; absent, the card's own pin."""
     from gateway.session_policy import build_policy
     from hermes_cli.kanban_worker_preflight import missing_model_detail, task_model
@@ -136,7 +106,7 @@ def kanban_launch_policy(task, cwd, config, private=None, *, path=None, route=No
         if path is not None:
             _block_unresolved_alias(path, task, str(exc))
         raise AuthorityRefusal('invalid_kanban_claim', field='model_override', detail=str(exc)) from exc
-    policy = build_policy({'source': 'cli', 'cwd': cwd, **launch, **(route or {})}, config, private_secrets=private)
+    policy = build_policy({'source': 'cli', 'cwd': cwd, **launch}, config, private_secrets=private)
     if alias is not None and (alias.base_url or alias.api_key):
         policy = _pin_alias_credential(policy, private, (pin[0] if pin else task.model_override)[1:], config)
     if policy.model is None:
@@ -146,62 +116,6 @@ def kanban_launch_policy(task, cwd, config, private=None, *, path=None, route=No
             raise AuthorityRefusal('invalid_params', field='model', detail=missing_model_detail(task.assignee, get_hermes_home()))
         policy = replace(policy, model=model)
     return policy
-
-
-def _seed_from_checkpoint(store, source, target):
-    """Copy the deferred run's live transcript, including completed tool results, into a new
-    session exactly once. Existing restored content wins."""
-    sqlite_store = store._bound_store()
-    holder = sqlite_store.holder()
-    from persistence.sqlite.conversation._store.messages import _clone_message_rows, _tail_rows_after_watermark
-
-    def seed(conn):
-        if conn.execute('SELECT 1 FROM messages WHERE session_id=? LIMIT 1', (target,)).fetchone():
-            return
-        ids, tools = _tail_rows_after_watermark(holder, conn,
-            'SELECT id,tool_calls FROM messages WHERE session_id=? AND active=1 ORDER BY id', (source,))
-        if ids:
-            _clone_message_rows(holder, conn, ids, session_id=target)
-            conn.execute('UPDATE sessions SET message_count=?,tool_call_count=? WHERE id=?',
-                         (len(ids), tools, target))
-
-    holder._execute_write(seed, session_ids=(target,), skip_result=None)
-
-
-def _prior_checkpoint(conn, task):
-    """Return the checkpoint from the immediately preceding card run, if any."""
-    from agent.kanban_defer import CHECKPOINT_EVENT
-    previous = conn.execute(
-        'SELECT MAX(id) FROM task_runs WHERE task_id=? AND id<?', (task.id, task.current_run_id)).fetchone()[0]
-    if previous is None:
-        return None
-    row = conn.execute(
-        'SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind=? ORDER BY id DESC LIMIT 1',
-        (task.id, previous, CHECKPOINT_EVENT)).fetchone()
-    return json.loads(row[0]) if row else None
-
-
-def _admit_kanban(connection, params, board, task, policy, config, *, mapped=None):
-    """Session-start pace pick for this claim (agent/quota_pacing.py), keyed by ``(board, task_id, run_id)``:
-    each dispatcher attempt is one logical execution and a retry of the same attempt replays its record.
-    A card's model or provider override is an explicit pin. The pick runs among the card mapping's band."""
-    from agent import quota_routing as qr
-    if not qr.enabled(config) or task.model_override or task.provider_override:
-        return None
-    from persistence.authority.bindings import local_session_id
-    request_id = 'kanban:' + json.dumps([board, task.id, params['run_id']], separators=(',', ':'))
-    session_id = local_session_id(connection.authority.profile_id, connection.actor.subject, request_id)
-    key = (board, task.id, str(params['run_id']))
-    provider = str(policy.provider or '')
-    chain = (qr.chain_for_route(mapped, config, provider) if mapped is not None
-             else qr.single_chain(provider, str(policy.model or ''), config))
-    work = qr.Work(qr.Surface.KANBAN, key, chain.name or 'kanban_worker', session_id, False, chain.routes, chain.band)
-    admitted = qr.admit(work, config, getattr(connection.authority, 'persistence', None))
-    try:
-        qr.require_route(admitted)
-    except qr.RouteRefused as exc:
-        raise AuthorityRefusal('quota_route_refused', detail=str(exc)) from exc
-    return qr.pin_payload(qr.agent_pin(admitted, config, key))
 
 
 def _block_unresolved_alias(path, task, reason):
@@ -226,13 +140,6 @@ def _log_default_mapping(path, task, name):
         if conn.execute("SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'mapping_defaulted' LIMIT 1",
                         (task.id,)).fetchone() is None:
             kb._append_event(conn, task.id, 'mapping_defaulted', {'mapping': name}, run_id=task.current_run_id)
-
-
-def _paced_launch_fields(cwd, route, card_effort):
-    fields = {'source': 'cli', 'cwd': cwd, 'provider': route['provider'], 'model': route['model']}
-    if effort := card_effort or route.get('reasoning_effort'):
-        fields['reasoning'] = effort
-    return fields
 
 
 def _pin_alias_credential(policy, private, name, config):
@@ -301,8 +208,7 @@ async def run_task(connection, params):
 
     owner_db, saved = await tracked_write(authority, lookup)
     if saved is None:
-        # Building context reads board history and can persist a quota decision. Keep that work
-        # tracked off the loop. A retry may have committed a frozen policy while we waited.
+        # Build board context off the event loop. A retry can commit a frozen policy while we wait.
         try:
             policy, private = await tracked_write(
                 authority, lambda: build_kanban_policy(connection, params, _load_gateway_config()))
@@ -326,9 +232,6 @@ async def run_task(connection, params):
         # The creation commit (state.db writer) and the store restore run off the loop.
         ref = await create_local_session_async(authority, connection.actor, {'request_id': request_id},
                                                trusted_policy=policy, trusted_secrets=private)
-        resume_from = json.loads(policy.kanban_json or '{}').get('resume_session_id')
-        if resume_from:
-            await asyncio.to_thread(_seed_from_checkpoint, store, resume_from, ref.session_id)
     from hermes_cli.kanban_db_connect import connect_closing
     from hermes_cli import kanban_db as kb
     import os
@@ -541,8 +444,6 @@ def _run_worker_turns(agent, frame, history, owner_stopped=lambda: False):
             # leaves a body the redactor no longer recognises.
             from hermes_cli import kanban_db as kb
             last_output = kb.redact_review_value(str(result.get('final_response') or ''))[-500:]
-            if context.get('quota_admission') is not None:
-                _record_checkpoint(context, agent, result, code)
             # A steer the closed claim kept from running (``_run_card_turn``) is named on the attempt's
             # own record as well as returned on the result; nothing runs it.
             steer = kb.redact_review_value(str(result.get('pending_steer') or '').strip()) or None
@@ -559,32 +460,6 @@ def _run_worker_turns(agent, frame, history, owner_stopped=lambda: False):
 def _is_terminal_storage_failure(exc):
     from agent.runtime_session_store import WorkerPersistenceError
     return type(exc) is WorkerPersistenceError and exc.args == ('storage_unavailable',)
-
-
-def _record_checkpoint(context, agent, result, code):
-    """Record the durable transcript checkpoint for a quota requeue.
-
-    The next claim resumes completed tool results. An uncertain external effect parks the card
-    instead of replaying it, while the first defer timestamp and admission remain stable."""
-    import time
-    from agent.kanban_defer import CHECKPOINT_EVENT, run_effects
-    from hermes_cli.kanban_db_connect import connect_closing
-    from hermes_cli import kanban_db as kb
-    if code != kb.KANBAN_RATE_LIMIT_EXIT_CODE:
-        return
-    deferred = result.get('failure_reason') == 'quota_deferred'
-    effects, uncertain = run_effects(result.get('messages'))
-    if not deferred and effects == 0 and not uncertain:
-        return
-    with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
-        if not _bound_worker_matches(conn, context):
-            return
-        first = context.get('quota_first_defer_at') or (time.time() if deferred else None)
-        kb._append_event(conn, context['task_id'], CHECKPOINT_EVENT,
-                         {'session_id': agent.session_id, 'quota_admission': context['quota_admission'],
-                          'first_defer_at': first, 'tool_effects': effects, 'uncertain': uncertain,
-                          'reason': result.get('failure_reason'), 'defer': result.get('quota_defer')},
-                         run_id=context['run_id'])
 
 
 def record_start_failure(frame, exc):
@@ -721,25 +596,6 @@ def _stored_conversation(agent):
     return [message.as_openai_message() for message in store.messages.read_conversation(agent.session_id)]
 
 
-def _admit_goal_loop(agent, context):
-    """Goal-loop start under the card's mapping. The card is the loop's owner and was admitted at claim, so
-    this replays that stored route and execution id instead of picking again, and resolving the mapping
-    re-runs its lint (a mapping edited into a failing state blocks the loop)."""
-    from agent import quota_routing as qr
-    fence = getattr(agent, '_quota_fence', None)
-    mapping = context.get('mapping')
-    if fence is None or not mapping:
-        return
-    from hermes_cli.kanban_mapping import delegation_route, mapping_names
-    owner = qr.GoalOwner(qr.Surface.KANBAN, (context['board'], context['task_id'], str(context['run_id'])),
-                         agent.session_id, mapping, True)
-    # An unmapped card on a profile without roles runs on the subagent route, which is not a mapping.
-    subagent = delegation_route(fence.config) if not mapping_names(fence.config) else None
-    chain = (qr.chain_for_route(subagent, fence.config) if subagent is not None and mapping == subagent.name
-             else qr.chain_for_mapping(mapping, fence.config))
-    qr.admit_goal_loop(owner, chain, fence.config, agent._session_db)
-
-
 def _holds_steer(result):
     """True when *result* hands back a /steer; after ``_run_card_turn`` the claim closed under it."""
     return isinstance(result, dict) and bool(str(result.get('pending_steer') or '').strip())
@@ -765,9 +621,6 @@ def _run_task_turns(agent, frame, history, context):
     if missing and not loaded:
         raise ValueError('kanban_skills_unavailable')
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
-    if context.get('resume_session_id') and history:
-        from agent.kanban_defer import RESUME_NOTE
-        prompt = RESUME_NOTE
     result = _run_card_turn(agent, context, prompt, history, turn_author=KANBAN_TURN_AUTHOR)
 
     def recover(nudge):
@@ -788,7 +641,6 @@ def _run_task_turns(agent, frame, history, context):
     if _holds_steer(result) or not context['goal_mode'] or turn_exit_code(result, kanban_worker=True) != 0:
         return result
     from hermes_cli.goals import DEFAULT_MAX_TURNS, run_kanban_goal_loop
-    _admit_goal_loop(agent, context)
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
     def status():

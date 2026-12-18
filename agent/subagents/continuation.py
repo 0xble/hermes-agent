@@ -108,15 +108,10 @@ def _refusal(parent_agent: Any) -> Optional[str]:
 def _durable_spec(sid: str, record: dict[str, Any], parent_agent: Any) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     """A resume spec from the durable record: its route re-resolved from the task's own routing request."""
     from agent.subagents.routes import resolve_task_routes
-    # A quota pin identifies a model, not the internal review policy or credentials.
     request = record.get("route_request")
     if not isinstance(request, dict) or not record.get("session_id"):
         return None, (f"Subagent '{sid}' ran on a route that cannot be rebuilt after a restart. "
                       "Spawn a new task instead.")
-    if record.get("quota_admission") is not None:
-        from tools.delegate_tool_quota import resume_pin
-        _, route = resume_pin(record, parent_agent)
-        return {**record, "route": route, "endpoint": tuple(record.get("endpoint") or ()) or None}, None
     routes, err = resolve_task_routes([{"goal": record.get("goal"), **request}], delegate_tool_config._load_config(), parent_agent)
     if err or not routes or routes[0].error:
         return None, err or (routes[0].error if routes else "no route")
@@ -145,10 +140,7 @@ def _claim(sid: str, parent_agent: Any, auto: bool = False,
             _release_resume(sid, spec)
         return None, None, durable_err
     if spec is None and record is not None:
-        try:
-            spec, err = _durable_spec(sid, record, parent_agent)
-        except ValueError as exc:
-            spec, err = None, str(exc)
+        spec, err = _durable_spec(sid, record, parent_agent)
         if spec is None:
             if not auto:  # the scheduler settles an automatic refusal against its original claim
                 from agent.subagents.resumable import release
@@ -179,10 +171,6 @@ def _start(
     from agent.subagents.live_log import create_live_transcripts
 
     route = spec["route"]
-    pin = None
-    if spec.get("quota_admission") is not None:
-        from tools.delegate_tool_quota import resume_pin
-        pin, route = resume_pin(spec, parent_agent, route)
     if run_origin == "auto":  # the scheduler has no turn to join a result into: it only ever detaches
         from agent.subagents.batch import _resolve_async_wake_sid
         origin = _capture_origin()
@@ -207,8 +195,7 @@ def _start(
             max_iterations=delegate_tool_config._get_max_iterations(), parent_agent=parent_agent,
             live_deleg_id=live_id, live_writers=writers,
             rebuild=[{"toolsets": spec.get("toolsets") or None, "model": spec.get("model") or route.creds["model"],
-                      "subagent_id": sid, "session_id": session_id, "expect_endpoint": spec.get("endpoint"),
-                      **({"quota_admission": pin} if pin is not None else {})}],
+                      "subagent_id": sid, "session_id": session_id, "expect_endpoint": spec.get("endpoint")}],
         )
         if err:
             return None, err

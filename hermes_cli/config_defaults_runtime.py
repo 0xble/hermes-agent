@@ -84,28 +84,7 @@ KANBAN_DEFAULTS = {
     "done_sub_retention_days": 30,
 }
 
-# ``quota_routing``: provider pacing for background sessions (website/docs/user-guide/features/quota-routing.md).
-# Off by default. Which entries of a mapping's chain may be paced is the mapping's own ``pace_band``.
-DEFAULT_QUOTA_ROUTING = {
-    "enabled": False,
-    # One row per chain entry the pacer may classify: provider, model glob, ``family`` (the pool name
-    # CLIProxyAPI reports), billing lane (included|paid|unknown) and ``expensive`` (never paced ahead).
-    # Admission and every automatic recovery read this table.
-    "routes": [],
-    # CLIProxyAPI ``GET /v0/management/quota/pools``: ``url``, the .env variable holding its management
-    # key (``key_env``), and how long a reading is cached or trusted. A failed read counts as gap 0.
-    "pools": {"url": "", "key_env": "", "cache_seconds": 300, "max_age_seconds": 1200, "timeout_seconds": 3},
-    # The report's per-pool session cost (<HERMES_HOME>/state/quota-routing/pool-cost.json). A pool with
-    # fewer sessions than ``min_sessions`` or an older report has no usable estimate and is never paced.
-    "cost": {"min_sessions": 20, "max_age_hours": 36},
-    # The .env variable holding the CLIProxyAPI client key with the ``retry-owner`` attribute. Only a
-    # Kanban worker's own turn requests send it; "" keeps every request on the ordinary key.
-    "retry_owner_key_env": "",
-    # After the first typed defer, the worker drops the retry-owner key once this many seconds pass.
-    "retry_owner_deadline_seconds": 1800,
-}
-
-BACKGROUND_WORK_DEFAULTS = {"quota_routing": DEFAULT_QUOTA_ROUTING, "kanban": KANBAN_DEFAULTS}
+BACKGROUND_WORK_DEFAULTS = {"kanban": KANBAN_DEFAULTS}
 
 AGENT_RECOVERY_DEFAULTS = {
     # Once api_max_retries AND the fallback chain are spent on a transient outage (5xx, 529,
