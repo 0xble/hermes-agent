@@ -96,7 +96,7 @@ def test_admission_names_host_load(kanban_home, all_assignees_spawnable, monkeyp
         assert admission[tid]["reason"] == "host_load"
 
 
-@pytest.mark.parametrize("raw,expected", [(None, 1.5), ("2", 2.0), (0, None), (-1, None), ("x", 1.5)])
+@pytest.mark.parametrize("raw,expected", [(None, None), ("1.5", 1.5), ("2", 2.0), (0, None), (-1, None), ("x", None)])
 def test_configured_max_load_per_cpu(monkeypatch, raw, expected):
     from hermes_cli import config as cfg
     monkeypatch.setattr(cfg, "load_config_readonly", lambda: {"kanban": {"max_load_per_cpu": raw}})

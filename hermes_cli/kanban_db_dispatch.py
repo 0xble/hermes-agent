@@ -2072,25 +2072,24 @@ def count_running_tasks_other_boards(board: Optional[str] = None) -> int:
     return total
 
 
-DEFAULT_MAX_LOAD_PER_CPU = 1.5
+# Off unless configured: holding spawns lowers effective concurrency, an operator decision.
+DEFAULT_MAX_LOAD_PER_CPU = 0.0
 
 
 def configured_max_load_per_cpu() -> Optional[float]:
     """``kanban.max_load_per_cpu``: the 5-minute load average, per logical CPU, above which the
-    dispatcher holds new spawns. A missing or unreadable value is the default; ``0`` or a
+    dispatcher holds new spawns. A missing or unreadable value is the default (off); ``0`` or a
     negative value turns the guard off (None)."""
     try:
         from hermes_cli.config import load_config_readonly
         raw = (load_config_readonly() or {}).get("kanban", {}).get("max_load_per_cpu", DEFAULT_MAX_LOAD_PER_CPU)
     except (ImportError, OSError, ValueError, AttributeError):
         _kb._log.warning("kanban config unreadable; using the default load guard", exc_info=True)
-        return DEFAULT_MAX_LOAD_PER_CPU
-    if raw is None:
-        return DEFAULT_MAX_LOAD_PER_CPU
+        raw = DEFAULT_MAX_LOAD_PER_CPU
     try:
-        value = float(raw)
+        value = float(DEFAULT_MAX_LOAD_PER_CPU if raw is None else raw)
     except (TypeError, ValueError):
-        return DEFAULT_MAX_LOAD_PER_CPU
+        value = DEFAULT_MAX_LOAD_PER_CPU
     return value if value > 0 else None
 
 
