@@ -876,8 +876,10 @@ class TestSlashOwnerScope:
         runner._delivery_adapter_for.return_value = adapter
         runner._is_goal_continuation_event.side_effect = runner_type._is_goal_continuation_event
         from hermes_cli.goals import GoalManager
-        manager = GoalManager(turn_ctx.session_id)
-        manager.set("next")
+        # The queued wake reloads its goal. Seed the real store off the loop so
+        # a cold database cannot leave this fixture with only an in-memory goal.
+        manager = await asyncio.to_thread(GoalManager, turn_ctx.session_id)
+        await asyncio.to_thread(manager.set, "next")
         goal_text = manager.next_continuation_prompt()
         assert goal_text
         text = goal_text if row == "goal-overflow" else "queued text"

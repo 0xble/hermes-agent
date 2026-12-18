@@ -22,6 +22,7 @@ from telegram.ext import Application, ApplicationHandlerStop, ConversationHandle
 
 from gateway.platforms._shared import coerce_port
 from gateway.platforms.helpers import bounded_put
+from plugins.platforms.telegram.flood_guard import FloodRefusal, call_with_flood_guard
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -91,10 +92,13 @@ async def _skip_retired_input(adapter, update: Update) -> bool:
         ) and key not in notices:
             bounded_put(notices, key, True, 128)
             try:
-                await adapter._bot.send_message(
+                await call_with_flood_guard(adapter, chat.id, lambda: adapter._bot.send_message(
                     chat_id=chat.id, message_thread_id=thread,
                     text="Incognito mode has been retired. I skipped this message. Start a new topic for a saved conversation.",
-                )
+                ))
+            except FloodRefusal:
+                # A later message can receive the notice once the chat opens.
+                notices.pop(key, None)
             except Exception:  # health: allow BLE001 -- suppress the retired input even if the notice fails, without logging private request data
                 logger.warning("[Telegram] Could not send the retirement notice")
     return True

@@ -213,6 +213,24 @@ async def test_removed_command_cannot_become_saved_input(monkeypatch):
         assert not delivered and not adapter._seen_update_ids
 
 
+@pytest.mark.asyncio
+async def test_retirement_notice_honors_the_chat_flood_window(monkeypatch):
+    from telegram.error import RetryAfter
+
+    async with connected(monkeypatch) as (adapter, app, delivered):
+        notice = AsyncMock(side_effect=[RetryAfter(60), None])
+        monkeypatch.setattr(type(app.bot), "send_message", notice)
+        await app.process_update(_topic_update(app.bot, 53, text="/incognito"))
+        assert adapter._send_flood_cooldown_remaining(88) is not None
+        await app.process_update(_topic_update(app.bot, 54, thread=8, text="/incognito"))
+        notice.assert_awaited_once()
+        monkeypatch.setattr(adapter, "_send_flood_cooldown_remaining", lambda chat_id: None)
+        await app.process_update(_topic_update(app.bot, 55, thread=8, text="/incognito"))
+        assert notice.await_count == 2
+        assert notice.await_args.kwargs["message_thread_id"] == 8
+        assert not delivered and not adapter._seen_update_ids
+
+
 @pytest.mark.parametrize("data", ["[", "null", '{"other": {}}', '{"agent:main:telegram:dm:88:x": {}}'])
 def test_retired_marker_parse_failure_is_content_free(tmp_path, data):
     from plugins.platforms.telegram.update_admission import load_retired_topics
