@@ -75,6 +75,21 @@ def _defer(adapter: Any, chat_id: Any, delete: Callable[[], Awaitable[bool]], re
     return True
 
 
+async def delete_with_short_retry(adapter: Any, chat_id: Any, call: Callable[[], Awaitable[Any]]) -> None:
+    """Retry a refused delete once, only after the chat opens. A long wait stays with the owner."""
+    from plugins.platforms.telegram.flood_guard import FloodRefusal, call_with_flood_guard
+
+    async def attempt() -> bool:
+        await call_with_flood_guard(adapter, chat_id, call)
+        return True
+
+    try:
+        await attempt()
+    except FloodRefusal:
+        if not await _after_window(adapter, chat_id, attempt, inline=True, confirmed=True):
+            raise
+
+
 async def delete_message(adapter: Any, chat_id: str, message_id: str, *, confirmed: bool = False) -> bool:
     """``TelegramAdapter.delete_message`` body: ``deleteMessage`` once the chat's flood window is closed.
     ``confirmed`` (``delete_message_confirmed``): True only once the message is gone, never for a queued delete."""
@@ -87,11 +102,18 @@ async def delete_message(adapter: Any, chat_id: str, message_id: str, *, confirm
 
     async def _delete() -> bool:
         try:
-            await adapter._bot.delete_message(chat_id=normalize_telegram_chat_id(chat_id), message_id=int(message_id))
+            async def remove():
+                return await adapter._bot.delete_message(chat_id=normalize_telegram_chat_id(chat_id), message_id=int(message_id))
+
+            if confirmed:
+                await remove()  # Fragment replacement owns the retry decision.
+            else:
+                await delete_with_short_retry(adapter, chat_id, remove)
             adapter._forget_status_message(chat_id, message_id)
             return True
         except Exception as e:  # health: allow BLE001 -- best-effort delete (moved from adapter.py): every failure is a logged False
-            note_flood(adapter, chat_id, e)
+            if confirmed:
+                note_flood(adapter, chat_id, e)
             logger.debug("[%s] Failed to delete Telegram message %s: %s", adapter.name, message_id, _redact_telegram_error_text(e))
             return False
     return await _after_window(adapter, chat_id, _delete, inline=True, confirmed=confirmed)

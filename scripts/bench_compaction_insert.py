@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT))
 
 def _load(base, source, name, directory):
     path = directory / (name + ".py")
-    path.write_bytes(subprocess.check_output(["git", "show", f"{base}:{source}"], cwd=ROOT))
+    path.write_bytes(subprocess.check_output(["git", "show", f"{base}:{source}"], cwd=ROOT, timeout=30))
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
@@ -150,7 +150,7 @@ def main():
         parser.error("at least 3 measured rounds required")
     base = subprocess.check_output(
         ["git", "rev-parse", "--verify", "--end-of-options", args.baseline + "^{commit}"],
-        cwd=ROOT, text=True,
+        cwd=ROOT, text=True, timeout=30,
     ).strip()
     with tempfile.TemporaryDirectory(prefix="compaction-insert-") as temp:
         directory = Path(temp)

@@ -62,8 +62,8 @@ def _person_waiting(rows) -> bool:
 
 
 def _owns_store(authority) -> bool:
-    from gateway.session_authority import _stored_epoch
-    return _stored_epoch(authority) == authority.epoch
+    from gateway.session_persistence import authority_persistence
+    return authority_persistence(authority).runtime.current_epoch() == authority.epoch
 
 
 def _already_told(authority, session_id) -> bool:

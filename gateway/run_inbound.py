@@ -987,45 +987,28 @@ class GatewayInboundMixin(
         claimed generation: a turn still constructing its agent latches the Stop for adopt_agent."""
         from gateway.session_authorities import active_authority
         authority = active_authority(self)
-        # SessionStore's routing map, lineage lookup, and cold mount plan are guarded by blocking
-        # storage locks. Keep those read-only operations off the gateway event-loop thread. Mounting
-        # then publishes authority state and must remain serialized on the loop.
-        sid = None
-        fenced = False
-        if authority:
-            from gateway.session_store_async import run_store_call
+        if authority is None:
+            return
+        from gateway.session_store_async import run_store_call
+
+        # A first admission may publish its durable owner after the initial read. Fence the route
+        # before rechecking so /stop and /new catch that input. Read the plan off-loop, mount on-loop.
+        for fenced in (False, True):
+            if fenced:
+                authority.fence_route(_quick_key, arrival)
             try:
                 sid, observed = await run_store_call(self._hm_mounted_owner_probe, authority, _quick_key)
             except Exception:
                 logger.debug("Could not probe the owner for %s before stopping it", _quick_key, exc_info=True)
-                authority.fence_route(_quick_key, arrival)
+                if not fenced:
+                    authority.fence_route(_quick_key, arrival)
                 return
-            plan = None
             if sid and sid not in authority.sessions:
                 plan = await run_store_call(self._hm_mounted_owner_mount_plan, authority, sid, _quick_key, observed)
                 sid = self._hm_mounted_owner(authority, sid, _quick_key, plan=plan)
-        if not sid:
-            if authority is not None:
-                # The chat's first input, and a command's turn, not committed yet never commit.
-                if not fenced:
-                    authority.fence_route(_quick_key, arrival)
-                    fenced = True
-                # The initial probe can finish before a first admission publishes its durable owner.
-                # Fence first, then take one fresh off-loop snapshot so that input is cancelled rather
-                # than left queued behind /new or /stop.
-                from gateway.session_store_async import run_store_call
-                try:
-                    sid, observed = await run_store_call(self._hm_mounted_owner_probe, authority, _quick_key)
-                except Exception:
-                    logger.debug("Could not reprobe the owner for %s after fencing it", _quick_key, exc_info=True)
-                    return
-                plan = None
-                if sid and sid not in authority.sessions:
-                    plan = await run_store_call(self._hm_mounted_owner_mount_plan, authority, sid, _quick_key, observed)
-                sid = self._hm_mounted_owner(authority, sid, _quick_key, plan=plan)
-            if not sid:
-                return
-        if authority is None:
+            if sid:
+                break
+        else:
             return
         from gateway.session_contract import SessionActor, SessionRef
         from gateway.session_persistence import authority_persistence
@@ -1058,7 +1041,7 @@ class GatewayInboundMixin(
                 # Claimed meanwhile (stale_generation): it runs as main's post-claim race does.
                 with suppress(AuthorityRefusal):
                     await authority.cancel_queued(actor, ref, row.admission_id)
-        if authority is None or sid not in authority.sessions:
+        if sid not in authority.sessions:
             return
         stamp = None
         if not paused and not reset:

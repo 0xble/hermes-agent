@@ -16,6 +16,9 @@ receipts, held-row reporting, or the store's connection handling.
 - A held row (`sending` or `ambiguous`) is logged once per process, and again only
   after it leaves and re-enters the held set. A row this process is dispatching right
   now is in flight, not held, and is never reported.
+- A recovery pass keeps one idle SQLite handle open until it exits, even on cancellation.
+  This avoids a last-close WAL checkpoint between every claim and receipt without
+  holding a transaction across network calls. Open and close run off the event loop.
 - Every store operation closes its SQLite connection. `with sqlite3.Connection` only
   commits, and an unclosed connection kept its db/WAL/SHM descriptors until GC (#69567).
 - A send's known outcome is never lost to a transient local store failure. Receipts,

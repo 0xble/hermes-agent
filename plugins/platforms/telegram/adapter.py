@@ -289,7 +289,7 @@ def _telegram_retry_after(error: Exception) -> Optional[float]:
             return float(retry_after)
         except (TypeError, ValueError):
             return 1.0
-    match = re.search(r"flood control exceeded.*?retry in\s+(\d+(?:\.\d+)?)", str(error), re.IGNORECASE)
+    match = re.search(r"(?:flood control exceeded.*?retry in|retry after)\s+(\d+(?:\.\d+)?)", str(error), re.IGNORECASE)
     if match:
         return float(match.group(1))
     return 1.0 if "retry after" in str(error).lower() else None
@@ -4921,7 +4921,7 @@ class TelegramAdapter(TelegramProgressMixin, TelegramContactMixin, TelegramHeldI
         for start in range(0, len(ids), 100):
             batch = ids[start:start + 100]
             try:
-                await call_with_flood_guard(self, chat_id, lambda batch=batch: self._bot.delete_messages(
+                await _flood_window.delete_with_short_retry(self, chat_id, lambda batch=batch: self._bot.delete_messages(
                     chat_id=normalize_telegram_chat_id(chat_id), message_ids=[int(mid) for mid in batch]))
             except FloodRefusal as e:
                 logger.debug("[%s] Batch delete deferred by flood control (%.0fs)", self.name, e.retry_after)

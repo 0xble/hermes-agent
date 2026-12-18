@@ -1301,6 +1301,8 @@ def test_single_async_event_latency_and_text_are_unchanged(
     assert "deleg_single" in delivered.text
 
 
+# The running gateway holds a profile store across claims, refunds and acknowledgements.
+@pytest.mark.usefixtures("owner")
 def test_failed_coalesced_async_batch_releases_claims_and_retries(
     monkeypatch, isolated_registry,
 ):
@@ -1420,6 +1422,8 @@ def test_async_delegation_ledger_io_stays_off_the_event_loop(
     assert isolated.empty()
 
 
+# The running gateway holds a profile store across claims, refunds and acknowledgements.
+@pytest.mark.usefixtures("owner")
 def test_sibling_claim_lock_defers_claimed_rows_for_retry(
     monkeypatch, isolated_registry,
 ):
@@ -2646,4 +2650,3 @@ def test_settle_callback_does_not_run_when_no_settle_can_start(monkeypatch):
 
     asyncio.run(_exercise())
     assert calls == []
-

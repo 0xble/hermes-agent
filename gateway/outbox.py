@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 import weakref
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -613,7 +613,19 @@ async def recover_gateway_destinations(runner) -> None:
 async def recover(store: Outbox, adapter, *, startup: bool = True) -> tuple[int, int]:
     """Replay proven-unsent rows; only boot replays fresh unclaimed rows. Serialized per store."""
     async with _recover_lock(store):
-        sent, held = await _recover_locked(store, adapter, startup=startup)
+        # Keep the WAL open between claims and receipts. Otherwise SQLite can checkpoint and
+        # unlink it twice per message. This handle runs no transaction and owns no write lock.
+        keeper = ExitStack()
+
+        def open_keeper():
+            # Register the close on the worker so cancellation during open cannot lose it.
+            keeper.callback(store._connect(check_same_thread=False).close)
+
+        try:
+            await _store_io_retry(open_keeper)
+            sent, held = await _recover_locked(store, adapter, startup=startup)
+        finally:
+            await _store_io(keeper.close)
     await _schedule_retry(store, adapter)
     return sent, held
 
@@ -776,8 +788,8 @@ class Outbox:
         with closing(self._connect()) as db:
             yield db
 
-    def _connect(self) -> sqlite3.Connection:
-        db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+    def _connect(self, *, check_same_thread: bool = True) -> sqlite3.Connection:
+        db = sqlite3.connect(self.path, timeout=5, isolation_level=None, check_same_thread=check_same_thread)
         db.execute("PRAGMA busy_timeout=5000")
         # SQLite's journal-mode switch may report BUSY immediately even with a
         # busy_timeout when two openers switch the same legacy DB to WAL.

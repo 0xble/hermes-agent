@@ -1333,7 +1333,7 @@ class GatewayTurnExecutionMixin:
             if delivery is not None:
                 delivery.cleaned = True
             snapshot = list(dict.fromkeys(ids))
-            deleted = 0
+            deleted = []
             failures = []
             # Group by owning adapter so a platform with a batch API spends one request per turn,
             # not one per bubble, out of the chat's shared outbound budget.
@@ -1350,23 +1350,23 @@ class GatewayTurnExecutionMixin:
                         outcome = {mid: await live.delete_message(chat_id, mid) for mid in owned}
                     for mid in owned:
                         if outcome.get(str(mid)) or outcome.get(mid):
-                            deleted += 1
+                            deleted.append(mid)
                         else:
                             failures.append(f"{mid}:returned_false")
                 except asyncio.CancelledError:
                     logger.warning("Temp bubble cleanup cancelled for session %s: remaining=%d", key,
-                                   len(snapshot) - deleted - len(failures))
+                                   len(snapshot) - len(deleted) - len(failures))
                     raise
                 except Exception as error:  # health: allow BLE001 -- any delete failure is recorded per message and logged below
                     failures.extend(f"{mid}:{type(error).__name__}" for mid in owned)
-            # Settled after one attempt, as before the record existed: a cancelled cleanup (shutdown)
-            # re-raised above and keeps its record, so the next boot finishes it.
-            await self._forget_turn_progress_cards(turn_ctx, snapshot)
+            # A refused delete still owns its card. The bounded boot sweep can finish it.
+            if deleted:
+                await self._forget_turn_progress_cards(turn_ctx, deleted)
             if failures:
                 logger.warning("Temp bubble cleanup failures for session %s: %s", key,
                                ", ".join(failures[:10]))
             logger.info("Temp bubble cleanup complete for session %s: requested=%d deleted=%d failed=%d",
-                        key, len(snapshot), deleted, len(failures))
+                        key, len(snapshot), len(deleted), len(failures))
 
         cleanup._temporary_cleanup = True
         owner.register_post_delivery_callback(key, cleanup, generation=turn_ctx.run_generation)

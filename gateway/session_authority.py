@@ -1994,8 +1994,3 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
         from gateway.session_detached_workers import resume_live_workers
         await resume_live_workers(authority, spared)
     return authority
-
-
-def _stored_epoch(authority):
-    """The store's current runtime epoch (None before the first begin)."""
-    return authority_persistence(authority).runtime.current_epoch()

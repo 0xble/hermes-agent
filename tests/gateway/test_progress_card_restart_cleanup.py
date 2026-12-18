@@ -2,7 +2,7 @@
 
 End-of-turn deletion is a post-delivery callback held in process memory. A restart before it
 fires used to strand every card the turn posted. Each card is now recorded on the session's
-routing entry as it is sent, cleared when cleanup runs, and deleted at the next boot when the
+routing entry as it is sent, cleared on successful cleanup, and retried at the next boot when the
 process that recorded it is gone.
 """
 
@@ -117,6 +117,25 @@ async def test_normal_cleanup_clears_the_record_so_boot_does_not_delete_twice(mo
     assert adapter.deleted and _cards(store, key) == []
     _rebooted, boot_adapter = await _reboot_and_sweep(monkeypatch, tmp_path)
     assert boot_adapter.deleted == []
+
+
+@pytest.mark.asyncio
+async def test_progress_refused_after_delivery_is_still_owned_at_boot(monkeypatch, tmp_path):
+    runner, store, adapter, key, _result = await _run_turn(monkeypatch, tmp_path, ProgressAgent)
+    refused = _cards(store, key)[0]
+    delete = adapter.delete_message
+
+    async def reject_first_card(chat_id, mid):
+        return mid != refused and await delete(chat_id, mid)
+
+    adapter.delete_message = reject_first_card
+    await _fire_post_delivery_cb(adapter.pop_post_delivery_callback(key))
+    await _settle(runner)
+    assert _cards(store, key) == [refused]
+
+    rebooted, boot_adapter = await _reboot_and_sweep(monkeypatch, tmp_path)
+    assert [row["message_id"] for row in boot_adapter.deleted] == [refused]
+    assert _cards(rebooted, key) == []
 
 
 @pytest.mark.asyncio

@@ -158,6 +158,32 @@ async def test_rows_sharing_a_deadline_wake_one_sweep_one_pass(tmp_path, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_recovery_holds_no_transaction_and_closes_the_wal_on_cancel(tmp_path):
+    store = Outbox(tmp_path)
+    _defer(store, "first", 0.0)
+    sending = asyncio.Event()
+
+    class Blocking(_Adapter):
+        async def send(self, chat_id, content, **_kwargs):
+            sending.set()
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(recover(store, Blocking(), startup=False))
+    wal = store.path.with_name(store.path.name + "-wal")
+    try:
+        await asyncio.wait_for(sending.wait(), 5)
+        assert wal.exists()
+        # A concurrent writer can still commit while the transport is blocked.
+        await asyncio.to_thread(_defer, store, "second", 0.0)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert not wal.exists()
+    assert [row.turn_id for row in store.pending()] == ["turn-second"]
+
+
+@pytest.mark.asyncio
 async def test_concurrent_recover_passes_are_serialized_per_store(tmp_path):
     store = Outbox(tmp_path)
     for n in range(20):
