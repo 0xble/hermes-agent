@@ -1192,12 +1192,10 @@ async def test_root_message_after_threaded_follow_up_stays_root_while_creation_w
         assert delivered[-1].source.thread_id is None
 
 
-async def _idle_command_lane(monkeypatch, text, *, quick_commands=None, owner_profile=None,
-                             routed_profile=None, quick_by_profile=None, stuck_timeout=None,
-                             start_fails=False, cancel_lane=False):
-    """Run an idle command whose message handler stalls until released (past its route fence, still
-    switching the route to the new session, as ``reset_session`` and topic rebinding do), then
-    returns a reply whose delivery also stalls. Reports what the chat's update lane did: ``held``
+async def _idle_stop_lane(monkeypatch, text="/stop", *, stuck_timeout=None, start_fails=False,
+                          cancel_lane=False):
+    """Run an idle /stop whose message handler stalls until released (past its route fence, still
+    interrupting the old turn), then returns a reply whose delivery also stalls. Reports what the chat's update lane did: ``held``
     (still held while the handler had not returned), ``released_before_delivery`` (free once the
     handler returned, with the reply still going out), ``cancelled`` (the command was cancelled,
     and when: ``cancelled_before_release``)."""
@@ -1211,7 +1209,7 @@ async def _idle_command_lane(monkeypatch, text, *, quick_commands=None, owner_pr
             except asyncio.CancelledError:
                 cancelled.set()
                 raise
-            return "Session reset."
+            return "Stopped."
 
         async def send_final_text(*_args, **_kwargs):
             delivering.set()
@@ -1226,18 +1224,10 @@ async def _idle_command_lane(monkeypatch, text, *, quick_commands=None, owner_pr
                     raise RuntimeError("reaction call failed")
             monkeypatch.setattr(adapter, "_run_processing_hook", failing_hook)
 
-        def resolve_alias(event, profile_name=None):
-            # Like the runner: an explicit profile wins, else the event's routed profile.
-            profile = profile_name or event.source.profile
-            commands = (quick_by_profile or {}).get(profile, {}) if quick_by_profile else (quick_commands or {})
-            return commands.get(event.get_command())
-
-        adapter.gateway_runner = SimpleNamespace(_quick_command_alias_text=resolve_alias)
-        adapter._owner_profile = owner_profile
+        adapter.gateway_runner = SimpleNamespace(_quick_command_alias_text=lambda event, profile_name=None: None)
         if stuck_timeout is not None:
             monkeypatch.setattr(tg_adapter, "_POLLING_ERROR_TASK_STUCK_TIMEOUT", stuck_timeout)
-        source = SessionSource(platform=Platform.TELEGRAM, chat_id="42", chat_type="dm", user_id="88",
-                               profile=routed_profile)
+        source = SessionSource(platform=Platform.TELEGRAM, chat_id="42", chat_type="dm", user_id="88")
         command = MessageEvent(text=text, message_type=MessageType.COMMAND, source=source, message_id="1")
         lane = asyncio.create_task(adapter.handle_message(command))
         await asyncio.wait_for(started.wait(), 5)
@@ -1263,59 +1253,38 @@ async def _idle_command_lane(monkeypatch, text, *, quick_commands=None, owner_pr
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("text,quick_commands", [
-    ("/stop", None),
-    ("/new", None),
-    ("/reset", None),
-    ("/abort", {"abort": "/stop"}),
-    ("/halt", {"halt": "/reset"}),
-    ("/halt", {"halt": "/reset@my_bot"}),  # the runner's get_command() drops the @bot qualifier
-    ("/halt", {"halt": "/RESET"}),
-])
-async def test_update_after_idle_stop_waits_for_the_command_handler(monkeypatch, text, quick_commands):
-    """The chat's lane stays held until an idle /stop, /new or /reset (or an alias of one) has
-    returned from its handler (#7597): past the route fence a reset is still switching the route to
-    the new session, and the next update must neither capture the old route epoch nor land in the
-    session being replaced. It is released before the command's reply is delivered, so the chat is
-    not stalled on a Telegram call."""
-    result = await _idle_command_lane(monkeypatch, text, quick_commands=quick_commands)
-    assert result["held"], "the lane was released before the command's handler returned"
-    assert result["released_before_delivery"], "the lane waited for the command's reply delivery"
+@pytest.mark.parametrize("text", ["/stop", "/STOP", "/stop@my_bot"])
+async def test_update_after_idle_stop_waits_for_the_command_handler(monkeypatch, text):
+    """The chat's lane stays held until an idle /stop has returned from its handler (#7597): the
+    next update must not capture the route epoch the /stop is about to fence. It is released before
+    the command's reply is delivered, so the chat is not stalled on a Telegram call."""
+    result = await _idle_stop_lane(monkeypatch, text)
+    assert result["held"], "the lane was released before the /stop handler returned"
+    assert result["released_before_delivery"], "the lane waited for the /stop reply delivery"
     assert not result["cancelled"]
 
 
 @pytest.mark.asyncio
-async def test_lane_is_released_when_the_command_ends_without_its_handler(monkeypatch):
-    """A command task that ends before its handler runs (a failed processing-start hook) frees the
+async def test_lane_is_released_when_the_stop_ends_without_its_handler(monkeypatch):
+    """A /stop task that ends before its handler runs (a failed processing-start hook) frees the
     lane without being cancelled."""
-    result = await _idle_command_lane(monkeypatch, "/stop", start_fails=True)
+    result = await _idle_stop_lane(monkeypatch, start_fails=True)
     assert not result["cancelled"]
 
 
 @pytest.mark.asyncio
-async def test_command_stalled_in_its_handler_is_cancelled_before_the_lane_is_released(monkeypatch):
-    """A command that never returns must not keep the chat's lane forever, and must not be left
+async def test_stop_stalled_in_its_handler_is_cancelled_before_the_lane_is_released(monkeypatch):
+    """A /stop that never returns must not keep the chat's lane forever, and must not be left
     running to fence over the next update once the lane is released: the lane stops it first. The
     stuck bound is shrunk so expiry is exercised rather than waited out."""
-    result = await _idle_command_lane(monkeypatch, "/reset", stuck_timeout=0.2)
-    assert result["cancelled"], "the lane was released with the command still able to fence later"
+    result = await _idle_stop_lane(monkeypatch, stuck_timeout=0.2)
+    assert result["cancelled"], "the lane was released with the /stop still able to fence later"
 
 
 @pytest.mark.asyncio
 async def test_cancelled_lane_stops_the_command_before_letting_go(monkeypatch):
     """When the update's own handler is cancelled (shutdown, stall recovery) while it holds the lane
-    for an idle command, the command is cancelled before the cancellation propagates: otherwise the
-    processor frees the lane and the next update captures the route epoch the command still fences."""
-    result = await _idle_command_lane(monkeypatch, "/stop", cancel_lane=True)
-    assert result["cancelled_before_release"], "the lane let go with the command still running"
-
-
-@pytest.mark.asyncio
-async def test_idle_alias_resolves_against_the_routed_profile_not_the_receiving_bot(monkeypatch):
-    """A secondary bot can route a chat to another profile, and the runner expands the alias against
-    that routed profile before fencing the route. The lane hold must use the same mapping: here
-    the receiving bot's profile has no /wipe alias but the routed profile maps it to /reset."""
-    result = await _idle_command_lane(
-        monkeypatch, "/wipe", owner_profile="secondary", routed_profile="routed",
-        quick_by_profile={"secondary": {}, "routed": {"wipe": "/reset"}})
-    assert result["held"], "the lane was released before the routed profile's /wipe (/reset) returned"
+    for an idle /stop, the /stop is cancelled before the cancellation propagates: otherwise the
+    processor frees the lane and the next update captures the route epoch the /stop still fences."""
+    result = await _idle_stop_lane(monkeypatch, cancel_lane=True)
+    assert result["cancelled_before_release"], "the lane let go with the /stop still running"

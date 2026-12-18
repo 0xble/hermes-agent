@@ -266,7 +266,7 @@ class MessageEvent:
     _post_turn_goal_identity: Optional[dict] = field(default=None, init=False, repr=False, compare=False)
 
     # Set once the adapter's message handler has returned for this event (or raised), before its reply
-    # is delivered: a /stop, /new or /reset has then fenced and switched its route, on every runner path.
+    # is delivered: an idle /stop has then fenced its route, on every runner path.
     _handled: Optional[asyncio.Event] = field(default=None, init=False, repr=False, compare=False)
 
     def handled_signal(self) -> asyncio.Event:

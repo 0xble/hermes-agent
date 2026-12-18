@@ -3690,27 +3690,26 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         try:
             await apply_root_dm_topic_transfer(self, event)
             await super().handle_message(event)
-            await self._settle_session_reset_command(event)
+            await self._settle_idle_stop(event)
         finally:
             # The base adapter marks queued/held/duplicate events accepted only after handoff;
             # a preparation failure before that leaves the update claim retryable.
             if getattr(event, "_gateway_accepted", False):
                 self._accept_update()
 
-    async def _settle_session_reset_command(self, event: MessageEvent) -> None:
-        """Hold the chat's update lane until an idle /stop, /new or /reset has done its routing work.
+    async def _settle_idle_stop(self, event: MessageEvent) -> None:
+        """Hold the chat's update lane until an idle /stop has done its routing work.
 
-        An idle command is handed to a background session task, so ``handle_message`` returns before
-        the runner fences the route and, for /new and /reset, switches it to the new session. The
-        chat's next update (same lane) would then capture its route epoch first and be cancelled by
-        that fence, or be admitted to the session being replaced. The lane is released once the
-        command's message handler has returned (every runner path, before its reply is delivered)
-        or its task has ended (refused, hook-denied, failed). Otherwise the lane never lets go while
-        the command can still fence: when it stalls for ``_POLLING_ERROR_TASK_STUCK_TIMEOUT``, or
-        this update's handler is itself cancelled, the command is cancelled first. A busy command
-        already ran inline, and other chats' lanes are unaffected.
+        An idle /stop is handed to a background session task, so ``handle_message`` returns before
+        the runner fences the route. The chat's next update (same lane) would then capture its route
+        epoch first and be cancelled by that fence. The lane is released once the command's message
+        handler has returned (idle or runner-busy path, before its reply is delivered) or its task
+        has ended (refused, hook-denied, failed). Otherwise the lane never lets go while the command
+        can still fence: when it stalls for ``_POLLING_ERROR_TASK_STUCK_TIMEOUT``, or this update's
+        handler is itself cancelled, the command is cancelled first. A /stop that found the session
+        busy already ran inline, and other chats' lanes are unaffected.
         """
-        task = self._idle_session_command_task(event)
+        task = self._idle_stop_task(event)
         if task is None:
             return
         handled = event.handled_signal()
@@ -3719,17 +3718,17 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
             await asyncio.wait({task, waiter}, timeout=_POLLING_ERROR_TASK_STUCK_TIMEOUT,
                                return_when=asyncio.FIRST_COMPLETED)
         except asyncio.CancelledError:
-            await self._stop_unsettled_session_command(event, task)
+            await self._stop_unsettled_idle_stop(event, task)
             raise
         finally:
             waiter.cancel()
         if not (handled.is_set() or task.done()):
-            logger.warning("[%s] Idle session command stalled before finishing its routing work; "
+            logger.warning("[%s] Idle /stop stalled before finishing its routing work; "
                            "cancelling it so the chat's next update is not overtaken", self.name)
-            await self._stop_unsettled_session_command(event, task)
+            await self._stop_unsettled_idle_stop(event, task)
 
-    async def _stop_unsettled_session_command(self, event: MessageEvent, task: "asyncio.Task") -> None:
-        """Cancel an idle command whose handler has not returned, so it cannot fence the route after
+    async def _stop_unsettled_idle_stop(self, event: MessageEvent, task: "asyncio.Task") -> None:
+        """Cancel an idle /stop whose handler has not returned, so it cannot fence the route after
         the lane moves on."""
         if event.handled_signal().is_set() or task.done():
             return
