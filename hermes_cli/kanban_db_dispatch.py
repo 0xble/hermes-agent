@@ -2082,7 +2082,8 @@ def configured_max_load_per_cpu() -> Optional[float]:
     try:
         from hermes_cli.config import load_config_readonly
         raw = (load_config_readonly() or {}).get("kanban", {}).get("max_load_per_cpu", DEFAULT_MAX_LOAD_PER_CPU)
-    except Exception:
+    except (ImportError, OSError, ValueError, AttributeError):
+        _kb._log.warning("kanban config unreadable; using the default load guard", exc_info=True)
         return DEFAULT_MAX_LOAD_PER_CPU
     if raw is None:
         return DEFAULT_MAX_LOAD_PER_CPU
@@ -2658,7 +2659,7 @@ def _dispatch_once_locked(
         if result.load_hold is not None and not dry_run:
             try:
                 _record_load_holds(conn, result.load_hold)
-            except Exception:
+            except sqlite3.Error:
                 _kb._log.warning("kanban dispatch: recording load holds failed", exc_info=True)
         return result
 
