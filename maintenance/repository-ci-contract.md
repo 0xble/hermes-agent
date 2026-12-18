@@ -2,19 +2,36 @@
 
 - Fork patch identity: `repository-ci-contract`
 
-`./bin/ci preflight` is fast, credentialless local feedback, including the Fork-Patch ownership check enforced by static; the optional `.githooks/pre-push` hook invokes it (set `HERMES_SKIP_PREFLIGHT=1` to bypass). Existing global `core.hooksPath` takes precedence: this repository does not install or override hooks.
+Run `./bin/ci preflight` for fast local feedback, including fork patch ownership.
+Inspect the final diff before marking a PR ready. Get a second opinion on risky
+changes while CI runs. Resolve findings in the change itself.
 
-`./bin/ci gate <40-character-head-sha>` runs the static and bounded Node PR lanes; `./bin/ci gate <sha> --shard I/8` runs one eighth of the ordinary Linux Python and PR-safe e2e test **files**. The gate workflow runs all eight shards plus static/Node concurrently and `qualification` requires every matrix child to succeed. A standalone `gate <sha>` is no longer a complete PR qualification. `./bin/ci nightly <sha> --shard I/8` reuses the identical partition, while nightly's broad Linux job selects static, full Node, docs, Rust, container lint, upgrade e2e and SQLite torture chamber. The no-selector `nightly <sha>` and existing `setup`, `check`, `full`, `list`, and partial `check --lane` interfaces remain available. Upgrade and torture remain nightly-only; the ordinary Python and safe e2e files run once per profile. No external integration or Docker suites are included. The selector groups files greedily by descending source byte size (path tie-breaker), placing each file in the lowest accumulated-size shard (index tie-breaker); the runner's duration cache is ignored because it is untracked and differs across hosted jobs. The canonical runner retains per-file subprocess isolation, zero file retries and the 300-second ordinary per-file limit; upgrade alone keeps its existing 900-second limit.
+- Opening, reopening or pushing to a PR runs repository guards, static and
+  bounded Node checks, and the prompt comparison. The result is `pr-checks`.
+- Marking a draft ready reuses the result for that commit. [Mergify](../.mergify.yml)
+  queues new same-repository PRs from the owner or CI bot once GitHub Actions
+  passes and any `hold` or `do-not-merge` labels clear. Request the queue explicitly
+  for PRs that predate this rule. The same checks and holds apply.
+- Only the queue's draft batch on `main` runs all 10 Python and E2E shards in
+  addition to the PR checks. Branch protection requires `qualification` on
+  the exact commit that advances `main`. A failed or missing shard blocks it.
+
+`./bin/ci gate <sha>` runs static and bounded Node checks. Add `--shard I/10`
+to select a Python shard instead. The [portable runner](portable-ci.md) uses
+the same partition for nightly and documents timeouts and platform coverage.
+[The workflow](../.github/workflows/gate.yml) owns the complete hosted job list.
 
 All exact-SHA profiles reject a wrong SHA or dirty tracked tree before setup, immediately before checks, and after checks (including failed checks).
 
-The fork's `main` had **no workflow files** at the original CI migration base (`9abae85c03`); its inherited CI workflows were retired earlier. [portable-ci.md](portable-ci.md#coverage-allocation-before-workflow-removal) maps all 36 original files and checks. The migration added `gate.yml` and `nightly.yml`; this change adds native macOS and Windows jobs **only to nightly**, following Brian's approval for the public fork. The PR gate remains Linux-only. The workflows use a pinned Node Linux image, SHA-pinned checkout, exact ref assertion and read-only token permissions. The PR's `qualification` job is the sole aggregation status; do not require a cancelled/skipped lane as success. Nightly's concurrency never cancels an earlier night. Existing upstream-sync automation is external to this repo's current workflows and is not modified.
+The PR and queue jobs run on Linux. [Nightly](../.github/workflows/nightly.yml)
+also covers native macOS and Windows. See the [coverage table](portable-ci.md#coverage-allocation-before-workflow-removal)
+for the upstream workflows these jobs replace.
 
 Before native macOS qualification, nightly provisions a case-sensitive APFS scratch image under `runner.temp` with `scripts/ci/case-sensitive-tmpdir.sh` and exports its printed path as `TMPDIR` through `GITHUB_ENV`. Portable CI creates its isolated home on that volume before probing case sensitivity and places child `TMPDIR` beneath that home. An always-run macOS step detaches by mount path and removes the image and empty directories, including after qualification fails.
 
 | Previously active workflow at last CI-enabled revision | Disposition |
 | --- | --- |
-| `ci.yaml` and reusable `tests.yml`, `lint.yml`, `js-tests.yml`, `rust-tests.yml`, `docs-site-checks.yml`, `docker-lint.yml` | Linux PR gate runs static, six bounded Node checks, and all ordinary Python plus PR-safe E2E files across eight hosted shards; nightly reuses those shards and adds complete Node, upgrade E2E, SQLite torture, docs, Rust and container lint. See `portable-ci.md` for every subcheck. |
+| `ci.yaml` and reusable `tests.yml`, `lint.yml`, `js-tests.yml`, `rust-tests.yml`, `docs-site-checks.yml`, `docker-lint.yml` | Linux PR gate runs static, six bounded Node checks, and all ordinary Python plus PR-safe E2E files across 10 hosted batch shards; nightly reuses those shards and adds complete Node, upgrade E2E, SQLite torture, docs, Rust and container lint. See `portable-ci.md` for every subcheck. |
 | `history-check.yml`, `contributor-check.yml`, `uv-lockfile-check.yml`, `infographic-check.yml`, `profile-artifact-check.yml`, `case-collision-check.yml`, `fork-patch-check.yml`, `plugin-catalog-ci.yml` | Static gate, via the existing source checks. |
 | `tests-os.yml`, `installer-tests.yml`, `windows-venv-e2e.yml` | `nightly.yml` runs `nightly-native` at its exact SHA on hosted `macos-26` (arm64) and `windows-2025-vs2026`, requiring nonempty host-marked tests and the three Windows installer scripts under both PowerShell hosts. Linux cannot qualify these native checks. No Windows/macOS default PR jobs. The six Windows live tests and full installer release integration remain on-demand, not covered by the marked lane. |
 | `nix.yml` | Advisory `nix flake check` remains manual; not a source correctness gate. |
@@ -24,7 +41,9 @@ Before native macOS qualification, nightly provisions a case-sensitive APFS scra
 | `ci-review-comment.yml`, `publish-e2e-evidence.yml` | Trusted presentation/evidence workflows remain retired, not part of gate. No review-comment polling runner is reintroduced. |
 | `lockfile-diff.yml`, `supply-chain-audit.yml`, `review-labels.yml`, `label-rerun.yml`, `osv-scanner.yml`, `js-autofix.yml`, `e2e-desktop.yml` | Dependency bounds and locked setup in static gate; dependency-diff and vulnerability scans remain advisory; custom label/autofix and already-disabled desktop E2E remain retired. |
 
-Cost estimate (billed Linux runner minutes; workload dependent): before retirement the last 30 job-bearing CI runs averaged ~60 min, Nix ~5.6/run, Docker ~1/run, plus review-comment ~4/run across 100 triggers; roughly **70 min/PR**, excluding duplicate push runs and Windows/macOS matrices. The previous focused Linux gate took roughly **6–8 min/PR**. The eight-way PR matrix deliberately spends more aggregate runner-minutes to bound full-suite wall clock; its actual duration and cost must be measured from the trial run, not inferred from this old estimate. Nightly parallel shards replace the formerly serial ~63-minute Linux Python lane, with separate broad and native jobs. The public fork incurs no GitHub-hosted Actions minute charges. The former `CI review comment` workflow started on every `CI` **in_progress** and polled up to 50 minutes; among the last 100 runs its 60 active jobs billed roughly 401 Linux minutes, 61 of them cancelled. Do not revive it. If comments become a requirement, use a completed-event single commenter with no polling and restrict its write privilege to a trusted workflow, not PR-controlled gate code.
+Use the [Actions timings](https://github.com/0xble/hermes-agent/actions/workflows/gate.yml)
+to measure ordinary PRs and merge batches separately. Neither needs a polling
+job to post review comments.
 
 A passing source gate does not certify external integrations, Nix, native installers, image publication, or signed desktop releases. GitHub Actions billing limits may prevent all jobs from starting; until an actual hosted run executes, local verification is evidence only and `qualification` cannot be claimed green.
 
