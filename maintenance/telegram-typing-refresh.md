@@ -1,6 +1,8 @@
 # Telegram typing refresh
 
-The `telegram-typing-refresh-4500ms` patch is retired. The personal profile
+Patch identity: `telegram-typing-refresh-4500ms` (retired).
+
+The personal profile
 uses `platforms.telegram.typing_indicator: false`. Tool progress and the
 cleanup of progress messages are independent display settings.
 

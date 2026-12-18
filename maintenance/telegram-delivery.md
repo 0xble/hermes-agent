@@ -213,7 +213,9 @@ also limit a whole bot. The observed evidence supports a per-chat guard.
 `plugins/platforms/telegram/telegram_flood_cooldown.py` saves per-chat
 deadlines in the profile's `telegram_flood_cooldown_<bot-id>.json` and drains
 pending writes on disconnect. A failed write leaves only the in-process wait.
-The released 300-second clamp undercuts measured multi-hour refusals. Respect
+The gateway warning includes the deadline so the existing flood monitor can
+route an alert before that write completes. The released 300-second clamp
+undercuts measured multi-hour refusals. Respect
 waits up to 24 hours, keep the later deadline for overlapping refusals and
 use the native short clamp for implausible dates restored from disk.
 Compare [upstream PR 125839](https://github.com/NousResearch/hermes-agent/pull/125839).
@@ -256,8 +258,8 @@ share the in-process slot. Keep the gateway's delivery ledger for final replies
 and the bounded retry for short refusals.
 
 **Proof.** `tests/gateway/test_telegram_chat_outbound_budget.py` exercises
-concurrent topics in one chat with a scaled slot and fake transport, verifies
-progress and separate replies, and tests cleanup batching and refusal.
+concurrent topics in one chat at scaled and normal rates using a fake transport. It checks
+progress and separate replies, cleanup batching and refusal.
 `tests/gateway/test_telegram_shared_outbound_budget.py` covers the shared
 slot. Check the private chat separately after activation. Reintroduce a
 narrower guard only if observed traffic demonstrates a gap.
