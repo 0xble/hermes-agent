@@ -483,8 +483,13 @@ class GatewayAgentCacheMixin:
         would clobber it). Best-effort: a failed write must never disrupt a turn. The running-turn
         set also feeds the day's peak of chats running at once (in memory, see shared_metrics_busy)."""
         from gateway.run import _write_runtime_status_quiet
-        _write_runtime_status_quiet(active_agents=self._active_work_count())
-        observe_running_chats(key for key, _ in self._running_agent_items())
+        try:
+            _write_runtime_status_quiet(active_agents=self._active_work_count())
+            observe_running_chats(key for key, _ in self._running_agent_items())
+        except Exception:
+            # Counting runs inside every slot release; a raise here once left a finished turn's
+            # session and lease held for hours (#8065). The next boundary republishes the count.
+            logger.warning("Could not publish the in-flight work count", exc_info=True)
 
     def _release_running_agent_state(
         self, session_key: str, *, run_generation: Optional[int] = None
