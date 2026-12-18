@@ -1764,13 +1764,8 @@ def _profile_runtime_scope(
 
     # One bind: the runtime scope first, then home override, secrets (hydrated under that home
     # unless the caller prepared them off-loop) and the profile's COMPLETE terminal policy, never
-    # ambient TERMINAL_* a prior turn set (first-writer-wins backend leak; #68559). An ingress task
-    # that already loaded this profile's secrets off the loop hands them over instead of re-reading.
-    secrets = prepared_secret_scope
-    if secrets is None and (prepared := _PREPARED_AUTHORIZATION_SCOPE.get()) is not None \
-            and prepared[0] == _home_key(profile_home):
-        secrets = prepared[1]
-    tokens = bind_state(scope_for_profile(profile_home), secrets=secrets,
+    # ambient TERMINAL_* a prior turn set (first-writer-wins backend leak; #68559).
+    tokens = bind_state(scope_for_profile(profile_home), secrets=prepared_secret_scope,
                         hydrate_secrets=hydrate_secrets, terminal_policy=prepared_terminal_scope)
     try:
         yield
@@ -1785,9 +1780,9 @@ async def _async_profile_runtime_scope(profile_home: Path):
         yield
 
 
-# One authorization home's secrets, loaded off the loop for the synchronous gates awaited inside
-# ``prepared_authorization_scope`` (``GatewayRunner._under_authorization_profile`` reads it).
-_PREPARED_AUTHORIZATION_SCOPE: ContextVar[Optional[tuple[str, dict]]] = ContextVar(
+# A busy burst's short-lived commit and observation tasks belong to the same
+# input. A long-lived session drain clears this snapshot before starting.
+_PREPARED_AUTHORIZATION_SCOPE: ContextVar[Optional[tuple[str, tuple, tuple[int, int]]]] = ContextVar(
     "_PREPARED_AUTHORIZATION_SCOPE", default=None)
 
 
@@ -1800,12 +1795,24 @@ async def prepared_authorization_scope(runner, source):
     if home is None:
         yield
         return
-    secrets = await asyncio.to_thread(_load_profile_secret_scope, Path(home))
-    token = _PREPARED_AUTHORIZATION_SCOPE.set((_home_key(home), secrets))
+    from agent.prepared_scopes import remember_prepared
+    from gateway.profile_scope_prefetch import prepare_profile_scope
+    secrets, terminal, generation = await prepare_profile_scope(Path(home))
+    token = _PREPARED_AUTHORIZATION_SCOPE.set((_home_key(home), (secrets, terminal), generation))
     try:
-        yield
+        with remember_prepared(home, (secrets, terminal), generation):
+            yield
     finally:
         _PREPARED_AUTHORIZATION_SCOPE.reset(token)
+
+
+def _prepared_authorization_for(home):
+    """Reuse a burst's profile only until its configuration changes."""
+    prepared = _PREPARED_AUTHORIZATION_SCOPE.get()
+    if prepared is None or prepared[0] != _home_key(home):
+        return None
+    from agent.prepared_scopes import scope_generation
+    return prepared[1] if prepared[2] == scope_generation() else None
 
 
 def _home_key(home) -> str:
@@ -2119,7 +2126,6 @@ from gateway.run_turn import GatewayTurnMixin
 from gateway.run_turn_context_overflow import is_context_overflow_failure_result
 from gateway.run_shutdown import GatewayShutdownMixin, _resolve_gateway_exit_verdict
 from gateway.run_busy import GatewayBusySessionMixin
-from gateway.zero_cut_busy import ZeroCutBusyRoutingMixin
 from gateway.run_config_loaders import GatewayConfigLoadersMixin, resolve_default_runtime_agent_kwargs
 from gateway.run_startup import GatewayStartupMixin, _own_policy_envs
 from gateway.run_watchers import GatewaySessionWatchersMixin
@@ -3249,7 +3255,7 @@ def _instantiate_builtin_adapter(platform: Platform, config: Any) -> Optional[Ba
 class GatewayRunner(
     GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, GatewaySlashCommandsMixin,
     GatewayVoiceMixin, GatewayAdapterLifecycleMixin, GatewayTopicThreadsMixin, GatewayTurnMixin,
-    GatewayShutdownMixin, ZeroCutBusyRoutingMixin, GatewayBusySessionMixin, GatewayConfigLoadersMixin, GatewayStartupMixin,
+    GatewayShutdownMixin, GatewayBusySessionMixin, GatewayConfigLoadersMixin, GatewayStartupMixin,
     GatewaySessionWatchersMixin, GatewayNotificationsMixin, GatewayInboundMixin, GatewayGoalsMixin,
     GatewaySessionControlsMixin, GatewayAgentCacheMixin, GatewayProfileReconcileMixin, GatewayPluginRewireMixin,
     GatewayBackgroundAdmissionMixin):
@@ -5008,9 +5014,7 @@ def _start_gateway_claim_pid_file(force: bool = False) -> bool:
         return False
     atexit.register(remove_pid_file)
     atexit.register(release_gateway_runtime_lock)
-    from gateway.zero_cut_standby import is_standby
-    if not is_standby():
-        _claim_host_gateway_role(force=force)
+    _claim_host_gateway_role(force=force)
     return True
 
 

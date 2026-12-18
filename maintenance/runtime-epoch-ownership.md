@@ -51,8 +51,7 @@ calling-process ownership at the epoch writer and the regression passes without
 the fork guard. Retain temporary-home reservations in tests unless the upstream
 fixture contract supplies them.
 
-Main's foreign-owner and zero-cut successor checks remain additional refusal
-conditions, not permission to skip this reservation. Keep new test fixtures on
+A foreign owner or an uninspectable lock still blocks a claim. Keep new test fixtures on
 the same real temporary-home helper, and retain `HERMES_TEST_ISOLATION` across
 peer launch allowlists so asynchronous authority startup can reserve its home.
 

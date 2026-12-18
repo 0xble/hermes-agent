@@ -42,17 +42,6 @@ approval:
     second_one: "{count} másodperc"
     second_other: "{count} másodperc"
 gateway:
-  attend:
-    usage: "Használat: /attend [duration], /attend off vagy /attend status. Az időtartam legyen pozitív, pl. 30m, 2h, 1h30m vagy 1d. Időtartam nélkül a rögzítés állandó."
-    disabled: "Az aktív használathoz tartozó útválasztás nincs beállítva. Először állítsd be a model.attended értékét."
-    pinned: "Az aktív használat modellje állandóan rögzítve ({model}). A /attend off feloldja. A kifejezett /model-választások továbbra is elsőbbséget élveznek."
-    pinned_timed: "Az aktív használat modellje rögzítve ({model}) {duration} időtartamra, eddig: {until}. A /attend off feloldja. A kifejezett /model-választások továbbra is elsőbbséget élveznek."
-    released: "Az aktív használat modelljének rögzítése feloldva. A {minutes} perces tétlenségi időzítő most indul."
-    status_pinned: "Aktív használat: modell állandóan rögzítve. Jelenlegi útvonal: {model}."
-    status_timed: "Aktív használat: modell még {remaining} időtartamig rögzítve, eddig: {until}. Jelenlegi útvonal: {model}."
-    status_unpinned: "Aktív használat: modell nincs rögzítve. Jelenlegi útvonal: {model}."
-    session_changed: "A munkamenet megváltozott. Futtasd újra a /attend parancsot."
-    configured_model: "beállított útvonal"
   approval_expired: "⚠️ A jóváhagyás lejárt (az ügynök már nem vár). Kérd meg az ügynököt, hogy próbálja újra."
   draining: "⏳ {count} aktív ügynök befejezésére várunk az újraindítás előtt..."
   goal_cleared: "✓ A cél törölve."
@@ -62,9 +51,6 @@ gateway:
   model:
     error_prefix: "Hiba: {error}"
     switched: "Modell átváltva: `{model}`"
-    attended_switched: "⇄ Switched to {model} while you're active."
-    attended_switched_until_idle: "⇄ Switched to {model} while you're active. Back to {idle_model} after {minutes}m idle."
-    attended_switched_back_idle: "⇄ Back to {idle_model} after {minutes}m idle."
     pick_expires: "Expires in {hours}h, then returns to normal routing."
     pick_expired: "⇄ Back to {model}, model pick expired."
     provider_label: "Szolgáltató: {provider}"
@@ -84,7 +70,6 @@ gateway:
     usage_persist: "`/model <name> --global` — megőrzés"
     reset_done: "✓ Model override reset."
     reset_all_done: "✓ Cleared explicit model and reasoning picks for {count} sessions."
-    attended_migrated: "✓ Moved {converted} sessions to @attended. Failures: {failures}{detail}"
     role_set: "✓ Model alias set to {role} (next turn)"
     role_empty: "❌ Model role cannot be empty"
     role_flags_unsupported: "❌ `/model @role` takes no flags (--global, --once, --session, --provider, --reasoning). Set the role alone, then adjust separately."
@@ -1556,8 +1541,6 @@ platform:
     prompt_other: "✏️ Egyéb (írd be a választ)"
     prompt_expired: ⌛ Ez a kérdés már nem vár válaszra. Küldd el a válaszodat normál üzenetként.
 slash:
-  attend:
-    description: "Az aktív használat modelljének állandó vagy időzített rögzítése"
   folded:
     goal-add: "További kritériumok hozzáadása vagy kezelése az aktív célhoz"
     model-runtime: "A codex app-server futtatókörnyezet be-/kikapcsolása OpenAI/Codex modellekhez"

@@ -36,7 +36,7 @@ def reserved_profile_homes(runner):
     return homes
 
 
-async def _build_profile_authority(runner, name, home, *, register, claim=True):
+async def _build_profile_authority(runner, name, home, *, register):
     """One profile's authority against its own ``state.db``; raises when that store is unusable."""
     from gateway.run import _profile_runtime_scope
     from gateway.session_authority import initialize_session_authority
@@ -62,7 +62,7 @@ async def _build_profile_authority(runner, name, home, *, register, claim=True):
         try:
             authority = await initialize_session_authority(
                 runner, profile_id=str(home), instance_id=instance_id, persistence=reference,
-                register=register, claim=claim)
+                register=register)
         except BaseException:
             reference.close()
             registry.remove(home)
@@ -219,14 +219,10 @@ async def initialize_gateway_runtime(runner):
     _write_runtime_status_quiet(client_owned=descriptor['client_owned'])
     registry = SessionAuthorities(homes[0][1], multiplexed=getattr(runner.config, 'multiplex_profiles', False))
     runner.session_authorities = registry
-    # A zero-cut standby boots beside the serving slot, which still owns every store: it builds its
-    # authorities unclaimed and begins their epochs only at promotion (claim_gateway_runtime).
-    from gateway.zero_cut_standby import is_standby
-    claim = not is_standby()
     await _prewarm_profile_stores(runner, homes[1:])
     for index, (name, home) in enumerate(homes):
         try:
-            await _build_profile_authority(runner, name, home, register=index == 0, claim=claim)
+            await _build_profile_authority(runner, name, home, register=index == 0)
         except Exception as exc:
             if index == 0:
                 raise  # the launch profile's store is the process's own; nothing to park it behind
@@ -236,41 +232,7 @@ async def initialize_gateway_runtime(runner):
     # Publish this boot's verdict (an empty map clears a previous run's parked set).
     _record_parked_profiles(parked_profile_map(runner))
     runner.session_ticket_store = TicketStore(instance_id, registry.profile_ids())
-    if claim:
-        await asyncio.to_thread(release_unknown_turn_markers, runner)
-
-
-async def claim_gateway_runtime(runner):
-    """Promotion of a zero-cut standby: begin each authority's epoch, run the startup recovery its
-    boot skipped, then the Bot Chat recovery ``start_gateway_runtime_api`` skipped. Idempotent."""
-    registry = getattr(runner, 'session_authorities', None)
-    if registry is None:
-        return
-    from gateway.run import _profile_runtime_scope
-    from gateway.session_authority import claim_session_authority
-    # The launch profile first: its claim is the point of no return (slot a's epoch goes stale).
-    # A secondary that fails after it is parked as boot parks one, never aborting a promotion
-    # that would leave nothing serving.
-    launch = registry.launch
-    for authority in [launch, *(a for a in registry if a is not None and a is not launch)]:
-        try:
-            with _profile_runtime_scope(Path(authority.profile_id).resolve(), hydrate_secrets=False):  # health: allow ASYNC240 -- carried verbatim from the v0.23.5 merge (upstream code or retained fork code); refactor is follow-up, not part of the sync
-                await claim_session_authority(authority, successor=True)
-        except Exception as exc:
-            if authority is launch:
-                raise
-            await _park_live_secondary(runner, authority, exc, 'promotion epoch claim failed')
-    runner.session_runtime_descriptor['authority_epoch'] = launch.epoch
-    _publish_served_set(runner)
     await asyncio.to_thread(release_unknown_turn_markers, runner)
-    for authority in [a for a in registry if a is not None]:
-        await _recover_profile_bot_mailbox(runner, authority)
-    # Promotion starts deferred secondaries from the served set recorded at boot: re-record it
-    # against the registry, so a profile parked above never gets adapters without an authority.
-    served = getattr(runner, '_served_profile_homes', None)
-    if served is not None and callable(getattr(runner, '_record_served_profiles', None)):
-        runner._record_served_profiles(getattr(runner, '_primary_profile_name', None) or 'default',
-                                       list(served.items()))
 
 
 def release_unknown_turn_markers(runner):

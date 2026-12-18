@@ -1705,8 +1705,7 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
 
     def _stuck_loop_counts_path(self) -> Path:
         from gateway.run import _hermes_home
-        from gateway.gateway_slot import process_slot_filename
-        return _hermes_home / process_slot_filename(self._STUCK_LOOP_FILE)
+        return _hermes_home / self._STUCK_LOOP_FILE
 
     @staticmethod
     def _read_json_counts(path: Path) -> Optional[dict]:
@@ -2144,8 +2143,22 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
 
     def request_restart(self, *, detached: bool = False, via_service: bool = False,
                         reason: Optional[str] = None) -> bool:
-        from gateway.run_shutdown_handover import request_restart
-        return request_restart(self, detached=detached, via_service=via_service, reason=reason)
+        """Record the reason, then wait for a safe restart through the ordinary drain."""
+        if getattr(self, "_client_owned", False) or self._restart_task_started:
+            return False
+        from hermes_cli.restart_reason import current, note
+        self._restart_reason = reason.strip() if isinstance(reason, str) and reason.strip() else current()
+        note(self._restart_reason)
+        # Refuse new turns only once the active-work wait completes; the requesting
+        # turn and any follow-up admitted before that boundary keep being served.
+        from gateway.drain_control import open_restart_wait
+        open_restart_wait(self)  # clients may still answer a turn parked on approval/clarify (#139041)
+        # The restart's after-turn wait is a drain window too: pollers of GET /v1/runs/{id} must see
+        # the boundary from the moment new turns are refused, not only once stop() begins (#115133).
+        self._mark_api_runs_shutdown_requested()
+
+        from gateway.restart_when_idle import request_restart as schedule_restart
+        return schedule_restart(self, detached=detached, via_service=via_service)
 
     def _start_systemd_watchdog(self) -> bool:
         """Start sd_notify only after a configured gateway is truly running."""
@@ -2348,11 +2361,10 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
                     self._s2_note_session_keys.add(_session_key)
             except Exception:
                 continue
-        # Best-effort sends must not eat launchd's stop leash. A completed handover sends no notice.
+        # Best-effort sends must not eat launchd's stop leash.
         from gateway.run import GatewayRunner
         notice_started = time.monotonic()
-        _handover = getattr(self, "_zero_cut_handover_state", None) or {}
-        notice_task = asyncio.create_task(asyncio.sleep(0) if _handover.get("token_lock_released") and not _handover.get("failed") else self._notify_active_sessions_of_shutdown())
+        notice_task = asyncio.create_task(self._notify_active_sessions_of_shutdown())
         if not await GatewayRunner._wait_or_detach(notice_task, 3.0):
             logger.warning("Shutdown notices exceeded 3s total; continuing teardown")
         else:
@@ -2879,10 +2891,8 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
         if not getattr(self, "_client_owned", False):  # Only a daemon recovered prior receipts/counters.
             # Clean-shutdown marker skips crash recovery; timed-out drains leave no marker.
             if not ctx.timed_out and not getattr(self, "_suppress_clean_shutdown_receipt", False):
-                from gateway.zero_cut_standby import is_standby
-                if not is_standby():
-                    with suppress(Exception):
-                        (_hermes_home / ".clean_shutdown").touch()
+                with suppress(Exception):
+                    (_hermes_home / ".clean_shutdown").touch()
             elif not ctx.timed_out:
                 logger.info("Skipping .clean_shutdown marker — startup recovery did not complete")
             else:
@@ -2894,23 +2904,19 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
             if ctx.active_agents:
                 self._increment_restart_failure_counts(set(ctx.active_agents.keys()))
             if self._restart_requested:
-                from gateway.zero_cut_standby import is_standby
-                if not is_standby():
-                    # Stamp restart intent after the drain.
-                    from gateway.restart_loop_guard import record_planned_exit
-                    record_planned_exit()
+                # Stamp restart intent after the drain.
+                from gateway.restart_loop_guard import record_planned_exit
+                record_planned_exit()
             if (self._restart_requested and self._restart_command_source is None
                     and self._home_shutdown_notice != HOME_NOTICE_MUTED):
-                from gateway.zero_cut_standby import is_standby
-                if not is_standby():
-                    # One writer for the marker (gateway/restart_notice.py): the CLI restart stamps the same
-                    # file, and a rename on either side must not strand the other's write.
-                    from gateway.restart_notice import write_planned_restart_marker
-                    with _log_suppressed(logging.DEBUG, "Failed to write planned restart notification marker: %s"):
-                        write_planned_restart_marker(
-                            via_service=bool(self._restart_via_service),
-                            detached=bool(self._restart_detached),
-                        )
+                # One writer for the marker (gateway/restart_notice.py): the CLI restart stamps the same
+                # file, and a rename on either side must not strand the other's write.
+                from gateway.restart_notice import write_planned_restart_marker
+                with _log_suppressed(logging.DEBUG, "Failed to write planned restart notification marker: %s"):
+                    write_planned_restart_marker(
+                        via_service=bool(self._restart_via_service),
+                        detached=bool(self._restart_detached),
+                    )
             if self._restart_requested and self._restart_via_service:
                 # Exit 75 + ``RestartForceExitStatus=75``: systemd replaces us without a racing helper.
                 self._exit_code = GATEWAY_SERVICE_RESTART_EXIT_CODE

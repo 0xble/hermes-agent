@@ -216,9 +216,6 @@ def build_gateway_parser(
     from hermes_cli.restart_reason import for_gateway_restart
     gateway_restart.set_defaults(func=for_gateway_restart(cmd_gateway))
 
-    gateway_subparsers.add_parser(
-        "handover", help="Switch gateway service to the zero-cut standby slot")
-
     guardian = gateway_subparsers.add_parser(
         "guardian", help="Manage the opt-in macOS guardian (install, uninstall, status)",
         description="Manage the independent launchd guardian. Set gateway.guardian.enabled: true "

@@ -320,27 +320,18 @@ def _resolve_channel_runtime(config, source, model, runtime_kwargs, keep_model=F
     return model, runtime_kwargs
 
 
-def _resolve_attended_runtime(attended_route, model, runtime_kwargs, notice):
+def _resolve_role_runtime(route, model, runtime_kwargs, notice):
+    """Use the held alias unless its provider cannot be loaded."""
     from gateway.run import _resolve_runtime_agent_kwargs_for_provider
-    from agent.notice_style import ContextNotice
-    if attended_route and attended_route.get("active"):
-        attended_model = attended_route.get("model") or model
-        attended_provider = attended_route.get("provider") or ""
-        if attended_provider:
-            try:
-                runtime_kwargs = _resolve_runtime_agent_kwargs_for_provider(
-                    attended_provider, target_model=attended_model or None,
-                )
-                provider_model = runtime_kwargs.pop("model", None)
-                if provider_model and not attended_route.get("model"):
-                    attended_model = provider_model
-                model = attended_model
-            except Exception as exc:  # health: allow BLE001 -- preserve the attended fallback boundary for every provider-resolution failure
-                logger.warning("Attended route %s unavailable: %s", attended_provider, exc)
-                notice = ContextNotice(f"⚠️ Attended model unavailable; staying on {model}.")
-        else:
-            model = attended_model
-    return model, runtime_kwargs, notice
+    if route.provider:
+        try:
+            runtime_kwargs = _resolve_runtime_agent_kwargs_for_provider(route.provider, target_model=route.model)
+            runtime_kwargs.pop("model", None)
+        except Exception as exc:  # health: allow BLE001 -- preserve provider fallback for held aliases
+            from agent.notice_style import ContextNotice
+            logger.warning("Model role provider %s unavailable: %s", route.provider, exc)
+            return model, runtime_kwargs, ContextNotice(f"Model alias unavailable. Staying on {model}.")
+    return route.model, runtime_kwargs, notice
 
 
 def load_runtime_for_source(runner, **kwargs):
@@ -352,7 +343,7 @@ def load_runtime_for_source(runner, **kwargs):
     return runner._load_session_agent_runtime(**kwargs, config=config)
 
 
-def load_session_agent_runtime(*, runner=None, source, skey, user_config, config, override, last_model, attended_route):
+def load_session_agent_runtime(*, runner=None, source, skey, user_config, config, override, last_model, model_role=None):
     """Resolve a detached route snapshot; the caller owns the session-state commit."""
     from gateway.run import (
         _resolve_gateway_model,
@@ -434,10 +425,14 @@ def load_session_agent_runtime(*, runner=None, source, skey, user_config, config
     model, runtime_kwargs = _resolve_channel_runtime(config, source, model, runtime_kwargs, keep_model=fell_back)
     if ch and ch.provider:
         notice, fell_back = None, False
-    before_attended = runtime_kwargs
-    model, runtime_kwargs, notice = _resolve_attended_runtime(attended_route, model, runtime_kwargs, notice)
-    if runtime_kwargs is not before_attended:
-        notice, fell_back = None, False
+    if model_role:
+        from gateway.model_pick import resolve_model_role
+        route = resolve_model_role(model_role, override, user_config)
+        if route is not None:
+            before_role = runtime_kwargs
+            model, runtime_kwargs, notice = _resolve_role_runtime(route, model, runtime_kwargs, notice)
+            if runtime_kwargs is not before_role:
+                notice, fell_back = None, False
 
     if override and skey and not fell_back:
         model, runtime_kwargs = GatewayAgentCacheMixin._apply_model_override(override, model, runtime_kwargs)
@@ -468,11 +463,11 @@ class GatewayTurnPrepareMixin:
     ) -> tuple[str, dict]:
         """Resolve model/runtime for a session.
 
-        Priority (highest first): launch policy → session ``/model`` → ``channel_overrides`` → global
+        Priority (highest first): launch policy → session ``/model`` → held alias → ``channel_overrides`` → global
         config/env (``_resolve_gateway_model(user_config)`` and default provider resolution).
         ``fallback=False`` keeps a launch-policy session on its own route (see
         ``_resolve_policy_agent_runtime``)."""
-        from gateway.attended_model import parse_attended_config
+        from gateway.model_pick import selected_role
         from gateway.session_policy import policy_for_source
         # Every exit path starts clean: a stale notice must never attach to another session's next
         # turn (#74349). Set again below only when THIS resolution fell back.
@@ -489,24 +484,15 @@ class GatewayTurnPrepareMixin:
                 self, policy, fallback=fallback,
                 session_key=self._resolve_session_key_or_none(source, session_key), record_notice=record_notice)
         skey = self._resolve_session_key_or_none(source, session_key)
-        if record_notice:
-            self._last_attended_decision = None
         if record_notice and skey and assignment is None:
             self._rehydrate_session_model_override(skey)
-            self._expire_attended_temporary_picks(skey, user_config)
-            if parse_attended_config(user_config or {}).enabled:
-                state = self._session_state(skey)
-                state.conversation.pre_agent_fallback_notice = None
+            self._expire_timed_model_pick(skey)
         override, last_model, _ = self._snapshot_session_runtime_state(skey)
         if assignment is not None:
             override = assignment.get("override")
-        attended_route = self._attended_route_for_session(
-            source=source, session_key=skey, user_config=user_config, override=override,
-            last_model=last_model, assignment=assignment, record_notice=record_notice,
-        )
         resolved = load_runtime_for_source(
             self, source=source, skey=skey, user_config=user_config,
-            override=override, last_model=last_model, attended_route=attended_route,
+            override=override, last_model=last_model, model_role=selected_role(self, skey, assignment),
         )
         if not record_notice:
             return resolved[:2]
@@ -831,25 +817,12 @@ class GatewayTurnPrepareMixin:
             session_entry.was_auto_reset = False
 
         _is_fresh_reset = getattr(session_entry, "is_fresh_reset", False)
-        attended_enabled = False
-        with suppress(Exception):
-            from gateway.run import _load_gateway_config
-            from gateway.attended_model import parse_attended_config
-            attended_enabled = parse_attended_config(_load_gateway_config()).enabled
-        attended_new_session = getattr(
-            self._session_state(session_key).conversation, "attended_new_session", False,
-        )
-        from gateway.session_state import session_opening_pending
-        _is_new_session = _was_auto_reset or session_opening_pending(
-            session_entry, attended_new_session=attended_enabled and attended_new_session,
-        )
+        _is_new_session = _was_auto_reset or _is_fresh_reset or session_entry.created_at == session_entry.updated_at
         # Consume is_fresh_reset so it doesn't leak onto later messages in the same session.
         if _is_fresh_reset:
             # See #6508.
             session_entry.is_fresh_reset = False
         if _is_new_session:
-            if attended_enabled:
-                self._session_state(session_key).conversation.attended_new_session = True
             await self.hooks.emit("session:start", {
                 "platform": source.platform.value if source.platform else "",
                 "user_id": source.user_id,

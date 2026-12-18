@@ -215,7 +215,5 @@ async def start_gateway_runtime_api(runner, *, address_wait: float = WEBAPP_ADDR
     runner.session_runtime_descriptor['api_origin'] = runner.session_api.api_origin
     if getattr(runner, "_client_owned", False):
         return
-    from gateway.session_authority import UNCLAIMED_EPOCH
     for authority in run_runtime._authorities(runner):
-        if getattr(authority, 'epoch', None) != UNCLAIMED_EPOCH:  # a standby recovers it at promotion
-            await run_runtime._recover_profile_bot_mailbox(runner, authority)
+        await run_runtime._recover_profile_bot_mailbox(runner, authority)

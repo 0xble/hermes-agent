@@ -52,10 +52,8 @@ from gateway.run_inbound_unauthorized import (
     UnauthorizedOwnerNotifier, pairing_code_reply, pairing_profile_arg, pairing_rate_limited_reply,
     unauthorized_owner_hint,
 )
-from gateway.attended_model import is_genuine_user_message
 from gateway.session import SessionSource, build_session_context, label_shared_sender
 from gateway.turn_lease import TurnLeaseTimeoutError
-from gateway.zero_cut_handover_drain import handover_accepts_received, handover_runs_admission
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from hermes_cli.observability.shared_metrics_busy import (
     note_busy_admitting, note_busy_outcome, settle_busy_arrival, stamp_busy_arrival)
@@ -910,7 +908,7 @@ class GatewayInboundMixin(
         """Evict the in-memory turn slot of a session whose durable row was ended while the gateway
         lived (``ws_orphan_reap`` / ``agent_close``): otherwise the fast-path queues every next
         message into the dead runtime. The cold path re-attaches via ``get_or_create_session``."""
-        # Awaited by the zero-cut busy path and the session authority: the probe waits on the
+        # Awaited by the busy path and the session authority: the probe waits on the
         # session-store lock, so it runs off the loop and re-checks the slot it judged (#153063).
         await evict_reaped_agent_off_loop(self, _quick_key)
 
@@ -1272,15 +1270,13 @@ class GatewayInboundMixin(
         """Fast-path while this session's agent is running: interrupt by default (minimal latency);
         busy_input_mode queue/steer, subagent and compression protection demote to queue."""
         # Steered input can stay in this turn and never reach turn-start admission.
-        schedule_activity: Any = getattr(self, "_schedule_attended_user_activity", None)
-        if callable(schedule_activity):
-            schedule_activity(event, source, _quick_key)
+        from gateway.reply_latency import record_received
+        record_received(event)
         if turn_origin_for_event(event) == "user":  # a queued restart resume's preclaim may hold this slot
             self._promote_background_admission(_quick_key)
         from gateway.run import _AGENT_PENDING_SENTINEL
         if (self._draining and not self._hm_is_registered_command(event)
-                and getattr(event, "_admitted_before_drain", False) is not True
-                and not handover_accepts_received(self, source) and not handover_runs_admission(self)):
+                and getattr(event, "_admitted_before_drain", False) is not True):
             if await self._route_plaintext_approval_while_busy(event, _quick_key):
                 return None
             self._preserve_drain_event(_quick_key, event)
@@ -1703,8 +1699,7 @@ class GatewayInboundMixin(
         """Drain gate, user-defined quick commands (exec/alias) and plugin slash commands →
         ``(handled, result, command)``; an alias quick command rewrites ``command``."""
         if (self._draining and not self._hm_is_registered_command(event)
-                and getattr(event, "_admitted_before_drain", False) is not True
-                and not handover_accepts_received(self, source) and not handover_runs_admission(self)):
+                and getattr(event, "_admitted_before_drain", False) is not True):
             self._preserve_drain_event(self._session_key_for_source(source), event)
             return True, None, command
 
@@ -2013,91 +2008,6 @@ class GatewayInboundMixin(
             logger.debug("FIFO orphan rescue pre-claim failed for %s", _quick_key, exc_info=True)
             return event, source, is_internal
 
-    def _schedule_attended_user_activity(self, event, source, session_key: str, *, profile_scope=None):
-        """Keep receipt-time bookkeeping alive without delaying busy input or commands.
-
-        ``profile_scope`` is a zero-argument factory for an async profile scope, entered inside
-        the background task. Callers on a receive loop that hold no scope use it, so secret
-        hydration never runs before the input returns."""
-        if not is_genuine_user_message(event) or getattr(event, "_attended_activity_marked", False):
-            return
-        if getattr(event, "_attended_activity_task", None) is not None:
-            return
-        from gateway.reply_latency import record_received
-        record_received(event)
-        mark = self._mark_attended_user_activity
-        if profile_scope is None:
-            work = mark(event, source, session_key, retry_on_failure=True)
-        else:
-            async def scoped():
-                async with profile_scope():
-                    return await mark(event, source, session_key, retry_on_failure=True)
-            work = scoped()
-        task = asyncio.create_task(work)
-        event._attended_activity_task = task
-        self._retain_background_task(task)
-
-    async def _mark_attended_user_activity(
-        self, event, source, session_key: str | None = None, *, retry_on_failure: bool = False,
-    ) -> bool:
-        """Persist genuine Brian activity only for an existing session when attended routing is enabled."""
-        if not is_genuine_user_message(event):
-            return False
-        if getattr(event, "_attended_activity_marked", False):
-            return True
-        pending = getattr(event, "_attended_activity_task", None)
-        if pending is not None and pending is not asyncio.current_task():
-            try:
-                await asyncio.shield(pending)
-            except asyncio.CancelledError:
-                if not pending.cancelled():
-                    raise
-            except Exception:
-                logger.debug("attended-model receipt task failed", exc_info=True)
-            if getattr(event, "_attended_activity_marked", False):
-                return True
-        from gateway.reply_latency import record_received
-        record_received(event)
-        stamp = event._attended_activity_received_at
-        try:
-            from datetime import datetime
-            from gateway.run import _load_gateway_config
-            from gateway.attended_model import parse_attended_config
-            attended_cfg = await asyncio.to_thread(
-                lambda: parse_attended_config(_load_gateway_config()),
-            )
-            if not attended_cfg.enabled:
-                return False
-            if not session_key:
-                session_key = self._session_key_for_source(source)
-            if not session_key:
-                return False
-            entry = await self.async_session_store.lookup_by_session_key(session_key)
-            if entry is None:
-                return False
-            state = self._session_state(session_key)
-            from gateway.session_state import session_opening_pending
-            if attended_cfg.start_new_sessions and session_opening_pending(
-                entry, attended_new_session=state.conversation.attended_new_session,
-            ):
-                # Preserve the creation boundary before mark_user_activity updates updated_at.
-                state.conversation.attended_new_session = True
-            await self.async_session_store.mark_user_activity(
-                entry.session_key, when=datetime.fromtimestamp(stamp),
-            )
-            previous = state.conversation.last_user_activity_at
-            if previous is None or stamp > previous:
-                state.conversation.last_user_activity_at = stamp
-            event._attended_activity_marked = True
-            return True
-        except Exception:
-            logger.debug("attended-model activity stamp failed", exc_info=True)
-            if retry_on_failure:
-                # Steering consumes the event, so only ordinary failures retry here.
-                # False eligibility results and task cancellation are terminal.
-                return await self._mark_attended_user_activity(event, source, session_key)
-            return False
-
     async def _handle_message(self, event: MessageEvent) -> Optional[str]:
         from agent.delegation_context import top_level_delegation_context
         from gateway.incognito import event_scope, transition_pending, slash_refusal
@@ -2233,12 +2143,10 @@ class GatewayInboundMixin(
             # here would send it a second time.
             return None
         if (self._draining and not self._hm_is_registered_command(event)
-                and getattr(event, "_admitted_before_drain", False) is not True
-                and not handover_accepts_received(self, source) and not handover_runs_admission(self)):
+                and getattr(event, "_admitted_before_drain", False) is not True):
             from gateway.session_retry_admission import refuse_deferred_retry
             refuse_deferred_retry(event)
             session_key = self._session_key_for_source(source)
-            self._schedule_attended_user_activity(event, source, session_key)
             self._preserve_drain_event(session_key, event)
             return None
         # Expand alias quick commands before the running-session split (fork patch: the idle
@@ -2246,7 +2154,6 @@ class GatewayInboundMixin(
         alias_text = self._quick_command_alias_text(event)
         if alias_text is not None:
             event.text = alias_text
-        _attended_activity_marked = False
         if not is_internal:
             from hermes_cli.observability.shared_metrics_events import record_gateway_slash_command
             record_gateway_slash_command(event)
@@ -2263,35 +2170,23 @@ class GatewayInboundMixin(
         if _answered:
             return _reply
 
-        # Routed profile authorities own non-command external turns. Busy preemption still
-        # applies before durable FIFO admission; the fork's zero-cut busy path remains below
-        # for in-process ownership.
+        # Profile authorities own external non-command turns before local busy handling.
         _owned, _authority_reply = await self._hm_authority_admission(
             event, source, _quick_key, is_internal,
         )
         if _owned:
             return _authority_reply
 
-        from gateway.zero_cut_busy import handle_local_busy, queue_foreign_owner, _NOT_HANDLED
-        if await queue_foreign_owner(self, event, _quick_key):
-            return None
-        _busy_result = await handle_local_busy(self, event, source, _quick_key)
-        if _busy_result is not _NOT_HANDLED:
-            return _busy_result
+        self._hm_evict_idle_stale_agent(_quick_key)
+        if self._is_session_running(_quick_key):
+            await self._hm_evict_reaped_agent(_quick_key)
+        if self._is_session_running(_quick_key):
+            return await self._hm_handle_running_session_message(event, source, _quick_key)
 
-        # Dispatch idle commands before the attended activity bookkeeping.  The disabled path must
-        # retain the pre-feature command latency: checking the opt-in config here would otherwise add
-        # a worker hop before every /command and can miss the adapter's bounded response window.
         _handled, _result = await self._hm_dispatch_idle_commands(event, source, _quick_key)
         if _handled:
-            # Activity bookkeeping is telemetry for an already-dispatched command.  Do not hold the
-            # adapter's bounded command response on the opt-in config/store worker hop.
-            self._schedule_attended_user_activity(event, source, _quick_key)
             return _result
 
-        # Non-command messages are stamped after the session slot is claimed, immediately before
-        # model resolution. Awaiting the store lookup before the claim reopens the duplicate-agent
-        # race that the pending sentinel is designed to close.
         if self._is_session_running(_quick_key):
             return await self._hm_handle_running_session_message(event, source, _quick_key)
 
@@ -2308,9 +2203,7 @@ class GatewayInboundMixin(
             if self._is_session_running(_quick_key):
                 # The passive check awaits; a turn that started meanwhile owns the session now.
                 return await self._hm_handle_running_session_message(event, source, _quick_key)
-            # External input stays closed; the released owner may finish its committed FIFO.
-            if (self._external_drain_active and not handover_accepts_received(self, source)
-                    and not handover_runs_admission(self)):
+            if self._external_drain_active:
                 logger.info("Refusing new turn for session %s — external drain active.", _quick_key)
                 return t("gateway.busy.draining_maintenance")
 
@@ -2381,11 +2274,6 @@ class GatewayInboundMixin(
         from gateway.session_ingress import executing_admission
         _preserve_lease_wait_on_shutdown = False
         try:
-            # Mark genuine user activity inside the claimed turn, before resolving the model. This
-            # preserves the attended route's same-turn semantics without delaying the sentinel claim.
-            _attended_activity_marked = await self._mark_attended_user_activity(event, source, _quick_key)
-            if _attended_activity_marked:
-                event._attended_activity_marked = True
             from gateway.session_moa_turn import arm_admitted_moa
             arm_admitted_moa(self, _quick_key, event)  # restored by the finally below
             if not is_internal and not executing_admission.get():  # fail-open plugin consume, inside the claimed slot (#129958)
@@ -2430,9 +2318,6 @@ class GatewayInboundMixin(
             )
             raise
         finally:
-            with suppress(Exception):
-                self._session_state(_quick_key).conversation.attended_new_session = False
-                self._session_state(getattr(event, "_hermes_attended_session_key", _quick_key)).conversation.attended_new_session = False
             try:
                 # One-shot restore runs on every exit; the generation guard ignores displaced turns.
                 self._restore_pending_one_turn_model_override(_quick_key, _run_generation)

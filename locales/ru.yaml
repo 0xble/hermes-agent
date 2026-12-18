@@ -42,17 +42,6 @@ approval:
     second_one: "{count} секунда"
     second_other: "{count} сек"
 gateway:
-  attend:
-    usage: "Использование: /attend [duration], /attend off или /attend status. Длительность должна быть положительной, например 30m, 2h, 1h30m или 1d. Без длительности закрепление бессрочное."
-    disabled: "Маршрутизация при активной работе не настроена. Сначала задайте model.attended."
-    pinned: "Бессрочно закреплена модель для активной работы ({model}). /attend off отменяет закрепление. Явный выбор через /model по-прежнему имеет приоритет."
-    pinned_timed: "Модель для активной работы ({model}) закреплена на {duration}, до {until}. /attend off отменяет закрепление. Явный выбор через /model по-прежнему имеет приоритет."
-    released: "Закрепление модели для активной работы отменено. Таймер бездействия на {minutes} мин. запускается сейчас."
-    status_pinned: "Активная работа: модель закреплена бессрочно. Текущий маршрут: {model}."
-    status_timed: "Активная работа: модель закреплена ещё на {remaining}, до {until}. Текущий маршрут: {model}."
-    status_unpinned: "Активная работа: модель не закреплена. Текущий маршрут: {model}."
-    session_changed: "Сеанс изменился. Выполните /attend ещё раз."
-    configured_model: "настроенный маршрут"
   approval_expired: "⚠️ Срок одобрения истёк (агент больше не ожидает). Попросите агента повторить попытку."
   draining: "⏳ Ожидание завершения {count} активных агент(ов) перед перезапуском..."
   goal_cleared: "✓ Цель очищена."
@@ -62,9 +51,6 @@ gateway:
   model:
     error_prefix: "Ошибка: {error}"
     switched: "Модель изменена на `{model}`"
-    attended_switched: "⇄ Switched to {model} while you're active."
-    attended_switched_until_idle: "⇄ Switched to {model} while you're active. Back to {idle_model} after {minutes}m idle."
-    attended_switched_back_idle: "⇄ Back to {idle_model} after {minutes}m idle."
     pick_expires: "Expires in {hours}h, then returns to normal routing."
     pick_expired: "⇄ Back to {model}, model pick expired."
     provider_label: "Провайдер: {provider}"
@@ -84,7 +70,6 @@ gateway:
     usage_persist: "`/model <name> --global` — сохранить навсегда"
     reset_done: "✓ Model override reset."
     reset_all_done: "✓ Cleared explicit model and reasoning picks for {count} sessions."
-    attended_migrated: "✓ Moved {converted} sessions to @attended. Failures: {failures}{detail}"
     role_set: "✓ Model alias set to {role} (next turn)"
     role_empty: "❌ Model role cannot be empty"
     role_flags_unsupported: "❌ `/model @role` takes no flags (--global, --once, --session, --provider, --reasoning). Set the role alone, then adjust separately."
@@ -1539,8 +1524,6 @@ platform:
     prompt_other: "✏️ Другое (ввести ответ)"
     prompt_expired: ⌛ Этот запрос больше не ожидает ответа. Отправьте ответ обычным сообщением.
 slash:
-  attend:
-    description: "Закрепить модель для активной работы бессрочно или на заданное время"
   folded:
     goal-add: "Добавить дополнительные критерии к активной цели или управлять ими"
     model-runtime: "Переключить среду codex app-server для моделей OpenAI/Codex"

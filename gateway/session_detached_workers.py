@@ -183,19 +183,6 @@ def spare_live_workers(authority, epoch):
     return spared
 
 
-def hand_off_workers(runner):
-    """A zero-cut handover, before it releases ownership: hand every running detachable worker to
-    the successor, as a stopping owner does (``stop_authority_turns``). The successor claims the
-    epoch while this slot still finishes its other turns, and a worker still on this slot's pipe is
-    not listening when the successor reattaches. A worker a Stop reached is left to settle here."""
-    from gateway.session_authorities import all_authorities
-    for authority in all_authorities(runner):
-        for worker in list(getattr(authority, '_managed_workers', {}).values()):
-            if (getattr(worker, 'detachable', False) and not worker.handed_off
-                    and not worker.closed.is_set() and not worker.stop.is_set()):
-                worker.hand_off()
-
-
 async def resume_live_workers(authority, records):
     """Run each spared turn as its session's drain (after ``recover_local_sessions``). A turn with
     no restored session to run in is lost as before: ``unknown``, and its worker ended."""

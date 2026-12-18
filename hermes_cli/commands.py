@@ -188,8 +188,6 @@ COMMAND_REGISTRY: list[CommandDef] = [
     # Configuration
     CommandDef("config", "Show current configuration", "Configuration",
                cli_only=True),
-    CommandDef("attend", "Pin the attended model permanently or for a duration", "Configuration",
-               gateway_only=True, args_hint="[duration|off|status]", subcommands=("off", "status"), busy_policy="dispatch"),
     CommandDef("model", "Switch model (session-scoped; --global to persist)", "Configuration",
                args_hint="[model|reset] [--provider name] [--reasoning level] [--global|--session|--once] [--refresh] [--all] | --runtime [auto|codex_app_server]",
                folded_hints=(("model-runtime", "--runtime [auto|codex_app_server]"),),

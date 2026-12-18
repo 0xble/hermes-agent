@@ -42,17 +42,6 @@ approval:
     second_one: "{count} segundo"
     second_other: "{count} segundos"
 gateway:
-  attend:
-    usage: "Uso: /attend [duration], /attend off ou /attend status. A duração deve ser positiva, por exemplo 30m, 2h, 1h30m ou 1d. Sem duração, a fixação é permanente."
-    disabled: "O roteamento durante o uso ativo não está configurado. Configure primeiro model.attended."
-    pinned: "Modelo para uso ativo fixado permanentemente ({model}). Use /attend off para liberá-lo. As escolhas explícitas com /model continuam tendo prioridade."
-    pinned_timed: "Modelo para uso ativo fixado ({model}) por {duration}, até {until}. Use /attend off para liberá-lo. As escolhas explícitas com /model continuam tendo prioridade."
-    released: "Modelo para uso ativo liberado. O temporizador de inatividade de {minutes} minutos começa agora."
-    status_pinned: "Uso ativo: modelo fixado permanentemente. Rota atual: {model}."
-    status_timed: "Uso ativo: modelo fixado por mais {remaining}, até {until}. Rota atual: {model}."
-    status_unpinned: "Uso ativo: modelo não fixado. Rota atual: {model}."
-    session_changed: "A sessão mudou. Execute /attend novamente."
-    configured_model: "rota configurada"
   approval_expired: "⚠️ A aprovação expirou (o agente já não está à espera). Peça ao agente para tentar novamente."
   draining: "⏳ A aguardar que {count} agente(s) ativo(s) terminem antes de reiniciar..."
   goal_cleared: "✓ Objetivo removido."
@@ -62,9 +51,6 @@ gateway:
   model:
     error_prefix: "Erro: {error}"
     switched: "Modelo alterado para `{model}`"
-    attended_switched: "⇄ Switched to {model} while you're active."
-    attended_switched_until_idle: "⇄ Switched to {model} while you're active. Back to {idle_model} after {minutes}m idle."
-    attended_switched_back_idle: "⇄ Back to {idle_model} after {minutes}m idle."
     pick_expires: "Expires in {hours}h, then returns to normal routing."
     pick_expired: "⇄ Back to {model}, model pick expired."
     provider_label: "Fornecedor: {provider}"
@@ -84,7 +70,6 @@ gateway:
     usage_persist: "`/model <name> --global` — guardar permanentemente"
     reset_done: "✓ Model override reset."
     reset_all_done: "✓ Cleared explicit model and reasoning picks for {count} sessions."
-    attended_migrated: "✓ Moved {converted} sessions to @attended. Failures: {failures}{detail}"
     role_set: "✓ Model alias set to {role} (next turn)"
     role_empty: "❌ Model role cannot be empty"
     role_flags_unsupported: "❌ `/model @role` takes no flags (--global, --once, --session, --provider, --reasoning). Set the role alone, then adjust separately."
@@ -1539,8 +1524,6 @@ platform:
     prompt_other: "✏️ Outro (digitar resposta)"
     prompt_expired: ⌛ Essa solicitação não está mais aguardando resposta. Envie sua resposta como uma mensagem normal.
 slash:
-  attend:
-    description: "Fixar o modelo para uso ativo permanentemente ou por uma duração"
   folded:
     goal-add: "Adicionar ou gerenciar critérios extras no objetivo ativo"
     model-runtime: "Alternar o runtime codex app-server para modelos OpenAI/Codex"

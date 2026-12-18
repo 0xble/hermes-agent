@@ -455,31 +455,16 @@ class GatewayConfigLoadersMixin:
                 if profile_home is None
                 else loader(model, profile_home=profile_home)
             ) or {}
-        # Attended routing is resolved in one place. Do not independently inspect
-        # activity here: the runtime and reasoning paths must make the same choice.
-        resolver = getattr(self, "_attended_resolution_for_session", None)
-        if callable(resolver) and resolved_session_key and user_config is not None:
-            try:
-                from gateway.attended_model import parse_attended_config
-                attended_cfg = parse_attended_config(user_config)
-                attended_baseline = {}
-                if attended_cfg.enabled and attended_cfg.model:
-                    attended_baseline = (
-                        loader(attended_cfg.model, profile_home=profile_home, config=user_config)
-                    ) or {}
-                decision = resolver(
-                    source=source, session_key=resolved_session_key,
-                    user_config=user_config,
-                    override=self._session_model_override(resolved_session_key),
-                    default_reasoning=baseline or {},
-                    attended_reasoning=attended_baseline, assignment=assignment,
-                )
-                effort = getattr(decision, "reasoning_effort", "") if decision is not None else ""
-                if effort:
+        if resolved_session_key and user_config is not None:
+            from gateway.model_pick import resolve_model_role, selected_role
+            role = selected_role(self, resolved_session_key, assignment)
+            if role:
+                pick = (assignment.get("override") if assignment is not None
+                        else self._session_model_override(resolved_session_key))
+                route = resolve_model_role(role, pick, user_config)
+                if route and route.reasoning_effort != "":
                     from hermes_constants import parse_reasoning_effort
-                    return parse_reasoning_effort(effort)
-            except Exception:
-                logger.debug("attended reasoning resolution failed", exc_info=True)
+                    return parse_reasoning_effort(route.reasoning_effort)
         return baseline
 
     def _session_reasoning_override(self, session_key: Optional[str]) -> dict | None:

@@ -73,7 +73,7 @@ def _stub_turn(runner, monkeypatch, ctx, result):
     monkeypatch.setattr("gateway.run_turn_runner.run_turn_stream_consumer", AsyncMock())
     runner._run_agent_schedule_bubble_cleanup = MagicMock()
     runner._rehydrate_session_model_selection_async = AsyncMock()
-    runner._expire_attended_temporary_picks_async = AsyncMock()
+    runner._expire_timed_model_pick_async = AsyncMock()
     runner._rehydrate_session_model_override_async = AsyncMock()
     runner._session_reasoning_override_async = AsyncMock(return_value=None)
     disp = SimpleNamespace(user_config={}, needs_progress_queue=False, log_mode_enabled=False, _native_slack_task_cards=False)

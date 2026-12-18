@@ -391,7 +391,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         from gateway.session_retirement import touch_restored
         touch_restored(self, ref.session_id)  # a rename or a read brought a retired one back
 
-    def _require_admission_open(self, *, queue_only=False, owned_work=False):
+    def _require_admission_open(self, *, queue_only=False):
         """``queue_only``: the caller only COMMITS a queued row (never claims or runs it). A restart's
         after-turn wait accepts those (#139041): the row is durable FIFO input the next owner runs
         exactly once, while this owner's claim path stays refused."""
@@ -399,21 +399,18 @@ class SessionAuthority(SessionAuthorityDrainMixin):
             raise AuthorityRefusal('runtime_draining')
         if self.runner._draining:
             from gateway.drain_control import restart_wait_open
-            from gateway.zero_cut_handover_drain import handover_runs_followups
-            if not ((queue_only and restart_wait_open(self.runner))
-                    or (owned_work and handover_runs_followups(self.runner))):
+            if not (queue_only and restart_wait_open(self.runner)):
                 raise AuthorityRefusal('runtime_draining')
 
-    def gate_refusal(self, check=None, *, queue_only=False, owned_work=False):
+    def gate_refusal(self, check=None, *, queue_only=False):
         """The admission gate as the callable ``gate`` an admission, claim or binding verb takes. The store
         reads it at the gate's point inside the write, on every attempt, so a drain, retirement or route
         fence (*check*) that begins while the write waits on the writer still refuses it. It answers the
         refusal ``_require_admission_open`` (then *check*) raises, else None, and reads owner memory only.
-        ``owned_work``: input this owner already holds (an automation follow-up, the FIFO's own claim) a
-        zero-cut handover keeps running."""
+        """
         def gate():
             try:
-                self._require_admission_open(queue_only=queue_only, owned_work=owned_work)
+                self._require_admission_open(queue_only=queue_only)
                 if check is not None:
                     check()
             except AuthorityRefusal as exc:
@@ -708,13 +705,13 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         schedule_pause_announcement(self, ref, reason)
         return True
 
-    async def admit_automation(self, adapter, event, identity, replaces=None, fold=None, *, replay=None, owned_work=False,
+    async def admit_automation(self, adapter, event, identity, replaces=None, fold=None, *, replay=None,
                                goal_wait=None, check=None, unique_request=False, relay_topic=False):
         from gateway.admission_canary import refusal_evidence
         from gateway.session_automation import admit_automation
         with refusal_evidence('automation', identity):
             return await admit_automation(self, adapter, event, identity, replaces, fold, replay=replay,
-                                          owned_work=owned_work, goal_wait=goal_wait, check=check, unique_request=unique_request, relay_topic=relay_topic)
+                                          goal_wait=goal_wait, check=check, unique_request=unique_request, relay_topic=relay_topic)
 
     async def admit_native(self, event, *, after_prepare=None):
         """Await current connector policy, then commit before ACK or scheduling execution."""
@@ -1560,7 +1557,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         from gateway.session_automation import check_local_automation
         live = self.sessions.get(ref.session_id)
         await asyncio.to_thread(check_local_automation, self, ref, row, route=route)
-        self._require_admission_open(owned_work=True)
+        self._require_admission_open()
         if self.sessions.get(ref.session_id) is not live or (live is not None and live.route != route):
             raise AuthorityRefusal('admission_conflict')
 
@@ -1601,7 +1598,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
                 readiness = await self._claim_readiness(live, first)
                 if readiness is not True:
                     return readiness, first
-            self._require_admission_open(owned_work=True)
+            self._require_admission_open()
             from gateway.session_runtime_workers import tracked_write
             # The row these checks validated, never whichever is first when the write runs: a
             # cancellation commits from a worker thread and can advance the FIFO at any point.
@@ -1612,7 +1609,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
                 # held while this write ran (``session_queue_hold``), goes back to the queue unstarted.
                 if claimed:
                     try:
-                        self._require_admission_open(owned_work=True)
+                        self._require_admission_open()
                     except AuthorityRefusal:
                         await self._return_claim(store, claimed)
                         raise
@@ -1626,7 +1623,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
                 return self._stamp_claim(ref, live, admission_row(claimed) if claimed else claimed)
             accept_tail = claim_guard(first, live.passed_head, expires if passing else None)
             row = await tracked_write(self, lambda: store.admissions.claim(
-                epoch=self.epoch, session_id=ref.session_id, gate=self.gate_refusal(owned_work=True), head=head,
+                epoch=self.epoch, session_id=ref.session_id, gate=self.gate_refusal(), head=head,
                 passing=passing, accept_tail=accept_tail), then=stamp, runner=store.aio.call)
             # Input scheduled while this claim's transaction ran may postdate its read: re-read
             # instead of letting the drain exit idle over a committed admission.
@@ -1720,8 +1717,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
         return True
 
     async def _return_claim(self, store, claimed):
-        """Undo a committed claim whose turn never started, retried every second for as long as the
-        handover's join waits for this task."""
+        """Return an unstarted claim to its queue. Retry transient store failures every second."""
         returned = partial(store.admissions.return_claim, epoch=self.epoch, admission_id=claimed.admission_id,
                            generation=claimed.generation, queued_owner_epoch=claimed.queued_owner_epoch)
         while True:
@@ -1754,9 +1750,7 @@ class SessionAuthority(SessionAuthorityDrainMixin):
     def _drain_stopping(self, ref, live):
         """A drain about to wait (storage retry, classic slot) exits instead when the runtime drains,
         the profile retires or the live entry was replaced; committed rows stay queued."""
-        from gateway.zero_cut_handover_drain import handover_runs_followups
-        if ((self.runner._draining and not handover_runs_followups(self.runner))
-                or self.retiring or self.sessions.get(ref.session_id) is not live):
+        if self.runner._draining or self.retiring or self.sessions.get(ref.session_id) is not live:
             self._pause(ref, 'runtime_draining')
             return True
         return False
@@ -1921,18 +1915,13 @@ def backfill_compression_created_sources(store):
     return stamped
 
 
-async def initialize_session_authority(runner, *, profile_id, instance_id, persistence=None, register=True, claim=True):
+async def initialize_session_authority(runner, *, profile_id, instance_id, persistence=None, register=True):
     """Call after exclusive profile ownership, before connecting adapters/API.
 
     ``register=False`` builds a served secondary's authority without making it the runner's
     launch authority (``runner.session_authority``); the per-home registry owns the lookup.
     ``persistence`` is the profile's storage interface handle; without one the authority takes the handle
     the runner's session store resolves for the active scope, and refuses to start without one.
-
-    ``claim=False`` (a zero-cut standby) builds the authority without beginning a runtime epoch or
-    running startup recovery: the serving slot still owns the store, and a begin here would stale
-    every write it makes and turn its running turns ``unknown``. The authority's epoch stays 0, so
-    any fenced write it attempts is refused, until :func:`claim_session_authority` at promotion.
     """
     if persistence is None:
         persistence = runner.session_store._scoped_persistence()
@@ -1943,61 +1932,13 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
         from hermes_constants import get_hermes_home
         from persistence import StoreUnavailable
         raise StoreUnavailable(f'session authority has no state.db: {_store_open_failure(runner, get_hermes_home())}')
-    authority = SessionAuthority(runner, profile_id=profile_id, instance_id=instance_id, epoch=UNCLAIMED_EPOCH,
+    store_key = persistence.scope.hermes_home_key
+    epoch = await persistence.aio.runtime.begin_epoch(instance_id=instance_id)
+    authority = SessionAuthority(runner, profile_id=profile_id, instance_id=instance_id, epoch=epoch,
                                  persistence=persistence)
-    if claim:
-        # Resolved off-loop before any state is published: the rest of the bring-up runs without
-        # yielding, so no other task observes a half-registered authority.
-        await _claim_epoch(authority)
-    if register:
-        runner.session_authority = authority
-    from gateway.session_cron import bind_owner
-    bind_owner(authority)
-    if claim:
-        _publish_claimed_epoch(authority, register=register)
-        authority.epoch_claimed = True
-        await _resume_spared_workers(authority)
-    return authority
-
-
-#: Epoch of an authority that has not begun one (a zero-cut standby): never a stored epoch, so every
-#: fenced write fails ``stale_epoch``.
-UNCLAIMED_EPOCH = 0
-
-
-async def claim_session_authority(authority, *, successor=False):
-    """Begin the runtime epoch and run the startup recovery a standby's boot skipped (promotion).
-
-    Resumable: a retried promotion after a step raised reuses the epoch it already began and runs
-    every later step again (each is idempotent), so the authority never stays half-claimed with its
-    store's local-reset fence unset. ``epoch_claimed`` is set only once every step finished.
-    """
-    if getattr(authority, 'epoch_claimed', False):
-        if await asyncio.to_thread(_stored_epoch, authority) == authority.epoch:
-            return
-        # A rolled-back promotion kept its claim while slot a restarted and began a newer epoch:
-        # serving on the old one would fail every write stale_epoch. Claim again.
-        authority.epoch_claimed = False
-        authority.begun_epoch = None
-    await _claim_epoch(authority, successor=successor)
-    _publish_claimed_epoch(authority, register=authority.runner.session_authority is authority)
-    authority.epoch_claimed = True
-    await _resume_spared_workers(authority)
-
-
-async def _claim_epoch(authority, *, successor=False):
-    persistence = authority_persistence(authority)
-    runner = authority.runner
-    epoch = getattr(authority, 'begun_epoch', None)
-    if epoch is not None and await asyncio.to_thread(_stored_epoch, authority) != epoch:
-        epoch = None  # another owner began since this half-finished claim: its epoch is gone
-    if epoch is None:
-        epoch = await persistence.aio.runtime.begin_epoch(instance_id=authority.instance_id, successor=successor)
-        authority.begun_epoch = epoch
-    # A managed worker that outlived the previous owner (gateway.detached_workers) keeps its turn:
-    # its execution moves to this epoch before recovery would turn its admission unknown.
+    # Move surviving workers before recovery would mark their pending turns unknown.
     from gateway.session_detached_workers import spare_live_workers
-    authority.detached_spared = await asyncio.to_thread(spare_live_workers, authority, epoch)
+    spared = await asyncio.to_thread(spare_live_workers, authority, epoch)
     # Hot-serve builds a profile while the loop serves the others: both writes stay off it.
     await persistence.aio.admissions.recover(epoch=epoch)
     # A lost automation turn has nobody to resolve it: it settles interrupted before any FIFO runs.
@@ -2010,35 +1951,30 @@ async def _claim_epoch(authority, *, successor=False):
     await release_handed_off_receipts(persistence, epoch=epoch)  # lanes off the store pool, the write on it
     from gateway.session_bot import release_superseded_bot_chat_at_boot
     await asyncio.to_thread(release_superseded_bot_chat_at_boot, persistence, runner.session_store)
-    authority.epoch = epoch
     authority._loop = asyncio.get_running_loop()
     # Prepare while private; publish and register in one loop step, with no intervening await.
     from gateway.session_local_startup import recover_local_sessions_async
     await recover_local_sessions_async(authority, initial=True)
-
-
-async def _resume_spared_workers(authority):
-    """Run each spared detached worker's turn as its session's drain, once sessions are restored."""
-    spared = getattr(authority, 'detached_spared', None)
-    authority.detached_spared = None
+    if register:
+        runner.session_authority = authority
+    from gateway.session_cron import bind_owner
+    bind_owner(authority)
+    store = runner.session_store
+    if register:
+        store._local_authority_epoch = epoch
+    # Local resets write the owning profile's store; the epoch fence must be that store's.
+    epochs = getattr(store, '_local_authority_epochs', None)
+    if epochs is None:
+        epochs = store._local_authority_epochs = {}
+    epochs[store_key] = epoch
+    from gateway.session_detached import watch_routes
+    watch_routes(runner, store)
     if spared:
         from gateway.session_detached_workers import resume_live_workers
         await resume_live_workers(authority, spared)
+    return authority
 
 
 def _stored_epoch(authority):
     """The store's current runtime epoch (None before the first begin)."""
     return authority_persistence(authority).runtime.current_epoch()
-
-
-def _publish_claimed_epoch(authority, *, register):
-    store = authority.runner.session_store
-    if register:
-        store._local_authority_epoch = authority.epoch
-    # Local resets write the owning profile's store; the epoch fence must be that store's.
-    epochs = getattr(store, '_local_authority_epochs', None)
-    if epochs is None:
-        epochs = store._local_authority_epochs = {}
-    epochs[authority_persistence(authority).scope.hermes_home_key] = authority.epoch
-    from gateway.session_detached import watch_routes
-    watch_routes(authority.runner, store)

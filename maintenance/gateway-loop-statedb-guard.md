@@ -52,7 +52,7 @@ native active-conversation replay access paths in `hermes_state_messages.py`.
   Retire the port when the released restore passes the same cold-load and held-writer cases.
   Roll back the shared route proof and its startup consumer together.
 - Cold WebSocket `session.resume` runs route restoration and authorization on the bounded
-  session-store executor. Manual `/compress` resolves persisted reasoning and attended routing
+  session-store executor. Manual `/compress` resolves persisted reasoning and model aliases
   on the context-preserving worker before building the compressor. Both paths have regressions
   that arm the production loop lock guard.
 - Worker RPCs fence the live producer and its durable identity on the bounded session-store
@@ -62,8 +62,7 @@ native active-conversation replay access paths in `hermes_state_messages.py`.
   The loop publishes only the still-current route identity. Compression and metadata updates
   keep that identity, and a later conversation switch replaces it.
 - 2026-10-25 sweep of the sites the guard named on the live gateway (about 120 active agents,
-  writer-lock holds of 3-13 s, two exit-75 kills): attended route resolution takes the durable
-  activity stamp and `get_attended_route_active` from the off-loop resolution snapshot; turn
+  writer-lock holds of 3-13 s, two exit-75 kills): turn
   assembly hydrates the persisted `/reasoning` pick through `_session_reasoning_override_async`
   and passes it to `_run_agent_build_turn_context`; `/status` awaits the fenced model-override
   rehydration; hygiene compression's provenance stamps (a forced activity write), failure-streak
@@ -79,8 +78,8 @@ native active-conversation replay access paths in `hermes_state_messages.py`.
   writes scheduled from the done-callback and unwind paths are tracked per session id, and the
   hygiene gate waits for a pending one (bounded by `_HYGIENE_PENDING_COOLDOWN_WAIT_S`, 10 s)
   before reading the durable cooldown. With SQLite available, the failure-streak bump refreshes
-  only a live session's in-memory view, never get-or-creates one from a worker thread. A role hold
-  with attended routing off takes the same off-loop resolution snapshot. The Slack DM seed (`_seed_dm_session`, and the `_adopt_legacy_slack_entry`
+  only a live session's in-memory view, never get-or-creates one from a worker thread. Saved roles
+  hydrate off the gateway loop before turn assembly. The Slack DM seed (`_seed_dm_session`, and the `_adopt_legacy_slack_entry`
   and compression-tip reads under it) belongs to PR #814 (`slack-seed-off-loop`).
 - 2026-11-11 sweep (three exit-75 liveness kills, 03:30–03:48 PT; in every dump the loop thread was
   waiting on the session-store lock, holder not captured because faulthandler stops at 100

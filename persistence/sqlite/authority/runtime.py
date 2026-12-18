@@ -83,9 +83,9 @@ class SQLiteSessionRuntimeRepository:
 
     # Writes
 
-    def begin_epoch(self, *, instance_id: str, successor: bool = False) -> int:
+    def begin_epoch(self, *, instance_id: str) -> int:
         with refused():
-            return _runtime_ends.begin_runtime_epoch(self._store.holder(), instance_id=instance_id, successor=successor)
+            return _runtime_ends.begin_runtime_epoch(self._store.holder(), instance_id=instance_id)
 
     def prepare_mutation(self, epoch: int, *, principal_id: str, session_id: str, request_id: str, expected_revision: int,
                          command: MutationCommand, expected_generation: int | None = None,

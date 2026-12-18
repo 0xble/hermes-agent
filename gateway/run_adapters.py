@@ -212,7 +212,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         return _TELEGRAM_INITIAL_CONNECT_TIMEOUT_SECS_DEFAULT if initial else _TELEGRAM_CONNECT_TIMEOUT_SECS_DEFAULT
 
     async def _connect_adapter_with_timeout(
-        self, adapter, platform, *, is_reconnect: bool = False, initial: bool = False, predecessor=None
+        self, adapter, platform, *, is_reconnect: bool = False, initial: bool = False
     ) -> bool:
         from gateway.run_adapters_connect import connect_adapter_with_timeout
         # A connecting Telegram adapter polls before it is published; restart_when_idle waits for it.
@@ -221,18 +221,17 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         connecting.append(adapter)
         try:
             return await connect_adapter_with_timeout(
-                self, adapter, platform, is_reconnect=is_reconnect, initial=initial, predecessor=predecessor)
+                self, adapter, platform, is_reconnect=is_reconnect, initial=initial)
         finally:
             for index, current in enumerate(connecting):
                 if current is adapter:
                     del connecting[index]
                     break
 
-    async def _connect_adapter_bounded(self, adapter, platform, *, is_reconnect: bool, initial: bool,
-                                       predecessor=None) -> bool:
+    async def _connect_adapter_bounded(self, adapter, platform, *, is_reconnect: bool, initial: bool) -> bool:
         from gateway.run_adapters_connect import connect_adapter_bounded
         return await connect_adapter_bounded(self, adapter, platform, is_reconnect=is_reconnect,
-                                             initial=initial, predecessor=predecessor)
+                                             initial=initial)
 
     def _extend_systemd_boot_for(self, platform) -> None:
         """Push systemd's Type=notify start deadline past the next secondary-profile step (#137995).
@@ -896,7 +895,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             self._wire_adapter_handlers(adapter)
             # is_reconnect keeps the server-side update queue so offline-period messages are delivered.
             success = await self._connect_adapter_with_timeout(
-                adapter, platform, is_reconnect=True, predecessor=info.get("predecessor"))
+                adapter, platform, is_reconnect=True)
             if self._failed_platforms.get(platform) is not info:
                 # The slot was retired or rebuilt while this attempt connected (a live config change):
                 # what this older attempt built is discarded, never published over its replacement.
@@ -1218,10 +1217,8 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             for profile_name in [p for p in configs if p not in self._served_profile_signatures]:
                 configs.pop(profile_name, None)
         # Off the loop: each replay writes a profile's state.db and enters the profile's real secret
-        # scope, which may fetch its secret sources; a standby leaves that to promotion.
-        from gateway.zero_cut_standby import is_standby
-        if not is_standby():
-            await asyncio.to_thread(self._restore_secondary_completion_ledgers, profile_homes)
+        # scope, which may fetch its secret sources.
+        await asyncio.to_thread(self._restore_secondary_completion_ledgers, profile_homes)
         return connected
 
     def _primary_resource_claims(self, active: str) -> dict[tuple, str]:
@@ -1503,9 +1500,6 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                 "[MULTIPLEX] Profile '%s': skipping %s - no bot credential in this profile's secrets",
                 profile_name, platform.value,
             )
-            return None
-        from gateway import zero_cut_standby as zcs  # after credential gating, like active startup
-        if platform is Platform.TELEGRAM and zcs.defer_platform(self, platform, platform_config, profile=profile_name):
             return None
         if multiplex and platform is Platform.RELAY:
             self._note_unserved_secondary_platform(profile_name, platform)

@@ -773,8 +773,6 @@ async def test_held_role_cache_lifetime_through_real_turns(monkeypatch, outcome)
     store.get_model_role.return_value = "fast"
     store.get_reasoning_override.return_value = None
     store.get_reasoning_override_scope.return_value = "session"
-    store.get_last_user_activity_at.return_value = None
-    store.get_attended_route_active.return_value = False
 
     runtime = {"api_key": "fake", "provider": "openrouter", "api_mode": "chat_completions"}
     monkeypatch.setattr(gr, "_resolve_runtime_agent_kwargs", lambda: dict(runtime))
@@ -798,12 +796,11 @@ async def test_held_role_cache_lifetime_through_real_turns(monkeypatch, outcome)
         def run_conversation(self, *args, **kwargs):
             # Exercise the callbacks wired by TurnRunner, without sending a provider request.
             self._gateway_before_api_call(None)
-            self._gateway_after_preflight(None)
             seen.append({
                 "agent": self,
                 "model": self.model,
                 "provider": self.provider,
-                "decision": self._gateway_attended_decision,
+                "role_model": self._gateway_role_model,
                 "prompt": self.ephemeral_system_prompt,
                 "pin": runner._peek_session_state(KEY).conversation.ephemeral_pin,
             })
@@ -831,7 +828,7 @@ async def test_held_role_cache_lifetime_through_real_turns(monkeypatch, outcome)
         first = seen[0]
         agent = first["agent"]
         assert (first["model"], first["provider"]) == ("first", "openrouter")
-        assert (first["decision"].reason, first["decision"].role) == ("role", "fast")
+        assert first["role_model"] == "first"
         assert first["pin"] is not None
         assert "Guild / #general" in first["prompt"]
         assert runner._session_model_override(KEY) is None
@@ -864,7 +861,7 @@ async def test_held_role_cache_lifetime_through_real_turns(monkeypatch, outcome)
             assert len(seen) == 2
             assert seen[1]["agent"] is not agent
             assert (seen[1]["model"], seen[1]["provider"]) == ("first", "openrouter")
-            assert (seen[1]["decision"].reason, seen[1]["decision"].role) == ("role", "fast")
+            assert seen[1]["role_model"] == "first"
     finally:
         if runner._executor is not None:
             runner._executor.shutdown(wait=True)

@@ -1403,9 +1403,6 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
                 )
                 _multiplex_skipped_platforms.append(platform)
                 continue
-            from gateway import zero_cut_standby as zcs
-            if platform is Platform.TELEGRAM and zcs.defer_platform(self, platform, platform_config):
-                continue
             enabled_platform_count += 1
             # Creates and wires the adapter; a platform with none is flagged unavailable and, when it can
             # heal on its own, queued for the reconnect watcher.
@@ -1605,10 +1602,7 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
         # The launch profile's durable completions replay here, not at import (#123265); the
         # secondaries' ledgers are replayed by _restore_secondary_completion_ledgers below.
         # Off the loop: the replay writes state.db, and the liveness watchdog is already armed.
-        # A standby must not touch the shared ledger while the active gateway serves; promotion replays it.
-        from gateway.zero_cut_standby import is_standby
-        if not is_standby():
-            await asyncio.to_thread(_pr.restore_completions)
+        await asyncio.to_thread(_pr.restore_completions)
         # Secondary-profile adapters connect under their own home + credential scope.
         try:
             connected_count += await self._start_secondary_profile_adapters()
@@ -1643,10 +1637,6 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
     ) -> bool:
         """Log/degrade when a configured platform failed to start; return True when startup must exit."""
         from gateway.run import _write_runtime_status_quiet
-        from gateway.zero_cut_standby import is_standby
-        if is_standby() and getattr(self, "_standby_deferred", None):
-            logger.info("Standby has deferred platforms; continuing without connections until promotion")
-            return False
         if connected_count != 0:
             self._reset_transient_exit_streak()  # a platform connected: the backend recovered
             if startup_nonretryable_errors:
@@ -1767,9 +1757,6 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
 
     async def _start_finish_wiring(self, connected_count: int) -> None:
         """Post-connect wiring: services, boot notifications, startup restore, recovered watchers."""
-        from gateway.zero_cut_standby import is_standby
-        if is_standby():
-            return
         from gateway.run import _planned_restart_notification_pending, _restart_notification_pending
         self._restart_resume_outcomes = set()
         await self._start_post_connect_services(connected_count)
@@ -1856,10 +1843,6 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
 
     def _start_spawn_background_watchers(self) -> None:
         """Spawn the long-lived supervised background watchers."""
-        from gateway.zero_cut_standby import is_standby
-        if is_standby():
-            self._spawn_reconnect_watcher()
-            return
         for method in self._PRE_RECONNECT_WATCHERS:
             self._spawn_supervised(getattr(self, method), method[1:])
         if self._failed_platforms:
@@ -1867,7 +1850,6 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
                 "Starting reconnection watcher for %d failed platform(s): %s",
                 len(self._failed_platforms), ", ".join(p.value for p in self._failed_platforms),
             )
-        # Supervised reconnect watcher; a standby already spawned it, so promotion must not add a second.
         if getattr(self, "_reconnect_watcher_task", None) is None or self._reconnect_watcher_task.done():
             self._spawn_reconnect_watcher()
         for method in self._POST_RECONNECT_WATCHERS:
@@ -1897,7 +1879,6 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
         except Exception:
             logger.debug("scale-to-zero: arm check failed at startup", exc_info=True)
         self._start_status_report_watcher()
-        self._start_zero_cut_busy_watcher()
 
     def _start_status_report_watcher(self) -> None:
         """Only when the launch environment carries the stamp; ``reporter`` is imported only then."""
@@ -2026,16 +2007,13 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
             return True
         if await self._abort_startup_if_shutdown_requested():
             return True
-        from gateway.zero_cut_standby import is_standby
-        if not is_standby():
-            await self._start_recover_previous_run()
+        await self._start_recover_previous_run()
         self._suppress_clean_shutdown_receipt = False
-        if not is_standby():  # a standby opens no shared store until promotion
-            await self._start_prime_session_db_after_ready()
+        await self._start_prime_session_db_after_ready()
         self.delivery_router.adapters = self.adapters
-        if getattr(self.config, "durable_outbox_enabled", False) and not is_standby():
+        if getattr(self.config, "durable_outbox_enabled", False):
             from gateway.outbox import recover_gateway_destinations
-            await recover_gateway_destinations(self)  # a standby replays after promotion
+            await recover_gateway_destinations(self)
         self._running = True
         self._install_plugin_message_injector()
         # A boot that could not start every configured platform is not a normal run: stamp ``degraded``

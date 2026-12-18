@@ -25,9 +25,6 @@ from agent.i18n import t
 from agent.interrupt_compat import _accepts_keyword
 from agent.replay_cleanup import canonicalize_replay_history
 from agent.stream_diag import turn_trace_begin, turn_trace_mark, turn_trace_span
-from gateway.attended_model import (
-    format_attended_switch_back_notice, format_attended_switch_notice, parse_attended_config,
-)
 from gateway.config import Platform
 from agent.notice_style import notice_metadata
 from gateway.media_repair import repair_explicit_computer_use_media_paths
@@ -353,8 +350,8 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         ctx = self._ctx
         self._schedule(ctx._status_adapter.send(ctx._status_chat_id, text, metadata=metadata), log_message)
 
-    def _emit_persistent_attended_notice(self, message: str) -> None:
-        """Deliver an attended route card outside the temporary status-bubble rail."""
+    def _emit_persistent_pick_expiry_notice(self, message: str) -> None:
+        """Deliver a model expiry notice outside the temporary status-bubble rail."""
         from gateway.warning_notifications import render_notification
         ctx = self._ctx
         if ctx.mute_notification_reply or not self._status_live():
@@ -362,7 +359,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
 
         def present() -> None:
             self._schedule(self._runner._deliver_platform_notice(ctx.source, message, notice_style="context"),
-                           "attended notice delivery scheduling error")
+                           "model expiry notice delivery scheduling error")
 
         render_notification(
             present,
@@ -658,191 +655,58 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         agent.request_overrides = overrides
         agent._gateway_turn_request_overrides = turn_overrides
 
-    def _apply_attended_fallback_chain(self, agent, decision, config):
-        """Install the chain for the route the agent serves, from the boundary's own snapshot; an
-        attended route falls back to the configured primary first. Not called while a fallback serves
-        the turn, so the active entry and the untried ones after it keep their positions."""
-        from gateway.attended_model import attended_fallback_chain, serving_route
-        from gateway.session_api_turn import api_runtime_locked
-        from hermes_cli.fallback_config import get_fallback_chain
-        if api_runtime_locked() is not None:
-            return
-        self._runner._apply_fallback_chain_to_agent(agent, attended_fallback_chain(
-            get_fallback_chain(config), decision, config, serving_route(agent)))
-        agent._gateway_attended_chain_decision = decision
+    def _refresh_role_before_api_call(self, agent):
+        """Refresh a held alias from its own profile before request assembly.
 
-    def _apply_attended_before_api_call(self, agent, loop_state=None, *, commit=True):
-        """Apply a changed desired route at the real request boundary, never on fallback retries."""
-        runner = self._runner
-        ctx = self._ctx
-        from gateway.run_turn_runner_attended import skip_attended_switch
-        if skip_attended_switch(self, agent, commit):
+        Keep a turn's selected role fixed across concurrent edits. Never replace
+        the active fallback or restart its chain in the middle of recovery.
+        """
+        from gateway.run_turn_runner_role import skip_role_refresh
+        if skip_role_refresh(self, agent):
             return
-        def _handoff(*, conversation=None, runner_state=None):
-            handoff = getattr(runner, "_handoff_attended_state", None)
-            if callable(handoff):
-                handoff(ctx.session_key, conversation=conversation, runner=runner_state)
-            elif ctx.session_key and conversation:
-                state = runner._session_state(ctx.session_key)
-                for name, value in conversation.items():
-                    setattr(state.conversation, name, value)
-            if runner_state:
-                for name, value in runner_state.items():
-                    setattr(runner, name, value)
-
+        if getattr(agent, "_fallback_activated", False) or getattr(agent, "_provider_fallback_active", False):
+            return
+        from gateway.model_pick import selected_role
+        runner, ctx = self._runner, self._ctx
+        assignment = getattr(self, "_model_assignment", None)
+        role = selected_role(runner, ctx.session_key, assignment)
+        if not role:
+            return
+        pick = (assignment.get("override") if assignment is not None
+                else runner._session_model_override(ctx.session_key))
+        if (pick or {}).get("model"):
+            return
         try:
             from gateway.run import _load_gateway_config
             profile_home = (runner._resolve_profile_home_for_source(ctx.source)
                             if getattr(getattr(runner, "config", None), "multiplex_profiles", False) else None)
-            boundary_config = _load_gateway_config(profile_home / "config.yaml") if profile_home else _load_gateway_config()
-            assignment = getattr(self, "_model_assignment", None)
-            decision = runner._attended_resolution_for_session(
-                source=ctx.source, session_key=ctx.session_key, user_config=boundary_config,
-                override=(runner._session_model_override(ctx.session_key) if ctx.session_key else None),
-                allow_switch_back=commit, assignment=assignment,
+            config = _load_gateway_config(profile_home / "config.yaml") if profile_home else _load_gateway_config()
+            model, runtime = runner._resolve_session_agent_runtime(
+                source=ctx.source, session_key=ctx.session_key, user_config=config,
+                assignment=assignment, record_notice=False,
             )
-            if decision is None:
-                return
-            previous_decision = getattr(agent, "_gateway_attended_decision", None)
-            previous_key = getattr(agent, "_gateway_attended_decision_key", None)
-            # The pre-preflight callback resolves and applies active/explicit route changes so
-            # request assembly and the first preflight gate see the destination model. The resolver
-            # suppresses idle switch-back when ``allow_switch_back`` is false; only the post-preflight
-            # callback may commit that boundary-only transition.
-            if commit and ctx.session_key:
-                _handoff(conversation={"last_api_call_at": time.time()})
-            agent._gateway_attended_decision = decision
-            desired_key = decision.decision_key
-
-            def _persist_committed_route_marker():
-                if not commit or not ctx.session_key:
-                    return
-                store = getattr(runner, "session_store", None)
-                mark_route = getattr(store, "mark_attended_route_active", None)
-                if callable(mark_route):
-                    mark_route(ctx.session_key, decision.reason == "attended")
-
-            if getattr(agent, "_fallback_activated", False) or getattr(agent, "_provider_fallback_active", False):
-                agent._gateway_attended_decision_key = desired_key
-                return
-            if desired_key == previous_key:
-                self._apply_attended_fallback_chain(agent, decision, boundary_config)
-                _persist_committed_route_marker()
-                return
-
-            if decision.switched_back:
-                snapshot = getattr(runner, "_snapshot_session_runtime_state", None)
-                if callable(snapshot):
-                    _override, _last_model, _ = snapshot(ctx.session_key)
-                    _override = (assignment or {}).get("override", _override)
-                    model, runtime, _notice, _cache_model = runner._load_session_agent_runtime(
-                        runner=runner, source=ctx.source, skey=ctx.session_key, user_config=boundary_config,
-                        config=getattr(runner, "config", None), override=_override,
-                        last_model=_last_model, attended_route=None,
-                    )
-                else:
-                    model, runtime = runner._resolve_session_agent_runtime(
-                        source=ctx.source, session_key=ctx.session_key, user_config=boundary_config,
-                        assignment=assignment,
-                    )
-            else:
-                model, runtime = runner._resolve_session_agent_runtime(
-                    source=ctx.source, session_key=ctx.session_key, user_config=boundary_config,
-                    assignment=assignment,
-                )
-            from gateway.attended_model import attended_request_context_too_large
-            if commit and decision.switched_back and attended_request_context_too_large(
-                agent, loop_state, model=model, runtime=runtime,
-            ):
-                log_decision = getattr(runner, "_log_attended_decision", None)
-                if callable(log_decision):
-                    log_decision(
-                        ctx.session_key, ctx.source, action="keep", reason="context_too_large",
-                    )
-                else:
-                    logger.info(
-                        "attended decision: session=%s origin=%s action=keep reason=context_too_large",
-                        ctx.session_key,
-                        "automation" if str(getattr(getattr(ctx.source, "platform", None), "value", "")).lower()
-                        in {"automation", "cron", "goal_wakeup", "kanban", "subagent", "system"}
-                        else "user",
-                    )
-                agent._gateway_attended_decision = previous_decision
-                _handoff(conversation={"last_attended_decision": previous_decision})
-                return
-            if commit and decision.switched_back:
-                log_decision = getattr(runner, "_log_attended_decision", None)
-                if callable(log_decision):
-                    log_decision(
-                        ctx.session_key, ctx.source, action="switch", reason="idle",
-                        effort=decision.reasoning_effort or "none",
-                    )
-                _handoff(
-                    conversation={"last_attended_decision": decision},
-                    runner_state={"_last_attended_decision": decision},
-                )
-            current_route = (
-                getattr(agent, "model", ""), getattr(agent, "provider", ""), getattr(agent, "api_mode", ""),
+            reasoning = runner._resolve_session_reasoning_config(
+                source=ctx.source, session_key=ctx.session_key, model=model,
+                user_config=config, assignment=assignment,
             )
-            destination_route = (model, runtime.get("provider", ""), runtime.get("api_mode", ""))
-            unavailable_emitted = False
-            if decision.reason == "attended" and destination_route == current_route:
-                consume_notice = getattr(runner, "_consume_pre_agent_fallback_notice", None)
-                unavailable = consume_notice(ctx.session_key) if callable(consume_notice) else None
-                emit_status = getattr(agent, "_emit_diagnostic_status", None)
-                if unavailable and callable(emit_status):
-                    emit_status(unavailable)
-                    unavailable_emitted = True
-            if destination_route != current_route:
+            current = (agent.model, agent.provider, getattr(agent, "api_mode", ""))
+            destination = (model, runtime.get("provider", ""), runtime.get("api_mode", ""))
+            if destination != current:
                 from agent.agent_runtime_helpers import switch_model
                 switch_model(
                     agent, model, runtime.get("provider", agent.provider), runtime.get("api_key", ""),
                     runtime.get("base_url", ""), runtime.get("api_mode", ""), runtime.get("capabilities"),
                 )
-                if decision.switched_back and previous_decision is not None:
-                    from hermes_cli.observability.request_usage_ledger import note_attended_switch
-                    note_attended_switch(runner, ctx, agent, previous_decision, model)
-            if decision.reasoning_effort:
-                # The committed decision already carries the destination effort. Re-resolving here
-                # would read session state whose handoff to the gateway loop may not have landed yet,
-                # and could pair the default model with the attended route's effort.
-                from hermes_constants import parse_reasoning_effort
-                agent.reasoning_config = parse_reasoning_effort(decision.reasoning_effort)
-            else:
-                agent.reasoning_config = runner._resolve_session_reasoning_config(
-                    source=ctx.source, session_key=ctx.session_key, model=model,
-                    user_config=boundary_config, assignment=assignment,
-                )
-            self._apply_attended_fallback_chain(agent, decision, boundary_config)
-            _persist_committed_route_marker()
-            agent._gateway_attended_decision_key = desired_key
-            if ctx.session_key:
-                _handoff(conversation={"last_resolved_model": model})
-            notices = parse_attended_config(ctx.user_config or {}).notices
-            if decision.switched_back and not unavailable_emitted and notices:
-                self._emit_persistent_attended_notice(format_attended_switch_back_notice(
-                    model, parse_attended_config(ctx.user_config or {}).idle_revert_minutes,
-                ))
-            elif (
-                notices
-                and decision.reason == "attended"
-                and not decision.new_session
-                and not unavailable_emitted
-                # Turn-start resolution may already have selected and announced this route.
-                # A changed desired key alone does not mean the live model switched.
-                and destination_route != current_route
-                and not (previous_key and previous_key[-1])
-            ):
-                effort = decision.reasoning_effort or (agent.reasoning_config or {}).get("effort") or "none"
-                self._emit_persistent_attended_notice(format_attended_switch_notice(
-                    model, effort, idle_model=decision.idle_model,
-                    idle_minutes=parse_attended_config(ctx.user_config or {}).idle_revert_minutes,
-                ))
-            if ctx.session_key:
-                _handoff(conversation={"pending_attended_notice": None})
+                runner._handoff_runtime_state(ctx.session_key, conversation={"last_resolved_model": model})
+            agent._gateway_role_model = model
+            agent.reasoning_config = reasoning
+            from gateway.session_api_turn import api_runtime_locked
+            if api_runtime_locked() is None:
+                from hermes_cli.fallback_config import get_fallback_chain
+                runner._apply_fallback_chain_to_agent(agent, get_fallback_chain(config))
         except Exception as exc:
             _raise_invalid_alias(exc)
-            logger.warning("attended model refresh before API call failed; keeping current route", exc_info=True)
+            logger.warning("Model alias refresh failed before API call, keeping current route", exc_info=True)
 
     def _wire_turn_agent_callbacks(self, agent, turn_route, reasoning_config,
                                    stream_delta_cb, interim_assistant_cb, want_interim_messages):
@@ -909,21 +773,8 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         # this turn's must-deliver notes; a managed worker arms its agent through the same helper.
         arm_surface_turn(agent, runner._consume_pending_turn_sidecar_notes(ctx.session_key), voice_turn=ctx.voice_turn,
                          spoken_reply=runner._reply_will_be_spoken(ctx.source, "voice" if ctx.voice_turn else "text"))
-        agent._gateway_before_api_call = lambda loop_state: self._apply_attended_before_api_call(
-            agent, loop_state, commit=False,
-        )
-        agent._gateway_after_preflight = lambda loop_state: self._apply_attended_before_api_call(
-            agent, loop_state, commit=True,
-        )
-        peek = getattr(runner, "_peek_session_state", None)
-        _attended_state = peek(ctx.session_key) if (ctx.session_key and callable(peek)) else None
-        agent._gateway_attended_decision = getattr(
-            getattr(_attended_state, "conversation", None),
-            "last_attended_decision", None,
-        )
-        agent._gateway_attended_decision_key = getattr(
-            getattr(agent, "_gateway_attended_decision", None), "decision_key", None,
-        )
+        agent._gateway_before_api_call = lambda _state: self._refresh_role_before_api_call(agent)
+        agent._gateway_role_model = None
         agent.background_review_callback, bg_release = self._make_bg_review_callbacks()
         # Register the release hook on the adapter so base.py's finally block fires it after the
         # main response is delivered.
@@ -1883,7 +1734,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         from agent.turn_timing import mark
         mark("agent_ready")
         state = runner._session_state(ctx.session_key) if ctx.session_key else None
-        attended_notice = getattr(getattr(state, "conversation", None), "pending_attended_notice", None)
+        pick_expiry_notice = getattr(getattr(state, "conversation", None), "pending_pick_expiry_notice", None)
         # Set every turn (None clears it): a cached agent must not keep a login failure that resolved.
         from agent.primary_auth_fallback import attach_primary_auth_failure
         attach_primary_auth_failure(agent, pending_primary_auth)
@@ -1898,7 +1749,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
             local_sinks = local_viewer_events.wire(self, agent)
             from gateway.session_usage import TURN_BASE_ATTR
             setattr(agent, TURN_BASE_ATTR, int(getattr(agent, "session_output_tokens", 0) or 0))
-        self._emit_and_clear_attended_notice(state, attended_notice)
+        self._emit_and_clear_pick_expiry_notice(state, pick_expiry_notice)
         from gateway import user_device_bridge
         device_token = user_device_bridge.bind_turn(self)  # device="user" calls of this turn reach the session's device
         try:

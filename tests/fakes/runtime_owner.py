@@ -69,8 +69,7 @@ def begin_runtime_epoch(db, *, instance_id):
         return _begin_epoch(db, instance_id)
 
 
-async def initialize_session_authority(runner, *, profile_id, instance_id, persistence=None, db=None, register=True,
-                                       claim=True):
+async def initialize_session_authority(runner, *, profile_id, instance_id, persistence=None, db=None, register=True):
     selected = _handle(persistence if persistence is not None else db)
     if selected is None:
         selected = runner.session_store._scoped_persistence()
@@ -83,7 +82,7 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
     try:
         from gateway.session_authority import initialize_session_authority as _initialize
         return await _initialize(runner, profile_id=profile_id, instance_id=instance_id,
-                                 persistence=selected, register=register, claim=claim)
+                                 persistence=selected, register=register)
     finally:
         if acquired and home is not None:
             process_ownership.release(home)

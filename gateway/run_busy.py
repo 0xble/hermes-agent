@@ -1239,9 +1239,8 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
             return True
 
         # Adapter-owned busy sessions bypass normal inbound and turn-start admission.
-        schedule_activity: Any = getattr(self, "_schedule_attended_user_activity", None)
-        if callable(schedule_activity):
-            schedule_activity(event, event.source, session_key)
+        from gateway.reply_latency import record_received
+        record_received(event)
         if await self._route_plaintext_approval_while_busy(event, session_key):
             event._gateway_accepted = True  # consumed by the blocked approval, an admission
             return True
@@ -1492,7 +1491,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
         "incognito", "status", "context", "restart", "approve", "deny", "pause", "discard", "agents", "bg", "btw",
         "kanban", "busy", "yolo", "verbose", "footer", "mute", "help",
         "profile", "login", "update", "version",
-        "title", "attend", "fast", "reasoning", "usage", "whoami",
+        "title", "fast", "reasoning", "usage", "whoami",
     )
     # Dispatched only on the idle path (busy dispatch has its own allowlist).
     _IDLE_COMMANDS = (

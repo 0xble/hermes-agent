@@ -1,7 +1,7 @@
 """The explicit Telegram meetings skill binding opts a topic into the live lane.
 
 Keep this event-scoped: titles are labels, not policy, and profile/global busy and
-attended configuration must remain unchanged.
+model configuration must remain unchanged.
 """
 
 import asyncio

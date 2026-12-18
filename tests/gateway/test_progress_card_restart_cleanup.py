@@ -146,7 +146,7 @@ async def test_failed_run_keeps_its_cards_across_a_restart(monkeypatch, tmp_path
 
 @pytest.mark.asyncio
 async def test_boot_leaves_cards_of_a_live_owner(monkeypatch, tmp_path):
-    """A zero-cut predecessor still finishing its turn owns its cards' cleanup."""
+    """A live agent still finishing its turn owns its cards' cleanup."""
     store = SessionStore(tmp_path / "sessions", GatewayConfig())
     entry = store.get_or_create_session(SOURCE)
     assert store.record_progress_card(entry.session_key, SOURCE.chat_id, "77")
@@ -177,8 +177,7 @@ async def _flood_refused_boot(monkeypatch, tmp_path):
     assert await runner._sweep_orphan_progress_cards() == 0
     await _settle(runner)
     reloaded = SessionStore(tmp_path / "sessions", GatewayConfig())
-    with reloaded._lock:
-        reloaded._ensure_loaded_locked()
+    await asyncio.to_thread(reloaded._ensure_loaded)
     return reloaded
 
 

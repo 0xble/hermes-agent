@@ -20,7 +20,7 @@ from gateway.platform_registry import registered_trait
 from gateway.platforms.helpers import typing_metadata_for_turn
 from gateway.response_filters import display_kind_for_event, reply_expected_metadata
 from gateway.run_turn import (
-    TurnContext, SessionSource, _NO_ATTENDED_ACTIVITY_STAMP, _tool_call_logger,
+    TurnContext, SessionSource, _NO_REASONING_OVERRIDE, _tool_call_logger,
     _unexpected_silence_reply,
 )
 from gateway.run_turn_final_reconcile import edit_streamed_message, owns_reconcilable_preview
@@ -28,7 +28,6 @@ from gateway.run_turn_pending import _drain_leftover_steer
 from gateway.run_turn_stream_delivery import stream_confirmed_final_delivery
 from gateway.session_context import bound_turn_origin, set_turn_origin
 from gateway.warning_notifications import diagnostic_metadata, diagnostic_turn_muted
-from gateway.zero_cut_handover_drain import handover_runs_followups
 from agent.session_activity import format_iteration_progress
 from gateway.turn_context import TurnWorker
 
@@ -42,7 +41,7 @@ class GatewayTurnExecutionMixin:
     def _run_agent_build_turn_context(
         self, disp: GatewayRunner._RunAgentDisplay, AIAgent: Any, *, message: str, source: SessionSource,
         session_key: Optional[str], run_generation: Optional[int],
-        reasoning_override=_NO_ATTENDED_ACTIVITY_STAMP, **turn_params,
+        reasoning_override=_NO_REASONING_OVERRIDE, **turn_params,
     ) -> tuple[TurnContext, TurnRunner, Any]:
         """Build the ``TurnContext`` and its ``TurnRunner``; ``turn_params`` (history, context_prompt,
         session_id, persist_user_*, …) are stored verbatim. Returns ``(turn_ctx, turn_runner,
@@ -83,7 +82,7 @@ class GatewayTurnExecutionMixin:
             "model_role": state.conversation.model_role if state is not None else None,
             "model_scope": self._session_model_override_scope(session_key),
             "reasoning_override": (self._session_reasoning_override(session_key)
-                                   if reasoning_override is _NO_ATTENDED_ACTIVITY_STAMP else reasoning_override),
+                                   if reasoning_override is _NO_REASONING_OVERRIDE else reasoning_override),
             "reasoning_scope": state.conversation.reasoning_override_scope if state is not None else "session",
         }
         if _cleanup_progress and session_key:
@@ -608,7 +607,7 @@ class GatewayTurnExecutionMixin:
 
         pending_event, pending = self._discard_pending_command(result, pending_event, pending)
 
-        if self._draining and (pending_event or pending) and not handover_runs_followups(self) and getattr(pending_event, "_admitted_before_drain", False) is not True:
+        if self._draining and (pending_event or pending) and getattr(pending_event, "_admitted_before_drain", False) is not True:
             # The adapter slot was already dequeued; spool it so startup recovery can replay it.
             from gateway.shutdown_flush import flush_pending_to_file
             # The spool can replay media without a caption. A transcript alone loses both
@@ -652,7 +651,7 @@ class GatewayTurnExecutionMixin:
                                  session_key)
             pending_event = None
             pending = None
-        if self._draining and result and adapter and session_key and pending_event is None and not handover_runs_followups(self):
+        if self._draining and result and adapter and session_key and pending_event is None:
             pending_event = self._take_wake_admitted_before_drain(session_key, adapter)
             pending = (pending_event.text or _build_media_placeholder(pending_event)) if pending_event is not None else None
         return pending_event, pending

@@ -6,7 +6,6 @@
   "gateway.durable_outbox.enabled",
   "gateway.durable_outbox.retention_days",
   "gateway.guardian.enabled",
-  "gateway.zero_cut_handover.enabled",
   "loops.auto_notices",
   "updates.immutable_releases",
   "updates.release_acknowledgement_timeout_seconds"

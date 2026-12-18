@@ -2503,8 +2503,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         from gateway.status import acquire_scoped_lock, take_over_scoped_lock_holder
         from gateway.status_lock_dir import ScopedLockDirUnusable
         from gateway.status_scoped_locks import scoped_lock_conflict
-        self._platform_lock_scope, self._platform_lock_identity, self._platform_lock_nonce = scope, identity, uuid.uuid4().hex
-        lock_meta = {"platform": self.platform.value, "nonce": self._platform_lock_nonce}
+        self._platform_lock_scope, self._platform_lock_identity = scope, identity
+        lock_meta = {"platform": self.platform.value}
         try:
             acquired, existing = acquire_scoped_lock(scope, identity, metadata=lock_meta)
         except ScopedLockDirUnusable as exc:

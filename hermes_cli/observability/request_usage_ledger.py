@@ -163,38 +163,6 @@ def row_for_error(agent: Any, failure_class: str | None) -> dict[str, Any]:
     return sanitize_request_row(_request_context(agent, failure_class=failure_class))
 
 
-def row_for_attended_switch(*, session_id: str, source: str, from_model: str, to_model: str,
-                             idle_gap_bucket: str, role_task_label: str = "attended_model_switch") -> dict[str, Any]:
-    return sanitize_request_row({
-        "session_id": session_id, "source": source, "role_task_label": role_task_label,
-        "resolved_model": to_model,
-        "from_model": from_model, "to_model": to_model,
-        "idle_gap_bucket": idle_gap_bucket,
-    })
-
-
-def idle_gap_bucket(seconds: float | None) -> str:
-    if seconds is None or seconds < 0:
-        return "unknown"
-    if seconds < 60:
-        return "lt_1m"
-    if seconds < 300:
-        return "1m_to_5m"
-    if seconds < 900:
-        return "5m_to_15m"
-    if seconds < 3600:
-        return "15m_to_1h"
-    return "gte_1h"
-
-
-def record_attended_switch(*, session_id: str, source: str, from_model: str, to_model: str,
-                           idle_seconds: float | None) -> bool:
-    return record_request_row(row_for_attended_switch(
-        session_id=session_id, source=source, from_model=from_model, to_model=to_model,
-        idle_gap_bucket=idle_gap_bucket(idle_seconds),
-    ))
-
-
 class RequestUsageLedger:
     """Non-blocking append-only JSONL ledger with bounded retention."""
 
@@ -391,22 +359,6 @@ def _auxiliary_row(payload: dict[str, Any]) -> dict[str, Any]:
 def note_auxiliary(payload: dict[str, Any]) -> bool:
     """Record one auxiliary-call row (route, label, failure class, numeric usage only)."""
     return _guarded(lambda: _auxiliary_row(payload))
-
-
-def note_attended_switch(runner: Any, ctx: Any, agent: Any, previous_decision: Any, to_model: str) -> bool:
-    """Record an attended switch-back from the gateway turn. Never raises into the request path."""
-    def build() -> dict[str, Any]:
-        from agent.session_source import session_source_for
-        state = runner._session_state(ctx.session_key) if ctx.session_key else None
-        last = getattr(getattr(state, "conversation", None), "last_user_activity_at", None)
-        return row_for_attended_switch(
-            session_id=getattr(agent, "session_id", ""),
-            source=session_source_for(getattr(agent, "platform", None)),
-            from_model=getattr(previous_decision, "model", "") or getattr(agent, "model", ""),
-            to_model=to_model,
-            idle_gap_bucket=idle_gap_bucket(time.time() - float(last) if last is not None else None),
-        )
-    return _guarded(build)
 
 
 def _flush_default_ledger_at_exit() -> None:

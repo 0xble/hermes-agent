@@ -179,7 +179,6 @@ except ImportError as _import_exc:
 _APPROVE_BUTTON_STYLE = "success"
 
 import sys
-from plugins.platforms.telegram.disconnect_handover import run_disconnect
 
 from gateway.authz_mixin import _coerce_allow_set
 from gateway.config import Platform, PlatformConfig, normalize_telegram_rich_messages
@@ -4177,9 +4176,6 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
 
     async def disconnect(self) -> None:
         """Stop polling/webhook, cancel pending delayed deliveries, and disconnect."""
-        await run_disconnect(self, self._disconnect)
-
-    async def _disconnect(self, *, zero_cut_handover: Optional[Callable[[], None]]) -> None:
         # Persist the day's volume first (SQLite off the event loop), so a restart cannot forget the last minute of calls.
         quota = self.__dict__.get("_telegram_daily_quota")
         if quota is not None:
@@ -4195,9 +4191,7 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         self._polling_progress_event = asyncio.Event()
         self._send_path_degraded = True
         # Release the bot-token lock now so a wedged close cannot block the reconnect watcher (#80598).
-        # Zero-cut handover instead holds it until updater.stop() is done or bounded out.
-        if not zero_cut_handover:
-            self._release_platform_lock()
+        self._release_platform_lock()
         # Cancel and await both polling lifecycle owners right after the fence, before any other teardown
         # await lets them start a new generation.
         current_task = asyncio.current_task()
@@ -4233,8 +4227,6 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
                     except Exception as stop_error:  # health: allow BLE001 -- teardown boundary; tracebacks can carry the bot token, so log redacted text
                         logger.warning(
                             "[%s] updater.stop() failed during disconnect: %s", self.name, _redact_telegram_error_text(stop_error))
-                if zero_cut_handover:
-                    zero_cut_handover()
                 # app.stop()/shutdown() can also block on a half-dead httpx pool.
                 # Detach-on-timeout so disconnect always returns (#80598).
                 if self._app.running:

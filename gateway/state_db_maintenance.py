@@ -39,10 +39,9 @@ def housekeeping_state_db_maintenance(launch: Optional[tuple[Path, Path]] = None
         receipt = None
     if receipt is not None:
         from gateway.runtime_ownership import held_by_this_process, process_ownership
-        from gateway.zero_cut_standby import is_standby
         from hermes_constants import get_hermes_home
         home = get_hermes_home()
-        if startup or is_standby() or not (process_ownership.owns(home) and held_by_this_process(home)):
+        if startup or not (process_ownership.owns(home) and held_by_this_process(home)):
             receipt = None
     window_open = False
     if prune or receipt is not None:

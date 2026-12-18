@@ -59,7 +59,7 @@ def _source(**overrides) -> SessionSource:
 
 @pytest.fixture
 def lane(tmp_path, monkeypatch):
-    """A real runner on an attended-routing profile (the production per-turn path)."""
+    """A real runner with an older profile on the production per-turn path."""
     home = tmp_path / "owner"
     home.mkdir()
     cfg = {"model": {"default": "base", "provider": "baseline", "attended": {
@@ -88,10 +88,10 @@ def lane(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_attended_route_resolution_reads_route_state_off_the_loop(lane, monkeypatch):
+async def test_session_override_lookup_stays_off_the_loop(lane, monkeypatch):
     store = lane.runner.session_store
-    route_active = _Probe(True)
-    monkeypatch.setattr(store, "get_attended_route_active", route_active)
+    route_active = _Probe(None)
+    monkeypatch.setattr(store, "get_model_override", route_active)
     loop_thread = _arm()
     await lane.runner._resolve_session_agent_runtime_async(
         source=lane.source, session_key=lane.key, user_config=copy.deepcopy(lane.cfg))
@@ -232,13 +232,12 @@ async def test_delivery_validates_automation_topic_off_the_loop(tmp_path, metada
 
 
 @pytest.mark.asyncio
-async def test_role_hold_without_attended_routing_reads_route_state_off_the_loop(lane, monkeypatch):
+async def test_saved_role_lookup_stays_off_the_loop(lane, monkeypatch):
     cfg = {"model": {"default": "base", "provider": "baseline"},
            "model_aliases": {"fast": {"model": "first", "provider": "provider-a"}}}
     (lane.runner._resolve_profile_home_for_source(lane.source) / "config.yaml").write_text(yaml.safe_dump(cfg))
-    await lane.runner._set_session_model_role(lane.key, "fast")
-    route_active = _Probe(True)
-    monkeypatch.setattr(lane.runner.session_store, "get_attended_route_active", route_active)
+    route_active = _Probe("fast")
+    monkeypatch.setattr(lane.runner.session_store, "get_model_role", route_active)
     loop_thread = _arm()
     await lane.runner._resolve_session_agent_runtime_async(
         source=lane.source, session_key=lane.key, user_config=cfg)

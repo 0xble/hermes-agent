@@ -28,7 +28,7 @@ def _now() -> datetime:
 
 
 def _local_naive(stamp: datetime) -> datetime:
-    """Match the store clock when reading or receiving an attended activity stamp."""
+    """Normalize timezone-aware timestamps to the local session-store clock."""
     return datetime.fromtimestamp(stamp.timestamp()) if stamp.tzinfo is not None else stamp
 
 
@@ -260,31 +260,19 @@ class SessionLifecycleMixin(SessionStoreHost):
             candidate["active_turn_token"] = token
             candidate["active_turn_started_at"] = _iso(started_at)
             candidate["active_turn_human"] = bool(human)
-            if token:
-                from gateway.config import is_zero_cut_handover_enabled
-                if is_zero_cut_handover_enabled(getattr(self, "config", None)):
-                    from gateway.gateway_slot import effective_gateway_slot
-                    candidate["active_turn_owner_pid"] = os.getpid()
-                    candidate["active_turn_owner_slot"] = effective_gateway_slot(getattr(self, "config", None))
-            else:
-                candidate.pop("active_turn_owner_pid", None)
-                candidate.pop("active_turn_owner_slot", None)
             touched = _now() if started_at is not None else None
             if touched is not None:
                 # Keeps the legacy 120s startup heuristic working for an older binary during a
                 # rolling downgrade/upgrade window.
                 candidate["updated_at"] = _local_iso(touched)
-            return ("write", candidate, (touched, candidate.get("active_turn_owner_pid"), candidate.get("active_turn_owner_slot")))
+            return ("write", candidate, touched)
 
-        def _publish(current: SessionEntry, marker) -> bool:
-            touched, owner_pid, owner_slot = marker
+        def _publish(current: SessionEntry, touched) -> bool:
             if expected_token is not None and current.active_turn_token != expected_token:
                 return False
             current.active_turn_token = token
             current.active_turn_started_at = started_at
             current.active_turn_human = bool(human)
-            current.active_turn_owner_pid = owner_pid
-            current.active_turn_owner_slot = owner_slot
             if touched is not None:
                 current.updated_at = touched
             return True
@@ -347,8 +335,7 @@ class SessionLifecycleMixin(SessionStoreHost):
 
     def orphan_progress_cards(self) -> list[tuple[str, SessionSource, str, list[str]]]:
         """``(session_key, origin, chat_id, message_ids)`` for recorded cards whose owning process
-        is gone. A live owner (this process, or a zero-cut predecessor still finishing its turns)
-        still holds the cleanup callback, so its cards are left to it."""
+        is gone. A live owner still holds the cleanup callback for its own cards."""
         from gateway.status import _pid_exists
         self._ensure_loaded()
         with self._lock:
@@ -418,8 +405,6 @@ class SessionLifecycleMixin(SessionStoreHost):
                     promoted += 1
             entry.active_turn_token = None
             entry.active_turn_started_at = None
-            entry.active_turn_owner_pid = None
-            entry.active_turn_owner_slot = None
             return True
 
         self._update_all_entries_locked(_promote)
@@ -432,8 +417,6 @@ class SessionLifecycleMixin(SessionStoreHost):
                 return False
             entry.active_turn_token = None
             entry.active_turn_started_at = None
-            entry.active_turn_owner_pid = None
-            entry.active_turn_owner_slot = None
             return True
         return self._update_all_entries_locked(_discard)
 

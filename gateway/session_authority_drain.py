@@ -47,7 +47,7 @@ class SessionAuthorityDrainMixin:
                 if target != ref.session_id:
                     return False
                 if live is not None and mutable:
-                    self._require_admission_open(owned_work=True)
+                    self._require_admission_open()
                     if self.sessions.get(target) is not live:
                         raise AuthorityRefusal('runtime_draining')
                     return request not in live.held_requests

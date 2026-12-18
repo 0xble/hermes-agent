@@ -105,7 +105,6 @@ _TOPLEVEL_BRIDGE: tuple = (
     ("systemd_watchdog_seconds", "systemd_watchdog_seconds", "nested", None, None),
     ("streaming", "streaming", "dict", None, None),
     ("durable_outbox", "durable_outbox", "presence", None, None),
-    ("zero_cut_handover", "zero_cut_handover", "presence", lambda v: isinstance(v, dict), None),
     ("missed_inbound_recovery", "missed_inbound_recovery", "presence", lambda v: isinstance(v, dict), None),
     *_presence(
         "reset_triggers", "always_log_local", "write_sessions_json", "loop_watchdog",

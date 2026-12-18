@@ -156,19 +156,18 @@ def _assert_profile_unowned(db) -> None:
     )
 
 
-def begin_runtime_epoch(db, *, instance_id: str, successor: bool = False) -> int:
+def begin_runtime_epoch(db, *, instance_id: str) -> int:
     """Caller MUST hold the profile ownership lock, not merely an endpoint ticket.
 
     Refused while another process holds that lock: the live owner's epoch fences all of its writes,
     so a foreign bump stales every settlement and admission it makes, and the recovery a begin
     precedes would turn the owner's running turns ``unknown``. Offline callers must hold the
     current thread's exclusive-maintenance reservation; an unreserved store is not writable.
-    ``successor`` allows a reserved zero-cut promotion beside its predecessor, not an unowned begin.
     """
     _text(instance_id)
     from gateway.runtime_ownership import OwnershipConflict, foreign_runtime_owner
     home = Path(db.db_path).resolve().parent
-    if foreign_runtime_owner(home, successor=successor):
+    if foreign_runtime_owner(home):
         raise OwnershipConflict(
             f'runtime epoch refused for {instance_id!r}: another process owns the gateway runtime '
             f'of {home}; reserve the profile (or stop that gateway) before beginning an epoch')

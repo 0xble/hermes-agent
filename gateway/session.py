@@ -20,7 +20,6 @@ from .config import Platform, GatewayConfig, HomeChannel
 from .whatsapp_identity import canonical_whatsapp_identifier
 from gateway.session_detached import detached_route_of
 from gateway.session_identity import receiving_bridge_home, transport_profile_of
-from gateway.session_attended import SessionAttendedMixin
 from gateway.session_persistence import SessionPersistenceMixin, _DB_UNPINNED
 from gateway.session_prompt_pin import SessionPromptPinMixin, sanitize_prompt_pin
 from gateway.session_recovery import SessionRecoveryMixin
@@ -577,9 +576,6 @@ class SessionEntry:
     active_turn_token: Optional[str] = None
     active_turn_started_at: Optional[datetime] = None
     active_turn_human: bool = True
-    # Zero-cut handover ownership; omitted from legacy JSON when unset so flag-off routing stays byte-identical.
-    active_turn_owner_pid: Optional[int] = None
-    active_turn_owner_slot: Optional[str] = None
     # Session-scoped /model override (route and optional expiry, never credentials, see
     # sanitize_model_override). Persisted so a restart keeps the chosen model.
     model_override: Optional[dict[str, str]] = None
@@ -600,14 +596,10 @@ class SessionEntry:
     # retain the predecessor token so recovery can adopt only that exact chained row. Appended to
     # preserve older positional SessionEntry construction.
     resume_predecessor_turn_id: Optional[str] = None
-    # Durable clock for attended-model activity.  Internal/relay events deliberately do not update it.
+    # Inert legacy fields round-trip unchanged when a pre-upgrade session is saved.
     last_user_activity_at: Optional[datetime] = None
-    # Explicit picks are pinned by --session; plain picks become temporary only when attended switching
-    # is configured.  Existing rows omit these keys and retain the historical session-scoped behavior.
     model_override_scope: str = "session"
     reasoning_override_scope: str = "session"
-    # Route the last API call committed to: True attended, False idle/explicit, None never committed.
-    # Process memory loses the attended decision on restart; this keeps the idle switch-back card.
     attended_route_active: Optional[bool] = None
     model_role: Optional[str] = None
     attended_pinned: bool = False
@@ -678,9 +670,6 @@ class SessionEntry:
                 result["attended_pin_until"] = self.attended_pin_until
         if self.progress_cards:
             result["progress_cards"] = [dict(card) for card in self.progress_cards]
-        if self.active_turn_token and self.active_turn_owner_pid and self.active_turn_owner_slot:
-            result["active_turn_owner_pid"] = self.active_turn_owner_pid
-            result["active_turn_owner_slot"] = self.active_turn_owner_slot
         result.update((name, getattr(self, name)) for name in self._RESET_FIELDS)
         if self.model_override:
             # Defence-in-depth against an unsanitized dict stored directly.
@@ -753,12 +742,6 @@ class SessionEntry:
                 "message_id": data.get("restart_note_message_id"),
             }]
         transport_profile = data.get("transport_profile")
-        owner_pid = data.get("active_turn_owner_pid")
-        if not isinstance(owner_pid, int) or owner_pid <= 0:
-            owner_pid = None
-        owner_slot = data.get("active_turn_owner_slot")
-        if not isinstance(owner_slot, str) or not owner_slot:
-            owner_slot = None
         activity = _parse_iso(data.get("last_user_activity_at"))
         return cls(
             session_key=session_key, session_id=session_id,
@@ -769,7 +752,6 @@ class SessionEntry:
             restart_note_marked_at=_parse_iso(data.get("restart_note_marked_at")),
             last_resume_marked_at=_parse_iso(data.get("last_resume_marked_at")),
             active_turn_token=token, active_turn_started_at=started_at,
-            active_turn_owner_pid=owner_pid, active_turn_owner_slot=owner_slot,
             model_override=sanitize_model_override(data.get("model_override")),
             reasoning_override=sanitize_reasoning_override(data.get("reasoning_override")),
             last_user_activity_at=_local_naive(activity) if activity is not None else None,
@@ -1025,7 +1007,7 @@ class _SessionStoreLock(MemoryLock):
 
 class SessionStore(
     SessionIncognitoMixin, SessionPersistenceMixin, SessionRecoveryMixin, SessionLifecycleMixin, SessionTranscriptMixin,
-    SessionPromptPinMixin, SessionAttendedMixin,
+    SessionPromptPinMixin,
 ):
     """Session routing index + transcripts: SQLite through the storage interface, legacy JSONL fallback."""
 
@@ -1556,52 +1538,6 @@ class SessionStore(
             entry = self._entries.get(session_key)
             return getattr(entry, "reasoning_override_scope", "session") if entry else "session"
 
-    def get_last_user_activity_at(self, session_key: str, *, refresh: bool = False) -> Optional[datetime]:
-        # A successor gateway can receive replies while this process still owns the turn.
-        # Read outside the store lock, then recheck the live session and activity below.
-        durable = None
-        if refresh:
-            try:
-                handle = self._routing_persistence
-                payload = (handle.routing.load_routing_entry(session_key, routing_scope=self._routing_scope())
-                           if handle is not None else None)
-                durable = self._routing_entry_from_json(session_key, payload) if payload else None
-            except Exception:
-                logger.debug("attended activity refresh failed for %s", session_key, exc_info=True)
-        self._ensure_loaded()
-        with self._lock:
-            entry = self._entries.get(session_key)
-            if (
-                entry is not None and durable is not None and durable.session_id == entry.session_id
-                and durable.last_user_activity_at is not None
-                and (entry.last_user_activity_at is None
-                     or durable.last_user_activity_at.timestamp() > entry.last_user_activity_at.timestamp())
-            ):
-                entry.last_user_activity_at = durable.last_user_activity_at
-            if entry is not None and durable is not None and durable.session_id == entry.session_id:
-                entry.attended_pinned = durable.attended_pinned
-                entry.attended_pin_until = durable.attended_pin_until
-            return getattr(entry, "last_user_activity_at", None) if entry else None
-
-    def mark_user_activity(self, session_key: str, when: Optional[datetime] = None) -> bool:
-        """Persist the last genuine user message without treating relays/wakeups as activity."""
-        stamp = _local_naive(when) if when is not None else _now()
-
-        def prepare(entry):
-            if entry.last_user_activity_at is not None and stamp.timestamp() <= entry.last_user_activity_at.timestamp():
-                return "abort", None, None
-            candidate = entry.to_dict()
-            candidate["last_user_activity_at"] = _local_iso(stamp)
-            candidate["updated_at"] = _local_iso(stamp)
-            return "write", candidate, None
-
-        def publish(entry, _state):
-            entry.last_user_activity_at = stamp
-            entry.updated_at = stamp
-            return True
-
-        return self._persist_entry_candidate(session_key, prepare, publish)
-
     def reset_session(self, session_key: str, display_name: Optional[str] = None) -> Optional[SessionEntry]:
         """Force reset a session, creating a new session ID."""
         if self.incognito_enabled(session_key):
@@ -1794,7 +1730,7 @@ class SessionStore(
     # restart-resume freshness gate (#85709).
     def switch_session(
         self, session_key: str, target_session_id: str, *, expected_session_id: Optional[str] = None,
-        preserve_prompt_pin: bool = True, preserve_attended_pin: bool = True,
+        preserve_prompt_pin: bool = True,
     ) -> Optional[SessionEntry]:
         """Point a session key at an existing session ID (``/resume``): ends the current row and
         reopens the target so resume matches the CLI.
@@ -1803,8 +1739,7 @@ class SessionStore(
         the key no longer points at that session, so a caller that resolved against a snapshot
         across an await (async-delegation re-pin) cannot overwrite a concurrent /new or /resume.
         Prompt pins follow non-boundary repoints by default; /resume opts out explicitly because it
-        starts a different conversation on the same routing key. Attended pins also follow
-        non-boundary repoints; /resume and /branch explicitly drop them.
+        starts a different conversation on the same routing key.
         """
         def _cas_entry_locked() -> Optional[SessionEntry]:
             entry = self._entries.get(session_key)
@@ -1834,10 +1769,6 @@ class SessionStore(
                     session_key, old_entry, target_session_id, _now(),
                     display_name=old_entry.display_name, model_override=old_entry.model_override,
                     yolo=old_entry.yolo, reasoning_override=old_entry.reasoning_override,
-                    last_user_activity_at=old_entry.last_user_activity_at,
-                    attended_route_active=old_entry.attended_route_active,
-                    attended_pinned=old_entry.attended_pinned if preserve_attended_pin else False,
-                    attended_pin_until=old_entry.attended_pin_until if preserve_attended_pin else None,
                     model_role=old_entry.model_role,
                     prompt_pin=(
                         dict(old_entry.prompt_pin)

@@ -892,8 +892,7 @@ def test_reasoning_readback_uses_the_routed_profile_config(monkeypatch, tmp_path
     assert loaded_paths == [secondary / "config.yaml"]
 
 
-def test_attended_reasoning_readback_uses_one_fresh_routed_config_read(monkeypatch, tmp_path):
-    """A fresh runner must resolve attended reasoning without prior turn resolution or a second read."""
+def test_role_reasoning_readback_uses_one_fresh_routed_config_read(monkeypatch, tmp_path):
     import gateway.run as gateway_run
     from gateway.run import GatewayRunner
 
@@ -906,8 +905,8 @@ def test_attended_reasoning_readback_uses_one_fresh_routed_config_read(monkeypat
         return {
             "model": {
                 "default": "gpt-test",
-                "attended": {"model": "claude-opus-5-5", "reasoning_effort": "high"},
             },
+            "model_aliases": {"fast": {"model": "gpt-test", "reasoning_effort": "high"}},
             "agent": {
                 "reasoning_effort": "low",
                 "reasoning_overrides": {"claude-opus-5-5": "high"},
@@ -920,12 +919,7 @@ def test_attended_reasoning_readback_uses_one_fresh_routed_config_read(monkeypat
     runner._session_reasoning_override = lambda session_key: None
     runner._session_model_override = lambda session_key: None
     runner._resolve_profile_home_for_source = lambda source: secondary
-    def resolve_attended(**kwargs):
-        assert kwargs["default_reasoning"] == {"enabled": True, "effort": "low"}
-        assert kwargs["attended_reasoning"] == {"enabled": True, "effort": "high"}
-        return SimpleNamespace(reasoning_effort="high")
-
-    runner._attended_resolution_for_session = resolve_attended
+    runner._peek_session_state = lambda key: SimpleNamespace(conversation=SimpleNamespace(model_role="fast"))
     monkeypatch.setattr(gateway_run, "_load_gateway_config", load_config)
 
     result = runner._resolve_session_reasoning_config(source=_source(thread_id="4242"), model="gpt-test")

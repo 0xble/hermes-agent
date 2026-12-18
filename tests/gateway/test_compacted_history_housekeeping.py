@@ -50,7 +50,7 @@ def _verified_receipt(path, *, age_hours=1, verified=True, matching_size=True, s
 
 
 @pytest.mark.parametrize("gate", ["open", "stale", "missing", "unverified", "wrong_size", "low_disk",
-                                  "window_closed", "default_off", "owner_missing", "standby", "startup"])
+                                  "window_closed", "default_off", "owner_missing", "startup"])
 def test_scheduled_compacted_history_pass(tmp_path, monkeypatch, caplog, gate):
     import hermes_cli.config
     import hermes_cli.maintenance_window
@@ -59,7 +59,6 @@ def test_scheduled_compacted_history_pass(tmp_path, monkeypatch, caplog, gate):
     receipt = tmp_path / "backup.json"
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     assert get_hermes_home().resolve() == tmp_path.resolve()
-    monkeypatch.setattr("gateway.zero_cut_standby.is_standby", lambda: gate == "standby")
     if gate != "missing":
         _verified_receipt(receipt, age_hours=40 if gate == "stale" else 1, verified=gate != "unverified",
                           matching_size=gate != "wrong_size")

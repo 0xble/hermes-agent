@@ -596,8 +596,7 @@ def _retention_days(home: Path) -> int:
 
 
 async def recover_gateway_destinations(runner) -> None:
-    """Replay each served home's durable outbox through its Telegram adapter (at boot, and on a
-    promoted zero-cut standby once its predecessor has exited and can no longer be mid-send)."""
+    """At boot, replay each served home's durable outbox through its Telegram adapter."""
     from gateway.config import Platform
     from gateway.run import _multiplex_profile_homes
     from hermes_constants import get_hermes_home

@@ -25,10 +25,10 @@ logger = logging.getLogger("gateway.run")
 async def prepare_profile_scope(profile_home: Path, *, fresh: bool = False) -> tuple:
     """``(secrets, terminal policy, scope generation)`` for *profile_home*, read in a worker thread
     (#144883) unless the enclosing body already prepared it (and *fresh* is False)."""
-    from gateway.run import _load_profile_secret_scope, _profile_runtime_scope
+    from gateway.run import _load_profile_secret_scope, _prepared_authorization_for, _profile_runtime_scope
     from gateway.run_profile_scope import prepare_profile_runtime_scope
     generation = scope_generation()
-    prepared = None if fresh else prepared_for(profile_home)
+    prepared = None if fresh else prepared_for(profile_home) or _prepared_authorization_for(profile_home)
     if prepared is None:
         prepared = await asyncio.to_thread(
             prepare_profile_runtime_scope, Path(profile_home), _load_profile_secret_scope, _profile_runtime_scope)
@@ -52,6 +52,11 @@ async def prefetched_profile_scopes(profile_homes: Iterable[Any], *, launch: boo
     *launch* the launch profile's own scope once the process multiplexes, for the body."""
     from tui_gateway.launch_profile_policy import prepare_launch_profile_scope
     with contextlib.ExitStack() as stack:
+        if fresh:
+            # A connector consulted over the network can outlive a configuration
+            # edit. Never fall back to the input's earlier snapshot on failure.
+            from gateway.run import _PREPARED_AUTHORIZATION_SCOPE
+            stack.callback(_PREPARED_AUTHORIZATION_SCOPE.reset, _PREPARED_AUTHORIZATION_SCOPE.set(None))
         for home in dict.fromkeys(h for h in profile_homes if h is not None):
             try:
                 secrets, terminal, generation = await prepare_profile_scope(Path(home), fresh=fresh)

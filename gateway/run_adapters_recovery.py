@@ -566,7 +566,7 @@ class GatewaySecondaryReconnectMixin:
             try:
                 self._configure_profile_adapter(adapter, profile_name, platform)
                 success = await self._connect_adapter_with_timeout(
-                    adapter, platform, is_reconnect=True, predecessor=predecessor)
+                    adapter, platform, is_reconnect=True)
             except BaseException:
                 # Caller never sees this adapter; release its partial resources and return its held inbound.
                 await self._safe_adapter_disconnect(adapter, platform)

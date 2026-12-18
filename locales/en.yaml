@@ -51,23 +51,9 @@ gateway:
   no_active_goal: "No active goal."
   config_read_failed: "⚠️ Could not read config.yaml: {error}"
   config_save_failed: "⚠️ Could not save config: {error}"
-  attend:
-    usage: "Usage: /attend [duration], /attend off, or /attend status. Duration must be positive, e.g. 30m, 2h, 1h30m, or 1d. Without a duration, the pin is permanent."
-    disabled: "Attended routing is not configured. Set model.attended first."
-    pinned: "Pinned permanently to the attended model ({model}). /attend off to release. Explicit /model picks still win."
-    pinned_timed: "Pinned to the attended model ({model}) for {duration}, until {until}. /attend off to release. Explicit /model picks still win."
-    released: "Attended pin released. The {minutes}-minute idle timer starts now."
-    status_pinned: "Attended: permanently pinned. Current route: {model}."
-    status_timed: "Attended: pinned for {remaining} more, until {until}. Current route: {model}."
-    status_unpinned: "Attended: not pinned. Current route: {model}."
-    session_changed: "The session changed. Run /attend again."
-    configured_model: "configured route"
   model:
     error_prefix: "Error: {error}"
     switched: "Model switched to `{model}`"
-    attended_switched: "⇄ Switched to {model} while you're active."
-    attended_switched_until_idle: "⇄ Switched to {model} while you're active. Back to {idle_model} after {minutes}m idle."
-    attended_switched_back_idle: "⇄ Back to {idle_model} after {minutes}m idle."
     pick_expires: "Expires in {hours}h, then returns to normal routing."
     pick_expired: "⇄ Back to {model}, model pick expired."
     provider_label: "Provider: {provider}"
@@ -87,7 +73,6 @@ gateway:
     usage_persist: "`/model <name> --global` — persist"
     reset_done: "✓ Model override reset."
     reset_all_done: "✓ Cleared explicit model and reasoning picks for {count} sessions."
-    attended_migrated: "✓ Moved {converted} sessions to @attended. Failures: {failures}{detail}"
     role_set: "✓ Model alias set to {role} (next turn)"
     role_empty: "❌ Model role cannot be empty"
     role_flags_unsupported: "❌ `/model @role` takes no flags (--global, --once, --session, --provider, --reasoning). Set the role alone, then adjust separately."
@@ -1606,8 +1591,6 @@ platform:
     prompt_other: "✏️ Other (type answer)"
     prompt_expired: "⌛ That prompt is no longer waiting for an answer. Send your reply as a normal message."
 slash:
-  attend:
-    description: "Pin the attended model permanently or for a duration"
   folded:
     goal-add: "Add or manage extra criteria on the active goal"
     model-runtime: "Toggle codex app-server runtime for OpenAI/Codex models"

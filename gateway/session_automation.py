@@ -138,9 +138,9 @@ async def admit_process_notice(runner, authority, adapter, event, evt):
         event.metadata['heartbeat_tick'] = {'output': str(evt.get('output') or ''),
                                             'omitted': int(evt.get('omitted') or 0)}
         if evt.get('_replaces'):
-            return await authority.admit_automation(adapter, event, identity, replaces=evt['_replaces'], owned_work=True)
+            return await authority.admit_automation(adapter, event, identity, replaces=evt['_replaces'])
     if evt.get('type') != 'completion':
-        return await authority.admit_automation(adapter, event, identity, owned_work=True)
+        return await authority.admit_automation(adapter, event, identity)
     async with _heartbeat_lock(runner):
         # Serialize replay lookup with folding so a retry cannot fold its own committed batch.
         receipt = await asyncio.to_thread(completion_admission, runner, evt)
@@ -162,12 +162,12 @@ async def _admit_folded_completion(authority, adapter, event, evt, identity):
         _fold_completion(event, waiting, identity)
         try:
             return await authority.admit_automation(adapter, event, identity, replaces=waiting['admission_id'],
-                                                    fold=waiting['_skip'], owned_work=True)
+                                                    fold=waiting['_skip'])
         except AuthorityRefusal as exc:
             if exc.reason != 'stale_generation':
                 raise
             event.text, event.metadata = unfolded
-    return await authority.admit_automation(adapter, event, identity, owned_work=True)
+    return await authority.admit_automation(adapter, event, identity)
 
 
 def _waiting_completion(authority, evt, event):
@@ -886,15 +886,14 @@ def restore_local_automation(authority, ref, row):
 
 
 async def admit_automation(authority, adapter, event, identity, replaces=None, fold=None, *, replay=None,
-                           owned_work=False, goal_wait=None, check=None, unique_request=False, relay_topic=False):
+                           goal_wait=None, check=None, unique_request=False, relay_topic=False):
     """Capture and commit within the existing ordered tracked admission reservation.
 
     ``replaces``: a queued automation row of the same session this input supersedes (a liveness
     tick carrying the output of the one still waiting). Its cancellation commits in this admission's
     own transaction, so neither lands without the other. ``fold``: ``replaces`` is a completion this
     batch absorbs (``QueuedFold``), given the tick admission ids it may sit behind. ``replay``: an
-    ``AdmissionReplay`` the write stamps with created-versus-existing. ``owned_work``: input this
-    owner already holds, which a zero-cut handover keeps admitting. ``goal_wait``: a ``GoalWaitAck``
+    ``AdmissionReplay`` the write stamps with created-versus-existing. ``goal_wait``: a ``GoalWaitAck``
     the store acknowledges in this admission's own write (a NEW row only; an exact replay runs none).
     ``check``: the producer's fence, run in the admission gate and raising ``AuthorityRefusal``.
     ``unique_request``: the producer's identity names one event on any target (a reaction across a
@@ -903,12 +902,12 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
     from gateway.session_authority import LiveSession, admission_row
     from gateway.session_runtime_workers import tracked_write
     from persistence.authority.admissions import QueuedFold
-    authority._require_admission_open(owned_work=owned_work)
+    authority._require_admission_open()
     prepared, replaced = {}, []
     store = authority_persistence(authority)
 
     async def prepare():
-        authority._require_admission_open(owned_work=owned_work)
+        authority._require_admission_open()
         entry = await asyncio.to_thread(_owner, authority.runner, event, authority)
         owner = None
         from gateway.session_detached import detached_route_of
@@ -926,7 +925,7 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
             captured, owner = await asyncio.to_thread(
                 lambda: (wake_route_envelope(authority, entry, event.metadata.get('requester_user_id')),
                          authority.logical_owner(entry.session_id)))
-        authority._require_admission_open(owned_work=owned_work)
+        authority._require_admission_open()
         # Provenance/adapter identity and all live publication remain on the owner loop.
         if not relay_topic:
             payload, entry = snapshot_automation(authority, adapter, event, identity, (entry, captured, owner))
@@ -947,7 +946,7 @@ async def admit_automation(authority, adapter, event, identity, replaces=None, f
             # (its output already ran) refuses the replacement. A folded completion must also still be the
             # queued tail but for the finishing process's ticks. An existing-only replay's gate refuses the
             # new write the store would otherwise make; the gate is bypassed only by an exact existing row.
-            owner_gate = authority.gate_refusal(check, owned_work=owned_work)
+            owner_gate = authority.gate_refusal(check)
             existing_only = replay is not None and replay.existing_only
 
             def gate():

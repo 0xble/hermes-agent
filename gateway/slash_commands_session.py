@@ -976,8 +976,7 @@ class GatewaySessionCommandsMixin:
         if platform_key is not None:
             runtime_kwargs["platform"] = platform_key
         runtime_kwargs["gateway_session_key"] = session_key
-        # Match the live turn's reasoning settings, including persisted picks and
-        # attended routing, both of which can take the session-store lock.
+        # Load persisted reasoning picks off-loop because the session-store lock may block.
         runtime_kwargs["reasoning_config"] = await self._run_in_executor_with_context(
             lambda: self._resolve_session_reasoning_config(
                 source=source, session_key=session_key, model=model, profile_home=profile_home,
@@ -1496,7 +1495,7 @@ class GatewaySessionCommandsMixin:
         async with self._session_model_override_lock(session_key):
             with self._telegram_topic_publication(source):
                 new_entry = await self.async_session_store.switch_session(
-                    session_key, target_id, preserve_prompt_pin=False, preserve_attended_pin=False,
+                    session_key, target_id, preserve_prompt_pin=False,
                 )
                 if not new_entry:
                     return t("gateway.resume.switch_failed")
@@ -1642,7 +1641,7 @@ class GatewaySessionCommandsMixin:
             await self.async_session_store.get_or_create_session(dest_source)
         with self._telegram_topic_publication(dest_source):
             new_entry = await self.async_session_store.switch_session(
-                dest_key, new_session_id, preserve_attended_pin=False,
+                dest_key, new_session_id,
             )
             try:
                 if new_entry and in_place:

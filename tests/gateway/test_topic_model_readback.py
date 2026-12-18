@@ -4,7 +4,6 @@ import asyncio
 import copy
 import threading
 import time
-from datetime import datetime, timezone, UTC
 
 import pytest
 
@@ -28,7 +27,7 @@ def _runtime(monkeypatch, runner, config):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["create", "name", "icon", "reasoning", "pick"])
-@pytest.mark.parametrize("route", ["default", "implicit_effort", "channel", "session", "attended", "role", "profile"])
+@pytest.mark.parametrize("route", ["default", "implicit_effort", "channel", "session", "role", "profile"])
 async def test_topic_readback_uses_runtime_precedence(home, monkeypatch, operation, route):
     runner = _runner(home, FakeTelegram())
     config = {
@@ -68,15 +67,11 @@ async def test_topic_readback_uses_runtime_precedence(home, monkeypatch, operati
     if route == "session":
         runner.session_store.set_model_override(key, {"model": "session-model", "provider": "session-provider"})
         expected_model, expected_provider, expected_effort = "session-model", "session-provider", "xhigh"
-    if route in {"attended", "role"}:
-        config["model"]["attended"] = {"model": "attended-model", "provider": "attended-provider",
-                                           "reasoning_effort": "high"}
-        if route == "attended":
-            config["model"]["idle_revert_minutes"] = 15
-            runner.session_store.mark_user_activity(key, datetime.now(UTC))
-        else:
-            config["model_aliases"] = {"attended": dict(config["model"]["attended"])}
-            runner.session_store.set_model_role(key, "attended")
+    if route == "role":
+        config["model_aliases"] = {"attended": {
+            "model": "attended-model", "provider": "attended-provider", "reasoning_effort": "high",
+        }}
+        runner.session_store.set_model_role(key, "attended")
         expected_model, expected_provider, expected_effort = "attended-model", "attended-provider", "high"
     if operation == "create":
         result = await create_topic_session(runner, _source(), TopicSpec(name="Room", icon="💡"))
@@ -102,7 +97,7 @@ async def test_topic_readback_uses_runtime_precedence(home, monkeypatch, operati
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("start_new_sessions", [True, False])
-async def test_unseeded_create_readback_matches_attended_first_turn(home, monkeypatch, start_new_sessions):
+async def test_unseeded_create_readback_uses_default_with_old_profile_settings(home, monkeypatch, start_new_sessions):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -122,7 +117,7 @@ async def test_unseeded_create_readback_matches_attended_first_turn(home, monkey
 
     result = await create_topic_session(runner, _source(), TopicSpec(name="Room", icon="💡"))
 
-    expected = ("attended-model", "attended-provider", "high") if start_new_sessions else (
+    expected = (
         "default-model", "default-provider", "low",
     )
     assert (result["effective_model"], result["effective_provider"], result["effective_effort"]) == expected
@@ -222,7 +217,7 @@ async def test_readback_failure_preserves_successful_topic_operation(home, monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["fallback", "temporary", "expired", "new_session", "cold", "deferred"])
+@pytest.mark.parametrize("scenario", ["fallback", "temporary", "expired", "cold"])
 async def test_readback_failure_preserves_turn_state(home, monkeypatch, scenario):
     from gateway.telegram_topic_sessions import _session_settings_readback
 
@@ -234,25 +229,15 @@ async def test_readback_failure_preserves_turn_state(home, monkeypatch, scenario
     source = _source(thread_id="4242")
     entry = await _seed_caller(runner, home, thread_id="4242")
     key = entry.session_key
-    # These are existing, idle conversations, not untouched first-turn sessions.
-    await runner.async_session_store.mark_user_activity(key, when=datetime.fromtimestamp(time.time() - 86400))
     if scenario != "cold":
         conversation = runner._session_state(key).conversation
-        conversation.pending_attended_notice = "already staged"
+        conversation.pending_pick_expiry_notice = "already staged"
         conversation.pre_agent_fallback_notice = "session fallback"
         conversation.last_resolved_model = "previous-model"
         if scenario in {"temporary", "expired"}:
             deadline = time.time() + (43200 if scenario == "temporary" else -1)
             override = {"model": "picked-model", "provider": "pick-provider", "expires_at": deadline}
             await runner._persist_session_model_override(key, override, scope="temporary")
-        if scenario == "new_session":
-            conversation.attended_new_session = True
-        if scenario == "deferred":
-            from gateway.attended_model import resolve_attended_model
-            conversation.last_user_activity_at = time.time() - 86400
-            conversation.last_attended_decision = resolve_attended_model({
-                "last_user_activity_at": time.time(), "default_model": "default-model",
-            }, time.time(), config)
         if scenario == "fallback":
             monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs", lambda: {
                 "provider": "default-provider", "api_key": "fixture", "_fallback_notice": "new fallback",
@@ -274,7 +259,7 @@ async def test_readback_failure_preserves_turn_state(home, monkeypatch, scenario
     assert runner._pre_agent_fallback_notices == notices_before
     assert runner.session_store.get_model_override(key) == stored_before
     assert runner.session_store.get_reasoning_override(key) == reasoning_before
-    expected = {"temporary": "picked-model", "new_session": "attended-model", "deferred": "attended-model"}.get(scenario, "default-model")
+    expected = "picked-model" if scenario == "temporary" else "default-model"
     assert result["effective_model"] == expected
     model, runtime = await runner._resolve_session_agent_runtime_async(
         source=source, session_key=key, user_config=config,

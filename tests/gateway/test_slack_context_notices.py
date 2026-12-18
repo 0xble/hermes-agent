@@ -124,9 +124,9 @@ def _turn(monkeypatch, platform="slack"):
     return turn, runner, adapter
 
 
-def test_attended_switch_route_is_context(monkeypatch):
+def test_expired_pick_route_is_context(monkeypatch):
     turn, _, adapter = _turn(monkeypatch)
-    turn._emit_persistent_attended_notice("Switched route")
+    turn._emit_persistent_pick_expiry_notice("Switched route")
     assert adapter.send.await_args.kwargs["metadata"]["notice_style"] == "context"
     assert adapter.send.await_args.kwargs["metadata"]["_interim_send"] is True
 

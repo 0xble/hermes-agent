@@ -1,15 +1,15 @@
-"""Which turns the attended-model request-boundary switch must leave alone."""
+"""Honor manual model resets and preserve routes owned by other sessions."""
 from __future__ import annotations
 
 
-def skip_attended_switch(turn, agent, commit):
+def skip_role_refresh(turn, agent):
     """A pending reset takes precedence over a pin, but never over another route owner."""
     signal = getattr(agent, "_attended_model_reset", None)
-    if attended_switch_exempt(turn._runner, turn._ctx.source, turn._ctx.session_key, agent):
+    if manual_switch_exempt(turn._runner, turn._ctx.source, turn._ctx.session_key, agent):
         if signal is not None:
             signal.clear()
         return True
-    if not commit and signal is not None and signal.is_set() is True and not agent._attended_model_reset_applied:
+    if signal is not None and signal.is_set() is True and not agent._attended_model_reset_applied:
         apply_wait_reset(turn, agent)
         return True
     return isinstance(getattr(agent, "_pinned_fallback_model", None), str)
@@ -36,19 +36,18 @@ def apply_wait_reset(turn, agent):
                  runtime.get("base_url", ""), runtime.get("api_mode", ""), runtime.get("capabilities"))
     agent._pinned_fallback_model = model if runtime.get("model_pinned") else None
     runner._apply_fallback_chain_to_agent(agent, get_fallback_chain(config))
-    agent._gateway_attended_chain_decision = None
     agent.reasoning_config = effort
     agent.reasoning_override = assignment.get("reasoning_override")
     agent._pre_fallback_reasoning_override = None
-    agent._gateway_attended_decision_key = None
+    agent._gateway_role_model = None
     turn._model_assignment = assignment
     agent._attended_model_reset_applied = True
 
 
-def attended_switch_exempt(runner, source, session_key, agent) -> bool:
-    """Return True when the attended route must not rewrite this agent's request.
+def manual_switch_exempt(runner, source, session_key, agent) -> bool:
+    """Return True when a manual role must not rewrite this agent's request.
 
-    Each owner below resolves its own route, and attended chat state must never replace it:
+    Each owner below resolves its own route, and manual role changes must never replace it:
     a launch-policy session resolves its own frozen or followed route and effort, subagents and
     auxiliary agents inherit their parent's explicit choice, and a session pending bulk reset is
     about to be replaced.

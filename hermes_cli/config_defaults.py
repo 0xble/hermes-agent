@@ -2072,7 +2072,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # startup for all hosted rooms; restart the owning service after changing them.
     "hosted_rooms": {"discussion": {"max_rounds": 3, "max_messages": 10}},
     "gateway": {  # Gateway settings (messaging platforms: Telegram, Discord, Slack, ...).
-        "zero_cut_handover": {"enabled": False},
         "missed_inbound_recovery": {"enabled": True},  # Slack DMs and @-mentions missed while offline.
         "auto_discard_lost_chat_turns": False,
         "unmanaged_idle_exit_seconds": 600,  # client-auto-started gateway only; 0 disables

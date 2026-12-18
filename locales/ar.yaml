@@ -42,17 +42,6 @@ approval:
     second_one: "{count} ثانية"
     second_other: "{count} ثوانٍ"
 gateway:
-  attend:
-    usage: "الاستخدام: /attend [duration] أو /attend off أو /attend status. يجب أن تكون المدة موجبة، مثل 30m أو 2h أو 1h30m أو 1d. بدون مدة يكون التثبيت دائمًا."
-    disabled: "لم يُضبط توجيه النموذج أثناء الاستخدام النشط. اضبط model.attended أولًا."
-    pinned: "تم تثبيت النموذج للاستخدام النشط بشكل دائم ({model}). استخدم /attend off لإلغاء التثبيت. تظل اختيارات /model الصريحة ذات أولوية."
-    pinned_timed: "تم تثبيت النموذج للاستخدام النشط ({model}) لمدة {duration} حتى {until}. استخدم /attend off لإلغاء التثبيت. تظل اختيارات /model الصريحة ذات أولوية."
-    released: "أُلغي تثبيت النموذج للاستخدام النشط. يبدأ الآن مؤقت الخمول لمدة {minutes} دقيقة."
-    status_pinned: "الاستخدام النشط: النموذج مثبت بشكل دائم. المسار الحالي: {model}."
-    status_timed: "الاستخدام النشط: النموذج مثبت لمدة {remaining} أخرى حتى {until}. المسار الحالي: {model}."
-    status_unpinned: "الاستخدام النشط: النموذج غير مثبت. المسار الحالي: {model}."
-    session_changed: "تغيرت الجلسة. شغّل /attend مرة أخرى."
-    configured_model: "المسار المضبوط"
   approval_expired: "⚠️ انتهت صلاحية الموافقة (لم يعد الوكيل ينتظر). اطلب من الوكيل المحاولة مرة أخرى."
   draining: "⏳ جارٍ إنهاء {count} وكيل نشط قبل إعادة التشغيل..."
   goal_cleared: "✓ تم مسح الهدف."
@@ -62,9 +51,6 @@ gateway:
   model:
     error_prefix: "خطأ: {error}"
     switched: "تم التبديل إلى النموذج `{model}`"
-    attended_switched: "⇄ Switched to {model} while you're active."
-    attended_switched_until_idle: "⇄ Switched to {model} while you're active. Back to {idle_model} after {minutes}m idle."
-    attended_switched_back_idle: "⇄ Back to {idle_model} after {minutes}m idle."
     pick_expires: "Expires in {hours}h, then returns to normal routing."
     pick_expired: "⇄ Back to {model}, model pick expired."
     provider_label: "المزوّد: {provider}"
@@ -84,7 +70,6 @@ gateway:
     usage_persist: "`/model <name> --global` — حفظ دائم"
     reset_done: "✓ Model override reset."
     reset_all_done: "✓ Cleared explicit model and reasoning picks for {count} sessions."
-    attended_migrated: "✓ Moved {converted} sessions to @attended. Failures: {failures}{detail}"
     role_set: "✓ Model alias set to {role} (next turn)"
     role_empty: "❌ Model role cannot be empty"
     role_flags_unsupported: "❌ `/model @role` takes no flags (--global, --once, --session, --provider, --reasoning). Set the role alone, then adjust separately."
@@ -1539,8 +1524,6 @@ platform:
     prompt_other: "✏️ غير ذلك (اكتب الإجابة)"
     prompt_expired: ⌛ لم يعد هذا الطلب ينتظر إجابة. أرسل ردك كرسالة عادية.
 slash:
-  attend:
-    description: "تثبيت نموذج الاستخدام النشط بشكل دائم أو لمدة محددة"
   folded:
     goal-add: "إضافة معايير إضافية إلى الهدف النشط أو إدارتها"
     model-runtime: "تبديل بيئة تشغيل codex app-server لنماذج OpenAI/Codex"

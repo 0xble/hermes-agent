@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 import hermes_yaml as yaml
 
-from gateway.attended_model import resolve_attended_model
+from gateway.model_pick import resolve_model_role
 from gateway.config import GatewayConfig, Platform
 from gateway.platforms.event import MessageEvent
 from gateway.run import GatewayRunner
@@ -76,7 +76,6 @@ def _turn(lane):
     _, turn, _ = lane.runner._run_agent_build_turn_context(
         display, None, message="hi", source=lane.source, session_key=lane.key, run_generation=None,
     )
-    turn._emit_persistent_attended_notice = lambda _: None
     agent = SimpleNamespace(model="base", provider="baseline", api_mode="chat_completions",
                             _fallback_activated=False, _provider_fallback_active=False)
     return turn, agent
@@ -186,7 +185,7 @@ def _switch(agent, model, provider, *_args):
 
 
 async def _boundary(turn, agent):
-    await asyncio.to_thread(turn._apply_attended_before_api_call, agent)
+    await asyncio.to_thread(turn._refresh_role_before_api_call, agent)
     return agent.model, agent.provider, agent.reasoning_config
 
 
@@ -220,28 +219,20 @@ async def test_same_turn_inherits_fresh_destination_reasoning(lane, monkeypatch)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["fast", "default", "attended", "deleted", "channel", "automatic"])
+@pytest.mark.parametrize("route", ["fast", "default", "attended", "deleted"])
 async def test_same_turn_destination_reasoning_precedence_and_disabled_values(lane, monkeypatch, route):
     lane.cfg["model_aliases"]["fast"].pop("reasoning_effort")
     lane.cfg["agent"] = {"reasoning_effort": "medium", "reasoning_overrides": {}}
-    if route in {"deleted", "channel"}:
+    if route == "deleted":
         from gateway.config import ChannelOverride, PlatformConfig
         lane.runner.config.platforms[Platform.TELEGRAM] = PlatformConfig(channel_overrides={
             "123": ChannelOverride(model="channel-model", provider="channel-provider"),
         })
-    if route == "channel":
-        lane.cfg["model"]["attended"].pop("model")
-        lane.cfg["model"]["attended"].pop("provider")
-    if route not in {"channel", "automatic"}:
-        await lane.runner._set_session_model_role(lane.key, route)
-    else:
-        lane.runner._session_state(lane.key).conversation.last_user_activity_at = time.time()
+    await lane.runner._set_session_model_role(lane.key, route)
     destination, provider = {
         "fast": ("first", "provider-a"), "default": ("base", "baseline"),
         "attended": ("attended-model", "attended-provider"),
         "deleted": ("channel-model", "channel-provider"),
-        "channel": ("channel-model", "channel-provider"),
-        "automatic": ("attended-model", "attended-provider"),
     }[route]
     lane.path.write_text(yaml.safe_dump(lane.cfg))
     if route == "deleted":
@@ -298,14 +289,15 @@ async def test_temporary_concrete_pick_expires_back_to_named_hold(lane, monkeypa
     runner = lane.runner
     await runner._set_session_model_role(lane.key, "fast")
     ctx = SimpleNamespace(session_key=lane.key, persist_global=False, current_model="first",
-                          restore_snapshot=None, model_override_scope="temporary", pick_ttl_hours=0.0)
+                          restore_snapshot=None, model_override_scope="temporary", pick_ttl_hours=1.0)
     result = SimpleNamespace(new_model="temporary", target_provider="provider-b", api_key="fixture",
                              base_url="", api_mode="chat_completions", request_overrides={},
                              runtime_capabilities={}, provider_label="B", alias_endpoint_applied=False)
     await runner._record_model_switch(result, ctx, source=lane.source, one_turn=False, picker=False)
     assert runner.session_store.get_model_role(lane.key) == "fast"
-    runner._session_state(lane.key).conversation.last_user_activity_at = time.time() - 3600
-    await runner._expire_attended_temporary_picks_async(lane.key, lane.cfg)
+    expires = runner._session_model_override(lane.key)["expires_at"]
+    monkeypatch.setattr(time, "time", lambda: float(expires))
+    await runner._expire_timed_model_pick_async(lane.key)
     model, runtime = await runner._resolve_session_agent_runtime_async(
         source=lane.source, session_key=lane.key, user_config=lane.cfg)
     assert (model, runtime["provider"]) == ("first", "provider-a")
@@ -326,33 +318,22 @@ async def test_missing_user_config_keeps_persisted_role_alias_routable(lane, mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bulk", [False, True], ids=["topic-edit", "bulk-conversion"])
-async def test_busy_role_assignment_waits_for_next_turn_but_config_stays_live(lane, monkeypatch, bulk):
+async def test_busy_role_assignment_waits_for_next_turn_but_config_stays_live(lane, monkeypatch):
     runner = lane.runner
-    if bulk:
-        runner.session_store.set_model_override(lane.key, {"model": "picked", "provider": "provider-a"})
-        runner._session_model_overrides[lane.key] = {"model": "picked", "provider": "provider-a", "api_key": "fixture"}
-    else:
-        await runner._set_session_model_role(lane.key, "fast")
+    await runner._set_session_model_role(lane.key, "fast")
     turn, agent = _turn(lane)
     monkeypatch.setattr("agent.agent_runtime_helpers.switch_model", _switch)
     initial = await _boundary(turn, agent)
     # Assemble another turn, then edit while it is busy but before its first API call.
     turn, agent = _turn(lane)
     runner._running_agents[lane.key] = agent
-    status = {}
-    if bulk:
-        assert await runner._migrate_telegram_model_overrides_to_role("other") == ([lane.key], [])
-    else:
-        status = await _apply_session_settings(runner, lane.source, lane.entry, ("role", "other"), None)
+    status = await _apply_session_settings(runner, lane.source, lane.entry, ("role", "other"), None)
     assert await _boundary(turn, agent) == initial
-    if not bulk:
-        assert status["model_status"] == "queued"
-        assert status["model_effective_when"] == "next_turn"
-    if not bulk:
-        lane.cfg["model_aliases"]["fast"]["model"] = "edited-first"
-        lane.path.write_text(yaml.safe_dump(lane.cfg))
-        assert (await _boundary(turn, agent))[:2] == ("edited-first", "provider-a")
+    assert status["model_status"] == "queued"
+    assert status["model_effective_when"] == "next_turn"
+    lane.cfg["model_aliases"]["fast"]["model"] = "edited-first"
+    lane.path.write_text(yaml.safe_dump(lane.cfg))
+    assert (await _boundary(turn, agent))[:2] == ("edited-first", "provider-a")
     runner._running_agents.pop(lane.key)
     model, runtime = await runner._resolve_session_agent_runtime_async(
         source=lane.source, session_key=lane.key, user_config=lane.cfg)
@@ -360,17 +341,13 @@ async def test_busy_role_assignment_waits_for_next_turn_but_config_stays_live(la
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bulk", [False, True])
-async def test_role_edit_fences_stale_hydration_and_retires_once_restore(lane, bulk):
+async def test_role_edit_fences_stale_hydration_and_retires_once_restore(lane):
     runner = lane.runner
     runner.session_store.set_model_override(lane.key, {"model": "old", "provider": "provider-a"})
     epoch = runner._session_model_override_epoch(lane.key)
     stale = runner._load_session_model_override(lane.key)
     runner._claim_one_turn_restore(lane.key, {"had_override": True, "override": {"model": "old"}})
-    if bulk:
-        assert await runner._migrate_telegram_model_overrides_to_role("fast") == ([lane.key], [])
-    else:
-        await runner._set_session_model_role(lane.key, "fast")
+    await runner._set_session_model_role(lane.key, "fast")
     runner._commit_session_model_override(lane.key, stale, epoch)
     assert runner._session_model_override(lane.key) is None
     assert runner._session_state(lane.key).conversation.one_turn_restore is None
@@ -399,10 +376,7 @@ def test_failed_bulk_snapshot_does_not_publish_or_leak_on_later_save(lane, monke
 def test_invalid_hold_refuses_even_with_channel_default_and_recent_activity(role):
     cfg = {"model": {"attended": {"provider": "attended-provider"}}}
     with pytest.raises(ValueError, match=f"Stored model alias '{role}' is unavailable; request refused"):
-        resolve_attended_model({"model_role": role, "last_user_activity_at": time.time(),
-                                "default_model": "base", "default_provider": "baseline",
-                                "channel_model": "channel", "channel_provider": "channel-provider"},
-                               time.time(), cfg)
+        resolve_model_role(role, None, cfg)
 
 
 def _guard_selection(lane, monkeypatch, guard):
@@ -495,20 +469,14 @@ async def test_real_session_boundary_role_io_is_off_loop_and_unchanged_is_not_wr
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("role", ["attended", "deleted"])
-async def test_invalid_hold_does_not_keep_previous_automatic_attended_route(lane, role):
+async def test_invalid_hold_refuses_at_turn_start_even_with_old_profile_settings(lane, role):
     runner = lane.runner
     cfg = copy.deepcopy(lane.cfg)
-    state = runner._session_state(lane.key).conversation
-    state.last_user_activity_at = time.time()
-    state.last_attended_decision = resolve_attended_model(
-        {"last_user_activity_at": state.last_user_activity_at, "default_model": "base"}, time.time(), cfg)
-    assert state.last_attended_decision.reason == "attended"
     await runner._set_session_model_role(lane.key, role)
-    cfg["model"]["attended"]["model"] = ""
     cfg["model_aliases"].pop(role, None)
     with pytest.raises(ValueError, match=f"Stored model alias '{role}' is unavailable; request refused"):
-        runner._attended_resolution_for_session(
-            session_key=lane.key, source=lane.source, user_config=cfg, allow_switch_back=False)
+        await runner._resolve_session_agent_runtime_async(
+            session_key=lane.key, source=lane.source, user_config=cfg)
 
 
 @pytest.mark.asyncio
@@ -540,8 +508,7 @@ async def test_auto_reset_clears_role_but_compression_repoint_keeps_it(lane, mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bulk", [False, True])
-async def test_role_write_uses_the_existing_override_lock(lane, monkeypatch, bulk):
+async def test_role_write_uses_the_existing_override_lock(lane, monkeypatch):
     runner = lane.runner
     runner.session_store.set_model_override(lane.key, {"model": "old"})
     entered = asyncio.Event()
@@ -552,8 +519,6 @@ async def test_role_write_uses_the_existing_override_lock(lane, monkeypatch, bul
         return lock
     monkeypatch.setattr(runner, "_session_model_override_lock", route_lock)
     async def edit():
-        if bulk:
-            return await runner._migrate_telegram_model_overrides_to_role("fast")
         await runner._set_session_model_role(lane.key, "fast")
     async with lock:
         task = asyncio.create_task(edit())
@@ -564,32 +529,8 @@ async def test_role_write_uses_the_existing_override_lock(lane, monkeypatch, bul
             raise
         assert not task.done()
         assert runner.session_store.get_model_role(lane.key) is None
-    result = await asyncio.wait_for(task, 2)
-    if bulk:
-        assert result == ([lane.key], [])
+    await asyncio.wait_for(task, 2)
     assert runner.session_store.get_model_role(lane.key) == "fast"
-
-
-@pytest.mark.asyncio
-async def test_bulk_rechecks_role_eligibility_after_waiting_for_route_lock(lane, monkeypatch):
-    runner = lane.runner
-    runner.session_store.set_model_override(lane.key, {"model": "old"})
-    lock = runner._session_model_override_lock(lane.key)
-    waiting = asyncio.Event()
-    def route_lock(key):
-        assert key == lane.key
-        waiting.set()
-        return lock
-    monkeypatch.setattr(runner, "_session_model_override_lock", route_lock)
-    async with lock:
-        task = asyncio.create_task(runner._migrate_telegram_model_overrides_to_role("other"))
-        await asyncio.wait_for(waiting.wait(), 2)
-        # The earlier serialized edit publishes while bulk is waiting on its stale listing.
-        await asyncio.to_thread(runner.session_store.set_model_role, lane.key, "fast", clear_overrides=True)
-        runner._session_state(lane.key).conversation.model_role = "fast"
-    assert await asyncio.wait_for(task, 2) == ([], [])
-    assert runner.session_store.get_model_role(lane.key) == "fast"
-    assert runner._session_state(lane.key).conversation.model_role == "fast"
 
 
 @pytest.mark.asyncio
@@ -665,8 +606,7 @@ async def test_concrete_role_clear_settles_before_newer_topic_role_edit(lane, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bulk", [False, True])
-async def test_cancelled_role_write_keeps_lock_until_worker_and_memory_settle(lane, monkeypatch, bulk):
+async def test_cancelled_role_write_keeps_lock_until_worker_and_memory_settle(lane, monkeypatch):
     runner = lane.runner
     runner.session_store.set_model_override(lane.key, {"model": "old"})
     entered, settled = asyncio.Event(), asyncio.Event()
@@ -678,8 +618,7 @@ async def test_cancelled_role_write_keeps_lock_until_worker_and_memory_settle(la
         assert release.wait(10)
         return original(*args, **kwargs)
     monkeypatch.setattr(runner.session_store, "set_model_roles", blocked)
-    edit = (runner._migrate_telegram_model_overrides_to_role("fast") if bulk
-            else runner._set_session_model_role(lane.key, "fast"))
+    edit = runner._set_session_model_role(lane.key, "fast")
     task = asyncio.create_task(edit)
     try:
         await asyncio.wait_for(entered.wait(), 2)

@@ -7,8 +7,6 @@ from hermes_cli.observability.request_usage_ledger import (
     REQUEST_ROW_KEY_SET,
     RequestUsageLedger,
     _auxiliary_row,
-    note_attended_switch,
-    row_for_attended_switch,
     row_for_error,
     row_for_response,
 )
@@ -77,19 +75,6 @@ def test_default_ledger_exit_drain_is_bounded(monkeypatch):
     monkeypatch.setattr(module, "_default_ledger", flush)
     module._flush_default_ledger_at_exit()
     assert calls == [{"timeout": 2.0}]
-
-
-def test_attended_switch_is_a_separate_row_with_route_and_idle_bucket():
-    row = row_for_attended_switch(
-        session_id="session-1", source="gateway", from_model="fast", to_model="smart",
-        idle_gap_bucket="15m_to_1h",
-    )
-    assert set(row) == REQUEST_ROW_KEY_SET
-    assert row["role_task_label"] == "attended_model_switch"
-    assert row["from_model"] == "fast"
-    assert row["to_model"] == "smart"
-    assert row["idle_gap_bucket"] == "15m_to_1h"
-    assert row["failure_class"] is None
 
 
 def test_ledger_read_filters_by_source_model_and_job(tmp_path):
@@ -201,22 +186,6 @@ def test_auxiliary_row_uses_cron_context_source_and_job_id():
         clear_session_vars(tokens)
     assert row["source"] == "cron"
     assert row["cron_job_id"] == "nightly"
-
-
-def test_attended_switch_uses_agent_session_and_destination_model(monkeypatch):
-    captured = []
-    monkeypatch.setattr(
-        "hermes_cli.observability.request_usage_ledger.get_request_usage_ledger",
-        lambda: SimpleNamespace(record=lambda row: captured.append(row) or True),
-    )
-    agent = _agent(session_id="agent-session", platform="cli", model="fast")
-    runner = SimpleNamespace(_session_state=lambda _key: SimpleNamespace(
-        conversation=SimpleNamespace(last_user_activity_at=None)))
-    ctx = SimpleNamespace(session_key="routing-key")
-    previous = SimpleNamespace(model="fast")
-    assert note_attended_switch(runner, ctx, agent, previous, "smart")
-    assert captured[0]["session_id"] == "agent-session"
-    assert captured[0]["resolved_model"] == "smart"
 
 
 def test_tier_sizes_match_the_real_system_prompt_join():

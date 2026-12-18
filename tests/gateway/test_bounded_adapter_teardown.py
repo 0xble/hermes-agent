@@ -20,44 +20,15 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from gateway.config import GatewayConfig, Platform
+from gateway.config import Platform
 from gateway.run import GatewayRunner
 from gateway.run_shutdown import GatewayShutdownMixin
-from plugins.platforms.telegram.disconnect_handover import run_disconnect
 
 
 @pytest.fixture
 def bare_runner():
     """A GatewayRunner shell that only needs _bounded_adapter_teardown."""
     return object.__new__(GatewayRunner)
-
-
-@pytest.mark.asyncio
-async def test_zero_cut_teardown_does_not_cancel_disconnect_before_updater_stop(bare_runner, monkeypatch):
-    """The outer teardown budget may detach zero-cut disconnect, but cannot release its lock early."""
-    monkeypatch.setenv("HERMES_GATEWAY_ADAPTER_DISCONNECT_TIMEOUT", "0.01")
-    release = asyncio.Event()
-    lock_released = []
-    released = asyncio.Event()
-    adapter = MagicMock()
-    adapter.platform = Platform.TELEGRAM
-    adapter.gateway_runner.config = GatewayConfig(zero_cut_handover_enabled=True)
-    adapter.cancel_background_tasks = AsyncMock()
-    adapter._platform_lock_identity = None
-    adapter._platform_lock_nonce = None
-    adapter._platform_lock_retirement_task = None
-    adapter._handover_polling_stop_task = None
-    adapter._release_platform_lock = lambda: (lock_released.append(True), released.set())
-
-    async def disconnect(**_kwargs):
-        await release.wait()
-
-    adapter.disconnect = lambda: run_disconnect(adapter, disconnect)
-    await bare_runner._bounded_adapter_teardown(adapter, Platform.TELEGRAM)
-    assert lock_released == []
-    release.set()
-    await asyncio.wait_for(released.wait(), timeout=1)
-    assert lock_released == [True]
 
 
 @pytest.mark.asyncio
@@ -648,3 +619,77 @@ async def test_a_stop_phase_error_leaves_the_watchdog_armed(bare_runner, monkeyp
         await GatewayRunner._stop_impl(runner)
     assert runner._shutdown_watchdog_done is not None
     assert not runner._shutdown_watchdog_done.is_set()
+
+
+def _make_disconnect_adapter(monkeypatch, *, events: list[str]):
+    from types import SimpleNamespace
+    from plugins.platforms.telegram.adapter import TelegramAdapter
+    adapter = object.__new__(TelegramAdapter)
+    adapter.platform = Platform.TELEGRAM
+    adapter.gateway_runner = SimpleNamespace(config=SimpleNamespace())
+    adapter._telegram_daily_quota = None
+    adapter._polling_generation = 0
+    adapter._post_connect_task = None
+    adapter._polling_error_task = None
+    adapter._polling_progress_verifier_task = None
+    adapter._polling_heartbeat_task = None
+    adapter._bot_identity_refresh_task = None
+    adapter._update_receipt_flush = None
+    adapter._app = SimpleNamespace()
+    adapter._app.running = True
+
+    async def updater_stop():
+        events.append("updater.stop")
+
+    adapter._app.updater = SimpleNamespace(running=True, stop=updater_stop)
+
+    async def app_stop():
+        events.append("app.stop")
+
+    async def app_shutdown():
+        events.append("app.shutdown")
+
+    adapter._app.stop = app_stop
+    adapter._app.shutdown = app_shutdown
+    adapter._platform_lock_identity = "token"
+
+    monkeypatch.setattr(adapter, "_release_platform_lock", lambda: events.append("release"))
+    monkeypatch.setattr(adapter, "_mark_disconnected", lambda: events.append("mark-disconnected"))
+    monkeypatch.setattr(adapter, "_collect_live_tasks", lambda *_: [])
+    monkeypatch.setattr(adapter, "_clear_task_attrs_except", lambda *_: None)
+    monkeypatch.setattr(adapter, "_cancel_task_attr", lambda *_: asyncio.sleep(0))
+    monkeypatch.setattr(adapter, "_set_status_indicator", lambda **_: asyncio.sleep(0))
+    monkeypatch.setattr(adapter, "_cancel_pending_delivery_tasks", lambda: asyncio.sleep(0))
+
+    async def bounded(awaitable, _timeout, step):
+        if step == "updater.stop()" or asyncio.iscoroutine(awaitable):
+            await awaitable
+        events.append(step)
+        return True
+
+    monkeypatch.setattr(adapter, "_await_disconnect_step", bounded)
+    return adapter
+
+
+def test_disconnect_keeps_lock_release_before_updater_stop(monkeypatch):
+    events = []
+    adapter = _make_disconnect_adapter(monkeypatch, events=events)
+
+    asyncio.run(adapter.disconnect())
+
+    assert events.index("release") < events.index("updater.stop")
+
+
+@pytest.mark.asyncio
+async def test_shutdown_tail_accepts_none_handles(monkeypatch):
+    from types import SimpleNamespace
+    from gateway.run import _start_gateway_shutdown_tail
+    runner = SimpleNamespace(config=None)
+    monkeypatch.setattr("gateway.run._settle_mcp_discovery", lambda r: asyncio.sleep(0))
+    monkeypatch.setattr("gateway.run._shutdown_mcp_servers_nonblocking", lambda config=None: asyncio.sleep(0))
+    monkeypatch.setattr("gateway.run._resolve_gateway_exit_verdict", lambda r, s: True)
+    monkeypatch.setattr("gateway.run._best_effort", lambda *args, **kwargs: None)
+    planned = SimpleNamespace(set=lambda: None, join=lambda timeout: None)
+    assert await _start_gateway_shutdown_tail(
+        runner, None, None, None, None, None, planned, planned, [False]
+    ) is True

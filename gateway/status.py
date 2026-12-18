@@ -23,8 +23,6 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, NamedTuple, Optional
 from hermes_dir_acl import make_user_dir
 
-from gateway.gateway_slot import (SLOT_ACTIVE, SLOT_STANDBY, effective_gateway_slot, process_slot_filename,
-                                  sibling_lock_name, slot_filename)
 from gateway.status_inline_source import (
     command_line_runs_inline_source, inline_bootstrap_argv, inline_source_flag_index)
 from gateway.status_launcher import resolve_cli_launcher_names
@@ -309,15 +307,17 @@ def scoped_lock_owner_label(record: Optional[dict[str, Any]]) -> Optional[str]:
 
 
 def _get_pid_path() -> Path:
-    return _get_process_hermes_home() / process_slot_filename("gateway.pid")
+    return _get_process_hermes_home() / "gateway.pid"
 
 
 def _get_gateway_lock_path(pid_path: Optional[Path] = None) -> Path:
-    return (pid_path := pid_path or _get_pid_path()).with_name(sibling_lock_name(pid_path.name, _GATEWAY_LOCK_FILENAME))
+    path = pid_path or _get_pid_path()
+    # A reader with an explicit legacy PID path must probe its own lock.
+    return path.with_name("gateway.b.lock" if path.name == "gateway.b.pid" else _GATEWAY_LOCK_FILENAME)
 
 
 def _get_runtime_status_path() -> Path:
-    return _get_process_hermes_home() / process_slot_filename(_RUNTIME_STATUS_FILE)
+    return _get_process_hermes_home() / _RUNTIME_STATUS_FILE
 
 
 def _get_lock_dir() -> Path:
@@ -1575,12 +1575,12 @@ def _get_takeover_marker_path(hermes_home: Optional[Path] = None) -> Path:
 
 
 def _get_planned_stop_marker_path() -> Path:
-    return _get_process_hermes_home() / process_slot_filename(_PLANNED_STOP_MARKER_FILENAME)
+    return _get_process_hermes_home() / _PLANNED_STOP_MARKER_FILENAME
 
 
-def _get_planned_restart_marker_path(hermes_home: Optional[Path] = None, *, slot: Optional[str] = None) -> Path:
+def _get_planned_restart_marker_path(hermes_home: Optional[Path] = None) -> Path:
     home = hermes_home or _get_process_hermes_home()
-    return home / slot_filename(_PLANNED_RESTART_MARKER_FILENAME, effective_gateway_slot() if slot is None else slot)
+    return home / _PLANNED_RESTART_MARKER_FILENAME
 
 
 def _marker_is_stale(written_at: str, ttl_s: int) -> bool:
@@ -1868,17 +1868,9 @@ def _terminate_verified_owner(
     return None
 
 
-def _slot_of_pid(target_pid: int, home: Optional[Path] = None) -> str:
-    """Slot whose PID file names ``target_pid`` (CLI/s6/systemd/Windows stoppers run outside it)."""
-    home = home or _get_process_hermes_home()
-    return next((s for s in (SLOT_STANDBY, SLOT_ACTIVE) if _pid_from_record(_read_pid_record(
-        home / slot_filename("gateway.pid", s))) == target_pid), effective_gateway_slot())
-
-
-def write_planned_stop_marker(target_pid: int, *, slot: Optional[str] = None) -> bool:
+def write_planned_stop_marker(target_pid: int) -> bool:
     """Record a deliberate stop marker so launchd does not treat SIGTERM as a crash."""
-    slot = _slot_of_pid(target_pid) if slot is None else slot
-    return _write_marker(_get_process_hermes_home() / slot_filename(_PLANNED_STOP_MARKER_FILENAME, slot), {
+    return _write_marker(_get_planned_stop_marker_path(), {
         "target_pid": target_pid, "target_start_time": _get_process_start_time(target_pid),
         "stopper_pid": os.getpid(), "written_at": _utc_now_iso(),
     })
@@ -1935,11 +1927,10 @@ def consume_planned_stop_marker_for_self() -> bool:
                                             keep=True, on_consume=update_pause_record.mark_stop_accepted)
 
 
-def write_planned_restart_marker(target_pid: int, *, hermes_home: Optional[Path] = None, slot: Optional[str] = None) -> bool:
+def write_planned_restart_marker(target_pid: int, *, hermes_home: Optional[Path] = None) -> bool:
     """Record a planned service reload marker for ``target_pid``."""
     marker_home = _canonical_hermes_home(hermes_home or _get_process_hermes_home())
-    slot = _slot_of_pid(target_pid, marker_home) if slot is None else slot
-    return _write_marker(_get_planned_restart_marker_path(marker_home, slot=slot), {
+    return _write_marker(_get_planned_restart_marker_path(marker_home), {
         "target_pid": target_pid, "target_start_time": _get_process_start_time(target_pid),
         "target_hermes_home": str(marker_home), "writer_pid": os.getpid(),
         "written_at": _utc_now_iso(),

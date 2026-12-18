@@ -15,13 +15,11 @@ async def start_runner_for_owner(runner) -> bool:
     logging.getLogger("gateway.run").info("Starting Hermes Gateway...")
     if getattr(runner, "_client_owned", False):
         return await start_client_owned_runner(runner)
-    from gateway.zero_cut_standby import is_standby
-    if not is_standby():
-        from agent.incognito_private_dir import sweep_private_dirs
-        removed = sweep_private_dirs()
-        if removed:
-            logging.getLogger(__name__).info(
-                "Incognito startup sweep removed %d private directories", removed)
+    from agent.incognito_private_dir import sweep_private_dirs
+    removed = sweep_private_dirs()
+    if removed:
+        logging.getLogger(__name__).info(
+            "Incognito startup sweep removed %d private directories", removed)
     return await runner._start_impl()
 
 
@@ -45,7 +43,7 @@ def arm_owner_ready_services(runner, *, idle_exit: bool, client_owned: bool) -> 
         warm_gateway_dashboard(runner)
 
 
-def start_daemon_lifecycle(*, client_owned: bool, standby: bool):
+def start_daemon_lifecycle(*, client_owned: bool):
     """Record recovery/enroll keepalive only for a daemon, never a finite owner."""
     if client_owned:
         return None
@@ -59,8 +57,7 @@ def start_daemon_lifecycle(*, client_owned: bool, standby: bool):
         from hermes_cli.nous_auth_keepalive import start_nous_auth_keepalive
         start_nous_auth_keepalive()
 
-    unclean_exit = (None if standby else
-                    _best_effort(record_startup, "Lifecycle ledger startup record failed: %s"))
+    unclean_exit = _best_effort(record_startup, "Lifecycle ledger startup record failed: %s")
     _best_effort(start_keepalive, "Nous auth keepalive did not start: %s")
     return unclean_exit
 

@@ -15,17 +15,6 @@ _UNSET_TIER = object()
 SERVICE_TIER_UNSET = _UNSET_TIER  # public alias
 
 
-def session_opening_pending(entry, *, attended_new_session: bool = False) -> bool:
-    """Share the creation/fresh-reset boundary before inbound activity advances it."""
-    return bool(
-        attended_new_session
-        or (entry is not None and (
-            entry.created_at == entry.updated_at
-            or getattr(entry, "is_fresh_reset", False)
-        ))
-    )
-
-
 @dataclass
 class TurnState:
     """State scoped to one running gateway turn.  ``lease_tokens`` is NOT touched by
@@ -113,12 +102,8 @@ class ConversationState:
     service_tier_override_expires_at: float = 0.0  # wall-clock deadline; 0 = no expiry
     service_tier_override_expiry_seconds: float = 0.0  # duration used in the one-shot notice
     last_resolved_model: str = ""  # last successfully-resolved non-empty model
-    last_user_activity_at: Optional[float] = None  # durable mirror lives on SessionEntry
-    last_api_call_at: Optional[float] = None  # process-local quiet-window guard; absent after restart means quiet
-    pending_attended_notice: Optional[str] = None  # one switching-in line for this turn
+    pending_pick_expiry_notice: Optional[str] = None
     model_role: Optional[str] = None  # @role hold; cleared with the conversation so /new drops it
-    last_attended_decision: Any = None  # route precedence decision for this session's current turn
-    attended_new_session: bool = False  # first-turn notice suppression, cleared by inbound finalization
     pre_agent_fallback_notice: Optional[str] = None  # one-shot fallback notice for this session
     queued_events: list[Any] = field(default_factory=list)  # /queue overflow FIFO (head in adapter)
     sidecar_notes: list[str] = field(default_factory=list)  # one-shot must-deliver notes

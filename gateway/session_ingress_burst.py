@@ -126,7 +126,7 @@ async def dispatch_busy_burst(adapter, event, session_key):
     """``dispatch_shared_busy`` for one busy input, merging a same-sender PHOTO+PHOTO or
     queue-mode TEXT+TEXT burst first."""
     runner = getattr(adapter._message_handler, '__self__', None) or adapter.gateway_runner
-    if event.internal or not callable(getattr(runner, '_schedule_attended_user_activity', None)):
+    if event.internal or not callable(getattr(runner, '_is_user_authorized_for_source', None)):
         return await _dispatch_busy_burst(adapter, runner, event, session_key)
     # The authorization profile's secrets load off the event loop once, here. Every gate this input
     # reaches, including the handler's re-check in the commit and observer tasks that copy this
@@ -141,18 +141,13 @@ async def _dispatch_busy_burst(adapter, runner, event, session_key):
     from gateway.session_ingress import dispatch_shared_busy
     # This lane returns before the runner's busy handler. Authorize each original input before
     # it can merge into an authorized head, and stamp before any burst/backpressure wait.
-    schedule = getattr(runner, '_schedule_attended_user_activity', None)
-    if callable(schedule) and not event.internal:
+    if not event.internal and callable(getattr(runner, '_is_user_authorized_for_source', None)):
         # Keep internal work on the handler's existing automation admission. An external input's
         # allow_gateway_control flag alone never bypasses the scoped user/bot gates.
         if not _authorized(runner, event, session_key):
             return
-        from gateway.run import _async_profile_runtime_scope
-
-        def profile_scope():  # resolved and hydrated in the stamp task, off this receive path
-            home = runner._resolve_profile_home_for_source(event.source)
-            return runner._async_scope_or_null(_async_profile_runtime_scope, home)
-        schedule(event, event.source, session_key, profile_scope=profile_scope)
+        from gateway.reply_latency import record_received
+        record_received(event)
     stamp_busy_arrival(adapter, event)
     kind, bursts = _kind(adapter, event), _state(adapter, '_shared_bursts')
     while (burst := bursts.get(session_key)) is not None:

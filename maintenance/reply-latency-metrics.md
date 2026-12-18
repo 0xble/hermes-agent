@@ -19,8 +19,8 @@ responsiveness reader in `0xble/scripts` remains a separate consumer.
 
 ## Update Boundary
 
-Load [attended model switching](attended-model-switching.md) before changing
-receipt classification, and [stream preview crash ownership](stream-crash-visible-persist.md)
+Review `gateway/reply_latency.py` before changing receipt classification.
+Read [stream preview crash ownership](stream-crash-visible-persist.md)
 before moving transport acknowledgements. Keep the classification, original
 receipt timestamp and successful-send meaning owned by their existing helpers.
 Do not replace a confirmed send with the optimistic pre-send journal, an outbox
@@ -98,14 +98,16 @@ fallback continuation chunks. Run these
 alongside [`test_reply_latency_attribution.py`](../tests/gateway/test_reply_latency_attribution.py),
 which covers copied worker context, unrelated destinations, inherited outbox
 sweeps and matching scoped replies across Telegram send and overflow paths. Run them
-with the existing shared-metrics, stream-consumer and attended-activity tests
+with the existing shared-metrics, stream-consumer and busy receipt tests
 when these lifecycles move. A native-frame or adapter-internal split cannot
 claim delivery before its actual transport acknowledgement.
 
 Retire this patch and its companion reader contract only after the upstream
 replacement proves original-receipt coverage and confirmed-send semantics for
 queued messages and simultaneous threads. Remove the log wiring together with
-its helper if rolling back, leaving attended activity and shared telemetry intact.
+its helper if rolling back, leaving native receipt provenance and shared telemetry intact.
 
 
 Contract tests: `tests/gateway/test_reply_latency_attribution.py`, `tests/gateway/test_reply_latency_consumers.py`, `tests/gateway/test_reply_latency_delivery.py`, `tests/gateway/test_reply_latency_logs.py`, `tests/gateway/test_reply_latency_report.py`.
+
+Contract tests: `tests/gateway/test_attended_busy_activity.py`, `tests/gateway/test_attended_shared_busy_activity.py`.

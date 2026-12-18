@@ -30,7 +30,6 @@ from gateway.platforms.event import MessageEvent
 from gateway.platforms.typing_state import resume_typing_after_prompt
 from gateway.session import AsyncSessionStore, SessionSource, is_single_principal_session
 from gateway.session_transcript import TranscriptReadError
-from gateway.slash_commands_attend import GatewayAttendCommandsMixin
 from gateway.slash_commands_goals import GatewayGoalCommandsMixin
 from gateway.slash_commands_model import GatewayModelCommandsMixin
 from gateway.slash_commands_session import GatewaySessionCommandsMixin
@@ -234,7 +233,7 @@ def _local_audio_status_lines(source) -> list[str]:
 
 
 class GatewaySlashCommandsMixin(
-    GatewayLoginCommandsMixin, GatewayAttendCommandsMixin,
+    GatewayLoginCommandsMixin,
     GatewayModelCommandsMixin,
     GatewayIncognitoCommandsMixin,
     GatewaySessionCommandsMixin,

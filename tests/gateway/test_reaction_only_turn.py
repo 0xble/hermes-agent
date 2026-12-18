@@ -86,7 +86,6 @@ def test_turn_runner_rebinds_queued_message_and_restores_enclosing_turn(monkeypa
     ctx.approval_session_key = "key"
     runner = SimpleNamespace(config=SimpleNamespace(), adapters={})
     turn = TurnRunner(runner, ctx)
-    turn._wire_attended_turn_router = lambda *_: None
     turn._native_image_run_message = lambda: "thanks"
     turn._clear_session_approval = lambda *_: None
     turn._tool_progress_callbacks_for_turn = lambda *_: (None, None)
