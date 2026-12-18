@@ -62,9 +62,8 @@ def partial_base(tmp_path):
 def _prepare(repo, **kwargs):
     workflow = hermes_yaml.safe_load((ROOT / ".github/workflows/gate.yml").read_text())
     ratchet = next(step for step in workflow["jobs"]["linux"]["steps"]
-                   if step.get("name") == "Code health ratchet (blocking)")
-    # Execute the real workflow preparation, stopping before tool installation/measurement.
-    prepare = ratchet["run"].split("uv run", 1)[0]
+                   if step.get("name") == "Fetch the comparison tree for code health")
+    prepare = ratchet["run"]
     runner_temp = repo.parent / "runner-temp"
     runner_temp.mkdir(exist_ok=True)
     env = {**os.environ, **kwargs.pop("env", {}), "RUNNER_TEMP": str(runner_temp)}
