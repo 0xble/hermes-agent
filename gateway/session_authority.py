@@ -25,6 +25,7 @@ from gateway.session_pending_controls import PendingControls
 from gateway.session_producer_lifecycle import drop_producer_turn, mark_producer_admission
 from hermes_cli.observability.shared_metrics_busy import busy_row_settled
 from hermes_state_errors import is_sqlite_lock_error
+from hermes_state_keys import CRON_PRINCIPAL_ID, CRON_REQUEST_PREFIX
 from hermes_state_runtime import (
     STEERING, RuntimeStoreError, admit_session_input, begin_runtime_epoch,
     cancel_session_input, claim_session_input, get_session_admission,
@@ -1383,9 +1384,15 @@ class SessionAuthority:
                 from gateway.session_setting_commands import apply_pending_reasoning
                 await apply_pending_reasoning(self, ref, live)
                 await apply_deferred_pick(self, ref, live)
+            check_claim = partial(self._require_admission_open, owned_work=True)
             if first is not None and live.source.platform == Platform.LOCAL:
                 from gateway.session_local_recovery import restore_local_session
                 await asyncio.to_thread(restore_local_session, self, ref.session_id)
+                # The scheduler stamps both fields on the durable admission. Job IDs can contain
+                # colons, and ordinary chats can supply opaque IDs that look like fires.
+                if first['principal_id'] == CRON_PRINCIPAL_ID and first['request_id'].startswith(CRON_REQUEST_PREFIX):
+                    from gateway.session_cron import require_cron_open
+                    check_claim = partial(require_cron_open, self)
                 if first['request_id'].startswith('hosted:'):
                     from gateway.session_hosted_transport import check_remote_hosted_admission
                     if not await asyncio.to_thread(check_remote_hosted_admission, self, ref, first):
@@ -1450,13 +1457,14 @@ class SessionAuthority:
                 from gateway.session_automation_retry import retry_ready
                 if not await retry_ready(self, first):
                     return 'automation_wait', first
-            self._require_admission_open(owned_work=True)
+            # Repeat the same ownership check inside the transaction after waiting for the writer.
+            check_claim()
             from gateway.session_runtime_workers import tracked_write
             live.rescan = False  # a _schedule from here on may not be visible to this claim's read
             # The row these checks validated, never whichever is first when the write runs: a
             # cancellation commits from a worker thread and can advance the FIFO at any point.
             row = await tracked_write(self, partial(claim_session_input, self.db, epoch=self.epoch,
-                                                    session_id=ref.session_id, _guard=self._admission_gate(owned_work=True),
+                                                    session_id=ref.session_id, _guard=lambda _conn: check_claim(),
                                                     head=first['admission_id'] if first is not None else None,
                                                     passing=passing),
                                       then=partial(self._stamp_claim, ref, live))
