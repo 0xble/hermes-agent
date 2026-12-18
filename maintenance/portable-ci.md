@@ -265,10 +265,10 @@ longest files first to the lightest shard, breaking ties by path and shard
 index. Refresh the table from complete hosted runs when timings drift. Local
 duration caches would give runners inconsistent partitions.
 
-Most files have a 300-second limit. [Slow files](ci-slow-file-timeouts.md)
-have individual bounds. Upgrade E2E uses 900 seconds and runs only at night,
-as do the SQLite torture, native, desktop, full Node, docs, Rust and container
-lint checks.
+The default limit per file is 300 seconds for ordinary tests and 900 seconds
+for upgrade E2E. [Slow files](ci-slow-file-timeouts.md) have individual
+limits in both suites. Nightly runs upgrade E2E, SQLite torture, native,
+desktop, full Node, docs, Rust and container lint checks.
 
 Linux jobs install pinned tools as root and run as the unprivileged `ci` user.
 Python shards need only the exact commit at depth 1. Static checks also fetch

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+# Use upstream's expression evaluator unchanged to exercise the fork's gate.yml.
 from tests.ci._gha_expr import render
 
 yaml = pytest.importorskip("hermes_yaml")
@@ -25,15 +26,20 @@ def test_queue_checks_two_dynamic_batches_of_up_to_five_and_qualifies_each_batch
     assert MERGIFY["merge_queue"] == {"mode": "serial", "max_parallel_checks": 2}
     assert rule["merge_method"] == "fast-forward"
     assert rule["merge_conditions"] == ["check-success = qualification"]
-    assert "check-success = pr-checks" in rule["queue_conditions"]
-    assert "check-success = qualification" not in rule["queue_conditions"]
     assert rule["max_checks_retries"] == 0
 
 
 def test_ready_pr_reuses_the_checks_for_its_commit():
     assert GATE[True]["pull_request"]["types"] == ["opened", "synchronize", "reopened"]
-    assert "-draft" in MERGIFY["queue_rules"][0]["queue_conditions"]
-    assert "-draft" in MERGIFY["merge_protections_settings"]["auto_merge_conditions"]
+    ready = MERGIFY["queue_rules"][0]["queue_conditions"]
+    assert set(ready) == {
+        "base = main", "-draft", "head-repo-full-name = 0xble/hermes-agent",
+        "-label ~= (?i)^(hold|do-not-merge)(/|$)", "check-success = @github-actions/pr-checks",
+    }
+    automatic = MERGIFY["merge_protections_settings"]["auto_merge_conditions"]
+    assert {"and": ready} in automatic
+    assert "number > 2103" in automatic
+    assert {"or": ["author = 0xble", "author = brianle-ci[bot]"]} in automatic
 
 
 @pytest.mark.skipif(os.name == "nt", reason="The hosted route uses bash")

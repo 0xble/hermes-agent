@@ -3,13 +3,19 @@
 - Fork patch identity: `repository-ci-contract`
 
 Run `./bin/ci preflight` for fast local feedback, including fork patch ownership.
+The optional [pre-push hook](../.githooks/pre-push) runs it unless you set
+`HERMES_SKIP_PREFLIGHT=1`. The repository leaves an existing global
+`core.hooksPath` in control.
+
 Inspect the final diff before marking a PR ready. Get a second opinion on risky
 changes while CI runs. Resolve findings in the change itself.
 
 - Opening, reopening or pushing to a PR runs repository guards, static and
   bounded Node checks, and the prompt comparison. The result is `pr-checks`.
-- Marking a draft ready reuses the result for that commit. Once the checks
-  succeed and holds clear, [Mergify](../.mergify.yml) handles admission and merge.
+- Marking a draft ready reuses the result for that commit. [Mergify](../.mergify.yml)
+  queues new same-repository PRs from the owner or CI bot once GitHub Actions
+  passes and any `hold` or `do-not-merge` labels clear. Request the queue explicitly
+  for PRs that predate this rule. The same checks and holds apply.
 - Only the queue's draft batch on `main` runs all 10 Python and E2E shards in
   addition to the PR checks. Branch protection requires `qualification` on
   the exact commit that advances `main`. A failed or missing shard blocks it.
@@ -17,7 +23,12 @@ changes while CI runs. Resolve findings in the change itself.
 `./bin/ci gate <sha>` runs static and bounded Node checks. Add `--shard I/10`
 to select a Python shard instead. The [portable runner](portable-ci.md) uses
 the same partition for nightly and documents timeouts and platform coverage.
-[The workflow](../.github/workflows/gate.yml) owns the complete hosted job list.
+[The workflow](../.github/workflows/gate.yml) lists the hosted jobs.
+
+Run `./bin/ci nightly <sha>` without a selector for the default lanes. A new
+nightly run leaves the running job alone. For local work, `./bin/ci full`
+combines `setup` and `check`. Use `list` to see the lanes and `check --lane`
+to run a specific one.
 
 All exact-SHA profiles reject a wrong SHA or dirty tracked tree before setup, immediately before checks, and after checks (including failed checks).
 
@@ -29,7 +40,7 @@ Before native macOS qualification, nightly provisions a case-sensitive APFS scra
 
 | Previously active workflow at last CI-enabled revision | Disposition |
 | --- | --- |
-| `ci.yaml` and reusable `tests.yml`, `lint.yml`, `js-tests.yml`, `rust-tests.yml`, `docs-site-checks.yml`, `docker-lint.yml` | Linux PR gate runs static, six bounded Node checks, and all ordinary Python plus PR-safe E2E files across 10 hosted batch shards; nightly reuses those shards and adds complete Node, upgrade E2E, SQLite torture, docs, Rust and container lint. See `portable-ci.md` for every subcheck. |
+| `ci.yaml` and reusable `tests.yml`, `lint.yml`, `js-tests.yml`, `rust-tests.yml`, `docs-site-checks.yml`, `docker-lint.yml` | PR checks include static analysis and 6 bounded Node checks. The merge batch adds ordinary Python and PR-safe E2E tests across 10 shards. Nightly reuses those shards and adds complete Node, upgrade E2E, SQLite torture, docs, Rust and container lint. See `portable-ci.md` for every subcheck. |
 | `history-check.yml`, `contributor-check.yml`, `uv-lockfile-check.yml`, `infographic-check.yml`, `profile-artifact-check.yml`, `case-collision-check.yml`, `fork-patch-check.yml`, `plugin-catalog-ci.yml` | Static gate, via the existing source checks. |
 | `tests-os.yml`, `installer-tests.yml`, `windows-venv-e2e.yml` | `nightly.yml` runs `nightly-native` at its exact SHA on hosted `macos-26` (arm64) and `windows-2025-vs2026`, requiring nonempty host-marked tests and the three Windows installer scripts under both PowerShell hosts. Linux cannot qualify these native checks. No Windows/macOS default PR jobs. The six Windows live tests and full installer release integration remain on-demand, not covered by the marked lane. |
 | `nix.yml` | Advisory `nix flake check` remains manual; not a source correctness gate. |
