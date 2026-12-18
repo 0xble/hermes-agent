@@ -19,6 +19,7 @@ import os
 import time
 from agent.i18n import t
 from agent.session_activity import format_iteration_progress
+from approval.slash_confirm import approval_input_words as approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.compression_probe import UnreadableLockEpisodes
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent, MessageType, turn_origin_for_event
@@ -561,7 +562,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
             try:
                 accepted += bool(_call_with_steer_delivery(steer, text, human=human))
             except Exception as exc:
-                logger.warning("Steer into subagent %r failed: %s", getattr(child, "_delegate_id", child), exc)
+                logger.warning("Steer into subagent %r failed: %s", getattr(child, "_subagent_id", child), exc)
         return accepted
 
     def _steer_running_agent(

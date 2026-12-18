@@ -14,6 +14,7 @@ from typing import Any, cast
 import pytest
 
 from gateway import systemd_scope
+from gateway.session_context import scoped_current_session_id
 import terminal_backends.process_registry as module
 from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
@@ -40,7 +41,7 @@ def test_wait_wakes_when_session_moves_to_finished(monkeypatch):
     monkeypatch.setattr(session._completion_event, "wait", observe_completion_wait)
     # Receipt IO has its own ordering/contention tests. This check measures signaling.
     monkeypatch.setattr(registry, "_write_checkpoint", lambda: None)
-    monkeypatch.setattr(module, "save_completed_result", lambda _session: None)
+    monkeypatch.setattr(module, "save_completed_result", lambda _session, **_kwargs: None)
 
     def finish_later():
         if waiter_entered.wait(timeout=5):
@@ -99,7 +100,7 @@ def test_a_notice_armed_after_a_fast_exit_is_queued_exactly_once(monkeypatch):
     monkeypatch.setattr(ProcessRegistry, "_write_checkpoint", lambda *_a, **_k: None)
     for arm_before_exit in (False, True):
         registry = ProcessRegistry()
-        session = _session(f"proc_fast_{arm_before_exit}", exited=True, exit_code=0)
+        session = _session(f"proc_fast_{arm_before_exit}", exited=True, exit_code=0, parent_session_id="owner")
         registry._running[session.id] = session
         if arm_before_exit:
             registry.arm_completion_notice(session)
@@ -107,6 +108,66 @@ def test_a_notice_armed_after_a_fast_exit_is_queued_exactly_once(monkeypatch):
         registry.arm_completion_notice(session)
         queued = [evt["session_id"] for evt in registry.completion_queue.queue]
         assert queued == [session.id], (arm_before_exit, queued)
+        fresh = ProcessRegistry()
+        with scoped_current_session_id("owner"):
+            restored = fresh.get(session.id)
+        assert restored is not None and restored.notify_on_complete
+        assert fresh.completion_queue.empty()
+
+
+def test_late_arm_cannot_overwrite_a_concurrent_kill_receipt(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from terminal_backends import process_registry_results as results
+
+    registry = ProcessRegistry()
+    session = _session("proc_arm_vs_kill", parent_session_id="owner")
+    registry._running[session.id] = session
+    exited, snapshot, correcting, release = (threading.Event() for _ in range(4))
+    write, save = results.atomic_json_write, results.save_completed_result
+    serialized = []
+
+    def signal(process, session_id, consume_output, *, deadline=None):
+        assert session_id == process.id
+        registry._finish_exited(process, 0)
+        exited.set()
+        assert snapshot.wait(10)
+
+    def pause_arm(path, record, **kwargs):
+        if record["notify_on_complete"] and record["completion_reason"] == "exited":
+            serialized.append(session._receipt_lock.locked())
+            snapshot.set()
+            assert release.wait(10)
+        return write(path, record, **kwargs)
+
+    def observe_correction(process, **kwargs):
+        if process.completion_reason == "killed":
+            correcting.set()
+        return save(process, **kwargs)
+
+    monkeypatch.setattr(registry, "_signal_kill", signal)
+    monkeypatch.setattr(registry, "_write_checkpoint", lambda: None)
+    monkeypatch.setattr(results, "atomic_json_write", pause_arm)
+    monkeypatch.setattr(results, "save_completed_result", observe_correction)
+    with ThreadPoolExecutor(2) as pool:
+        kill = pool.submit(registry.kill_process, session.id)
+        try:
+            assert exited.wait(5)
+            arm = pool.submit(registry.arm_completion_notice, session)
+            assert correcting.wait(5)
+            assert serialized == [True]
+        finally:
+            release.set()
+            snapshot.set()
+        arm.result(timeout=5)
+        assert kill.result(timeout=5)["status"] == "killed"
+    fresh = ProcessRegistry()
+    with scoped_current_session_id("owner"):
+        restored = fresh.get(session.id)
+    assert restored is not None
+    assert restored.completion_reason == "killed"
+    assert restored.notify_on_complete
+    assert registry.completion_queue.qsize() == 1
+    assert fresh.completion_queue.empty()
 
 
 def test_owner_that_fails_mid_publish_still_releases_waiters(monkeypatch):
@@ -255,7 +316,7 @@ def test_kill_with_a_failed_scope_stop_keeps_the_session_running(monkeypatch):
     monkeypatch.setattr(registry, "_signal_kill", lambda *_args: None)
     monkeypatch.setattr(registry, "_post_kill_survivors", lambda _session: [])
     monkeypatch.setattr(registry, "_write_checkpoint", lambda *_a, **_k: None)
-    monkeypatch.setattr(module, "_stop_systemd_unit", lambda _unit: False)
+    monkeypatch.setattr(module, "_stop_systemd_unit_bounded", lambda _unit, deadline: False)
 
     result = registry.kill_process(session.id)
 
@@ -271,7 +332,7 @@ def test_kill_of_an_exited_session_reports_a_failed_scope_stop(monkeypatch):
     session = _session("proc_exited_scope_stuck", systemd_unit="hermes-worker-proc_exited_scope_stuck.scope")
     session.mark_exited(0)
     registry._finished[session.id] = session
-    monkeypatch.setattr(module, "_stop_systemd_unit", lambda _unit: False)
+    monkeypatch.setattr(module, "_stop_systemd_unit_bounded", lambda _unit, deadline: False)
 
     result = registry.kill_process(session.id)
 
@@ -287,11 +348,11 @@ def test_a_reader_exit_during_a_failed_scope_stop_is_not_reported_as_killed(monk
     monkeypatch.setattr(registry, "_signal_kill", lambda *_args: None)
     monkeypatch.setattr(registry, "_write_checkpoint", lambda *_a, **_k: None)
 
-    def stop_while_the_reader_finishes(_unit):
+    def stop_while_the_reader_finishes(_unit, deadline):
         registry._finish_exited(session, 0)
         return False
 
-    monkeypatch.setattr(module, "_stop_systemd_unit", stop_while_the_reader_finishes)
+    monkeypatch.setattr(module, "_stop_systemd_unit_bounded", stop_while_the_reader_finishes)
     result = registry.kill_process(session.id)
 
     assert result["status"] == "error"
@@ -416,7 +477,7 @@ def _scoped_session(registry, monkeypatch, sid, stops, **fields) -> ProcessSessi
     session = _session(sid, systemd_unit=f"hermes-worker-{sid}.scope", **fields)
     registry._running[session.id] = session
     monkeypatch.setattr(registry, "_write_checkpoint", lambda *_a, **_k: None)
-    monkeypatch.setattr(module, "_stop_systemd_unit", lambda _unit: stops.pop(0))
+    monkeypatch.setattr(module, "_stop_systemd_unit_bounded", lambda _unit, deadline: stops.pop(0))
     return session
 
 

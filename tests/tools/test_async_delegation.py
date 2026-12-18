@@ -2288,3 +2288,64 @@ def test_completion_notice_does_not_echo_oversized_task_source(batch):
     assert head_marker in text, "the start of the dispatched context still orients the parent"
     assert tail_marker not in text, "the bulk of an oversized context must not be echoed back"
     assert len(text) < len(context) // 10
+
+
+def test_disk_full_dispatch_rolls_back_the_capacity_slot(monkeypatch):
+    """A storage failure after the capacity insert (a full disk on the dispatch write) must drop
+    the record: leaving it behind would pin a slot of ``max_concurrent_children`` for the life of
+    the process, so the very next delegation would be refused as if a child were still running."""
+    from persistence.core.errors import DiskFull
+
+    original = ad._persist_dispatch
+
+    def full_disk(record):
+        raise DiskFull("database or disk is full")
+
+    monkeypatch.setattr(ad, "_persist_dispatch", full_disk)
+    refused = ad.dispatch_async_delegation(
+        goal="g", context=None, toolsets=None, role="leaf", model="m", session_key="",
+        runner=lambda: {"status": "completed", "summary": "done"}, max_async_children=1,
+    )
+
+    assert refused["status"] == "rejected"
+    assert "Failed to schedule async delegation" in refused["error"]
+    assert not ad._records, "the failed dispatch leaked its capacity slot"
+
+    monkeypatch.setattr(ad, "_persist_dispatch", original)
+    admitted = ad.dispatch_async_delegation(
+        goal="g", context=None, toolsets=None, role="leaf", model="m", session_key="",
+        runner=lambda: {"status": "completed", "summary": "done"}, max_async_children=1,
+    )
+
+    assert admitted["status"] == "dispatched", admitted
+    assert _drain_for(admitted["delegation_id"]) is not None
+
+
+def test_stopped_unit_keeps_child_and_terminal_evidence_without_reoffering(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    unit = "stopped-unit"
+    now = time.time()
+    with ad._DB_LOCK, ad._transaction() as conn:
+        conn.execute(
+            "INSERT INTO async_delegations "
+            "(delegation_id, origin_session, state, dispatched_at, updated_at, delivery_state, task_json) "
+            "VALUES (?, 'test', 'running', ?, ?, 'pending', '{}')", (unit, now, now))
+    event = {"type": "async_delegation", "delegation_id": unit, "status": "completed", "completed_at": now}
+    child = {"task_index": 0, "status": "completed", "summary": "done"}
+    old_id = ad._persist_outbox_event(dict(event), None, event_kind="task_failure")
+    with ad._DB_LOCK, ad._transaction() as conn:
+        conn.execute("UPDATE async_delegations SET delivery_state='dropped' WHERE delegation_id=?", (unit,))
+    assert ad.record_unit_child(unit, child) == "dropped"
+    assert ad._claim_outbox_delivery(old_id, "worker") is None
+    with ad._DB_LOCK, ad._transaction() as conn:
+        assert not ad._outbox_delivery_rows(conn)
+        row = conn.execute("SELECT result_json FROM async_delegations WHERE delegation_id=?", (unit,)).fetchone()
+        assert json.loads(row[0])["results"][0]["summary"] == "done"
+    result = {"status": "completed", "summary": "done"}
+    assert ad._persist_completion(event, result, expected_state="running") == "dropped"
+    assert ad._reconcile_terminal_write(event, result, "running") == "dropped"
+    with ad._DB_LOCK, ad._transaction() as conn:
+        row = conn.execute("SELECT state, delivery_state, result_json FROM async_delegations WHERE delegation_id=?",
+                           (unit,)).fetchone()
+        assert tuple(row[:2]) == ("completed", "dropped")
+        assert json.loads(row[2])["summary"] == "done"

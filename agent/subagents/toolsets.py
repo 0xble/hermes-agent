@@ -19,6 +19,7 @@ DELEGATE_BLOCKED_TOOLS = frozenset(
         "memory",  # no writes to shared MEMORY.md
         "send_message",  # no cross-platform side effects
         "cronjob_manage",  # no scheduling more work in the parent's name
+        "desktop_project",  # working directory belongs to the parent
         "fast_mode",  # switches the parent's chat session tier
     ]
 )

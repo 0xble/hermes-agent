@@ -27,6 +27,7 @@ _CRON_RUN_HEARTBEAT_INTERVAL = 10.0
 # mask the gateway watchdog forever — pre-#76502 the parent was at least reaped at ~1800s.
 _CRON_RUN_HEARTBEAT_CEILING = 6 * 3600.0
 
+from cron.executions import latest_execution
 from cron.jobs import (
     AmbiguousJobReference,
     claim_job_for_fire,
@@ -230,6 +231,9 @@ def _manual_run_delivery_note(deliver: str, refreshed: dict[str, Any]) -> str:
     # locally. Whitespace-only values fall through so the fire-time "no target" error surfaces.
     if not deliver or deliver == "local":
         return " (output saved locally only)"
+    # Queued runs preserve the previous delivery error until the gateway settles them.
+    if refreshed.get("last_status") == "delivery_queued":
+        return " (output queued for delivery; completion unverified, do not resend)"
     err = str(refreshed.get("last_delivery_error") or "").strip()
     if not err:
         if refreshed.get("last_delivery_queued"):
@@ -511,7 +515,7 @@ def execute_job_for_event(
     return _execute_job_now(job, extra_prompt=extra_prompt)
 
 
-def _latest_job_output_excerpt(job_id: str, max_chars: int = 2000) -> Optional[str]:
+def _latest_job_output_excerpt(job_id: str, max_chars: int = 2000, *, execution_id=None) -> Optional[str]:
     """Excerpt of the job's most recent saved output file for the background completion
     block (parent sees what the job produced). Never raises."""
     try:
@@ -524,6 +528,10 @@ def _latest_job_output_excerpt(job_id: str, max_chars: int = 2000) -> Optional[s
         text = files[-1].read_text(encoding="utf-8-sig", errors="replace").strip()
         if not text:
             return None
+        # Check after reading: a newer run may already own the latest file.
+        if execution_id:
+            if (latest_execution(job_id) or {}).get("id") != execution_id:
+                return None
         if len(text) > max_chars:
             text = text[:max_chars] + f"\n… (truncated; full output: {files[-1]})"
         return text
@@ -593,7 +601,7 @@ def _run_session_usage(job_id: str, execution_id: Optional[str]) -> dict[str, An
 
 def _manual_run_completion(
     res: dict[str, Any], job_id: str, job_name: str, deliver: str, started_at: float,
-    *, execution_id: Optional[str] = None,
+    execution_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Report the exact durable execution, not the gateway waiter's result. Model and API
     calls come from the run's own session; without one they are omitted, never guessed."""
@@ -627,17 +635,20 @@ def _manual_run_completion(
     ]
     if refreshed.get("next_run_at"):
         lines.append(f"Next scheduled run: {refreshed['next_run_at']}")
-    reached_nobody = not deliver or deliver == "local" or refreshed.get("last_delivery_reached_none")
+    # This completion re-enters the session that invoked action='run', not the job's delivery
+    # target. Repeating an externally delivered payload here leaks it into a second, possibly
+    # unrelated chat/thread. Keep it only when nobody else got it: a local job, or a delivery that
+    # failed on EVERY target (a partial failure already posted the output somewhere).
+    # A queued run can finish before the drain replaces the previous run's verification.
     excerpt = None
-    if reached_nobody:
-        parts = []
-        if execution_id and (own_output := str((execution or {}).get("output") or "")[-4000:]):
-            parts.append(own_output)
-        # The job's newest saved file is this attempt's output only when no durable execution row
-        # names the attempt: with one, a previous run's file must never stand in for its output.
-        if state == "completed" and not (execution or {}).get("id") and (saved := _latest_job_output_excerpt(job_id)) and saved not in parts:
-            parts.append(saved)
-        excerpt = "\n".join(parts)
+    if not deliver or deliver == "local":
+        if execution_id:
+            excerpt = str((execution or {}).get("output") or "")[-4000:]
+        elif state == "completed":
+            excerpt = _latest_job_output_excerpt(job_id)
+    elif (execution_id and refreshed.get("last_delivery_reached_none")
+          and refreshed.get("last_delivery_reached_none_execution_id") == execution_id):
+        excerpt = _latest_job_output_excerpt(job_id, execution_id=execution_id)
     if excerpt:
         lines += ["--- JOB OUTPUT ---", excerpt]
     return {

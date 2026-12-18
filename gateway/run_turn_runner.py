@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from agent.i18n import t
 from agent.interrupt_compat import _accepts_keyword
 from agent.replay_cleanup import canonicalize_replay_history
+from agent.stream_diag import turn_trace_begin, turn_trace_mark, turn_trace_span
 from gateway.attended_model import (
     format_attended_switch_back_notice, format_attended_switch_notice, parse_attended_config,
 )
@@ -452,6 +453,16 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         stream_delta_cb = None
         local_viewer_route = getattr(ctx.source, "platform", None) == Platform.LOCAL
         segment_has_deltas = False
+        if local_viewer_route:
+            def seal_streamed_reply() -> None:
+                nonlocal segment_has_deltas
+                if segment_has_deltas and ctx._run_still_current():
+                    # Seal only what viewers already saw. The follow-up owns message.complete.
+                    self._publish_execution("message.interim", {"text": "", "already_streamed": True})
+                    segment_has_deltas = False
+
+            ctx.seal_streamed_reply = seal_streamed_reply
+
         if delta_sinks or self._approval_owner is not None:
             def _stream_delta_cb(text: Optional[str]) -> None:
                 nonlocal segment_has_deltas
@@ -1408,6 +1419,9 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         if api is not None and isinstance(api.get('content'), list):
             return api['content']
         native_imgs = self._runner._consume_pending_native_image_paths(ctx.session_key)
+        from gateway.run_inbound_native_media import consume_native_media, native_media_run_content
+        if media := consume_native_media(self._runner, ctx.session_key or ""):  # audio files / videos
+            return native_media_run_content(self, ctx.message, native_imgs, media)
         if not native_imgs:
             return ctx.message
         try:
@@ -1435,6 +1449,10 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         register_gateway_notify(session_key, approval_transport(self))
         try:
             run_message = self._native_image_run_message()
+            if (isinstance(run_message, str) and isinstance(persist_user_message_override, str)
+                    and isinstance(ctx.message, str) and run_message != ctx.message and run_message.endswith(ctx.message)):
+                # A clip that could not be attached natively left a path note: keep it in the saved row.
+                persist_user_message_override = run_message[:-len(ctx.message) or None] + persist_user_message_override
             api_message = _wrap_current_message_with_observed_context(run_message, observed_group_context)
             kwargs = {"conversation_history": agent_history, "task_id": ctx.session_id}
             from gateway.session_api_turn import api_execution
@@ -1460,8 +1478,6 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                 kwargs["persist_user_display_kind"] = ctx.persist_user_display_kind
             if ctx.persist_user_display_metadata:
                 kwargs["persist_user_display_metadata"] = ctx.persist_user_display_metadata
-            if ctx.moa_config is not None:
-                kwargs["moa_config"] = ctx.moa_config
             from gateway.session_onboarding import arm_onboarding_turn
             prelude = arm_onboarding_turn(agent, self._approval_owner, agent_history)
             if prelude is not None and _accepts_keyword(agent.run_conversation, "prelude"):
@@ -1700,6 +1716,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         from gateway.session_api_turn import api_policy_scope
         from gateway.session_authorities import active_authority
         from persistence.core.errors import AuthorityRefusal
+        turn_trace_begin("worker_start", session_id=str(self._ctx.session_id or ""))
         policy = policy_for_source(self._runner, self._ctx.source)
         with ExitStack() as scope:
             try:
@@ -1849,9 +1866,12 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         if not pending_fallback_notice:
             preflight_fallback = None
         turn_route = runner._resolve_turn_agent_config(ctx.message, model, runtime_kwargs, tier=service_tier)
+        _build_started = time.monotonic()
         agent, reused_cached_agent = self._resolve_turn_agent(
             turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr,
         )
+        turn_trace_span("agent_build", _build_started, agent="cached" if reused_cached_agent else "built")
+        turn_trace_mark("agent_ready")
         agent._pre_agent_fallback = bool(pending_fallback_notice)
         agent._pre_agent_primary_route = primary_route
         # The displaced agent already announced this very fallback in-run: say it once.
@@ -1882,7 +1902,9 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         from gateway import user_device_bridge
         device_token = user_device_bridge.bind_turn(self)  # device="user" calls of this turn reach the session's device
         try:
+            _history_started = time.monotonic()
             agent_history, observed_group_context, history_media_paths = self._load_turn_history(agent, reused_cached_agent)
+            turn_trace_span("history", _history_started, history_rows=len(agent_history or ()))
             mark("history_loaded")
             persist_msg, persist_ts = self._prepare_turn_message(agent_history)
             compressions = getattr(getattr(agent, "context_compressor", None), "compression_count", None)
@@ -1963,6 +1985,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                 "local_viewer": True,
                 **({"billing_block": result["billing_block"]} if isinstance(result.get("billing_block"), dict) else {}),
                 **({"warning": result["warning"]} if isinstance(result.get("warning"), str) and result["warning"] else {}),
+                **({"unsaved": result["unsaved"]} if isinstance(result.get("unsaved"), str) else {}),
             }
         if not final_response:
             # Keep the model copy raw for evaluation, but retain the finalized display copy here.

@@ -17,6 +17,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 
 import psutil
 
+from agent.interpreter_shutdown import interpreter_shutting_down
 from agent.secret_scope import reset_secret_scope
 from hermes_constants import get_hermes_home
 from tools.mcp import elicitation as _sampling
@@ -557,7 +558,7 @@ class MCPServerTask:
             logger.debug(msg, *args)
         else:
             self._last_park_line = line
-            logger.warning(msg, *args)
+            logger.warning("%s [pid=%d]", line, os.getpid())
 
     async def _park(self, revival_reason: str, quiet: bool = False) -> bool:
         self._was_parked = True
@@ -809,6 +810,12 @@ class MCPServerTask:
             budget.backoff = min(budget.backoff * 2, _models._MAX_BACKOFF_SECONDS)
 
     async def _on_transport_error(self, exc: Exception, budget: _RetryBudget) -> bool:
+        # A local pool can close during normal operation. Only process shutdown
+        # cancels both the initial connection and reconnect retry ladders.
+        if interpreter_shutting_down():
+            logger.debug("MCP server '%s' transport ended during process shutdown [pid=%d], stopping retries",
+                         self.name, os.getpid())
+            return False
         self._connect_failure_seq += 1
         root = _errors._unwrap_exception_group(exc)
         failure_class = _errors._classify_mcp_failure(root)

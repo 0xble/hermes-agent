@@ -162,7 +162,7 @@ def test_remote_kernel_cell_request_carries_the_callers_identity(monkeypatch):
         with scoped_current_session_id("remote-sess"), scoped_session_key("remote-key"):
             code_kernel_remote._run_attached_cell(
                 kernel, ("owner",), "pass", env=None, task_env_id="turn", sandbox_tools=frozenset(),
-                timeout=5, max_tool_calls=1, reused=True, state_reset=False, state_lost=False)
+                timeout=5, max_tool_calls=1, reused=True, state_reset=False, lost_why="")
     contextvars.copy_context().run(turn)
     (request,) = written
     assert request["env"]["HERMES_SESSION_ID"] == "remote-sess"

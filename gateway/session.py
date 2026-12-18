@@ -10,7 +10,6 @@ import threading
 from itertools import count
 from pathlib import Path
 
-from persistence.core.io_guard import MemoryLock
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field, fields
 from typing import Dict, List, Literal, Optional, Any
@@ -25,7 +24,9 @@ from gateway.session_attended import SessionAttendedMixin
 from gateway.session_persistence import SessionPersistenceMixin, _DB_UNPINNED
 from gateway.session_prompt_pin import SessionPromptPinMixin, sanitize_prompt_pin
 from gateway.session_recovery import SessionRecoveryMixin
+from gateway.session_routing_state import RoutingIndexState
 from gateway.session_lifecycle import SessionLifecycleMixin, _iso, _local_iso, _local_naive, _new_session_id, _now, _parse_iso
+from persistence.core.io_guard import MemoryLock
 from gateway.session_transcript import SessionTranscriptMixin
 # Inverse of _session_key_namespace, defined in the neutral session_keys module (storage must not import gateway).
 from session_keys import profile_from_session_key_namespace
@@ -1031,40 +1032,13 @@ class SessionStore(
     def __init__(self, sessions_dir: Path, config: GatewayConfig, has_active_processes_fn=None):
         self.sessions_dir = sessions_dir
         self.config = config
-        self._entries: dict[str, SessionEntry] = {}
-        self._loaded = False
-        # A fallback-only initial load is reconciled with state.db once the handle recovers.
-        self._routing_db_loaded = False
-        self._routing_fallback_baseline: Optional[dict[str, Any]] = None
-        # Guards _entries / _loaded. Two reports ride on it: a blocking acquisition on the event
-        # loop (hermes_loop_guard: a turn worker can still hold it across a state.db write) and
-        # storage I/O under it outside the known sections (persistence.core.io_guard).
-        self._lock = _SessionStoreLock('session_store', LoopGuardedLock("session-store lock"))
-        self._load_lock = threading.Lock()  # initial load / fallback reconcile (acquired before _lock, never inside _lock)
-        self._save_lock = threading.Lock()  # whole-index persistence, never held with _lock
-        self._entry_write_stripes = tuple(threading.Lock() for _ in range(32))
-        # Fast (single-entry) and full saves share one generation counter so they are totally
-        # ordered; _fast_persisted_entries: key -> (revision, entry_json) since the last rewrite.
-        self._routing_generation = 0
-        self._persisted_routing_generation = 0
-        self._fast_persisted_entries: dict[str, tuple[int, str]] = {}
-        # Routing rows this process last persisted (key -> entry_json, None if unknown); full saves
-        # write their diff against it. Guarded by _save_lock.
+        self._routing_state = RoutingIndexState(
+            lock=_SessionStoreLock("session_store", LoopGuardedLock("session-store lock")),
+        )
+        # The delta writer invalidates this baseline after uncertain writes. Guarded by state.save_lock.
         self._routing_baseline: Optional[dict[str, Optional[str]]] = None
-        # Latest generation handed to a whole-index snapshot (candidate writes below it retry), and
-        # key -> (revision, entry_json) of routes published by a commit elsewhere. Guarded by _lock;
-        # workers only read the fences, under _save_lock.
-        self._last_full_snapshot_generation = 0
-        self._key_persistence_fences: dict[str, tuple[int, str]] = {}
-        # A whole-index save reached sessions.json but not state.db; ``_ensure_loaded`` retries it
-        # no sooner than the monotonic _routing_db_retry_at. Written under _save_lock.
-        self._routing_db_sync_pending = False
-        self._routing_db_retry_at = 0.0
         self._inflight_lock = threading.Lock()
         self._inflight_sessions: dict[str, _SessionFlight] = {}
-        # Ids a route names before their state.db row is live: a route transition publishes under
-        # _lock and inserts/reopens the row after releasing it. Guarded by _lock.
-        self._rows_pending: set[str] = set()
         # An unscoped legacy Slack key is claimed once per process (two workspaces must not both
         # revive one session).
         self._legacy_slack_claim_lock = threading.Lock()
@@ -1088,9 +1062,6 @@ class SessionStore(
         self._db_handles: dict[Path, Any] = {}
         self._db_handles_lock = threading.Lock()
         self._profile_home_cache: dict[str, Optional[Path]] = {}  # profile -> HERMES_HOME (hits)
-        # session_id -> owning key for ids proven but not yet published in ``_entries`` (a
-        # compression child row is written before its reroute is published).
-        self._session_owner_hints: dict[str, str] = {}
         # Called with (key, session id, origin) once a route names another conversation; the owner
         # wires it so a conversation its chat moved past detaches at once (gateway/session_detached.py).
         self.route_named = None
@@ -1110,15 +1081,6 @@ class SessionStore(
         # Do not probe state.db during construction: another Hermes process may hold its writer lock.
         # First use resolves the active profile lazily, and async callers cross the thread boundary
         # before invoking blocking SQLite work.
-
-    def _lazy(self, name: str, factory):
-        """``self.<name>``, created via *factory* when missing/None (suites build bare stores via
-        ``object.__new__`` without ``__init__``; optional locks/maps are read through this)."""
-        value = getattr(self, name, None)
-        if value is None:
-            value = factory()
-            setattr(self, name, value)
-        return value
 
     def _has_active_processes_safe(self, session_key: str, *, context: str) -> bool:
         """Whether a session has active work, failing closed (True) on registry errors."""
@@ -1171,7 +1133,7 @@ class SessionStore(
         self._ensure_loaded()
         # Order the shared stripes so overlapping multi-session changes cannot deadlock.
         with ExitStack() as stack:
-            for lock in sorted({self._key_write_lock(k) for k in keys}, key=id):
+            for lock in sorted({self._state.key_write_lock(k) for k in keys}, key=id):
                 stack.enter_context(lock)
             while True:
                 with self._lock:
@@ -1197,8 +1159,8 @@ class SessionStore(
                     # Do not carry an obsolete role into a replacement session. Retry a
                     # snapshot overtaken by another save without losing newer metadata.
                     keys = [k for k, (old, _) in replacements.items() if self._entries.get(k) is old]
-                    if (self._last_full_snapshot_generation > generation or
-                            any(getattr(self, "_key_revisions", {}).get(k, 0) > generation for k in keys)):
+                    if (self._state.last_full_snapshot_generation > generation or
+                            any(self._state.key_revisions.get(k, 0) > generation for k in keys)):
                         continue
                     for key in keys:
                         self._entries[key] = replacements[key][1]
@@ -1380,7 +1342,7 @@ class SessionStore(
                 # Honour an explicit suspension/reset decision instead of silently reopening via recovery.
                 if reset_reason:
                     decision.schedule_reset(reset_reason, entry, entry.last_prompt_tokens > 0)
-                self._drop_routes_locked([session_key])
+                self._state.drop_routes_locked([session_key])
                 decision.needs_recover = True
             else:
                 # Internal/system events preserve the user-activity clock.
@@ -1703,9 +1665,8 @@ class SessionStore(
             return 0
         old_ns, new_ns = f"agent:{old}:", f"agent:{new}:"
         self._ensure_loaded()
-        save = None
         with self._lock:
-            held = getattr(self, "_unparsed_routes", None) or {}
+            held = self._state.unparsed_routes
             moving = [key for key in self._entries if key.startswith(old_ns)]
             moving_held = [key for key in held if key.startswith(old_ns)]
             collisions = [
@@ -1728,9 +1689,8 @@ class SessionStore(
                 origin = data["origin"]
                 held[new_key] = {**data, "session_key": new_key,
                                  "origin": {**origin, "profile": new} if origin.get("profile") == old else origin}
-            if moving or moving_held:
-                self._drop_routes_locked([*moving, *moving_held])
-                save = self._routing_save_locked(*(new_ns + key[len(old_ns):] for key in moving))
+            self._state.drop_routes_locked([*moving, *moving_held])
+            save = self._routing_save_locked(*(new_ns + key[len(old_ns):] for key in moving)) if moving or moving_held else None
         if save is not None:
             self._persist_routing_data(*save)
         return len(moving) + len(moving_held)
@@ -1749,10 +1709,10 @@ class SessionStore(
         ns = f"agent:{name}:"
         self._ensure_loaded()
         with self._lock:
-            held = getattr(self, "_unparsed_routes", None) or {}
+            held = self._state.unparsed_routes
             dropped = [key for key in self._entries if key.startswith(ns)]
             dropped += [key for key in held if key.startswith(ns) and key not in self._entries]
-            self._drop_routes_locked(dropped)
+            self._state.drop_routes_locked(dropped)
             save = self._routing_save_locked() if dropped else None
         if save is not None:
             self._persist_routing_data(*save)
@@ -1767,7 +1727,7 @@ class SessionStore(
                 return True
             if entry.session_id != expected_session_id:
                 return False
-            self._drop_routes_locked([session_key])
+            self._state.drop_routes_locked([session_key])
             save = self._routing_save_locked()
         return self._persist_routing_data(*save)
 
@@ -1786,12 +1746,10 @@ class SessionStore(
         self._ensure_loaded()
         save = None
         with self._lock:
-            dropped = self._route_keys_for_sessions_locked({session_id})
-            self._drop_routes_locked(dropped)
+            dropped = self._state.route_keys_for_sessions_locked({session_id})
+            self._state.drop_routes_locked(dropped)
             if dropped:
-                hints = getattr(self, "_session_owner_hints", None)
-                if hints is not None:
-                    hints.pop(session_id, None)
+                self._state.session_owner_hints.pop(session_id, None)
                 save = self._routing_save_locked()
         if save is not None:
             self._persist_routing_data(*save)
@@ -1809,7 +1767,7 @@ class SessionStore(
             entry = self._entries.get(session_key)
             if entry is None or entry.session_id != session_id:
                 return False
-            self._drop_routes_locked([session_key])
+            self._state.drop_routes_locked([session_key])
             save = self._routing_save_locked()
         self._persist_routing_data(*save)
         return True

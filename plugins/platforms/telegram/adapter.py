@@ -246,7 +246,7 @@ from plugins.platforms.telegram.telegram_live_location import is_redundant_live_
 from plugins.platforms.telegram.telegram_text_photo_pairing import (
     IMAGE_EXTENSIONS as _TELEGRAM_IMAGE_EXTENSIONS, absorb_claimed_text, claim_pending_text, is_image_document, tracking_media_items,
     wait_text_flush)
-from plugins.platforms.telegram.telegram_media_flood import TelegramMediaFloodMixin
+from plugins.platforms.telegram.telegram_media_flood import TelegramMediaFloodMixin, flood_wait_seconds
 from plugins.platforms.telegram.telegram_ids import normalize_telegram_chat_id, parse_send_target, parse_telegram_message_id
 from plugins.platforms.telegram.telegram_resolved_prompt import edit_keeping_prompt
 from plugins.platforms.telegram.telegram_clarify_binding import ClarifyPrompt, tap_matches_prompt
@@ -1535,13 +1535,13 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
         return any(marker in str(error).lower() for marker in ("message to be replied not found", "reply message not found"))
 
     async def _send_with_dm_topic_reply_anchor_retry(
-        self, send_fn: Any, send_kwargs: dict[str, Any], metadata: Optional[dict[str, Any]], media_label: str, reset_media: Optional[Any] = None, deadline: Optional[float] = None) -> Any:
-        """Send private-topic media, retrying a deleted anchor or a dead topic one step at a time. Serialized per chat with
+        self, send_fn: Any, send_kwargs: dict[str, Any], metadata: Optional[dict[str, Any]], media_label: str, reset_media: Optional[Any] = None,
+        deadline: Optional[float] = None, *, same_thread_retried: bool = False) -> Any:
+        """Send private-topic media or overflow text, retrying a deleted anchor or a dead topic one step at a time. Serialized per chat with
         ``send()`` so a file upload cannot land between two chunks of the text it accompanies. ``deadline`` bounds each try."""
         async with self._media_send_slot(send_kwargs.get("chat_id")):
             requested_topic = send_kwargs.get("message_thread_id") or send_kwargs.get("direct_messages_topic_id")
             rerouted = False  # the dead topic was dropped: the result reports thread_fallback
-            same_thread_retried = False  # a one-off "thread not found" flake retries the same thread first, as send() does
             while True:  # anchor drop / same thread once / chat root, so it ends
                 try:
                     message = await _await_with_thread_deadline(
@@ -4986,8 +4986,8 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
     async def _send_overflow_continuation(
         self, chat_id: str, chunk: str, reply_to_id: Optional[int], thread_kwargs: dict[str, Any],
         thread_id: Optional[str], metadata: Optional[dict[str, Any]], finalize: bool):
-        """Send one continuation chunk (MarkdownV2 then plain on finalize; raw when streaming); drops the
-        reply anchor once on 'reply message not found'. Returns the sent message, a flood refusal, or None."""
+        """Send a continuation, recovering a lost anchor or private topic one constraint at a time.
+        Returns the sent message, a flood-cap result, or None."""
         base = {**self._link_preview_kwargs(), **self._notification_kwargs(metadata)}
         from gateway.copy_blocks import _has_copy_markers, render_copy_blocks_inline
         has_copy = _has_copy_markers(chunk)
@@ -4997,35 +4997,35 @@ class TelegramAdapter(TelegramDailyQuotaMixin, TelegramProgressMixin, TelegramCo
             if cooldown is not None:
                 return _flood_cap_result(cooldown)
             try:
-                if use_markdown:
-                    text = _separate_chunk_indicator_from_fence(self.format_message(chunk))
-                else:
-                    # Degrade to stripped text on finalize (raw ** / ``` would render literally); previews stay raw.
-                    text = plain
+                # Final plain retries strip Markdown; streaming previews stay raw.
+                text = (_separate_chunk_indicator_from_fence(self.format_message(chunk)) if use_markdown
+                        else plain)
                 return await _await_with_thread_deadline(
                     self._bot.send_message(
                     chat_id=normalize_telegram_chat_id(chat_id), text=text, parse_mode=ParseMode.MARKDOWN_V2 if use_markdown else None,
                     reply_to_message_id=reply_to_id, **thread_kwargs, **base),
                     timeout=_TEXT_SEND_DEADLINE, label="telegram-send", dump_on_blocked_loop=False)
             except Exception as send_err:
-                wait = _telegram_retry_after(send_err)
-                if wait is not None:
-                    return self._record_send_flood_cooldown(chat_id, wait)
-                if self._is_reply_anchor_missing_error(send_err):
-                    retry_thread_kwargs = self._thread_kwargs_for_send(
-                        chat_id, thread_id, metadata, reply_to_message_id=None)
+                wait = flood_wait_seconds(send_err)
+                if wait is not None or _telegram_retry_after(send_err) is not None:
+                    return self._record_send_flood_cooldown(chat_id, wait or 30.0)
+                gone = thread_id and dead_topic_may_reroute(chat_id, metadata) and topic_gone(chat_id, send_err)
+                if gone or self._is_reply_anchor_missing_error(send_err):
+                    if gone:  # Retry the private thread once; its anchor may also be stale.
+                        retry_thread_kwargs = {**thread_kwargs, "reply_to_message_id": reply_to_id}
+                        metadata = {**(metadata or {}), "telegram_dm_topic_reply_fallback": True}
+                    else:
+                        retry_thread_kwargs = self._thread_kwargs_for_send(chat_id, thread_id, metadata, reply_to_message_id=None)
                     try:
-                        return await _await_with_thread_deadline(
-                            self._bot.send_message(
-                            chat_id=normalize_telegram_chat_id(chat_id), text=plain,
-                            **retry_thread_kwargs, **base),
-                            timeout=_TEXT_SEND_DEADLINE, label="telegram-send", dump_on_blocked_loop=False)
+                        return await self._send_with_dm_topic_reply_anchor_retry(
+                            self._bot.send_message,
+                            {"chat_id": normalize_telegram_chat_id(chat_id), "text": plain,
+                             **retry_thread_kwargs, **base}, metadata, "overflow", deadline=_TEXT_SEND_DEADLINE, same_thread_retried=bool(gone))
                     except Exception as _retry_err:
-                        retry_wait = _telegram_retry_after(_retry_err)
-                        if retry_wait is not None:
-                            return self._record_send_flood_cooldown(chat_id, retry_wait)
-                        logger.warning(
-                            "[%s] Overflow continuation no-reply retry failed: %s", self.name, _redact_telegram_error_text(_retry_err))
+                        retry_wait = flood_wait_seconds(_retry_err)
+                        if retry_wait is not None or _telegram_retry_after(_retry_err) is not None:
+                            return self._record_send_flood_cooldown(chat_id, retry_wait or 30.0)
+                        logger.warning("[%s] Overflow continuation retry failed: %s", self.name, _redact_telegram_error_text(_retry_err))
                         return None
                 if use_markdown and ("parse" in str(send_err).lower() or "markdown" in str(send_err).lower()):
                     continue  # try plain text on next loop iteration

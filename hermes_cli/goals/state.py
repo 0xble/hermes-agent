@@ -9,9 +9,7 @@ from typing import Any, Optional
 
 from hermes_cli.goals_gate import GoalGate
 from hermes_cli.goals_peers import parse_pending_peers
-
-
-DEFAULT_MAX_TURNS = 20
+from session_rules.automation import DEFAULT_MAX_TURNS
 
 
 def normalize_goal_max_turns(value: Any, default: int = DEFAULT_MAX_TURNS) -> int:

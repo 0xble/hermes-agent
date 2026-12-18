@@ -16,81 +16,9 @@ All settings are stored in the `~/.hermes/` directory for easy access.
 Run `hermes setup --portal` — one OAuth gets you a model provider and all four Tool Gateway tools without hand-editing YAML. Portal subscribers also get 10% off token-billed providers. See [Nous Portal](../integrations/nous-portal.md).
 :::
 
-## Incognito Gateway Topics
+See [advanced settings](../reference/advanced-settings.md) for recovery, display, tool and diagnostic defaults.
 
-`/incognito on` keeps the current topic's Hermes conversation in RAM. `/incognito off`
-discards the private interval and resumes saving in the same session, from its saved
-prefix and prior model selection. It does not create a replacement session.
-`/incognito status` reports the state and active model. `/incognito` toggles the state,
-and `/status` includes it. Switching is refused while a turn is running. `/new` drops
-private history and starts a normal session.
-
-Incognito starts off in every topic. Prior saved history remains readable, including
-session search and Hindsight recall. Hermes does not save new private conversation
-content, automatic memory writes, explicit memory writes, hook payloads, or durable
-restart/outbox payloads. A plugin tool runs in a private turn only when its
-manifest explicitly declares `incognito_safe: true`; an omitted declaration is
-refused. A declared-safe tool's `plugin_data_dir` and `PluginState` writes land
-in the private interval and are deleted with it. Direct `HERMES_HOME` writes by
-that plugin remain the plugin author's responsibility. Incognito does not change the visible
-tool schema or the frozen system prompt. It is not anonymity: the messaging platform,
-model provider and any deliberately contacted external service still receive content.
-
-Only the topic's on-flag, saved session boundary and model-restore routing metadata
-survive a restart. Private messages and tool results do not. After restart the topic
-remains incognito and starts again from its saved prefix.
-
-Hindsight reads require a server with no-store read support. Hermes checks that
-capability before sending a private query and requires an explicit no-store
-acknowledgment. An unsupported server makes the read unavailable, not public.
-
-Telegram attachments are admitted into the interval's private directory while
-incognito is on, then the directory is deleted at `/incognito off` or `/new`. Text,
-caption, voice and other supported media therefore work without leaving private files
-behind. The default private-directory parent is outside `HERMES_HOME`, under the account
-cache root (`~/Library/Caches/Hermes/incognito/` on macOS) in a folder specific to this
-Hermes home. Set `incognito.private_dir` to override it, with a different path for each
-Hermes home.
-
-`execute_code` works in incognito only with the local execution backend. Remote
-execution backends are refused because their kernels can outlive the private interval.
-
-Optionally choose a private model using the same model-route syntax as `/model`:
-
-```yaml
-incognito:
-  model: openrouter/anthropic/claude-sonnet-4
-```
-
-```bash
-hermes config set incognito.model openrouter/anthropic/claude-sonnet-4
-hermes config get incognito.model
-hermes config unset incognito.model
-```
-
-An empty or absent value keeps the current model. A failed configured route still
-turns privacy on, keeps the current model, and reports the model error. Turning
-incognito off restores the previous override, including having no override.
-
-## Attended model switching (optional)
-
-Configure this only when the main gateway session should use a stronger model while Brian is actively messaging in a topic:
-
-```yaml
-model:
-  attended:
-    model: claude-opus-5-5
-    provider: custom:claude-proxy
-    reasoning_effort: medium
-    start_new_sessions: true
-  idle_revert_minutes: 15
-  compact_before_switch_tokens: 80000 # deprecated; accepted but ignored
-```
-
-All keys are opt-in; omitting them preserves existing routing. The attended route applies only to the main gateway session agent, not subagents, cron jobs, or auxiliary tasks. New sessions start on the attended route by default; set `start_new_sessions: false` to keep their first turn on the default model. Activity is a genuine user message; relays, reactions, edits, process notifications, goal/loop wakeups, and other internal events do not reset the timer. After the idle window, Hermes returns to the default only at a real API-request boundary, after both the user-activity and session API-call quiet windows have elapsed. A topic opened by automation, such as a split or relay, stays attended until you send your first message there. If the current request is already at the default model's compression threshold, Hermes stays attended and does not compact for the switch. A plain `/model` or `/reasoning` pick is temporary when this feature is configured; use `--session` to pin it, or `/model reset` and `/reasoning reset` to clear picks. `--global` still updates the profile default.
-
-`compact_before_switch_tokens` is retained for compatibility with existing configuration but is deprecated and ignored. Normal per-model preflight compression remains the only compaction path. Route changes emit one status line; a fresh session's initial attended route is silent.
-
+## Directory Structure
 
 ```text
 ~/.hermes/
@@ -213,6 +141,36 @@ MCP servers, builds) keep glibc's default. An explicit `MALLOC_ARENA_MAX` (or
 `GLIBC_TUNABLES=glibc.malloc.arena_max=…`) takes precedence, whether exported
 before launch or set in the agent's `.env`. Set the value to `0`, `false`, or `null` to keep
 glibc's default. Other platforms ignore it.
+
+### Emergency disk reserve
+
+A completely full disk stops Hermes from saving a session, writing a log line or even starting,
+which also stops it from running the commands that would free space. To stay recoverable, the
+gateway keeps a small file of real data, `.disk_reserve`, in the Hermes root directory:
+
+```yaml
+runtime:
+  disk_reserve_mb: 16
+```
+
+When a command starts, a session write fails or the gateway's housekeeping runs and finds the
+disk full, Hermes deletes that file, says so, and carries on in the room it gave back. That is
+enough to start, record what happened and clean up, not to keep working: free space soon.
+`hermes worktree prune --emergency` reclaims what Hermes itself is holding (see
+[Git Worktrees](./git-worktrees.md#emergency-reclaim-on-a-full-disk)).
+
+The reserve is written only while at least 16 times its size is free, so it never causes the
+shortage and is not recreated until space has really been freed. There is one per Hermes root,
+shared by every profile, so the value is read from the root profile's `config.yaml`;
+`hermes backup` and `hermes profile create --clone-all` leave it out. Set `0`,
+`false`, or `null` to keep none. On filesystems with snapshots (APFS local Time Machine
+snapshots, btrfs, ZFS), deleting a file a snapshot still references frees nothing, so the
+reserve cannot help there.
+
+A reply you were shown but Hermes could not save is flagged under it ("This reply was not
+saved…") in the CLI, the TUI and the desktop app. The chat keeps it in mind for the rest of that
+run, but the stored session does not have it, so the exit summary prints no `--resume` command
+for that session: resuming would bring the conversation back without that reply.
 
 ## Database Settings
 
@@ -1034,7 +992,7 @@ Pin skills so they are fully loaded at the start of every new session, on every 
 skills:
   auto_load:
     - my-workflow
-    - github-pr-workflow
+    - github
 ```
 
 Resolved once per session when the system prompt is first built (so the prompt stays cache-stable; edits apply to the next session). Missing or disabled skills warn and are skipped; `--ignore-rules` / `HERMES_IGNORE_RULES=1` suppresses the list. Agent-scoped. See [CLI — persistent auto-load](./cli.mdx#persistent-auto-load-via-config).
@@ -1216,6 +1174,12 @@ By default the new worktree branches from the **freshly-fetched remote tip** (th
 ```yaml
 worktree_sync: true    # Default — branch from the fetched remote tip
 # worktree_sync: false # Branch from local HEAD (offline / pinned base)
+```
+
+Hermes refuses to create a new worktree when the disk is nearly full: the disk holding `.worktrees/` must keep `worktree_min_free_gb` free plus twice the size of the checkout (agents that create worktrees in a loop are a common way to fill a disk). The refusal says how much is free and how to get past it: free space with `hermes worktree prune --emergency`, lower or turn off the margin, or go ahead once (see [Git Worktrees](./git-worktrees.md#when-the-disk-is-nearly-full)).
+
+```yaml
+worktree_min_free_gb: 2   # Default; 0 turns the check off
 ```
 
 You can also list gitignored files to copy into worktrees via `.worktreeinclude` in your repo root:
@@ -1668,7 +1632,7 @@ By default, when a standing goal is active, Hermes judges whether each assistant
 goals:
   notices: true       # Show routine goal lifecycle output for this profile
   autonomy: false      # Opt in to agent-managed lifecycle and evidence-backed completion
-  max_turns: 20        # Max continuation turns before Hermes auto-pauses the goal (default: 20)
+  max_turns: 250        # Max continuation turns before Hermes auto-pauses the goal (default: 250)
   auto_notices: true   # Announce agent-initiated goal_set receipts (goal set / subgoal added)
 ```
 
@@ -3045,7 +3009,7 @@ Cloud providers (groq, openai, mistral, xai, elevenlabs, deepinfra, gemini) get 
 
 Recordings over the provider's per-request upload limit (25 MB for OpenAI/Groq/DeepInfra, 500 MB for Mistral and xAI, 70 MB for Gemini (inline audio), about 5 GB for ElevenLabs, plus per-model length limits for OpenAI's `gpt-4o-transcribe` family and `whisper-1`) are re-encoded to compact AAC and, if still too large, split at pauses and transcribed piece by piece. See [Long recordings and upload limits](features/voice-mode.md#long-recordings-and-upload-limits).
 
-An explicitly selected `stt.provider` is honored strictly — if it's unavailable, transcription errors with guidance to run `hermes tools` rather than switching providers. Only when no provider has ever been selected does Hermes auto-detect in this order: `local` → `groq` → `openai`.
+An explicitly selected `stt.provider` is honored strictly — if it's unavailable, transcription errors with guidance to run `hermes tools` rather than switching providers. When no provider has ever been selected, Hermes uses the Nous Subscription route if this profile is signed in to a Nous Portal plan that includes speech-to-text, and Local Whisper otherwise (installed on first use). A cloud API key alone (Groq, OpenAI, Mistral, xAI, ElevenLabs, DeepInfra, Gemini) never selects that paid provider: set `stt.provider` to use it.
 
 Groq and OpenAI model overrides are environment-driven:
 
@@ -3110,7 +3074,7 @@ voice:
   endpoint_max_ms: 1400         # ...and for one that trails off
 ```
 
-Use `/voice on` in the CLI to enable microphone mode, `record_key` to start/stop recording, and `/voice tts` to toggle spoken replies. Set `concise_responses: false` when dictation should behave like typed input, without the short spoken-reply guidance Hermes adds on turns whose reply is heard (CLI/TUI/Desktop voice, messaging chats in `/voice` mode). `voice.instructions` holds your own words for every voice conversation (spoken turns and the GPT-Live persona). This does not change transcription language, TTS, tools, or persisted conversation history. See [Voice Mode](./features/voice-mode.md) for end-to-end setup and platform-specific behavior.
+Use `/voice on` in the CLI to enable microphone mode, `record_key` to start/stop recording, and `/voice tts` to toggle spoken replies. Set `concise_responses: false` when dictation should behave like typed input, without the short spoken-reply guidance Hermes adds on turns whose reply is heard (CLI/TUI/Desktop voice, messaging chats in `/voice` mode). `voice.instructions` holds your own words for every voice conversation (spoken turns and the GPT-Live persona). This does not change transcription language, TTS, tools, or persisted conversation history. See [Voice Mode](./features/voice-mode.md) for end-to-end setup and platform-specific behavior. The Desktop live voice engines (`voice.voice_chat_mode`, `voice.gpt_live.*` with `auth: auto | subscription | api_key | nous`, where `nous` runs GPT-Live on a paid Nous account's credits, and `auto` uses them last, after your ChatGPT sign-in and OpenAI key, including when those cannot take the call) are covered in [Desktop: live voice engines](./features/voice-mode.md#desktop-live-voice-engines-gpt-live-grok-voice-gemini-live-elevenlabs-realtime).
 
 For gateway chats with no explicit per-chat `/voice` mode, `voice.auto_tts_mode`
 controls which replies receive audio when `voice.auto_tts` is enabled. The
@@ -3823,7 +3787,7 @@ webapp:
   - **All interfaces (`0.0.0.0` or `::`):** reachable from other machines and requires a [Webapp sign-in provider](./features/webapp-auth.md) (`hermes webapp register` or `hermes webapp password`). Without one, the gateway stays up for native clients only and `hermes webapp --status` explains why. Always use `0.0.0.0` inside Docker containers ([Docker → Running the Webapp](./docker.md#running-the-webapp)).
   - **A single machine IP (LAN or Tailscale, e.g. `192.168.1.20` or `100.101.102.103`, IPv4 or IPv6):** serves the Webapp on that address behind the same sign-in gate, and also opens a companion loopback listener (`127.0.0.1` or `::1`) on the same port so local CLI, TUI, and Desktop clients keep working. If the IP is not assigned to an interface on this machine or the loopback port is taken, the Webapp stays off and `hermes webapp --status` reports why. If Nous sign-in was registered for a different address (`hermes webapp register` or **Web Access → Start**), `hermes webapp` warns that sign-in cannot finish there.
   - **Rejected addresses:** hostnames, non-standard loopback (`127.0.0.2`), broadcast/multicast/reserved ranges (`255.255.255.255`, `224.0.0.1`, `240.0.0.1`, `0.0.0.x`), IPv6 link-local (`fe80::1`, `fe80::1%eth0`), and IPv4-mapped IPv6 addresses keep the Webapp off. Only a unicast interface address qualifies (IPv4 link-local `169.254.x.x` is allowed).
-- `port` — default `9120`. A standalone agent with its own gateway needs its own port; **Settings → Web Access → Start** picks the first free port above `9120` when unset and saves it here without overwriting an explicit value. If the port is already in use, the gateway serves native clients only, rotates the browser session credential (so open tabs need `hermes webapp` once the port is free), and reports the conflict in `hermes webapp --status`.
+- `port` — default `9120`. A standalone agent with its own gateway needs its own port; **Settings → Machines → Web access → Start** picks the first free port above `9120` when unset and saves it here without overwriting an explicit value. If the port is already in use, the gateway serves native clients only, rotates the browser session credential (so open tabs need `hermes webapp` once the port is free), and reports the conflict in `hermes webapp --status`.
 - `public_url` — the external `http://` or `https://` address a reverse proxy or tunnel serves (forwarding to `host:port`). Setting it engages the Webapp sign-in gate even on a loopback `host`, adds that hostname to the allowed `Host`/`Origin` list, and sets the OAuth callback base URL (`<public_url>/auth/callback`). Credentials, query strings, and fragments are rejected. `dashboard.public_url` applies only to the deprecated `hermes dashboard` and is ignored here, while `dashboard.trusted_proxies` *does* apply so the Webapp trusts `X-Forwarded-*` headers from proxies outside loopback ([Docker → Behind a tunnel or reverse proxy](./docker.md#webapp-behind-a-proxy)).
 
 Sign-in turns on whenever `host` is non-loopback or `public_url` is set. Behind the gate, `hermes webapp` opens the Webapp's address directly (one-use launch links are only for unauthenticated loopback binds). Local native clients (CLI, TUI, and Desktop app) connect over the gateway's local socket and do not go through browser sign-in.

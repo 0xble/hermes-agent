@@ -53,6 +53,8 @@ from gateway.shutdown_watchdog import (
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
 if TYPE_CHECKING:
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
     from gateway.status_report.reporter import StatusReporter
 
 # Log-record parity with the origin module.
@@ -97,6 +99,12 @@ from gateway.run_startup_secrets import _own_policy_envs
 
 class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin, RestartRecoveryMixin, RuntimeDeliveryRecoveryMixin):
     """Startup sequence, resume/restore and handoff methods for GatewayRunner."""
+
+    _sdk_warmup_task: Optional[asyncio.Future] = None  # best-effort SDK warm-up, retained; the gate never awaits it
+
+    if TYPE_CHECKING:
+        config: GatewayConfig
+        session_store: SessionStore
 
     @staticmethod
     def _log_agent_budget() -> None:
@@ -288,6 +296,10 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
                 "Turn machinery warmed in %.1fs (%d tool schema(s) materialized)",
                 time.monotonic() - t0, tool_count,
             )
+        # Best effort, after the required probes and outside the inbound gate (nothing awaits it): the
+        # OpenAI SDK import + platform headers the first chat's request would otherwise pay (~2 s cold).
+        from agent.process_bootstrap import warm_openai_sdk
+        self._sdk_warmup_task = asyncio.get_running_loop().run_in_executor(None, warm_openai_sdk)
 
     async def _await_startup_warmup(self) -> None:
         """Bounded wait for the boot warm-up. On timeout the gate opens anyway (availability outranks
@@ -878,12 +890,15 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
 
     def _snapshot_active_turns_for_recovery(self) -> list:
         """Read active-turn recovery rows under the store lock off the gateway loop."""
-        self.session_store._ensure_loaded()
-        with self.session_store._lock:
+        store = self.session_store
+        if store is None:
+            return []
+        store._ensure_loaded()
+        with store._lock:
             return [
                 (e.session_key, e.session_id, e.active_turn_token, e.active_turn_started_at, e.origin,
                  e.transport_profile)
-                for e in self.session_store._entries.values()
+                for e in store._entries.values()
                 if e.active_turn_token and e.active_turn_started_at and e.origin and not e.suspended
             ]
 
@@ -1829,7 +1844,7 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
     # Long-lived supervised watchers spawned at the end of start(), in order; supervised name = method
     # name minus the leading underscore.
     _PRE_RECONNECT_WATCHERS = (
-        "_session_housekeeping_watcher", "_cache_edge_watcher", "_model_catalog_refresh_watcher",
+        "_session_housekeeping_watcher", "_cache_edge_watcher",
         "_session_stall_watcher",
         "_kanban_notifier_watcher", "_kanban_dispatcher_watcher",
     )
@@ -1861,6 +1876,13 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
         self._spawn_supervised(lambda: runtime_downgrade_watcher(self), "runtime_downgrade_watcher")
         from gateway.dependency_generation_exit import arm_dependency_generation_watcher
         arm_dependency_generation_watcher(self)  # s6 slots: restart when idle off a superseded dependency generation
+        from hermes_cli.pool_claim import is_pool_unclaimed
+        if not is_pool_unclaimed():
+            self._start_owner_watchers()
+        self._spawn_supervised(self._drain_control_watcher, "drain_control_watcher")
+
+    def _start_owner_watchers(self: Any) -> None:
+        """Owner-only watchers belong here: a warm claim calls this without rerunning startup."""
         # Scale-to-zero watcher ONLY when opted in, messaging is relay-only/absent, and a wakeUrl exists.
         try:
             if self._scale_to_zero_should_arm():
@@ -1876,9 +1898,6 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
             logger.debug("scale-to-zero: arm check failed at startup", exc_info=True)
         self._start_status_report_watcher()
         self._start_zero_cut_busy_watcher()
-        # Drain-control watcher: reconciles new-turn acceptance with the dashboard's ``.drain_request.json``
-        # marker (prior-instantiation markers are ignored via epoch).
-        self._spawn_supervised(self._drain_control_watcher, "drain_control_watcher")
 
     def _start_status_report_watcher(self) -> None:
         """Only when the launch environment carries the stamp; ``reporter`` is imported only then."""
@@ -2152,8 +2171,8 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
         return isinstance(info, dict) and info.get("type") == "dm"
 
     def _handoff_session_key(self, dest, profile_name: Optional[str]) -> str:
-        """Destination session_key by the adapters' own rules. Thread keys omit user_id so the next
-        message shares it. Namespaced to the queuing profile (else a multiplexed gateway builds
+        """Destination session_key by the store's group and thread policy.
+        Namespaced to the queuing profile (else a multiplexed gateway builds
         ``agent:main:...`` while the profile's adapter routes on ``agent:<profile>:...``); the store
         resolver is only the root fallback. The isinstance check is load-bearing: a Mock store returns
         a truthy MagicMock."""
@@ -2176,7 +2195,8 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
         store = getattr(self.async_session_store, "_store", self.async_session_store)
         return build_session_key(
             dm_thread_key_source(dest.source, extra, lambda: session_db_for_source(store, dest.source)),
-            group_sessions_per_user=extra.get("group_sessions_per_user", True),
-            thread_sessions_per_user=extra.get("thread_sessions_per_user", False), profile=handoff_profile,
+            # Match SessionStore's gateway policy, not a secondary's freshly loaded platform extras.
+            group_sessions_per_user=self.config.group_sessions_per_user,
+            thread_sessions_per_user=self.config.thread_sessions_per_user, profile=handoff_profile,
         )
     

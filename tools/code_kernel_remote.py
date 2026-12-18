@@ -30,7 +30,10 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from tools.code_execution_rpc import _execute_checked, _private_dirs_cmd, _remote_write
-from tools.code_kernel import RUNNER_CELL_SOURCE, KernelRegistry, _current_caller, _log_kernel_lifecycle, stale_modules_warning
+from tools.code_kernel import (
+    RUNNER_CELL_SOURCE, KernelRegistry, _current_caller, _log_kernel_lifecycle,
+    lost_state_note, stale_modules_warning,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +138,7 @@ class RemoteKernel:
     attached: int = 0
     # Owned by a live delegate_task child: exempt from LRU eviction (the child's teardown disposes it).
     pinned: bool = False
+    lost_why: str = ""
     # One record is registered before any transport work. The cell lock spans acquisition
     # and execution, so no second poll loop can borrow the first cell's authority.
     lock: Any = field(default_factory=threading.Lock, repr=False)
@@ -343,6 +347,7 @@ def _attach_remote_kernel(env, env_type, owner, task_env_id, sandbox_tools, *, r
     with _REGISTRY.lock:
         expired = _reap_unlocked(idle_exit)
         kernel = _REMOTE_KERNELS.get(key)
+        lost_why = _REGISTRY.take_lost(key)
         state_reset = reset and kernel is not None
         if state_reset:
             dropped = _REMOTE_KERNELS.pop(key)
@@ -352,6 +357,7 @@ def _attach_remote_kernel(env, env_type, owner, task_env_id, sandbox_tools, *, r
             kernel = None
         if kernel is None:
             kernel = RemoteKernel(env, env_type, "", "", "", owner)
+            kernel.lost_why = "" if reset else lost_why
             kernel.pinned = is_delegated_child_context()
             kernel.owner_scope = owner_scope
             _REMOTE_KERNELS[key] = kernel
@@ -365,14 +371,14 @@ def _attach_remote_kernel(env, env_type, owner, task_env_id, sandbox_tools, *, r
 
 def _acquire_remote_kernel(env, env_type: str, owner: str, task_env_id: str,
                            sandbox_tools: frozenset, *, reset: bool,
-                           idle_exit: int) -> tuple[Optional[RemoteKernel], bool, bool, bool]:
+                           idle_exit: int) -> tuple[Optional[RemoteKernel], bool, bool, str]:
     """Return an attached, cell-locked record. Caller releases it after the cell settles.
 
     Slow probes/spawn hold only this record's lifetime fence. Membership is established
     first, so shutdown can signal a pending spawn and no concurrent caller can launch twice.
     """
     from tools.code_kernel import _lifecycle_limits, _ensure_background_reaper
-    state_lost = state_reset = False
+    state_reset = False
     while True:
         key, kernel, was_reset = _attach_remote_kernel(
             env, env_type, owner, task_env_id, sandbox_tools, reset=reset, idle_exit=idle_exit)
@@ -384,27 +390,27 @@ def _acquire_remote_kernel(env, env_type: str, owner: str, task_env_id: str,
             with kernel.lifecycle_lock:
                 kernel.current_task, kernel.current_caller = task_env_id, _current_caller(task_env_id)
                 if kernel.closed or kernel.stop_event.is_set():
-                    return None, False, state_reset, state_lost
+                    return None, False, state_reset, ""
                 reused = bool(kernel.pid)
                 if reused and not kernel.is_alive():
-                    state_lost = True
-                    _REGISTRY.discard(key, kernel, reason="process_lost")
+                    _REGISTRY.discard(key, kernel, reason="process_lost", lost="gone")
                     continue
                 if not reused:
                     candidate = _spawn_remote_kernel(
                         env, env_type, owner, task_env_id, sandbox_tools,
                         idle_exit=_runner_idle_exit(idle_exit, kernel.pinned))
                     if candidate is None:
-                        _REGISTRY.discard(key, kernel, reason="spawn_failed")
-                        return None, False, state_reset, state_lost
+                        _REGISTRY.discard(key, kernel, reason="spawn_failed", lost=kernel.lost_why)
+                        return None, False, state_reset, ""
                     kernel.pid, kernel.kernel_dir, kernel.rpc_token = candidate.pid, candidate.kernel_dir, candidate.rpc_token
                     _log_kernel_lifecycle(kernel, "start", task_id=task_env_id,
                                           caller=kernel.current_caller, reason="spawn")
                 if kernel.stop_event.is_set():
-                    return None, False, state_reset, state_lost
+                    return None, False, state_reset, ""
             _ensure_background_reaper()
             selected = True
-            return kernel, reused, state_reset, state_lost
+            lost_why, kernel.lost_why = kernel.lost_why, ""
+            return kernel, reused, state_reset, lost_why
         finally:
             if not selected:
                 kernel.lock.release()
@@ -500,7 +506,7 @@ def execute_in_remote_kernel(
     per-call). ``state_lost``/``state_reset``/``reused`` ride in the ``kernel`` sub-dict."""
     from tools.code_kernel import _resolve_owner
     owner = _resolve_owner(task_env_id)
-    kernel, reused, state_reset, state_lost = _acquire_remote_kernel(
+    kernel, reused, state_reset, lost_why = _acquire_remote_kernel(
         env, env_type, owner, task_env_id, sandbox_tools, reset=reset, idle_exit=idle_exit)
     if kernel is None:
         return None  # fail open to per-call
@@ -514,7 +520,7 @@ def execute_in_remote_kernel(
         started = True
         return _run_attached_cell(kernel, key, code, env=env, task_env_id=task_env_id,
                                   sandbox_tools=sandbox_tools, timeout=timeout, max_tool_calls=max_tool_calls,
-                                  reused=reused, state_reset=state_reset, state_lost=state_lost,
+                                  reused=reused, state_reset=state_reset, lost_why=lost_why,
                                   session_id=session_id, turn_id=turn_id, conversation_id=conversation_id)
     except Exception:  # health: allow BLE001 -- ambiguous cell failures return errors without replay or logging code/transport secrets.
         # Shipping/reading may have succeeded remotely even when its transport failed.
@@ -541,7 +547,7 @@ def execute_in_remote_kernel(
 
 def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task_env_id: str,
                        sandbox_tools: frozenset, timeout: int, max_tool_calls: int,
-                       reused: bool, state_reset: bool, state_lost: bool,
+                       reused: bool, state_reset: bool, lost_why: str,
                        session_id: str | None = None, turn_id: str | None = None,
                        conversation_id: str | None = None) -> dict[str, Any]:
     from tools.code_execution_rpc import tool_errors_since
@@ -614,10 +620,11 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
     result["stderr_clipped"] = bool(cell_payload.get("stderr_clipped"))
     if state_reset:
         kernel_info["state_reset"] = True
-    if state_lost:
+    if lost_why:
         kernel_info.update(state_lost=True, note=(
             "The previous remote kernel was gone (transport drop, container "
-            "restart, or idle self-exit); state from earlier calls was lost and a fresh kernel was started."))
+            "restart, or idle self-exit); state from earlier calls was lost and a fresh kernel was started."
+            if lost_why == "gone" else lost_state_note(lost_why)))
     if cell_status == "error" and result["traceback"]:
         result["error"] = result["traceback"].strip().splitlines()[-1]
     stale_warning = stale_modules_warning(cell_payload)

@@ -154,11 +154,11 @@ def migrate_stores(home: Path, aliases: dict, *, dry_run: bool) -> list[str]:
 
 
 def migrate_model_aliases(config: dict, results: dict, quiet: bool) -> None:
-    from hermes_cli.config_migrations import _keep, _local_files_allowed, _print
+    from hermes_cli.config_migrations import _PLAN_INPUTS, _keep, _local_files_allowed, _print
     from hermes_constants import get_hermes_home
 
     after, changes = migrate_document(config)
-    if _local_files_allowed():
+    if _PLAN_INPUTS.get() is None and _local_files_allowed():
         home = Path(get_hermes_home())
         aliases = after.get("model_aliases", {})
         # Stored routes are part of this step. Deferred effects are best effort, so

@@ -738,6 +738,8 @@ def _decision(status, should_continue: bool, prompt: Optional[str], verdict: str
 
 # Paused goals stay paused until the user resumes them; every surface's paused row names this.
 GOAL_RESUME_HINT = "/goal resume to continue"
+# A budget pause's paused_reason starts with this; Desktop's Continue button keys on it (goal-display-state.ts).
+BUDGET_PAUSE_PREFIX = "turn budget exhausted"
 # A judge pause records why in paused_reason; Desktop's goal badge keys on both (goal-display-state.ts).
 UNACHIEVABLE_PAUSE_PREFIX = "judged unachievable: "
 NEEDS_USER_PAUSE_PREFIX = "waiting on you: "
@@ -1052,7 +1054,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
 
     @snapshot_control
     def resume(self, *, reset_budget: bool = True, user_override: bool = True,
-               by: str = "user") -> Optional[GoalState]:
+               by: str = "user", max_turns: Optional[int] = None) -> Optional[GoalState]:
         """Resume through a live-row mutation, optionally recording a user override.
 
         ``by="agent"`` lifts only the agent's own pause, never a user or system pause."""
@@ -1073,6 +1075,8 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
                     "reason": f"Brian resumed over block: {prior_block_reason}",
                     "user_quote": "", "user_message": "", "before": before, "after": before,
                 })
+            if by == "user" and max_turns is not None:
+                state.max_turns = normalize_goal_max_turns(max_turns, state.max_turns)
             self._resume_state(state, reset_budget=reset_budget)
             return state
         return self._mutate_current(_apply)
@@ -1523,9 +1527,9 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         if goal_autonomy_enabled():
             return self._autonomy_budget_checkpoint(state, reason)
         return self._pause_decision(
-            f"turn budget exhausted ({_goal_budget_label(state.turns_used, state.max_turns)})", verdict, reason,
+            f"{BUDGET_PAUSE_PREFIX} ({_goal_budget_label(state.turns_used, state.max_turns)})", verdict, reason,
             f"⏸ Goal paused — {_goal_budget_label(state.turns_used, state.max_turns)} turns used{note}. "
-            "Use /goal resume to keep going, or /goal clear to stop.",
+            f"Use /goal continue for {state.max_turns} more turns (or /goal continue <N>), or /goal clear to stop.",
         )
 
     def start_blocker_verify(self) -> dict[str, Any]:

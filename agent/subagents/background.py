@@ -32,6 +32,7 @@ from tools.async_delegation_completion import (
     durable_status, reconcile_checkpoint, record_unit_child, recovered_children, replay_outbox_pending, sync_completion_payload,
 )
 from tools.context import propagate_context_to_thread
+from agent.subagents.auto_resume import waiting_on_resume
 from agent.subagents.worker_ledger import worker_ledger, require_ledger_owner
 from agent.subagents.progress import SUBAGENT_FAILURE_STATUSES
 from agent.subagents.redaction import redact_child_result, redact_completion_event
@@ -1136,17 +1137,17 @@ def completion_event(record: dict[str, Any], result: dict[str, Any], status: str
         result = {**result, **_stall_meta(record)}
     is_batch = bool(record.get("is_batch"))
     children = result.get("results") or ([] if is_batch else [result])
-    from agent.subagents.auto_resume import waiting_on_resume
     waiting = [r for r in children if waiting_on_resume(r)]
     silent = bool(children) and len(waiting) == len(children)  # every child will resume: the parent hears nothing
-    if waiting and not silent:  # a mixed unit: the promised child reads as waiting, not failed
-        result = {**result, "results": [{**r, "status": "waiting_to_resume"} if r in waiting else r for r in children]}
     cut_reason = record.get("_cut_reason")
     dispatched_at = record.get("dispatched_at") or time.time()
     completed_at = record.get("completed_at") or time.time()
     if is_batch:
+        # Only the notice projects a promise as waiting. Keep the original outcome if a session stop wins.
+        if waiting and not silent:
+            children = [{**r, "status": "waiting_to_resume"} if r in waiting else r for r in children]
         payload = {
-            "is_batch": True, "results": result.get("results") or [],
+            "is_batch": True, "results": children,
             **({"task_indexes": list(record["task_indexes"])} if record.get("task_indexes") is not None else {}),
             "live_transcripts": result.get("live_transcripts"), "error": result.get("error"),
             "total_duration_seconds": result.get("total_duration_seconds"),
@@ -1233,6 +1234,9 @@ def _push_completion_event(record: dict[str, Any], result: dict[str, Any], statu
         persist_evt = dict(evt)
         persist_evt["status"] = terminal_status
         ok = _persist_completion(persist_evt, result, expected_state=expected_state)
+        if ok == "dropped":
+            record.update(_terminal_state=durable_status(evt, terminal_status), _completion_status=evt["status"])
+            return
     except Exception as exc:
         logger.error("Async delegation%s %s: durable terminal row write failed; reconciling fallback ownership: %s",
                      label, record.get("delegation_id"), exc)
@@ -1826,7 +1830,10 @@ def interrupt_delegation(delegation_id: str, reason: str = "stop_command") -> bo
 def interrupt_for_session(
     session_key: str = "", origin_ui_session_id: str = "", parent_session_id: str = "", reason: str = "session_end",
 ) -> int:
-    """Signal interruptible async delegations owned by ONE ending session."""
+    """Signal running async delegations owned by ONE ending session to stop (any
+    selector matches, see ``_session_records``). Returns how many."""
+    # Cancel pending resumes before reading the live runs. A child that starts during cancellation
+    # is already registered, so the interrupt can still reach it.
     from agent.subagents.auto_resume import supersede_for_session
     try:
         supersede_for_session(session_key=session_key, origin_ui_session_id=origin_ui_session_id,

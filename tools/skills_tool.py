@@ -5,15 +5,17 @@ scripts/. `skills_list` returns name/description only; `skill_view` returns full
 linked files. Sibling modules (skills_tool_setup / _plugin / _dedup) re-export here."""
 
 import contextvars
+import copy
+import hashlib
 import json
 import logging
 import os
+import sys
+import threading
 import time
 from contextlib import contextmanager, suppress
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Dict, List, Optional, Tuple
-
-import threading
 
 from hermes_constants import get_hermes_home
 from tools.registry import registry, tool_error
@@ -26,12 +28,15 @@ from agent.skill_utils import (
 from tools.skills_tool_setup import (
     SkillReadinessStatus, _build_setup_note, _capture_required_environment_variables,
     _get_required_environment_variables, _is_env_var_persisted, _is_remote_env_backend)
+from agent import skill_utils
+from tools import skills_tool_plugin
 from tools.skills_tool_plugin import (
     MAX_DESCRIPTION_LENGTH, MAX_NAME_LENGTH, _INJECTION_PATTERNS, _fail, _json,
     _mark_background_review_read, _preprocess_skill, _read_skill_text, _safe_frontmatter,
     _serve_plugin_skill, _serve_skill_file, _truncate_description)
 from tools.skills_tool_dedup import (
     dedup_skill_view, fast_skill_view_stub, record_fast_skill_view, reset_skill_view_dedup)
+from tools.gateway_skills import list_gateway_skills, resolve_gateway_skill_view
 from tools.skill_provenance import is_background_review
 from hermes_cli.profile_env import load_env_file
 
@@ -57,12 +62,14 @@ _SKILL_LOCATION_CACHE: dict[Path, tuple[tuple, dict[str, list[tuple[Optional[Pat
 
 def clear_skills_cache() -> None:
     """Drop the scanned catalog and location indexes so explicit reloads re-scan immediately."""
-    global _SKILL_LOCATION_GEN
+    global _SKILL_LOCATION_GEN, _PARSE_MEMO_GEN
     _SKILLS_CACHE.clear()
     _SKILL_LOCATION_GEN += 1
     _SKILL_LOCATION_CACHE.clear()
-    _FRONTMATTER_NAME_CACHE.clear()
     _SCAN_POLL.clear()
+    with _PARSE_MEMO_LOCK:  # a parse already in flight must not republish after this purge
+        _PARSE_MEMO_GEN += 1
+        _PARSE_MEMO.clear()
 
 
 # Reuse a catalog signature across lookups. The walk stats every directory the catalog
@@ -318,6 +325,60 @@ def _get_category_from_path(skill_path: Path) -> Optional[str]:
     return None
 
 
+# Content-keyed parse memo: {(kind, path_str): (digest, parsers, value)}. skill_view's lookup
+# re-parses the frontmatter of EVERY SKILL.md under every root to match declared names, and a
+# catalog rescan re-parses every file it walks; YAML parsing was ~75% of a warm skill_view.
+# The file is still read on every call (fresh data); cache only the SHA-256 digest, not the skill body. ``parsers`` pins the parser
+# functions in effect so a monkeypatched parser never sees another parser's cached output.
+_PARSE_MEMO: dict = {}
+_PARSE_MEMO_MAX = 4096
+_PARSE_MEMO_LOCK = threading.Lock()
+_PARSE_MEMO_GEN = 0
+
+
+def _parsers_in_effect() -> tuple:
+    return (_parse_frontmatter, skill_utils.parse_frontmatter, skill_utils.yaml_load)
+
+
+def _memo_parse(kind: str, path: Path, text: str, compute):
+    """``compute(text)`` memoized on ``(kind, path)`` and validated by SHA-256 + parser identity."""
+    if sys.getsizeof(text) > 256 * 1024:
+        return compute(text)
+    digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+    key = (kind, str(path))
+    parsers = _parsers_in_effect()
+    hit = _PARSE_MEMO.get(key)
+    if hit is not None and hit[0] == digest and all(a is b for a, b in zip(hit[1], parsers)):
+        return hit[2]
+    gen = _PARSE_MEMO_GEN
+    value = compute(text)  # outside the lock: parsing is the slow part
+    with _PARSE_MEMO_LOCK:
+        if gen == _PARSE_MEMO_GEN:
+            if len(_PARSE_MEMO) >= _PARSE_MEMO_MAX:
+                _PARSE_MEMO.clear()
+            _PARSE_MEMO[key] = (digest, parsers, value)
+    return value
+
+
+def _declared_skill_name(skill_md: Path):
+    """``_safe_frontmatter(skill_md).get("name")`` with the parse memoized by content digest."""
+    try:
+        text = skills_tool_plugin._read_skill_text(skill_md)
+    except (OSError, UnicodeError):
+        return None
+    return _memo_parse("name", skill_md, text, lambda t: _safe_frontmatter(content=t).get("name"))
+
+
+def _catalog_row_fields(text: str) -> tuple:
+    """``(frontmatter, description)`` of a catalog row's (truncated) SKILL.md text."""
+    frontmatter, body = _parse_frontmatter(text)
+    description = frontmatter.get("description", "")
+    if not description:  # first non-heading body line (a null value stays null)
+        description = next((ln for ln in map(str.strip, body.strip().split("\n"))
+                            if ln and not ln.startswith("#")), description)
+    return frontmatter, description
+
+
 def _parse_tags(tags_value) -> list[str]:
     """Tags from frontmatter: a parsed list, "[a, b]", or "a, b"."""
     if not tags_value:
@@ -398,11 +459,10 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
                 if any(part in _EXCLUDED_SKILL_DIRS for part in skill_md.parts):
                     continue
                 try:
-                    frontmatter, body = _parse_frontmatter(_read_skill_text(skill_md)[:4000])
-                    description = frontmatter.get("description", "")
-                    if not description:  # first non-heading body line (a null value stays null)
-                        description = next((ln for ln in map(str.strip, body.strip().split("\n"))
-                                            if ln and not ln.startswith("#")), description)
+                    frontmatter, description = _memo_parse(
+                        "row", skill_md, _read_skill_text(skill_md)[:4000], _catalog_row_fields)
+                    if not isinstance(description, str):  # memo-shared value: detach it
+                        description = copy.deepcopy(description)
                     rows.append((
                         skill_md, frontmatter,
                         frontmatter.get("name", skill_md.parent.name)[:MAX_NAME_LENGTH],
@@ -477,6 +537,12 @@ def skills_list(category: str | None = None, task_id: str | None = None) -> str:
                 all_skills.append(plugin_skill)
         except Exception:
             logger.debug("Plugin skill listing failed", exc_info=True)
+        try:
+            if managed := list_gateway_skills():
+                managed_names = {row["name"] for row in managed}
+                all_skills = [s for s in all_skills if s.get("name") not in managed_names] + managed
+        except Exception:
+            logger.debug("Gateway skill listing failed", exc_info=True)
         if not all_skills:
             return _json({"success": True, "skills": [], "categories": [],
                           "message": "No skills found in skills/ directory."})
@@ -502,6 +568,12 @@ def _legacy_portable_skill_name(pm, namespace, bare):
             if loaded.manifest.portable and loaded.manifest.data_namespace == namespace}
     return next((qualified for qualified, entry in pm._plugin_skills.items()
                  if entry.get("plugin_key") in keys and entry.get("bare_name") == bare), None)
+
+
+def _resolve_qualified_skill(name, file_path, task_id, preprocess):
+    if (managed := resolve_gateway_skill_view(name, file_path)) is not None:
+        return managed, None
+    return _resolve_plugin_skill(name, file_path, task_id, preprocess)
 
 
 def _resolve_plugin_skill(name, file_path, task_id, preprocess):
@@ -615,33 +687,13 @@ def _collect_skill_candidates(name, local_category_name, all_dirs):
         # Path- or glob-shaped lookups keep the original scan: the index is keyed by bare name.
         for found_skill_md in iter_skill_index_files(search_dir, "SKILL.md"):
             if (found_skill_md.parent.name == name
-                    or _safe_frontmatter(found_skill_md).get("name") == name):
+                    or _declared_skill_name(found_skill_md) == name):
                 _record(found_skill_md.parent, found_skill_md)
         for found_md in search_dir.rglob(f"{name}.md"):
             if (found_md.name != "SKILL.md" and not _is_skill_support_path(found_md)
                     and not _is_package_owned_markdown(found_md, search_dir)):
                 _record(None, found_md)
     return candidates
-
-
-# Declared frontmatter name per SKILL.md keyed by (mtime_ns, size): an index rebuild (every TTL,
-# and on any install) re-parses only files that changed instead of every SKILL.md, which took
-# seconds under load.
-_FRONTMATTER_NAME_CACHE: dict[Path, tuple[tuple[int, ...], Any]] = {}
-
-
-def _frontmatter_name(skill_md: Path) -> Any:
-    try:
-        st = skill_md.stat()
-    except OSError:
-        return _safe_frontmatter(skill_md).get("name")
-    stamp = (st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_size)  # ctime cannot be reset by utime
-    hit = _FRONTMATTER_NAME_CACHE.get(skill_md)
-    if hit is not None and hit[0] == stamp:
-        return hit[1]
-    declared = _safe_frontmatter(skill_md).get("name")
-    _FRONTMATTER_NAME_CACHE[skill_md] = (stamp, declared)
-    return declared
 
 
 def _skill_location_index(search_root: Path) -> dict[str, list[tuple[Optional[Path], Path]]]:
@@ -696,7 +748,7 @@ def _build_location_index(search_root: Path, signature: tuple) -> dict[str, list
 
     for skill_md in iter_skill_index_files(search_root, "SKILL.md"):
         add(skill_md.parent.name, skill_md.parent, skill_md)
-        if isinstance(declared := _frontmatter_name(skill_md), str):
+        if isinstance(declared := _declared_skill_name(skill_md), str):
             add(declared, skill_md.parent, skill_md)
     # Flat legacy skills are also recursive; index by stem so locate_skill never has to rglob.
     for skill_md in search_root.rglob("*.md"):
@@ -949,8 +1001,8 @@ def skill_view(
         if lookup_error := skill_lookup_path_error(name):
             return _fail(lookup_error, hint=_LOOKUP_HINT)
         local_category_name: str | None = None
-        if ":" in name:  # plugin registry; bare names use the flat-tree scan below
-            served, local_category_name = _resolve_plugin_skill(name, file_path, task_id, preprocess)
+        if ":" in name:  # managed gateway guides and the plugin registry; bare names use the flat-tree scan below
+            served, local_category_name = _resolve_qualified_skill(name, file_path, task_id, preprocess)
             if served is not None:
                 return served
         # The fall-through form (namespace/bare) joins onto each search dir too; re-validate it

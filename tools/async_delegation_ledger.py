@@ -7,7 +7,7 @@ import logging
 import os
 import sqlite3
 import threading
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 from pathlib import Path
 
 from tools import delegation_resume
@@ -362,8 +362,8 @@ def _prune_durable_records() -> None:
 def _persist_completion(
     event: dict[str, Any], result: dict[str, Any], delivery_state: str = "pending",
     *, expected_state: Optional[str] = None,
-) -> bool:
-    """Conditionally persist a terminal payload without replacing the row.
+) -> bool | Literal["dropped"]:
+    """Record evidence and report a prior delivery revocation without reopening it.
 
     Checkpoint reconciliation mutates the caller's ``event``/``result`` in place (the producer
     syncs the reconciled payload into its live event); only the stored copies are force-redacted."""
@@ -372,24 +372,28 @@ def _persist_completion(
         time, worker_ledger,
     )
     if remote := worker_ledger():
-        return remote.complete(redact_completion_event(event), redact_child_result(result))
+        # The worker protocol encodes silent outcomes as delivered. It has no superseded variant.
+        delivery = "delivered" if delivery_state == "superseded" else delivery_state
+        value = remote.complete(redact_completion_event(event), redact_child_result(result), delivery=delivery)
+        return "dropped" if value == "dropped" else value is not False
     now = time.time()
     expected_state = expected_state or event.get("expected_state") or "queued"
     with _DB_LOCK, _transaction() as conn:
         conn.execute("BEGIN IMMEDIATE")
         reconcile_checkpoint(conn, event, result, expected_state)
         stored_event, stored_result = redact_completion_event(event), redact_child_result(result)
-        changed = conn.execute("""UPDATE async_delegations SET state=?, completed_at=?, updated_at=?,
-               event_json=?, result_json=?, delivery_state=?
-               WHERE delegation_id=? AND state=?""",
+        row = conn.execute("""UPDATE async_delegations SET state=?, completed_at=?, updated_at=?,
+               event_json=?, result_json=?,
+               delivery_state=CASE WHEN delivery_state='dropped' THEN 'dropped' ELSE ? END
+               WHERE delegation_id=? AND state=? RETURNING delivery_state""",
             (event.get("status", "completed"), event.get("completed_at", now), now,
              json.dumps(stored_event), json.dumps(stored_result), delivery_state, event["delegation_id"],
-             expected_state)).rowcount
-    if changed != 1:
-        logger.error("Async delegation %s terminal transition %s -> %s changed %s rows",
-                     event.get("delegation_id"), expected_state, event.get("status"), changed)
+             expected_state)).fetchone()
+    if row is None:
+        logger.error("Async delegation %s terminal transition %s -> %s changed 0 rows",
+                     event.get("delegation_id"), expected_state, event.get("status"))
         return False
-    return True
+    return "dropped" if row[0] == "dropped" else True
 
 
 def _attach_retry_note(evt: dict[str, Any]) -> None:
@@ -477,9 +481,11 @@ def _persist_outbox_event(
     )
     event_id = _outbox_event_id(event, event_kind)
     now = time.time()
-    with _DB_LOCK, _transaction() as conn:
+    with _DB_LOCK, _transaction(immediate=True) as conn:
+        if conn.execute("SELECT 1 FROM async_delegations WHERE delegation_id=? AND delivery_state='dropped'",
+                        (event["delegation_id"],)).fetchone():
+            raise RuntimeError("async delegation delivery revoked")
         if terminal_status is not None:
-            conn.execute("BEGIN IMMEDIATE")
             terminal_status = reconcile_checkpoint(conn, event, result, expected_state or "running", terminal_status)
         persisted = dict(event)
         persisted["_delivery_event_id"] = event_id
@@ -541,12 +547,14 @@ def _reconcile_terminal_write(
     persisted_event["_delivery_event_id"] = event_id
     with _DB_LOCK, _transaction() as conn:
         row = conn.execute(
-            "SELECT state, event_json, result_json FROM async_delegations WHERE delegation_id=?",
+            "SELECT state, event_json, result_json, delivery_state FROM async_delegations WHERE delegation_id=?",
             (event["delegation_id"],),
         ).fetchone()
         if row is None:
             return "missing"
-        state, event_json, result_json = row
+        state, event_json, result_json, delivery = row
+        if delivery == "dropped":
+            return "dropped"
         if state in _TERMINAL_STATES:
             if _terminal_payload_matches(result_json, result):
                 if event_json is not None and _terminal_payload_matches(event_json, lifecycle_event):
@@ -579,6 +587,9 @@ def _claim_outbox_delivery(event_id: str, consumer: str) -> Optional[str]:
             """UPDATE async_delegation_events SET delivery_claim=?, delivery_claimed_at=?,
                       delivery_attempts=delivery_attempts+1, updated_at=?
                WHERE event_id=? AND delivery_state='pending'
+                 AND NOT EXISTS (SELECT 1 FROM async_delegations d
+                                 WHERE d.delegation_id=async_delegation_events.delegation_id
+                                   AND d.delivery_state='dropped')
                  AND (delivery_claim IS NULL OR delivery_claimed_at < ?)""",
             (claim_id, now, now, event_id, now - _CLAIM_LEASE_S),
         )
@@ -639,6 +650,9 @@ def _outbox_delivery_rows(conn):
         """SELECT event_id, event_json, created_at, updated_at
            FROM async_delegation_events
            WHERE delivery_state='pending' AND event_json IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM async_delegations d
+                             WHERE d.delegation_id=async_delegation_events.delegation_id
+                               AND d.delivery_state='dropped')
            ORDER BY created_at, event_id"""
     ).fetchall()
 

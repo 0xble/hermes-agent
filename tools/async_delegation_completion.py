@@ -146,7 +146,7 @@ def reconcile_checkpoint(conn, event, result, expected_state, terminal_status=No
     return durable
 
 
-def record_unit_child(delegation_id: str, entry: dict[str, Any]) -> None:
+def record_unit_child(delegation_id: str, entry: dict[str, Any]) -> str | None:
     """Checkpoint one finished child on the running unit's own row. The terminal owner reconciles
     ``result_json`` before claiming completion; abandoned-unit recovery also replays it.
     Best-effort: a failed write costs recovery fidelity, never the live result."""
@@ -164,7 +164,7 @@ def record_unit_child(delegation_id: str, entry: dict[str, Any]) -> None:
     try:
         with ad._DB_LOCK, ad._transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT result_json FROM async_delegations WHERE delegation_id=? AND state='running'",
+            row = conn.execute("SELECT result_json, delivery_state FROM async_delegations WHERE delegation_id=? AND state='running'",
                                (delegation_id,)).fetchone()
             if row is None:
                 return
@@ -173,6 +173,7 @@ def record_unit_child(delegation_id: str, entry: dict[str, Any]) -> None:
             results.append(entry)
             conn.execute("UPDATE async_delegations SET result_json=?, updated_at=? WHERE delegation_id=? AND state='running'",
                          (json.dumps({"results": results, "partial": True}), time.time(), delegation_id))
+            return row[1]
     except Exception:
         logger.warning("Async delegation %s: could not record finished child %s", delegation_id, entry.get("task_index"), exc_info=True)
 

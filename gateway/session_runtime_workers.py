@@ -250,7 +250,7 @@ def track_mutation(authority, operation):
     return task
 
 
-async def tracked_write(authority, write, then=None, *, ordered=False, after=None, prepare=None, refused=None):
+async def tracked_write(authority, write, then=None, *, ordered=False, after=None, prepare=None, refused=None, runner=None):
     """Run a synchronous ledger write (``write()``) in a worker thread, off the owner loop.
 
     A held SQLite writer (``_WRITE_PATIENCE_S``) must not freeze every session, timer, socket,
@@ -274,9 +274,11 @@ async def tracked_write(authority, write, then=None, *, ordered=False, after=Non
     if ordered and order is None:
         order = authority._ordered_writes = asyncio.Lock()
 
+    hop = asyncio.to_thread if runner is None else runner
+
     async def commit():
         operation = await prepare() if prepare is not None else write
-        return await asyncio.to_thread(operation)
+        return await hop(operation)
 
     async def run():
         try:

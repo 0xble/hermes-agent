@@ -129,7 +129,6 @@ class TurnContext:
     inbound_message_id: Optional[str] = None
     # Recovery-only dedupe key; never use this as a transport/reply identity.
     recovery_id: Optional[str] = None
-    moa_config: Optional[dict] = None
     title_user_message: Optional[str] = None
     persist_user_message: Optional[Any] = None
     persist_user_timestamp: Optional[float] = None
@@ -176,6 +175,7 @@ class TurnContext:
     _status_chat_id: Any = None
     _status_thread_metadata: Optional[dict] = None
     # bound TurnRunner callbacks read via ctx
+    seal_streamed_reply: Optional[Callable[[], None]] = None
     progress_callback: Optional[Callable] = None
     voice_ack_callback: Optional[Callable] = None
     _step_callback_sync: Optional[Callable] = None

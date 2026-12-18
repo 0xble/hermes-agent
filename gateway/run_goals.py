@@ -34,6 +34,7 @@ from gateway.run_goal_wait import pause_failed_goal, settlement_event
 from gateway.session_persistence import authority_persistence
 from gateway.shutdown_goal_wakes import track_goal_settlement
 from gateway.run_loop_wake import GatewayLoopWakeMixin
+from session_rules.automation import DEFAULT_MAX_TURNS
 
 if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
     from gateway.run import GatewayRunner
@@ -143,9 +144,9 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                 goals_cfg = (load_config() or {}).get("goals") or {}
             from hermes_cli.goals import normalize_goal_max_turns
 
-            return normalize_goal_max_turns(goals_cfg.get("max_turns", 20))
+            return normalize_goal_max_turns(goals_cfg.get("max_turns", DEFAULT_MAX_TURNS))
         except Exception:
-            return 20
+            return DEFAULT_MAX_TURNS
 
     def _goal_min_continuation_gap_from_config(self) -> float:
         """Configured minimum interval between autonomous goal continuations."""
@@ -1196,14 +1197,15 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                 agent_result = getattr(event, "_goal_turn_outcome", agent_result)
         final_text = self._final_text_for_post_turn_hooks(agent_result, opening_event)
         from hermes_cli.goal_turn_outcome import is_successful_goal_turn
-        successful = not self._turn_failed() and is_successful_goal_turn(
+        setup_ended = getattr(event, "_setup_ended", False) is True
+        successful = not setup_ended and not self._turn_failed() and is_successful_goal_turn(
             agent_result, final_text, succeeded=getattr(opening_event, "_agent_turn_succeeded", None),
         )
         if not successful:
             final_text = ""
         preempted = _human_preempted(agent_result)
         retry_scheduled = False
-        if not successful and not preempted:
+        if not setup_ended and not successful and not preempted:
             try:
                 retry_scheduled = await self._retry_failed_synthetic_event(
                     event, source, agent_result, invalidation_epoch=invalidation_epoch,
@@ -1214,32 +1216,42 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
         non_retryable = (event is not None and is_goal_continuation_event(event)
                          and _executed_failure(agent_result) and not _retryable_failure(agent_result))
         exhausted_synthetic = (
-            not successful and not preempted and not retry_scheduled and event is not None
+            not setup_ended and not successful and not preempted and not retry_scheduled and event is not None
             and (getattr(event, "internal", False) or is_goal_continuation_event(event))
             and _unstarted_goal_retry(event, agent_result) is None
             and (non_retryable or (getattr(event, "metadata", None) or {}).get("gateway_internal_retry_count", 0) >= 1)
         )
-        try:
-            if existing_session_only:
-                # Settlement can precede a stop that suspends this route. Deferred
-                # auxiliary work must not reopen it by resolving a fresh session.
-                session_entry = await self.async_session_store.lookup_by_session_key(
-                    self._session_key_for_source(source))
-                if session_entry is None:
+        if setup_ended:
+            session_entry = event._ended_setup_entry
+            if session_entry is None:
+                # Adapter ticks have no durable queue watcher to release their claim.
+                from types import SimpleNamespace
+                sid = getattr(event, "_loop_session_id", None)
+                if not (is_internal and sid and loop_tick_id(event)):
                     return
-            else:
-                session_entry = await self.async_session_store.get_or_create_session(
-                    source, touch_activity=not is_internal,
-                )
-        except Exception as exc:
-            logger.debug("post-turn session resolution failed: %s", exc)
-            return
-        # A failed continuation never reaches the evaluator; re-arm only this stamped goal turn.
-        await self._maybe_rearm_failed_goal_continuation(
-            event=event, successful=successful, retry_scheduled=retry_scheduled,
-            exhausted_synthetic=exhausted_synthetic, agent_result=agent_result, source=source,
-            session_entry=session_entry, invalidation_epoch=invalidation_epoch,
-        )
+                session_entry = SimpleNamespace(session_id=sid)
+        else:
+            try:
+                if existing_session_only:
+                    # Settlement can precede a stop that suspends this route. Deferred
+                    # auxiliary work must not reopen it by resolving a fresh session.
+                    session_entry = await self.async_session_store.lookup_by_session_key(
+                        self._session_key_for_source(source))
+                    if session_entry is None:
+                        return
+                else:
+                    session_entry = await self.async_session_store.get_or_create_session(
+                        source, touch_activity=not is_internal,
+                    )
+            except Exception as exc:
+                logger.debug("post-turn session resolution failed: %s", exc)
+                return
+            # A failed continuation never reaches the evaluator; re-arm only this stamped goal turn.
+            await self._maybe_rearm_failed_goal_continuation(
+                event=event, successful=successful, retry_scheduled=retry_scheduled,
+                exhausted_synthetic=exhausted_synthetic, agent_result=agent_result, source=source,
+                session_entry=session_entry, invalidation_epoch=invalidation_epoch,
+            )
         if exhausted_synthetic:
             from gateway.platforms.event import turn_origin_for_event
             origin = turn_origin_for_event(event)
@@ -1826,11 +1838,6 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
             # no other turn completes the tick, and a /loop stop or replace drops the claim and with it the turn.
             claim = getattr(mgr.state, "queued_turn", "") or None
             quiet = bool(getattr(mgr.state, "quiet", False))
-            # #85957: after the parent turn's event.complete the CLIENT owns the next turn on this stateless
-            # surface. Persist the completion as a durable delivery row — never self-post it as a new role=user
-            # prompt.
-            # #85957: same client-owns-the-turn rule as the raw-key branch above — persist the completion as a
-            # delivery row, never self-post it as a new role=user prompt.
             tick = (mgr.state.created_at, mgr.state.ticks_fired)
             is_command = wakeup.lstrip().startswith("/")
             event = self._synthetic_prompt_event(
@@ -1851,6 +1858,8 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                 # The claim names this tick's turn on the adapter path (an authority's admission identity carries it).
                 **({LOOP_TICK_METADATA: claim} if claim else {}),
             })
+            if claim:
+                event._loop_session_id = sid
             if quiet:
                 event._heartbeat_session_id = sid  # heartbeat's quiet delivery (no typing, chrome or notices)
             event._gateway_loop_execution_fence = (
@@ -1932,6 +1941,8 @@ class GatewayGoalsMixin(GatewayLoopWakeMixin):
                     await self._run_in_executor_with_context(
                         functools.partial(settled_mgr.complete_tick, "", tick=tick)
                     )
+                    # The spawned command turn no longer owns a claim after inline settlement.
+                    event.metadata[LOOP_TICK_METADATA] = ""
         except Exception as exc:
             logger.warning("loop wakeup injection failed for %s: %s", sid, exc)
             # Do not refund a started tick after delivery failure. Recovery skips it and schedules

@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 
 from agent.image_token_cost import calibrate_from_usage
 from agent.reasoning_effort import effort_log_label
+from agent.stream_diag import api_timing_field
 from agent.usage_anchor import capture_usage_anchor, set_usage_anchor
 from agent.usage_pricing import estimate_usage_cost, normalize_usage, with_served_service_tier
 
@@ -243,9 +244,10 @@ def bill_response(agent: Any, response: Any, *, api_duration: float) -> BilledUs
     agent.session_api_calls += 1
     if not (hasattr(response, 'usage') and response.usage):
         logger.info(
-            "API call #%d: model=%s provider=%s in=? out=? total=? latency=%.1fs usage=unavailable effort=%s",
+            "API call #%d: model=%s provider=%s in=? out=? total=? latency=%.1fs usage=unavailable effort=%s%s",
             agent.session_api_calls, agent.model, agent.provider or "unknown", api_duration,
             effort_log_label(getattr(agent, "reasoning_config", None)),
+            api_timing_field(agent),
         )
         _note_response_usage(agent, None)
         _fold_route_usage(agent)
@@ -309,10 +311,11 @@ def bill_response(agent: Any, response: Any, *, api_duration: float) -> BilledUs
     if isinstance(_upstream, str) and _upstream:
         _ident += f" upstream={_upstream}"
     logger.info(
-        "API call #%d: model=%s provider=%s in=%d out=%d total=%d latency=%.1fs%s%s effort=%s",
+        "API call #%d: model=%s provider=%s in=%d out=%d total=%d latency=%.1fs%s effort=%s%s%s",
         agent.session_api_calls, agent.model, agent.provider or "unknown",
         prompt_tokens, completion_tokens, total_tokens,
-        api_duration, _cache_pct, _ident, effort_log_label(getattr(agent, "reasoning_config", None)),
+        api_duration, _cache_pct, effort_log_label(getattr(agent, "reasoning_config", None)),
+        _ident, api_timing_field(agent),
     )
     # nous.anthropic_wire=auto: the session's wire is decided once, from this first response.
     if agent.session_api_calls == 1 and (agent.provider or "") == "nous":

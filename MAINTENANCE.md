@@ -6,8 +6,8 @@ Canonical source: `/Users/brianle/Repos/hermes-agent`, published as
 [`0xble/hermes-agent`](https://github.com/0xble/hermes-agent), branch `main`.
 Upstream is [`NousResearch/hermes-agent`](https://github.com/NousResearch/hermes-agent),
 default branch `main`, remote `upstream-live`. Accepted release baseline:
-`v1.0.3`, `0d1146454c1f98757ec420f14ab480c29dc8367e`.
-Brian selected v1.0.3 on 2026-12-12 before the 24-hour wait elapsed for this release. All other checks apply.
+`v1.0.6`, `bfc3c81caa2837c53baa6930c3c9a458b1c0acc0`.
+The release was published on 2026-12-16 at 11:03 PM UTC and passed the 24-hour wait before selection.
 The previous matured-main checkpoint
 `5c1abd257d0cc1b531ffee6e50bef0621aa49dc4` contains stable release `v0.23.1`
 (`3b421578588243f920886e6fe79a6faa87ea026e`), which Brian selected explicitly for

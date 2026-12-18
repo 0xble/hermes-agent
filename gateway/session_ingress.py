@@ -2,7 +2,7 @@
 import asyncio
 import logging
 from contextvars import ContextVar
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
 
@@ -13,6 +13,7 @@ from gateway.session_producer_lifecycle import (
 from hermes_cli.observability.shared_metrics_busy import (
     busy_turn_started, note_busy_admitted, note_busy_parked, settle_busy_arrival)
 from gateway.session_persistence import authority_persistence
+from agent.stream_diag import claimed_turn_trace
 from persistence.authority.vocabulary import ADMITTED_REQUEST_CONFLICT
 from persistence.core.errors import AuthorityRefusal
 from hermes_cli.profile_env import is_process_home
@@ -596,6 +597,13 @@ async def execute_admission(authority, ref, row):
             and getattr(event, '_outbox_admission_id', None) != admission_id
         ]
     busy_turn_started(row['admission_id'])
+    # The admission's latency trace covers every path below (no-viewer, cron, managed included) and
+    # leaves the drain task's context when the row ends, however it ends.
+    with claimed_turn_trace(row['admission_id'], ref.session_id):
+        return await _execute_claimed(authority, ref, row)
+
+
+async def _execute_claimed(authority, ref, row):
     raw = authority.take_admission_raw(row['admission_id'])  # every path below ends the row
     answered, answer = await _resume_or_note(authority, ref, row)
     if answered:
@@ -932,8 +940,8 @@ async def deliver_response(adapter, event, session_key, response):
     # mirrored, attachments still go (``_process_message_background``'s rule).
     voice_only = event.voice_reply_consumed and not event.voice_text_mirror
     results = []
-    async with prefetched_delivery_scopes(adapter, event):  # its scope binds read no file on the loop
-        extracted = await adapter._extract_response_content(text, event, session_key, is_ephemeral_response=ttl > 0)
+    async with prefetched_delivery_scopes(adapter, event), AsyncExitStack() as cleanup:
+        extracted = await adapter._extract_response_content(text, event, session_key, is_ephemeral_response=ttl > 0, cleanup=cleanup)
         metadata = _mark_notify_metadata(_thread_metadata_for_event(event))
         attachments_pending = bool(extracted.images or extracted.media_files or extracted.local_files)
         if extracted.text_content and not voice_only:

@@ -59,7 +59,7 @@ async def test_pre_drain_marks_six_sessions_with_one_save_and_is_durable(tmp_pat
     ctx = SimpleNamespace(elapsed=lambda: 0, deferred_count=lambda: 0)
     save_started, release_save = threading.Event(), threading.Event()
     drain_started = asyncio.Event()
-    generation = store._routing_generation
+    generation = store._state.routing_generation
     original_save = store._persist_routing_data
 
     def gated_save(data, generation):
@@ -72,7 +72,7 @@ async def test_pre_drain_marks_six_sessions_with_one_save_and_is_durable(tmp_pat
         assert save.call_count == 1
         assert db_save.call_count == 1
         assert mirror_save.call_count == 1
-        assert store._routing_generation == generation + 1
+        assert store._state.routing_generation == generation + 1
         # The drain boundary sees both real durable backends, not just live entries.
         fresh = SessionStore(store.sessions_dir, store.config)
         fresh._ensure_loaded()
@@ -116,14 +116,14 @@ async def test_timeout_remark_same_turn_is_noop_but_still_returns_owed_key(tmp_p
     runner = _runner(store, [entry.session_key])
     first = await runner._mark_running_sessions_resume_pending("pre-drain")
     marker = store.get_resume_pending_marker(entry.session_key)
-    generation = store._routing_generation
+    generation = store._state.routing_generation
     with patch.object(store, "_persist_routing_data", wraps=store._persist_routing_data) as save:
         second = await runner._mark_running_sessions_resume_pending("timeout")
 
     assert first == [entry.session_key]
     assert second == [entry.session_key]
     assert save.call_count == 0
-    assert store._routing_generation == generation
+    assert store._state.routing_generation == generation
     assert store.get_resume_pending_marker(entry.session_key) == marker
     adapter = NoteAdapter()
     note_runner = _note_runner(store, source, adapter)

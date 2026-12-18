@@ -63,7 +63,7 @@ from persistence.sqlite._state.dbfile import (
 from persistence.sqlite._state.repair import _claim_repair_attempt, preflight_db_writability, repair_state_db_schema
 from persistence.conversation.messages import ReadCheck
 from persistence.core.conventions import TRANSCRIPT_WRITE_PATIENCE_S
-from persistence.core.errors import CompressionInProgress, DeclarativeDrift
+from persistence.core.errors import CompressionInProgress, DeclarativeDrift, StoreContention
 from sqlite_support import _on_disk_journal_mode, apply_database_pragmas, apply_wal_with_fallback
 from storage_errors import is_malformed_db_error, is_sqlite_lock_error
 from storage_user_copy import set_last_init_error
@@ -95,6 +95,12 @@ _READ_ONLY_IOERR_RETRY_ATTEMPTS, _READ_ONLY_IOERR_RETRY_BACKOFF_S = 3, 0.05
 # connection's 1 s timeout exists for writes (they retry at application level) and starved readers
 # into "database is locked" (dashboard 503s, `hermes sessions list` crashes) under a busy gateway.
 _READ_BUSY_TIMEOUT_S = 5.0
+# The in-process writer mutex is held across SQL, the write callback and (on a full disk) the
+# failing fsync; a timer thread's best-effort checkpoint or a read degraded to the writer
+# connection must never wait on it forever. Both give up instead: the checkpoint is skipped, the
+# read raises StoreContention (transient) rather than pinning a request thread.
+_CHECKPOINT_LOCK_TIMEOUT_S = 1.0
+_READ_WRITER_LOCK_TIMEOUT_S = 5.0
 
 
 
@@ -751,9 +757,20 @@ class StoreHolder:
             yield None
             return
         site = read_site()
+        from contextlib import ExitStack
         from persistence.sqlite.admin.publication import state_lock
-        # A degraded read queues on the writer mutex: under a publication or a retention pass that wait is bounded.
-        with state_lock(self._lock, db_path=self.db_path):
+
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(state_lock(
+                    self._lock, db_path=self.db_path, deadline=time.monotonic() + _READ_WRITER_LOCK_TIMEOUT_S,
+                    strict=True,
+                ))
+            except WriterMutexTimeout as exc:
+                raise StoreContention(
+                    f"database is locked (writer mutex unavailable for a read of "
+                    f"{self.db_path.name} after {_READ_WRITER_LOCK_TIMEOUT_S:g}s)"
+                ) from exc
             self._writer_owner = (threading.current_thread().name, site, time.monotonic())
             try:
                 if self._conn is None:  # close() raced a still-unwinding reader
@@ -1549,7 +1566,10 @@ class StoreHolder:
         conn = self._maintenance_db
         if conn is not None and self._maintenance_db_writer is self._conn and self._conn is not None:
             return conn
-        with self._lock:
+        if not self._lock.acquire(timeout=_CHECKPOINT_LOCK_TIMEOUT_S):
+            logger.debug("WAL checkpoint (PASSIVE) skipped: the writer mutex stayed busy")
+            return None
+        try:
             if self._conn is None or self.read_only or self._quarantine_reason() is not None:
                 return None
             self._raise_if_db_replaced()
@@ -1565,6 +1585,8 @@ class StoreHolder:
                 raise
             self._maintenance_db, self._maintenance_db_writer = opened, self._conn
             return opened
+        finally:
+            self._lock.release()
 
     def _try_wal_checkpoint(self) -> None:
         """Run a best-effort PASSIVE checkpoint outside the writer lock.

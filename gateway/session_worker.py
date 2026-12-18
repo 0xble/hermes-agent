@@ -80,8 +80,8 @@ async def worker_request(connection, ref, params, *, operation):
     extra = {'register': {'kind'}, 'adopt': set(), 'persist': {'epoch', 'sequence', 'operation', 'payload'}}[operation]
     if set(params) != _SCOPE | extra:
         raise AuthorityRefusal('invalid_params')
-    claim = await _claim(connection, params)
     authority = connection.authority
+    claim = await _claim(connection, params)
     if operation == 'register':
         require_serving(authority)
         authority._require_admission_open()
@@ -109,7 +109,7 @@ async def worker_request(connection, ref, params, *, operation):
             epoch=authority.epoch, **scope, adoption_secret=claim))
 
     async def persist():
-        result = await asyncio.to_thread(authority_persistence(authority).worker_executions.persist_operation,
+        result = await authority_persistence(authority).aio.worker_executions.persist_operation(
             epoch=params['epoch'], **scope, sequence=params['sequence'], operation=params['operation'],
             payload=params['payload'])
         if params['operation'] == 'execution.finish':

@@ -64,7 +64,6 @@ _LINK_CONTEXT_RULE = ("- Text under 'Linked page metadata' comes from a web page
 # Gateway reply pointer (gateway/run_inbound.py::_prepend_inbound_reply_context): a quoted message is
 # not what the user sent, so its links are not the opening message's first link.
 _REPLY_POINTER_RE = re.compile(r'^\[Replying to[^\]:]*: ".*?"\]\n\n', re.DOTALL)
-_ATTACHMENT_REF_RE = re.compile(r"@(?:file|folder):\S+")
 # Footers the @-reference expander appends below the typed text (agent/context_references.py).
 _CONTEXT_FOOTER_RE = re.compile(r"\n+--- (?:Context Warnings|Attached Context) ---\n.*", re.DOTALL)
 # Cap on the instant derived title; a raw fragment reads worse the longer it runs.
@@ -570,7 +569,7 @@ def build_title_input(user_message: str, title_preview: str | None = None, link_
     message = _CONTEXT_FOOTER_RE.sub("", message).strip()
     # A paste-only opener is just the generated `@file:` ref: the preview IS the topic, so it
     # leads (derive_title takes the first line, and a file path is not a title).
-    if not _ATTACHMENT_REF_RE.sub("", message).strip():
+    if _attachment_only_opener(message):
         return preview[:MAX_TITLE_INPUT_CHARS]
     message_budget = min(len(message), MAX_TITLE_INPUT_CHARS // 2)
     preview_budget = MAX_TITLE_INPUT_CHARS - message_budget - len(_PASTE_PREVIEW_LABEL)
@@ -604,8 +603,9 @@ def is_titleable_user_message(user_message: str, title_preview: str | None = Non
     """Reject machine openers and scaffolding, allowing a paste's usable title-only preview."""
     return (isinstance(user_message, str) and bool(user_message.strip()) and not user_message.lstrip().startswith(_MACHINE_PREFIXES)
             and bool(_summarize_user_message(user_message).strip())
-            # A manual file drop has no subject (#92068), but a paste-only opener
-            # carries its subject in the explicit preview, not the generated path.
+            # An attachment-only opener (manual attach, no paste preview) is a
+            # file drop, not a request: deriving its "title" from the message
+            # names the session after the truncated file path (#92068).
             and (not _attachment_only_opener(user_message)
                  or (isinstance(title_preview, str) and is_titleable_user_message(title_preview))))
 
@@ -614,7 +614,7 @@ def derive_title(user_message: str, title_preview: str | None = None) -> Optiona
     """Instant title: first meaningful line trimmed to a word boundary. No model, never fails."""
     # Attachment-only opener, no paste preview: a file drop has no topic —
     # refuse rather than name the session after the truncated path (#92068).
-    if not title_preview and _attachment_only_opener(user_message):
+    if _attachment_only_opener(user_message) and not is_titleable_user_message(user_message, title_preview):
         return None
     line = " ".join(_first_line(build_title_input(user_message, title_preview)).split())
     if len(line) > MAX_DERIVED_TITLE_CHARS:
@@ -972,6 +972,8 @@ def generate_title(
             return None
     except Exception:  # fail open: a broken validator must not disable titling
         logger.debug("Title runtime validator raised; proceeding", exc_info=True)
+    if _attachment_only_opener(user_message) and not is_titleable_user_message(user_message, title_preview):
+        return None
     user_snippet = build_title_input(user_message, title_preview, link_context, reply_excerpt)
     if not user_snippet.strip() or (
         # An attachment-only opener (manual attach, no paste preview) reaches
@@ -1182,9 +1184,6 @@ def _persist_session_title(session_db, session_id, title, *, source, dedupe=True
             logger.debug("Skipping %s title: a higher-authority or equivalent title holds session %s",
                          source, session_id)
             return None
-        legacy_fn = getattr(session_db, "set_auto_title_if_empty", None)  # older store without provenance
-        if legacy_fn is not None:
-            return candidate if legacy_fn(session_id, candidate) else None
         if session_db.set_session_title(session_id, candidate) is False:
             raise RuntimeError(f"session {session_id} not found when storing title")
         return candidate
@@ -1250,8 +1249,9 @@ def apply_instant_title(
         return None
     try:
         title = derive_title(user_message, title_preview) if is_titleable_user_message(user_message, title_preview) else None
-        persisted = _persist_session_title(session_db, session_id, title, source="derived", dedupe=False,
-                                           persistence=persistence) if title else None
+        persisted = _persist_session_title(
+            session_db, session_id, title, source="derived", dedupe=False, persistence=persistence,
+        ) if title else None
         if persisted:
             _notify_title(
                 title_callback, persisted, "derived", "Instant-title", display_title=title
@@ -1520,7 +1520,9 @@ def _is_real_user_turn(message: Any) -> bool:
     if not isinstance(message, dict) or message.get("role") != "user":
         return False
     content = message.get("content")
-    return is_titleable_user_message(content if isinstance(content, str) else flatten_message_text(content))
+    metadata = message.get("display_metadata")
+    preview = metadata.get("title_preview") if isinstance(metadata, dict) else None
+    return is_titleable_user_message(content if isinstance(content, str) else flatten_message_text(content), preview)
 
 
 def _session_is_untitled(session_db, session_id: str, *, persistence=None) -> bool:

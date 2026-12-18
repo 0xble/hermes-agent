@@ -16,6 +16,7 @@ from typing import Any, Callable
 from persistence.authority.coordination import (
     COMPLETION_DELIVERIES, DELEGATION_COMPLETION_STATUSES, DELEGATION_EVENT_KEYS,
     DELEGATION_MAX_DELIVERY_ATTEMPTS, DELEGATION_ORIGIN_SOURCES, DELEGATION_ROUTE_KEYS, DELEGATION_TASK_KEYS,
+    cancelled_delegation_payload,
 )
 from persistence.authority.vocabulary import admission_fingerprint
 from persistence.core.errors import AuthorityRefusal
@@ -283,10 +284,14 @@ def _complete(holder, conn, session_id, payload, *, execution_id):
     _number(event.get('completed_at'))
     if row['state'] != 'running':
         raise AuthorityRefusal('admission_conflict')
+    result = payload['result']
+    if row['delivery_state'] == 'dropped':
+        delivery = 'dropped'
+        event, result = cancelled_delegation_payload(event, result)
     conn.execute('''UPDATE async_delegations SET state=?,completed_at=?,updated_at=?,event_json=?,result_json=?,
         delivery_state=? WHERE delegation_id=?''', (event['status'], event['completed_at'], time.time(),
-        json.dumps(event), json.dumps(payload['result']), delivery, event['delegation_id']))
-    return {'value': None}
+        json.dumps(event), json.dumps(result), delivery, event['delegation_id']))
+    return {'value': 'dropped' if delivery == 'dropped' else None}
 
 
 # ``delegation.child``: merge one finished child into a running delegation's partial result.
@@ -303,7 +308,7 @@ def _child(holder, conn, session_id, payload, *, execution_id):
     results.append(entry)
     conn.execute('UPDATE async_delegations SET result_json=?,updated_at=? WHERE delegation_id=?',
         (json.dumps({'results': results, 'partial': True}), time.time(), payload['delegation_id']))
-    return {'value': None}
+    return {'value': 'dropped' if row['delivery_state'] == 'dropped' else None}
 
 
 # ``delegation.read``: the delegation's public fields and its result.

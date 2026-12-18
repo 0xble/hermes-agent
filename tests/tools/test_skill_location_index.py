@@ -134,13 +134,13 @@ def test_install_is_seen_immediately_despite_stale_index(roots):
 def test_clear_cache_discards_a_rebuild_started_before_it(roots, monkeypatch):
     root, rs = roots
     _skill(root, "cat/alpha")
-    real = st._frontmatter_name
+    real = st._declared_skill_name
 
     def clear_mid_build(skill_md):
         st.clear_skills_cache()
         return real(skill_md)
 
-    monkeypatch.setattr(st, "_frontmatter_name", clear_mid_build)
+    monkeypatch.setattr(st, "_declared_skill_name", clear_mid_build)
     st._build_location_index(root, st._skills_scan_signature([root], set()))
     assert root not in st._SKILL_LOCATION_CACHE
 

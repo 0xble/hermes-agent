@@ -112,13 +112,20 @@ def state_lock(lock, *, db_path, deadline: float | None = None, db=None, site=No
     """
     from persistence.sqlite.admin.prune_budget import current_budget
     if budget := current_budget():
-        budget.check()
         from persistence.sqlite.admin.prune_pacing import PrunePacer
+
+        def check_wait():
+            budget.check()
+            if strict and deadline is not None and time.monotonic() >= deadline:
+                from persistence.sqlite._state.write import WriterMutexTimeout
+                raise WriterMutexTimeout("database is locked (in-process state.db writer mutex exceeded write patience)")
+
         pacer = PrunePacer(max_size=1)
         while not lock.acquire(blocking=False):
+            check_wait()
             pacer.pause(0)
         try:
-            budget.check()
+            check_wait()
             yield
         finally:
             lock.release()

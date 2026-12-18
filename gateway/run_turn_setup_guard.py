@@ -18,6 +18,7 @@ from contextlib import asynccontextmanager
 from typing import Any, Optional
 
 from agent.i18n import t
+from agent.stream_diag import turn_trace_begin, turn_trace_mark
 
 logger = logging.getLogger("gateway.run")
 
@@ -123,12 +124,16 @@ async def run_preagent_setup(runner, event, source, quick_key: str, run_generati
     ``(None, reply)`` when the turn ends here. A deadline ends a person's turn with a visible resend
     notice (``_resend_notice_owed``), so their message is never dropped silently; a /stop or /new
     answers for itself."""
+    turn_trace_begin("inbound")  # the turn's own task: the trace rides into the agent run
+    event._setup_ended = False
+    session_entry = None
     try:
         async with preagent_setup_guard(runner, quick_key):
             resolved = await runner._hmwa_resolve_session(event, source)
             if resolved is None:
                 return None, None
             source, session_entry, session_key = resolved
+            turn_trace_mark("resolved")
             event._hermes_attended_session_key = session_key
             if not getattr(event, "_attended_activity_marked", False):
                 mark_activity = getattr(runner, "_mark_attended_user_activity", None)
@@ -164,7 +169,12 @@ async def run_preagent_setup(runner, event, source, quick_key: str, run_generati
                 # Persist the coherent context+channel pair before execution: a crash during the
                 # human turn may be followed by an internal startup-resume on the next process.
                 await runner._persist_prompt_pins(session_key, session_entry.session_id)
+            turn_trace_mark("prepared")
     except (PreagentSetupTimeout, PreagentSetupStopped) as ended:
+        # Cancellation doesn't end a session-store worker. Hooks may finish a loop tick
+        # with an already resolved entry, but must never wait for that worker again.
+        event._setup_ended = True
+        event._ended_setup_entry = session_entry
         runner._clear_session_env([])  # prepare may have bound them before the hang
         from gateway.session_results import execution_result, record_unexecuted_failure
         if isinstance(ended, PreagentSetupStopped):

@@ -192,6 +192,7 @@ class ToolEntry:
     # Platforms a plugin tool's toolset defaults on for (empty: every platform). On the entry so the
     # restore path brings it back with the handler it was registered with.
     default_platforms: frozenset = frozenset()
+    search_hint: str = ""
 
 
 class _PluginOverridePolicy:
@@ -833,7 +834,8 @@ class ToolRegistry:
         dynamic_schema_overrides: Callable | None = None, override: bool = False,
         scope: Optional[str] = None, eager: bool = False, execution_timeout: float | None = None, incognito_safe: bool | None = None,
         compat_args: Iterable[str] = (), self_checked_args: Iterable[str] = (),
-        deadline_floor: Callable | None = None, default_platforms: Iterable[str] = ()):
+        deadline_floor: Callable | None = None, default_platforms: Iterable[str] = (),
+        search_hint: str = ""):
         """Register a tool (called at import time by each tool file). ``override=True`` is an
         explicit opt-in for plugins replacing a built-in implementation (e.g. a headed-Chrome
         browser backend); without it, cross-toolset shadowing is rejected."""
@@ -903,7 +905,7 @@ class ToolRegistry:
                 incognito_safe=(owner is None if incognito_safe is None else incognito_safe is True),
                 execution_timeout=execution_timeout, compat_args=frozenset(compat_args),
                 self_checked_args=frozenset(self_checked_args),
-                deadline_floor=deadline_floor, registered_by=registered_by,
+                search_hint=search_hint, deadline_floor=deadline_floor, registered_by=registered_by,
                 default_platforms=frozenset(map(str, default_platforms)))
             self._generation += 1
 

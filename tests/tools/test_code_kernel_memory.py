@@ -278,7 +278,7 @@ def test_memory_error_under_rlimit_reports_ceiling(monkeypatch, platform, rlimit
     kernel = kernels.SessionKernel(("unit-memory-test",))
     result = kernels._cell_result(
         kernel, kernel.key, "success", payload, timeout=10, sandbox_tools=frozenset(),
-        reused=False, state_reset=False, state_reset_note=None, exec_start=time.monotonic(),
+        reused=False, state_reset=False, lost_why="", exec_start=time.monotonic(),
     )
     assert result["status"] == "error", result
     assert "MemoryError: refused" in result["error"], result

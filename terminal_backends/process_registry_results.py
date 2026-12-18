@@ -13,7 +13,7 @@ import threading
 import time
 from hermes_dir_acl import make_user_dir
 
-from hermes_constants import get_hermes_home
+from hermes_constants import assert_named_profile_home_live, get_hermes_home
 from terminal_backends.teardown_scope import profile_home_scope
 from terminal_backends.hosted_scope import hosted_scope
 from persistence import STORE_FAILURES
@@ -181,40 +181,40 @@ def save_completed_result(
     directory = get_hermes_home() / "logs" / "process-results"
     path = directory / f"{session.id}.json"
     try:
-        from hermes_constants import assert_named_profile_home_live
         assert_named_profile_home_live(directory)
         make_user_dir(directory, mode=0o700, parents=True, exist_ok=True)
         if not _acquire_result_lock(getattr(session, "_kill_deadline", None)):
             logger.info("Skipped final receipt %s: result lock busy past the stop deadline", session.id)
             return
         try:
-            existing = _read_existing_record(path)
-            retained_cut = bool(
-                existing.get(_CUT_RECEIPT_FIELD)
-                or existing.get("completion_reason") in _CUT_COMPLETION_REASONS
-            )
-            # Both the owner and a post-owner kill refresh snapshot under the result lock.
-            # Only terminal changes require another write; draining output cannot monopolize IO.
-            while True:
-                snapshot = _completed_result_snapshot(session)
-                record = snapshot.copy()
-                if completion_reason is not None:
-                    record["completion_reason"] = completion_reason
-                if termination_source is not None:
-                    record["termination_source"] = termination_source
-                # Live-output opt-out must not persist raw credentials in durable receipts.
-                record["output"] = redact_terminal_output(record["output"], record["command"], force=True)
-                record["command"] = redact_sensitive_text(record["command"], code_file=True, force=True)
-                record[_CUT_RECEIPT_FIELD] |= retained_cut
-                atomic_json_write(path, _header_first(record), mode=0o600)
-                with session._lock:
-                    if all(getattr(session, key) == snapshot[key] for key in (
-                        "exit_code", "completion_reason", "termination_source",
-                    )):
-                        # Atomic with the comparison: an earlier kill triggers another owner
-                        # write; a later kill sees this flag and serializes its own refresh.
-                        session._result_owner_write_done = True
-                        break
+            with session._receipt_lock:
+                existing = _read_existing_record(path)
+                retained_cut = bool(
+                    existing.get(_CUT_RECEIPT_FIELD)
+                    or existing.get("completion_reason") in _CUT_COMPLETION_REASONS
+                )
+                # Both the owner and a post-owner kill refresh snapshot under the result lock.
+                # Only terminal changes require another write; draining output cannot monopolize IO.
+                while True:
+                    snapshot = _completed_result_snapshot(session)
+                    record = snapshot.copy()
+                    if completion_reason is not None:
+                        record["completion_reason"] = completion_reason
+                    if termination_source is not None:
+                        record["termination_source"] = termination_source
+                    # Live-output opt-out must not persist raw credentials in durable receipts.
+                    record["output"] = redact_terminal_output(record["output"], record["command"], force=True)
+                    record["command"] = redact_sensitive_text(record["command"], code_file=True, force=True)
+                    record[_CUT_RECEIPT_FIELD] |= retained_cut
+                    atomic_json_write(path, _header_first(record), mode=0o600)
+                    with session._lock:
+                        if all(getattr(session, key) == snapshot[key] for key in (
+                            "exit_code", "completion_reason", "termination_source",
+                        )):
+                            # Atomic with the comparison: an earlier kill triggers another owner
+                            # write; a later kill sees this flag and serializes its own refresh.
+                            session._result_owner_write_done = True
+                            break
             if prune:
                 _result_paths()
         finally:

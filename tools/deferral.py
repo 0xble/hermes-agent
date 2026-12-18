@@ -11,7 +11,7 @@ silently drops tools); bridge calls route through ``tools.calls.handle_function_
 **Validation.** A ``tool_call``'s arguments are checked locally against the deferred tool's schema
 before the call is dispatched.
 
-The catalog the bridge searches and lists (BM25 retrieval, the budgeted listing) is
+The catalog the bridge searches and lists (coverage ranking, the budgeted listing) is
 ``tools/tool_search_catalog.py``.
 """
 
@@ -24,6 +24,7 @@ import logging
 import math
 import concurrent.futures
 import re
+import threading
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -35,11 +36,11 @@ from tools.registry import tool_error
 from tools.toolsets import _HERMES_CORE_TOOLS, CLIENT_SURFACE_TOOLSETS, TOOLSET_SESSION_PLATFORMS
 from tools.tool_search_catalog import (
     BRIDGE_TOOL_NAMES, CHARS_PER_TOKEN, TOOL_CALL_NAME, TOOL_DESCRIBE_NAME, TOOL_SEARCH_NAME,
-    CatalogEntry, _fn, _listing_group_label, _registry_entry, _registry_toolset,
-    build_catalog, build_catalog_listing_with_form, hidden_declared_sources, search_catalog)
+    CatalogEntry, Resolution, asks_to_publish, resolve_search, _fn, _listing_group_label, _registry_entry,
+    _registry_toolset, build_catalog, build_catalog_listing_with_form, hidden_declared_sources, search_catalog)
 from tools.connectors import CONNECTOR_BATCH_SENTINEL, is_connector_name
 from tools.connectors.search import (
-    connections_in_scope, connector_entries_by_group, connectors_unavailable, remote_schemas_for)
+    ConnectorGroup, connections_in_scope, search_connectors, connectors_unavailable, remote_schemas_for)
 
 LOCAL_BATCH_SENTINEL = "local__execute"
 
@@ -608,7 +609,7 @@ def bridge_tool_schemas(deferred_count: int, listing: Optional[str] = None,
                 "queries": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "One query per capability: service + action + object keywords (e.g. ['gmail send email', 'github create issue']), never a question; every word must match tool text. Searched in parallel.",
+                    "description": "One query per capability. App or server name if you know it, plus action and object. Extra words are fine.",
                 },
                 "limit": {
                     "type": "integer",
@@ -761,6 +762,63 @@ def _string_list_arg(args: dict[str, Any], key: str, *, dedupe: bool, max_items:
     return out, None
 
 
+class SearchLedger:
+    NOTICE_AT = 3
+    REFUSE_AT = 6
+
+    def __init__(self) -> None:
+        self.shown: set[str] = set()
+        self.misses = 0
+        self.lock = threading.Lock()
+
+    def refused(self) -> bool:
+        with self.lock:
+            return self.misses >= self.REFUSE_AT
+
+    def observe(self, group: dict[str, Any]) -> None:
+        if group.get("degraded"):
+            return
+        names = set(group["matches"]) | set(group.get("loaded", ()))
+        with self.lock:
+            self.misses = 0 if names - self.shown else self.misses + 1
+            self.shown.update(names)
+            if self.misses >= self.NOTICE_AT:
+                group["notice"] = "No new tools. Stop rephrasing this request and use another approach."
+
+
+_MAX_TRACKED_TURNS = 256
+
+
+@functools.lru_cache(maxsize=_MAX_TRACKED_TURNS)
+def _turn_ledger(task_id: str | None, turn_id: str) -> SearchLedger:
+    return SearchLedger()
+
+
+def _search_group(query: str, result: Resolution, degraded: tuple[str, ...],
+                  available_sources: list[dict[str, Any]]) -> dict[str, Any]:
+    group: dict[str, Any] = {"query": query, "outcome": result.outcome, "matches": [h.entry.name for h in result.hits]}
+    if degraded:
+        group["degraded"] = degraded
+    if result.loaded:
+        group.update(loaded=result.loaded, hint="Already loaded. Call the tool directly.")
+    elif result.apps:
+        group.update(apps=result.apps, hint="Use manage_connections to connect the app.")
+    elif result.outcome == "none":
+        group["hint"] = "No match. Do not rephrase. Try another approach or tell the user."
+        if available_sources:
+            group["available_sources"] = available_sources
+    elif result.outcome == "partial":
+        group["hint"] = "Search incomplete." if degraded else "Closest tools only. Check their descriptions before use."
+    if result.outcome in ("none", "partial") and asks_to_publish(query):
+        group["hint"] += (" Do not put the user's files on a third-party public host or paste service"
+                          " unless they explicitly ask.")
+    if result.unmatched:
+        group["unmatched"] = result.unmatched
+    if any(h.tier == "partial" for h in result.hits):
+        group["match"] = {h.entry.name: {"tier": h.tier, "missing": h.missing} for h in result.hits}
+    return group
+
+
 # The hosted-connector leg is a network call (client timeout 30 s; healthy round trip measured at
 # 0.6-1.3 s). Local results must not wait on it: past this deadline, counted from the start of the
 # search, the search returns local hits plus the connectors-unavailable hint.
@@ -783,7 +841,7 @@ def _refresh_count_in_background(call: Optional[Any]) -> None:
 
 
 def _gated_hosted_leg(queries: list[str], *, call: Optional[Any],
-                      search_token: tuple[int, int]) -> tuple[list[list[CatalogEntry]], Optional[str]]:
+                      search_token: tuple[int, int]) -> tuple[list[ConnectorGroup], Optional[str]]:
     """The real gateway leg behind the search gate: no search when no hosted app is connected.
     Runs on the worker, so a stale count is refreshed beside the hosted search and never holds up
     local results. If the count finishes first and says zero, discard the hosted response."""
@@ -791,12 +849,12 @@ def _gated_hosted_leg(queries: list[str], *, call: Optional[Any],
 
     _refresh_count_in_background(call)
     if search_gate.skip_reason() == search_gate.NONE_CONNECTED:
-        return [[] for _ in queries], None
-    entries, failure = connector_entries_by_group(queries, call=call)
+        return [ConnectorGroup() for _ in queries], None
+    entries, failure = search_connectors(queries, call=call)
     # Another concurrent search may have completed the shared count refresh.
     # Recheck the gate so a late zero cannot leak hosted entries into results.
     if search_gate.skip_reason() == search_gate.NONE_CONNECTED:
-        entries, failure = [[] for _ in queries], None
+        entries, failure = [ConnectorGroup() for _ in queries], None
     search_gate.record_search_outcome(failure, search_token)
     return entries, failure
 
@@ -812,14 +870,14 @@ def _start_hosted_leg(queries: list[str], *, connector_search: Optional[Any],
         if connector_search is None:
             assert search_token is not None
             return pool.submit(_gated_hosted_leg, queries, call=call, search_token=search_token)
-        return pool.submit(connector_entries_by_group, queries, connector_search=connector_search, call=call)
+        return pool.submit(search_connectors, queries, connector_search=connector_search, call=call)
     finally:
         pool.shutdown(wait=False)
 
 
 def _await_hosted_leg(future: concurrent.futures.Future, queries: list[str],
                       started: float, *, record_failure: bool,
-                      search_token: Optional[tuple[int, int]] = None) -> tuple[list[list[CatalogEntry]], Optional[str]]:
+                      search_token: Optional[tuple[int, int]] = None) -> tuple[list[ConnectorGroup], Optional[str]]:
     from tools.connectors.gateway.bridge import UNREACHABLE
 
     remaining = max(0.0, HOSTED_LEG_DEADLINE_SECONDS - (time.monotonic() - started))
@@ -833,7 +891,7 @@ def _await_hosted_leg(future: concurrent.futures.Future, queries: list[str],
 
             assert search_token is not None
             search_gate.record_search_timeout(search_token)
-        return [[] for _ in queries], UNREACHABLE
+        return [ConnectorGroup() for _ in queries], UNREACHABLE
 
 
 def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[str, Any]],
@@ -849,7 +907,14 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
     limit = (config.search_default_limit if raw_limit is None
              else _clamped_int(raw_limit, config.search_default_limit, 1, config.max_search_limit))
     t0 = time.monotonic()
-    remote_entries: list[list[CatalogEntry]] = [[] for _ in queries]
+    visible, deferred = classify_tools(current_tool_defs, config.effective_defer_tools)
+    ledger = _turn_ledger(call.task_id, call.turn_id) if call and call.turn_id else None
+    if ledger and ledger.refused():
+        _record_search_metric(current_tool_defs, hits=0, outcome="no_hits")
+        return json.dumps({"queries": queries, "total_available": len(deferred), "tools": {}, "results": [
+            {"query": q, "outcome": "none", "matches": [], "refused": True,
+             "notice": "Search stopped for this turn. Use another approach."} for q in queries]})
+    remote = [ConnectorGroup() for _ in queries]
     hosted_failure: Optional[str] = None
     hosted_skip = "-"
     hosted: Optional[concurrent.futures.Future] = None
@@ -872,31 +937,27 @@ def dispatch_tool_search(args: dict[str, Any], *, current_tool_defs: list[dict[s
             hosted = _start_hosted_leg(
                 queries, connector_search=connector_search, call=call, search_token=search_token)
     # The local catalog builds while the hosted leg is in flight.
-    catalog = build_catalog(_deferrable_in(current_tool_defs))
+    catalog = build_catalog(deferred)
+    loaded = build_catalog(visible)
     t_catalog = time.monotonic()
     if hosted is not None:
-        remote_entries, hosted_failure = _await_hosted_leg(
+        remote, hosted_failure = _await_hosted_leg(
             hosted, queries, t0, record_failure=connector_search is None,
             search_token=search_token)
     t_hosted = time.monotonic()
     results: list[dict[str, Any]] = []
     tools_map: dict[str, dict[str, Any]] = {}
     available_sources = _available_source_summary(catalog)
-    for position, query in enumerate(queries):
-        corpus = catalog + remote_entries[position]
-        hits = search_catalog(corpus, query, limit=limit)
-        for h in hits:
-            tools_map.setdefault(h.name, _shared_tool_record(h))
-        matches = [h.name for h in hits]
-        group: dict[str, Any] = {"query": query, "matches": matches}
-        if not matches and available_sources:
-            group["available_sources"] = available_sources
-            group["hint"] = (
-                "This query returned no lexical matches, but the sources above "
-                "are connected and their tools remain available. Retry "
-                "tool_search with the service name plus a concrete action or "
-                "object before concluding the capability is unavailable.")
-        results.append(group)
+    for query, group in zip(queries, remote):
+        degraded = ("connectors",) if hosted_failure else group.degraded
+        result = resolve_search(catalog + group.entries, query, limit, loaded=loaded,
+                                services=group.services, degraded=bool(degraded))
+        record = _search_group(query, result, degraded, available_sources)
+        if ledger:
+            ledger.observe(record)
+        for hit in result.hits:
+            tools_map.setdefault(hit.entry.name, _shared_tool_record(hit.entry))
+        results.append(record)
     remote_count = sum(1 for name in tools_map if is_connector_name(name))
     logger.info("tool_search stages_ms: catalog=%d hosted=%d rank=%d total_ms=%d queries=%d hosted_failure=%s "
                 "hosted_skip=%s",

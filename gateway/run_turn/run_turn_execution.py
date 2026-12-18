@@ -1022,6 +1022,9 @@ class GatewayTurnExecutionMixin:
                 with self._follow_up_turn_scope(next_session_key, source, _turn_event, pending or "", private=_private):
                     loop_completion_identity = await self._run_in_executor_with_context(
                         loop_completion.capture_loop_identity, session_id)
+                    # A late steer shares the admission. Seal the visible reply when its follow-up starts.
+                    if seal := getattr(turn_ctx, "seal_streamed_reply", None):
+                        seal()
                     followup_result = await self._run_agent(
                         message=next_message, context_prompt=turn_ctx.context_prompt, history=updated_history,
                         source=next_source, session_id=session_id, session_key=next_session_key,

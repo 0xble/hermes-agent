@@ -36,6 +36,7 @@ from hermes_cli.backup_sqlite import _safe_copy_db
 from hermes_cli.backup_staging import print_backup_residue, prune_backup_staging, staged_backup_file, sweep_backup_folders, warn_legacy_backup_file
 from hermes_cli.config_backend import drop_other_access, require_file_tooling, supports_file_tooling
 from hermes_cli.profiles_initialization import is_profile_staging
+from hermes_cli.import_record import protected_destination, record_plain_restore_start
 from hermes_cli.home_data_layout import (
     BRIDGE_LOG_PARTS, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS, PROVIDER_PLUGIN_SNAPSHOT_PARTS, SECRET_CACHE_FILES,
     external_lands_on_proxy_token, is_proxy_token_path, profile_root_entry)
@@ -764,153 +765,6 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
 
 # --- Import ---
 
-def _import_external_member(
-    zf: zipfile.ZipFile, member: str, external: ExternalPlan, new_file_mode: Optional[int], errors: list[str]
-) -> bool:
-    """Publish one ``_external/`` member under the user's home; False when the plan left it out as a proxy token, or
-    (with ``errors`` appended) refused it, its folder changed since, or it cannot be written."""
-    if member in external.skipped:
-        return False
-    try:
-        target = external.confirm(member)
-    except ValueError as exc:
-        errors.append(external.refusal(member, exc))
-        return False
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _extract_member_atomically(zf, member, target, new_file_mode)
-        if target.suffix in {".json", ".env", ".conf"} or target.name in _SECRET_FILE_NAMES:
-            try:
-                os.chmod(target, 0o600)
-            except OSError:
-                pass
-        return True
-    except (OSError, *_ZIP_MEMBER_READ_ERRORS) as exc:
-        errors.append(external.refusal(member, exc))
-        return False
-
-def _import_members(
-    zf: zipfile.ZipFile, members: list[str], prefix: str, hermes_root: Path, file_count: int, keep_host=None,
-    *, unchecked_records=frozenset(), external: ExternalPlan,
-) -> tuple[int, int, list[str], list[str], _ShrunkDbs, _ShrunkDbs]:
-    """Reserve all affected profiles before publishing even the first config file."""
-    from gateway.runtime_ownership import exclusive_maintenance
-    root_res = hermes_root.resolve()
-    homes = {hermes_root}
-    for member in members:
-        if member.startswith(_EXTERNAL_PREFIX):
-            continue
-        rel = member[len(prefix):] if prefix and member.startswith(prefix) else member
-        parts = Path(rel).parts
-        if is_profile_staging(parts):
-            continue
-        if len(parts) >= 3 and parts[0] == "profiles":
-            home = hermes_root / parts[0] / parts[1]
-            if home.resolve().is_relative_to(root_res):
-                homes.add(home)
-        target = hermes_root / rel
-        if target.suffix == ".db" and target.resolve().is_relative_to(root_res):
-            homes.update([target.absolute().parent, target.resolve().parent])
-    homes.update(keep_host.homes() if keep_host else ())
-    with exclusive_maintenance(homes):
-        restore = keep_host.around(_import_members_exclusive) if keep_host else _import_members_exclusive
-        return restore(zf, members, prefix, hermes_root, file_count, unchecked_records=unchecked_records, external=external)
-
-def _import_members_exclusive(
-    zf: zipfile.ZipFile, members: list[str], prefix: str, hermes_root: Path, file_count: int, keep_host=None,
-    *, unchecked_records=frozenset(), external: ExternalPlan,
-) -> tuple[int, int, list[str], list[str], _ShrunkDbs, _ShrunkDbs]:
-    """Publish every member; return ``(restored, restored_external, errors, skipped_runtime, db_shrunk, kanban_shrunk)``.
-
-    ``db_shrunk`` holds ``(rel, live_counts, imported_counts)`` for every session database the
-    import replaced with one holding fewer rows; ``kanban_shrunk`` is the same for a Kanban board
-    with fewer tasks or events (#137157). Allowed, but never silently."""
-    errors = []
-    restored = restored_external = 0
-    skipped_runtime: list[str] = []
-    db_shrunk: _ShrunkDbs = []
-    kanban_shrunk: _ShrunkDbs = []
-    live_here = set(unchecked_records) | _records_of_live_profiles(members, prefix, hermes_root)
-    new_file_mode = _default_new_file_mode()
-    for member in members:
-        if member.startswith(_EXTERNAL_PREFIX):
-            if member[len(_EXTERNAL_PREFIX):] and _import_external_member(zf, member, external, new_file_mode, errors):
-                restored += 1
-                restored_external += 1
-            continue
-        rel = member[len(prefix):] if prefix and member.startswith(prefix) else member
-        if not rel:
-            continue
-        try:
-            parts = tuple(normalize_archive_parts(rel))
-        except ValueError:
-            errors.append(f"  {rel}: path traversal blocked")
-            continue
-        # One classification with the integrity pre-flight (_import_skipped): source-machine runtime
-        # state, the host's own root trees, PM-local roots and SQLite sidecars. Keep-host adds the host's setup.
-        if is_profile_staging(parts):
-            continue
-        if _import_skipped(rel) or (keep_host is not None and keep_host.skips(parts)) or (
-                archived_tombstone_name(parts) in live_here):
-            skipped_runtime.append(rel)
-            continue
-        target = hermes_root.joinpath(*parts)
-        try:
-            target.resolve().relative_to(hermes_root.resolve())
-        except ValueError:
-            errors.append(f"  {rel}: path traversal blocked")
-            continue
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            if target.suffix == ".db":
-                before = _count_session_rows(target)
-                kanban_before = None if before else _count_kanban_rows(target)
-                # Count the staged bytes, not the live file a writer may refill after the restore.
-                count = _count_session_rows if before else _count_kanban_rows if kanban_before else None
-                after = _import_db_member(zf, member, target, new_file_mode, count_staged=count)
-                if before and after and after[1] < before[1]:
-                    db_shrunk.append((rel, before, after))
-                if kanban_before and after and (after[0] < kanban_before[0] or after[1] < kanban_before[1]):
-                    kanban_shrunk.append((rel, kanban_before, after))
-            elif keep_host is None or not keep_host.publish(zf, member, parts, target, new_file_mode):
-                _extract_member_atomically(zf, member, target, new_file_mode)
-            if target.name == "config.yaml":  # extraction keeps the live file's mode
-                drop_other_access(target)
-            if target.name in _SECRET_FILE_NAMES:
-                os.chmod(target, 0o600)
-            restored += 1
-        except (OSError, *_ZIP_MEMBER_READ_ERRORS) as exc:
-            errors.append(f"  {rel}: {exc}")
-    return restored, restored_external, errors, skipped_runtime, db_shrunk, kanban_shrunk
-
-def _revive_gateway_after_import(hermes_root: Path) -> None:
-    """Start an installed gateway service after a restore, best-effort and prompt-free.
-
-    Bot tokens and cron jobs are inert without a gateway (a platform-less gateway is supported, so
-    this is safe for any backup); failures print a manual fallback, never fail the import. Only
-    revived when the restore landed in the default home or no other install exists: a sandbox or
-    profile restore must not install a second gateway on the default service name.
-    """
-    native_default = _get_platform_default_hermes_home()
-    if hermes_root != native_default and (any((native_default / marker).exists() for marker in ("config.yaml", ".env")) or (
-            store_exists(profile_scope(home=native_default)))):
-        print("\nRestored into a non-default home; leaving the gateway service alone to avoid clashing "
-              f"with the install at {native_default}.\n"
-              "To start a gateway for this home, run:  hermes gateway run")
-        return
-    try:
-        from hermes_cli.gateway import _is_service_running
-        from hermes_cli.gateway_setup_service import ensure_gateway_service
-        if not _is_service_running():
-            print()
-            ensure_gateway_service(context="import")
-    except Exception:
-        # Import boundary: the restore already succeeded; any service failure prints the
-        # manual fallback instead of failing the import.
-        logger.debug("gateway revive after import failed", exc_info=True)
-        print("\nStart the gateway to activate cron jobs and messaging:\n  hermes gateway run")
-
-
 def _find_corrupt_members(zf: zipfile.ZipFile, members: list[str]) -> list[str]:
     """Return ``"<member>: <error>"`` for every member whose data does not decompress or
     fails its CRC, streaming each one in 1 MiB chunks so a multi-GB ``state.db`` is never
@@ -933,10 +787,9 @@ def _find_corrupt_members(zf: zipfile.ZipFile, members: list[str]) -> list[str]:
     return bad
 
 
-def _import_skipped(rel: str) -> bool:
-    """True for a HERMES_HOME-relative member the import deliberately does not restore: runtime
-    state (``_IMPORT_SKIP_NAMES``, the proxy token and its staging file), the host's own root trees (``HOST_MANAGED_ROOT_DIRS``), PM-local
-    interpreter/dependency roots, or an archived SQLite WAL/SHM/journal. A ``.db`` member is
+def _import_skipped(rel: str, root: Path = Path()) -> bool:
+    """Skip runtime and host-managed state, PM roots and SQLite sidecars. At publication,
+    *root* also lets us check the actual destination of import state. A ``.db`` member is
     page-restored into the live file, and a sidecar from a different image would replay a foreign
     WAL on next open (older archives may ship these)."""
     try:
@@ -945,7 +798,7 @@ def _import_skipped(rel: str) -> bool:
         return False  # A rejected traversal is still reported by the import itself.
     return (parts[-1] in _IMPORT_SKIP_NAMES or parts[0] in HOST_MANAGED_ROOT_DIRS or
             profile_root_entry(parts) in PM_RUNTIME_ROOT_DIRS or is_proxy_token_path(parts) or
-            rel.endswith(_SQLITE_SIDECAR_SUFFIXES) or is_profile_staging(parts))
+            rel.endswith(_SQLITE_SIDECAR_SUFFIXES) or is_profile_staging(parts) or protected_destination(root.joinpath(*parts)))
 
 
 def _import_member_rel(member: str, prefix: str) -> tuple[str, bool]:
@@ -1133,6 +986,178 @@ def run_import(args) -> Optional[int]:
             print(external.incomplete(len(errors), args, zip_path))
             return 1
         print("Done. Your Hermes configuration has been restored.")
+
+
+def _import_members(
+    zf: zipfile.ZipFile, members: list[str], prefix: str, hermes_root: Path, file_count: int, keep_host=None, *, unchecked_records=frozenset(), external: ExternalPlan,
+) -> tuple[int, int, list[str], list[str], _ShrunkDbs, _ShrunkDbs]:
+    """Reserve all affected profiles before publishing even the first config file."""
+    from gateway.runtime_ownership import exclusive_maintenance
+    root_res = hermes_root.resolve()
+    homes = {hermes_root}
+    for member in members:
+        rel = member[len(prefix):] if prefix and member.startswith(prefix) else member
+        if member.startswith(_EXTERNAL_PREFIX) or is_profile_staging(parts := Path(rel).parts):
+            continue  # restored under $HOME, outside every runtime authority; a staging tree is never restored
+        if len(parts) >= 3 and parts[0] == "profiles":
+            home = hermes_root / parts[0] / parts[1]
+            if home.resolve().is_relative_to(root_res):
+                homes.add(home)
+        target = hermes_root / rel
+        if target.suffix == ".db" and target.resolve().is_relative_to(root_res):
+            homes.update([target.absolute().parent, target.resolve().parent])
+    homes.update(keep_host.homes() if keep_host else ())
+    with exclusive_maintenance(homes):
+        if not keep_host:
+            record_plain_restore_start()
+        restore = keep_host.around(_import_members_exclusive) if keep_host else _import_members_exclusive
+        return restore(zf, members, prefix, hermes_root, file_count, unchecked_records=unchecked_records, external=external)
+
+
+def _import_external_member(
+    zf: zipfile.ZipFile, member: str, external: ExternalPlan, new_file_mode: int, errors: list[str]
+) -> bool:
+    """Publish one ``_external/`` member under the user's home; False when the plan left it out as a proxy token, or
+    (with ``errors`` appended) refused it, its folder changed since, or it cannot be written."""
+    if member in external.skipped:
+        return False
+    try:
+        target = external.confirm(member)
+    except ValueError as exc:
+        errors.append(external.refusal(member, exc))
+        return False
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _extract_member_atomically(zf, member, target, new_file_mode)
+        # External provider configs commonly hold credentials.
+        if target.suffix in {".json", ".env", ".conf"} or target.name in _SECRET_FILE_NAMES:
+            try:
+                os.chmod(target, 0o600)
+            except OSError:
+                pass
+        return True
+    except (OSError, *_ZIP_MEMBER_READ_ERRORS) as exc:
+        errors.append(external.refusal(member, exc))
+        return False
+
+
+def _import_members_exclusive(
+    zf: zipfile.ZipFile, members: list[str], prefix: str, hermes_root: Path, file_count: int, keep_host=None, *, unchecked_records=frozenset(), external: ExternalPlan,
+) -> tuple[int, int, list[str], list[str], _ShrunkDbs, _ShrunkDbs]:
+    """Publish every member; return ``(restored, restored_external, errors, skipped_runtime, db_shrunk, kanban_shrunk)``.
+
+    ``db_shrunk`` holds ``(rel, live_counts, imported_counts)`` for every session database the
+    import replaced with one holding fewer rows — allowed, but never silently (#100960).
+    ``kanban_shrunk`` is the same for a Kanban board with fewer tasks or events (#137157).
+    """
+    errors = []
+    restored = 0
+    restored_external = 0
+    skipped_runtime: list[str] = []
+    db_shrunk: _ShrunkDbs = []
+    kanban_shrunk: _ShrunkDbs = []
+    # Resolved once: every member is published via a temp file, and mkstemp
+    # would otherwise create newly restored files as 0600.
+    new_file_mode = _default_new_file_mode()
+    live_here = set(unchecked_records) | _records_of_live_profiles(members, prefix, hermes_root)  # pre-flight's stay skipped
+
+    for member in members:
+        # ``_external/`` provider state restores home-relative (e.g. ~/.honcho/config.json), NOT under HERMES_HOME.
+        if member.startswith(_EXTERNAL_PREFIX):
+            if not member[len(_EXTERNAL_PREFIX):]:
+                continue
+            if _import_external_member(zf, member, external, new_file_mode, errors):
+                restored += 1
+                restored_external += 1
+            if restored % 500 == 0:
+                print(f"  {restored}/{file_count} files ...")
+            continue
+
+        rel = member[len(prefix):] if prefix and member.startswith(prefix) else member
+
+        if not rel:
+            continue
+
+        try:
+            parts = tuple(normalize_archive_parts(rel))
+        except ValueError:
+            errors.append(f"  {rel}: path traversal blocked")
+            continue
+
+        # Match integrity preflight, also checking the resolved destination and keep-host policy.
+        if _import_skipped(rel, hermes_root) or (keep_host is not None and keep_host.skips(parts)) or (
+                archived_tombstone_name(parts) in live_here):
+            skipped_runtime.extend(() if is_profile_staging(parts) else (rel,))  # left out, not this host's
+            continue
+
+        target = hermes_root.joinpath(*parts)
+
+        try:
+            target.resolve().relative_to(hermes_root.resolve())
+        except ValueError:
+            errors.append(f"  {rel}: path traversal blocked")
+            continue
+
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.suffix == ".db":
+                # Count before the write: afterwards the rows this import
+                # drops are gone and there is nothing left to compare.
+                before = _count_session_rows(target)
+                kanban_before = None if before else _count_kanban_rows(target)
+                # Count the staged bytes, not the live file a writer may refill after the restore.
+                count = _count_session_rows if before else _count_kanban_rows if kanban_before else None
+                after = _import_db_member(zf, member, target, new_file_mode, count_staged=count)
+                if before and after and after[1] < before[1]:
+                    db_shrunk.append((rel, before, after))
+                if kanban_before and after and (after[0] < kanban_before[0] or after[1] < kanban_before[1]):
+                    kanban_shrunk.append((rel, kanban_before, after))
+            elif keep_host is None or not keep_host.publish(zf, member, parts, target, new_file_mode):
+                _extract_member_atomically(zf, member, target, new_file_mode)
+            if keep_host is not None:
+                keep_host.record_published(parts)
+            if target.name == "config.yaml":  # extraction keeps the live file's mode
+                drop_other_access(target)
+            if target.name in _SECRET_FILE_NAMES:
+                os.chmod(target, 0o600)
+            restored += 1
+        except (OSError, *_ZIP_MEMBER_READ_ERRORS) as exc:
+            if keep_host is not None and keep_host.messaging_off and target.name == "config.yaml":
+                keep_host.failed_configs.add(target.parent)
+            errors.append(f"  {rel}: {exc}")
+
+        if restored % 500 == 0:
+            print(f"  {restored}/{file_count} files ...")
+
+    return restored, restored_external, errors, skipped_runtime, db_shrunk, kanban_shrunk
+
+
+def _revive_gateway_after_import(hermes_root: Path) -> None:
+    """Start an installed gateway service after a restore, best-effort and prompt-free.
+
+    Bot tokens and cron jobs are inert without a gateway (a platform-less gateway is supported, so
+    this is safe for any backup); failures print a manual fallback, never fail the import. Only
+    revived when the restore landed in the default home or no other install exists: a sandbox or
+    profile restore must not install a second gateway on the default service name.
+    """
+    native_default = _get_platform_default_hermes_home()
+    if hermes_root != native_default and (any((native_default / marker).exists() for marker in ("config.yaml", ".env")) or (
+            store_exists(profile_scope(home=native_default)))):
+        print("\nRestored into a non-default home; leaving the gateway service alone to avoid clashing "
+              f"with the install at {native_default}.\n"
+              "To start a gateway for this home, run:  hermes gateway run")
+        return
+    try:
+        from hermes_cli.gateway import _is_service_running
+        from hermes_cli.gateway_setup_service import ensure_gateway_service
+        if not _is_service_running():
+            print()
+            ensure_gateway_service(context="import")
+    except Exception:
+        # Import boundary: the restore already succeeded; any service failure prints the
+        # manual fallback instead of failing the import.
+        logger.debug("gateway revive after import failed", exc_info=True)
+        print("\nStart the gateway to activate cron jobs and messaging:\n  hermes gateway run")
 
 
 # --- Quick state snapshots (used by /snapshot slash command and hermes backup --quick) ---
