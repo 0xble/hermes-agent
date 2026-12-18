@@ -279,22 +279,24 @@ def _restart_dead_drain(authority, ref):
     # A store refusal (``unknown_execution`` and kin) is a deliberate stop its own recovery lifts.
     if task.exception() is None or isinstance(task.exception(), RuntimeStoreError):
         return
-    # Checked after the poll's read: shutdown or retirement may have begun while it waited, and its
-    # one-time task join must not miss a pump started behind it. Strict check: a released handover
-    # still finishes this owner's chats, but a queued fire belongs to its successor.
-    # Ordinary shutdown sets its stop task before ``_draining`` and clears ``_draining`` again after the
-    # authority join, without retiring the authority: a stop task in flight is the whole-shutdown fence.
-    runner = authority.runner
-    if getattr(runner, '_stop_task', None) is not None or getattr(runner, '_zero_cut_stop_task', None) is not None:
-        return
-    from gateway.session_authorities import require_serving
+    # Shutdown's one-time task join may have run while the poll waited on its read.
     try:
-        require_serving(authority)
-        authority._require_admission_open()
+        require_cron_open(authority)
     except RuntimeStoreError:
         return
     logging.getLogger(__name__).warning('Restarting dead drain for queued cron session %s', ref.session_id)
     authority._schedule(ref)
+
+
+def require_cron_open(authority):
+    """A released owner can finish chats, but only its successor may start queued cron fires."""
+    from gateway.session_authorities import require_serving
+    require_serving(authority)
+    # A stop task precedes _draining and outlives its reset after the authority join.
+    runner = authority.runner
+    if getattr(runner, '_stop_task', None) is not None or getattr(runner, '_zero_cut_stop_task', None) is not None:
+        raise RuntimeStoreError('runtime_draining')
+    authority._require_admission_open()
 
 
 def _read_admission(db, admission_id, with_result):

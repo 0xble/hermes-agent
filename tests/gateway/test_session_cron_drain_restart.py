@@ -146,13 +146,13 @@ def real_drain(owner, monkeypatch):
     return authority, starts, release
 
 
-async def _stranded_fire(authority, monkeypatch):
+async def _stranded_fire(authority, monkeypatch, job_id='job'):
     """A fire queued behind a drain that died on the observed crash, before it claimed anything."""
     from gateway import session_cron
     schedule = authority._schedule
     monkeypatch.setattr(authority, '_schedule', lambda ref: None)
     receipt = await session_cron.operation(
-        authority, 'submit', {'job_id': 'job', 'request_id': 'fire', 'extra_prompt': None})
+        authority, 'submit', {'job_id': job_id, 'request_id': 'fire', 'extra_prompt': None})
     monkeypatch.setattr(authority, '_schedule', schedule)
     authority.sessions[receipt['session_id']].task = await _finished(
         RuntimeError('dictionary changed size during iteration'))
@@ -244,13 +244,15 @@ async def test_a_poll_that_shutdown_or_retirement_overtakes_starts_no_pump(owner
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('drain', ['rearmed', 'submitted'])
-async def test_a_released_handover_between_schedule_and_claim_leaves_the_fire_queued(real_drain, monkeypatch, drain):
+@pytest.mark.parametrize('job_id', ['job', 'team:daily'])
+async def test_a_released_handover_between_schedule_and_claim_leaves_the_fire_queued(
+        real_drain, monkeypatch, drain, job_id):
     """A pump scheduled while admission was open claims after the handover released its token: the
     old owner still finishes its chats, but the queued fire is left for the successor."""
     from gateway import session_cron
     authority, starts, release = real_drain
     if drain == 'rearmed':
-        receipt = await _stranded_fire(authority, monkeypatch)
+        receipt = await _stranded_fire(authority, monkeypatch, job_id)
         live = authority.sessions[receipt['session_id']]
         await live.claim_gate.acquire()
         assert (await session_cron.operation(authority, 'status', receipt))['status'] == 'queued'
@@ -266,7 +268,7 @@ async def test_a_released_handover_between_schedule_and_claim_leaves_the_fire_qu
             schedule(ref)
         monkeypatch.setattr(authority, '_schedule', schedule_behind_held_gate)
         receipt = await session_cron.operation(
-            authority, 'submit', {'job_id': 'job', 'request_id': 'fire', 'extra_prompt': None})
+            authority, 'submit', {'job_id': job_id, 'request_id': 'fire', 'extra_prompt': None})
         await gates[0]
         live = authority.sessions[receipt['session_id']]
     pump = live.task
@@ -282,3 +284,47 @@ async def test_a_released_handover_between_schedule_and_claim_leaves_the_fire_qu
     assert starts == []
     status = await session_cron.operation(authority, 'status', receipt)
     assert status['status'] == 'queued' and status['generation'] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('marker', ['_stop_task', '_zero_cut_stop_task'])
+async def test_shutdown_after_cron_preflight_still_fences_the_claim(real_drain, monkeypatch, marker):
+    from gateway import session_authority, session_cron
+    authority, starts, release = real_drain
+    receipt = await _stranded_fire(authority, monkeypatch)
+    claim = session_authority.claim_session_input
+
+    def stop_before_write(*args, **kwargs):
+        # The owner publishes its stop task while the claim waits for the writer, before _draining.
+        setattr(authority.runner, marker, object())
+        return claim(*args, **kwargs)
+
+    monkeypatch.setattr(session_authority, 'claim_session_input', stop_before_write)
+    release.set()
+    await session_cron.operation(authority, 'status', receipt)
+    await authority.sessions[receipt['session_id']].task
+
+    assert getattr(authority.runner, marker) is not None and not authority.runner._draining
+    assert starts == []
+    status = await session_cron.operation(authority, 'status', receipt)
+    assert status['status'] == 'queued' and status['generation'] is None
+
+
+@pytest.mark.asyncio
+async def test_released_owner_finishes_chat_with_a_cron_shaped_request_id(real_drain, tmp_path):
+    from gateway.session_contract import SessionActor
+    from gateway.session_local import create_local_session
+    from hermes_state_runtime import admit_session_input
+
+    authority, starts, release = real_drain
+    actor = SessionActor('owner', authority.profile_id, frozenset({'session:create', 'session:submit'}), 'cli')
+    ref = create_local_session(authority, actor, {
+        'request_id': 'chat', 'source': 'cli', 'cwd': str(tmp_path), 'model': 'm', 'toolsets': []})
+    receipt = admit_session_input(authority.db, epoch=authority.epoch, principal_id=actor.subject,
+                                  session_id=ref.session_id, request_id='cron:job:fire', payload={'text': 'hello'})
+    authority.runner._draining = True
+    authority.runner._zero_cut_handover_state = {'token_lock_released': True}
+    release.set()
+    authority._schedule(ref)
+    await authority.sessions[ref.session_id].task
+    assert starts == [(receipt['admission_id'], 1)]
