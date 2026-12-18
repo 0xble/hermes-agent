@@ -36,7 +36,7 @@ from cron.constants import CLAIM_TTL_INACTIVITY_HEADROOM, FIRE_CLAIM_SKEW_SECOND
 from cron.env_settings import cron_env_setting
 from cron.jobs_invariants import (
     NO_AGENT_WITHOUT_SCRIPT_ERROR, _validate_job_mode_invariants, validate_catch_up_floor,
-    validate_schedule_knobs,
+    validate_pause_options, validate_schedule_knobs,
 )
 from cron.jobs_tristate import normalize_catch_up as _normalize_catch_up, normalize_wrap_response
 from cron.jobs_model_pin import _main_model_pin
@@ -510,7 +510,7 @@ def fire_claim_fence(job_id: str, *, expected_owner: str):
 
 # Fields that must never change after creation: ``id`` is a path component under OUTPUT_DIR, so an
 # update could leak ``../escape``/absolute/nested values into output writes/deletes.
-_IMMUTABLE_JOB_FIELDS = frozenset({"id"})
+_IMMUTABLE_JOB_FIELDS = frozenset({"id", "paused_draft"})
 
 
 def _job_output_dir(job_id: str) -> Path:
@@ -1925,6 +1925,9 @@ def save_jobs(
 ):
     """Save all jobs under the lock; see ``_save_jobs_unlocked`` for ``removed_ids``/``replace``."""
     with _jobs_lock():
+        if removed_ids:
+            from cron.job_definition import retire_paused_drafts
+            retire_paused_drafts(_peek_jobs_unlocked(), removed_ids)
         # Scheduler scans commonly call save_jobs after every tick.  Avoid an atomic rewrite when
         # the semantic job list is unchanged; the writer adds a fresh updated_at wrapper timestamp.
         if (
@@ -2160,6 +2163,7 @@ def create_job(
     timezone: Optional[str] = None,
     grace_minutes: Optional[int] = None,
     wrap_response: Optional[bool] = None,
+    _paused_draft: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
     """Create a new cron job and return the stored record.
 
@@ -2175,15 +2179,10 @@ def create_job(
     max_catch_up_lateness_seconds: recurring occurrence deadline (unset is unlimited, 0 permits no lateness);
     for a one-shot it widens catch-up to max(120s, value), and 0 keeps 120s. wrap_response: None inherits
     cron.wrap_response, a bool overrides it."""
-    if not isinstance(paused, bool):
-        raise ValueError("paused must be a boolean.")
+    validate_pause_options(paused, paused_reason)
     job_timezone = normalize_job_timezone(job_timezone)
     if timezone is None:
         timezone = job_timezone
-    if paused_reason is not None and not isinstance(paused_reason, str):
-        raise ValueError("paused_reason must be a string.")
-    if paused_reason is not None and not paused:
-        raise ValueError("paused_reason requires paused=True.")
     parsed_schedule = parse_schedule(schedule, timezone=jobs_time.normalize_timezone(timezone))
     # Normalize repeat: treat 0 or negative values as None (infinite). String forms
     # ('forever'/'once'/numeric) coerce via normalize_repeat_value — the shared chokepoint with update paths
@@ -2275,6 +2274,7 @@ def create_job(
         ("max_catch_up_lateness_seconds", f["max_catch_up_lateness_seconds"]),
         ("timezone", f["timezone"]), ("grace_minutes", f["grace_minutes"]),
         ("catch_up", f["catch_up"]), ("wrap_response", f["wrap_response"]),
+        ("paused_draft", _paused_draft),
     ):
         if value is not None:
             job[key] = value
@@ -2284,9 +2284,14 @@ def create_job(
     return job
 
 
+def get_raw_job(job_id: str) -> Optional[dict[str, Any]]:
+    """Return the stored record before display normalization can hide a pause marker."""
+    return next((job for job in load_jobs() if job.get("id") == job_id), None)
+
+
 def get_job(job_id: str) -> Optional[dict[str, Any]]:
-    """Get a job by ID."""
-    job = next((j for j in load_jobs() if j["id"] == job_id), None)
+    """Get a job by ID for display."""
+    job = get_raw_job(job_id)
     return _normalize_job_record(job) if job is not None else None
 
 

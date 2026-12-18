@@ -222,7 +222,7 @@ def test_successful_goal_turn_accepts_only_valid_completion_outcomes(
 # ── command.dispatch /goal ────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("configured,expected", [(0, 0), (7, 7), (-1, 20), ("invalid", 20), (None, 20)])
+@pytest.mark.parametrize("configured,expected", [(0, 0), (7, 7), (-1, 250), ("invalid", 250), (None, 250)])
 def test_goal_budget_flows_through_command_and_prompt_manager(
     server, session, hermes_home, configured, expected,
 ):

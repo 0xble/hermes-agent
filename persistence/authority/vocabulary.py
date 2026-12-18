@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from typing import Any
 
 __all__ = [
+    "validate_input",
+    "worker_owners",
     "ADMISSION_QUEUE_MAX",
     "ADMITTED_REQUEST_CONFLICT",
     "CRON_PRINCIPAL_ID",
@@ -16,6 +18,7 @@ __all__ = [
     "LEGACY_CREATION_SOURCES",
     "LEGACY_LOCAL_SOURCES",
     "NOT_CLIENT_LABELS",
+    "REPLY_SURFACES",
     "RETRY_HORIZON_S",
     "STEERING",
     "OwnerRule",
@@ -83,14 +86,104 @@ def admission_fingerprint(*, canonical_target: str, payload: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+REPLY_SURFACES = frozenset({"desktop", "cli", "tui"})
+
+
 def retry_input(payload: Any) -> Any:
-    """The part of a session input payload that is its exact-retry identity: the payload without the
-    owner's ``surface_v1.client`` stamp (and without ``surface_v1`` when nothing else is left in it).
-    The stamp names the connection that sent the request, and an app updated between a send and its
-    retry is still the same request. The stored payload keeps the stamp; a payload without one is
-    returned as is, so the digests of rows written before the stamp existed do not change."""
+    """An upgrade between send and retry can change both the owner's client stamp and the
+    negotiated reply format. Keep the first admission's values but omit both from its digest.
+    HUD and live voice carry distinct user intent and still participate in the comparison."""
     surface = payload.get("surface_v1") if isinstance(payload, dict) else None
-    if not isinstance(surface, dict) or "client" not in surface:
+    if not isinstance(surface, dict) or not surface:
         return payload
     rest = {key: value for key, value in surface.items() if key != "client"}
+    if rest.get("surface") in REPLY_SURFACES:
+        del rest["surface"]
     return {key: value for key, value in payload.items() if key != "surface_v1"} | ({"surface_v1": rest} if rest else {})
+
+
+# Adding a receipt verb requires declaring its ownership here as well as its handler.
+_ASSIGNED_ONLY = frozenset({
+    'session.title', 'session.title_source', 'session.next_title', 'session.title_collision',
+    'session.activity', 'session.activity_clear', 'session.billing_route', 'session.api_content',
+    'session.message_api_content', 'session.user_content', 'session.end', 'session.lifecycle',
+    'session.context', 'session.prompt', 'session.sidecars', 'session.tools', 'session.tail_role',
+    'session.row_role', 'transcript.append', 'transcript.append_one', 'execution.finish',
+    'usage.main', 'usage.auxiliary', 'turn.acquire', 'turn.renew', 'turn.release', 'turn.expires',
+    'compression.append', 'compression.reopen', 'compression.watermark', 'compression.archive',
+    'compression.prune.rewrite', 'compression.stage',
+    'compression.lock.acquire', 'compression.lock.renew', 'compression.lock.release', 'compression.lock.holder',
+    'compression.cooldown.record', 'compression.cooldown.restore', 'compression.cooldown.clear',
+    'compression.fallback', 'compression.ineffective', 'compression.recovery', 'child.reserve',
+    'delegation.child', 'delegation.read', 'delegation.claim', 'delegation.unscheduled',
+    'delegation.ack', 'delegation.drop', 'delegation.defer', 'delegation.release',
+})
+_TARGET_FIELDS = {
+    'session.create': ('parent_session_id', 'session_key'),
+    'compression.publish': ('child_session_id',),
+    'compression.context': ('target',), 'compression.lineage': ('target',),
+    'compression.history': ('target',), 'compression.cleanup': ('target',),
+    'turn.cleanup': ('target',), 'compression.boundary': ('session_key',),
+    'delegation.dispatch': ('parent_session_id', 'session_key', 'origin_ui_session_id', 'origin_session_id'),
+    'delegation.complete': (),
+}
+_ROUTE_FIELDS = ('parent_session_id', 'session_key', 'origin_ui_session_id', 'origin_session_id')
+_PROVENANCE_FIELDS = ('_branched_from', '_delegate_from', '_reset_from', '_compressed_from')
+
+
+def _invalid_identity():
+    from persistence.core.errors import AuthorityRefusal
+    raise AuthorityRefusal("invalid_params")
+
+
+def _identity(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        _invalid_identity()
+    return value
+
+
+def _optional_owners(record, fields):
+    if not isinstance(record, dict):
+        _invalid_identity()
+    return tuple(_identity(record[field]) for field in fields if record.get(field) not in (None, ''))
+
+
+def worker_owners(session_id: str, operation: str, payload: dict) -> tuple[str, ...]:
+    """Return the assigned session and the owner fields defined for this operation."""
+    if (not isinstance(payload, dict) or not isinstance(operation, str)
+            or operation not in _ASSIGNED_ONLY and operation not in _TARGET_FIELDS):
+        _invalid_identity()
+    owners = (_identity(session_id), *_optional_owners(payload, _TARGET_FIELDS.get(operation, ())))
+    if operation in {'compression.context', 'compression.lineage', 'compression.history',
+                     'compression.cleanup', 'turn.cleanup'}:
+        _identity(payload.get('target'))
+    if operation == 'compression.publish':
+        _identity(payload.get('child_session_id'))
+    if operation in {'session.create', 'compression.publish'} and payload.get('model_config') is not None:
+        owners += _optional_owners(payload['model_config'], _PROVENANCE_FIELDS)
+    if operation == 'compression.stage':
+        # A staged chunk carries the owners of the receipt that will consume it.
+        named = payload.get('owners')
+        if not isinstance(named, list) or len(named) > 16:
+            _invalid_identity()
+        owners += tuple(_identity(owner) for owner in named)
+    if operation == 'delegation.complete':
+        # A malformed event is the handler's to refuse, after the receipt fences; only its string routes own it.
+        event = payload.get('event')
+        if isinstance(event, dict):
+            owners += tuple(event[field] for field in _ROUTE_FIELDS if isinstance(event.get(field), str) and event[field])
+    return owners
+
+
+def validate_input(session_id: str, payload: dict) -> None:
+    """Check the session identities carried by versioned native envelopes."""
+    _identity(session_id)
+    if not isinstance(payload, dict):
+        _invalid_identity()
+    if 'local_automation_v1' in payload:
+        _optional_owners(payload['local_automation_v1'], ('owner', 'target', 'route', 'heartbeat'))
+    if 'native_text_v1' in payload:
+        envelope = payload['native_text_v1']
+        _optional_owners(envelope, ('route',))
+        if 'automation' in envelope:
+            _optional_owners(envelope['automation'], ('owner', 'heartbeat'))

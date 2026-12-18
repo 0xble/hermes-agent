@@ -235,7 +235,7 @@ callback, stranded every card the turn posted (about 215 deleted by hand on
   keeps the rest with a failed-attempt count, forgetting a card after 3 failed
   boots. A False can be final (Telegram: already gone or past its 48h window)
   or a flood refusal, which reports every id False so a later boot retries.
-  A live pid (a zero-cut predecessor finishing its turn) keeps its own cards.
+  A live process keeps responsibility for its own cards.
 
 Proof: `tests/gateway/test_progress_card_restart_cleanup.py`.
 
@@ -375,9 +375,8 @@ owns it.
   before any signal, kickstart, bootout or pause-for-update. `update` writes it again at the fleet
   restart. A failed or refused command removes the file it wrote. "No reason given" never
   replaces a fresh real reason, and that check runs under a sidecar lock.
-- **Programmatic restarts:** `request_restart` without a reason (`/restart`, an update pause, an
-  idle restart, a zero-cut handover) takes the recorded reason, else "no reason given". A refused
-  handover clears it, since that owner keeps serving.
+- Programmatic restarts from `/restart`, an update pause or an idle restart use the recorded
+  reason when available and fall back to "no reason given".
 - **What the gateway does with it:** the shutdown signal handler sets `_restart_reason` from it.
   Without it, a planned restart records "no reason given", and a marker-less signal (kill,
   kickstart, crash relaunch) records "unplanned restart, no reason given". SIGUSR1 passes the

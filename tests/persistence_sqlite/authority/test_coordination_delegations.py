@@ -119,7 +119,7 @@ def legacy_state(monkeypatch):
 
 
 def run_ledger_both(backend, scope, monkeypatch, rows: list[dict[str, Any]], legacy: Callable[[], Any],
-                    verb: Callable[[Any], Any]):
+                    verb: Callable[[Any], Any], *, project_legacy: Callable[[dict[str, Any]], None] | None = None):
     """Seed, run the legacy function on the profile home, restore the seed, run the verb; assert equal rows."""
     path = store_for(scope)
     seed_rows(path, rows)
@@ -129,6 +129,8 @@ def run_ledger_both(backend, scope, monkeypatch, rows: list[dict[str, Any]], leg
         patch.setenv("HERMES_HOME", str(path.parent))
         before = outcome(legacy)
     legacy_rows = dump(path, TABLES)
+    if project_legacy is not None:
+        project_legacy(legacy_rows)
     copy_db(snapshot, path)
     after = outcome(lambda: verb(backend.open(scope).coordination))
     assert dump(path, TABLES) == legacy_rows
@@ -144,7 +146,58 @@ def drain(target: queue.Queue) -> list[Any]:
 
 # ── writes ────────────────────────────────────────────────────────────────────
 
-# Cut: the fork parity cases for dispatch_then_prune, completion and recover_abandoned. Production's local delegation ledger (tools/async_delegation) never calls these coordination methods.
+def test_dispatch_then_prune(backend, scope_a, monkeypatch):
+    record = {"delegation_id": "d-new", "session_key": "agent:main:cli", "origin_ui_session_id": "ui-9",
+              "parent_session_id": "p-9", "dispatched_at": NOW - 1, "origin_session_id": "o-9", "goal": "write",
+              "context": "ctx", "toolsets": ["terminal"], "is_batch": False, "scope_id": "scope-1"}
+    old = [row(f"t-{i:02d}", updated_at=NOW - 8 * DAY - i, delivery_state="delivered" if i % 3 else "pending")
+           for i in range(60)]
+    task = {k: record[k] for k in ("goal", "goals", "context", "toolsets", "role", "model", "is_batch",
+                                   "task_indexes", "task_transcripts", "scope_id", "user_id", "user_name") if k in record}
+    task["owner_cwd"] = os.getcwd()
+
+    def verb(c):
+        c.record_delegation_dispatch(
+            delegation_id="d-new", origin_session="agent:main:cli", origin_ui_session_id="ui-9", parent_session_id="p-9",
+            dispatched_at=NOW - 1, owner=OwnerStamp(pid=LIVE_PID, started_at=LIVE_STARTED), task=task,
+            origin_session_id="o-9")
+        c.prune_delegation_ledger()
+
+    def legacy():
+        ad._persist_dispatch(record)
+        assert ad._persist_transition("d-new", "queued", "admitted") == 1
+        assert ad._persist_transition("d-new", "admitted", "running") == 1
+
+    def check_lineage(snapshot):
+        # Local admission adds lineage. Native dispatch starts directly in running with null lineage.
+        columns = snapshot["async_delegations.columns"]
+        rows = snapshot["async_delegations"]
+        assert [r[0] for r in rows] == ["d-new", *(f"t-{i:02d}" for i in range(0, 60, 3))]
+        dispatched = dict(zip(columns, rows[0]))
+        assert dispatched["state"] == "running" and dispatched["retry_state"] == "none"
+        assert dispatched["retry_root"] == "d-new" and dispatched["retry_root_started_at"] == NOW - 1
+        dispatched.update(retry_root=None, retry_root_started_at=None)
+        rows[0] = tuple(dispatched[name] for name in columns)
+
+    before, after = run_ledger_both(backend, scope_a, monkeypatch, old, legacy, verb, project_legacy=check_lineage)
+    assert before == after == ("ok", None)
+
+
+@pytest.mark.parametrize("delegation_id", ["d-1", "missing"])
+def test_completion(backend, scope_a, monkeypatch, delegation_id):
+    event = {"type": "async_delegation", "delegation_id": delegation_id, "status": "error", "completed_at": NOW - 5,
+             "summary": "token sk-ant-api03-" + "a" * 40, "error": "boom"}
+    result = {"status": "error", "summary": "Bearer abcdefghijklmnopqrstuvwxyz0123", "error": "boom"}
+
+    def verb(c):
+        return c.record_delegation_completion(
+            delegation_id=delegation_id, state=event.get("status", "completed"), completed_at=event.get("completed_at", NOW),
+            event=redact_completion_event(event), result=redact_child_result(result))
+    before, after = run_ledger_both(backend, scope_a, monkeypatch, [row("d-1", state="running", event_json=None)],
+                                    lambda: ad._persist_completion(event, result, expected_state="running"), verb)
+    found = delegation_id == "d-1"
+    assert before == ("ok", found)
+    assert after == ("ok", "pending" if found else None)
 
 
 @pytest.mark.parametrize("delegation_id", ["running", "done", "missing"])

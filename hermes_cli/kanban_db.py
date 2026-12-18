@@ -1148,6 +1148,65 @@ def _normalize_task_skills(skills: Optional[Iterable[str]]) -> Optional[list[str
     return cleaned
 
 
+def _destination_board(conn: sqlite3.Connection, board: Optional[str]) -> str:
+    """The board *conn* writes to, from its file's place in the on-disk layout.
+
+    A script may open ``connect(board="x")`` and omit ``board=`` on the create, so the ambient
+    board is only a fallback for a file outside the layout (a pinned or in-memory DB).
+    """
+    from hermes_cli.kanban_db_connect import _main_db_file  # late: import cycle
+
+    db_file = _main_db_file(conn)
+    if db_file:
+        path = Path(db_file).resolve()
+        if path == (kanban_home() / "kanban.db").resolve():
+            return DEFAULT_BOARD
+        if path.name == "kanban.db" and path.parent.parent == boards_root().resolve():
+            return path.parent.name
+    return (_normalize_board_slug(board) if board else None) or get_current_board()
+
+
+def _check_create_policy(
+    conn: sqlite3.Connection, body: Optional[str], idempotency_key: Optional[str], board: Optional[str],
+    session_id: Optional[str], creator_task_id: Optional[str] = None,
+) -> None:
+    """A refusal must propagate out of any enclosing graph or subscription transaction."""
+    import asyncio
+    import concurrent.futures
+    import contextvars
+    from hermes_cli.lifecycle import invoke_hook
+
+    # Match inherit_creator_origin before a plugin can observe the body, even off-turn.
+    if session_id is None and creator_task_id:
+        creator = conn.execute("SELECT session_id FROM tasks WHERE id = ?", (creator_task_id,)).fetchone()
+        if creator is not None:
+            session_id = creator[0]
+    payload = {"body": body, "idempotency_key": idempotency_key,
+               "board": _destination_board(conn, board), "session_id": session_id}
+    ctx = contextvars.copy_context()
+
+    def dispatch() -> None:
+        for decision in invoke_hook("kanban_task_pre_create", **payload):
+            if isinstance(decision, dict) and decision.get("action") == "block":
+                raise ValueError(decision.get("message") or "Kanban creation refused by plugin")
+
+    def call() -> None:
+        ctx.run(dispatch)
+
+    try:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            call()
+        else:
+            # A synchronous caller on a loop thread would get a discovery refusal there; a policy
+            # must not fail open, so deliver from a worker that may await discovery.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(call).result()
+    except asyncio.CancelledError as exc:  # BaseException: would skip write_txn rollback
+        raise ValueError("Kanban creation refused: policy callback was cancelled") from exc
+
+
 def create_task(
     conn: sqlite3.Connection, *, title: str, body: Optional[str] = None,
     assignee: Optional[str] = None, created_by: Optional[str] = None,
@@ -1225,6 +1284,7 @@ def create_task(
         if existing:
             return existing
 
+    _check_create_policy(conn, body, idempotency_key, board, session_id, creator_task_id)
     now = int(time.time())
 
     workspace_path = anchor_workspace_path(
@@ -2068,7 +2128,7 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
 # --- Claim / complete / block ---
 
 def _parents_satisfied(conn: sqlite3.Connection, task_id: str) -> bool:
-    """Return whether every direct parent is terminal for dependency gating."""
+    """Return whether every parent is satisfied. Cancellation never releases a dependency."""
     return conn.execute(
         "SELECT 1 FROM task_links l "
         "JOIN tasks p ON p.id = l.parent_id "
@@ -2323,9 +2383,10 @@ def release_stale_claims(
         "WHERE status = 'running' AND claim_expires IS NOT NULL "
         "  AND claim_expires < ?", (now,),
     ).fetchall()
-    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill, reclaim_verdict
+    from hermes_cli.kanban_owner_recovery import (owner_reclaim_blocked, owner_reclaim_blocked_after_kill,
+                                                 reclaim_verdict, wait_for_bound_result)
     for row in stale:
-        if owner_reclaim_blocked(conn, row["id"]):
+        if owner_reclaim_blocked(conn, row["id"], terminating=True):
             continue
         host_local = (row["claim_lock"] or "").startswith(host_prefix)
         hb = _to_epoch(row["last_heartbeat_at"])
@@ -2348,6 +2409,8 @@ def release_stale_claims(
                 reason="ttl_expired_worker_alive",
             )
             continue
+        if termination.get("termination_attempted"):
+            wait_for_bound_result(conn, row["id"])
         with write_txn(conn):
             # Again under the write lock: an interpreter that bound since the check above
             # changes neither claim_lock nor worker_pid, so the CAS below cannot see it.
@@ -3702,10 +3765,35 @@ def invalidate_descendants_for_parent_reopen(
     return {"invalidated": invalidated, "terminations": terminations}
 
 
+# An operator must reassess the previous hold before a reopened ticket can run.
+# Comments and edits do not clear it. Check again under the write lock in case
+# cancellation and reopening both happened while the decomposer was running.
+_TRIAGE_HOLD_ID = """(
+    SELECT CASE WHEN kind = 'reopened' THEN id END FROM task_events WHERE task_id = tasks.id
+    AND kind IN ('reopened', 'specified', 'promoted_manual', 'decomposed')
+    ORDER BY id DESC LIMIT 1
+)"""
+
+
+def sweep_triage_ids(conn: sqlite3.Connection, tenant: Optional[str], *, limit: int = -1) -> list[str]:
+    rows = conn.execute(
+        f"SELECT id FROM tasks WHERE status = 'triage' AND {_TRIAGE_HOLD_ID} IS NULL "
+        "AND (? IS NULL OR tenant = ?) ORDER BY priority DESC, created_at ASC LIMIT ?",
+        (tenant, tenant, limit),
+    )
+    return [row[0] for row in rows]
+
+
+def triage_hold_id(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+    """The exact reopen pending reassessment, independent of audit authorship."""
+    row = conn.execute(f"SELECT {_TRIAGE_HOLD_ID} FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    return row[0] if row else None
+
+
 def specify_triage_task(
     conn: sqlite3.Connection, task_id: str, *, title: Optional[str] = None,
     body: Optional[str] = None, assignee: Optional[str] = None, author: Optional[str] = None,
-    expected: Optional[Task] = None,
+    expected: Optional[Task] = None, reviewed_reopen: Optional[int] = None,
 ) -> bool:
     """Update title/body/assignee (when given) and move ``triage -> todo`` in one
     txn; False when not in triage. Lands in ``todo`` (not ``ready``) so parent
@@ -3720,7 +3808,7 @@ def specify_triage_task(
             "SELECT title, body, assignee FROM tasks WHERE id = ? AND status = 'triage'",
             (task_id,),
         ).fetchone()
-        if existing is None:
+        if existing is None or triage_hold_id(conn, task_id) != reviewed_reopen:
             return False
         if expected is not None and (
             existing["title"] != expected.title or existing["body"] != expected.body
@@ -3754,6 +3842,98 @@ def specify_triage_task(
     return True
 
 
+def _require_quiet_workers(conn: sqlite3.Connection, task_id: str) -> None:
+    """A block closes the run before its submitter and interpreter necessarily exit."""
+    from hermes_cli.kanban_db_dispatch import _worker_exit_confirmed
+    from hermes_cli.kanban_owner_recovery import _host_local_lock
+
+    def require_exit(run, pid, lock, started):
+        refusal = f"cannot change {task_id}: worker exit not confirmed for run {run}"
+        if type(pid) is not int or not 0 < pid <= 2**31 - 1 or not isinstance(lock, str) or not lock:
+            raise ValueError(f"{refusal} (invalid worker identity)")
+        if not _host_local_lock(lock):
+            raise ValueError(f"{refusal} (check PID {pid} on the original host {lock.partition(':')[0]})")
+        if not _worker_exit_confirmed(pid, started):
+            raise ValueError(f"{refusal} (PID {pid} still present, reuse not proven)")
+
+    for run, pid, lock, started in conn.execute(
+        "SELECT id, worker_pid, claim_lock, worker_started_at FROM task_runs "
+        "WHERE task_id=? AND worker_pid IS NOT NULL", (task_id,),
+    ):
+        require_exit(run, pid, lock, started)
+
+    # A reaped submitter says nothing about its interpreter. Scan backwards so
+    # only a later result for this exact binding can establish finalization.
+    results = set()
+    for run, kind, raw in conn.execute(
+        "SELECT run_id, kind, payload FROM task_events WHERE task_id=? "
+        "AND kind IN ('worker_bound','worker_result') ORDER BY id DESC", (task_id,),
+    ):
+        event = _json_dict(raw)
+        pid, lock = event.get("pid"), event.get("claim_lock")
+        valid = run is not None and type(pid) is int and pid > 0 and isinstance(lock, str) and lock
+        if kind == "worker_result":
+            if valid:
+                results.add((run, pid, lock))
+        elif not valid or (run, pid, lock) not in results:
+            require_exit(run, pid, lock, event.get("started_at"))
+
+
+def cancel_task(
+    conn: sqlite3.Connection, task_id: str, *, reason: str,
+    replacement: Optional[str] = None, actor: Optional[str] = None,
+) -> list[str]:
+    """Retire unclaimed work. A replacement is evidence, never a dependency waiver."""
+    if not reason.strip():
+        raise ValueError("cancellation requires a reason")
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT status, tenant, scheduled_until FROM tasks WHERE id = ? "
+            "AND status IN ('triage','todo','scheduled','ready','blocked','review') "
+            "AND current_run_id IS NULL AND claim_lock IS NULL AND worker_pid IS NULL "
+            "AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = tasks.id AND ended_at IS NULL)",
+            (task_id,),
+        ).fetchone()
+        if not row:
+            raise ValueError(f"cannot cancel {task_id}: expected an open task with no active run or claim")
+        _require_quiet_workers(conn, task_id)
+        if replacement is not None:
+            target = conn.execute(
+                "SELECT id FROM tasks WHERE id = ? AND tenant IS ? AND status NOT IN ('archived','cancelled')",
+                (replacement, row["tenant"]),
+            ).fetchone()
+            if not target or _would_cycle(conn, replacement, task_id):
+                raise ValueError("replacement must be a surviving task in the same tenant, not self or a descendant")
+        held = child_ids(conn, task_id)
+        conn.execute("UPDATE tasks SET status = 'cancelled', scheduled_until = NULL WHERE id = ?", (task_id,))
+        _append_event(conn, task_id, "cancelled", {
+            "reason": reason.strip(), "actor": actor, "replacement": replacement,
+            "from": row["status"], "scheduled_until": row["scheduled_until"], "children": held,
+        })
+    notify_task_updated(conn, task_id, ("status",))
+    return held
+
+
+def reopen_cancelled_task(
+    conn: sqlite3.Connection, task_id: str, *, reason: str, actor: Optional[str] = None,
+) -> None:
+    """Require triage to reassess old holds rather than immediately replaying a cancelled job."""
+    if not reason.strip():
+        raise ValueError("reopening requires a reason")
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'triage' WHERE id = ? AND status = 'cancelled' "
+            "AND current_run_id IS NULL AND claim_lock IS NULL AND worker_pid IS NULL", (task_id,),
+        )
+        if cur.rowcount != 1:
+            raise ValueError(f"cannot reopen {task_id}: expected a cancelled task")
+        _require_quiet_workers(conn, task_id)
+        _append_event(conn, task_id, "reopened", {
+            "from": "cancelled", "status": "triage", "reason": reason.strip(), "actor": actor,
+        })
+    notify_task_updated(conn, task_id, ("status",))
+
+
 def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> bool:
     """Archive a task; a *running* task's host-local worker is terminated.
 
@@ -3780,7 +3960,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
         cur = conn.execute(
             "UPDATE tasks SET status = 'archived', "
             "    claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
-            "WHERE id = ? AND status != 'archived'", (task_id,),
+            "WHERE id = ? AND status NOT IN ('archived', 'cancelled')", (task_id,),
         )
         if cur.rowcount != 1:
             return False

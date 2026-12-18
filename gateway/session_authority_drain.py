@@ -47,7 +47,7 @@ class SessionAuthorityDrainMixin:
                 if target != ref.session_id:
                     return False
                 if live is not None and mutable:
-                    self._require_admission_open(owned_work=True)
+                    self._require_admission_open()
                     if self.sessions.get(target) is not live:
                         raise AuthorityRefusal('runtime_draining')
                     return request not in live.held_requests
@@ -324,6 +324,8 @@ class SessionAuthorityDrainMixin:
             self.pending_stop_causes.pop(ref.session_id, None)
             self.pending_steers.pop(ref.session_id, None)
             self.adopted.pop(ref.session_id, None)
+            from gateway.session_ingress import release_deferred_post_delivery
+            await release_deferred_post_delivery(self, row['admission_id'])
             self._publish_pending(ref)
             return None, 'deferred'
         except ManagedExecutionUnknown:

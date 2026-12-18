@@ -60,6 +60,9 @@ def _provider_model_key(agent: Any) -> tuple[str, str]:
 class VisionMessagePrepMixin:
     """Vision probes + image-part fallbacks for outgoing messages (see module docstring)."""
 
+    # Per-agent route-scoped cache of shrunk inline image data URLs (populated on 413/400 recovery).
+    _shrunk_image_cache: Optional[Any] = None
+
     @staticmethod
     def _content_has_image_parts(content: Any) -> bool:
         return isinstance(content, list) and any(_is_image_part(part) for part in content)
@@ -75,13 +78,7 @@ class VisionMessagePrepMixin:
             return "", None
         mime = header[len("data:"):].split(";", 1)[0].strip() if header.startswith("data:") else ""
         suffix = _DATA_URL_SUFFIXES.get(mime if mime.startswith("image/") else "image/jpeg", ".jpg")
-        from agent.incognito_private_dir import PrivateIntervalUnavailable, private_temp_parent
-        try:
-            parent = private_temp_parent("vision-data-url")
-        except PrivateIntervalUnavailable:
-            logger.warning("Refusing to stage a data-URL image: private interval is unresolved")
-            return "", None
-        tmp = tempfile.NamedTemporaryFile(prefix="anthropic_image_", suffix=suffix, delete=False, dir=parent)
+        tmp = tempfile.NamedTemporaryFile(prefix="anthropic_image_", suffix=suffix, delete=False)
         try:
             with tmp:
                 tmp.write(base64.b64decode(data))
@@ -194,7 +191,9 @@ class VisionMessagePrepMixin:
 
     def _prepare_messages_for_non_vision_model(self, api_messages: list) -> list:
         """Replace native image parts with cached vision_analyze text when the active model lacks vision;
-        vision-capable models pass through unchanged (the provider adapter handles image parts natively)."""
+        vision-capable models pass through unchanged (the provider adapter handles image parts natively).
+        Audio and video groups first go through the route's audio policy (``agent.audio_eviction_policy``)."""
+        api_messages = self._prepare_audio_for_route(api_messages)
         if not any(
             isinstance(msg, dict) and self._content_has_image_parts(msg.get("content")) for msg in api_messages
         ) or self._model_supports_vision():
@@ -207,6 +206,12 @@ class VisionMessagePrepMixin:
                     msg.get("content"), str(msg.get("role", "user") or "user")
                 )
         return transformed
+
+    def _prepare_audio_for_route(self, api_messages: list) -> list:
+        """Audio parts the active route can carry: markers when it takes no audio (fallback, model
+        switch, resumed session), else the oldest clips retired past the request's audio budget."""
+        from agent.audio_eviction_policy import prepare_audio_for_route
+        return prepare_audio_for_route(self, api_messages)
 
     # Same transform for the Anthropic route (callers/tests patch this name independently).
     _prepare_anthropic_messages_for_api = _prepare_messages_for_non_vision_model

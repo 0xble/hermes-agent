@@ -146,7 +146,7 @@ They also coexist inside one run. A kanban task executes in an isolated managed 
   (e.g. one per project, repo, or domain); see [Boards (multi-project)](#boards-multi-project)
   below. Single-project users stay on the `default` board and never see the
   word "board" outside this docs section.
-- **Task** — a row with title, optional body, one assignee (an agent name), status (`triage | todo | ready | running | blocked | review | done | archived`), optional tenant namespace, optional idempotency key (dedup for retried automation).
+- **Task** — a row with title, optional body, one assignee (an agent name), status (`triage | todo | scheduled | ready | running | blocked | review | done | cancelled | archived`), optional tenant namespace, optional idempotency key (dedup for retried automation).
 - **Link** — `task_links` row recording a parent → child dependency. The dispatcher promotes `todo → ready` when all parents are `done`. Adding a link to a running child is rejected because it cannot gate work already claimed; the one exception is an active worker linking its own card, with dispatcher-provided run ownership, immediately before a dependency-block handoff.
 - **Comment** — the inter-agent protocol. Agents and humans append comments; when a worker is (re-)spawned it reads the full comment thread as part of its context.
 - **Workspace** — the directory a worker operates in. Three kinds:
@@ -155,6 +155,20 @@ They also coexist inside one run. A kanban task executes in an isolated managed 
   - `worktree` — a git worktree under `.worktrees/<id>/` for coding tasks. Use `worktree:<path>` to pin the exact target path. Worker-side `git worktree add` creates it, using `--branch` when provided. **Preserved on completion.** A bare `worktree` needs a repo anchor: a project, or the board's `default_workdir`. Without one, creation is refused with the fix in the message rather than accepting a card that can never spawn.
 - **Dispatcher** — a long-lived loop that, every N seconds (default 60): reclaims stale claims, reclaims crashed workers (PID gone but TTL not yet expired), reaps workers that outlived their finished run (a worker still alive after its own `kanban_complete`/`kanban_block` is terminated once its run has been closed for two minutes, leaving it time to finish its final turn — matched by PID *and* spawn-time fingerprint, so a recycled PID is never signalled; recorded as a `terminal_worker_reaped` event), promotes ready tasks, atomically claims, spawns assigned agents. Runs **inside the gateway** by default (`kanban.dispatch_in_gateway: true`). One dispatcher sweeps all boards per tick; workers are spawned with `HERMES_KANBAN_BOARD` pinned so they can't see other boards. After `kanban.failure_limit` consecutive spawn failures on the same task (default: 2) the dispatcher auto-blocks it with the last error as the reason — prevents thrashing on tasks whose agent doesn't exist, workspace can't mount, etc.
 - **Tenant** — optional string namespace *within* a board. One specialist fleet can serve multiple businesses (`--tenant business-a`) with data isolation by workspace path and memory key prefix. Tenants are a soft filter; boards are the hard isolation boundary.
+
+### Cancel or reopen a task
+
+Use `hermes kanban cancel <id> --reason "No longer needed"` on unclaimed work.
+Add `--replacement <surviving-id>` to record where the remaining work lives.
+Cancellation retains the ticket and its history, stops dispatch and leaves its
+children waiting. The command lists affected children. If the replacement covers a
+prerequisite, link the child to it before removing the old dependency.
+
+Use `hermes kanban list --status cancelled` to find these tickets. Only an explicit
+`hermes kanban reopen <id> --reason "Requirements changed"` returns a cancelled
+ticket to triage. Automatic decomposition and bulk triage skip it. Check the prior
+holds and the linked task before explicitly specifying or promoting the ticket.
+Neither command records a completion.
 
 ## Boards (multi-project)
 
@@ -277,6 +291,20 @@ Like the dashboard, the desktop keeps its own
 selection (persisted locally) and does not move the CLI's `current`
 pointer.
 
+
+### Move or check a board
+
+```bash
+hermes kanban boards export default --output board.tar.gz
+hermes kanban boards import board.tar.gz --as restored
+hermes kanban --board restored list
+```
+
+Import creates a **new** board. If the slug is taken, use the suffixed slug printed by the command. It never merges into the original. Keep the archive private: it includes tasks, comments, history and attachments by default. Use `--no-attachments` to omit the files.
+
+For a suspected database problem, `hermes kanban --board restored repair` checks integrity. This can **modify the board**: for supported index-only corruption it backs up the damaged database and rebuilds the affected indexes. It reports other corruption without repairing it.
+
+For a multi-line task, use `hermes kanban create "Review the report" --body-file brief.md` or `--body-file -` to read stdin instead of `--body`. When subscribing with `hermes kanban notify-subscribe`, `--notifier-profile` selects the agent that delivers the notification, not the worker assigned to the card. It defaults to the active agent.
 
 ## File attachments
 
@@ -658,7 +686,7 @@ The lifecycle plus the load-bearing reference details (workspace kinds, delivera
 
 ### Pinning extra skills to a specific task
 
-Sometimes a single task needs specialist context the assignee agent doesn't carry by default — a translation job that needs the `translation` skill, a review task that needs `github-code-review`, a security audit that needs `security-pr-audit`. Rather than editing the assignee's agent every time, attach the skills directly to the task.
+Sometimes a single task needs specialist context the assignee agent doesn't carry by default — a translation job that needs the `translation` skill, a review task that needs `requesting-code-review`, a security audit that needs `security-pr-audit`. Rather than editing the assignee's agent every time, attach the skills directly to the task.
 
 **From an orchestrator agent** (the usual case — one agent routing work to another), use the `kanban_create` tool's `skills` array:
 
@@ -672,7 +700,7 @@ kanban_create(
 kanban_create(
     title="audit auth flow",
     assignee="reviewer",
-    skills=["security-pr-audit", "github-code-review"],
+    skills=["security-pr-audit", "requesting-code-review"],
 )
 ```
 
@@ -686,7 +714,7 @@ hermes kanban create "translate README to Japanese" \
 hermes kanban create "audit auth flow" \
     --assignee reviewer \
     --skill security-pr-audit \
-    --skill github-code-review
+    --skill requesting-code-review
 ```
 
 **From the dashboard**, type the skills comma-separated into the **skills** field of the create-task dialog.
@@ -749,7 +777,7 @@ hermes kanban create "Translate the docs site to French" \
     --body "Acceptance: every page translated, no English left, links intact." \
     --assignee linguist \
     --goal \
-    --goal-max-turns 15      # optional; default 20
+    --goal-max-turns 15      # optional; default 250
 ```
 
 Use it for open-ended, multi-step, or "keep going until X is true" cards. Skip it for cheap one-shot work — the per-turn judge overhead isn't worth it, and the dispatcher's existing retry/circuit-breaker already handles transient worker failures. The judge is only as good as your goal text, so write the body as **explicit acceptance criteria**.
@@ -917,7 +945,7 @@ All routes are mounted under `/api/plugins/kanban/` and protected by the dashboa
 | `PUT` | `/orchestration` | Update one or more of the three orchestration keys in `config.yaml`. Validates that non-empty agent names actually exist. |
 | `POST` | `/links` | Add a dependency (`parent_id` → `child_id`) |
 | `DELETE` | `/links?parent_id=…&child_id=…` | Remove a dependency |
-| `POST` | `/dispatch?max=…&dry_run=…` | Nudge the dispatcher — skip the 60 s wait |
+| `POST` | `/dispatch?max=…&dry_run=…` | Nudge the dispatcher — skip the 60 s wait. Honours `kanban.max_in_progress` and `kanban.max_in_progress_per_profile`; `max` replaces `kanban.max_spawn` only |
 | `GET` | `/config` | Read `dashboard.kanban` preferences from `config.yaml` — `default_tenant`, `lane_by_profile`, `include_archived_by_default`, `render_markdown` |
 | `WS` | `/events?since=<event_id>` | Live stream of `task_events` rows. Without `since` the stream starts at the board's current tail (the `/board` snapshot already holds the past); pass `since=<latest_event_id>` to catch up from there, or `since=0` to replay history |
 
@@ -1040,6 +1068,7 @@ All commands are also available as a slash command in the interactive CLI and in
 | Config key | Default | What it does |
 |------------|---------|--------------|
 | `kanban.max_in_progress` | `12` | Caps the number of tasks running at once on this host, counted across every board and agent the dispatcher ticks. At the cap, ready tasks stay queued and are not charged a failed attempt. Lower it for slow workers (local LLMs, resource-constrained hosts) so they finish what they have before more pile up and time out. Invalid or below-1 values fall back to the default of 12. |
+| `kanban.max_load_per_cpu` | `0` (off) | When positive, holds new spawns while the 5-minute load average exceeds this multiple of logical CPUs (`1.5` is 42 on a 28-CPU host). Running workers continue, and each held ready card gets one `load_held` event per hold episode, followed by `claimed` once load drops. `0` leaves the guard off; a host where the load average can't be read is never held. |
 | `kanban.max_in_progress_per_profile` | unset (unlimited) | Per-agent variant of `max_in_progress` — caps how many tasks any single assignee agent may run concurrently. Useful when one agent is slow or rate-limited but others should keep flowing. Applies alongside the board-wide `max_in_progress`; both must allow a spawn for it to proceed. |
 | `kanban.dispatch_profiles` | unset (any existing agent) | Per-home claim allowlist for boards shared across Hermes homes. When the key is present, this home's dispatcher only claims cards whose assignee is listed — fail-closed: an empty list, `null` or a bare `dispatch_profiles:` claims nothing, and a config read that fails logs a warning and claims nothing; other assignees land in `skipped_nonspawnable`. Only omitting the key means "any existing agent". `hermes kanban diagnostics` prints the resolved value for this home (`any`, the listed names, or `none (fail-closed: …)`). See [Shared boards across homes](#shared-boards-across-homes). |
 | `kanban.auto_promote_children` | `true` | After `decompose_triage_task()` produces children with no parent-blocker dependencies, they're automatically promoted to `ready` so the dispatcher can pick them up. Set to `false` to require manual review — children stay in `todo` until you promote them. |

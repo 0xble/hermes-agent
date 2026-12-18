@@ -56,5 +56,4 @@ def _append_detached_result(holder: StoreHolder, session_id: str, content: str, 
         _bump_session_counters(conn, session_id, 1, 0, unit=True)
         return msg_id
 
-    return holder._execute_write(_do, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S, session_ids=(session_id,),
-                                 skip_result=0)
+    return holder._execute_write(_do, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S, skip_result=0)

@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 import weakref
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -54,13 +54,10 @@ _DESCRIPTOR_ERRNOS = {errno.EMFILE, errno.ENFILE}
 
 
 def store_for(home: Path) -> Outbox:
-    from agent.incognito import is_incognito
-    private = is_incognito()
-    from gateway.incognito import private_topic
-    key = str(Path(home).resolve()) + ((":incognito:" + (private_topic() or "unbound")) if private else "")
+    key = str(Path(home).resolve())
     with _STORES_LOCK:
         if key not in _STORES:
-            _STORES[key] = Outbox(home, private=private)
+            _STORES[key] = Outbox(home)
         return _STORES[key]
 
 
@@ -596,8 +593,7 @@ def _retention_days(home: Path) -> int:
 
 
 async def recover_gateway_destinations(runner) -> None:
-    """Replay each served home's durable outbox through its Telegram adapter (at boot, and on a
-    promoted zero-cut standby once its predecessor has exited and can no longer be mid-send)."""
+    """At boot, replay each served home's durable outbox through its Telegram adapter."""
     from gateway.config import Platform
     from gateway.run import _multiplex_profile_homes
     from hermes_constants import get_hermes_home
@@ -617,7 +613,19 @@ async def recover_gateway_destinations(runner) -> None:
 async def recover(store: Outbox, adapter, *, startup: bool = True) -> tuple[int, int]:
     """Replay proven-unsent rows; only boot replays fresh unclaimed rows. Serialized per store."""
     async with _recover_lock(store):
-        sent, held = await _recover_locked(store, adapter, startup=startup)
+        # Keep the WAL open between claims and receipts. Otherwise SQLite can checkpoint and
+        # unlink it twice per message. This handle runs no transaction and owns no write lock.
+        keeper = ExitStack()
+
+        def open_keeper():
+            # Register the close on the worker so cancellation during open cannot lose it.
+            keeper.callback(store._connect(check_same_thread=False).close)
+
+        try:
+            await _store_io_retry(open_keeper)
+            sent, held = await _recover_locked(store, adapter, startup=startup)
+        finally:
+            await _store_io(keeper.close)
     await _schedule_retry(store, adapter)
     return sent, held
 
@@ -707,14 +715,9 @@ class OutboxRow:
 
 
 class Outbox:
-    def __init__(self, home: Path, *, private: bool = False):
-        self._private = private
-        from gateway.incognito import private_topic
-        self._private_topic = private_topic() if private else None
+    def __init__(self, home: Path):
         self.path = Path(home) / "gateway-outbox.db"
-        # A private RAM store shares the public path only as its namespace. Process-wide
-        # sweep, recovery and in-flight registries key on identity to keep the stores apart.
-        self.identity: Any = ("private", self._private_topic, self.path) if private else self.path
+        self.identity = self.path
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._db() as db:
             db.executescript("""
@@ -785,13 +788,8 @@ class Outbox:
         with closing(self._connect()) as db:
             yield db
 
-    def _connect(self) -> sqlite3.Connection:
-        if self._private:
-            from gateway.incognito import ram_connect
-            db = ram_connect("outbox:" + str(self.path), topic=self._private_topic)
-            db.row_factory = sqlite3.Row
-            return db
-        db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+    def _connect(self, *, check_same_thread: bool = True) -> sqlite3.Connection:
+        db = sqlite3.connect(self.path, timeout=5, isolation_level=None, check_same_thread=check_same_thread)
         db.execute("PRAGMA busy_timeout=5000")
         # SQLite's journal-mode switch may report BUSY immediately even with a
         # busy_timeout when two openers switch the same legacy DB to WAL.

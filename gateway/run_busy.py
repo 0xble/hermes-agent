@@ -19,6 +19,7 @@ import os
 import time
 from agent.i18n import t
 from agent.session_activity import format_iteration_progress
+from approval.slash_confirm import approval_input_words as approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.compression_probe import UnreadableLockEpisodes
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent, MessageType, carries_person_input, turn_origin_for_event
@@ -571,7 +572,7 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
             try:
                 accepted += bool(_call_with_steer_delivery(steer, text, human=human))
             except Exception as exc:
-                logger.warning("Steer into subagent %r failed: %s", getattr(child, "_delegate_id", child), exc)
+                logger.warning("Steer into subagent %r failed: %s", getattr(child, "_subagent_id", child), exc)
         return accepted
 
     def _steer_running_agent(
@@ -1247,9 +1248,8 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
             return True
 
         # Adapter-owned busy sessions bypass normal inbound and turn-start admission.
-        schedule_activity: Any = getattr(self, "_schedule_attended_user_activity", None)
-        if callable(schedule_activity):
-            schedule_activity(event, event.source, session_key)
+        from gateway.reply_latency import record_received
+        record_received(event)
         if await self._route_plaintext_approval_while_busy(event, session_key):
             event._gateway_accepted = True  # consumed by the blocked approval, an admission
             return True
@@ -1497,10 +1497,10 @@ class GatewayBusySessionMixin(GatewayBusyRestartMixin, GatewayBusySlashConfirmMi
                                 "platforms": "_handle_platform_command"}
     # Ordinary slash handlers shared by idle and busy dispatch.
     _PLAIN_COMMANDS = (
-        "incognito", "status", "context", "restart", "approve", "deny", "pause", "discard", "agents", "bg", "btw",
+        "status", "context", "restart", "approve", "deny", "pause", "discard", "agents", "bg", "btw",
         "kanban", "busy", "yolo", "verbose", "footer", "mute", "help",
         "profile", "login", "update", "version",
-        "title", "attend", "fast", "reasoning", "usage", "whoami",
+        "title", "fast", "reasoning", "usage", "whoami",
     )
     # Dispatched only on the idle path (busy dispatch has its own allowlist).
     _IDLE_COMMANDS = (

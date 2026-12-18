@@ -161,12 +161,12 @@ def _ledgered_session_ids(holder: StoreHolder) -> set[str]:
     return holder._read_retrying_ioerr(_read)
 
 
-def _profile_write(holder: StoreHolder, fn, *, session_ids, skip_result):
-    """Pass session write metadata to holders that implement the fork write contract."""
+def _profile_write(holder: StoreHolder, fn, *, skip_result):
+    """Honor the maintenance skip result on holders with a deferral budget."""
     execute_write = getattr(holder, "_execute_write")
     params = inspect.signature(execute_write).parameters
-    if "session_ids" in params and "skip_result" in params:
-        return execute_write(fn, session_ids=session_ids, skip_result=skip_result)
+    if "skip_result" in params:
+        return execute_write(fn, skip_result=skip_result)
     return execute_write(fn)
 
 
@@ -303,7 +303,7 @@ class SQLiteProfileRepairAdmin(AdminFile):
                         (target, session_id, target)).rowcount
             return changed
         with self._writer("relabel_sessions_to_key_profile") as holder:
-            return _profile_write(holder, _do, session_ids=(wanted,), skip_result=0)
+            return _profile_write(holder, _do, skip_result=0)
 
     def sever_crossed_parents(self, ids: Iterable[str]) -> int:
         """Detach children from a parent keyed under another profile. Only ``parent_session_id`` is
@@ -327,7 +327,7 @@ class SQLiteProfileRepairAdmin(AdminFile):
                             "UPDATE sessions SET parent_session_id = NULL WHERE id = ?", (session_id,)).rowcount
             return severed
         with self._writer("sever_crossed_parents") as holder:
-            return _profile_write(holder, _do, session_ids=(wanted,), skip_result=0)
+            return _profile_write(holder, _do, skip_result=0)
 
     # cross-store move
 
@@ -399,7 +399,7 @@ class SQLiteProfileRepairAdmin(AdminFile):
                 _insert_row(conn, "session_model_usage", {**usage, "session_id": session_id}, skip=frozenset())
             return "imported"
         with self._writer("import_moved_session") as holder:
-            return _profile_write(holder, _do, session_ids=(payload,), skip_result="")
+            return _profile_write(holder, _do, skip_result="")
 
     def delete_moved_session(self, session_id: str) -> bool:
         """Remove a session this store no longer owns after the target confirmed it. Children left
@@ -415,7 +415,7 @@ class SQLiteProfileRepairAdmin(AdminFile):
             _delete_unreferenced_system_prompts(conn)
             return True
         with self._writer("delete_moved_session") as holder:
-            deleted = _profile_write(holder, _do, session_ids=(session_id,), skip_result=False)
+            deleted = _profile_write(holder, _do, skip_result=False)
             if deleted:
                 emit_session_deleted(self.db_path.parent, [session_id], reason="profile_repair")
         return bool(deleted)
@@ -464,7 +464,7 @@ class SQLiteProfileRepairAdmin(AdminFile):
             _rekey_routing_rows(conn, legacy_routes, new_ns, profile)
             return changed
         with self._writer("rekey_legacy_main_sessions") as holder:
-            return _profile_write(holder, _do, session_ids=(wanted,), skip_result=0)
+            return _profile_write(holder, _do, skip_result=0)
 
     def delete_gateway_routing_rows(self, rows: Iterable[tuple[str, str]]) -> int:
         wanted = list(rows)
@@ -476,7 +476,7 @@ class SQLiteProfileRepairAdmin(AdminFile):
                 "DELETE FROM gateway_routing WHERE scope = ? AND session_key = ?", (scope, key)).rowcount
                 for scope, key in wanted)
         with self._writer("delete_gateway_routing_rows") as holder:
-            return _profile_write(holder, _do, session_ids=(wanted,), skip_result=0)
+            return _profile_write(holder, _do, skip_result=0)
 
     def insert_gateway_routing_rows_if_absent(self, rows: Iterable[tuple[str, str, str, float]]) -> int:
         """Adopt ``(scope, session_key, entry_json, updated_at)`` rows another store held for this
@@ -490,7 +490,7 @@ class SQLiteProfileRepairAdmin(AdminFile):
                 "INSERT OR IGNORE INTO gateway_routing (scope, session_key, entry_json, updated_at) "
                 "VALUES (?, ?, ?, ?)", row).rowcount for row in wanted)
         with self._writer("insert_gateway_routing_rows_if_absent") as holder:
-            return _profile_write(holder, _do, session_ids=(wanted,), skip_result=0)
+            return _profile_write(holder, _do, skip_result=0)
 
     # telegram topic tables
 
@@ -529,7 +529,7 @@ class SQLiteProfileRepairAdmin(AdminFile):
                         "AND chat_id = ?", (target, chat_id)).rowcount
             return counts
         with self._writer("relabel_telegram_topic_rows") as holder:
-            return _profile_write(holder, _do, session_ids=(wanted,), skip_result={})
+            return _profile_write(holder, _do, skip_result={})
 
     # evidence for JSON-file repairs
 

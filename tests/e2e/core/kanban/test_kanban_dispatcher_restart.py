@@ -35,7 +35,7 @@ from tests.fakes.fake_llm_provider import FakeLLMServer, Text, ToolCall
 
 pytestmark = [
     pytest.mark.skipif(not sys.platform.startswith("linux"), reason="SIGKILL + /proc liveness"),
-    pytest.mark.live_system_guard_bypass,  # teardown SIGKILLs this board's reparented workers
+    pytest.mark.live_system_guard_bypass,  # teardown reaps this board's gateway and workers
 ]
 
 N_CARDS = 5

@@ -11,13 +11,13 @@ settles the admission and moves on.
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 import traceback
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
 from agent.i18n import t
+from agent.stream_diag import turn_trace_begin, turn_trace_mark
 
 logger = logging.getLogger("gateway.run")
 
@@ -123,12 +123,15 @@ async def run_preagent_setup(runner, event, source, quick_key: str, run_generati
     ``(None, reply)`` when the turn ends here. A deadline ends a person's turn with a visible resend
     notice (``_resend_notice_owed``), so their message is never dropped silently; a /stop or /new
     answers for itself."""
+    turn_trace_begin("inbound")  # the turn's own task: the trace rides into the agent run
+    event._setup_ended = False
+    session_entry = None
     # Who wrote the input is read before setup rewrites it (a new session's skill scaffold is
     # prepended to ``event.text``, burying a relay header that must stay on its first line).
     # A person's session.steer latched for this claim before its event reached the turn slot is
     # delivered at adoption, past every other check: it makes the turn theirs from the start.
     from gateway.platforms.event import carries_person_input
-    person_input = carries_person_input(event) or _person_steer_latched(runner, quick_key)
+    person_input = carries_person_input(event) or _person_steer_latched(runner, quick_key, event)
     # The active-turn marker is written after enrichment. Keep the same input verdict for recovery.
     event._merged_person_input = person_input
     try:
@@ -137,13 +140,7 @@ async def run_preagent_setup(runner, event, source, quick_key: str, run_generati
             if resolved is None:
                 return None, None
             source, session_entry, session_key = resolved
-            event._hermes_attended_session_key = session_key
-            if not getattr(event, "_attended_activity_marked", False):
-                mark_activity = getattr(runner, "_mark_attended_user_activity", None)
-                if callable(mark_activity):
-                    activity_result = mark_activity(event, source, session_key)
-                    if inspect.isawaitable(activity_result):
-                        await activity_result
+            turn_trace_mark("resolved")
             prepared, env_tokens = await runner._hmwa_prepare_turn(
                 event, source, session_entry, session_key, quick_key, run_generation,
             )
@@ -172,7 +169,12 @@ async def run_preagent_setup(runner, event, source, quick_key: str, run_generati
                 # Persist the coherent context+channel pair before execution: a crash during the
                 # human turn may be followed by an internal startup-resume on the next process.
                 await runner._persist_prompt_pins(session_key, session_entry.session_id)
+            turn_trace_mark("prepared")
     except (PreagentSetupTimeout, PreagentSetupStopped) as ended:
+        # Cancellation doesn't end a session-store worker. Hooks may finish a loop tick
+        # with an already resolved entry, but must never wait for that worker again.
+        event._setup_ended = True
+        event._ended_setup_entry = session_entry
         runner._clear_session_env([])  # prepare may have bound them before the hang
         from gateway.session_results import execution_result, record_unexecuted_failure
         if isinstance(ended, PreagentSetupStopped):
@@ -184,12 +186,12 @@ async def run_preagent_setup(runner, event, source, quick_key: str, run_generati
             # answer (``_turn_failed``) and the admission does not settle "completed".
             record_unexecuted_failure(t("gateway.busy.setup_timeout"))
         timed_out = (isinstance(ended, PreagentSetupTimeout)
-                     and _resend_notice_owed(runner, person_input, source, quick_key))
+                     and _resend_notice_owed(runner, person_input, source, quick_key, event))
         return None, (t("gateway.busy.setup_timeout") if timed_out else None)
     return (source, session_entry, session_key, prepared, env_tokens, hook_ctx, channel), None
 
 
-def _resend_notice_owed(runner, person_input: bool, source, session_key: str) -> bool:
+def _resend_notice_owed(runner, person_input: bool, source, session_key: str, event) -> bool:
     """Only a person can resend, so only a turn carrying a person's input gets the notice:
     *person_input* (one they sent, merged follow-ups and literal leftover steers included, or the
     restart resume of one they started), or a steer they sent into this claim before it built its
@@ -198,21 +200,23 @@ def _resend_notice_owed(runner, person_input: bool, source, session_key: str) ->
     from gateway.bot_peer_notices import automatic_notices_allowed
     if not automatic_notices_allowed(source):
         return False
-    return person_input or _person_steer_latched(runner, session_key)
+    return person_input or _person_steer_latched(runner, session_key, event)
 
 
-def _person_steer_latched(runner, session_key: str) -> bool:
+def _person_steer_latched(runner, session_key: str, event) -> bool:
     """A person's ``session.steer`` accepted for the claim running on *session_key* while it was
     still in setup: ``steer_agent`` latched it for the agent this generation never adopts, and the
     claim's settlement discards it, so it is lost with the turn."""
     from gateway.session_authorities import active_authority
     from gateway.session_detached import running_key
     authority = active_authority(runner)
-    if authority is None:
+    claim = getattr(event, "_outbox_admission_id", None)
+    if authority is None or not claim:
         return False
     for session_id, (generation, steers) in list(authority.pending_steers.items()):
         live = authority.sessions.get(session_id)
         if (steers and live is not None and authority.executing.get(session_id) == generation
+                and claim == f"admission:{live.event_stream.execution.get('admission_id')}:{generation}"
                 and authority.pending_steer_human.get(session_id, True)
                 and running_key(runner, live.route, session_id) == session_key):
             return True

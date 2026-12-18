@@ -9,8 +9,8 @@ Each verb converts its typed parameters to its body's arguments, runs one body (
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Sequence
-from typing import Any, TypeVar
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from persistence.authority.admissions import GateRefusal
 from persistence.authority.bindings import api_generation_id, generation_request_id, local_session_id, room_session_id
@@ -33,16 +33,13 @@ from persistence.authority.runtime import (
     StoredDeferredPick,
 )
 from persistence.authority.vocabulary import OwnerRule
-from persistence.conversation.messages import ConversationMessage
 from persistence.core.identity import SessionId
 
 from .._backend import SQLiteStore, register_repository
-from . import _mutation, _runtime_ends, _runtime_guards, _runtime_picks, _runtime_retirement, runtime_privacy
+from . import _mutation, _runtime_ends, _runtime_guards, _runtime_picks, _runtime_retirement
 from ._runtime import refused
 
 __all__ = ["SQLiteSessionRuntimeRepository"]
-
-_T = TypeVar("_T")
 
 
 def _derive(chain: GenerationChain):
@@ -83,9 +80,9 @@ class SQLiteSessionRuntimeRepository:
 
     # Writes
 
-    def begin_epoch(self, *, instance_id: str, successor: bool = False) -> int:
+    def begin_epoch(self, *, instance_id: str) -> int:
         with refused():
-            return _runtime_ends.begin_runtime_epoch(self._store.holder(), instance_id=instance_id, successor=successor)
+            return _runtime_ends.begin_runtime_epoch(self._store.holder(), instance_id=instance_id)
 
     def prepare_mutation(self, epoch: int, *, principal_id: str, session_id: str, request_id: str, expected_revision: int,
                          command: MutationCommand, expected_generation: int | None = None,
@@ -164,12 +161,6 @@ class SQLiteSessionRuntimeRepository:
             return _runtime_ends.finalize_webhook(self._store.holder(), epoch=epoch, session_id=session_id,
                                                   admission_id=admission_id, generation=generation,
                                                   admission_epoch=admission_epoch, reason=reason)
-
-    def enter_privacy(self, session_id: str, publish: Callable[[tuple[ConversationMessage, ...]], _T]) -> _T:
-        from ..conversation.messages import _conversation
-        holder = self._store.holder()
-        with refused(holder, session_id):
-            return runtime_privacy.enter_privacy(holder, session_id, lambda prefix: publish(_conversation(prefix)))
 
     # Reads
 

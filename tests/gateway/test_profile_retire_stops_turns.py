@@ -14,7 +14,6 @@ from gateway import run_runtime
 from gateway.session_authority import LiveSession, SessionAuthority
 from gateway.session_contract import SessionActor, SessionRef, Submission
 from tests.fixtures.storage_seed import seed_session
-from hermes_state_runtime import list_session_admissions
 from tests.fakes.runtime_owner import begin_runtime_epoch
 from tests.waiting import async_wait_until
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle

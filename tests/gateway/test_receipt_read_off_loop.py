@@ -29,18 +29,15 @@ async def test_receipt_reads_state_db_off_the_owner_loop(owner, monkeypatch):
     admissions = owner.persistence.admissions
     real_get = admissions.get
 
-    class Recorded:
-        def __getattr__(self, name):
-            return getattr(admissions, name)
-
-        def get(self, **kwargs):
-            reads.append(('admission', threading.get_ident()))
-            # Terminal, so the viewer's include_result read runs too.
-            return dataclasses.replace(real_get(**kwargs), status='terminal')
+    def recorded_get(**kwargs):
+        reads.append(('admission', threading.get_ident()))
+        # Terminal, so the viewer's include_result read runs too.
+        return dataclasses.replace(real_get(**kwargs), status='terminal')
 
     def recorded_result(*args, **kwargs):
         reads.append(('result', threading.get_ident()))
-    owner.persistence = SimpleNamespace(admissions=Recorded())
+
+    monkeypatch.setattr(admissions, 'get', recorded_get)
     monkeypatch.setattr('gateway.session_results.admission_result', recorded_result)
     actor = SessionActor('u', 'default', frozenset({'session:submit'}), 'transport')
     viewer = SimpleNamespace(authority=owner, actor=actor)
@@ -69,7 +66,7 @@ async def test_receipt_keeps_the_settling_claim_over_a_terminal_row(owner):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('initial_status', ['queued', 'started'])
-async def test_cancel_claim_lookup_runs_off_the_owner_loop(monkeypatch, initial_status):
+async def test_cancel_claim_lookup_runs_off_the_owner_loop(owner, monkeypatch, initial_status):
     from gateway import session_authority
     from gateway.session_controls import AuthorityConnection
     from persistence.core.errors import AuthorityRefusal
@@ -96,7 +93,8 @@ async def test_cancel_claim_lookup_runs_off_the_owner_loop(monkeypatch, initial_
         execution_generation: int
 
     monkeypatch.setattr(session_authority, 'admission_row', lambda record: vars(record))
-    authority = SimpleNamespace(persistence=SimpleNamespace(admissions=SimpleNamespace(get=get_admission)),
+    monkeypatch.setattr(owner.persistence.admissions, 'get', get_admission)
+    authority = SimpleNamespace(persistence=owner.persistence,
                                 receipt=receipt, cancel_queued=cancel_queued)
     authority.cancel_or_claimed = partial(session_authority.SessionAuthority.cancel_or_claimed,
                                           cast(session_authority.SessionAuthority, authority))

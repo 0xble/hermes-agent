@@ -21,7 +21,8 @@ from agent.api_error_summary import is_provider_stream_parse_error
 from agent.attended_reset_wait import wait_out_short_reset
 from agent.error_classifier import RETRYABLE_CLIENT_REASONS, TRANSIENT_REASONS, FailoverReason, classify_api_error
 from agent.retry_budget import record_failed_attempt, retry_refused
-from agent.route_verdicts import route_visit
+from agent.route_verdicts import count_failed_route_attempt, route_visit
+from agent.turn_retry_state import RouteAttemptTally
 from agent.turn_overflow import recover_from_overflow
 from agent.turn_failure_copy import _NONRETRYABLE_LABELS
 from agent.turn_recovery import (
@@ -88,14 +89,18 @@ def handle_api_error(
     conversation_history: Any, approx_tokens: Any, retry_count: Any, max_retries: Any,
     compression_attempts: Any, max_compression_attempts: Any, api_call_count: Any,
     api_request_id: Any, api_start_time: Any, effective_task_id: Any, turn_id: Any,
-    current_turn_user_idx: Any = None,
+    current_turn_user_idx: Any = None, route_attempts: Optional[RouteAttemptTally] = None,
 ) -> ApiErrorVerdict:
     """Recover from ``api_error`` in the original order. Every fallback activation must leave
     the retry loop with ``restart_with_rebuilt_messages`` armed (``"break"``) so the pre-API
     preflight re-runs against the fallback's context window (#84733)."""
     _provider_overflow_recovery_pending = False
+    failed_on_route = count_failed_route_attempt(agent, route_attempts)
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> ApiErrorVerdict:
+        if action == "return" and isinstance(result, dict) and result.get("failed"):
+            # Every terminal exit, classified early returns included (on_session_end).
+            result = result | {"failure_attempts": failed_on_route}
         return ApiErrorVerdict(
             action=action, thinking_spinner=thinking_spinner, messages=messages,
             active_system_prompt=active_system_prompt, conversation_history=conversation_history,
@@ -204,20 +209,6 @@ def handle_api_error(
         _retry.pooled_proxy_billing_retry_attempted = True
         logger.info("billing error from pooled proxy, retrying once on same route")
         return _verdict("continue")
-
-    # A retry-owner Kanban worker owns CPA's typed pre-send defer: no in-turn retry, rotation or
-    # fallback (another route would leave the admitted family). The run ends as a neutral requeue
-    # and the next claim resumes the durable checkpoint (agent/kanban_defer.py).
-    if getattr(agent, "_quota_retry_owner", None) is not None:
-        from agent.kanban_defer import typed_defer
-        defer = typed_defer(api_error)
-        if defer is not None:
-            logger.info("kanban turn deferred by CPA: %s (retry after %s)", defer["code"], defer["retry_after"])
-            return _verdict("return", {
-                "final_response": None, "messages": messages, "api_calls": api_call_count,
-                "completed": False, "failed": True, "error": f"deferred before send: {defer['code']}",
-                "failure_reason": "quota_deferred", "failure_retryable": False, "quota_defer": defer,
-            })
 
     if getattr(agent, "_turn_independent_attempt_active", False) is True:
         from agent.fallback_endpoint_domain import note_endpoint_failure

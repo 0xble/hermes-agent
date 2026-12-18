@@ -521,7 +521,7 @@ def _dispatch_process_action(source, action, session_id, args, kw, session):
         if action == "handoff":
             return source._handoff_process(session_id, args, kw.get("task_id"))
         handler, redact = source._SESSION_ACTIONS[action]
-        result = apply_wait_poll_policy(action, session_id, handler(session_id, args))
+        result = apply_wait_poll_policy(action, session_id, handler(session_id, args), kw.get("task_id"))
         return registry_module._redact_process_result(result) if redact else result
     finally:
         if session is not None and session.ssh_binding is not None:

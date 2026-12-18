@@ -4,16 +4,33 @@ import logging
 import os
 import signal
 import subprocess
+import sys
 import time
 from contextlib import suppress
 from typing import TYPE_CHECKING, List, Optional
 
 from hermes_cli._subprocess_compat import windows_hide_flags
 
+try:
+    from tools import code_kernel_memory
+except ImportError:  # Lean clients can import the registry without psutil.
+    code_kernel_memory = None
+
 if TYPE_CHECKING:
     from terminal_backends.process_registry import ProcessSession
 
 logger = logging.getLogger("terminal_backends.process_registry")
+
+
+def _descendant_snapshot(parent):
+    """Avoid a host-wide parent scan for a verified leaf on macOS."""
+    if sys.platform == "darwin" and code_kernel_memory is not None and isinstance(parent.pid, int):
+        try:
+            if not code_kernel_memory.darwin_child_pids(parent.pid) and parent.is_running():
+                return []
+        except (AttributeError, OSError):
+            pass  # An unavailable kernel query says nothing about the tree.
+    return parent.children(recursive=True)
 
 
 class ProcessTerminationMixin:
@@ -122,7 +139,7 @@ class ProcessTerminationMixin:
         # Snapshot before signalling: once the parent exits, psutil can no longer
         # reliably find children that it failed to reap.
         try:
-            descendants = parent.children(recursive=True)
+            descendants = _descendant_snapshot(parent)
         except gone:
             descendants = []
 
@@ -156,7 +173,7 @@ class ProcessTerminationMixin:
         with suppress(*gone):
             if cls._proc_alive(parent):
                 known = {proc.pid for proc in descendants}
-                descendants.extend(p for p in parent.children(recursive=True) if p.pid not in known)
+                descendants.extend(p for p in _descendant_snapshot(parent) if p.pid not in known)
         # The snapshot is an anti-orphan guarantee: only descendants still alive
         # after the parent had its chance are asked to terminate themselves.
         remaining = descendants if grace <= 0 else [
@@ -189,7 +206,7 @@ class ProcessTerminationMixin:
         with suppress(gone):
             if cls._proc_alive(parent):
                 known = {proc.pid for proc in targets}
-                targets.extend(p for p in parent.children(recursive=True) if p.pid not in known)
+                targets.extend(p for p in _descendant_snapshot(parent) if p.pid not in known)
         for proc in targets:
             if not _deadline_active():
                 return
@@ -203,7 +220,7 @@ class ProcessTerminationMixin:
         """PIDs of living non-zombie descendants of host PID ``pid`` (best-effort)."""
         try:
             import psutil
-            children = psutil.Process(pid).children(recursive=True)
+            children = _descendant_snapshot(psutil.Process(pid))
         except Exception:
             logger.debug("Could not list descendants of pid %s", pid, exc_info=True)
             return []

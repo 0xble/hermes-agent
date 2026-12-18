@@ -47,37 +47,25 @@ authorized for this change.
   Name and icon changes share one `edit_forum_topic` call. An icon-only `/topic edit --icon`
   omits `name`, so Telegram keeps the visible name; resending the saved session title
   reverted an earlier `--title` rename. Manual icon ownership is
-  preserved when configured, and successful automatic writes record state and history.
+  preserved when configured, and successful automatic writes record the current choice.
 - Legacy topic-icon schema rebuilds stay inside the `SessionDB` writer transaction.
-  A failure rebuilding either icon table, creating later indexes, or writing the
+  A failure rebuilding the icon state table, creating later indexes, or writing the
   schema-version marker must roll back the exact pre-migration schema and rows.
   Retrying preserves manual icon ownership and profile isolation. Patch identity:
   `slice-16-topic-icons`.
-- Icon choice favors relevance, with variety only among relevant icons. The model is always
-  offered the whole catalog; withholding recently used icons made the obvious icon unavailable and
-  forced unrelated picks. The model returns up to three ranked icons (`icons`, with the older
-  single `icon` still accepted), and `pick_ranked_icon` takes the best one outside the chat's last
-  `ICON_COOLDOWN` (5) automatic icons, falling back to the top pick when all are recent. It never
-  selects an icon the model did not rank, so the cooldown cannot reintroduce unrelated picks. The
-  structured-output schema must list `icons` when icons are requested, or providers that enforce
-  the schema silently drop them. Prompt wording that asked for extras "only if" they clearly fit
-  made the live title model return a single icon almost every time, which disables the cooldown.
-  Without operator `topic_icon_instructions`, `DEFAULT_ICON_GUIDANCE` asks for the most specific
-  recognizable icon. The keyword fallback uses recency only to break ties and returns no icon
-  (the topic keeps its current one) when nothing matches. The adapter warms the icon catalog
-  after connect so the first topic after a restart also gets a model pick. Each choice logs
-  its path (`override`, `model`, `keyword`, or `none`) at INFO. Verify guidance changes by
-  sampling the configured title model on real opening messages against the live catalog.
+- A single model call produces the title and an optional `icon` from the catalog warmed on connect.
+  A configured title override takes precedence. Otherwise an absent or invalid model choice leaves
+  the existing icon alone. An icon can be reused across topics. Only the current choice and its
+  ownership affect future edits. Leave any archived history intact.
 - `/title X` on a Telegram topic stores the user's exact text, or the next free lineage alias
   such as `X #2` only when that exact text is held by another session; the visible Telegram
   topic is renamed to the unsuffixed label. Model-generated titles that match another
   session's name are rejected before persistence, ignoring case and a trailing ` #N` on the stored name only. Numbers in a proposed subject remain meaningful. Background title
   callbacks use their persisted alias so even a collision arriving between the check and
   persistence cannot show a duplicate label.
-- `/title X` also re-picks the icon from `X` when `auto_topic_icons` is on, through the same
-  selection helper as automatic renames, and replaces a manual icon (automatic renames never do).
-  Any icon Hermes writes clears the adapter's remembered manual icon for that topic; see
-  [explicit title receipts](telegram-title-receipts.md).
+- With `auto_topic_icons` enabled, `/title X` can choose an icon from the new title.
+  A title change preserves manual icons under the same settings as automatic renames.
+  See [explicit title receipts](telegram-title-receipts.md).
 - `preserve_manual_topic_icons` relies on a Bot API `StatusUpdate` handler that observes
   `forum_topic_created`/`forum_topic_edited` service messages in private chats; a user-chosen
   icon recorded there is never replaced by an automatic rename.
@@ -160,7 +148,7 @@ thread wins over a pinned job's stale origin before the send.
   [#66353](https://github.com/NousResearch/hermes-agent/pull/66353) and the
   single-call title+icon idea in [#35737](https://github.com/NousResearch/hermes-agent/pull/35737).
 - **Surfaces:** `agent/title_generator.py`, `agent/topic_icons.py`,
-  `hermes_state_titles.py`, `hermes_state_telegram.py`, gateway topic/title lanes,
+  `hermes_state_titles.py`, `persistence/sqlite/gateway/_routes.py`, gateway topic/title lanes,
   and `plugins/platforms/telegram/adapter.py`.
 - **Adaptations:** Bot API only; no MTProto, Telethon, custom packs, provider key,
   attachment forwarding, or new environment variables. Icon selection falls back
@@ -194,7 +182,7 @@ its ledger rows in the same reviewed change.
 When every title model fails (`generate_title` returns `None`; an abstention or a skipped request
 after a model switch is not a failure), the derived title stays but the topic is no longer left bare.
 `auto_title_session` tells a callback that declares `fallback` once, and the Telegram callback then
-renames through the normal rename lane so the keyword chooser picks the icon (no model icon exists).
+renames through the normal rename lane, leaving the icon in place unless an override applies.
 Two-argument callbacks never see it. It also schedules at most 2 in-process retries after 10 minutes
 and 1 hour, which bypass the turn-4 `fallback_only` window and stop once a title is upgraded or the
 user names the topic. A restart drops pending retries. The main-agent last-resort hop of the auxiliary
@@ -208,8 +196,8 @@ Contract tests: `tests/agent/test_title_failure_settles_and_retries.py`, `tests/
 ## Verify and recover
 
 Run the focused title, icon, gateway, and state tests through `scripts/run_tests.sh`.
-`tests/persistence_sqlite/core/test_telegram_icon_migration.py` injects failures at both
-legacy icon-table drops, a later index, and the schema-version write, then checks
+`tests/persistence_sqlite/core/test_telegram_icon_migration.py` injects failures at the
+legacy icon state table drop, a later index, and the schema-version write, then checks
 exact rollback and successful retry.
 `tests/agent/test_title_preview_eligibility.py` exercises preview eligibility through
 both title entrypoints with and without the model upgrade. Completion-retry

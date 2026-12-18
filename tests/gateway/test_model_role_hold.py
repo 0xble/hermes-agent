@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from gateway.attended_model import resolve_attended_model
+from gateway.model_pick import resolve_model_role, selected_role
 from gateway.config import GatewayConfig, Platform
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run import GatewayRunner
@@ -125,9 +124,9 @@ async def test_wait_reset_behind_queued_pick_keeps_order_and_wakes_only_on_accep
     await runner._dispatch_busy_slash_command(_event("/model reset"), cmd, key, source)
     assert not signal.is_set()
     signal.set()  # Bulk reset took ownership after a previous signal was posted.
-    from gateway.run_turn_runner_attended import skip_attended_switch
+    from gateway.run_turn_runner_role import skip_role_refresh
     ctx = SimpleNamespace(session_key=key, source=source)
-    assert skip_attended_switch(SimpleNamespace(_runner=runner, _ctx=ctx), agent, False)
+    assert skip_role_refresh(SimpleNamespace(_runner=runner, _ctx=ctx), agent)
     assert not signal.is_set()
     runner._bulk_reset_pending_sessions.clear()
     adapter.defer_command_until_idle.return_value = None
@@ -322,10 +321,17 @@ def test_busy_reset_retries_original_request_on_default(tmp_path, monkeypatch, p
     turn._runner = runner
     turn._ctx = SimpleNamespace(session_key=key, source=source, user_config={})
     turn._model_assignment = {"model_role": role, "override": pick, "reasoning_override": {"effort": "high"}}
-    agent._gateway_before_api_call = lambda s: turn._apply_attended_before_api_call(agent, s, commit=False)
+    agent._gateway_before_api_call = lambda s: turn._refresh_role_before_api_call(agent)
     monkeypatch.setattr("gateway.run._load_gateway_config", lambda: {"model": {"default": "default-model"}})
-    runner._attended_resolution_for_session = MagicMock(return_value=None)
-    runner._resolve_session_agent_runtime = MagicMock(return_value=("default-model", {"provider": agent.provider}))
+    # The held role still resolves to the original route before the reset. Only the
+    # cleared assignment should select the default and exercise the real retry.
+    original_route = agent.model, {"provider": agent.provider, "api_mode": agent.api_mode}
+    def resolve(*, assignment, **kwargs):
+        if assignment.get("model_role"):
+            return original_route
+        return "default-model", {"provider": agent.provider}
+
+    runner._resolve_session_agent_runtime = resolve
     runner._resolve_session_reasoning_config = MagicMock(return_value={"effort": "high"})
     replies = []
 
@@ -461,72 +467,28 @@ async def test_new_clears_persisted_role(tmp_path, monkeypatch):
     assert store.get_model_role(entry.session_key) is None
 
 
-def test_idle_role_stays_on_the_current_attended_model():
+def test_saved_alias_follows_its_definition_without_automatic_routing():
     cfg = _attended_cfg()
-    result = resolve_attended_model(
-        {
-            "default_model": "gpt-6.1-sol",
-            "default_provider": "nous",
-            "model_role": "attended",
-            "last_user_activity_at": time.time() - 3600,
-        },
-        time.time(),
-        cfg,
-    )
-    assert result.reason == "role"
-    assert result.model == "claude-opus-5-5"
-    assert result.role == "attended"
-
-
-def test_attended_role_follows_a_config_edit_between_resolves():
-    state = {
-        "default_model": "gpt-6.1-sol",
-        "model_role": "attended",
-        "last_user_activity_at": time.time() - 3600,
-    }
-    first = resolve_attended_model(state, time.time(), _attended_cfg())
-    second = resolve_attended_model(
-        state, time.time(), _attended_cfg(model="claude-sonnet-next"),
-    )
-    assert first.model == "claude-opus-5-5"
-    assert second.reason == "role"
-    assert second.model == "claude-sonnet-next"
+    cfg["model"].pop("attended")
+    route = resolve_model_role("attended", None, cfg)
+    assert (route.name, route.model) == ("attended", "claude-opus-5-5")
+    cfg["model_aliases"]["attended"]["model"] = "edited"
+    assert resolve_model_role("attended", None, cfg).model == "edited"
+    assert resolve_model_role("attended", {"model": "once"}, cfg) is None
+    assert resolve_model_role("attended", None, cfg).name == "attended"
 
 
 def test_custom_alias_role_follows_an_alias_edit():
-    state = {"default_model": "gpt-6.1-sol", "model_role": "fast"}
-    first = resolve_attended_model(state, time.time(), _attended_cfg())
-    edited = _attended_cfg()
-    edited["model_aliases"]["fast"]["model"] = "faster-model"
-    second = resolve_attended_model(state, time.time(), edited)
-    assert first.model == "fast-model"
-    assert second.model == "faster-model"
-    assert second.reason == "role"
+    cfg = _attended_cfg()
+    assert resolve_model_role("fast", None, cfg).model == "fast-model"
+    cfg["model_aliases"]["fast"]["model"] = "faster-model"
+    assert resolve_model_role("fast", None, cfg).model == "faster-model"
 
 
-def test_unknown_role_refuses_the_request():
+def test_unknown_role_refuses_the_request_unless_overridden():
     with pytest.raises(ValueError, match="Stored model alias 'missing' is unavailable; request refused"):
-        resolve_attended_model(
-            {"default_model": "gpt-6.1-sol", "default_provider": "nous", "model_role": "missing"},
-            time.time(),
-            _attended_cfg(),
-        )
-
-
-def test_explicit_model_beats_role_for_its_scope_and_leaves_the_role_stored():
-    result = resolve_attended_model(
-        {
-            "default_model": "gpt-6.1-sol",
-            "model_role": "attended",
-            "once_model": "one-turn-model",
-            "once_provider": "openrouter",
-            "session_model": "session-model",
-        },
-        time.time(),
-        _attended_cfg(),
-    )
-    assert result.reason == "explicit"
-    assert result.model == "one-turn-model"
+        resolve_model_role("missing", None, _attended_cfg())
+    assert resolve_model_role("missing", {"model": "once"}, _attended_cfg()) is None
 
 
 @pytest.mark.asyncio
@@ -666,109 +628,6 @@ async def test_reset_all_clears_roles_in_memory_and_store(tmp_path, monkeypatch)
     assert all(state.conversation.model_role is None for state in states.values())
 
 
-@pytest.mark.asyncio
-async def test_migration_returns_converted_keys_and_skips_roles():
-    converted_key = "agent:main:telegram:dm:-100:42"
-    already = "agent:main:telegram:dm:-100:7"
-    discord = "agent:main:discord:dm:9"
-
-    def entry(key, platform, *, model="picked", role=None):
-        return SimpleNamespace(
-            session_key=key,
-            platform=SimpleNamespace(value=platform),
-            model_override={"model": model} if model else None,
-            model_role=role,
-        )
-
-    store = SimpleNamespace(
-        list_sessions=lambda: [
-            entry(converted_key, "telegram"),
-            entry(already, "telegram", role="fast"),
-            entry(discord, "discord"),
-            entry("agent:main:telegram:dm:-100:empty", "telegram", model=""),
-        ],
-        set_model_role=MagicMock(),
-    )
-    runner, states = _runner(store)
-    states[converted_key] = runner._session_state(converted_key)
-    states[converted_key].conversation.model_override = {"model": "picked"}
-
-    converted, failures = await runner._migrate_telegram_model_overrides_to_role("attended")
-
-    assert converted == [converted_key]
-    assert failures == []
-    store.set_model_role.assert_called_once_with(converted_key, "attended", clear_overrides=True)
-    assert states[converted_key].conversation.model_role == "attended"
-
-
-@pytest.mark.asyncio
-async def test_migration_applies_role_through_the_shared_setter():
-    """The migration loop must use the shared role setter, including its in-memory pops."""
-    key = "agent:main:telegram:dm:-100:42"
-    store = SimpleNamespace(
-        list_sessions=lambda: [SimpleNamespace(
-            session_key=key, platform=SimpleNamespace(value="telegram"),
-            model_override={"model": "picked"}, model_role=None,
-        )],
-        set_model_role=MagicMock(),
-    )
-    runner, states = _runner(store)
-    states[key] = runner._session_state(key)
-    states[key].conversation.model_override = {"model": "picked"}
-    runner._session_model_overrides[key] = {"model": "picked"}
-    runner._session_reasoning_overrides[key] = {"effort": "high"}
-    calls = []
-
-    async def shared(session_key, role):
-        calls.append((session_key, role))
-        await asyncio.to_thread(store.set_model_role, session_key, role, clear_overrides=True)
-        states[session_key].conversation.model_role = role
-        runner._session_model_overrides.pop(session_key, None)
-        runner._session_reasoning_overrides.pop(session_key, None)
-        runner._evict_cached_agent(session_key)
-
-    runner._set_session_model_role = shared
-
-    converted, failures = await runner._migrate_telegram_model_overrides_to_role("attended")
-
-    assert converted == [key]
-    assert failures == []
-    assert calls == [(key, "attended")]
-    assert key not in runner._session_model_overrides
-    assert key not in runner._session_reasoning_overrides
-    runner._evict_cached_agent.assert_called_once_with(key)
-
-
-@pytest.mark.asyncio
-async def test_migration_persists_every_conversion_in_one_routing_write():
-    """``/model --all attended`` snapshots and persists the routing index once."""
-    first = "agent:main:telegram:dm:-100:1"
-    second = "agent:main:telegram:dm:-100:2"
-    store = SimpleNamespace(
-        list_sessions=lambda: [
-            SimpleNamespace(session_key=first, platform=SimpleNamespace(value="telegram"),
-                            model_override={"model": "picked-a"}, model_role=None),
-            SimpleNamespace(session_key=second, platform=SimpleNamespace(value="telegram"),
-                            model_override={"model": "picked-b"}, model_role=None),
-        ],
-        set_model_roles=MagicMock(),
-        set_model_role=MagicMock(side_effect=AssertionError("per-session persist")),
-    )
-    runner, states = _runner(store)
-    states[first] = runner._session_state(first)
-    states[first].conversation.model_override = {"model": "picked-a"}
-    states[second] = runner._session_state(second)
-
-    converted, failures = await runner._migrate_telegram_model_overrides_to_role("attended")
-
-    assert converted == [first, second]
-    assert failures == []
-    store.set_model_roles.assert_called_once_with([first, second], "attended", clear_overrides=True)
-    assert states[first].conversation.model_role == "attended"
-    assert states[first].conversation.model_override is None
-    assert states[second].conversation.model_role == "attended"
-
-
 def test_status_card_shows_role_marker():
     from tests.gateway.test_status_command import _make_runner
 
@@ -788,57 +647,13 @@ def test_status_card_shows_role_marker():
     runner.session_store.get_model_role.assert_not_called()
 
 
-def test_held_wakeup_posts_no_switch_card(monkeypatch):
-    from gateway.run_turn import GatewayTurnMixin
-
-    cfg = _attended_cfg()
-    conversation = ConversationState(
-        model_role="attended",
-        last_user_activity_at=time.time() - 3600,
-        pending_attended_notice=None,
-        last_resolved_model="gpt-6.1-sol",
-    )
-    state = SimpleNamespace(conversation=conversation)
-    runner = SimpleNamespace(
-        _session_state=lambda _key: state,
-        _peek_session_state=lambda _key: state,
-        _load_attended_activity_stamp=lambda _key, **_kwargs: conversation.last_user_activity_at,
-        _load_attended_route_active=lambda _key: None,
-        _handoff_attended_state=lambda _key, conversation=None, runner=None: [
-            setattr(state.conversation, name, value) for name, value in (conversation or {}).items()
-        ],
-        _session_reasoning_override=lambda _key: None,
-        _load_reasoning_config=lambda _model: {},
-        _ensure_attended_new_session_activity=lambda *args, **kwargs: (None, False),
-        session_store=SimpleNamespace(get_model_role=lambda _key: "attended"),
-    )
-    runner._attended_resolution_for_session = lambda **kwargs: (
-        GatewayTurnMixin._attended_resolution_for_session(runner, **kwargs)
-    )
-    monkeypatch.setattr("gateway.run._resolve_gateway_model", lambda *_args, **_kwargs: "gpt-6.1-sol")
-
-    route = GatewayTurnMixin._attended_route_for_session(
-        runner, source=None, session_key="k", user_config=cfg, override=None, last_model="gpt-6.1-sol",
-    )
-
-    assert route["role"] == "attended"
-    assert route["model"] == "claude-opus-5-5"
-    assert conversation.pending_attended_notice is None
-
-
 def test_per_turn_fallback_does_not_change_stored_role(tmp_path, monkeypatch):
     store = _store(tmp_path, monkeypatch)
     entry = store.get_or_create_session(_source())
     store.set_model_role(entry.session_key, "attended")
     from gateway.run_turn_runner import TurnRunner
 
-    decision = SimpleNamespace(
-        model="fallback-model", provider="openrouter", reasoning_effort="medium",
-        reason="role", active=True, decision_key=("fallback-model", "openrouter", "medium", "role", True),
-        switched_back=False, new_session=False,
-    )
     runner = SimpleNamespace(
-        _attended_resolution_for_session=lambda **_kwargs: decision,
         _session_model_override=lambda _key: None,
         _resolve_session_agent_runtime=lambda **_kwargs: ("fallback-model", {"provider": "openrouter", "api_mode": "chat_completions"}),
         _session_state=lambda _key: SimpleNamespace(conversation=ConversationState(model_role="attended")),
@@ -847,53 +662,28 @@ def test_per_turn_fallback_does_not_change_stored_role(tmp_path, monkeypatch):
     turn = TurnRunner.__new__(TurnRunner)
     turn._runner = runner
     turn._ctx = SimpleNamespace(session_key=entry.session_key, source=None, user_config=_attended_cfg())
-    turn.attended_notices = []
-    turn._emit_persistent_attended_notice = turn.attended_notices.append
     agent = SimpleNamespace(
         model="primary", provider="nous", api_mode="chat_completions",
-        _gateway_attended_decision_key=None, _fallback_activated=True, _provider_fallback_active=False,
+        _fallback_activated=True, _provider_fallback_active=False,
         is_subagent=False, _is_auxiliary=False,
     )
 
     with patch("agent.agent_runtime_helpers.switch_model") as switch:
-        turn._apply_attended_before_api_call(agent)
+        turn._refresh_role_before_api_call(agent)
 
     switch.assert_not_called()
     assert store.get_model_role(entry.session_key) == "attended"
-    assert turn.attended_notices == []
 
 
-def test_role_activity_older_than_idle_window_is_not_a_switch_back():
-    stamp = datetime.now(UTC) - timedelta(hours=2)
-    result = resolve_attended_model(
-        {
-            "default_model": "gpt-6.1-sol",
-            "model_role": "attended",
-            "last_user_activity_at": stamp,
-        },
-        time.time(),
-        _attended_cfg(),
-    )
-    assert result.reason == "role"
-    assert result.switched_back is False
-
-
-def test_attended_migration_reply_is_localized_with_counts_and_failures():
-    from agent.i18n import t
-
-    text = t("gateway.model.attended_migrated", converted=2, failures=1, detail=" (boom)")
-    assert "2" in text and "1" in text and "(boom)" in text
-    assert text != "gateway.model.attended_migrated"
-
-
-def test_role_branch_session_reasoning_pick_wins_over_role_effort():
-    cfg = _attended_cfg()
-    state = {"model_role": "fast", "session_reasoning": "high", "default_reasoning": "low"}
-    decision = resolve_attended_model(state, time.time(), cfg)
-    assert decision.reason == "role" and decision.model == "fast-model"
-    assert decision.reasoning_effort == "high"
-    state.pop("session_reasoning")
-    assert resolve_attended_model(state, time.time(), cfg).reasoning_effort == "minimal"
+def test_role_branch_session_reasoning_pick_wins_over_role_effort(tmp_path, monkeypatch):
+    runner, _ = _runner(_store(tmp_path, monkeypatch))
+    runner._session_state("chat").conversation.model_role = "fast"
+    runner._session_model_override = lambda _key: None
+    runner._session_reasoning_override = lambda _key: {"enabled": True, "effort": "high"}
+    args = dict(session_key="chat", model="fast-model", user_config=_attended_cfg())
+    assert runner._resolve_session_reasoning_config(**args)["effort"] == "high"
+    runner._session_reasoning_override = lambda _key: None
+    assert runner._resolve_session_reasoning_config(**args)["effort"] == "minimal"
 
 
 @pytest.mark.asyncio
@@ -934,18 +724,7 @@ async def test_status_and_turn_read_role_from_conversation_without_touching_the_
     conversation.model_role = await asyncio.to_thread(store.get_model_role, entry.session_key)
     assert seen and seen[0] != loop_thread
     seen.clear()
-    from gateway.run_turn import GatewayTurnMixin
-    runner = SimpleNamespace(
-        _session_state=lambda _key: state, _peek_session_state=lambda _key: state,
-        _load_attended_activity_stamp=lambda _key, **_kwargs: None,
-        _handoff_attended_state=lambda *a, **k: None,
-        _session_reasoning_override=lambda _key: None,
-        _load_reasoning_config=lambda _model: {},
-        _ensure_attended_new_session_activity=lambda *a, **k: (None, False),
-        session_store=store,
-    )
-    monkeypatch.setattr("gateway.run._resolve_gateway_model", lambda *a, **k: "gpt-6.1-sol")
-    GatewayTurnMixin._attended_resolution_for_session(
-        runner, source=None, session_key=entry.session_key, user_config=_attended_cfg(),
-    )
+    runner = SimpleNamespace(_peek_session_state=lambda _key: state, session_store=store)
+    role = selected_role(runner, entry.session_key)
+    assert resolve_model_role(role, None, _attended_cfg()).model == "fast-model"
     assert seen == []

@@ -65,14 +65,8 @@ def _held_bubble(bot, items):
 
 
 def _penalty_runs_out(st, monkeypatch):
-    from plugins.platforms.telegram import flood_state
-
-    # Advance the persisted wall-clock deadline as well as the in-process windows.
-    later = flood_state.time.time() + 61
-    monkeypatch.setattr(flood_state, "time", SimpleNamespace(time=lambda: later))
     st.defer_until = st.flood_until = 0.0
     st.adapter.__dict__.get("_telegram_send_cooldown_until", {}).clear()
-    st.adapter.__dict__.get("_telegram_platform_flood_until", {}).clear()
 
 
 def _verbose_command(loop, adapter):

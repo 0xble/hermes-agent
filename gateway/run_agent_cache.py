@@ -430,13 +430,12 @@ class GatewayAgentCacheMixin:
 
     def _is_intentional_model_switch(self, session_key: str, agent: Any, config_model: str) -> bool:
         """True when *agent* running a model other than *config_model* is deliberate: a /model session
-        override names that model, an attended route selected that model, or the Nous gateway moved the
+        override names that model, a held alias selected that model, or the Nous gateway moved the
         session off the ``nous/welcome`` alias that *config_model* still carries (``anon_auth.apply_model_switch``)."""
         override = self._session_model_override(session_key)
         if override is not None and override.get("model") == agent.model:
             return True
-        decision = getattr(agent, "_gateway_attended_decision", None)
-        if getattr(decision, "reason", None) in {"attended", "role"} and getattr(decision, "model", None) == agent.model:
+        if getattr(agent, "_gateway_role_model", None) == agent.model:
             return True
         # Exactly the recorded move (alias -> backing): a later fallback onto some other model is
         # ordinary drift and still evicts.
@@ -452,10 +451,9 @@ class GatewayAgentCacheMixin:
         from gateway.run import _resolve_gateway_model
         primary = getattr(agent, "_primary_runtime", None) or {}
         provider = primary.get("provider", getattr(agent, "provider", "")) or ""
-        decision = getattr(agent, "_gateway_attended_decision", None)
-        decision_model = getattr(decision, "model", None)
-        if getattr(decision, "reason", None) in {"attended", "role"} and decision_model:
-            return decision_model
+        role_model = getattr(agent, "_gateway_role_model", None)
+        if isinstance(role_model, str) and role_model:
+            return role_model
         override = self._session_model_override(session_key) or {}
         if override.get("model") and override.get("provider") in (None, "", provider):
             model = override["model"]
@@ -488,8 +486,13 @@ class GatewayAgentCacheMixin:
         would clobber it). Best-effort: a failed write must never disrupt a turn. The running-turn
         set also feeds the day's peak of chats running at once (in memory, see shared_metrics_busy)."""
         from gateway.run import _write_runtime_status_quiet
-        _write_runtime_status_quiet(active_agents=self._active_work_count())
-        observe_running_chats(key for key, _ in self._running_agent_items())
+        try:
+            _write_runtime_status_quiet(active_agents=self._active_work_count())
+            observe_running_chats(key for key, _ in self._running_agent_items())
+        except Exception:
+            # Counting runs inside every slot release; a raise here once left a finished turn's
+            # session and lease held for hours (#8065). The next boundary republishes the count.
+            logger.warning("Could not publish the in-flight work count", exc_info=True)
 
     def _release_running_agent_state(
         self, session_key: str, *, run_generation: Optional[int] = None
@@ -792,7 +795,6 @@ class GatewayAgentCacheMixin:
             cancel_preagent_setup(self, session_key)
         # The turn's hard interrupt reaches only its in-turn children; background delegations were
         # detached at dispatch and would otherwise run to completion and wake the session later.
-        # Each interrupted unit still returns as a completion (status=interrupted, partial output).
         from agent.subagents.background import interrupt_for_session
         interrupt_for_session(
             session_key=session_key, reason=invalidation_reason,
@@ -1128,10 +1130,6 @@ class GatewayAgentCacheMixin:
                 evicted = _cache.pop(session_key, None)
         self._release_evicted_entry(session_key, evicted, state, commit_memory=commit_memory,
                                     release_after_turn=release_after_turn)
-
-    def _release_parked_incognito_agent(self, session_key: str, parked: Any) -> None:
-        """Retire the pre-incognito agent that /new will never restore, exactly as an eviction would."""
-        self._release_evicted_entry(session_key, parked, self._peek_session_state(session_key))
 
     def _release_evicted_entry(self, session_key: str, evicted: Any, state: Any, *,
                                commit_memory: bool = False, release_after_turn: bool = False) -> None:

@@ -27,7 +27,6 @@ def _drain_completion_queue():
 @pytest.fixture(autouse=True)
 def _home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
     _drain_completion_queue()
     ad._reset_for_tests()
@@ -85,7 +84,7 @@ def test_real_dispatched_multi_child_terminal_notice_uses_persisted_retry_row(re
 
     with _real_running_batch(["a", "b"]) as (delegation_id, release):
         entry = {"task_index": 0, "status": "failed", "failure_reason": "rate_limit", "error": "429"}
-        assert ad.record_unit_child(delegation_id, entry) is None
+        assert ad.record_unit_child(delegation_id, entry) == "pending"
         with ad._DB_LOCK, ad._transaction() as conn:
             conn.execute("UPDATE async_delegations SET retry_attempt=?, retry_root_started_at=? WHERE delegation_id=?",
                          (retry_attempt, ad._records[delegation_id]["dispatched_at"] - root_age, delegation_id))

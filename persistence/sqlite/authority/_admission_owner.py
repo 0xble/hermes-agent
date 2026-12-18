@@ -56,7 +56,13 @@ def authorize_admission(holder, conn, *, epoch, principal_id, session_id, reques
                                        (principal_id, request_id)).fetchone() is not None:
         raise AuthorityRefusal('duplicate')
     if replaces is not None:
-        retire_replaced_input(conn, replaces.admission_id, session_id,
+        source = replaces.source_session_id
+        if source is not None:
+            old = _admission(conn, replaces.admission_id)
+            if (not principal_id.startswith('automation:') or old['principal_id'] != principal_id
+                    or old['request_id'] != request_id or source == session_id):
+                raise AuthorityRefusal('admission_conflict')
+        retire_replaced_input(conn, replaces.admission_id, session_id if source is None else source,
                               replacement_binding(principal_id, session_id, request_id))
     if supersedes is not None:
         _replace_queued(conn, supersedes, session_id)
@@ -365,12 +371,15 @@ def terminal_ids(holder, admission_ids):
     return frozenset(terminal)
 
 
-# Settled API admissions still carrying inline image data, or a stored history outside the Responses API.
-# LIKE, not instr(): SQLite LIKE is ASCII case-insensitive, as ``_data_url_bytes`` is.
+# Settled API admissions still carrying inline image data or an inline audio part (any request kind,
+# Responses included), or a stored history outside the Responses API.
+# LIKE, not instr(): SQLite LIKE is ASCII case-insensitive, as ``_data_url_bytes`` is. ``"input_audio"``
+# with its quotes matches only a JSON key/value: typed text keeps its quotes escaped.
 _CANDIDATES = ("SELECT admission_id FROM session_admissions WHERE status='terminal' AND principal_id='api' "
                "AND ((json_type(payload_json, '$.api_turn_v1.media') IS NOT NULL "
                "AND payload_json LIKE '%data:image/%') OR (json_type(payload_json, '$.api_turn_v1.history')='array' "
-               "AND request_id NOT LIKE 'responses:%'))")
+               "AND request_id NOT LIKE 'responses:%') OR (json_type(payload_json, '$.api_turn_v1') IS NOT NULL "
+               "AND payload_json LIKE '%\"input_audio\"%'))")
 
 
 def api_compaction_candidates(holder):

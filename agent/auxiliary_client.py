@@ -24,6 +24,7 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple, TYPE_CHECKING, Union
 from urllib.parse import urlparse, parse_qs, urlunparse
 
+from agent.conversation_compression_deadline import compression_call_clock
 from agent.local_prompt_progress import (
     PromptReadingClock, current_prompt_reading_hook, prompt_progress, prompt_reading_hook, with_prompt_progress)
 from agent import auxiliary_call_outcome, auxiliary_error_policy as aux_errors
@@ -56,16 +57,14 @@ from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
 # `openai.OpenAI` is imported lazily (~240 ms cold); `OpenAI` below is a proxy
 # so in-module calls, `auxiliary_client.OpenAI` reads and
 # `patch("agent.auxiliary_client.OpenAI")` all keep working.
-_OPENAI_CLS_CACHE: Optional[type] = None
-
+if TYPE_CHECKING:
+    from openai import OpenAI
 
 def _load_openai_cls() -> type:
-    """Import and cache ``openai.OpenAI``."""
-    global _OPENAI_CLS_CACHE
-    if _OPENAI_CLS_CACHE is None:
-        from openai import OpenAI as _cls
-        _OPENAI_CLS_CACHE = _cls
-    return _OPENAI_CLS_CACHE
+    """Import ``openai.OpenAI`` through the shared loader, which also prewarms the SDK's resources."""
+    from agent.process_bootstrap import _load_openai_cls as _shared_load
+
+    return _shared_load()
 
 
 class _OpenAIProxy:
@@ -127,10 +126,10 @@ def aux_probe_mode():
 
 from agent.credential_pool import credential_pool_entry_serves_endpoint, load_pool
 from agent.credential_pool_model_cooldowns import pool_failure_reason
-from agent.auxiliary_wire import record_route_info
 from agent.credential_pool_plugin import external_process_client_credentials, main_pool_row, pool_runtime_api_key as _pool_runtime_api_key
 from agent.custom_entry_pool import builtin_pool_address, custom_header_name, entry_scoped_pool, pool_for_aux_provider, runtime_header_name
 from agent.message_metadata import data_use_requirement, without_data_use
+from agent.auxiliary_wire import native_reasoning_config, record_route_info
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, get_model_context_length
 from tools.connectors.data_use import bind_session_data_use, session_data_use
 from hermes_cli.config import get_hermes_home
@@ -1241,10 +1240,13 @@ class _CodexStreamGuard:
             _close_quietly(self._client, "owner-thread close after timeout failed")
 
 
-def _responses_fields_from_extra_body(extra_body: Any, model: str, host: str, route: Any, is_xai: bool) -> dict[str, Any]:
+def _responses_fields_from_extra_body(
+    kwargs: dict[str, Any], model: str, host: str, route: Any, is_xai: bool, provider: str | None,
+) -> dict[str, Any]:
     """Responses fields carried by chat ``extra_body``; Codex rejects max_output_tokens/temperature (400), so neither maps."""
+    extra_body = kwargs.get("extra_body")
     if not isinstance(extra_body, dict):
-        return {}
+        extra_body = {}
     fields: dict[str, Any] = {}
     # service_tier (fast mode) is a top-level Responses field; xAI's endpoint rejects it.
     service_tier = extra_body.get("service_tier")
@@ -1252,19 +1254,17 @@ def _responses_fields_from_extra_body(extra_body: Any, model: str, host: str, ro
         fields["service_tier"] = service_tier.strip()
     if isinstance(extra_body.get("provider"), dict):
         fields["extra_body"] = {"provider": dict(extra_body["provider"])}
-    reasoning_cfg = extra_body.get("reasoning")
+    reasoning_cfg = native_reasoning_config(kwargs)
     if isinstance(reasoning_cfg, dict):
-        # Shared per-model vocabulary with the main transport ("minimal"/"ultra" clamp to a listed level; ``()`` = no
-        # ``reasoning`` field at all, #76255); ``enabled: False`` is ``effort: none`` where listed (#75227).
-        from agent.reasoning_effort import clamp_effort
-        from agent.transports.codex import _codex_efforts_for_route
-        supported = _codex_efforts_for_route(model, host, is_codex_backend=route.is_codex_backend)
-        if supported and reasoning_cfg.get("enabled") is not False:
-            # Truthy-only: Codex 400s on e.g. {"effort": null}, so falsy → default.
-            effort = clamp_effort(reasoning_cfg.get("effort") or "medium", supported)
+        from agent.transports.codex import _resolve_reasoning
+        effort, enabled = _resolve_reasoning(model, {
+            "provider": provider, "base_url": host, "is_codex_backend": route.is_codex_backend,
+            "is_xai_responses": is_xai, "reasoning_config": reasoning_cfg,
+        })
+        if enabled and effort:
             fields["reasoning"] = {"effort": effort, "summary": "auto"}
             fields["include"] = ["reasoning.encrypted_content"]
-        elif "none" in supported and not is_xai:
+        elif effort == "none" and not is_xai:
             fields["reasoning"] = {"effort": "none"}
     return fields
 
@@ -1359,7 +1359,10 @@ class _CodexCompletionsAdapter:
             resp_kwargs["timeout"] = timeout
         if isinstance(kwargs.get("extra_headers"), dict) and kwargs["extra_headers"]:
             resp_kwargs["extra_headers"] = dict(kwargs["extra_headers"])
-        resp_kwargs.update(_responses_fields_from_extra_body(kwargs.get("extra_body"), model, host, route, is_xai))
+        resp_kwargs.update(_responses_fields_from_extra_body(
+            kwargs, model, host, route, is_xai,
+            kwargs.get("_aux_provider") or getattr(self._client, "_hermes_aux_effective_provider", None),
+        ))
         if wire_tools:
             resp_kwargs["tools"] = wire_tools
         if wire_aliases:
@@ -1578,10 +1581,7 @@ class _AnthropicCompletionsAdapter:
         # extra_body.reasoning; build_anthropic_kwargs translates to ``thinking``.
         reasoning_cfg = kwargs.get("_reasoning_config")
         if reasoning_cfg is None:
-            _eb = kwargs.get("extra_body")
-            _rc = _eb.get("reasoning") if isinstance(_eb, dict) else None
-            if isinstance(_rc, dict):
-                reasoning_cfg = _rc
+            reasoning_cfg = native_reasoning_config(kwargs)
         # OpenAI tool_choice (str or dict) → Anthropic-style name/mode string.
         tool_choice = kwargs.get("tool_choice")
         if isinstance(tool_choice, dict):
@@ -1605,7 +1605,7 @@ class _AnthropicCompletionsAdapter:
         if temperature is not None:
             from agent.anthropic_adapter import _forbids_sampling_params
             if not _forbids_sampling_params(model):
-                anthropic_kwargs["temperature"] = temperature
+                anthropic_kwargs.setdefault("temperature", temperature)
         # Per-request HTTP headers (OpenCode session affinity); Messages create/stream accept them too.
         if isinstance(kwargs.get("extra_headers"), dict) and kwargs["extra_headers"]:
             anthropic_kwargs["extra_headers"] = {
@@ -2439,10 +2439,10 @@ def _set_relay_auxiliary_route(provider: str | None, model: str | None, api_mode
     context = _RELAY_AUX_CALL_CONTEXT.get()
     if context is None:
         return
-    context["provider"] = str(provider or "auxiliary")
-    context["model"] = str(model or "unknown")
-    context["response_model"] = None
-    context["api_mode"] = str(api_mode or "chat_completions")
+    context.update(provider=str(provider or "auxiliary"), model=str(model or "unknown"),
+                   response_model=None, api_mode=str(api_mode or "chat_completions"))
+    context.pop("local_model", None)
+    context.pop("route_class", None)  # a new candidate's attempt names its own endpoint class
 
 
 def _relay_auxiliary_metadata(
@@ -2555,14 +2555,13 @@ async def _relay_async_completion(
 ) -> Any:
     from agent.auxiliary_wire import prepare_aux_request, relay_chat_metadata
 
+    task = (_RELAY_AUX_CALL_CONTEXT.get() or {}).get("task")
     kwargs = prepare_aux_request(
-        client, kwargs, provider=_request_class_provider(client, provider), api_mode=api_mode,
-        task=(_RELAY_AUX_CALL_CONTEXT.get() or {}).get("task"),
+        client, kwargs, provider=_request_class_provider(client, provider), api_mode=api_mode, task=task,
     )
-    # Async twin of the seam default above (#98466).
     judged: list[_ClassifiedAttempt] = []
     callback = _provider_callback_async(
-        create or (lambda request: _acreate_with_progress(client, request, provider=provider or "")), judged)
+        create or (lambda request: _acreate_with_progress(client, request, task, provider=provider or "")), judged)
     route = _relay_auxiliary_metadata(provider=provider, api_mode=api_mode)
     if route is None:
         return await callback(kwargs)
@@ -3032,12 +3031,7 @@ _aux_unhealthy_reason: dict[Any, str] = {}
 
 
 def _local_health_caches() -> tuple[dict[Any, float], dict[Any, float], dict[Any, str]]:
-    from agent.incognito import private_state
-    private = private_state("auxiliary_client_health")
-    if private is None:
-        return _aux_unhealthy_until, _aux_unhealthy_logged_at, _aux_unhealthy_reason
-    return (private.setdefault("until", {}), private.setdefault("logged", {}),
-            private.setdefault("reasons", {}))
+    return _aux_unhealthy_until, _aux_unhealthy_logged_at, _aux_unhealthy_reason
 
 # resolved_provider / explicit-config names → chain labels.
 _AUX_UNHEALTHY_LABEL_ALIASES = {
@@ -4168,7 +4162,7 @@ async def _call_fallback_candidate_async(
         return await asyncio.to_thread(
             _validate_llm_response,
             await _relay_async_completion(client, request_kwargs, provider=dest.provider, api_mode=dest.api_mode,
-                                          create=lambda request: _acreate_with_progress(client, request, provider=provider)),
+                                          create=lambda req: _acreate_with_progress(client, req, task, provider=provider)),
             task,
         )
     from agent.auxiliary_fallback_recovery import send_with_parameter_rungs_async
@@ -6841,17 +6835,15 @@ def _validate_llm_response(
         raise shim
     # Retain the provider-reported model for terminal relay route attribution.
     context = _RELAY_AUX_CALL_CONTEXT.get()
-    if context is not None:
-        model = _field(response, "model")
-        if isinstance(model, str) and model.strip():
-            context["response_model"] = model
+    model = _field(response, "model")
+    if context is not None and isinstance(model, str) and model.strip():
+        context["response_model"] = model
     _complete_relay_auxiliary_call()
     return response
 
 
 def _complete_relay_auxiliary_call(*, outcome: str = "success", error_class: Optional[str] = None) -> None:
-    """Close one auxiliary logical call after acceptance or terminal failure. A success
-    reports the last attempt error it recovered from (``none`` when the first attempt held)."""
+    """Close a logical call, retaining the last recovered error even on success."""
     context = _RELAY_AUX_CALL_CONTEXT.get()
     if context is None:
         return
@@ -6863,9 +6855,11 @@ def _complete_relay_auxiliary_call(*, outcome: str = "success", error_class: Opt
                        auxiliary_call_outcome.error_class(noted.error, provider=noted.provider, model=noted.model))
     relay_llm.complete_logical_call(
         str(context.get("request_id") or ""), outcome=outcome,
-        model_name=str(context.get("model") or "unknown"),
+        model_name="custom" if context.get("local_model") else str(context.get("model") or "unknown"),
         provider_name=str(context.get("provider") or "auxiliary"),
-        response_model_name=context.get("response_model"), error_class=error_class or "none",
+        response_model_name=None if context.get("local_model") else context.get("response_model"),
+        error_class=error_class or "none",
+        **({"route_class": context["route_class"]} if context.get("route_class") else {}),
     )
 
 
@@ -7089,14 +7083,16 @@ def _create_with_progress(
 _STREAM_REJECTED = object()  # the stream negotiation failed: re-send the request non-streaming
 
 
+def _chat_base_url(client: Any) -> str:
+    return str(getattr(client, "base_url", "") or "")
+
+
 def _stream_request_plan(kwargs: dict[str, Any], client: Any = None) -> tuple[dict[str, Any], str, float]:
-    """(stream kwargs, model name, total ceiling) for a streamed re-aggregation. Requests to the
-    managed llama-server also ask for prompt-reading progress, which keeps the watchdogs fed
-    through a long prefill."""
+    """Stream kwargs, model and ceiling; ask managed llama-server for progress during long prefill."""
     stream_kwargs = dict(kwargs)
     stream_kwargs["stream"] = True
     stream_kwargs["stream_options"] = {"include_usage": True}
-    if _is_managed_local_endpoint(str(getattr(client, "base_url", "") or "")):
+    if _is_managed_local_endpoint(_chat_base_url(client)):
         stream_kwargs = with_prompt_progress(stream_kwargs)
     return (stream_kwargs, str(kwargs.get("model") or ""),
             _aux_stream_total_ceiling(kwargs.get("timeout")))
@@ -7105,21 +7101,12 @@ def _stream_request_plan(kwargs: dict[str, Any], client: Any = None) -> tuple[di
 def _create_with_progress_once(
     client: Any, kwargs: dict[str, Any], task: Optional[str] = None, *, force_stream: bool = False, provider: str = ""
 ) -> Any:
-    """create() that streams (and re-aggregates, ticking the hook per substantive chunk) when a
-    progress hook is active or the provider is stream-only; plain ``create(**kwargs)`` otherwise
-    or when the adapter streams internally. Streaming rejections fall back to a plain call —
-    except under ``force_stream``.
+    """Stream when reporting progress or forced; only negotiated streams may fall back to plain create."""
+    with compression_call_clock(_chat_base_url(client), task, time.monotonic) as clock:
+        return _dispatch_chat(client, kwargs, task, force_stream, provider, clock)
 
-    Behavior is byte-for-byte identical to a plain ``create(**kwargs)`` when neither trigger applies (every
-    existing caller/task) or when the client's wire adapter streams internally. With a hook + a
-    chunk-capable client, the request is sent with ``stream=True`` and aggregated, ticking the hook only for
-    substantive chunks. The configured ``timeout`` acts per stream read (idle) rather than as a total
-    budget, and outer liveness watchdogs see tokens moving. ``force_stream=True`` (stream-only providers
-    such as Tencent Copilot — credit @kudi88, PR #60686) takes the same streamed path even without a hook.
-    Providers that reject the streamed request fall back to the plain non-streaming call — except under
-    ``force_stream``, where a stream-only provider rejects the plain call by definition, so the original
-    error is surfaced to the normal recovery chains instead.
-    """
+
+def _dispatch_chat(client, kwargs, task, force_stream, provider, clock):
     kwargs = bypass_chat_sdk_request_transform(kwargs, client)
     _notify_aux_dispatch()
     # Dispatch alone is not forward progress: a 401/retry/fallback dispatch must not
@@ -7159,18 +7146,18 @@ def _create_with_progress_once(
         return chunks
     from agent.auxiliary_stream_watchdog import chat_stream_windows
     return _aggregate_chat_stream(
-        chunks, model=model, total_ceiling=total_ceiling, no_progress=chat_stream_windows(client, kwargs, task))
+        chunks, model=model, total_ceiling=total_ceiling, clock=clock, no_progress=chat_stream_windows(client, kwargs, task))
 
 
 def _aggregate_chat_stream(
     chunks: Any, *, model: str = "", total_ceiling: Optional[float] = None,
-    no_progress: Optional[tuple[float, Optional[float]]] = None,
+    no_progress: Optional[tuple[float, Optional[float]]] = None, clock=None,
 ) -> Any:
     """Consume a chunk stream into a complete response; TimeoutError (phrased "timed out" so the
     classifier reads a timeout) past *total_ceiling* or the *no_progress* windows (#100501)."""
     from agent.auxiliary_stream_watchdog import _close_chunk_stream, consume_chat_stream
     acc = _ChatStreamAccumulator(
-        model=model, total_ceiling=total_ceiling, host_deadline=_current_aux_stream_deadline)
+        model=model, total_ceiling=total_ceiling, host_deadline=_current_aux_stream_deadline, clock=clock)
     try:
         consume_chat_stream(chunks, acc, no_progress)
     finally:
@@ -7186,10 +7173,11 @@ class _ChatStreamAccumulator:
     """Shared per-chunk accumulation so sync and async aggregation cannot drift."""
 
     def __init__(self, model: str = "", total_ceiling: Optional[float] = None,
-                 host_deadline: float | Callable[[], float | None] | None = None):
-        self._started = time.monotonic()
+                 host_deadline: float | Callable[[], float | None] | None = None, clock=None):
+        self._clock = clock or time.monotonic
+        self._started = self._clock()
         # llama-server prompt reading doesn't count toward the ceiling (``local_prompt_progress``).
-        self._prompt_reading = PromptReadingClock(self._started)
+        self._prompt_reading = PromptReadingClock(self._started, self._clock)
         self._total_ceiling = total_ceiling
         # Absolute instant the waiting host gives up, checked as well as (not instead of) the ceiling, which
         # still bounds callers with no host deadline; unaffected by pre-construction dispatch/TTFT (#99692).
@@ -7207,14 +7195,14 @@ class _ChatStreamAccumulator:
         boundary) stops the stream at its next chunk instead of letting the daemon bill on to the deadline."""
         if _aux_interrupt_cancel_requested():
             raise AuxiliaryExplicitCancellation()
-        now = time.monotonic()
-        if self._total_ceiling is not None and (now - self._started - self._prompt_reading.seconds) >= self._total_ceiling:
+        elapsed = self._clock() - self._started
+        if self._total_ceiling is not None and elapsed - self._prompt_reading.seconds >= self._total_ceiling:
             raise TimeoutError(f"Auxiliary streamed call timed out after {self._total_ceiling:.0f}s "
                                "total ceiling (stream still open but over budget)")
         host_deadline = self._host_deadline() if callable(self._host_deadline) else self._host_deadline
-        if isinstance(host_deadline, (int, float)) and now >= host_deadline:
+        if isinstance(host_deadline, (int, float)) and time.monotonic() >= host_deadline:
             raise TimeoutError("Auxiliary streamed call timed out at the host compression "
-                               f"deadline after {time.monotonic() - self._started:.0f}s "
+                               f"deadline after {elapsed:.0f}s "
                                "(the caller already stopped waiting; streaming on would only "
                                "pin its session lease)")
 
@@ -7322,11 +7310,11 @@ class _ChatStreamAccumulator:
 
 
 async def _aggregate_chat_stream_async(
-    chunks: Any, *, model: str = "", total_ceiling: Optional[float] = None
+    chunks: Any, *, model: str = "", total_ceiling: Optional[float] = None, clock=None
 ) -> Any:
     """Async mirror of :func:`_aggregate_chat_stream` (AsyncOpenAI streams need ``async for``)."""
     acc = _ChatStreamAccumulator(
-        model=model, total_ceiling=total_ceiling, host_deadline=_current_aux_stream_deadline)
+        model=model, total_ceiling=total_ceiling, host_deadline=_current_aux_stream_deadline, clock=clock)
     try:
         async for chunk in chunks:
             acc.feed(chunk)
@@ -7349,6 +7337,11 @@ async def _acreate_with_progress(
 ) -> Any:
     """Async :func:`_create_with_progress`: stream + re-aggregate (ticking the hook per substantive
     chunk) when a progress hook is active or the provider is stream-only; plain create otherwise."""
+    with compression_call_clock(_chat_base_url(client), task, time.monotonic) as clock:
+        return await _adispatch_chat(client, kwargs, task, force_stream, provider, clock)
+
+
+async def _adispatch_chat(client, kwargs, task, force_stream, provider, clock):
     kwargs = bypass_chat_sdk_request_transform(kwargs, client)
     _notify_aux_dispatch()
     # Same contract as the sync twin (#114938): dispatch alone is not progress.
@@ -7380,7 +7373,7 @@ async def _acreate_with_progress(
     if hasattr(chunks, "choices"):  # shims may hand back a complete response despite stream=True
         _notify_aux_provider_response()
         return chunks
-    return await _aggregate_chat_stream_async(chunks, model=model, total_ceiling=total_ceiling)
+    return await _aggregate_chat_stream_async(chunks, model=model, total_ceiling=total_ceiling, clock=clock)
 
 
 # Shared request head + recovery ladder for call_llm / async_call_llm: the entry points differ

@@ -57,6 +57,7 @@ from tools.delegate_tool_tasks import (
 from agent.subagents.tuning import pin_child_service_tier
 from agent.subagents.toolsets import (
     DELEGATE_BLOCKED_TOOLS, _expand_parent_toolsets, _resolve_child_toolsets, _strip_blocked_tools,
+    gate_browser_on_vision,
 )
 from agent.subagents.results import (
     _apply_summary_budget, _build_child_preserving_parent_tools, _run_child_lifecycle, _summarize_tool_arguments,
@@ -250,8 +251,6 @@ def _build_child_agent(
     subagent_id: Optional[str] = None,
     session_id: Optional[str] = None,
     expect_endpoint: Optional[tuple] = None,  # endpoint_identity it first ran on; a different one refuses
-    quota_admission: Any = None,  # agent.quota_routing.AgentPin from the child's own admission
-    child_session_db: Any = None,  # a worker child's store, already reserved with its quota admission
 ):
     """Build (don't run) a child AIAgent on the main thread. override_* (from delegation config) replace parent
     inheritance so children can run on a different provider:model pair. ``profile_home`` builds (and later runs,
@@ -305,12 +304,19 @@ def _build_child_agent(
         )
         # An inherited route re-resolves from the parent, which may have switched provider since: its transcript
         # must not continue on another backend (or send another provider's key to its endpoint).
-        if expect_endpoint is not None and endpoint_identity(rt["provider"], rt["base_url"]) != tuple(expect_endpoint):
+        if expect_endpoint is not None and endpoint_identity(
+                rt["provider"], rt["base_url"], rt.get("requested_provider")) != tuple(expect_endpoint):
             raise ValueError(
                 f"Subagent '{subagent_id}' ran on provider '{expect_endpoint[0]}', and its route now resolves to "
                 f"provider '{rt['provider']}' or a different endpoint (the parent switched since), so its "
                 "conversation cannot continue on the same backend. Spawn a new task instead."
             )
+        child_toolsets, child_disabled_toolsets, rt["fallback_model"] = gate_browser_on_vision(
+            child_toolsets, child_disabled_toolsets, toolsets, rt.get("fallback_model"),
+            provider=str(rt.get("provider") or ""), model=str(rt.get("model") or ""),
+            requested_provider=str(rt.get("requested_provider") or ""), base_url=str(rt.get("base_url") or ""))
+        if child_progress_cb is not None and hasattr(child_progress_cb, "toolsets"):
+            child_progress_cb.toolsets = child_toolsets  # events advertise the post-gate toolsets
         child_route = dict(child_model=rt.get("model"), child_provider=rt.get("provider"),
                            child_base_url=rt.get("base_url"), child_api_key=rt.get("api_key"))
         rt["service_tier"] = override_service_tier or _resolve_child_service_tier(
@@ -321,24 +327,22 @@ def _build_child_agent(
             inherit_parent_route=profile_home is None and not override_provider and not override_base_url,
         )
         parent_sid = getattr(parent_agent, "session_id", None)
-        from agent.incognito import is_incognito
-        private = (getattr(parent_agent, "incognito", False) is True) or is_incognito(parent_sid)
-        if child_session_db is None and not private:
-            child_session_db = _open_child_session_db(parent_agent)
         # Children run provider-less. Under compression.checkpoint_required the child arms the same gate
         # (read inside the delegated profile scope, as the child reads it) and would die at its first
         # compaction, so it inherits the provider, scoped as a fork. Cost: one initialize() per spawn.
         from agent.conversation_compression_checkpoint import checkpoint_required_from_config
 
         child_checkpoint_required = checkpoint_required_from_config()
-        child_persistence = _open_child_persistence(child_session_db)
+        child_session_db = _open_child_session_db(parent_agent)
+        child_persistence = None
         with delegated_child_context():
             try:
+                child_persistence = _open_child_persistence(child_session_db)
                 child = AIAgent(
                     **rt, max_iterations=max_iterations, prefill_messages=getattr(parent_agent, "prefill_messages", None),
                     enabled_toolsets=child_toolsets, disabled_toolsets=child_disabled_toolsets, quiet_mode=True,
                     ephemeral_system_prompt=child_prompt, log_prefix=f"[subagent-{task_index}]", platform="subagent",
-                    side_agent=True, **({"incognito": True} if private else {}),
+                    side_agent=True,
                     skip_context_files=True, skip_memory=not child_checkpoint_required,
                     memory_agent_context="subagent", clarify_callback=None,
                     thinking_callback=(
@@ -348,7 +352,6 @@ def _build_child_agent(
                     session_db=child_session_db, persistence=child_persistence, parent_session_id=parent_sid,
                     request_overrides=request_overrides or {},
                     session_id=session_id or getattr(child_session_db, "reserved_session_id", None),
-                    quota_admission=quota_admission,
                     tool_progress_callback=child_progress_cb,
                     iteration_budget=None,  # fresh budget per subagent
                     # A profile route carries that profile's identity (its SOUL.md under the bound home).
@@ -370,15 +373,14 @@ def _build_child_agent(
             effective_requested_provider=rt.get("requested_provider"),
         )
     child._print_fn = getattr(parent_agent, "_print_fn", None)
-    if private:
-        with _quiet("Failed to bind child to parent private interval: %s"):
-            from agent.incognito_private_dir import bind_private_session, private_dir_for_session
-            parent_private_dir = private_dir_for_session(parent_sid)
-            bind_private_session(getattr(child, "session_id", None), parent_private_dir)
     # An inherited explicit pick stays explicit, so an orchestrator's own children keep it too.
     if profile_home is None and explicit_parent_reasoning(parent_agent) is not None:
-        rc = child.reasoning_config
-        child.reasoning_override = dict(rc) if isinstance(rc, dict) else rc
+        if getattr(child, "_fallback_activated", False):
+            # Constructor cooldown already switched the child to its spare.
+            child._pre_fallback_reasoning_override = rt["reasoning_config"]
+        else:
+            rc = child.reasoning_config
+            child.reasoning_override = dict(rc) if isinstance(rc, dict) else rc
     # An inherited launch key stays the child's credential too (#142362); a different key never matches it.
     child._launch_api_key = getattr(parent_agent, "_launch_api_key", None)
     _apply_child_cache_ttl(child)
@@ -422,13 +424,17 @@ def _build_child_agent(
         child._session_init_model_config["_delegate_from"] = parent_sid
         child._session_init_model_config[SUBAGENT_ID_KEY] = subagent_id
     child._delegate_profile_home = profile_home  # _ChildRun.await_child runs the conversation in this scope
-    from agent.quota_routing import pin_payload
     child._delegate_resume = {  # for action='continue'
         "goal": goal, "context": context, "toolsets": list(child_toolsets),
-        "quota_admission": pin_payload(quota_admission),
-        "endpoint": endpoint_identity(rt["provider"], rt["base_url"]),  # a digest: the URL may carry a key
+        # a digest: the URL may carry a key
+        "endpoint": endpoint_identity(rt["provider"], rt["base_url"], rt.get("requested_provider")),
+        # The model this route resolved, not child.model: construction may already have adopted a cooled
+        # primary's spare, and a continue rebuilds on the primary route, endpoint and credentials.
+        "model": rt["model"],
     }
-    if child_pool is not None:
+    # Construction may already have adopted a cooled primary's spare and bound that route's pool;
+    # the primary-route pool must not replace it, or the startup lease swaps a primary key into the spare.
+    if child_pool is not None and getattr(child, "_fallback_activated", False) is not True:
         child._credential_pool = child_pool
 
     _attach_child(parent_agent, child)  # interrupt propagation
@@ -559,6 +565,14 @@ def _route_overrides(route: Any) -> dict[str, Any]:
     }
 
 
+def _discard_built_children(children: list[tuple], parent_agent) -> None:
+    """A child built before a failed sibling is never handed to a runner: detach it and release
+    whatever it reserved (timers, transcripts, model clients) instead of leaking it."""
+    for _, _, built in children:
+        _detach_child(parent_agent, built)
+        _close_child(built, "Failed to close child after a failed sibling")
+
+
 def _build_children(
     task_list: list[dict[str, Any]], task_schemas: list[Optional[dict[str, Any]]], routes: list[Any], *,
     top_role: str, max_iterations: int, parent_agent,
@@ -578,57 +592,52 @@ def _build_children(
             continue  # refused by its backend: no child; its result entry is the refusal
         _task_schema = task_schemas[i] if i < len(task_schemas) else None
         _child_context = t.get("context")
-        if _task_schema is not None:
-            _child_context = append_output_contract(_child_context, _task_schema)
-        _quota_kwargs: dict[str, Any] = {}
         try:
-            from tools.delegate_tool_quota import admit_child
-            route, _quota_kwargs = admit_child(parent_agent, t, i, route, live_deleg_id) if rebuild is None else (route, {})
+            if _task_schema is not None:
+                _child_context = append_output_contract(_child_context, _task_schema)
             child = _build_child_preserving_parent_tools(
                 task_index=i, goal=t["goal"], context=_child_context, max_iterations=max_iterations,
                 task_count=len(task_list), parent_agent=parent_agent, role=_normalize_role(t.get("role") or top_role),
                 **_route_overrides(route),
                 # A spawn always inherits the parent's toolsets; a continued child keeps its own.
-                **{"toolsets": None, "model": route.creds["model"], **_quota_kwargs, **(rebuild[i] if rebuild else {})},
+                **{"toolsets": None, "model": route.creds["model"], **(rebuild[i] if rebuild else {})},
             )
-        except Exception as exc:
-            # A reservation the failed build never took over is this call's to retire.
-            reserved = _quota_kwargs.get("child_session_db")
-            if reserved is not None and not reserved._outbox_owner.closed:
-                with _quiet("Failed to retire an unused child reservation"):
-                    reserved.close()
+            # Registered before any post-build setup: a failure below (a route report, a progress
+            # tee, a resumed child's route write) must release child ``i`` too, not only 0..i-1.
+            children.append((i, t, child))
+            pin_child_service_tier(child, route.creds)
+            if isinstance(getattr(child, "_delegate_resume", None), dict):
+                child._delegate_resume["route"] = route
+            if _task_schema is not None:
+                with _quiet("Could not attach output schema to child %d", i):
+                    child._delegate_output_schema = _task_schema
+            # Validated per-task images; absent on image-less tasks, which keep the text-only goal turn.
+            _t_images = task_images[i] if task_images and i < len(task_images) else None
+            if _t_images:
+                with _quiet("Could not attach images to child %d", i):
+                    child._delegate_images = _t_images
+            # Tee progress events into the live transcript (wrapper keeps the
+            # _flush contract and swallows writer failures).
+            _writer = live_writers[i] if i < len(live_writers) else None
+            if _writer is not None:
+                child.tool_progress_callback = wrap_progress_callback(getattr(child, "tool_progress_callback", None), _writer)
+                child._live_transcript_path = str(_writer.path)
+            if route.report() is not None:
+                child._delegate_route = route.report()
+            if live_deleg_id:
+                child._delegation_id = live_deleg_id
+                _ident_ref = getattr(child, "_progress_identity_ref", None)
+                if isinstance(_ident_ref, dict):
+                    _ident_ref["delegation_id"] = live_deleg_id
+        except ValueError as exc:
             # An owner refusal can land mid-batch: the siblings built so far hold reservations.
-            for _, _, built in children:
-                _detach_child(parent_agent, built)
-                _close_child(built, "Failed to close child after a refused sibling")
-            if not isinstance(exc, ValueError):
-                raise
+            _discard_built_children(children, parent_agent)
             return [], str(exc)
-        pin_child_service_tier(child, route.creds)
-        if isinstance(getattr(child, "_delegate_resume", None), dict):
-            child._delegate_resume["route"] = route
-        if _task_schema is not None:
-            with _quiet("Could not attach output schema to child %d", i):
-                child._delegate_output_schema = _task_schema
-        # Validated per-task images; absent on image-less tasks, which keep the text-only goal turn.
-        _t_images = task_images[i] if task_images and i < len(task_images) else None
-        if _t_images:
-            with _quiet("Could not attach images to child %d", i):
-                child._delegate_images = _t_images
-        # Tee progress events into the live transcript (wrapper keeps the
-        # _flush contract and swallows writer failures).
-        _writer = live_writers[i] if i < len(live_writers) else None
-        if _writer is not None:
-            child.tool_progress_callback = wrap_progress_callback(getattr(child, "tool_progress_callback", None), _writer)
-            child._live_transcript_path = str(_writer.path)
-        if route.report() is not None:
-            child._delegate_route = route.report()
-        if live_deleg_id:
-            child._delegation_id = live_deleg_id
-            _ident_ref = getattr(child, "_progress_identity_ref", None)
-            if isinstance(_ident_ref, dict):
-                _ident_ref["delegation_id"] = live_deleg_id
-        children.append((i, t, child))
+        except Exception:
+            # Any other mid-batch failure (a full disk reserving a transcript, a failed child build)
+            # leaves the same reservations behind; nothing runs, so release every sibling first.
+            _discard_built_children(children, parent_agent)
+            raise
     return children, None
 
 
@@ -636,9 +645,12 @@ def _routes_for(task_list: list[dict[str, Any]], cfg: dict[str, Any], credential
                 parent_agent: Any) -> tuple[list[Any], Optional[str]]:
     """Per-task routes: an internal caller's explicit ``credentials_cfg`` (e.g. /review → auxiliary.review) owns
     every task's route; otherwise the active delegation provider decides each one."""
-    from agent.subagents.routes import resolve_task_routes, route_for_config
+    from agent.subagents.routes import resolve_task_routes, route_for_config, with_route_policy
     if credentials_cfg is None:
         return resolve_task_routes(task_list, cfg, parent_agent)
+    if credentials_cfg.get("_policy_only"):
+        routes, err = resolve_task_routes(task_list, cfg, parent_agent)
+        return [with_route_policy(r, credentials_cfg) for r in routes], err
     try:
         route = route_for_config(credentials_cfg, parent_agent)
     except ValueError as exc:
@@ -677,12 +689,11 @@ def _oneshot_spawn_budget(parent_agent: Any, requested: int) -> Optional[str]:
     return None
 
 
-from agent.incognito_agent import private_delegate
 from functools import wraps
 
 
 def _refused_for_hosted_agent(method):
-    """Refuse a hosted agent before anything reads the parent agent (the incognito scope inside does)."""
+    """Refuse a hosted agent before anything reads the parent agent."""
     @wraps(method)
     def wrapped(*args, **kwargs):
         from tools.context import host_feature_refusal
@@ -693,7 +704,6 @@ def _refused_for_hosted_agent(method):
 
 
 @_refused_for_hosted_agent
-@private_delegate
 def delegate_task(
     goal: Optional[str] = None, context: Optional[str] = None, tasks: Optional[list[dict[str, Any]]] = None,
     max_iterations: Optional[int] = None, role: Optional[str] = None, background: Optional[bool] = None,
@@ -708,10 +718,6 @@ def delegate_task(
     if parent_agent is None:
         return tool_error("delegate_task requires a parent agent context.")
 
-    from agent.incognito import is_incognito
-    private = (getattr(parent_agent, "incognito", False) is True) or is_incognito(getattr(parent_agent, "session_id", None))
-    if private and (is_truthy_value(background, default=False) or (action or "").strip().lower() == "resume"):
-        return tool_error("Durable async delegation is unavailable in incognito mode.")
     normalized_action = (action or "").strip().lower()
     if normalized_action == "continue":
         from agent.subagents.continuation import continue_subagent
@@ -796,14 +802,11 @@ def delegate_task(
     _live_home = _parent_live_home(parent_agent)
 
     from agent.subagents.live_log import create_live_transcripts
-    if private:
-        live_deleg_id, live_writers, live_paths = None, [None] * len(task_list), []
-    else:
-        live_deleg_id, live_writers, live_paths = create_live_transcripts(
-            task_list, context, model=creds.get("model"), provider=creds.get("provider"),
-            home=_live_home,
-        )
-    if refused and not private:
+    live_deleg_id, live_writers, live_paths = create_live_transcripts(
+        task_list, context, model=creds.get("model"), provider=creds.get("provider"),
+        home=_live_home,
+    )
+    if refused:
         _settle_refused_transcripts(refused, live_deleg_id, live_writers, _live_home)
     _announce_batch(parent_agent, len(task_list), live_deleg_id)
     origin = _capture_origin()

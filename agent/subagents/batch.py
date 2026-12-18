@@ -14,6 +14,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import Any, Dict, List, Optional
 
+from agent.promise_stop import FOLLOWUP_TIMING_FALLBACK
 from hermes_cli.observability.shared_metrics_loop import begin_delegation_run, finish_delegation_unit
 from agent.subagents.background import _new_delegation_id
 from tools.async_delegation_completion import record_unit_child
@@ -116,7 +117,7 @@ def _report_child_done(parent_agent, spinner_ref, entry, tag, task_labels, n_tas
         with _quiet("Spinner update_text failed: %s"):
             spinner_ref.update_text(f"🔀 {'[' + tag + '] ' if tag else ''}{remaining} task{'s' if remaining != 1 else ''} remaining")
 
-def _record_finished_child(batch: _Batch, entry: Any, honor_parent_interrupt: bool) -> None:
+def _record_finished_child(batch: _Batch, entry: Any, honor_parent_interrupt: bool) -> Optional[str]:
     """Detached (background) unit: durably record a child on the unit's own row the moment it finishes, so an owner
     death before the unit's join — or anywhere before its durable completion write, the whole remaining window for a
     one-child unit — loses only children still running, never finished work (#116000). Best-effort by construction:
@@ -129,7 +130,8 @@ def _record_finished_child(batch: _Batch, entry: Any, honor_parent_interrupt: bo
         sid = getattr(child, "_subagent_id", None)
         if isinstance(sid, str) and sid:
             entry.setdefault("subagent_id", sid)
-        record_unit_child(batch.unit_id, entry)
+        return record_unit_child(batch.unit_id, entry)
+    return None
 
 
 def _waiting_on_resume(entry: dict[str, Any]) -> bool:
@@ -204,10 +206,10 @@ def _run_children_parallel(batch: _Batch, results: list, *, honor_parent_interru
                 entry = _entry_of(future, futures[future])
                 results.append(entry)
                 # Detached unit: a crash before the join must not lose children that already finished.
-                _record_finished_child(batch, entry, honor_parent_interrupt)
+                delivery = _record_finished_child(batch, entry, honor_parent_interrupt)
                 _report_child_done(parent_agent, spinner_ref, entry, _tag, task_labels, n_tasks, n_here - len(results))
                 if (not honor_parent_interrupt and batch.unit_id and entry.get("status") in SUBAGENT_FAILURE_STATUSES
-                        and len(results) < n_here and not _waiting_on_resume(entry)):
+                        and delivery != "dropped" and len(results) < n_here and not _waiting_on_resume(entry)):
                     # Detached unit, a sibling is still running: tell the parent NOW, not when the last one finishes.
                     # Durable child-failure notice, separate from the unit's final result (which is still delivered once). A child
                     # promised an automatic resume is not failed: it reports once, later (auto_resume).
@@ -259,9 +261,7 @@ def _execute_and_aggregate(batch: _Batch, *, honor_parent_interrupt: bool = True
         results.extend(batch.refused)
         results.sort(key=lambda r: r["task_index"])
     update_manifest_statuses(batch.live_deleg_id, results, home=batch.live_home)
-    from agent.incognito import is_incognito
-    if getattr(batch.parent_agent, "incognito", False) is not True and not is_incognito():
-        finish_delegation_unit(batch.task_list, results, background=not honor_parent_interrupt)
+    finish_delegation_unit(batch.task_list, results, background=not honor_parent_interrupt)
 
     combined: dict[str, Any] = {"results": results, "total_duration_seconds": total_duration}
     # The desktop delegate card joins live subagent state by this id; without it
@@ -387,12 +387,12 @@ def _batch_progress_token(child_agents: list[Any]) -> tuple:
             parts.append(None)
     return tuple(parts), in_tool
 
-# A completion wake fires only when the work ends, so a user told "when it finishes" can wait an hour
-# in silence. The parent arms its own silent check and does not name a time to the user.
+# Completion and noncompletion need separate signals. Timing belongs to the response rules.
 _WAITING_USER_NOTE = (
-    "Nothing wakes you before the work ends, and that can take over an hour. If a user is waiting on this result, "
-    "schedule a silent one-shot check about 15 min out (cron job delivering to this chat and thread, in this turn), "
-    "doubling each time it finds the work still running. Do not tell the user a check-in time."
+    "A completion notice cannot detect a stall. If a user is waiting, verify independent coverage. "
+    "If missing, schedule a silent one-shot check for this chat and thread now and follow the response timing rules. "
+    f"{FOLLOWUP_TIMING_FALLBACK} "
+    "Do not tell the user a check-in time."
 )
 
 _BACKGROUND_NOTES = {
@@ -579,6 +579,30 @@ def _reject_inline_recovery(batch: _Batch) -> Optional[str]:
     return json.dumps({"status": "rejected", "error": error}, ensure_ascii=False)
 
 
+def _background_dispatch_result(
+    batch: _Batch, dispatched: list[tuple[_Batch, str]], queued: list[tuple[_Batch, str]], inline_results: list[dict],
+) -> str:
+    if queued and not dispatched:
+        payload = _dispatched_payload(batch, queued, include_controls=False)
+        if len(queued) == 1:
+            payload["delegation_id"] = queued[0][1]
+        payload["queued_units"] = [uid for _, uid in queued]
+        payload["status"] = "queued"
+        payload["note"] = (
+            "The delegation is queued because the async pool is at capacity. It will start automatically "
+            "when a slot frees, and its result will re-enter the conversation. Do not poll or re-dispatch it. "
+            "Queued units are controlled by their delegation_id, not a subagent_id. " + _WAITING_USER_NOTE
+        )
+        payload["queue_reason"] = "async pool capacity"
+        return json.dumps(payload, ensure_ascii=False)
+    payload = _dispatched_payload(batch, dispatched, include_controls=not queued)
+    if queued:
+        payload["queued_units"] = [uid for _, uid in queued]
+    if inline_results:
+        payload["inline_results"] = inline_results
+    return json.dumps(payload, ensure_ascii=False)
+
+
 def _dispatch_background(batch: _Batch) -> str:
     """Dispatch the call as independent async units (see ``_units_of``) and return the tool result JSON. Every unit
     of one call shares ONE pool slot (``slot_key``), so grouping never changes capacity accounting. A full pool
@@ -646,6 +670,11 @@ def _dispatch_background(batch: _Batch) -> str:
                 rejected_unit.unit_id = rejected_unit_id = rejected_unit_id or _new_delegation_id()
                 rejected_units.append(rejected_unit_id)
             reason = dispatch.get("exit_reason") or ("retry_budget" if dispatch.get("no_inline_fallback") else "capacity")
+            if batch.detached_only and not dispatched and not queued:
+                for _, _, child in batch.children:
+                    # A refused automatic retry is refunded by the scheduler, unless explicitly stopped.
+                    if getattr(child, "_delegate_stop_requested", False) is not True:
+                        child._delegate_claim = None
             for rejected_unit in units[k:]:
                 _cleanup_unit(
                     rejected_unit, dispatch.get("error", "Async delegation was rejected"),
@@ -685,31 +714,16 @@ def _dispatch_background(batch: _Batch) -> str:
                        k + 1, len(units), dispatch.get("error"))
         _restore_parent_cancellation(unit)
         inline_results.extend(_execute_and_aggregate(unit)["results"])
-    if queued and not dispatched:
-        payload = _dispatched_payload(batch, queued, include_controls=False)
-        if len(queued) == 1:
-            payload["delegation_id"] = queued[0][1]
-        payload["queued_units"] = [uid for _, uid in queued]
-        payload["status"] = "queued"
-        payload["note"] = (
-            "The delegation is queued because the async pool is at capacity. It will start automatically "
-            "when a slot frees, and its result will re-enter the conversation. Do not poll or re-dispatch it. "
-            "Queued units are controlled by their delegation_id, not a subagent_id."
-        )
-        payload["queue_reason"] = "async pool capacity"
-        return json.dumps(payload, ensure_ascii=False)
-    payload = _dispatched_payload(batch, dispatched, include_controls=not queued)
-    if queued:
-        payload["queued_units"] = [uid for _, uid in queued]
-    if inline_results:
-        payload["inline_results"] = inline_results
-    return json.dumps(payload, ensure_ascii=False)
+    return _background_dispatch_result(batch, dispatched, queued, inline_results)
 
 def _refuse_detached_only(batch: _Batch, why: str, *, cleaned: bool = False) -> str:
     """A detached-only batch that cannot detach: nothing ran, its children are released."""
     from tools.registry import tool_error
     if not cleaned:
         for _, _, child in batch.children:
+            # The scheduler refunds this refusal. A separate hand-back would clear its claim first.
+            if getattr(child, "_delegate_stop_requested", False) is not True:
+                child._delegate_claim = None
             _release_unstarted_child(batch, child)
     return tool_error(f"Not continued: {why}.")
 
@@ -720,11 +734,9 @@ def _run_batch(batch: _Batch, background: bool) -> str:
     if not background and (rejection := _reject_inline_recovery(batch)):
         return rejection
     # Every unit of this call shares task_list, so its last joined unit emits the call's one row.
-    from agent.incognito import is_incognito
-    if getattr(batch.parent_agent, "incognito", False) is not True and not is_incognito():
-        begin_delegation_run(
-            batch.task_list, subagents=len(batch.children), depth=getattr(batch.parent_agent, "_delegate_depth", 0) + 1,
-        )
+    begin_delegation_run(
+        batch.task_list, subagents=len(batch.children), depth=getattr(batch.parent_agent, "_delegate_depth", 0) + 1,
+    )
     if batch.detached_only or (background and not session_joins_delegation(batch.parent_agent)):
         return _dispatch_background(batch)
     return json.dumps(_execute_and_aggregate(batch), ensure_ascii=False)

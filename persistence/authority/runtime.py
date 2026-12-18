@@ -8,20 +8,15 @@ Owner checks arrive as data: ``live_guard`` is the gateway's runtime-coordinatio
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypeVar, runtime_checkable
+from typing import Any, ClassVar, Literal, Protocol, runtime_checkable
 
 from ..core.canonical import canonical_json
 from ..core.errors import AuthorityRefusal
 from ..core.identity import SessionId
 from .admissions import GateRefusal
 from .vocabulary import OwnerRule, admission_fingerprint
-
-if TYPE_CHECKING:
-    from ..conversation.messages import ConversationMessage
-
-_T = TypeVar("_T")
 
 __all__ = [
     "COMPACTED_TARGET_DETAIL",
@@ -77,7 +72,7 @@ METADATA_FIELDS: Mapping[str, type] = {"title": str, "archived": bool, "hidden":
 COMPACTED_TARGET_DETAIL = "compacted: target user message was summarized when the session was compressed"
 
 # The values of ``hermes_constants.VALID_REASONING_EFFORTS``.
-_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 _COMPRESS_FIELDS: Mapping[str, type] = {"focus": str, "preview": bool, "partial": bool, "keep_last": int}
 # Operations whose mutation requires ``expected_generation``.
 _GENERATION_REQUIRED = frozenset({"delete", "rewind", "reset", "branch", "model", "compress"})
@@ -264,8 +259,13 @@ class Rename(_Command):
     """``rename``: the user's title, written on the live tip of the addressed row's compression chain (the receipt's ``title`` is the tip's). A committed write advances the revision of every row of that lineage and of a row the uniqueness rule freed the name from; a title that sanitizes to empty clears every row of the lineage under the same title rules, so the hidden canonical Bot Chat refuses. ``sidebar``'s ``title`` writes the same way."""
 
     title: str
+    #: The chat of a Desktop voice call the live voice answered itself (its spoken lines are client display rows,
+    #: never messages): the title is written at ``derived`` authority (a later turn's auto-title may replace it; a
+    #: name another chat holds takes the next ``#N``) and the row is marked ``_voice_chat`` in ``model_config``,
+    #: which the listing's message floor admits with no message.
+    voice_chat: bool | None = None
     operation: ClassVar[str] = "rename"
-    _keys: ClassVar[tuple[str, ...]] = ("title",)
+    _keys: ClassVar[tuple[str, ...]] = ("title", "voice_chat")
 
 
 @dataclass(frozen=True, slots=True)
@@ -415,16 +415,24 @@ def _parse_metadata(operation: str, payload: dict[str, Any]) -> MutationCommand:
     allowed_sidebar = METADATA_FIELDS.keys() | {"project_membership"}
     if operation == "sidebar":
         valid = bool(payload) and not set(payload) - allowed_sidebar
+    elif operation == "rename" and "voice_chat" in payload:
+        # A voice chat is listed with no messages, so it needs a name to be listed by.
+        valid = (
+            set(payload) == {"title", "voice_chat"}
+            and payload["voice_chat"] is True
+            and isinstance(payload["title"], str)
+            and payload["title"].strip() != ""
+        )
     else:
         valid = operation in required and set(payload) == required[operation]
     if not valid:
         raise AuthorityRefusal("invalid_params")
     membership = parse_project_membership(payload["project_membership"]) if "project_membership" in payload else None
-    scalars = {key: value for key, value in payload.items() if key != "project_membership"}
+    scalars = {key: value for key, value in payload.items() if key not in {"project_membership", "voice_chat"}}
     if any(type(value) is not METADATA_FIELDS[key] for key, value in scalars.items()):
         raise AuthorityRefusal("invalid_params")
     if operation == "rename":
-        return Rename(scalars["title"])
+        return Rename(scalars["title"], payload.get("voice_chat"))
     if operation == "archive":
         return Archive(scalars["archived"])
     return Sidebar(**scalars, project_membership=membership)
@@ -604,8 +612,8 @@ class SessionRuntimeRepository(Protocol):
 
     # Writes
 
-    def begin_epoch(self, *, instance_id: str, successor: bool = False) -> int:
-        """Advance the store's authority epoch (1 on first acquisition), record ``instance_id`` as holder, return it. ``successor`` is passed only by a zero-cut promotion: its predecessor still holds the sibling gateway slot while it finishes its in-flight turns, so that holder does not refuse the bump. The bump is a takeover and an owner captures the epoch once at boot, so the caller must own the profile: while another process holds the profile's gateway ownership the bump raises ``AuthorityRefusal('ownership_conflict', field='runtime_epoch')`` and the epoch is unchanged; a reservation this process holds is granted. A store with no profile directory (the reference backend) has no owner to fence out and never refuses."""
+    def begin_epoch(self, *, instance_id: str) -> int:
+        """Begin the reserved owner’s epoch and return the new generation, starting at 1."""
         ...
 
     def prepare_mutation(self, epoch: int, *, principal_id: str, session_id: str, request_id: str, expected_revision: int, command: MutationCommand, expected_generation: int | None = None, live_guard: GateRefusal | None = None) -> LocalSnapshot | MutationOutcome:
@@ -661,10 +669,6 @@ class SessionRuntimeRepository(Protocol):
 
     def end_after_settlement(self, epoch: int, *, session_id: str, admission_id: str, generation: int, admission_epoch: int, reason: str) -> bool:
         """One conditional end: the epoch is current, ``runtime_generation`` is ``generation``, the admission is terminal on this session at ``(generation, admission_epoch)``, nothing on the session is pending, the row is open. Every miss is False."""
-        ...
-
-    def enter_privacy(self, session_id: str, publish: Callable[[tuple[ConversationMessage, ...]], _T]) -> _T:
-        """Run ``publish(prefix)`` once, while no durable write can begin, and return what it returns: the privacy boundary of an incognito interval. ``prefix`` is the session's saved conversation, as ``MessageRepository.read_conversation`` reads its compression tip with ``repair_alternation``. Before ``publish``, in the same exclusion: ``storage_unavailable`` on a read-only or closed store (never reopened under the boundary), then ``session_busy`` while the session's runtime lineage (the id, its local conversation's segments, its compression chain in both directions) has a worker execution registered, running or unknown, or an admission queued, started or unknown. ``publish`` runs with the store's writer exclusion and the process's privacy transition held, so a write admitted before the boundary has committed and one after it sees what ``publish`` registered; it must not call the store. A refusal or a raise from ``publish`` writes nothing. Writes nothing itself."""
         ...
 
     # Reads

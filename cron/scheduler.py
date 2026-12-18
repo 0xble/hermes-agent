@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, UTC
 
 # fcntl is Unix-only; Windows uses msvcrt
@@ -574,7 +574,7 @@ from cron.executions import (
     record_delivery_outcome, recover_interrupted_executions, settle_unstarted_execution, terminalize_dead_owner)
 from cron.scheduler_liveness import (
     ExecutionProgressStamper, _inactivity_watchdog_loop, raise_inactivity_timeout)
-from cron.scheduler_worker_failure import finish_interrupted_run
+from cron.scheduler_worker_failure import UNTERMINATED_WORKER_ERROR_PREFIX, finish_interrupted_run
 from cron.scheduler_bookkeeping import (
     _BoundedCronSessionDB, _classify_delivery_outcome, end_and_release_cron_session)
 from cron.fire_claim_loss import adopt_worker_fire_claim, record_discarded_result
@@ -1840,8 +1840,7 @@ def _blocked_config_result(job_id: str, job_name: str, _pf_reason: str) -> tuple
     return False, blocked_doc, "", f"{marker} {_pf_reason}"
 
 
-def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig, pin_fence: Any = None,
-                         mapping_chain: Optional[list] = None) -> tuple[dict, str]:
+def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[dict, str]:
     """Resolve the runtime, walking the fallback chain on auth/transient-network errors. Returns
     ``(runtime, model)``; provider+model swap atomically (never swap only the provider while keeping
     a paid primary model). Provider precedence: per-job pin > cron.model_provider > persisted
@@ -1871,8 +1870,6 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig, pin_fence: 
         chain = _job_fallback_chain(job, jc.cfg) or [] if (
             not _job_route_pinned(job) or owns_chain
         ) else []
-        if mapping_chain is not None:
-            chain = mapping_chain
         logger.warning(
             "Job '%s': primary provider resolve failed (%s: %s), %s",
             job_id, "auth" if is_auth else "transient network", resolve_exc,
@@ -1885,9 +1882,6 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig, pin_fence: 
             fb_provider = str(entry.get("provider") or "").strip()
             fb_model = str(entry.get("model") or "").strip()
             if not fb_provider or not fb_model:
-                continue
-            if pin_fence is not None and not pin_fence.allows(fb_provider, fb_model):
-                logger.info("Job '%s': fallback %s/%s refused by the quota family fence", job_id, fb_provider, fb_model)
                 continue
             try:
                 from hermes_cli.fallback_config import effective_runtime_provider, fallback_entry_runtime_kwargs
@@ -2342,49 +2336,9 @@ class _CronAgentSetup:
     fallback_model: Any = None
     credential_pool: Any = None
     fallback_notice: Optional[str] = None
-    quota_pin: Any = None
-    quota_chain: Any = None
 
 
-CRON_MAPPING = "automation"
-
-
-def _admit_cron_route(job: dict, job_id: str, jc: _CronJobConfig, setup: _CronAgentSetup,
-                      session_db: Any = None) -> _CronJobConfig:
-    """Session-start pace pick for one fire, before resolution walks any fallback chain. An unpinned job
-    runs the ``automation`` mapping when one is configured, and is paced among that mapping's band."""
-    from agent import quota_routing as qr
-    if not qr.enabled(jc.cfg) or _job_route_pinned(job):
-        return jc
-    from gateway.session_cron import current_execution
-    execution = current_execution()
-    owns_execution = execution is not None and execution[2] == job_id and bool(execution[3])
-    model_cfg = jc.model_cfg if isinstance(jc.model_cfg, dict) else {}
-    provider = jc.cron_default_provider or str(model_cfg.get("provider") or "")
-    from hermes_cli.kanban_mapping import mapping_names
-    chain = (qr.chain_for_mapping(CRON_MAPPING, jc.cfg, provider) if CRON_MAPPING in mapping_names(jc.cfg)
-             else qr.single_chain(provider, jc.model, jc.cfg))
-    key = (job_id, str(execution[3])) if owns_execution else ()
-    work = qr.Work(qr.Surface.CRON, key, chain.name or "cron", execution[1] if owns_execution else None, False,
-                   chain.routes, chain.band)
-    # The run's canonical owner store; without one the session starts on the chain's first entry.
-    admitted = qr.admit(work, jc.cfg, session_db)
-    setup.quota_pin = qr.agent_pin(admitted, jc.cfg, work.key)
-    route = qr.require_route(admitted)
-    if route is None:
-        return jc
-    if chain.name:
-        setup.quota_chain = chain.fallbacks(route)
-    from hermes_cli.model_alias_runtime import AliasRoute
-    # A replayed route the edited mapping no longer lists keeps none of another entry's endpoint or key.
-    index = chain.index_of(route)
-    entry = chain.entries[index] if index is not None else {}
-    selected = AliasRoute("", route.provider, route.model, route.reasoning_effort or "",
-                          str(entry.get("base_url") or ""), str(entry.get("api_key") or "")) if chain.name else jc.route
-    return replace(jc, model=route.model, cron_default_provider=route.provider, route=selected)
-
-
-def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc, session_db: Any = None) -> _CronAgentSetup:
+def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _CronAgentSetup:
     """Resolve model/runtime/reasoning/pool for the run, in the original gate order: exfil guard ->
     preflight (may block) -> runtime (+ fallback chain) -> credential pool -> MCP."""
     _cfg = jc.cfg
@@ -2406,11 +2360,7 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc, session
     if setup.blocked is not None:
         return setup
 
-    jc = _admit_cron_route(job, job_id, jc, setup, session_db)
-    from agent.quota_routing import Fence
-    pin = setup.quota_pin
-    fence = Fence(pin.route, jc.cfg) if pin is not None and pin.route is not None else None
-    setup.runtime, setup.model = _resolve_job_runtime(job, job_id, jc, fence, setup.quota_chain)
+    setup.runtime, setup.model = _resolve_job_runtime(job, job_id, jc)
     setup.fallback_notice = setup.runtime.pop("_fallback_notice", None)
     setup.reasoning_config = _resolve_job_reasoning_config(
         job, _cfg if isinstance(_cfg, dict) else {}, str(setup.model),
@@ -2418,10 +2368,7 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc, session
     )
     # Mid-run provider ladder: same rule as resolution above. A pinned job cannot
     # borrow the global chain, but may use the explicitly declared cron chain.
-    setup.fallback_model = setup.quota_chain if setup.quota_chain is not None else _job_fallback_chain(job, _cfg)
-    if setup.quota_pin is not None and setup.quota_pin.route is not None:
-        from agent.quota_routing import Fence
-        setup.fallback_model = Fence(setup.quota_pin.route, _cfg).filter(setup.fallback_model or [])
+    setup.fallback_model = _job_fallback_chain(job, _cfg)
     setup.credential_pool = _load_credential_pool(setup.runtime, job_id)
     # MCP servers must be registered before AIAgent is constructed.
     _init_cron_mcp_tools(job_id)
@@ -2453,7 +2400,6 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
         prefill_messages=setup.prefill_messages,
         fallback_model=setup.fallback_model,
         model_pinned=_job_route_pinned(job),
-        quota_admission=setup.quota_pin,
         fallback_chain_owned=(
             cron_cfg.get("fallback_providers") is not None
         ),
@@ -2587,7 +2533,7 @@ def run_job(
         jc = _load_cron_job_config(job, job_id, job_name)
         _cfg = jc.cfg
         model = jc.model
-        setup = _resolve_cron_agent_setup(job, job_id, job_name, jc, _session_db)
+        setup = _resolve_cron_agent_setup(job, job_id, job_name, jc)
         if setup.blocked is not None:
             return _merge_script_failure(setup.blocked, script_error, job=job)
         model = setup.model
@@ -4220,6 +4166,34 @@ def _launch_external_cron_worker(job: dict) -> bool:
     )
 
 
+def _settle_unterminated_worker_execution(execution_id: str, detail: str) -> bool:
+    """Close this worker's adopted attempt when ``run_one_job`` returned without a terminal row.
+
+    Every return is supposed to follow a terminal write. One that does not leaves the row ``running``
+    under an owner that is about to exit 0, which the gateway can only file as ``unknown`` (#7709).
+    The worker is the one process that knows it took such an exit, so it records the failed attempt and
+    the caller exits non-zero. A raise already exits non-zero and keeps its stderr-tail ``unknown``
+    contract, except ``SystemExit(0)``. True when the worker must fail.
+    """
+    try:
+        record = get_execution(execution_id)
+        if record and record.get("status") in _TERMINAL_STATES:
+            return False
+        if not record or record.get("status") not in ("claimed", "running"):
+            logger.error("Cannot verify terminal state for cron execution %s", execution_id)
+            return True
+        logger.error(
+            "Cron external worker ending without a terminal state for execution %s (%s); "
+            "recording a failed attempt", execution_id, detail)
+        finish_execution(
+            execution_id, success=False,
+            error=f"{UNTERMINATED_WORKER_ERROR_PREFIX}{detail}); side effects may have run.")
+        return True
+    except Exception:
+        logger.exception("Could not settle unterminated cron execution %s", execution_id)
+        return True
+
+
 def _run_external_worker_payload(payload_path: Path, ack_path: Path) -> bool:
     """Adopt and execute one gateway-dispatched cron payload.
 
@@ -4339,9 +4313,21 @@ def _run_external_worker_payload(payload_path: Path, ack_path: Path) -> bool:
                     completed = run_one_job(
                         job, adapters=None, loop=None, verbose=False,
                         cancel_event=cancel_event, hard_wall_fence=watchdog_stop)
+                except SystemExit as exc:
+                    # A clean-looking exit mid-run would leave the gateway nothing but "exited with
+                    # status 0" over a ``running`` row. Other raises already exit non-zero.
+                    if exc.code in (0, None):
+                        _settle_unterminated_worker_execution(
+                            execution_id, "worker called exit(0) before a terminal state")
+                        raise SystemExit(1) from exc
+                    raise
                 finally:
                     cancel_stop.set()
                     cancel_watcher.join(timeout=1)
+                if _settle_unterminated_worker_execution(
+                        execution_id, f"run_one_job returned {completed!r} without a terminal state"):
+                    # Keep stderr: the gateway reads its tail if the settlement did not land.
+                    return False
                 with contextlib.suppress(OSError):
                     ack_path.with_suffix(".stderr").unlink(missing_ok=True)
                 return completed
@@ -4854,31 +4840,51 @@ from cron.scheduler_preflight import (
 )
 
 
-# `python -m cron.scheduler` entry: MUST stay below the split-module imports so the worker /
-# tick paths see every name they need.
-if __name__ == "__main__":
+def _external_worker_main() -> int:
+    finish_worker_boot()  # may relaunch: before the payload is read and the ack published
+    import argparse
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--external-worker-file", type=Path, required=True)
+    parser.add_argument("--ack-file", type=Path, required=True)
+    args = parser.parse_args()
+    # The gateway spawns this worker with stdout on DEVNULL and stderr on a
+    # capture file it only reads back if we die before the ack; without a
+    # log handler every adoption/ack failure below would otherwise be
+    # invisible to the persistent log.
+    try:
+        from hermes_logging import setup_logging
+
+        setup_logging(hermes_home=_get_hermes_home(), mode="cron")
+    except Exception:
+        logger.exception("Cron external worker could not set up its log handler")
+    return 0 if _run_external_worker_payload(args.external_worker_file, args.ack_file) else 1
+
+
+def _main() -> int:
+    """``python -m cron.scheduler`` body, run from the canonical ``cron.scheduler`` module."""
     if "--external-worker-file" in sys.argv:
-        finish_worker_boot()  # may relaunch: before the payload is read and the ack published
-        import argparse
-
-        parser = argparse.ArgumentParser(add_help=False)
-        parser.add_argument("--external-worker-file", type=Path, required=True)
-        parser.add_argument("--ack-file", type=Path, required=True)
-        args = parser.parse_args()
-        # The gateway spawns this worker with stdout on DEVNULL and stderr on a
-        # capture file it only reads back if we die before the ack; without a
-        # log handler every adoption/ack failure below would otherwise be
-        # invisible to the persistent log.
         try:
-            from hermes_logging import setup_logging
-
-            setup_logging(hermes_home=_get_hermes_home(), mode="cron")
-        except Exception:
-            pass
-        raise SystemExit(
-            0 if _run_external_worker_payload(args.external_worker_file, args.ack_file) else 1
-        )
+            return _external_worker_main()
+        except SystemExit as exc:
+            # Boot, profile hooks and cleanup can exit outside the adopted job body.
+            if exc.code is None or (isinstance(exc.code, int) and exc.code % 256 == 0):
+                logger.error("Cron worker exited before confirming a terminal result")
+                raise SystemExit(1) from exc
+            raise
     from hermes_agent.compat import install as _install_compat
 
     _install_compat()
     tick(verbose=True, headless=True)
+    return 0
+
+
+# `python -m cron.scheduler` entry: MUST stay below the split-module imports so the worker /
+# tick paths see every name they need. ``cron/__init__.py`` already imported this module as
+# ``cron.scheduler``, so runpy executes the file a second time as ``__main__``: that copy holds its
+# own locks, registries and interrupt flags, which the split modules (``from cron import scheduler``)
+# never see. Run the canonical module instead of this duplicate.
+if __name__ == "__main__":
+    from cron import scheduler as _canonical_scheduler
+
+    raise SystemExit(_canonical_scheduler._main())

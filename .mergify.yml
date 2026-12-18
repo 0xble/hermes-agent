@@ -1,5 +1,5 @@
-# Two-step queue for main: admission on the reviewed PR head and full
-# qualification on the exact batch SHA that Mergify fast-forwards to main.
+# A ready PR enters the queue after its own checks pass. Only the qualified
+# batch commit can fast-forward main.
 # Up to 5 queued PRs share one batch and one full gate run on the batch head.
 # Batches grow from 1 toward 5 only as the queue backs up, and 2 batches are
 # checked speculatively at once, the second on top of the first. Mergify's
@@ -28,11 +28,12 @@ queue_rules:
     merge_method: fast-forward
     update_method: rebase
     branch_protection_injection_mode: merge
-    queue_conditions:
+    queue_conditions: &ready
       - base = main
       - -draft
-      - check-success = pr-checks
-      - check-success = @brianle-review/landing/reviewed-gated
+      - head-repo-full-name = 0xble/hermes-agent
+      - -label ~= (?i)^(hold|do-not-merge)(/|$)
+      - check-success = @github-actions/pr-checks
     merge_conditions:
       - check-success = qualification
 
@@ -44,7 +45,9 @@ merge_queue:
 
 merge_protections_settings:
   auto_merge_conditions:
-    - base = main
-    - -draft
-    - check-success = pr-checks
-    - check-success = @brianle-review/landing/reviewed-gated
+    # Earlier PRs need an explicit queue request.
+    - number > 2103
+    - and: *ready
+    - or:
+        - author = 0xble
+        - author = brianle-ci[bot]

@@ -1356,10 +1356,6 @@ class MessageRepository(Protocol):
         """Both resume projections from one read, each equal to its separate ``read_conversation``."""
         ...
 
-    def read_resident_conversation(self, session_id: SessionId) -> tuple[ConversationMessage, ...]:
-        """``read_conversation`` of the session alone with ``repair_alternation``, for an observer that must neither open nor wait on the store: read only through a store this handle already opened, while no write or incognito privacy boundary holds it. ``StoreContention`` while one does, ``StoreUnavailable`` when the handle has no open store; never opens, reopens or borrows another connection, and writes nothing."""
-        ...
-
     def assert_resume_safe(self, session_id: SessionId, *, max_messages: int, tip_only: bool = False) -> int:
         """Count the rows a resume would load (the lineage display set, or with ``tip_only`` the tip's active rows) up to ``max_messages + 1`` and raise ``ResumeTooLarge`` above the limit. ``max_messages`` 0 returns 0 without counting; a negative limit is a ``ValueError``."""
         ...

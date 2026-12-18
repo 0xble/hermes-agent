@@ -177,6 +177,8 @@ VALID_HOOKS: set[str] = {
     # provider, model, language, prompt, source. Return None or a dict mutating prompt/language/
     # model (registration order, last-writer-wins; file_path is read-only).
     "pre_transcription",
+    # Synchronous veto before a new card is inserted, including decomposed children.
+    "kanban_task_pre_create",
     # Kanban task observers (hermes_cli.kanban_db), fired AFTER the DB commit so a slow plugin never
     # holds the SQLite write lock; returns ignored. claimed fires in the DISPATCHER right before
     # spawn; completed/blocked fire in the WORKER (or whichever process drove it). Kwargs: task_id,
@@ -227,11 +229,17 @@ VALID_HOOKS: set[str] = {
     # post_curator_run: after a curator pass wrote logs/curator/<run>/ (run.json + REPORT.md). Kwargs:
     # run_dir, run_json_path, report_md_path, dry_run. Observer; returns ignored.
     "post_curator_run",
+    # pre_background_review: once per AUTOMATIC memory/skill review (never /refine), after the fork is
+    # built and before its first request. Kwargs: model, provider (the fork's resolved runtime; no
+    # fallback chain), routed, parent_model, parent_provider, review_memory, session_id, platform.
+    # Return {"action": "skip_skills"} to skip a skill-only review or run a memory/combined one
+    # memory-only (skill_manage undispatchable). Fail-open.
+    "pre_background_review",
 }
 
 # Hooks whose directive the shell-hook response parser has no channel for. VALID_HOOKS doubles as
 # the shell-hook allow-list, so these are refused loudly instead of having output silently ignored.
-SHELL_UNSUPPORTED_HOOKS: set[str] = {"transform_api_error_classification"}
+SHELL_UNSUPPORTED_HOOKS: set[str] = {"transform_api_error_classification", "kanban_task_pre_create", "pre_background_review"}
 
 _env_enabled = env_var_enabled  # imported by plugins/memory
 
@@ -326,7 +334,6 @@ class PluginManager(PluginLoaderMixin, PluginDispatchMixin, PluginLedgerMixin):
         # Fallback hooks registered by a memory provider before general discovery.
         self._memory_hook_registrations: dict[tuple[str, str], list[PluginRegistration]] = {}
         self._middleware: dict[str, list[Callable]] = {}
-        self._incognito_callback_manifests: dict[int, list[tuple[Any, PluginManifest]]] = {}
         self._plugin_tool_names: set[str] = set()
         # tool name -> platforms its toolset defaults on for (``register_tool(default_platforms=...)``).
         self._plugin_platform_names: set[str] = set()
@@ -1424,22 +1431,7 @@ def _dispatch_pre_tool_call_hooks(
     details = _get_pre_tool_call_directive_details(tool_name, args, **hook_kwargs)
     block_msg = _resolve_block_from_details(
         details, tool_name, **{k: hook_kwargs.get(k, "") for k in ("turn_id", "tool_call_id", "session_id")})
-    if block_msg is None:
-        block_msg = _topic_title_refusal(tool_name, args if details.modified_args is None else details.modified_args)
     return (block_msg, details.modified_args)
-
-
-def _topic_title_refusal(tool_name: str, args: Optional[dict[str, Any]]) -> Optional[str]:
-    """Topic names proposed in briefs, and direct Telegram topic writes, follow the rule telegram_topic
-    enforces. Every dispatch path runs pre_tool_call hooks through here, so this is the one place a bad
-    name in a Kanban card, relay or delegation brief is refused before another agent acts on it."""
-    try:
-        from agent.title_rules import check_tool_call
-
-        return check_tool_call(tool_name, args or {})
-    except Exception:  # health: allow BLE001 -- a broken guard must never block every tool call
-        logger.exception("topic title guard failed for %s", tool_name)
-        return None
 
 
 def get_pre_verify_continue_message(

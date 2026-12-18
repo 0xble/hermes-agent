@@ -157,7 +157,7 @@ def test_wire_cue_is_scoped_to_empty_internal_recovery(harness, retry, kind, con
     with silence_retry_prompt(agent, TurnContext(silence_retry=retry)):
         wire, _ = build_api_messages(
             agent, messages, current_turn_user_idx=1, ext_prefetch_cache="",
-            plugin_user_context="", moa_config=None, active_system_prompt="Fixed system prompt.",
+            plugin_user_context="", active_system_prompt="Fixed system prompt.",
         )
         assert wire[-1]["role"] == "user"
         if expect_cue:

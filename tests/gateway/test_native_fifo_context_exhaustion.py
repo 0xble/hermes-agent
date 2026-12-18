@@ -18,23 +18,26 @@ from tests.fakes.runtime_owner import initialize_session_authority
 from gateway.session_ingress_context import native_callback
 from hermes_constants import get_hermes_home
 from plugins.platforms.discord.adapter import DiscordAdapter
+from plugins.platforms.telegram.adapter import TelegramAdapter
 from persistence_assembly import close_stores_under
 
 _REAL_SCHEDULE = SessionAuthority._schedule
 
 
 @pytest_asyncio.fixture
-async def native(monkeypatch):
-    monkeypatch.setenv("DISCORD_ALLOWED_USERS", "42")
+async def native(monkeypatch, request):
+    platform = getattr(request, "param", Platform.DISCORD)
+    adapter_cls = {Platform.TELEGRAM: TelegramAdapter, Platform.DISCORD: DiscordAdapter}[platform]
+    monkeypatch.setenv(f"{platform.value.upper()}_ALLOWED_USERS", "42")
     monkeypatch.setattr(SessionAuthority, "_schedule", lambda self, ref: None)
     runner = GatewayRunner(GatewayConfig())
-    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="fixture-token", typing_indicator=False))
+    adapter = adapter_cls(PlatformConfig(enabled=True, token="fixture-token", typing_indicator=False))
 
     async def send(chat_id, content, reply_to=None, metadata=None):
         return SendResult(success=True, message_id="fixture-reply")
 
     monkeypatch.setattr(adapter, "send", send)
-    runner.adapters = {Platform.DISCORD: adapter}
+    runner.adapters = {platform: adapter}
     authority = await initialize_session_authority(runner, profile_id="default", instance_id="fixture")
     runner._wire_adapter_handlers(adapter)
     source = adapter.build_source(chat_id="42", chat_type="dm", user_id="42")

@@ -127,7 +127,7 @@ def _assert_delete_commits_in_one_write_then_reclaims(store: Any, call: Any) -> 
     finally:
         del holder._execute_write
     owned = [i for i, name in enumerate(writes)
-             if name.startswith(("execute_owned_write.", "prepare_owned_write."))]
+             if name == "mutate_runtime_session.<locals>.write"]
     assert owned == [0], writes  # the delete's commit: exactly one write, the first
     assert len(writes) > 1, writes  # the reclaim: separate writes after the commit
 

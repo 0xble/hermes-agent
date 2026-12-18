@@ -163,6 +163,7 @@ def test_explicit_pick_stays_explicit_for_grandchildren(MockAgent, mock_cfg):
     mock_cfg.return_value = {"max_iterations": 50, "reasoning_effort": "medium"}
     child_agent = MagicMock()
     child_agent.reasoning_config = dict(XHIGH)
+    child_agent._fallback_activated = False
     MockAgent.return_value = child_agent
 
     parent = _make_mock_parent()

@@ -133,6 +133,12 @@ def finish_result(store, *, epoch, row, response, outcome, result=None, prepared
     notice, display_metadata = owner_stop_notice(result, outcome, row), None
     if notice is None and (refusal := gateway_refusal_boundary(result, outcome)) is not None:
         notice, display_metadata = refusal
+    if notice is None and outcome == 'failed':
+        from gateway.session_automation_retry import exhausted_automation_notice
+        notice = exhausted_automation_notice(((result or {}).get('result')), row)
+    if notice is None and outcome == 'interrupted':
+        from gateway.session_automation_retry import stopped_retry_notice
+        notice = stopped_retry_notice(((result or {}).get('result')), row)
     boundary = None if notice is None else TurnBoundary(
         notice=notice, replace_after=row.get('transcript_mark'), display_metadata=display_metadata)
     settled = store.admissions.settle(epoch=epoch, admission_id=row['admission_id'], generation=row['generation'],

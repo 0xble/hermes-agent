@@ -24,7 +24,7 @@ from collections import deque
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, suppress
 from pathlib import Path
-from typing import Any, Callable, Generator, Literal, Optional, Protocol, TypeVar, cast, overload
+from typing import Any, Callable, Generator, Literal, Optional, Protocol, TypeVar, overload
 
 from hermes_constants import mkdir_under_hermes_home
 from persistence.core.io_guard import check_storage_io
@@ -63,7 +63,7 @@ from persistence.sqlite._state.dbfile import (
 from persistence.sqlite._state.repair import _claim_repair_attempt, preflight_db_writability, repair_state_db_schema
 from persistence.conversation.messages import ReadCheck
 from persistence.core.conventions import TRANSCRIPT_WRITE_PATIENCE_S
-from persistence.core.errors import CompressionInProgress, DeclarativeDrift
+from persistence.core.errors import CompressionInProgress, DeclarativeDrift, StoreContention
 from sqlite_support import _on_disk_journal_mode, apply_database_pragmas, apply_wal_with_fallback
 from storage_errors import is_malformed_db_error, is_sqlite_lock_error
 from storage_user_copy import set_last_init_error
@@ -95,6 +95,12 @@ _READ_ONLY_IOERR_RETRY_ATTEMPTS, _READ_ONLY_IOERR_RETRY_BACKOFF_S = 3, 0.05
 # connection's 1 s timeout exists for writes (they retry at application level) and starved readers
 # into "database is locked" (dashboard 503s, `hermes sessions list` crashes) under a busy gateway.
 _READ_BUSY_TIMEOUT_S = 5.0
+# The in-process writer mutex is held across SQL, the write callback and (on a full disk) the
+# failing fsync; a timer thread's best-effort checkpoint or a read degraded to the writer
+# connection must never wait on it forever. Both give up instead: the checkpoint is skipped, the
+# read raises StoreContention (transient) rather than pinning a request thread.
+_CHECKPOINT_LOCK_TIMEOUT_S = 1.0
+_READ_WRITER_LOCK_TIMEOUT_S = 5.0
 
 
 
@@ -751,9 +757,20 @@ class StoreHolder:
             yield None
             return
         site = read_site()
+        from contextlib import ExitStack
         from persistence.sqlite.admin.publication import state_lock
-        # A degraded read queues on the writer mutex: under a publication or a retention pass that wait is bounded.
-        with state_lock(self._lock, db_path=self.db_path):
+
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(state_lock(
+                    self._lock, db_path=self.db_path, deadline=time.monotonic() + _READ_WRITER_LOCK_TIMEOUT_S,
+                    strict=True,
+                ))
+            except WriterMutexTimeout as exc:
+                raise StoreContention(
+                    f"database is locked (writer mutex unavailable for a read of "
+                    f"{self.db_path.name} after {_READ_WRITER_LOCK_TIMEOUT_S:g}s)"
+                ) from exc
             self._writer_owner = (threading.current_thread().name, site, time.monotonic())
             try:
                 if self._conn is None:  # close() raced a still-unwinding reader
@@ -899,15 +916,14 @@ class StoreHolder:
     def _execute_write(
         self, fn: Callable[[sqlite3.Connection], T], patience_s: Optional[float] = None,
         *, session_id: Optional[str] = None, input_rows: Optional[int] = None,
-        session_ids: Any = (), skip_result: Any = None,
+        skip_result: Any = None,
         write_deadline: Optional[float] = None, retry_callback: bool = True,
-        prepare_admission: Callable[[], Callable[[], None]] | None = None,
+        prepare_admission: Callable[[], None] | None = None,
     ) -> T:
         """Run *fn(conn)* as one write; time queued or retrying here counts as turn activity.
 
-        ``session_id`` / ``session_ids`` name the sessions the write touches: an incognito one
-        (or an incognito turn scope) skips the write before SQLite sees any content and returns
-        ``skip_result``. ``session_id`` and ``input_rows`` also label a long writer-lock hold."""
+        ``skip_result`` is returned when a maintenance pass defers a unit.
+        ``session_id`` and ``input_rows`` label a long writer-lock hold."""
         from hermes_state_write_stalls import observe_write
         from persistence.sqlite.admin.prune_budget import run_prune_write
         from persistence.sqlite.admin.publication import measure_write
@@ -916,8 +932,8 @@ class StoreHolder:
             # over-budget attempt rolls back and is retried, shrunk or deferred (no-op otherwise).
             return run_prune_write(
                 lambda: self._execute_write_unmarked(fn, patience_s, session_id=session_id,
-                                                     input_rows=input_rows, session_ids=session_ids,
-                                                     skip_result=skip_result, write_deadline=write_deadline,
+                                                     input_rows=input_rows,
+                                                     write_deadline=write_deadline,
                                                      retry_callback=retry_callback,
                                                      prepare_admission=prepare_admission),
                 label=getattr(fn, "__qualname__", "maintenance"), skip_result=skip_result)
@@ -925,9 +941,8 @@ class StoreHolder:
     def _execute_write_unmarked(  # health: allow CC -- lock retry, rollback and repair share one deadline
         self, fn: Callable[[sqlite3.Connection], T], patience_s: Optional[float] = None,
         *, session_id: Optional[str] = None, input_rows: Optional[int] = None,
-        session_ids: Any = (), skip_result: Any = None,
         write_deadline: Optional[float] = None, retry_callback: bool = True,
-        prepare_admission: Callable[[], Callable[[], None]] | None = None,
+        prepare_admission: Callable[[], None] | None = None,
     ) -> T:
         """Run *fn(conn)* inside BEGIN IMMEDIATE with jittered lock retry; commit
         is handled here (callers must not commit). Returns *fn*'s result.
@@ -951,15 +966,9 @@ class StoreHolder:
         # settlement unknown and must propagate — this helper owns non-idempotent transcript/counter
         # mutations, not just idempotent UPSERTs.
         ioerr_begin_retried = False
-        # Privacy and the long-hold label share one session identity. Transcript transactions
-        # pass the singular form, while batches pass session_ids.
-        from hermes_state_incognito import private_write, write_admission
-        from hermes_state_transactions import settle_write_transaction, stamped_admission
+        from hermes_state_transactions import settle_write_transaction
         from hermes_state_write_stalls import write_attempt
-        session_ids = (session_ids, session_id)
         while True:
-            if private_write(session_ids):
-                return cast(T, skip_result)
             self._raise_if_db_corrupt(storage=True)
             # NOTE: the AUTHORITATIVE replaced/generation probe runs INSIDE the lock below.
             # close() mutates _conn and _db_sidecar_identity under that same lock, ending the
@@ -976,26 +985,21 @@ class StoreHolder:
             fn_started = False
             try:
                 acquisition_started = time.monotonic()
-                stamps: dict[str, float] = {}
-                # Privacy admission is held through COMMIT, so entering incognito cannot race
-                # between the check and the disk write; rollback cannot unwrite WAL bytes.
                 # A retention pass spins on the in-process mutex in paced, deadline-checked yields
                 # instead of queueing behind a foreground writer, and a compaction's publication waits
                 # only its own patience for it; any other writer waits its write patience (``state_lock``).
                 mutex = state_lock(self._lock, db_path=self.db_path, deadline=deadline, db=self,
                                    site=write_site(fn), patience_s=patience_s, strict=write_deadline is not None)
                 # Flush diagnostics after releasing the writer, before checkpoint or retry.
-                with write_attempt(), mutex, stamped_admission(
-                    stamps, write_admission(session_ids), time, prepare=prepare_admission,
-                ) as admitted:
-                    if not admitted:
-                        return cast(T, skip_result)
+                with write_attempt(), mutex:
+                    mutex_at = time.monotonic()
+                    if prepare_admission is not None:
+                        prepare_admission()
+                    admitted_at = time.monotonic()
                     if generation_clean:
                         self._raise_if_db_generation_flagged()
                     else:
                         self._raise_if_db_replaced()
-                    if private_write(session_ids):
-                        return cast(T, skip_result)
                     conn = self._conn if self._conn is not None else self._reopen_after_close_locked(context="write")
                     # A retention pass's write never queues behind a foreground writer and its SQL is
                     # interrupted at the unit's writer budget (no-op outside a pass).
@@ -1004,8 +1008,7 @@ class StoreHolder:
                         conn.execute("BEGIN IMMEDIATE")
                         fn_started = True
                         begin_done = time.monotonic()
-                        # Name the slow acquire stage: local mutex, privacy admission, generation probe, or SQLite BEGIN.
-                        mutex_at, admitted_at = stamps["mutex"], stamps["admitted"]
+                        # Name the slow acquire stage: local mutex, receipt batching, generation probe, or SQLite BEGIN.
                         stages = (f"mutex_wait_s={mutex_at - acquisition_started:.3f} "
                                   f"admission_s={admitted_at - mutex_at:.3f} "
                                   f"prebegin_s={begin_started - admitted_at:.3f} "
@@ -1100,15 +1103,13 @@ class StoreHolder:
 
     def _write_sql(
         self, sql: str, params: Any = (), *, many: bool = False, patience_s: Optional[float] = None,
-        session_ids: Any = (),
     ) -> None:
         """Run one INSERT/UPDATE/DELETE through ``_execute_write``."""
         def _do(conn):
             (conn.executemany if many else conn.execute)(sql, params)
-        self._execute_write(_do, patience_s=patience_s, session_ids=(session_ids, params,))
+        self._execute_write(_do, patience_s=patience_s)
 
-    def _write_rowcount(self, sql: str, params: Any = (), *, patience_s: Optional[float] = None,
-                        session_ids: Any = ()) -> int:
+    def _write_rowcount(self, sql: str, params: Any = (), *, patience_s: Optional[float] = None) -> int:
         """Run one UPDATE/DELETE through ``_execute_write``; return rows changed
         (``SELECT changes()`` when the driver reports None / negative)."""
         def _do(conn):
@@ -1116,7 +1117,7 @@ class StoreHolder:
             if rowcount is None or rowcount < 0:
                 rowcount = conn.execute("SELECT changes()").fetchone()[0]
             return rowcount
-        return self._execute_write(_do, patience_s=patience_s, session_ids=(session_ids, params,), skip_result=0)
+        return self._execute_write(_do, patience_s=patience_s, skip_result=0)
 
     def _read_one(self, sql: str, params: Any = ()) -> Optional[sqlite3.Row]:
         """``fetchone()`` of one read-only statement via ``_read_ctx``."""
@@ -1549,7 +1550,10 @@ class StoreHolder:
         conn = self._maintenance_db
         if conn is not None and self._maintenance_db_writer is self._conn and self._conn is not None:
             return conn
-        with self._lock:
+        if not self._lock.acquire(timeout=_CHECKPOINT_LOCK_TIMEOUT_S):
+            logger.debug("WAL checkpoint (PASSIVE) skipped: the writer mutex stayed busy")
+            return None
+        try:
             if self._conn is None or self.read_only or self._quarantine_reason() is not None:
                 return None
             self._raise_if_db_replaced()
@@ -1565,6 +1569,8 @@ class StoreHolder:
                 raise
             self._maintenance_db, self._maintenance_db_writer = opened, self._conn
             return opened
+        finally:
+            self._lock.release()
 
     def _try_wal_checkpoint(self) -> None:
         """Run a best-effort PASSIVE checkpoint outside the writer lock.
@@ -1720,9 +1726,6 @@ class StoreHolder:
     def set_meta(self, key: str, value: str, *, cursor: Optional[sqlite3.Cursor] = None) -> None:
         """Upsert state_meta[key]; with ``cursor`` the write is inline (the caller already holds a
         transaction — nesting BEGIN IMMEDIATE would deadlock)."""
-        from hermes_state_incognito import private_write
-        if private_write((key, value)):
-            return
         sql = (
             "INSERT INTO state_meta (key, value) VALUES (?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
@@ -1749,11 +1752,7 @@ class StoreHolder:
     def queue_token_counts(self, session_id: str, **kwargs) -> None:
         """Enqueue a token/cost delta for the background writer (same kwargs as
         :meth:`update_token_counts`). After close() stopped the writer, falls back to the
-        synchronous path and may raise. A private session's delta (or one queued in a private turn) is
-        dropped here: the writer thread runs outside the turn's privacy scope."""
-        from hermes_state_incognito import private_write
-        if private_write(session_id):
-            return
+        synchronous path and may raise."""
         if _token_delta_applier is None:
             from . import SQLiteBackend  # loads the repositories; the usage family registers the applier
         with self._token_queue_cond:

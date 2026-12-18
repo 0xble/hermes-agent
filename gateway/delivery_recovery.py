@@ -29,13 +29,21 @@ def _recovered_reply_route(row: dict) -> dict:
     return route
 
 
-async def send_obligation_payloads(adapter, chat_id: str, payloads: list, obligation_id: str):
+async def _send_recovered(send, row):
+    if row and (row.get("session_key") or "").startswith("cron:"):
+        from functools import partial
+        from gateway.inbound_reply_context import record_replayed_cron, recording_cron_delivery
+        return await recording_cron_delivery(send, partial(record_replayed_cron, row))
+    return await send
+
+
+async def send_obligation_payloads(adapter, chat_id: str, payloads: list, obligation_id: str, *, row=None):
     """Preserve any root fallback across copy parts, but return a later refusal verbatim."""
     result = None
     fallback_result = None
     for payload, metadata in payloads:
         try:
-            result = await adapter.send(chat_id=chat_id, content=payload, metadata=metadata)
+            result = await _send_recovered(adapter.send(chat_id=chat_id, content=payload, metadata=metadata), row)
         except Exception as send_err:
             logger.warning("obligation %s: redelivery send raised: %s", obligation_id, send_err, exc_info=True)
             return None
@@ -279,7 +287,7 @@ class RuntimeDeliveryRecoveryMixin:
                 # A relay renders copy blocks inline. Send once through the recorded platform
                 # with its original tenant and sender, never using a live chat cache.
                 try:
-                    result = await send_relay_obligation(self, adapter, row, content, metadata)
+                    result = await _send_recovered(send_relay_obligation(self, adapter, row, content, metadata), row)
                     if result is None:
                         blocked_chats[chat_key] = "relay routing metadata unavailable"
                         continue  # routing unavailable: the unsent claim was already refunded
@@ -287,7 +295,7 @@ class RuntimeDeliveryRecoveryMixin:
                     logger.warning("obligation %s: relay send raised: %s", row["obligation_id"], exc, exc_info=True)
                     result = None
             else:
-                result = await send_obligation_payloads(adapter, row["chat_id"], payloads, row["obligation_id"])
+                result = await send_obligation_payloads(adapter, row["chat_id"], payloads, row["obligation_id"], row=row)
             with _log_suppressed(logging.DEBUG, "delivery ledger update failed", exc_info=True):
                 if result is not None and getattr(result, "success", False):
                     await _settle_redelivery(adapter, row, result, note_event, relayed)

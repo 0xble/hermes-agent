@@ -34,6 +34,9 @@ def daemon(monkeypatch, tmp_path):
                        for i, v in enumerate(cmd) if v == "--filter"]
             output = "".join(f"{cid}\trunning\n" for cid, labels in containers.items()
                              if all(labels.get(k) == v for k, v in filters))
+        elif cmd[1] == "inspect" and ".Mounts" in cmd[3]:
+            # Reuse requires positive inspection of the running container's cwd binds.
+            output = "[]\n"
         elif cmd[1] == "inspect" and ".Config.Image" in cmd[3]:
             output = "python:3.14\n"
         elif cmd[1] == "inspect" and "hermes-auto-mount-host-state" in cmd[3]:
@@ -179,7 +182,8 @@ def test_config_false_reaches_docker_constructor(monkeypatch, daemon, bridge):
     monkeypatch.setenv("TERMINAL_DOCKER_AUTO_MOUNT_HOST_STATE", "true")
     if bridge == "cli":
         from hermes_cli.cli_config_load import _mirror_config_to_env
-        _mirror_config_to_env(config, True)
+        from hermes_yaml import safe_load
+        _mirror_config_to_env(config, safe_load((home / "config.yaml").read_text()), True)
     elif bridge == "gateway":
         from gateway.run import _bridge_terminal_config_to_env
         _bridge_terminal_config_to_env(config["terminal"])

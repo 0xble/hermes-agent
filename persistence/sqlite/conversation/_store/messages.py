@@ -14,20 +14,20 @@ from session_rules.turns import (
     restates_inflight_request, sidecar_steer_text, STEER_DISPLAY_KIND,
 )
 from persistence.sqlite._state.common import _ended_by_compression, _json_or
-from hermes_state_incognito import WITHHELD
+from hermes_state_transactions import DEFERRED
 from hermes_state_write_metrics import add_write_rows, current_write_metrics, timed_write_phase, write_phase
 from persistence.sqlite._holder import ReadHolder, StoreHolder
 from persistence.sqlite._schema_ddl import (
     _MERGE_DISPLAY_META, _RESET_END_REASONS, _RESET_END_REASONS_SQL, _legacy_reset_child_sql, _sql_json_extract,
 )
-from persistence.sqlite.conversation._store.sql_common import _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _in_one_read, _placeholders
 from functools import partial, wraps
+from persistence.sqlite.conversation._store.sql_common import (
+    _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _RESUME_SUBAGENT_CHILD_CLAUSE, _in_one_read, _placeholders,
+)
 from persistence.sqlite.conversation._store.compaction_display import (
     display_copy_order_sql, later_tool_copy_ids, not_a_later_tool_copy_sql,
 )
-from persistence.sqlite.conversation._store.replayed_user import (
-    _canonical_replayed_user_content, _exact_replayed_user_clone_key, _find_duplicate_replayed_user_message,
-)
+from persistence.sqlite.conversation._store.replayed_user import ReplayUserIndex
 from persistence.sqlite.conversation._store.core import REACTIONS_METADATA_KEY, _CONTENT_JSON_PREFIX, _CONVERSATION_ROW_COLUMNS
 from persistence.sqlite.conversation._store.deletion import visible_session_sql
 
@@ -389,8 +389,7 @@ def append_message(
             turn_lease_ttl_seconds=turn_lease_ttl_seconds)
     # THE critical write (failure aborts the turn): long patience so a sibling legitimately
     # holding the lock for seconds (VACUUM, checkpoint) can't kill it.
-    return holder._execute_write(_do, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S, session_ids=(session_id,),
-                                 skip_result=0)
+    return holder._execute_write(_do, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S, skip_result=0)
 
 
 def append_messages_batch(
@@ -487,7 +486,7 @@ def set_latest_matching_message_display_kind(holder: StoreHolder, session_id: st
         conn.execute("UPDATE messages SET display_kind = ?, display_metadata = ? WHERE id = ?",
             (_scrub_surrogates(display_kind), _encode_display_metadata(display_metadata), row[0]))
         return True
-    return holder._execute_write(_do, session_ids=(session_id,), skip_result=False)
+    return holder._execute_write(_do, skip_result=False)
 
 
 def _reaction_list(holder: StoreHolder, meta: Optional[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -520,7 +519,7 @@ def set_message_reaction(holder: StoreHolder, session_id: str, message_row_id: i
             meta.pop(REACTIONS_METADATA_KEY, None)
         conn.execute(_SET_DISPLAY_META_SQL, (_encode_display_metadata(meta) if meta else None, message_row_id))
         return reactions
-    return holder._execute_write(_do, session_ids=(session_id,), skip_result=[])
+    return holder._execute_write(_do, skip_result=[])
 
 
 def _reaction_row_query(holder: StoreHolder, session_id: str, message_row_id: int) -> tuple[str, tuple]:
@@ -564,7 +563,7 @@ def take_unseen_reactions(holder: StoreHolder, session_id: str, *, author: str =
             if changed:
                 conn.execute(_SET_DISPLAY_META_SQL, (_encode_display_metadata(meta), row["id"]))
         return pending
-    return holder._execute_write(_do, session_ids=(session_id,), skip_result=[])
+    return holder._execute_write(_do, skip_result=[])
 
 
 def latest_message_row_id(holder: StoreHolder, session_id: str, *, role: str = "user", offset: int = 0,
@@ -616,7 +615,7 @@ def _carry_parent_timestamps(holder: StoreHolder, conn, parent_session_id: str, 
         donors: dict[tuple[Any, ...], list[Any]] = {}
         for row in conn.execute(
                 "SELECT id, role, content, timestamp, tool_call_id, tool_calls, tool_name FROM messages "
-                "WHERE session_id = ? AND active = 1 ORDER BY id", (parent_session_id,)).fetchall():
+                "WHERE session_id = ? AND active = 1 ORDER BY +id", (parent_session_id,)).fetchall():
             donors.setdefault((row["role"], row["content"], row["tool_call_id"], row["tool_calls"],
                 row["tool_name"]), []).append(row["timestamp"])
         for i in candidates:
@@ -692,7 +691,7 @@ def replace_messages(holder: StoreHolder, session_id: str, messages: list[dict[s
         replace_messages_in_transaction(holder,
             conn, session_id, messages, active_only=active_only, archive_dropped=archive_dropped,
             reject_active_turn_lease=reject_active_turn_lease)
-    return _execute_transcript_write(holder, _do, messages, session_id=session_id, skip_result=WITHHELD)
+    return _execute_transcript_write(holder, _do, messages, session_id=session_id, skip_result=DEFERRED)
 
 
 def clear_messages(holder: StoreHolder, session_id: str) -> None:
@@ -700,7 +699,7 @@ def clear_messages(holder: StoreHolder, session_id: str) -> None:
     def _do(conn):
         conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
         conn.execute(_RESET_COUNTERS_SQL, (session_id,))
-    holder._execute_write(_do, session_ids=(session_id,))
+    holder._execute_write(_do)
 
 
 def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str, messages: list[dict[str, Any]], *,
@@ -980,7 +979,7 @@ def archive_and_compact(holder: StoreHolder, session_id: str, compacted_messages
                 prepared=prepared, fold_plan=fold_plan, **proof_options)
         commit.__qualname__ = "archive_and_compact"
         return _execute_transcript_write(holder, commit, compacted_messages, session_id=session_id,
-                                         skip_result=WITHHELD)
+                                         skip_result=DEFERRED)
 
     inserted = execute_prepared_compaction(holder, write, session_id, proof_options)
     # The caller adopts the committed generation in memory: one dict per message_uid, as stored.
@@ -1034,7 +1033,7 @@ def _archive_and_compact_on_conn(
             merged_away=proved[1], fold_plan=affected_fold)
     with write_phase("archive_enumerate"):
         tail_ids: list[int] = [] if watermark is None else [int(row["id"]) for row in conn.execute(
-            "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND id > ? ORDER BY id",
+            "SELECT id FROM messages WHERE session_id = ? AND active = 1 AND id > ? ORDER BY +id",
             (session_id, int(watermark))).fetchall()]
         # A concurrent-tail row the compacted set already carries is superseded by that copy, not
         # cloned beside it (#137197); its carried dict then has no original below the watermark.
@@ -1313,7 +1312,7 @@ def _ensure_display_order(holder: StoreHolder, session_id: str) -> bool:
         _reconcile_display_orders(holder, conn, session_id)
         return True
 
-    return bool(holder._execute_write(_do, session_ids=(session_id,), skip_result=False))
+    return bool(holder._execute_write(_do, skip_result=False))
 
 
 def _row_to_message_dict(holder: StoreHolder, row, *, warn_context: str, summary_flag: bool) -> dict[str, Any]:
@@ -1466,6 +1465,22 @@ def get_messages_around(holder: StoreHolder, session_id: str, around_message_id:
     return {"window": window_msgs, "messages_before": max(0, len(before_rows) - 1), "messages_after": len(after_rows)}
 
 
+# The resume walk's next step: the newest child that is not a branch, delegate, reset or tool row, nor a row a
+# subagent created under a chat (a markerless one would otherwise take the chat's resume, see
+# ``_RESUME_SUBAGENT_CHILD_CLAUSE``).
+_RESUME_CHILD_SQL = ("SELECT id FROM sessions AS child WHERE child.parent_session_id = ? "
+    f"  AND {_sql_json_extract('child.model_config', '$._branched_from')} IS NULL "
+    f"  AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NULL "
+    f"  AND {_sql_json_extract('child.model_config', '$._reset_from')} IS NULL "
+    f"  AND NOT {_legacy_reset_child_sql('child', _RESET_END_REASONS_SQL)} "
+    "  AND COALESCE(child.source, '') != 'tool' "
+    f"  {_RESUME_SUBAGENT_CHILD_CLAUSE} "
+    "ORDER BY child.started_at DESC, child.id DESC LIMIT 1")
+# A reader never migrates, so a store from before ``created_source`` lacks the column; none of its rows can then be
+# subagent-created without the ``_delegate_from`` marker the step already excludes.
+_RESUME_CHILD_SQL_WITHOUT_CREATED = _RESUME_CHILD_SQL.replace(_RESUME_SUBAGENT_CHILD_CLAUSE, "")
+
+
 def resolve_resume_session_id(holder: ReadHolder, session_id: str) -> str:
     """Redirect a resume target to the descendant holding the messages: follow the compression chain to
     the live tip (lineage-aware, so delegate/branch children never hijack it), then walk
@@ -1488,18 +1503,18 @@ def resolve_resume_session_id(holder: ReadHolder, session_id: str) -> str:
         current = session_id
         seen = {current}
         best = None  # deepest node with messages
+        child_sql = _RESUME_CHILD_SQL
         for _ in range(32):
             try:
                 if conn.execute("SELECT 1 FROM messages WHERE session_id = ? LIMIT 1", (current,)).fetchone() is not None:
                     best = current
-                child_row = conn.execute(
-                    "SELECT id FROM sessions AS child WHERE child.parent_session_id = ? "
-                    f"  AND {_sql_json_extract('child.model_config', '$._branched_from')} IS NULL "
-                    f"  AND {_sql_json_extract('child.model_config', '$._delegate_from')} IS NULL "
-                    f"  AND {_sql_json_extract('child.model_config', '$._reset_from')} IS NULL "
-                    f"  AND NOT {_legacy_reset_child_sql('child', _RESET_END_REASONS_SQL)} "
-                    "  AND COALESCE(child.source, '') != 'tool' "
-                    "ORDER BY child.started_at DESC, child.id DESC LIMIT 1", (current,)).fetchone()
+                try:
+                    child_row = conn.execute(child_sql, (current,)).fetchone()
+                except sqlite3.OperationalError as exc:
+                    if "created_source" not in str(exc):
+                        raise
+                    child_sql = _RESUME_CHILD_SQL_WITHOUT_CREATED  # an old store: the rest of the walk skips it
+                    child_row = conn.execute(child_sql, (current,)).fetchone()
             except Exception:  # health: allow BLE001 -- a failed lookup resumes the id reached
                 return session_id
             if child_row is None or not child_row["id"] or child_row["id"] in seen:
@@ -1518,12 +1533,6 @@ def _fetch_conversation_rows(holder: StoreHolder, session_ids: list[str], active
                f"{_CONVERSATION_ROW_COLUMNS}")
     sql = _lineage_rows_sql(columns, session_ids, _DISPLAY_ACTIVE_CLAUSE if with_compacted else active_clause)
     return _display_set(holder, sql, session_ids) if with_compacted else holder._read_all(sql, tuple(session_ids))
-
-
-def _replay_order(active_clause: str, with_compacted: bool = False) -> str:
-    """The live replay read orders by ``+id``: SQLite then filters on the active-rows index instead of walking
-    the session's whole id range, archived generations included, so replay work tracks the live context."""
-    return "+id" if active_clause.startswith(" AND active = 1") and not with_compacted else "id"
 
 
 _REMOVED_IDENTITY_COLUMNS = (
@@ -1578,18 +1587,6 @@ def get_messages_as_conversation(holder: StoreHolder, session_id: str, include_a
         include_summary_markers=repair_alternation, display=display)
 
 
-def live_conversation_on(holder: StoreHolder, conn, session_id: str) -> list[dict[str, Any]]:
-    """``get_messages_as_conversation(session_id, repair_alternation=True)`` read on the caller's own connection
-    (*conn*, already held), taking no store lock and no pooled reader."""
-    active = _active_clause(False, False)
-    rows = conn.execute(f"SELECT {_CONVERSATION_ROW_COLUMNS} FROM messages WHERE session_id = ?"
-                        f"{active} ORDER BY {_replay_order(active)}", (session_id,)).fetchall()
-    # The live replay read's rule: an already-corrupt session names each message_uid once.
-    rows = _newest_message_uid_rows(rows)
-    return _rows_to_conversation(holder, rows, session_id=session_id, include_ancestors=False,
-                                 repair_alternation=True, include_row_ids=False, include_summary_markers=True)
-
-
 def conversation_revision(holder: StoreHolder, session_id: str, include_ancestors: bool = False) -> tuple:
     """A cheap fingerprint of what ``get_messages_as_conversation`` (live rows) would load: the
     lineage ids, the active rows' count and highest id, and the sessions' write-side
@@ -1606,27 +1603,48 @@ def conversation_revision(holder: StoreHolder, session_id: str, include_ancestor
     return (tuple(ids), int(row[0]), int(row[1]), int(row[2]))
 
 
-def _dedupe_replayed_user(holder: StoreHolder, messages, msg, exact_user_clones) -> tuple[bool, Any]:
-    """Ancestor-lineage dedupe of one decoded user *msg* -> ``(skip, exact_clone_key)``. Rotation
-    column-clones the concurrent tail into the child, so copies need not be adjacent: the exact
-    ``(timestamp, canonical content)`` clone index is checked first, then the adjacent heuristic. A
-    rotated child carrier wins over the ancestor copy."""
-    canonical_content = _canonical_replayed_user_content(msg)[0]
-    exact_clone_key = _exact_replayed_user_clone_key(msg.get("timestamp"), canonical_content)
-    previous_exact = exact_user_clones.get(exact_clone_key) if exact_clone_key is not None else None
-    duplicate = None
-    if previous_exact is not None:
-        previous_index = next((i for i, candidate in enumerate(messages) if candidate is previous_exact), None)
-        if previous_index is not None:
-            duplicate = (previous_index, True)
-    if duplicate is None:
-        duplicate = _find_duplicate_replayed_user_message(messages, msg)
-    if duplicate is None:
-        return False, exact_clone_key
-    duplicate_index, prefer_current = duplicate
-    if prefer_current:
-        messages.pop(duplicate_index)
-    return not prefer_current, exact_clone_key
+class _RowIndex(dict):
+    """One ``sqlite3.Row`` keyed by its exact column names; any other key (a case variant, an index, an absent
+    column) is looked up on the Row, so results and errors match the Row's."""
+    __slots__ = ("_row",)
+
+    def __init__(self, row: sqlite3.Row, keys: list[str]):
+        super().__init__(zip(keys, row))
+        self._row = row
+
+    def __missing__(self, key):
+        return self._row[key]
+
+
+def _restore_optional_columns(row, msg, include_summary_markers):
+    """Keep insertion order; SQLite named lookups scan columns, so read each value once."""
+    for col in ("api_content", "display_kind"):
+        if value := row[col]:
+            msg[col] = value
+    if (metadata := row["display_metadata"]) and (decoded := _decode_display_metadata(metadata)) is not None:
+        msg["display_metadata"] = decoded
+        lift_data_use(msg)
+    if include_summary_markers and row["_compressed_summary"]:
+        msg["_compressed_summary"] = True
+    for col in ("timestamp", "tool_call_id", "tool_name", "effect_disposition"):
+        if value := row[col]:
+            msg[col] = value
+    if calls := row["tool_calls"]:
+        msg["tool_calls"] = _json_or(
+            calls, [], "Failed to deserialize tool_calls in conversation replay, falling back to []")
+    if platform_id := row["platform_message_id"]:  # platform-side id exposed as ``message_id`` (JSONL transcript compat)
+        msg["message_id"] = platform_id
+    if row["observed"]:
+        msg["observed"] = True
+    if msg["role"] == "assistant":
+        for col in ("finish_reason", "reasoning"):
+            if value := row[col]:
+                msg[col] = value
+        if (reasoning := row["reasoning_content"]) is not None:
+            msg["reasoning_content"] = reasoning
+        for col in ("reasoning_details", "codex_reasoning_items", "codex_message_items"):
+            if value := row[col]:
+                msg[col] = _json_or(value, None, f"Failed to deserialize {col}, falling back to None")
 
 
 def _display_summary_carrier(message: dict[str, Any]) -> dict[str, Any]:
@@ -1660,16 +1678,27 @@ def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include
     # (a CAS-match rewrite of a resumed row would otherwise null token_count).
     stamp_snapshot = repair_alternation and not include_row_ids
     messages = []
-    exact_user_clones: dict[tuple[Any, str], dict[str, Any]] = {}
+    replay_index = ReplayUserIndex() if include_ancestors else None
     tool_uid_index: dict[str, str] = {}  # pairing-id variant -> uid, from the assistant rows indexed so far
     # Assistant rows since the last user row not yet indexed: only a result without a stored uid (an older
     # build's) needs the index, so rows this build wrote never pay for it. Indexed in order: same shadowing.
     unindexed_tool_owners: list[dict[str, Any]] = []
+    shape: list[str] | None = None
+    indexable = False
     for row in rows:
-        content = _loaded_view_content(row["role"], _decode_content(row["content"]))
+        # sqlite3.Row scans from column zero on every named lookup, so index just this row (not the batch).
+        # Only a shape whose names stay distinct ignoring case is indexed (Row returns the FIRST
+        # case-insensitive match); any name the index lacks is answered by the Row itself.
+        if type(row) is sqlite3.Row:
+            if (keys := row.keys()) != shape:
+                shape, indexable = keys, len({key.lower() for key in keys}) == len(keys)
+            if indexable:
+                row = _RowIndex(row, keys)
+        role = row["role"]
+        content = _loaded_view_content(role, _decode_content(row["content"]))
         # Underscore-prefixed like ``_row_id``: transports strip it before the wire; compression's
         # assembly copies strip it so rotated child handoffs still flush (_fresh_compaction_message_copy).
-        msg = {"role": row["role"], "content": content, _DB_PERSISTED_MARKER_KEY: True}
+        msg = {"role": role, "content": content, _DB_PERSISTED_MARKER_KEY: True}
         if stamp_snapshot:
             msg[DB_ROW_SNAPSHOT] = transcript_row_snapshot(row)
         # Born durable (#92231): this dict is materialized FROM a durable row, so stamp the persistence
@@ -1682,34 +1711,14 @@ def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include
         # The durable identity is part of the message, like ``timestamp``: restored on EVERY projection
         # (ACP, gateway, CLI, TUI, compression adoption), never opt-in like ``_row_id``.
         _restore_identity_columns(row, msg)
-        msg.update((col, row[col]) for col in ("api_content", "display_kind") if row[col])
-        if row["display_metadata"] and (decoded := _decode_display_metadata(row["display_metadata"])) is not None:
-            msg["display_metadata"] = decoded
-            lift_data_use(msg)
-        if include_summary_markers and row["_compressed_summary"]:
-            msg["_compressed_summary"] = True
-        msg.update(
-            (col, row[col]) for col in ("timestamp", "tool_call_id", "tool_name", "effect_disposition") if row[col])
-        if row["tool_calls"]:
-            msg["tool_calls"] = _json_or(
-                row["tool_calls"], [], "Failed to deserialize tool_calls in conversation replay, falling back to []")
-        if row["platform_message_id"]:  # platform-side id exposed as ``message_id`` (JSONL transcript compat)
-            msg["message_id"] = row["platform_message_id"]
-        if row["observed"]:
-            msg["observed"] = True
-        if row["role"] == "assistant":
-            msg.update((col, row[col]) for col in ("finish_reason", "reasoning") if row[col])
-            if row["reasoning_content"] is not None:
-                msg["reasoning_content"] = row["reasoning_content"]
-            msg.update(
-                (col, _json_or(row[col], None, f"Failed to deserialize {col}, falling back to None"))
-                for col in ("reasoning_details", "codex_reasoning_items", "codex_message_items") if row[col])
+        _restore_optional_columns(row, msg, include_summary_markers)
+        if role == "assistant":
             if msg.get("tool_calls"):
                 unindexed_tool_owners.append(msg)
-        elif row["role"] == "user":
+        elif role == "user":
             tool_uid_index.clear()  # a result never pairs across a user turn
             unindexed_tool_owners.clear()
-        elif row["role"] == "tool" and not row["tool_call_uid"] and row["tool_call_id"]:
+        elif role == "tool" and not row["tool_call_uid"] and row["tool_call_id"]:
             # No stored uid (a result appended by an older build or a lone append): the one its assistant
             # row named. Rows are read in id order, so the call always precedes its result. Provider ids
             # repeat: a later row's calls shadow an earlier occurrence's, and a row without a map (an older
@@ -1721,12 +1730,8 @@ def _rows_to_conversation(holder: StoreHolder, rows, *, session_id: str, include
                 msg[TOOL_CALL_UID] = tool_uid
         if display:
             msg = _display_summary_carrier(msg)
-        if include_ancestors:
-            skip, exact_clone_key = _dedupe_replayed_user(holder, messages, msg, exact_user_clones)
-            if skip:
-                continue
-            if exact_clone_key is not None:
-                exact_user_clones[exact_clone_key] = msg
+        if replay_index is not None and replay_index.skip(messages, msg):
+            continue
         messages.append(msg)
     # Defense-in-depth: strip a background-review harness turn (older builds shared the parent's
     # session_id) plus its curator reply, and bare tool-call marker content ("[memory]") persisted as an answer.
@@ -1904,7 +1909,7 @@ def rewind_to_message(holder: StoreHolder, session_id: str, target_message_id: i
         replacement_uid = replacement_id and conn.execute(
             "SELECT message_uid FROM messages WHERE id = ?", (replacement_id,)).fetchone()[0]
         return target_row, ids, head_id, replacement_id, replacement_uid
-    written = holder._execute_write(_do, session_ids=(session_id,))
+    written = holder._execute_write(_do)
     if written is None:
         return {}
     target_row, rewound, new_head_id, replacement_message_id, replacement_message_uid = written

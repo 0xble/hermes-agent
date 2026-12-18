@@ -96,7 +96,7 @@ def test_foreground_processes_are_killed_after_shared_deadline(monkeypatch):
     """The fast foreground-process sweep is unconditional after kill_all expires."""
     events = []
     _runner, _loop_thread = _make_phase_runner(monkeypatch, events)
-    import terminal_backends.environment as _base
+    import terminal_backends.environment_foreground as _base
 
     monkeypatch.setattr(_base, "kill_live_foreground_processes", lambda **_kw: events.append(("foreground", None)))
     stop_event = threading.Event()
@@ -368,7 +368,7 @@ def test_graceful_sweep_keeps_term_wait_kill_for_foreground_processes(monkeypatc
     """An ordinary (unbounded) stop must not SIGKILL foreground trees without SIGTERM."""
     events = []
     _make_phase_runner(monkeypatch, events)
-    import terminal_backends.environment as _base
+    import terminal_backends.environment_foreground as _base
 
     calls = []
     monkeypatch.setattr(_base, "kill_live_foreground_processes", lambda **kw: calls.append(kw) or 0)
@@ -383,7 +383,7 @@ def test_bounded_sweep_hard_kills_foreground_processes(monkeypatch, bound):
     """The bounded restart sweep keeps the non-blocking hard foreground kill."""
     events = []
     _make_phase_runner(monkeypatch, events)
-    import terminal_backends.environment as _base
+    import terminal_backends.environment_foreground as _base
 
     calls = []
     monkeypatch.setattr(_base, "kill_live_foreground_processes", lambda **kw: calls.append(kw) or 0)

@@ -2,7 +2,7 @@
 import asyncio
 import logging
 from contextvars import ContextVar
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
 
@@ -13,6 +13,7 @@ from gateway.session_producer_lifecycle import (
 from hermes_cli.observability.shared_metrics_busy import (
     busy_turn_started, note_busy_admitted, note_busy_parked, settle_busy_arrival)
 from gateway.session_persistence import authority_persistence
+from agent.stream_diag import claimed_turn_trace
 from persistence.authority.vocabulary import ADMITTED_REQUEST_CONFLICT
 from persistence.core.errors import AuthorityRefusal
 from hermes_cli.profile_env import is_process_home
@@ -442,6 +443,21 @@ async def fire_post_delivery(authority, admission_id):
         await run_post_delivery_callback(callback, _POST_DELIVERY_CALLBACK_TIMEOUT_SECONDS)
 
 
+async def release_deferred_post_delivery(authority, admission_id):
+    """A claim returned to its FIFO unrun sends no reply: fire every post-delivery slot it took,
+    including one handed to a still-pending waiter, before the next generation claims new ones."""
+    post_delivery = _registry(authority, 'waiter_post_deliveries').pop(admission_id, None)
+    if post_delivery is not None:
+        _fire_post_delivery(post_delivery)
+    native = admission_id in authority.native_waiters
+    authority.native_waiters.discard(admission_id)  # the slot is fired here, not handed back
+    try:
+        await fire_post_delivery(authority, admission_id)
+    finally:
+        if native:
+            authority.native_waiters.add(admission_id)
+
+
 async def _release_turn_marker(authority, event):
     if getattr(event, '_gateway_active_turn_token', None):
         await authority.runner._clear_durable_active_turn(event)
@@ -566,16 +582,23 @@ async def _handle_compression_deferred_admission(authority, ref, row, event, cap
             await asyncio.sleep(0.1)
 
 
-async def _resume_or_note(authority, ref, row):
+async def _resume_or_note(authority, ref, row, retry=None):
     """``(True, answer)`` when the claim is answered before the source routes, else ``(False, None)``.
 
     A spared detached worker already started this turn under the previous owner, so it resumes
     before any route (a completion note, cron) can settle the admission under the running worker.
+    *retry* is the claim's retry view (``read_claim_retry``): a retry a Stop ended settles
+    interrupted unrun before any note, and a re-offer is the same wake its first claim already
+    decided, not a new one.
     """
     from gateway.session_detached_workers import has_resume
     if not has_resume(authority, row):
+        if retry is not None and retry['stopped']:
+            from gateway.session_automation_retry import settle_stopped_retry
+            return True, await settle_stopped_retry(authority, row)
         from gateway.session_completion_notes import note_if_unviewed
-        noted = await note_if_unviewed(authority, ref, row)  # #134889 LC-7: no viewer, no turn
+        noted = await note_if_unviewed(  # #134889 LC-7: no viewer, no turn
+            authority, ref, row, re_offer=retry is not None and bool(retry['state']))
         return noted is not None, noted
     from gateway.session_managed_worker import managed_policy, admit_managed
     policy = managed_policy(authority, ref)
@@ -596,8 +619,35 @@ async def execute_admission(authority, ref, row):
             and getattr(event, '_outbox_admission_id', None) != admission_id
         ]
     busy_turn_started(row['admission_id'])
+    # The admission's latency trace covers every path below (no-viewer, cron, managed included) and
+    # leaves the drain task's context when the row ends, however it ends.
+    with claimed_turn_trace(row['admission_id'], ref.session_id):
+        return await _execute_claimed(authority, ref, row)
+
+
+def _route_post_delivery(authority, admission_id, post_delivery, *, native):
+    waiter = authority.waiters.get(admission_id)
+    if post_delivery is not None and native and waiter is not None and not waiter.done():
+        # The live waiter sends this reply, so its sender fires the cleanup after that send.
+        # Every waiter does, not only the first message's adapter lifecycle: a busy follow-up's
+        # observer (``dispatch_shared_busy``) never unwinds one (2026-10-31, stale tool cards).
+        _registry(authority, 'waiter_post_deliveries')[admission_id] = post_delivery
+        _claim(post_delivery)
+    elif post_delivery is not None and native:
+        # The waiter was already released (a pause, /stop) and claims nothing now.
+        _fire_post_delivery(post_delivery)
+    elif post_delivery is not None:
+        # Even a silent or failed handler still awaits the drain's terminal commit. Keep its
+        # cleanup owned until settlement, rather than firing while the admission is started.
+        _registry(authority, 'post_deliveries')[admission_id] = post_delivery
+        _claim(post_delivery)
+
+
+async def _execute_claimed(authority, ref, row):
     raw = authority.take_admission_raw(row['admission_id'])  # every path below ends the row
-    answered, answer = await _resume_or_note(authority, ref, row)
+    from gateway.session_automation_retry import claim_exhaustion_state, read_claim_retry
+    retry = await read_claim_retry(authority, ref, row)
+    answered, answer = await _resume_or_note(authority, ref, row, retry)
     if answered:
         return answer
     from gateway.session_policy import policy_for_source
@@ -633,6 +683,7 @@ async def execute_admission(authority, ref, row):
     # The claim's generation is part of it: a claim a shutdown requeued unrun
     # (``requeue_unstarted_claim``) runs again under the next generation, not as a duplicate.
     event._outbox_admission_id = f"admission:{row['admission_id']}:{row['generation']}"
+    claim_exhaustion_state(event, row, retry)
     # The claim passed the admission gate, which refuses once a drain begins: a wake claimed here was
     # receipted before any drain and is never re-sent, so a drain starting now runs it rather than
     # answering it with the drain notice and settling it completed unrun (#138123, authority route).
@@ -664,7 +715,8 @@ async def execute_admission(authority, ref, row):
     from gateway.session_operator import is_viewer_input
     viewer_token = viewer_turn.set(live if is_viewer_input(row) else None)
     api_token = api_execution.set(None)
-    captured = {'post_delivery_owned': True}
+    from gateway.session_automation_retry import capture_claim
+    captured = capture_claim(row, event)
     result_token = execution_result.set(captured)
     token = executing_admission.set(True)
     # This drain, not the handler's unwind, releases the turn's crash marker (see below).
@@ -687,7 +739,7 @@ async def execute_admission(authority, ref, row):
                 response = await _handle_compression_deferred_admission(authority, ref, row, event, captured)
             result = captured.get('terminal_result', captured.get('result'))
             from gateway.session_automation_retry import defer_claimed_refusal
-            await defer_claimed_refusal(authority, ref, row, result)
+            await defer_claimed_refusal(authority, ref, row, result, event=event)
             if result is None:
                 # No TurnRunner result means the handler answered without executing the turn.
                 # A turn that never ran because it failed (agent initialization raised, history
@@ -712,6 +764,7 @@ async def execute_admission(authority, ref, row):
             # before the completion event exists in the replay ring.
             authority.pending_results[row['admission_id']] = {
                 'result': result, 'usage': captured.get('usage', {}),
+                'on_terminal': captured.pop('on_terminal', None),
                 **({'session_usage': captured['session_usage']} if 'session_usage' in captured else {})}
             if not is_api and response:
                 adapter = authority.runner._adapter_for_source(event.source)
@@ -730,22 +783,7 @@ async def execute_admission(authority, ref, row):
             return response
     finally:
         _take_post_delivery(authority, row['admission_id'], event, route, native=native)
-        post_delivery = captured.get('post_delivery')
-        waiter = authority.waiters.get(row['admission_id'])
-        if post_delivery is not None and native and waiter is not None and not waiter.done():
-            # The live waiter sends this reply, so its sender fires the cleanup after that send.
-            # Every waiter does, not only the first message's adapter lifecycle: a busy follow-up's
-            # observer (``dispatch_shared_busy``) never unwinds one (2026-10-31, stale tool cards).
-            _registry(authority, 'waiter_post_deliveries')[row['admission_id']] = post_delivery
-            _claim(post_delivery)
-        elif post_delivery is not None and native:
-            # The waiter was already released (a pause, /stop) and claims nothing now.
-            _fire_post_delivery(post_delivery)
-        elif post_delivery is not None:
-            # Even a silent or failed handler still awaits the drain's terminal commit. Keep its
-            # cleanup owned until settlement, rather than firing while the admission is started.
-            _registry(authority, 'post_deliveries')[row['admission_id']] = post_delivery
-            _claim(post_delivery)
+        _route_post_delivery(authority, row['admission_id'], captured.get('post_delivery'), native=native)
         if not handed:
             await _release_turn_marker(authority, event)
         executing_admission.reset(token)
@@ -930,8 +968,8 @@ async def deliver_response(adapter, event, session_key, response):
     # mirrored, attachments still go (``_process_message_background``'s rule).
     voice_only = event.voice_reply_consumed and not event.voice_text_mirror
     results = []
-    async with prefetched_delivery_scopes(adapter, event):  # its scope binds read no file on the loop
-        extracted = await adapter._extract_response_content(text, event, session_key, is_ephemeral_response=ttl > 0)
+    async with prefetched_delivery_scopes(adapter, event), AsyncExitStack() as cleanup:
+        extracted = await adapter._extract_response_content(text, event, session_key, is_ephemeral_response=ttl > 0, cleanup=cleanup)
         metadata = _mark_notify_metadata(_thread_metadata_for_event(event))
         attachments_pending = bool(extracted.images or extracted.media_files or extracted.local_files)
         if extracted.text_content and not voice_only:

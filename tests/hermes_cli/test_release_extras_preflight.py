@@ -1,5 +1,6 @@
 """Activation must protect the selected PM environment even outside candidate code."""
 import json
+import os
 import subprocess
 import sys
 import venv
@@ -12,6 +13,11 @@ from hermes_cli import immutable_releases as releases
 from pm.environments import runtime_facts_path
 
 
+# Copying the interpreter into each of this file's ~125 venvs writes gigabytes and stalls the
+# fsyncs of every file sharing the runner. Windows venvs always use a launcher, so only POSIX links.
+_venv = venv.EnvBuilder(with_pip=False, symlinks=os.name != "nt")
+
+
 def release(home, name, extras):
     root = home / "releases" / name
     root.mkdir(parents=True)
@@ -20,14 +26,14 @@ def release(home, name, extras):
     (root / "pyproject.toml").write_text(
         "[project]\nname='hermes-agent'\nversion='1'\n[project.optional-dependencies]\n" +
         "\n".join(f"{extra}=['{package}>=1,<2']" for extra, package in extras.items()), encoding="utf-8")
-    venv.EnvBuilder(with_pip=False).create(root / ".venv")
+    _venv.create(root / ".venv")
     return root
 
 
 def selected(root, tmp_path, extras):
     from pm.environments import install_state_dir
     env = install_state_dir(root) / "environments" / ("gen-" + root.name)
-    venv.EnvBuilder(with_pip=False).create(env)
+    _venv.create(env)
     facts = runtime_facts_path(root)
     facts.parent.mkdir(parents=True, exist_ok=True)
     facts.write_text(json.dumps({"packages": {"venv": {"environment": str(env), "extras": extras}}}), encoding="utf-8")
@@ -212,10 +218,14 @@ def test_activation_spends_one_shared_probe_budget(tmp_path, monkeypatch, caplog
     def spend(command, **kwargs):
         if "-c" in command:
             budgets.append(kwargs["timeout"])
-            if expires_in_probe and len(budgets) == 3:
+            try:
+                if expires_in_probe and len(budgets) == 3:
+                    raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+                result = real_run(command, **kwargs)
+            except subprocess.TimeoutExpired:
+                # A real subprocess timeout spends the same fake budget as the injected one.
                 clock[0] += kwargs["timeout"]
-                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-            result = real_run(command, **kwargs)
+                raise
             clock[0] += 0.25
             return result
         return real_run(command, **kwargs)

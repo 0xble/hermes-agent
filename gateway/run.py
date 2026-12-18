@@ -1764,13 +1764,8 @@ def _profile_runtime_scope(
 
     # One bind: the runtime scope first, then home override, secrets (hydrated under that home
     # unless the caller prepared them off-loop) and the profile's COMPLETE terminal policy, never
-    # ambient TERMINAL_* a prior turn set (first-writer-wins backend leak; #68559). An ingress task
-    # that already loaded this profile's secrets off the loop hands them over instead of re-reading.
-    secrets = prepared_secret_scope
-    if secrets is None and (prepared := _PREPARED_AUTHORIZATION_SCOPE.get()) is not None \
-            and prepared[0] == _home_key(profile_home):
-        secrets = prepared[1]
-    tokens = bind_state(scope_for_profile(profile_home), secrets=secrets,
+    # ambient TERMINAL_* a prior turn set (first-writer-wins backend leak; #68559).
+    tokens = bind_state(scope_for_profile(profile_home), secrets=prepared_secret_scope,
                         hydrate_secrets=hydrate_secrets, terminal_policy=prepared_terminal_scope)
     try:
         yield
@@ -1785,9 +1780,9 @@ async def _async_profile_runtime_scope(profile_home: Path):
         yield
 
 
-# One authorization home's secrets, loaded off the loop for the synchronous gates awaited inside
-# ``prepared_authorization_scope`` (``GatewayRunner._under_authorization_profile`` reads it).
-_PREPARED_AUTHORIZATION_SCOPE: ContextVar[Optional[tuple[str, dict]]] = ContextVar(
+# A busy burst's short-lived commit and observation tasks belong to the same
+# input. A long-lived session drain clears this snapshot before starting.
+_PREPARED_AUTHORIZATION_SCOPE: ContextVar[Optional[tuple[str, tuple, tuple[int, int]]]] = ContextVar(
     "_PREPARED_AUTHORIZATION_SCOPE", default=None)
 
 
@@ -1800,12 +1795,24 @@ async def prepared_authorization_scope(runner, source):
     if home is None:
         yield
         return
-    secrets = await asyncio.to_thread(_load_profile_secret_scope, Path(home))
-    token = _PREPARED_AUTHORIZATION_SCOPE.set((_home_key(home), secrets))
+    from agent.prepared_scopes import remember_prepared
+    from gateway.profile_scope_prefetch import prepare_profile_scope
+    secrets, terminal, generation = await prepare_profile_scope(Path(home))
+    token = _PREPARED_AUTHORIZATION_SCOPE.set((_home_key(home), (secrets, terminal), generation))
     try:
-        yield
+        with remember_prepared(home, (secrets, terminal), generation):
+            yield
     finally:
         _PREPARED_AUTHORIZATION_SCOPE.reset(token)
+
+
+def _prepared_authorization_for(home):
+    """Reuse a burst's profile only until its configuration changes."""
+    prepared = _PREPARED_AUTHORIZATION_SCOPE.get()
+    if prepared is None or prepared[0] != _home_key(home):
+        return None
+    from agent.prepared_scopes import scope_generation
+    return prepared[1] if prepared[2] == scope_generation() else None
 
 
 def _home_key(home) -> str:
@@ -2119,7 +2126,6 @@ from gateway.run_turn import GatewayTurnMixin
 from gateway.run_turn_context_overflow import is_context_overflow_failure_result
 from gateway.run_shutdown import GatewayShutdownMixin, _resolve_gateway_exit_verdict
 from gateway.run_busy import GatewayBusySessionMixin
-from gateway.zero_cut_busy import ZeroCutBusyRoutingMixin
 from gateway.run_config_loaders import GatewayConfigLoadersMixin, resolve_default_runtime_agent_kwargs
 from gateway.run_startup import GatewayStartupMixin, _own_policy_envs
 from gateway.run_watchers import GatewaySessionWatchersMixin
@@ -3249,7 +3255,7 @@ def _instantiate_builtin_adapter(platform: Platform, config: Any) -> Optional[Ba
 class GatewayRunner(
     GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, GatewaySlashCommandsMixin,
     GatewayVoiceMixin, GatewayAdapterLifecycleMixin, GatewayTopicThreadsMixin, GatewayTurnMixin,
-    GatewayShutdownMixin, ZeroCutBusyRoutingMixin, GatewayBusySessionMixin, GatewayConfigLoadersMixin, GatewayStartupMixin,
+    GatewayShutdownMixin, GatewayBusySessionMixin, GatewayConfigLoadersMixin, GatewayStartupMixin,
     GatewaySessionWatchersMixin, GatewayNotificationsMixin, GatewayInboundMixin, GatewayGoalsMixin,
     GatewaySessionControlsMixin, GatewayAgentCacheMixin, GatewayProfileReconcileMixin, GatewayPluginRewireMixin,
     GatewayBackgroundAdmissionMixin):
@@ -3313,8 +3319,8 @@ class GatewayRunner(
         return state is not None and state.turn.agent is not None
 
     def _running_agent_items(self) -> list[tuple]:
-        """(session_key, agent) pairs for sessions with a running turn (incl. pending sentinels)."""
-        return [(key, state.turn.agent) for key, state in self._sessions_map().items()
+        """(session_key, agent) pairs for running turns (incl. pending sentinels), from a map snapshot: callers count while sessions are created (#8065)."""
+        return [(key, state.turn.agent) for key, state in list(self._sessions_map().items())
                 if state.turn.agent is not None]
     # Loop-liveness / watchdog handles; class-level defaults so partially constructed test runners work.
     # Class-level defaults so partial construction in tests doesn't blow up on access; the real values are
@@ -4407,13 +4413,13 @@ def _housekeeping_curator(idle_fence=None) -> None:
 
 
 def _housekeeping_plugin_update_check() -> None:
-    """Plugin update-check cadence (plugins_cadence): due-gated by
-    plugins.auto_update_check_hours, read-only, receipt-surfaced; the
-    opt-in auto-apply rides the manual update pipeline. A network error
-    costs one warning and a stamped marker — never an apply."""
+    """Plugin update-check cadence (plugins_cadence): due-gated, receipt-surfaced, auto-apply via the
+    manual update pipeline. Skipped (stays due) while the checkout moved under this gateway: an
+    applied update would hot-load new plugin code into the pre-update process (#168534)."""
+    from gateway.code_skew import detect_code_skew
     from hermes_cli.plugins_cadence import maybe_run_gateway_check
-
-    maybe_run_gateway_check(log=logger)
+    if detect_code_skew() is None:
+        maybe_run_gateway_check(log=logger)
 
 
 def _launch_sessions_dir(config) -> Optional[tuple[Path, Path]]:
@@ -4504,8 +4510,8 @@ def _housekeeping_install_orphans() -> None:
 
 
 def _drain_restart_safe_cron_deliveries(adapters, loop, runner=None) -> None:
-    """Drain each profile's worker queue through its matching live adapters. A credential-less satellite
-    profile (no bot of its own) drains through the primary's adapters routed by its own profile routes."""
+    """Drain each profile's worker queue through its own bots or, on platforms it doesn't own,
+    through the primary's routed native bots or the shared Relay."""
     from cron import scheduler as cron_scheduler
     from cron import scheduler_preflight as sched_preflight
 
@@ -4537,7 +4543,7 @@ def _start_gateway_housekeeping(
     from gateway.run_profile_reconcile import _mcp_config_reconciler, profile_scoped_chore
     from gateway.run_housekeeping_disk import (
         housekeeping_media_caches, housekeeping_paste_sweep, housekeeping_settled_results,
-        housekeeping_scratch_prune, housekeeping_spillover_cache)
+        housekeeping_scratch_prune, housekeeping_spillover_cache, tend_reserve)
     from gateway.reply_latency import record_coverage
     from hermes_cli.plugins_idle_tasks import IdleTaskFence
     spillover = _StateDbMaintenancePass("Spillover cache cleanup", housekeeping_spillover_cache, stop_event)
@@ -4560,7 +4566,8 @@ def _start_gateway_housekeeping(
         (5, "Channel directory refresh", lambda: adapters and _housekeeping_channel_directory(adapters, loop), False),
         (60, "Spillover cache cleanup", spillover, False),
         (60, "Media cache cleanup", housekeeping_media_caches, False),
-        (60, "Paste sweep", housekeeping_paste_sweep, False)]
+        (60, "Paste sweep", housekeeping_paste_sweep, False),
+        (1, "Disk reserve", tend_reserve, False)]
     if cron_provider is not None:
         chores.append((5, "Misfire catch-up sweep", lambda: _housekeeping_misfire_catch_up(getattr(runner, "_cron_provider", cron_provider), adapters, loop), False))
     if cron_thread is not None:
@@ -5007,9 +5014,7 @@ def _start_gateway_claim_pid_file(force: bool = False) -> bool:
         return False
     atexit.register(remove_pid_file)
     atexit.register(release_gateway_runtime_lock)
-    from gateway.zero_cut_standby import is_standby
-    if not is_standby():
-        _claim_host_gateway_role(force=force)
+    _claim_host_gateway_role(force=force)
     return True
 
 

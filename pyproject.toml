@@ -776,6 +776,8 @@ include = [
   "hermes_platform.*",
   "hermes_agent",
   "hermes_agent.*",
+  "hermes_secret_port",
+  "hermes_secret_port.*",
   "pm",
   "pm.*",
   "persistence",
@@ -817,7 +819,6 @@ gateway = ["assets/**/*"]
 # wheel contains adapters but discovery finds zero bundled plugins.
 # The remote config backend checks its vendored config-plane conformance fixtures (secret-key
 # list) at runtime: plugins/config_backends/remote/values.py.
-agent = ["title_rules_data/*"]
 plugins = ["**/plugin.yaml", "**/plugin.yml", "config_backends/remote/vendor/**/*"]
 # pm/lock.json is the runtime pin table (uv/python/tool versions + sha256s).
 # Without it a sealed wheel installs the pm package but has no pins to
@@ -913,6 +914,9 @@ markers = [
 ]
 # integration tests take way too long to run in the normal CI environments
 addopts = "-m 'not integration and not live'"
+# A test stuck this long prints every thread's stack: the runner's batch/file timeout
+# SIGKILLs a hang later with no trace of where it was blocked.
+faulthandler_timeout = 240
 
 [tool.ty.environment]
 python-version = "3.13"

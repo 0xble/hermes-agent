@@ -414,13 +414,12 @@ class MemoryManager:
         self._cron_retention = CronRunRetention()  # a quiet cron run hands nothing over (memory_cron_retention)
         self._tool_call_keywords_cache: dict[int, Optional[frozenset[str]]] = {}
 
-    # Bounds how long entering incognito waits for already-queued public memory writes.
+    # Bound the drain before a memory provider becomes read-only.
     _PRIVACY_FLUSH_TIMEOUT_S = 10.0
 
     @property
     def read_only(self) -> bool:
-        from agent.incognito import is_incognito
-        return getattr(self, "_read_only", False) or is_incognito(getattr(self, "_session_id", None))
+        return getattr(self, "_read_only", False)
 
     @read_only.setter
     def read_only(self, enabled: bool) -> None:
@@ -433,7 +432,7 @@ class MemoryManager:
             pending = [future for future, kind in self._background_futures.items() if kind == "write"]
         _done, unfinished = wait(pending, timeout=self._PRIVACY_FLUSH_TIMEOUT_S)
         if unfinished:
-            logger.warning("Incognito: %d public memory write(s) still pending at the boundary",
+            logger.warning("%d pending writes when memory became read-only",
                            len(unfinished))
         return not unfinished
 
@@ -449,7 +448,7 @@ class MemoryManager:
             try:
                 provider.read_only = enabled
             except Exception:
-                logger.warning("Incognito: memory provider privacy transition failed")
+                logger.warning("Memory provider could not switch its read-only state")
 
     def _each_provider(self, label: str, call: Callable[[MemoryProvider], Any], *, level: int = logging.DEBUG,
                        providers: Optional[list[MemoryProvider]] = None, exc_info: bool = False) -> list[Any]:
@@ -887,7 +886,7 @@ class MemoryManager:
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **kwargs) -> str:
         """Route a tool call to its provider; returns a JSON string (tool_error on failure)."""
         if self.read_only and tool_name not in {"hindsight_recall", "hindsight_reflect"}:
-            return tool_error("Memory writes are disabled in incognito mode.")
+            return tool_error("Memory writes are disabled in read-only mode.")
         provider = self._tool_to_provider.get(tool_name)
         if provider is None:
             return tool_error(f"No memory provider handles tool '{tool_name}'")
@@ -899,18 +898,16 @@ class MemoryManager:
         accepted = self._tool_call_keywords(provider)
         if accepted is not None:
             kwargs = {k: v for k, v in kwargs.items() if k in accepted}
-        from agent.incognito import incognito_scope
-        with incognito_scope(self.read_only, self._session_id):
-            args = _redact_for_provider(args, urls=False)  # the provider may fetch a URL argument
-            from hermes_cli.observability.shared_metrics_loop import record_provider_memory_call
-            try:
-                result = provider.handle_tool_call(tool_name, args, **kwargs)
-            except Exception as e:
-                logger.error("Memory provider '%s' handle_tool_call(%s) failed: %s", provider.name, tool_name, e)
-                record_provider_memory_call(provider.name, tool_name, args, raised=True)
-                return tool_error(f"Memory tool '{tool_name}' failed: {e}")
-            record_provider_memory_call(provider.name, tool_name, args, result)
-            return result
+        args = _redact_for_provider(args, urls=False)  # the provider may fetch a URL argument
+        from hermes_cli.observability.shared_metrics_loop import record_provider_memory_call
+        try:
+            result = provider.handle_tool_call(tool_name, args, **kwargs)
+        except Exception as e:
+            logger.error("Memory provider '%s' handle_tool_call(%s) failed: %s", provider.name, tool_name, e)
+            record_provider_memory_call(provider.name, tool_name, args, raised=True)
+            return tool_error(f"Memory tool '{tool_name}' failed: {e}")
+        record_provider_memory_call(provider.name, tool_name, args, result)
+        return result
 
     def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
         if self.read_only or self._fork_turn_hooks_suppressed() or not self._owner_allows("on_turn_start"):

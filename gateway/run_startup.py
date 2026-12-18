@@ -53,6 +53,8 @@ from gateway.shutdown_watchdog import (
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
 
 if TYPE_CHECKING:
+    from gateway.config import GatewayConfig
+    from gateway.session import SessionStore
     from gateway.status_report.reporter import StatusReporter
 
 # Log-record parity with the origin module.
@@ -97,6 +99,12 @@ from gateway.run_startup_secrets import _own_policy_envs
 
 class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin, RestartRecoveryMixin, RuntimeDeliveryRecoveryMixin):
     """Startup sequence, resume/restore and handoff methods for GatewayRunner."""
+
+    _sdk_warmup_task: Optional[asyncio.Future] = None  # best-effort SDK warm-up, retained; the gate never awaits it
+
+    if TYPE_CHECKING:
+        config: GatewayConfig
+        session_store: SessionStore
 
     @staticmethod
     def _log_agent_budget() -> None:
@@ -288,6 +296,10 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
                 "Turn machinery warmed in %.1fs (%d tool schema(s) materialized)",
                 time.monotonic() - t0, tool_count,
             )
+        # Best effort, after the required probes and outside the inbound gate (nothing awaits it): the
+        # OpenAI SDK import + platform headers the first chat's request would otherwise pay (~2 s cold).
+        from agent.process_bootstrap import warm_openai_sdk
+        self._sdk_warmup_task = asyncio.get_running_loop().run_in_executor(None, warm_openai_sdk)
 
     async def _await_startup_warmup(self) -> None:
         """Bounded wait for the boot warm-up. On timeout the gate opens anyway (availability outranks
@@ -881,12 +893,15 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
 
     def _snapshot_active_turns_for_recovery(self) -> list:
         """Read active-turn recovery rows under the store lock off the gateway loop."""
-        self.session_store._ensure_loaded()
-        with self.session_store._lock:
+        store = self.session_store
+        if store is None:
+            return []
+        store._ensure_loaded()
+        with store._lock:
             return [
                 (e.session_key, e.session_id, e.active_turn_token, e.active_turn_started_at, e.origin,
                  e.transport_profile)
-                for e in self.session_store._entries.values()
+                for e in store._entries.values()
                 if e.active_turn_token and e.active_turn_started_at and e.origin and not e.suspended
             ]
 
@@ -1391,9 +1406,6 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
                 )
                 _multiplex_skipped_platforms.append(platform)
                 continue
-            from gateway import zero_cut_standby as zcs
-            if platform is Platform.TELEGRAM and zcs.defer_platform(self, platform, platform_config):
-                continue
             enabled_platform_count += 1
             # Creates and wires the adapter; a platform with none is flagged unavailable and, when it can
             # heal on its own, queued for the reconnect watcher.
@@ -1593,10 +1605,7 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
         # The launch profile's durable completions replay here, not at import (#123265); the
         # secondaries' ledgers are replayed by _restore_secondary_completion_ledgers below.
         # Off the loop: the replay writes state.db, and the liveness watchdog is already armed.
-        # A standby must not touch the shared ledger while the active gateway serves; promotion replays it.
-        from gateway.zero_cut_standby import is_standby
-        if not is_standby():
-            await asyncio.to_thread(_pr.restore_completions)
+        await asyncio.to_thread(_pr.restore_completions)
         # Secondary-profile adapters connect under their own home + credential scope.
         try:
             connected_count += await self._start_secondary_profile_adapters()
@@ -1631,10 +1640,6 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
     ) -> bool:
         """Log/degrade when a configured platform failed to start; return True when startup must exit."""
         from gateway.run import _write_runtime_status_quiet
-        from gateway.zero_cut_standby import is_standby
-        if is_standby() and getattr(self, "_standby_deferred", None):
-            logger.info("Standby has deferred platforms; continuing without connections until promotion")
-            return False
         if connected_count != 0:
             self._reset_transient_exit_streak()  # a platform connected: the backend recovered
             if startup_nonretryable_errors:
@@ -1755,9 +1760,6 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
 
     async def _start_finish_wiring(self, connected_count: int) -> None:
         """Post-connect wiring: services, boot notifications, startup restore, recovered watchers."""
-        from gateway.zero_cut_standby import is_standby
-        if is_standby():
-            return
         from gateway.run import _planned_restart_notification_pending, _restart_notification_pending
         self._restart_resume_outcomes = set()
         await self._start_post_connect_services(connected_count)
@@ -1832,7 +1834,7 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
     # Long-lived supervised watchers spawned at the end of start(), in order; supervised name = method
     # name minus the leading underscore.
     _PRE_RECONNECT_WATCHERS = (
-        "_session_housekeeping_watcher", "_cache_edge_watcher", "_model_catalog_refresh_watcher",
+        "_session_housekeeping_watcher", "_cache_edge_watcher",
         "_session_stall_watcher",
         "_kanban_notifier_watcher", "_kanban_dispatcher_watcher",
     )
@@ -1844,10 +1846,6 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
 
     def _start_spawn_background_watchers(self) -> None:
         """Spawn the long-lived supervised background watchers."""
-        from gateway.zero_cut_standby import is_standby
-        if is_standby():
-            self._spawn_reconnect_watcher()
-            return
         for method in self._PRE_RECONNECT_WATCHERS:
             self._spawn_supervised(getattr(self, method), method[1:])
         if self._failed_platforms:
@@ -1855,7 +1853,6 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
                 "Starting reconnection watcher for %d failed platform(s): %s",
                 len(self._failed_platforms), ", ".join(p.value for p in self._failed_platforms),
             )
-        # Supervised reconnect watcher; a standby already spawned it, so promotion must not add a second.
         if getattr(self, "_reconnect_watcher_task", None) is None or self._reconnect_watcher_task.done():
             self._spawn_reconnect_watcher()
         for method in self._POST_RECONNECT_WATCHERS:
@@ -1864,6 +1861,13 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
         self._spawn_supervised(lambda: runtime_downgrade_watcher(self), "runtime_downgrade_watcher")
         from gateway.dependency_generation_exit import arm_dependency_generation_watcher
         arm_dependency_generation_watcher(self)  # s6 slots: restart when idle off a superseded dependency generation
+        from hermes_cli.pool_claim import is_pool_unclaimed
+        if not is_pool_unclaimed():
+            self._start_owner_watchers()
+        self._spawn_supervised(self._drain_control_watcher, "drain_control_watcher")
+
+    def _start_owner_watchers(self: Any) -> None:
+        """Owner-only watchers belong here: a warm claim calls this without rerunning startup."""
         # Scale-to-zero watcher ONLY when opted in, messaging is relay-only/absent, and a wakeUrl exists.
         try:
             if self._scale_to_zero_should_arm():
@@ -1878,10 +1882,6 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
         except Exception:
             logger.debug("scale-to-zero: arm check failed at startup", exc_info=True)
         self._start_status_report_watcher()
-        self._start_zero_cut_busy_watcher()
-        # Drain-control watcher: reconciles new-turn acceptance with the dashboard's ``.drain_request.json``
-        # marker (prior-instantiation markers are ignored via epoch).
-        self._spawn_supervised(self._drain_control_watcher, "drain_control_watcher")
 
     def _start_status_report_watcher(self) -> None:
         """Only when the launch environment carries the stamp; ``reporter`` is imported only then."""
@@ -2010,16 +2010,13 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
             return True
         if await self._abort_startup_if_shutdown_requested():
             return True
-        from gateway.zero_cut_standby import is_standby
-        if not is_standby():
-            await self._start_recover_previous_run()
+        await self._start_recover_previous_run()
         self._suppress_clean_shutdown_receipt = False
-        if not is_standby():  # a standby opens no shared store until promotion
-            await self._start_prime_session_db_after_ready()
+        await self._start_prime_session_db_after_ready()
         self.delivery_router.adapters = self.adapters
-        if getattr(self.config, "durable_outbox_enabled", False) and not is_standby():
+        if getattr(self.config, "durable_outbox_enabled", False):
             from gateway.outbox import recover_gateway_destinations
-            await recover_gateway_destinations(self)  # a standby replays after promotion
+            await recover_gateway_destinations(self)
         self._running = True
         self._install_plugin_message_injector()
         # A boot that could not start every configured platform is not a normal run: stamp ``degraded``
@@ -2155,8 +2152,8 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
         return isinstance(info, dict) and info.get("type") == "dm"
 
     def _handoff_session_key(self, dest, profile_name: Optional[str]) -> str:
-        """Destination session_key by the adapters' own rules. Thread keys omit user_id so the next
-        message shares it. Namespaced to the queuing profile (else a multiplexed gateway builds
+        """Destination session_key by the store's group and thread policy.
+        Namespaced to the queuing profile (else a multiplexed gateway builds
         ``agent:main:...`` while the profile's adapter routes on ``agent:<profile>:...``); the store
         resolver is only the root fallback. The isinstance check is load-bearing: a Mock store returns
         a truthy MagicMock."""
@@ -2179,7 +2176,8 @@ class GatewayStartupMixin(GatewayStartupHandoffMixin, GatewayStartupSecretsMixin
         store = getattr(self.async_session_store, "_store", self.async_session_store)
         return build_session_key(
             dm_thread_key_source(dest.source, extra, lambda: session_db_for_source(store, dest.source)),
-            group_sessions_per_user=extra.get("group_sessions_per_user", True),
-            thread_sessions_per_user=extra.get("thread_sessions_per_user", False), profile=handoff_profile,
+            # Match SessionStore's gateway policy, not a secondary's freshly loaded platform extras.
+            group_sessions_per_user=self.config.group_sessions_per_user,
+            thread_sessions_per_user=self.config.thread_sessions_per_user, profile=handoff_profile,
         )
     

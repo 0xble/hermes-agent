@@ -58,6 +58,7 @@ class _RecordingAdapter:
 
     def __init__(self) -> None:
         self._pending_messages: dict = {}
+        self._session_tasks: dict = {}
         self.sends: list[dict] = []
 
     async def send(self, chat_id: str, content: str, reply_to=None, metadata=None):
@@ -109,6 +110,7 @@ def _make_runner_with_adapter(session_id: str | None = None, *, callbacks: bool 
     runner.session_store._generate_session_key.return_value = build_session_key(src)
 
     adapter = _CallbackRecordingAdapter() if callbacks else _RecordingAdapter()
+    adapter._session_tasks = {session_entry.session_key: asyncio.current_task()}
     runner.adapters[Platform.TELEGRAM] = adapter
     return runner, adapter, session_entry, src
 
@@ -217,6 +219,7 @@ async def test_user_turn_revives_blocked_goal_before_gateway_run(hermes_home, mo
     adapter = _RecordingAdapter()
     _blocked_goal(entry.session_id)
     event = _event()
+    adapter._session_tasks = {runner._session_key_for_source(event.source): asyncio.current_task()}
     runner.adapters[event.source.platform] = adapter
     before = GoalManager(entry.session_id).state
     observed = []

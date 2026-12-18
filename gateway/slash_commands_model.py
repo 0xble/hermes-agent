@@ -469,6 +469,10 @@ class GatewayModelCommandsMixin:
             from hermes_constants import parse_reasoning_effort
             effort = (ctx.reasoning_effort or "").strip().lower()
             level = effort if parse_reasoning_effort(effort) is not None else ""
+            from hermes_cli.reasoning_persistent import persistent_rejection
+            if level and persistent_rejection(level, result.target_provider, result.new_model,
+                                              result.base_url, result.api_mode) is not None:
+                level = ""  # GPT-6.3 Astra's Persistent does not ride onto another route
             await asyncio.to_thread(defer_local_model_pick, authority, live, result, level)
             self._record_switch_metrics(result, ctx, source)
             global_error = None
@@ -854,67 +858,6 @@ class GatewayModelCommandsMixin:
         # Running turns retain their assignment snapshot. The next turn sees this state.
         self._apply_role_memory(session_key, role)
 
-    async def _migrate_telegram_model_overrides_to_role(self, role: str) -> tuple[list[str], list[str]]:
-        """Convert concrete model overrides on existing Telegram sessions in the live store.
-
-        This is deliberately not a snapshot/database scan. The store is the authority for
-        the current routing keys. Eligible keys are converted in one routing snapshot and
-        persist; in-memory state is then updated per session. A store without the batch
-        writer falls back to the per-session setter.
-        """
-        converted: list[str] = []
-        failures: list[str] = []
-        store = getattr(self, "session_store", None)
-        if store is None:
-            return [], ["session store unavailable"]
-        try:
-            entries = await asyncio.to_thread(store.list_sessions)
-        except Exception as exc:
-            logger.warning("Failed to read role migration sessions", exc_info=True)
-            return [], [str(exc)]
-        def eligible_keys(entries):
-            keys = []
-            for entry in entries:
-                if str(getattr(getattr(entry, "platform", None), "value", "")) != "telegram":
-                    continue
-                if getattr(entry, "model_role", None):
-                    continue
-                override = getattr(entry, "model_override", None) or {}
-                model = str(override.get("model") or "").strip()
-                if model:
-                    keys.append(entry.session_key)
-            return keys
-
-        eligible = eligible_keys(entries)
-        batch = getattr(store, "set_model_roles", None)
-        if callable(batch) and eligible:
-            try:
-                async with contextlib.AsyncExitStack() as locks:
-                    for key in sorted(eligible):
-                        await locks.enter_async_context(self._session_model_override_lock(key))
-                    # A role edit may have committed while this batch waited for a lock.
-                    current = set(eligible_keys(await asyncio.to_thread(store.list_sessions)))
-                    eligible = [key for key in eligible if key in current]
-                    if not eligible:
-                        return [], []
-                    await self._persist_model_route_edit_locked(
-                        eligible, asyncio.to_thread(batch, eligible, role, clear_overrides=True),
-                        lambda key: self._publish_role_edit(key, role),
-                    )
-            except Exception as exc:
-                logger.warning("Failed to persist role migration snapshot", exc_info=True)
-                return [], [str(exc)]
-            converted = list(eligible)
-            return converted, failures
-        for session_key in eligible:
-            try:
-                await self._set_session_model_role(session_key, role)
-                converted.append(session_key)
-            except Exception as exc:
-                logger.warning("Failed to persist role migration for %s", session_key, exc_info=True)
-                failures.append(f"{session_key}: {exc}")
-        return converted, failures
-
     def _apply_role_memory(self, session_key: str, role: Optional[str]) -> None:
         state = self._session_state(session_key)
         self._record_model_selection(session_key)
@@ -983,11 +926,11 @@ class GatewayModelCommandsMixin:
             return None
         agent = getattr(getattr(state, "turn", None), "agent", None)
         signal = getattr(agent, "_attended_model_reset", None)
-        from gateway.run_turn_runner_attended import attended_switch_exempt
+        from gateway.run_turn_runner_role import manual_switch_exempt
         # Admission and enqueue must be synchronous with the busy check. The turn
         # can finish and drain its queue while another chat holds the switch lock.
         if (
-            signal is None or attended_switch_exempt(self, source, session_key, agent)
+            signal is None or manual_switch_exempt(self, source, session_key, agent)
             or getattr(agent, "_attended_model_reset_applied", False) is True
             or (getattr(agent, "_attended_waiting", False) is not True and signal.is_set() is not True)
         ):
@@ -1010,10 +953,10 @@ class GatewayModelCommandsMixin:
         return await self._reset_waiting_model(session_key, source, state, agent, signal, epoch)
 
     async def _reset_waiting_model(self, session_key, source, state, agent, signal, epoch):
-        from gateway.run_turn_runner_attended import attended_switch_exempt
+        from gateway.run_turn_runner_role import manual_switch_exempt
         async with self._model_switch_lock():
             if self._peek_session_state(session_key) is not state or state.turn.agent is not agent or (
-                agent._attended_model_reset is not signal or attended_switch_exempt(self, source, session_key, agent)
+                agent._attended_model_reset is not signal or manual_switch_exempt(self, source, session_key, agent)
             ):
                 return "The turn changed. Use /model reset to clear the current selection."
             if signal.is_set() and getattr(agent, "_attended_reset_epoch", None) == state.conversation.model_selection_epoch:
@@ -1083,7 +1026,6 @@ class GatewayModelCommandsMixin:
     async def _handle_model_command_locked(self, event: MessageEvent) -> Optional[str]:
         from gateway.run import _hermes_home
         from hermes_cli.model_switch import parse_model_switch_args, resolve_persist_behavior
-        from gateway.attended_model import parse_attended_config
         from gateway.run import _load_gateway_config
 
         profile_home = None
@@ -1092,10 +1034,10 @@ class GatewayModelCommandsMixin:
         request = parse_model_switch_args(event.get_command_args().strip())  # single-owner parser
         if request.errors:
             return f"❌ {request.error_messages()[0]}"  # gateway decoration over canonical copy
-        if request.force_refresh:  # bust the disk cache so the picker shows live data
+        if request.force_refresh:  # bust the disk caches and revalidate the manifest so the picker shows live data
             with contextlib.suppress(Exception):
-                from hermes_cli.models import clear_provider_models_cache
-                clear_provider_models_cache()
+                from hermes_cli.model_catalog import refresh_catalogs
+                await asyncio.to_thread(refresh_catalogs)
         # Normalize like a message turn (Telegram DM topic recovery) before deriving the override
         # key, so the override lands under the key the next turn reads.
         # Check for session override. See #30479.
@@ -1103,7 +1045,7 @@ class GatewayModelCommandsMixin:
         session_key = self._session_key_for_source(source)
         if request.is_all:
             if (
-                request.target.strip().lower() not in {"reset", "attended"}
+                request.target.strip().lower() != "reset"
                 or request.explicit_provider
                 or request.reasoning_effort
                 or request.is_global
@@ -1113,13 +1055,6 @@ class GatewayModelCommandsMixin:
                 return t("gateway.model.reset_all_usage")
             if not self._model_reset_all_is_authorized(source):
                 return t("gateway.model.reset_all_admin_only")
-            if request.target.strip().lower() == "attended":
-                converted, failures = await self._migrate_telegram_model_overrides_to_role("attended")
-                detail = ""
-                if failures:
-                    detail = " (" + "; ".join(failures[:3]) + ("; …" if len(failures) > 3 else "") + ")"
-                return t("gateway.model.attended_migrated", converted=len(converted),
-                         failures=len(failures), detail=detail)
             count = await self._reset_all_session_overrides()
             return ContextNotice(t("gateway.model.reset_all_done", count=count))
         epoch = event.metadata.get("deferred_model_epoch")
@@ -1133,7 +1068,6 @@ class GatewayModelCommandsMixin:
 
         from gateway.model_pick import model_pick_deadline, model_pick_ttl_hours
         model_config = _load_gateway_config()
-        attended_enabled = parse_attended_config(model_config).enabled
         pick_ttl = model_pick_ttl_hours(model_config)
         conversation = self._session_state(session_key).conversation
         role_set = bool(getattr(conversation, "model_role", None))
@@ -1145,7 +1079,7 @@ class GatewayModelCommandsMixin:
         if request.is_reset:
             await self._rehydrate_session_model_override_async(session_key)
         if request.target.strip().lower() == "reset" and not request.explicit_provider and (
-            attended_enabled or role_set or pick_ttl or model_pick_deadline(conversation.model_override)
+            role_set or pick_ttl or model_pick_deadline(conversation.model_override)
         ):
             await self._clear_session_model_pick_and_role(session_key)
             return ContextNotice(t("gateway.model.reset_done"))
@@ -1154,12 +1088,12 @@ class GatewayModelCommandsMixin:
             request.is_global, request.is_session, is_once=request.is_once,
             explicit_provider=request.explicit_provider,
         )
-        if (attended_enabled or pick_ttl) and not request.is_global and not request.is_session and not request.is_once:
+        if pick_ttl and not request.is_global and not request.is_session and not request.is_once:
             effective_global = False
         model_scope = (
             "once" if request.is_once else
             "session" if request.is_session or requested_global or effective_global else
-            "temporary" if attended_enabled or pick_ttl else "session"
+            "temporary" if pick_ttl else "session"
         )
         await self._rehydrate_session_model_override_async(session_key)
         ctx = self._model_switch_context(
@@ -1490,9 +1424,27 @@ class GatewayModelCommandsMixin:
                 return await asyncio.to_thread(self._apply_reasoning_selection, session_key, *args, **kwargs)
         return await asyncio.to_thread(self._apply_reasoning_selection, session_key, *args, **kwargs)
 
+    def _reasoning_route(self, session_key: str) -> tuple:
+        """``(provider, model, api_mode, base_url)`` this session's /reasoning applies to: the session
+        /model override over config.yaml's model block (fail-open on config read errors)."""
+        from gateway.run import _load_gateway_config
+        from hermes_cli.codex_runtime_switch import get_current_runtime
+        _session_route = ((getattr(self, "_session_model_overrides", {}) or {}).get(session_key) or {})
+        from hermes_cli.model_alias_runtime import AliasRoute, resolve_default_route
+        config, default = {}, AliasRoute()
+        with contextlib.suppress(Exception):
+            config = _load_gateway_config(config_path=getattr(self, "config_path", None)) or {}
+            default = resolve_default_route(config)
+        return (
+            _session_route.get("provider") or default.provider,
+            _session_route.get("model") or default.model,
+            _session_route.get("api_mode") or get_current_runtime(config),
+            _session_route.get("base_url") if _session_route else default.base_url,
+        )
+
     def _apply_reasoning_selection(
         self, session_key: str, platform_key: str, value: str, persist_global: bool = False,
-        scope: Optional[str] = None,
+        scope: Optional[str] = None, *, resolved_route=None,
     ) -> str:
         """Apply a /reasoning argument (typed or picked) and return the reply."""
         from hermes_constants import parse_reasoning_effort
@@ -1518,6 +1470,14 @@ class GatewayModelCommandsMixin:
         parsed = parse_reasoning_effort(value)
         if parsed is None:
             return t("gateway.reasoning.unknown_arg", arg=value)
+        from hermes_cli.reasoning_persistent import is_persistent, persistent_rejection
+        if is_persistent(value):  # GPT-6.3 Astra only: refuse it on every other route
+            if resolved_route is None:
+                provider, model, api_mode, base_url = self._reasoning_route(session_key)
+            else:
+                provider, model, base_url, api_mode = resolved_route
+            if (refusal := persistent_rejection(value, provider, model, base_url, api_mode)) is not None:
+                return f"⚠️ {refusal}"
         self._reasoning_config = parsed
         if persist_global:
             if self._save_gateway_config_key("agent.reasoning_effort", value):
@@ -1571,12 +1531,6 @@ class GatewayModelCommandsMixin:
         if getattr(getattr(self, "config", None), "multiplex_profiles", False):
             profile_home = self._resolve_profile_home_for_source(event.source)
         reasoning_session_scope = "--session" in raw_args.replace("—", "--").split()
-        attended_enabled = False
-        with contextlib.suppress(Exception):
-            from gateway.attended_model import parse_attended_config
-            from gateway.run import _load_gateway_config
-            attended_enabled = parse_attended_config(_load_gateway_config()).enabled
-
         # See #30479.
         _reasoning_source = await asyncio.to_thread(self._normalize_source_for_session_key, event.source)
         session_key = self._session_key_for_source(_reasoning_source)
@@ -1595,24 +1549,12 @@ class GatewayModelCommandsMixin:
         if args:  # typed path — same applier the picker uses
             return await self._apply_reasoning_selection_off_loop(
                 session_key, platform_key, args, persist_global=persist_global,
-                scope="session" if reasoning_session_scope else ("temporary" if attended_enabled else None))
+                scope="session" if reasoning_session_scope else None)
         rc = self._reasoning_config
         # Labels tell the truth about the route: a Hermes-internal step (``ultra``) that the wire
         # clamps is shown as "ultra (sends max on this route)" instead of a distinct level (#61634).
-        from agent.reasoning_effort import effort_display_label
-        from gateway.run import _load_gateway_config
-        from hermes_cli.codex_runtime_switch import get_current_runtime
-        _session_route = ((getattr(self, "_session_model_overrides", {}) or {}).get(session_key) or {})
-        from hermes_cli.model_alias_runtime import AliasRoute, resolve_default_route
-        _default_route = None
-        with contextlib.suppress(Exception):
-            _default_route = resolve_default_route(_load_gateway_config(config_path=self.config_path))
-        _default_route = _default_route or AliasRoute()
-        _route = (
-            _session_route.get("provider") or _default_route.provider,
-            _session_model or _default_route.model,
-            get_current_runtime({"model": {"provider": _default_route.provider, "default": _default_route.model}}),
-        )
+        from agent.reasoning_effort import effort_display_label, offered_effort_levels
+        _route = self._reasoning_route(session_key)
         if rc is None:
             level, current_effort = t("gateway.reasoning.level_default"), "medium"
         elif rc.get("enabled") is False:
@@ -1620,11 +1562,7 @@ class GatewayModelCommandsMixin:
         else:
             current_effort = rc.get("effort", "medium")
             level = effort_display_label(current_effort, *_route)
-        from agent.reasoning_effort import offered_effort_levels
-        # A model that declares its levels (#164122) is offered only those, for the endpoint this
-        # session actually talks to (a /model switch carries its own base_url).
-        _base_url = _session_route.get("base_url") if _session_route else _default_route.base_url
-        _levels = offered_effort_levels(_route[0], _route[1], _base_url)
+        _levels = offered_effort_levels(_route[0], _route[1], _route[3], _route[2])
         display_state = t("gateway.reasoning.display_on") if self._show_reasoning else t("gateway.reasoning.display_off")
         _rs_state = self._peek_session_state(session_key)
         has_session_override = _rs_state is not None and _rs_state.conversation.reasoning_override is not None
@@ -1634,7 +1572,7 @@ class GatewayModelCommandsMixin:
             async def _apply() -> str:
                 return await self._apply_reasoning_selection_off_loop(
                     session_key, platform_key, value, persist_global=persist_global,
-                    scope="temporary" if attended_enabled else None,
+                    scope="session" if reasoning_session_scope else None,
                 )
 
             if profile_home is None:

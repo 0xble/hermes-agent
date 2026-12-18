@@ -18,7 +18,6 @@ import time
 
 from agent.session_worktrees import note_nested_tool_call
 from agent.thread_scoped_output import thread_scoped_silence
-from tools import calls as tool_calls
 from tools.builtin.files.tracking import programmatic_file_read
 from tools.registry import tool_error
 from tools.web_search_attribution import search_call_context
@@ -47,6 +46,9 @@ def dispatch_sandbox_call(tool_name: str, tool_args: dict, task_id: str, **ident
     """Run one tool call a sandbox script made, then record it like the same call made directly.
 
     Nested calls carry a fresh ``tool_call_id`` and are attributed to the execute_code RPC."""
+    # health: allow PLC0415 -- tools.calls triggers discovery of code_execution_tool, which imports this module.
+    from tools import calls as tool_calls
+
     with search_call_context("execute_code_rpc"), programmatic_file_read():
         result = tool_calls.handle_function_call(
             tool_name, tool_args, task_id=task_id, tool_call_id=nested_tool_call_id(task_id), **identity)

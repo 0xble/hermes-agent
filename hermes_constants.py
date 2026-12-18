@@ -344,11 +344,14 @@ def get_routing_process_hermes_home() -> Path:
     return _expand_hermes_home(pinned) if pinned else get_process_hermes_home()
 
 
+# The emergency disk reserve at the Hermes root (``storage_space``): random bytes, not profile data.
+DISK_RESERVE_NAME = ".disk_reserve"
+
 # Hermes-managed runtime downloads at the root of a home (GGUF models, llama.cpp runtimes,
-# managed Node): re-downloadable on demand and routinely tens to hundreds of GB. Shared by
-# ``hermes backup`` (excludes them) and ``profile create --clone-all`` (skips them from the
-# default profile) so the two lists cannot drift apart.
-LOCAL_RUNTIME_ROOT_DIRS: frozenset[str] = frozenset({"models", "runtimes", "node"})
+# managed Node): re-downloadable on demand and routinely tens to hundreds of GB, plus the disk
+# reserve. Shared by ``hermes backup`` (excludes them) and ``profile create --clone-all`` (skips
+# them from the default profile) so the two lists cannot drift apart.
+LOCAL_RUNTIME_ROOT_DIRS: frozenset[str] = frozenset({"models", "runtimes", "node", DISK_RESERVE_NAME})
 
 # Where connector tool results save the files they return, under each profile's home.
 CONNECTOR_DOWNLOADS_SUBDIR = Path("downloads", "connectors")
@@ -723,14 +726,6 @@ def get_hermes_dir(new_subpath: str, old_name: str, *, home: Path | None = None)
     regression where a dormant empty ``pairing/`` orphaned approved-user data in ``platforms/pairing/``.
     """
     home = home or get_hermes_home()
-    if new_subpath.startswith("cache/"):
-        from agent.incognito import is_incognito
-        from agent.incognito_private_dir import disposable_path_for_current_session
-        private_root = disposable_path_for_current_session()
-        if private_root is not None:
-            return private_root / new_subpath
-        if is_incognito():
-            raise RuntimeError("No private interval is bound to the current incognito session")
     old_path = home / old_name
     return old_path if _legacy_path_has_content(old_path) else home / new_subpath
 
@@ -1286,15 +1281,7 @@ def get_scratch_dir(home: str | Path | None = None, *, prune: bool = True) -> Pa
     a managed/shared home is honored instead of a blanket ``0700`` (#117347).
     """
     base = Path(home) if home is not None else get_hermes_home()
-    from agent.incognito_private_dir import disposable_path_for_current_session
-    private_root = disposable_path_for_current_session() if home is None else None
-    if private_root is not None:
-        scratch = private_root / "cache" / "scratch"
-    else:
-        scratch = base / "cache" / "scratch"
-    from agent.incognito import is_incognito
-    if private_root is None and is_incognito():
-        return scratch
+    scratch = base / "cache" / "scratch"
     try:
         scratch.mkdir(parents=True, exist_ok=True)
         if sys.platform != "win32":
@@ -1391,24 +1378,14 @@ def apply_scratch_tmp_env(env: MutableMapping[str, str]) -> bool:
         for key in SCRATCH_TMP_ENV_VARS
     )
     home = env.get("HERMES_HOME", "").strip()
-    from agent.incognito_private_dir import private_path_for_current_session
-    private_root = private_path_for_current_session()
-    if private_root is not None:
-        scratch_path = private_root / "cache" / "scratch"
-        try:
-            scratch_path.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            return False
-        scratch = str(scratch_path)
-    else:
-        if user_temp:
-            return False  # an OS/user-selected TMPDIR stays authoritative; export_scratch_tmp_env prunes an existing scratch dir
-        try:
-            scratch = str(get_scratch_dir(_expand_hermes_home(home) if home else get_process_hermes_home()))
-        except (RuntimeError, OSError):
-            # No HERMES_HOME and no resolvable user home (a child env built from nothing on
-            # Windows): there is no scratch dir to point at; the child keeps the OS default.
-            return False
+    if user_temp:
+        return False  # an OS/user-selected TMPDIR stays authoritative; export_scratch_tmp_env prunes an existing scratch dir
+    try:
+        scratch = str(get_scratch_dir(_expand_hermes_home(home) if home else get_process_hermes_home()))
+    except (RuntimeError, OSError):
+        # No HERMES_HOME and no resolvable user home (a child env built from nothing on
+        # Windows): there is no scratch dir to point at; the child keeps the OS default.
+        return False
     for key in SCRATCH_TMP_ENV_VARS:
         env[key] = scratch
     env[SCRATCH_DIR_MARKER_ENV] = scratch
@@ -1440,7 +1417,7 @@ def export_scratch_tmp_env() -> bool:
     return changed
 
 
-VALID_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+VALID_REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 
 
 def parse_reasoning_effort(effort) -> dict | None:

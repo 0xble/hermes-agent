@@ -2616,7 +2616,6 @@ class TestReconcileColumnsErrorHandling:
         SessionDB(db_path=db_path).close()
         with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
             # A pre-column store also predates triggers that reference it.
-            conn.execute("DROP TRIGGER sessions_projection_update")
             conn.execute("DROP TRIGGER sessions_list_revision_update")
             conn.execute("ALTER TABLE sessions DROP COLUMN last_read_at")
             conn.commit()

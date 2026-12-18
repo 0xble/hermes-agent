@@ -119,28 +119,18 @@ def _adapter_event(event, **changes):
     Any other non-list still reaches ``_validate_native`` and refuses."""
     changes.update({name: [] for name in _MEDIA_FIELDS if getattr(event, name) is None})
     projected = replace(event, **changes) if changes else event
-    # Each absorbed input owns its stamp task. Do not replace the head's live clock: a task
-    # already persisting that clock could then mark a newer, unpersisted receipt as complete.
-    # Only the durable projection represents the newest receipt still needing a retry.
-    # A marked human follower must survive too: a synthetic head has no receipt of its own.
-    # Otherwise retain the head's marked clock; each absorbed receipt already persisted itself.
-    stamped = [candidate for candidate in (event, *getattr(event, '_hermes_absorbed_events', ()))
-               if getattr(candidate, '_attended_activity_received_at', None) is not None]
-    unmarked = [candidate for candidate in stamped
-                if not getattr(candidate, '_attended_activity_marked', False)]
+    # Preserve the head's latency clock. A synthetic head absorbing a person
+    # still needs the human receipt for replay and recovery classification.
     receipt = event
-    if unmarked:
-        receipt = max(unmarked, key=lambda candidate: candidate._attended_activity_received_at)
-    elif stamped and getattr(event, '_attended_activity_received_at', None) is None:
-        # Carry the marked clock for provenance only, never to refresh attended activity.
-        receipt = max(stamped, key=lambda candidate: candidate._attended_activity_received_at)
+    if getattr(event, '_attended_activity_received_at', None) is None:
+        stamped = (candidate for candidate in getattr(event, '_hermes_absorbed_events', ())
+                   if getattr(candidate, '_attended_activity_received_at', None) is not None)
+        receipt = max(stamped, key=lambda candidate: candidate._attended_activity_received_at, default=event)
     if receipt is not event and projected is event:
         projected = copy(event)
     for name in ('_attended_activity_received_at', '_attended_activity_marked', '_reply_latency_receipt_id'):
         if hasattr(receipt, name):
             setattr(projected, name, getattr(receipt, name))
-    if unmarked:
-        projected._attended_activity_marked = False
     from gateway.session_synthetic import is_synthetic, mark_synthetic
     if is_synthetic(event):
         mark_synthetic(projected)
@@ -150,6 +140,8 @@ def _adapter_event(event, **changes):
             projected = copy(event)
         projected._native_absorbed_synthetic = _absorbed_synthetic(event)
     projected = _drop_remote_media(projected)
+    if (merged := getattr(event, '_merged_person_input', None)) is not None:
+        projected._merged_person_input = merged
     if recovery_id := getattr(event, '_hermes_recovery_id', None):
         projected._hermes_recovery_id = recovery_id
     return projected

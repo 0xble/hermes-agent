@@ -1,15 +1,13 @@
-"""Provider error context for credential-pool status: parsing and privacy."""
+"""Normalize the provider error context a credential-pool row records on exhaustion."""
+
 from __future__ import annotations
 
-import re
 import time
 from typing import Any, Iterable, Optional
 
 from agent.credential_pool_timestamps import _parse_absolute_timestamp
 from agent.redact import redact_sensitive_text
 from agent.retry_utils import reset_delay_from_message
-
-_ERROR_REASON_TOKEN = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 
 # Kinds of a cooldown, recorded beside it (``extra["cooldown_kind"]`` for a credential-wide bench,
 # ``model_cooldown_kinds`` for a per-model one) so a reload keeps the timer the failure earned (#18697):
@@ -34,27 +32,17 @@ _FAILURE_REASON_BILLING_UNVERIFIED = "billing_unverified"
 _FAILURE_REASON_USAGE_WINDOW = "usage_window"
 _THROTTLE_FAILURE_REASONS = frozenset({"rate_limit", "overloaded"})
 
+# Shorter values are too likely to collide with ordinary words in the error text.
 _MIN_KNOWN_SECRET_LEN = 8
 
 
-def _withhold_private_error_text(updates: dict[str, Any]) -> dict[str, Any]:
-    """Provider error text can echo the prompt. While private, keep only classifier fields."""
-    if not {"last_error_message", "last_error_reason"} & updates.keys():
-        return updates
-    from agent.incognito import is_incognito
-    if not is_incognito():
-        return updates
-    cleaned = dict(updates)
-    if cleaned.get("last_error_message") is not None:
-        cleaned["last_error_message"] = None
-    reason = cleaned.get("last_error_reason")
-    if isinstance(reason, str) and not _ERROR_REASON_TOKEN.fullmatch(reason):
-        cleaned["last_error_reason"] = None
-    return cleaned
-
-
 def redact_error_text(text: str, known_secrets: Iterable[Optional[str]] = ()) -> str:
-    """Mask provider text before it reaches persisted credential-pool state."""
+    """Mask *text* for persistence: the row's own secrets verbatim, then the pattern redactor.
+
+    The pattern pass alone misses opaque keys (custom providers, random hex), so a provider echoing
+    the rejected key back would still reach auth.json. force=True: a persistence boundary must not
+    depend on security.redact_secrets.
+    """
     secrets = {s.strip() for s in known_secrets if isinstance(s, str) and len(s.strip()) >= _MIN_KNOWN_SECRET_LEN}
     for secret in sorted(secrets, key=len, reverse=True):
         text = text.replace(secret, "***")
@@ -68,6 +56,9 @@ def _normalize_error_context(
         return {}
     known_secrets = tuple(known_secrets)
     normalized: dict[str, Any] = {}
+    # Providers echo the rejected key back ("Invalid API key: sk-..."), and both fields land in
+    # auth.json (last_error_reason / last_error_message), which the sanitizer keeps (#71994);
+    # "reason" carries the whole message when a body's "error" is a bare string.
     for key in ("reason", "message"):
         value = error_context.get(key)
         if isinstance(value, str) and value.strip():

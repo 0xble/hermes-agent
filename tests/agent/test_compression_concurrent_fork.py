@@ -1140,7 +1140,7 @@ def test_real_lock_api_internal_errors_fail_closed_skips_compression(
     parent_sid = "ERRORING_LOCK_TEST"
     seed_session(db, parent_sid, "discord")
 
-    def _fail_lock_write(_fn, *, session_ids=(), skip_result=None):
+    def _fail_lock_write(_fn, *, skip_result=None):
         raise error
 
     monkeypatch.setattr(raw_holder(db), "_execute_write", _fail_lock_write)
@@ -2005,9 +2005,9 @@ def test_exact_cooldown_restore_tolerates_deletion_before_verification(
     holder = raw_holder(db)
     real_execute_write = holder._execute_write
 
-    def _restore_then_delete(callback, *, session_ids=(), **kwargs):
+    def _restore_then_delete(callback, **kwargs):
         monkeypatch.setattr(holder, "_execute_write", real_execute_write)
-        result = real_execute_write(callback, session_ids=session_ids, **kwargs)
+        result = real_execute_write(callback, **kwargs)
         assert db.sessions.delete(session_id, media_root=str(tmp_path / "media")) == (session_id,)
         return result
 
@@ -2074,7 +2074,7 @@ def test_exact_cooldown_restore_api_propagates_sqlite_write_failure(
     session_id = "RAW_COOLDOWN_WRITE_FAILURE"
     seed_session(db, session_id, "test")
 
-    def _write_fails(_callback, *, session_ids=(), **_kwargs) -> None:
+    def _write_fails(_callback, **_kwargs) -> None:
         raise sqlite3.OperationalError("forced low-level write failure")
 
     monkeypatch.setattr(raw_holder(db), "_execute_write", _write_fails)

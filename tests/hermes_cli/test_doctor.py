@@ -15,7 +15,6 @@ import pytest
 
 import hermes_constants
 from hermes_cli import doctor
-import hermes_constants
 from hermes_cli import config as config_mod
 import hermes_cli.gateway as gateway_cli
 from hermes_cli import doctor as doctor_mod
@@ -1766,9 +1765,8 @@ def _doctor_output_for_config(monkeypatch, tmp_path, config_text: str) -> str:
     (tmp_path / "project").mkdir(exist_ok=True)
     fake_model_tools = types.SimpleNamespace(
         check_tool_availability=lambda *a, **kw: ([], []),
-        TOOLSET_REQUIREMENTS={},
     )
-    monkeypatch.setitem(sys.modules, "model_tools", fake_model_tools)
+    monkeypatch.setitem(sys.modules, "tools.schemas", fake_model_tools)
     try:
         from hermes_cli import auth as _auth_mod
         monkeypatch.setattr(_auth_mod, "get_nous_auth_status_local", dict)

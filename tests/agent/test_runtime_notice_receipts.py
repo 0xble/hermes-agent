@@ -234,6 +234,7 @@ def test_notice_does_not_make_unread_tool_round_eligible_for_pressure_pruning():
 @pytest.mark.parametrize("redirect_count", [1, 2])
 def test_redirect_composes_pending_guidance_before_persistence(tmp_path, prior_notice, redirect_count):
     from agent.plugin_live_notes import RUNTIME_NOTICE_TEMPLATE
+    from agent.prompt_builder import format_steer_marker
     from agent.synthetic_prompt import human_prompt_text
 
     agent = _agent("terminal")
@@ -280,8 +281,26 @@ def test_redirect_composes_pending_guidance_before_persistence(tmp_path, prior_n
                 human = f"Guidance {ordinal}\n\nCorrection {ordinal}"
                 host = RUNTIME_NOTICE_TEMPLATE.format(notes=f"Host control {ordinal}")
                 sent = next(row for row in rebuilt if host in str(row.get("content")))
-                assert sent["content"].endswith(human)
                 stored = next(row for row in durable[-1] if host in str(row.get("content")))
+                # A live tool tail takes the steer before the redirect. Once a
+                # prior control owns that tail, the fresh correction carries both.
+                if ordinal == 1 and not prior_notice:
+                    marker = format_steer_marker(guidance[0]).lstrip()
+                    assert sent["content"] == stored["content"] == f"{host}\n\n{marker}"
+                    assert stored["display_kind"] == "steer"
+                    assert human_prompt_text(stored["content"], display_kind="steer") == guidance[0]
+                    pos = rebuilt.index(sent)
+                    assert [row["role"] for row in rebuilt[pos - 1:pos + 3]] == [
+                        "tool", "user", "assistant", "user"
+                    ]
+                    correction = rebuilt[pos + 2]
+                    assert correction["content"].endswith("\n\nCorrection 1")
+                    saved = next(row for row in durable[-1] if row.get("content") == "Correction 1")
+                    assert saved["api_content"] == correction["content"]
+                    assert durable[-1].index(stored) < durable[-1].index(saved)
+                    assert sum(str(row.get("content")).count(guidance[0]) for row in rebuilt) == 1
+                    continue
+                assert sent["content"].endswith(human)
                 assert stored["api_content"] == sent["content"]
                 assert stored["content"] == f"{host}\n\n{human}"
                 assert human_prompt_text(stored["content"], display_kind=stored.get("display_kind")) == human

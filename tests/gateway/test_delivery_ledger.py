@@ -654,6 +654,34 @@ class TestGatewayRedeliverySweep:
         assert sends.count("two") == 2
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("routed", [None, "satellite", "default"])
+    async def test_reconnected_cron_chunks_are_past_reports(self, monkeypatch, tmp_path, routed):
+        from types import SimpleNamespace
+        from gateway.inbound_reply_context import reply_pointer
+
+        # A standalone gateway may have a named launch home even for its primary adapter.
+        monkeypatch.setattr("hermes_cli.profiles.get_profile_dir", lambda _: tmp_path / "other")
+        report = "Cronjob Response: nightly\n(job_id: j1)\nReport text"
+        _record(session_key="cron:slack:C1", content=report,
+                routing_metadata={"profile": routed} if routed else {})
+        dl.mark_failed("ob-1", "send_path_degraded")
+        adapter = self._adapter()
+        adapter.send.return_value = SimpleNamespace(
+            success=True, message_id="first", continuation_message_ids=["second"])
+        claimed = dl.sweep_failed_for_runtime("slack")
+        assert await self._runner(adapter)._redeliver_claimed_obligations(claimed) == 1
+        sent = adapter.send.call_args.kwargs["content"]
+        assert sent == dl.RECONNECTED_MARKER + report
+        for mid, text in [("first", sent), ("second", "Report text")]:
+            pointer = reply_pointer(text, replied_to=("slack", "C1", mid))
+            if routed:
+                assert "a past report" not in pointer
+                from gateway.run import _profile_runtime_scope
+                with _profile_runtime_scope(tmp_path / "other", hydrate_secrets=False):
+                    pointer = reply_pointer(text, replied_to=("slack", "C1", mid))
+            assert "a past report" in pointer
+
+    @pytest.mark.asyncio
     async def test_pending_redelivers_plain_and_clears_resume(self):
         _record()  # pending
         _orphan("ob-1")
@@ -1171,6 +1199,28 @@ class TestOwnerAlivePidProbe:
         monkeypatch.setattr(status, "_pid_exists", boom)
         assert dl._owner_alive(12345, 999) is False
 
+    def test_fallback_uses_pid_exists_stdlib_when_status_unavailable(self, monkeypatch):
+        import builtins
+        import sys
+        from hermes_cli import _subprocess_compat as compat
+
+        real_import = builtins.__import__
+
+        def fail_gateway_status(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "gateway.status":
+                raise ImportError("gateway.status unavailable")
+            return real_import(name, globals, locals, fromlist, level)
+
+        seen: list[int] = []
+        self._no_start_time(monkeypatch)
+        monkeypatch.setattr(builtins, "__import__", fail_gateway_status)
+        monkeypatch.delitem(sys.modules, "gateway.status", raising=False)
+        monkeypatch.setattr(compat, "pid_exists_stdlib", lambda pid: (seen.append(pid), pid == 5151)[1])
+
+        assert dl._owner_alive(5151, None) is True
+        assert dl._owner_alive(6161, None) is False
+        assert seen == [5151, 6161]
+
 
 class TestFloodDeadlineExactness:
     """Redelivery happens at the platform's own deadline, and absurd penalties are bounded."""
@@ -1239,6 +1289,13 @@ class TestFloodDeadlineExactness:
 
         assert dl.sweep_failed_for_runtime("telegram", now=1000.0 + 899) == []
         assert [r["obligation_id"] for r in dl.sweep_failed_for_runtime("telegram", now=1000.0 + 901)] == ["ob-1"]
+
+
+@pytest.fixture
+def open_gateway_ledger(_fresh_db):
+    # GatewayRunner keeps one profile handle open. Time ledger writes and
+    # cancellation against that store without timing the initial schema build.
+    storage_handle(dl._scope().profile_dir).ready()
 
 
 class _LedgerAdapter:
@@ -1385,7 +1442,7 @@ async def test_concurrent_final_sends_settle_only_their_own_obligation():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("success", [False, True])
-async def test_cancel_after_captured_send_preserves_accounting_and_settlement(success):
+async def test_cancel_after_captured_send_preserves_accounting_and_settlement(success, open_gateway_ledger):
     """Captured results are counted before cancellation, without caller failure handling."""
     import asyncio
     from concurrent.futures import ThreadPoolExecutor
@@ -1441,7 +1498,7 @@ async def test_cancel_after_captured_send_preserves_accounting_and_settlement(su
 
 
 @pytest.mark.asyncio
-async def test_blocking_outbound_stamp_cannot_strand_a_delivered_ledger():
+async def test_blocking_outbound_stamp_cannot_strand_a_delivered_ledger(open_gateway_ledger):
     """A slow transcript stamp must not sit between send success and ledger finalization."""
     import asyncio
     import threading

@@ -75,7 +75,7 @@ def _watch_client(stream) -> None:
     # Reuse only this process's already-loaded ownership registries, never a host
     # scan or a cold tool import. Detached terminal process groups otherwise outlive
     # the hard exit while normal daemon shutdown is still draining active work.
-    foreground = sys.modules.get("terminal_backends.environment")
+    foreground = sys.modules.get("terminal_backends.environment_foreground")
     kill_foreground = getattr(foreground, "kill_live_foreground_processes", None)
     if kill_foreground is not None:
         with suppress(Exception):

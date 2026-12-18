@@ -42,7 +42,7 @@ from tools.process_registry_ssh import SSHProcessBinding, SSHProcessMixin, proce
 from terminal_backends.process_registry_env_scope import ProcessEnvScopeMixin
 from terminal_backends.process_registry_output_log import ProcessOutputLogMixin, open_output_log, record_exit_command, worker_output_log
 from terminal_backends.process_registry_ownership import ProcessOwnershipMixin
-from terminal_backends.process_registry_termination import ProcessTerminationMixin
+from terminal_backends.process_registry_termination import ProcessTerminationMixin, _descendant_snapshot
 from tools.process_registry_survival import ProcessSurvivalMixin, is_restart_safe
 from terminal_backends.process_registry_results import (
     load_completed_results,
@@ -219,6 +219,7 @@ class ProcessSession:
     # because ordinary persistent jobs do not acquire a survivor delivery lease.
     _completion_delivered: bool = field(default=False, repr=False)
     _result_owner_write_done: bool = field(default=False, repr=False)
+    _receipt_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     # The last stop of ``systemd_unit`` failed, so its descendants may still be alive; bulk
     # cleanup retries the stop even after the session finished.
     _scope_stop_pending: bool = field(default=False, repr=False)
@@ -1131,15 +1132,14 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
         return was_running
 
     def arm_completion_notice(self, session: ProcessSession) -> None:
-        """Turn on ``notify_on_complete`` for a session its caller just spawned. A command that already
-        exited (``echo``, a failed ``cd``) read the flag as off at its exit, so its completion is
-        queued here instead: the caller was promised a notice and gets exactly one."""
+        """Arm exactly one notice even when the process finished before the caller could arm it."""
         with self._lock:
             if session.notify_on_complete:
                 return
             session.notify_on_complete = True
             exited_first = session._finish_claimed
         if exited_first:
+            save_completed_result(session)
             self._queue_completion(session)
 
     def _publish_finished(self, session: ProcessSession, publish_completion: bool) -> None:
@@ -2222,7 +2222,7 @@ class ProcessRegistry(ProcessReadersMixin, ProcessTerminationMixin, ProcessCheck
                 pgid = None
             try:
                 import psutil
-                descendants = psutil.Process(pid).children(recursive=True)
+                descendants = _descendant_snapshot(psutil.Process(pid))
             except Exception:
                 descendants = []
 

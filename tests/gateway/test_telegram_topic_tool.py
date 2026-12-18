@@ -156,7 +156,8 @@ async def test_retire_tool_fences_preparation_even_when_the_model_omits_generati
     import tools.telegram_topic_tool as topic_tool
 
     source = _source(thread_id="297206")
-    turn = SimpleNamespace(event=SimpleNamespace(metadata={"retirement_generation": "old-generation"}))
+    from gateway.session_state import TurnState
+    turn = TurnState(event=SimpleNamespace(metadata={"retirement_generation": "old-generation"}))
     runner = SimpleNamespace(_session_state=lambda _: SimpleNamespace(turn=turn),
                              _session_key_for_source=lambda _: "caller-key")
     request = AsyncMock(return_value={"status": "queued"})
@@ -229,7 +230,6 @@ async def test_create_binds_a_new_session_with_every_setting_and_starts_it(home)
     assert home.db.sessions.get_title(sid) == "Planning Room"
     assert home.db.sessions.get_title_source(sid).value == "user"
     assert home.db.routing.get_topic_icon_state(chat_id=CHAT, thread_id="4242").owner == "manual"
-    assert await home.db.aio.routing.recent_topic_icons(chat_id=CHAT) == ("💡",)
     # The brief is shown in the topic and admitted as the session's first turn, never as a command.
     expected_origin = "Split from [🧵 Calling Topic](https://t.me/hermes_test_bot/297206/297206)"
     assert cast(Any, TelegramAdapter).format_message(None, expected_origin) == expected_origin
@@ -308,17 +308,16 @@ async def test_unsupported_icon_creates_the_topic_once_with_a_warning(home):
 
 
 @pytest.mark.asyncio
-async def test_unsupported_icon_falls_back_to_a_fitting_catalog_icon(home):
+async def test_unsupported_icon_is_not_guessed_from_the_title(home):
     adapter = FakeTelegram()
     runner = _runner(home, adapter)
 
     result = await create_topic_session(runner, _source(), TopicSpec(name="Brainstorm launch ideas", icon="🔑"))
 
-    assert adapter.created == [{"chat_id": int(CHAT), "name": "Brainstorm launch ideas", "icon": "icon-idea"}]
-    assert result["icon"] == "💡"
+    assert adapter.created == [{"chat_id": int(CHAT), "name": "Brainstorm launch ideas", "icon": None}]
+    assert result["icon"] is None
     assert any("'🔑'" in warning and "💡" in warning for warning in result["warnings"])
-    # A fallback is not the caller's pick, so automatic icon selection may still replace it.
-    assert home.db.routing.get_topic_icon_state(chat_id=CHAT, thread_id="4242").owner == "auto"
+    assert home.db.routing.get_topic_icon_state(chat_id=CHAT, thread_id="4242") is None
 
 
 @pytest.mark.asyncio
@@ -354,8 +353,8 @@ async def test_create_without_an_available_icon_set_warns_and_reports_no_icon(ho
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("icon", "failed_write"), [("💡", "record_topic_icon"), ("", "record_topic_icon_history")])
-async def test_icon_storage_failure_does_not_lose_or_repeat_the_opening(home, monkeypatch, icon, failed_write):
+async def test_icon_storage_failure_does_not_lose_or_repeat_the_opening(home, monkeypatch):
+    icon, failed_write = "💡", "record_topic_icon"
     adapter = FakeTelegram()
     runner = _runner(home, adapter)
     original = getattr(type(home.db.routing), failed_write)
@@ -375,7 +374,8 @@ async def test_icon_storage_failure_does_not_lose_or_repeat_the_opening(home, mo
     monkeypatch.setattr(type(home.db.routing), failed_write, original)
     await edit_topic_session(runner, _source(), "4242", TopicSpec(icon="💡"))
     assert len(adapter.created) == len(adapter.sent) == len(adapter.admitted) == 1
-    assert await home.db.aio.routing.recent_topic_icons(chat_id=CHAT) == ("💡",)
+    state = await home.db.aio.routing.get_topic_icon_state(chat_id=CHAT, thread_id="4242")
+    assert (state.emoji, state.owner) == ("💡", "manual")
 
 
 @pytest.mark.asyncio
@@ -891,8 +891,7 @@ def test_reasoning_readback_uses_the_routed_profile_config(monkeypatch, tmp_path
     assert loaded_paths == [secondary / "config.yaml"]
 
 
-def test_attended_reasoning_readback_uses_one_fresh_routed_config_read(monkeypatch, tmp_path):
-    """A fresh runner must resolve attended reasoning without prior turn resolution or a second read."""
+def test_role_reasoning_readback_uses_one_fresh_routed_config_read(monkeypatch, tmp_path):
     import gateway.run as gateway_run
     from gateway.run import GatewayRunner
 
@@ -905,8 +904,8 @@ def test_attended_reasoning_readback_uses_one_fresh_routed_config_read(monkeypat
         return {
             "model": {
                 "default": "gpt-test",
-                "attended": {"model": "claude-opus-5-5", "reasoning_effort": "high"},
             },
+            "model_aliases": {"fast": {"model": "gpt-test", "reasoning_effort": "high"}},
             "agent": {
                 "reasoning_effort": "low",
                 "reasoning_overrides": {"claude-opus-5-5": "high"},
@@ -919,12 +918,7 @@ def test_attended_reasoning_readback_uses_one_fresh_routed_config_read(monkeypat
     runner._session_reasoning_override = lambda session_key: None
     runner._session_model_override = lambda session_key: None
     runner._resolve_profile_home_for_source = lambda source: secondary
-    def resolve_attended(**kwargs):
-        assert kwargs["default_reasoning"] == {"enabled": True, "effort": "low"}
-        assert kwargs["attended_reasoning"] == {"enabled": True, "effort": "high"}
-        return SimpleNamespace(reasoning_effort="high")
-
-    runner._attended_resolution_for_session = resolve_attended
+    runner._peek_session_state = lambda key: SimpleNamespace(conversation=SimpleNamespace(model_role="fast"))
     monkeypatch.setattr(gateway_run, "_load_gateway_config", load_config)
 
     result = runner._resolve_session_reasoning_config(source=_source(thread_id="4242"), model="gpt-test")
@@ -975,8 +969,9 @@ async def test_tool_creates_once_with_an_unsupported_icon(home, monkeypatch):
     monkeypatch.setattr(tool, "_live_runner", lambda: runner)
     monkeypatch.setattr(tool, "_calling_source", lambda _runner: _source())
 
-    result = json.loads(await tool.telegram_topic_tool({"action": "create", "name": "Build toolkit", "icon": "🔑"}))
+    result = json.loads(await tool.telegram_topic_tool({"action": "create", "name": "Équipe 東京", "icon": "🔑"}))
     assert "error" not in result and result["thread_id"] == "4242"
+    assert adapter.created[0]["name"] == "Équipe 東京"
     assert any("'🔑'" in warning for warning in result["warnings"])
     assert len(adapter.created) == 1
 

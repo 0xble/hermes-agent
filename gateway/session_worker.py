@@ -10,7 +10,6 @@ from dataclasses import asdict
 from persistence.authority.vocabulary import admission_fingerprint
 from gateway.session_authorities import require_serving
 from gateway.session_persistence import authority_persistence
-from gateway.session_store_async import run_store_call
 from persistence.core.errors import AuthorityRefusal
 
 _SCOPE = {'profile_id', 'session_id', 'execution_id', 'generation', 'pid', 'birth', 'secret'}
@@ -22,7 +21,8 @@ async def _claim(connection, params):
         raise AuthorityRefusal('profile_mismatch')
     if not connection.actor.capabilities:
         raise AuthorityRefusal('permission_denied')
-    claim = await run_store_call(worker_identity_claim, authority, params, connection.actor.subject)
+    claim = await authority_persistence(authority).aio.call(
+        worker_identity_claim, authority, params, connection.actor.subject)
     require_serving(authority)
     return claim
 
@@ -54,7 +54,7 @@ def worker_identity_claim(authority, params, subject):
 
 async def _verify(connection, params, claim):
     authority = connection.authority
-    await run_store_call(verify_worker_identity_claim, authority, params, claim)
+    await authority_persistence(authority).aio.call(verify_worker_identity_claim, authority, params, claim)
     require_serving(authority)
 
 
@@ -80,8 +80,8 @@ async def worker_request(connection, ref, params, *, operation):
     extra = {'register': {'kind'}, 'adopt': set(), 'persist': {'epoch', 'sequence', 'operation', 'payload'}}[operation]
     if set(params) != _SCOPE | extra:
         raise AuthorityRefusal('invalid_params')
-    claim = await _claim(connection, params)
     authority = connection.authority
+    claim = await _claim(connection, params)
     if operation == 'register':
         require_serving(authority)
         authority._require_admission_open()
@@ -109,7 +109,7 @@ async def worker_request(connection, ref, params, *, operation):
             epoch=authority.epoch, **scope, adoption_secret=claim))
 
     async def persist():
-        result = await asyncio.to_thread(authority_persistence(authority).worker_executions.persist_operation,
+        result = await authority_persistence(authority).aio.worker_executions.persist_operation(
             epoch=params['epoch'], **scope, sequence=params['sequence'], operation=params['operation'],
             payload=params['payload'])
         if params['operation'] == 'execution.finish':

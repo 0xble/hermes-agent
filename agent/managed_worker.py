@@ -506,6 +506,22 @@ def tool_frame(call_id, name, args, *result):
     return json.loads(json.dumps(frame, default=str))
 
 
+def adopt_execution(rpc, scope):
+    """The worker's first owner call, before it binds to the card or constructs an agent.
+
+    An owner that could not store the adoption (its state.db writer timed out) answered, but
+    nothing of the turn ran: that is the owner's loss, typed as a lost link so the card retries
+    on the bounded pre-bind path. Every other refusal keeps its own type.
+    """
+    from agent.runtime_session_store import TRANSIENT_PERSIST_ANSWERS, WorkerOwnerLinkLost, WorkerPersistenceError
+    try:
+        return rpc('worker.adopt', **{k: v for k, v in scope.items() if k != 'epoch'})
+    except WorkerPersistenceError as exc:
+        if str(exc) in TRANSIENT_PERSIST_ANSWERS and not isinstance(exc, WorkerOwnerLinkLost):
+            raise WorkerOwnerLinkLost(str(exc)) from exc
+        raise
+
+
 def execute(frame, channel, controls_in=None):
     # The owner RPC below imports gateway/config modules (hermes_cli.config, providers,
     # hermes_cli.plugins) transitively; the policy must already be frozen when they load.
@@ -521,7 +537,7 @@ def execute(frame, channel, controls_in=None):
     if 'detach_v1' in frame:
         from agent.managed_worker_detach import DetachedRPC
         rpc = DetachedRPC(rpc, channel)
-    adopted = rpc('worker.adopt', **{k: v for k, v in scope.items() if k != 'epoch'})
+    adopted = adopt_execution(rpc, scope)
     if adopted['owner_epoch'] != scope['epoch']:
         raise RuntimeError('stale_epoch')
     store = RuntimeSessionStore(rpc, scope, outbox_dir(frame['home'], scope['execution_id']), adopted)
@@ -543,11 +559,7 @@ def execute(frame, channel, controls_in=None):
     os.environ['HERMES_GATEWAY_SESSION'] = '1'
     from gateway.session_worker_construct import checkpoint_agent_kwargs, chain_ownership, construct_kwargs, routing_agent_kwargs
     construct = {'ephemeral_system_prompt': policy.skills_prompt, **construct_kwargs(frame)}
-    from agent.quota_routing import pin_from_payload
     kanban = json.loads(policy.kanban_json) if policy.kanban_json else {}
-    quota_pin = pin_from_payload(kanban.get('quota_admission'), policy.config())
-    if quota_pin is not None:
-        construct['quota_admission'] = quota_pin
     construct.update(chain_ownership(kanban))
     controls = WorkerControls(channel, frame['route'], controls_in)
     # From here until the owner's finish, a persist that got no answer is resent, and the
@@ -579,11 +591,6 @@ def execute(frame, channel, controls_in=None):
                 tool_complete_callback=lambda call_id, name, args, result: channel.send('tool.complete',
                                                                                          **tool_frame(call_id, name, args, result)))
             controls.agent = agent
-            if quota_pin is not None:
-                # Only this worker's own agent holds the retry-owner lane; delegated children build
-                # their own agents from the ordinary api_key and never see it (agent/kanban_defer.py).
-                from agent.kanban_defer import retry_owner_for
-                agent._quota_retry_owner = retry_owner_for(policy.config(), kanban.get('quota_first_defer_at'))
             interval = activity_frame_interval(frame)
             if interval is not None:
                 from agent.memory_provider import spawn_context_thread

@@ -42,6 +42,7 @@ class PruneBudget:
         validate_max_seconds(max_seconds)
         self.deadline = math.inf if max_seconds is None else time.monotonic() + max_seconds
         self.deferred_ids = set()
+        self.incomplete = False
         self.db_path = db_path
         self.next_contention_warning = time.monotonic() + 30
         if within_window:
@@ -169,7 +170,10 @@ def run_prune_write(attempt, *, shrink=None, minimum_seconds=None, defer=None, l
         else:
             logger.error("Session cleanup %r could not complete within the %.2fs writer ceiling; cleanup deferred",
                          unit_label, seconds)
-            return defer() if defer is not None else skip_result
+            if defer is not None:
+                return defer()
+            budget.incomplete = True
+            return skip_result
 
 
 def transaction_seconds(budget):

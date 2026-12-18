@@ -292,6 +292,36 @@ async def test_setup_timeout_of_a_header_first_relay_on_the_owner_account_asks_n
     assert captured["result"]["failed"] is True
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["debounce", "pending"])
+@pytest.mark.parametrize("first,second,human", [
+    (f"{_RELAY_FOOTER}\nupdate", "check this", True),
+    ("check this", f"update\n{_RELAY_FOOTER}", True),
+    (f"{_RELAY_FOOTER}\nupdate", f"{_RELAY_FOOTER}\nnext", False),
+])
+async def test_merged_timeout_preserves_authorship(monkeypatch, mode, first, second, human):
+    from gateway.platforms.base import BasePlatformAdapter, merge_pending_message_event
+    from copy import copy
+    from gateway.session_envelope import _adapter_event, _native_payload, restore_native
+
+    head, tail = _event(first), _event(second)
+    tail.message_id = "m2"
+    if mode == "debounce":
+        eligible = BasePlatformAdapter._can_merge_text_debounce_events(None, head, tail)
+        assert eligible == (not second.endswith(_RELAY_FOOTER))
+        head.absorb_debounced_text(tail)
+    else:
+        merge_pending_message_event({KEY: head}, KEY, tail, merge_text=True)
+    runner = _bare_runner()
+    runner.session_store = SimpleNamespace(_generate_session_key=lambda source: KEY)
+    encoded = dict(head.source.to_dict(), is_bot=False)
+    frozen = _adapter_event(head, source=copy(head.source))
+    restored = restore_native(_native_payload(runner, frozen, None, encoded_source=encoded))
+    for event in (head, restored):
+        reply, _ = await _timed_out_setup(monkeypatch, event)
+        assert ("Please resend" in (reply or "")) is human
+
+
 def _connector_source() -> SessionSource:
     return SessionSource(platform=Platform.SLACK, chat_id="C1", chat_type="channel", user_id="U1",
                          user_name="person", delivered_via_upstream_relay=True)
@@ -343,6 +373,12 @@ async def test_setup_timeout_of_a_loop_tick_a_person_steered_during_setup_asks_t
                                      "execution_generation": generation}, verb="steer")
             assert steered["status"] == "queued"
         tick = _loop_tick()
+        tick._outbox_admission_id = f"admission:{row['admission_id']}:{generation}"
+        if row["request_id"] == "steered":
+            displaced = _loop_tick()
+            displaced._outbox_admission_id = f"admission:previous:{generation - 1}"
+            replies["displaced"] = await GatewayRunner._handle_message_with_agent(
+                runner, displaced, displaced.source, "route", 1)
         replies[row["request_id"]] = await GatewayRunner._handle_message_with_agent(
             runner, tick, tick.source, "route", 1)
         return "done"
@@ -353,6 +389,7 @@ async def test_setup_timeout_of_a_loop_tick_a_person_steered_during_setup_asks_t
             await _submit(authority, request_id)
             await asyncio.wait_for(authority.sessions["s"].task, 5)
     assert "Please resend" in replies["steered"]
+    assert replies["displaced"] is None
     assert replies["unsteered"] is None, "the latch belonged to the earlier generation only"
 
 
@@ -766,6 +803,7 @@ async def test_a_person_steer_latched_before_the_turn_event_survives_adoption_an
                                      "execution_generation": generation}, verb="steer")
             assert steered["status"] == "queued"
         tick = _loop_tick()
+        tick._outbox_admission_id = f"admission:{row['admission_id']}:{generation}"
         await GatewayRunner._handle_message_with_agent(runner, tick, tick.source, "route", 1)
         authority.adopt_agent("s", generation, SimpleNamespace(steer=lambda text, human=True: True))
         verdicts[row["request_id"]] = store._entries[key].active_turn_person_input
@@ -909,11 +947,9 @@ async def test_setup_timeout_of_a_wrapped_relay_and_a_plain_steer_follows_each_s
     if path == "replay":
         event = GatewayRunner._carry_over_event(runner, KEY, _source(), leftover)
     else:
-        from gateway.run_turn_pending import _drain_leftover_steer
         queued = []
         monkeypatch.setattr(runner, "_enqueue_fifo", lambda key, event, adapter: queued.append(event), raising=False)
-        _drain_leftover_steer(runner, {"pending_steer": leftover}, object(), _source(), KEY, None, "queued",
-                              logger=SimpleNamespace(debug=lambda *a, **k: None))
+        runner._merge_leftover_steer({"pending_steer": leftover}, object(), _source(), KEY, None, "queued")
         (event,) = queued
     reply, _ = await _timed_out_setup(monkeypatch, event)
     assert ("Please resend" in (reply or "")) is plain_human
@@ -1015,11 +1051,9 @@ async def test_setup_timeout_of_an_undelivered_adapter_batch_steer_follows_the_b
     if path == "replay":
         event = GatewayRunner._carry_over_event(runner, KEY, _source(), leftover)
     else:
-        from gateway.run_turn_pending import _drain_leftover_steer
         queued = []
         monkeypatch.setattr(runner, "_enqueue_fifo", lambda key, event, adapter: queued.append(event), raising=False)
-        _drain_leftover_steer(runner, {"pending_steer": leftover}, object(), _source(), KEY, None, "queued",
-                              logger=SimpleNamespace(debug=lambda *a, **k: None))
+        runner._merge_leftover_steer({"pending_steer": leftover}, object(), _source(), KEY, None, "queued")
         (event,) = queued
     reply, _ = await _timed_out_setup(monkeypatch, event)
     assert ("Please resend" in (reply or "")) is human

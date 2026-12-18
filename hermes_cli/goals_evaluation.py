@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import replace
 import logging
+import time
 import uuid
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from hermes_cli.lifecycle_snapshot import commit_and_publish_snapshot, snapshot_control
 
@@ -63,9 +67,64 @@ def _read_goal(session_id: str, db: SessionDB) -> GoalState | None:
         raise GoalEvaluationPersistenceError from exc
 
 
+def _matches_evaluation(current: GoalState | None, expected: str) -> bool:
+    # A reconnect may record spool receipts while the judge runs. Keep the lifecycle
+    # token in the comparison so even a pause/resume back to equal values still wins.
+    if current is None:
+        return False
+    if current.to_json() == expected:
+        return True
+    original = type(current).from_json(expected)
+    return replace(current, handed_off_wakes=original.handed_off_wakes,
+                   spent_retry_wake_at=original.spent_retry_wake_at).to_json() == expected
+
+
+# Commands can use the same manager while the model decides. Only the caller
+# performing that evaluation should compare against its starting snapshot.
+_judged_goal: ContextVar[tuple[GoalManager, str] | None] = ContextVar("judged_goal", default=None)
+
+
+@contextmanager
+def judge_snapshot(manager: GoalManager):
+    manager.superseded = False
+    state = manager.state
+    token = _judged_goal.set((manager, state.to_json()) if state is not None else None)
+    try:
+        yield
+    finally:
+        _judged_goal.reset(token)
+
+
+def save_during_evaluation(manager: GoalManager) -> bool:
+    """Handle an evaluator's save. Return False only for ordinary command writes."""
+    snapshot = getattr(manager, "_evaluation_snapshot", None)
+    if snapshot is not None:
+        db, expected = snapshot
+        assert_goal_snapshot(manager.session_id, expected, db)
+        return True  # the evaluator publishes the result at its outer commit
+    judged = _judged_goal.get()
+    state = manager.state
+    if judged is None or judged[0] is not manager or state is None:
+        return False
+    from hermes_cli.goals.manager import _get_session_db
+
+    db = _get_session_db()
+    if db is None:
+        manager.superseded = True
+        return True
+    try:
+        commit_goal_snapshot(manager.session_id, judged[1], state, db, evaluation=True)
+    except GoalEvaluationConflict:
+        manager.superseded = True
+        manager.refresh()
+    else:
+        _judged_goal.set((manager, state.to_json()))
+    return True
+
+
 def assert_goal_snapshot(session_id: str, expected: str, db: SessionDB) -> None:
     current = _read_goal(session_id, db)
-    if current is None or current.to_json() != expected:
+    if not _matches_evaluation(current, expected):
         raise GoalEvaluationConflict
 
 
@@ -79,13 +138,19 @@ def _reload_if_readable(manager: GoalManager, db: SessionDB | None) -> None:
             logger.warning("Could not reload goal %s; retaining in-memory state", manager.session_id)
 
 
-def commit_goal_snapshot(session_id: str, expected: str, state: GoalState, db: SessionDB, *, precondition=None) -> None:
+def commit_goal_snapshot(session_id: str, expected: str, state: GoalState, db: SessionDB, *, precondition=None, evaluation=False) -> None:
     """Validate and commit in the SessionDB writer transaction, including unchanged results."""
     from hermes_cli.goals.manager import GoalState, _meta_key
 
     def commit(cursor):
         row = cursor.execute("SELECT value FROM state_meta WHERE key = ?", (_meta_key(session_id),)).fetchone()
-        if not row or not row[0] or GoalState.from_json(row[0]).to_json() != expected:
+        current = GoalState.from_json(row[0]) if row and row[0] else None
+        if current is None:
+            raise GoalEvaluationConflict
+        if evaluation and _matches_evaluation(current, expected):
+            state.handed_off_wakes = current.handed_off_wakes
+            state.spent_retry_wake_at = current.spent_retry_wake_at
+        elif current.to_json() != expected:
             raise GoalEvaluationConflict
         if precondition is not None:
             precondition(cursor)
@@ -101,6 +166,72 @@ def commit_goal_snapshot(session_id: str, expected: str, state: GoalState, db: S
         raise
     except Exception as exc:
         raise GoalEvaluationPersistenceError from exc
+
+
+def continuation_pending(state: GoalState | None, decided: GoalState) -> bool:
+    # A recovery wait may already have been consumed. Its acknowledgement advances the
+    # dispatch stamp even before the next evaluation, so neither producer can re-arm it.
+    return (state is not None and state.status == "active" and not state.waiting_since
+            and state.created_at == decided.created_at and state.last_turn_at == decided.last_turn_at
+            and state.last_wake_control_at == decided.last_wake_control_at
+            and state.last_automatic_continuation_at == decided.last_automatic_continuation_at)
+
+
+@snapshot_control
+def hand_off_continuation_to_watcher(
+    manager: GoalManager, is_current: Callable[[], bool], *,
+    db: Any = None, committed: Callable[[Any], bool] | None = None,
+) -> bool:
+    """Give the exact saved CONTINUE decision to the gateway's idle wait watcher.
+
+    ``committed(conn)`` reports whether the original admission row exists. It runs in the
+    same write transaction that installs the wait, so an admission whose receipt was lost
+    (or whose lookup failed) can never also be handed to the watcher under a new identity.
+    """
+    from hermes_cli.goals import GoalState, _get_session_db, _meta_key
+
+    decided = manager.state
+    store = db if db is not None else _get_session_db()
+    if decided is None or store is None or not manager.session_id:
+        return False
+    # The deciding evaluation stamped (instance, last_turn_at). Only a newer evaluation, a
+    # replacement or a lifecycle change supersedes it; an authored edit (subgoal, revision) keeps
+    # it, and the watcher's prompt is built from the current definition at admission.
+    sid = manager.session_id
+    own_key = _meta_key(sid)
+
+    def transaction(conn):
+        from hermes_cli.session_controls import compression_successor
+
+        if committed is not None and committed(conn):
+            return None
+        key = own_key
+        row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
+        state = GoalState.from_json(row[0]) if row and row[0] else None
+        if state is None or state.status == "cleared":
+            # Compression may have rotated the session while admission was in flight: the goal
+            # row moved to the child unchanged. Follow compression edges only (never reset or
+            # fork) and fence the child's row exactly as the original.
+            successor = compression_successor(sid, cursor=conn)
+            if successor:
+                key = _meta_key(successor)
+                row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (key,)).fetchone()
+                state = GoalState.from_json(row[0]) if row and row[0] else None
+        if state is None or not continuation_pending(state, decided) or not is_current():
+            return None
+        state.waiting_since = state.waiting_until = time.time()
+        state.waiting_reason = "Continue after adapter turn settled"
+        # The evaluator stamped the chain floor for this very wake, not a prior turn.
+        state.last_automatic_continuation_at = 0.0
+        state.mutation_id = uuid.uuid4().hex
+        conn.set(key, state.to_json())
+        return state
+
+    live = store.state_meta.transaction(transaction)
+    if live is None:
+        return False
+    manager._adopt(live)
+    return True
 
 
 def evaluate_goal_snapshot(manager: GoalManager, last_response: str, **kwargs: Any) -> dict[str, Any]:
@@ -134,7 +265,7 @@ def evaluate_goal_snapshot(manager: GoalManager, last_response: str, **kwargs: A
         result = evaluator.state
 
         published = commit_and_publish_snapshot(
-            manager, result, lambda: commit_goal_snapshot(manager.session_id, expected, result, db),
+            manager, result, lambda: commit_goal_snapshot(manager.session_id, expected, result, db, evaluation=True),
             lambda: _read_goal(manager.session_id, db), preserve_reference=False,
         )
         if not published:

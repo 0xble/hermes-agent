@@ -164,7 +164,8 @@ async def test_reset_after_dispatch_before_admission_refuses(gateway, monkeypatc
 
 @pytest.mark.asyncio
 async def test_already_admitted_request_conflict_is_not_a_session_mismatch(gateway, monkeypatch):
-    from hermes_state_runtime import ADMITTED_REQUEST_CONFLICT, RuntimeStoreError
+    from persistence.authority.vocabulary import ADMITTED_REQUEST_CONFLICT
+    from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
 
     async def conflict(*args, **kwargs):
         raise RuntimeStoreError("admission_conflict", **ADMITTED_REQUEST_CONFLICT)

@@ -211,7 +211,7 @@ async def test_startup_restore_drain_resolves_keys_off_the_loop():
 @pytest.mark.asyncio
 async def test_unknown_turn_marker_release_runs_off_the_loop(monkeypatch, tmp_path):
     from gateway import run_runtime
-    from gateway import runtime_bootstrap, runtime_ownership, session_authorities, zero_cut_standby
+    from gateway import runtime_bootstrap, runtime_ownership, session_authorities
     import gateway.run as gateway_run
 
     class _Runner:
@@ -240,7 +240,6 @@ async def test_unknown_turn_marker_release_runs_off_the_loop(monkeypatch, tmp_pa
     monkeypatch.setattr(session_authorities, 'SessionAuthorities', lambda *_args, **_kwargs: _Registry())
     monkeypatch.setattr(run_runtime, 'release_unknown_turn_markers',
                         lambda _runner: threads.append(threading.get_ident()))
-    monkeypatch.setattr(zero_cut_standby, 'is_standby', lambda: False)
     monkeypatch.setattr(runtime_bootstrap, 'TicketStore', lambda *_args: object())
     loop_thread = _arm()
     await run_runtime.initialize_gateway_runtime(runner)

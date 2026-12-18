@@ -25,15 +25,17 @@ from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 from hermes_startup_watchdog import report_startup_progress
 from utils import safe_json_loads
+from persistence.housekeeping.maintenance import SESSION_PROJECTION_FIELDS, SESSIONS_LIST_REVISION_TRIGGERS
 from persistence.sqlite._state.common import (
     TITLE_SOURCE_DERIVED as _TITLE_SOURCE_DERIVED, TITLE_SOURCE_LLM as _TITLE_SOURCE_LLM,
     TITLE_SOURCE_USER as _TITLE_SOURCE_USER,
     escape_like as _escape_like, fts_rebuild_admission,
 )
-from persistence.sqlite._state.holders import _read_proc_argv
+from persistence.sqlite._state.holders import _read_proc_argv, offline_state_db_holders
 from storage_errors import is_fts_scoped_corruption_error, is_sqlite_lock_error
 
 from ._schema_ddl import (
+    REPLY_ANCHOR_BUILD_HINT, REPLY_ANCHOR_DDL, REPLY_ANCHOR_INDEX,
     DEFERRED_INDEX_SQL, FTS_REBUILD_DEFERRAL_KEY,
     FTS_SQL, FTS_STALE_KEY, FTS_STORAGE_VERSION, FTS_TRIGRAM_SQL, LEGACY_FTS_SQL, LEGACY_FTS_TRIGRAM_SQL,
     SCHEMA_SQL, SCHEMA_VERSION, _FTS5_SHADOW_SUFFIXES, _non_continuation_child_sql, _FTS_TRIGGERS, _drop_orphan_fts_shadow_tables,
@@ -226,6 +228,50 @@ def _legacy_inline_reinsert_sql(table: str, indent: int, *, delete_first: bool =
 def _q(ident: str) -> str:
     """Double-quote an SQL identifier."""
     return '"' + ident.replace('"', '""') + '"'
+
+
+def build_reply_anchor_index(db_path: Path, *, budget_seconds: float = 600) -> None:
+    """Offline upgrade for populated stores. SQLite commits the entire index or none of it.
+
+    Refuses while any connection or descriptor, in this process or another, holds the database or a
+    sidecar. The connection-lifecycle lock is held from that check until the build's connection
+    closes, so no tracked connection in this process can open in between.
+    """
+    from hermes_cli.sqlite_safe_read import connect_tracked, offline_file_access
+
+    path = Path(db_path).resolve()
+    with offline_file_access(path, what="index reply anchors in"):
+        holders = offline_state_db_holders(path)
+        if holders:
+            raise RuntimeError(f"Close all state database holders before indexing reply anchors in {path}: "
+                               + "; ".join(holders))
+        conn = connect_tracked(path.as_uri() + "?mode=rw", tracking_path=path, uri=True, timeout=0,
+                               isolation_level=None)
+        with contextlib.closing(conn):
+            deadline = time.monotonic() + budget_seconds
+            conn.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
+            conn.execute(REPLY_ANCHOR_DDL)
+
+
+def _ensure_small_reply_anchor_index(cursor: sqlite3.Cursor, db_path) -> None:
+    # Even a sparse CREATE INDEX walks every page under a writer lock. Check both
+    # rowid endpoints separately (combined min/max scans) before taking that lock.
+    if cursor.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (REPLY_ANCHOR_INDEX,)).fetchone():
+        return
+    # Pin the size check and DDL to one snapshot, even if another writer imports history.
+    cursor.execute("SAVEPOINT anchor_index")
+    try:
+        span = cursor.execute(
+            "SELECT (SELECT max(rowid) FROM messages) - (SELECT min(rowid) FROM messages)"
+        ).fetchone()[0]
+        if span is None or span < 2000:
+            cursor.execute(REPLY_ANCHOR_DDL)
+        else:
+            logger.warning("Reply binding stays disabled for %s until %s is built offline. Close every holder, "
+                           "then run %s", db_path, REPLY_ANCHOR_INDEX, REPLY_ANCHOR_BUILD_HINT)
+    finally:
+        if cursor.connection.in_transaction:
+            cursor.execute("RELEASE anchor_index")
 
 
 def schema_read_probe_statements(home: Path) -> tuple:
@@ -865,11 +911,18 @@ def _reconcile_columns(cursor: sqlite3.Cursor, home: Path) -> None:
         # PRAGMA table_info rows: (cid, name, type, notnull, dflt_value, pk)
         live_cols = {row[1] for row in rows}
         if table_name == "sessions":
-            from hermes_state_session_signature import SESSION_SIGNATURE_FIELDS
-            if set(SESSION_SIGNATURE_FIELDS) - live_cols:
-                # SQLite reparses triggers during ALTER TABLE. A narrowed trigger naming
-                # missing columns blocks catch-up itself; schema setup restores it after ADDs.
-                cursor.execute("DROP TRIGGER IF EXISTS sessions_projection_update")
+            # Retire the fork's second journal before ALTER reparses its triggers.
+            # Leave existing rows untouched so a rollback can rebuild its projection.
+            old_triggers = cursor.execute(
+                "SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name='sessions' "
+                "AND name IN ('sessions_projection_insert', 'sessions_projection_delete', "
+                "'sessions_projection_update', 'sessions_projection_rowid_update')"
+            ).fetchall()
+            for (trigger,) in old_triggers:
+                cursor.execute(f"DROP TRIGGER IF EXISTS {_q(trigger)}")
+            if set(SESSION_PROJECTION_FIELDS) - live_cols:
+                # A trigger installed before all its columns existed can block the repair.
+                cursor.execute(f"DROP TRIGGER IF EXISTS {_q(SESSIONS_LIST_REVISION_TRIGGERS[2])}")
         for col_name, col_type in declared_cols.items():
             if col_name in live_cols:
                 continue
@@ -1153,6 +1206,7 @@ def _init_schema(holder: StoreHolder):
         if cursor.execute("SELECT 1 FROM messages WHERE active IS NULL LIMIT 1").fetchone() is not None:
             cursor.execute("UPDATE messages SET active = 1 WHERE active IS NULL")
 
+    _ensure_small_reply_anchor_index(cursor, holder.db_path)
     fts5_available = _sqlite_supports_fts5(holder, cursor)
     stale_row = cursor.execute("SELECT 1 FROM state_meta WHERE key = ? LIMIT 1", (FTS_STALE_KEY,)).fetchone()
     holder._fts_stale = stale_row is not None
@@ -2054,10 +2108,7 @@ def apply_declared_schema(cursor: sqlite3.Cursor, home: Path) -> None:
     _execute_ddl_script_transactional(cursor, SCHEMA_SQL)
     _reconcile_columns(cursor, home)
     create_state_meta_value_indexes(cursor)
-    # The session projection triggers name signature columns the reconciler may just have added; a
-    # settled definition is skipped without taking the write lock.
-    from hermes_state_session_signature import SESSION_SIGNATURE_TRIGGER_SQL
-    _execute_ddl_skipping_settled_triggers(cursor, SESSION_SIGNATURE_TRIGGER_SQL)
+    _execute_ddl_skipping_settled_triggers(cursor, SESSIONS_LIST_REVISION_SQL)
 
 
 def reconcile_state_schema(conn: sqlite3.Connection, home: Path) -> None:

@@ -9,7 +9,6 @@ from typing import Any, Callable
 
 from persistence.core.errors import AuthorityRefusal
 from persistence.sqlite._state.write import WriterMutexTimeout, note_writer_pressure
-from persistence.sqlite.authority.runtime_privacy import require_public
 from hermes_state_write_metrics import add_write_rows, current_write_metrics
 
 MAX_BATCH = 32
@@ -25,10 +24,9 @@ _queues_lock = threading.Lock()
 
 
 class _Member:
-    def __init__(self, guarded: Callable, owners: tuple, patience_s: float, execution_id: str, solo: Callable,
+    def __init__(self, guarded: Callable, patience_s: float, execution_id: str, solo: Callable,
                  operation: str = 'worker.receipt_batch') -> None:
         self.guarded = guarded
-        self.owners = owners
         self.execution_id = execution_id
         self.solo = solo
         self.operation = operation
@@ -59,12 +57,12 @@ def _queue(holder) -> _Queue:
     return queue
 
 
-def submit(db, guarded: Callable, owners: tuple, operation: str, execution_id: str, *,
+def submit(db, guarded: Callable, operation: str, execution_id: str, *,
            patience_s: float, solo: Callable) -> Any:
     """Answer only after commit, a definitive refusal, or a non-ACK that preserves the journal."""
     if operation in SOLO_OPERATIONS:
         return solo(patience_s=patience_s)
-    member = _Member(guarded, owners, patience_s, execution_id, solo, operation)
+    member = _Member(guarded, patience_s, execution_id, solo, operation)
     queue = _queue(db)
     with queue.lock:
         queue.pending.append(member)
@@ -99,7 +97,7 @@ def _time_out(member: _Member) -> WriterMutexTimeout:
         'database is locked (in-process state.db writer mutex exceeded write patience)')
 
 
-def _drain(queue: _Queue, leader: _Member, cohort: set[_Member], batch: list[_Member]) -> None:
+def _drain(queue: _Queue, leader: _Member, batch: list[_Member]) -> None:
     # The worker journal sends one entry per execution at a time. Keep any duplicate or
     # successor in the queue until its predecessor answers, including during solo recovery.
     with queue.lock:
@@ -108,7 +106,7 @@ def _drain(queue: _Queue, leader: _Member, cohort: set[_Member], batch: list[_Me
         executions = {leader.execution_id}
         remaining = []
         for member in queue.pending:
-            if member not in cohort or len(batch) == MAX_BATCH or member.execution_id in executions:
+            if len(batch) == MAX_BATCH or member.execution_id in executions:
                 remaining.append(member)
             elif time.monotonic() >= member.deadline:
                 member.error = _time_out(member)
@@ -120,45 +118,26 @@ def _drain(queue: _Queue, leader: _Member, cohort: set[_Member], batch: list[_Me
 
 
 def _prepare_admission(queue: _Queue, leader: _Member, batch: list[_Member],
-                       hold: list[float]) -> Callable[[], None]:
+                       hold: list[float]) -> None:
     # Runs right after the writer mutex is taken, so this is where the hold clock starts.
     # Each attempt restarts it: a retried BEGIN holds the mutex again.
     hold[:] = [time.monotonic()]
-    # Freeze membership before shared admission, not inside it. A receipt that arrives
-    # after this point must enter a fresh gate, behind any pending private boundary.
-    with queue.lock:
-        cohort = set(queue.pending) if not batch else set()
-
-    def admit_members():
-        if time.monotonic() >= leader.deadline:
-            raise _time_out(leader)
-        if not batch:
-            _drain(queue, leader, cohort, batch)
-        # Only a BEGIN that never ran the callback may retry this admission. Recheck
-        # captured owners, preserving final refusals and the original cohort on retry.
-        for member in batch:
-            if member.error is not None:
-                continue
-            if time.monotonic() >= member.deadline:
-                member.error = _time_out(member)
-                continue
-            try:
-                member.context.run(require_public, member.owners)
-            except AuthorityRefusal as exc:
-                member.error = exc
-
-    return admit_members
+    if hold[0] >= leader.deadline:
+        raise _time_out(leader)
+    if not batch:
+        _drain(queue, leader, batch)
+    # A retried BEGIN retains the original cohort and all final refusals.
+    for member in batch:
+        if member.error is None and time.monotonic() >= member.deadline:
+            member.error = _time_out(member)
 
 
 def _run(member: _Member, conn) -> Any:
-    # The shared admission freezes the privacy registry through COMMIT. Check captured
-    # owners *as well as* the current owners resolved by guarded(), in the member's context.
     metrics = current_write_metrics.get()
 
     def guarded():
         token = current_write_metrics.set(metrics)
         try:
-            require_public(member.owners)
             return member.guarded(conn)
         finally:
             current_write_metrics.reset(token)
@@ -221,7 +200,7 @@ def _note_slow_member(member: _Member, wall_s: float, cpu_s: float) -> None:
 
 def _retry_member(member: _Member) -> None:
     if _definitive_refusal(member.error):
-        return  # A definitive refusal cannot become an ACK on a later privacy or state change.
+        return  # A definitive refusal cannot become an ACK on a later state change.
     remaining = member.deadline - time.monotonic()
     if remaining <= 0:
         if member.error is None:
@@ -256,7 +235,7 @@ def _lead(db, queue: _Queue, leader: _Member) -> None:
     write.__dict__['_state_operation_detail'] = leader.operation
     try:
         try:
-            result = db._execute_write(write, session_ids=leader.owners, skip_result=skipped,
+            result = db._execute_write(write, skip_result=skipped,
                                        patience_s=leader.deadline - leader.started,
                                        write_deadline=leader.deadline, retry_callback=False,
                                        prepare_admission=lambda: _prepare_admission(queue, leader, batch, hold))
@@ -265,7 +244,7 @@ def _lead(db, queue: _Queue, leader: _Member) -> None:
             if not batch:
                 leader.error = exc
             elif callback_finished:
-                # COMMIT or post-commit maintenance raised. A later timeout or privacy refusal
+                # COMMIT or post-commit maintenance raised. A later timeout or refusal
                 # cannot prove non-commit. Keep the worker's exact entry pending for reconciliation.
                 for member in batch:
                     if not _definitive_refusal(member.error):
@@ -275,7 +254,7 @@ def _lead(db, queue: _Queue, leader: _Member) -> None:
                     _retry_member(member)
         else:
             if result is skipped:
-                leader.error = AuthorityRefusal('privacy_denied')
+                leader.error = AuthorityRefusal('storage_unavailable')
             for member in batch:
                 if result is skipped or member.error is not None:
                     _retry_member(member)

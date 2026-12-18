@@ -59,6 +59,46 @@ def test_gate_runs_after_the_replay_and_the_queue_cap(backend, scope_a):
     assert len(store.admissions.list(session_id=SESSION)) == ADMISSION_QUEUE_MAX
 
 
+def test_route_move_carries_one_retry_and_keeps_stop_after_storage_retry(backend, scope_a):
+    store = backend.open(scope_a)
+    epoch = _seed(store, SESSION, "fresh")
+    admissions = store.admissions
+    principal = "automation:route"
+    old, _ = _admit(store, epoch, "wake", principal_id=principal)
+    claim = admissions.claim(epoch=epoch, session_id=SESSION)
+    move = QueuedReplacement(old.admission_id, source_session_id=SESSION)
+
+    def replace(request_id="wake", **extras):
+        return _admit(store, epoch, request_id, session_id="fresh", principal_id=principal, replaces=move, **extras)
+
+    with pytest.raises(AuthorityRefusal, match="admission_started"):
+        replace()
+    kwargs = dict(epoch=epoch, admission_id=old.admission_id, generation=claim.generation, stop_accepted=lambda: False)
+    assert admissions.defer_refused(**kwargs, retried=False, exhaustion_due_at=1120.0, since=1000.0)
+    assert admissions.defer_refused(**kwargs, retried=True, exhaustion_due_at=1250.0, since=1005.0)
+    clock = {"attempt": 1, "due_at": 1120.0, "since": 1000.0, "exhausted": True}
+    with pytest.raises(AuthorityRefusal, match="admission_conflict"):
+        replace("wrong")
+    with pytest.raises(AuthorityRefusal, match="runtime_draining"):
+        replace(gate=GATE)
+    assert admissions.get(admission_id=old.admission_id).status == "queued"
+    assert admissions.retry_clock(admission_id=old.admission_id) == clock
+    assert admissions.list(session_id="fresh") == []
+    for stamp in (1009.0, 1011.0, 1008.0):
+        admissions.record_retry_stop(epoch=epoch, key="route:sample", stamp=stamp)
+    moved, created = replace()
+    assert created and replace() == (moved, False)
+    assert admissions.get(admission_id=old.admission_id).outcome == "cancelled"
+    assert admissions.retry_clock(admission_id=old.admission_id) == {}
+    assert admissions.retry_view(admission_id=moved.admission_id, keys=("route:sample", "other")) == (
+        clock, {"route:sample": 1011.0})
+    again = admissions.claim(epoch=epoch, session_id="fresh")
+    assert admissions.defer_refused(epoch=epoch, admission_id=moved.admission_id, generation=again.generation,
+                                    retried=False, stop_accepted=lambda: False, since=1400.0)
+    later = admissions.retry_clock(admission_id=moved.admission_id)
+    assert later["attempt"] == 2 and later["exhausted"] is True and later["since"] == 1000.0
+
+
 def test_replaces_cancels_the_queued_row_and_binds_the_replay(backend, scope_a):
     store = backend.open(scope_a)
     epoch = _seed(store)

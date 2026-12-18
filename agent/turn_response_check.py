@@ -19,8 +19,9 @@ from agent.prompt_cache_lifecycle import start_prompt_cache_warming
 from agent.retry_budget import record_success
 from agent.turn_api_call import stop_thinking_spinner
 from agent.turn_failure_copy import invalid_response_failure_reason, provider_label_for, site_copy, stamp_failure
+from agent.turn_retry_state import RouteAttemptTally
 from agent.turn_truncation import handle_content_policy_refusal, recover_from_truncation
-from agent.turn_usage import record_response_ledger, record_response_usage
+from agent.turn_usage import bill_response, fold_response_context
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -100,6 +101,7 @@ def check_api_response(
     truncated_tool_call_retries: Any, current_turn_user_idx: Any, api_call_count: Any,
     api_request_id: Any, api_start_time: Any, effective_task_id: Any, turn_id: Any,
     _preflight_compression_blocked: Any, _last_preflight_pressure: Any,
+    route_attempts: Optional[RouteAttemptTally] = None,
 ) -> ResponseCheckVerdict:
     """Verify ``response`` in the original order. The retry buffer is NOT cleared on success
     (bytes back != usable content); ``_preflight_compression_blocked``/``_last_preflight_pressure``
@@ -132,6 +134,12 @@ def check_api_response(
         logging.debug(f"API Response received - Model: {resp_model}, Usage: {response.usage if hasattr(response, 'usage') else 'N/A'}")
 
     response_invalid, error_details = validate_response_shape(agent, response)
+    # Bill once, before any branch below can switch routes: a usage-bearing response is spent
+    # even when it is rejected, refused or truncated, so budgets and per-route accounting see
+    # the serving route's spend. A rejected response without usage is not a completed request.
+    billed = None
+    if getattr(response, "usage", None) or not response_invalid:
+        billed = bill_response(agent, response, api_duration=api_duration)
     if response_invalid:
         _iv = retry_invalid_response(
             agent, response=response, error_details=error_details, _retry=_retry,
@@ -173,6 +181,7 @@ def check_api_response(
             api_call_count=api_call_count, effective_task_id=effective_task_id, turn_id=turn_id,
             api_request_id=api_request_id, api_start_time=api_start_time, retry_count=retry_count,
             max_retries=max_retries, current_turn_user_idx=current_turn_user_idx,
+            route_attempts=route_attempts,
         )
         thinking_spinner = None
         active_system_prompt = _rv.active_system_prompt
@@ -183,9 +192,6 @@ def check_api_response(
         return _verdict("break")
 
     if finish_reason == "length":
-        # Truncation recovery can return before the normal accounting fold. Queue the
-        # physical response first, then suppress the fold's duplicate ledger note.
-        record_response_ledger(agent, response)
         _tv = recover_from_truncation(
             agent, response, finish_reason, _retry, messages=messages,
             conversation_history=conversation_history, api_kwargs=api_kwargs,
@@ -203,15 +209,14 @@ def check_api_response(
         retry_count = _tv.retry_count
         compression_attempts = _tv.compression_attempts
         if _tv.action in ("return", "break", "continue"):
+            # Already billed; a truncated prompt never judges compressor or anchor state.
             return _verdict(_tv.action, _tv.result)
 
-    # Fold provider usage into compressor / anchors / session counters / state.db
-    # (agent/turn_usage.py). A rearmed budget also clears the preflight-block latch.
-    _usage_outcome = record_response_usage(
-        agent, response, messages=messages, api_call_count=api_call_count,
-        api_duration=api_duration, compression_attempts=compression_attempts,
-        max_compression_attempts=max_compression_attempts,
-        ledger_already_recorded=(finish_reason == "length"),
+    # Fold the billed usage into compressor / anchors (agent/turn_usage.py). A rearmed
+    # budget also clears the preflight-block latch.
+    _usage_outcome = fold_response_context(
+        agent, billed, messages=messages, api_call_count=api_call_count,
+        compression_attempts=compression_attempts, max_compression_attempts=max_compression_attempts,
     )
     compression_attempts = _usage_outcome.compression_attempts
     if _usage_outcome.rearmed:

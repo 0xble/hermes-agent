@@ -173,8 +173,6 @@ class ToolEntry:
     # explicitly defer an eager tool by name.
     eager: bool = False
     execution_timeout: float | None = None
-    # Plugin tools share their manifest's content-observation privacy admission.
-    incognito_safe: bool = True
     # Argument names the handler accepts that the schema does not advertise (legacy call
     # shapes, wrong-tool guards). tools/arg_validation.py never flags them, and a call that
     # carries one is left for the handler to judge instead of the required-argument check.
@@ -192,6 +190,7 @@ class ToolEntry:
     # Platforms a plugin tool's toolset defaults on for (empty: every platform). On the entry so the
     # restore path brings it back with the handler it was registered with.
     default_platforms: frozenset = frozenset()
+    search_hint: str = ""
 
 
 class _PluginOverridePolicy:
@@ -831,9 +830,10 @@ class ToolRegistry:
         check_fn: Callable | None = None, requires_env: list | None = None, is_async: bool = False,
         description: str = "", emoji: str = "", max_result_size_chars: float | None = None,
         dynamic_schema_overrides: Callable | None = None, override: bool = False,
-        scope: Optional[str] = None, eager: bool = False, execution_timeout: float | None = None, incognito_safe: bool | None = None,
+        scope: Optional[str] = None, eager: bool = False, execution_timeout: float | None = None,
         compat_args: Iterable[str] = (), self_checked_args: Iterable[str] = (),
-        deadline_floor: Callable | None = None, default_platforms: Iterable[str] = ()):
+        deadline_floor: Callable | None = None, default_platforms: Iterable[str] = (),
+        search_hint: str = ""):
         """Register a tool (called at import time by each tool file). ``override=True`` is an
         explicit opt-in for plugins replacing a built-in implementation (e.g. a headed-Chrome
         browser backend); without it, cross-toolset shadowing is rejected."""
@@ -900,10 +900,9 @@ class ToolRegistry:
                 description=description or schema.get("description", ""), emoji=emoji,
                 max_result_size_chars=max_result_size_chars,
                 dynamic_schema_overrides=dynamic_schema_overrides, eager=bool(eager),
-                incognito_safe=(owner is None if incognito_safe is None else incognito_safe is True),
                 execution_timeout=execution_timeout, compat_args=frozenset(compat_args),
                 self_checked_args=frozenset(self_checked_args),
-                deadline_floor=deadline_floor, registered_by=registered_by,
+                search_hint=search_hint, deadline_floor=deadline_floor, registered_by=registered_by,
                 default_platforms=frozenset(map(str, default_platforms)))
             self._generation += 1
 
@@ -1072,10 +1071,6 @@ class ToolRegistry:
         results normalized, every exception returned as ``{"error": ...}``."""
         if refusal := hosted_tool_refusal(name):  # deny-by-default in a hosted scope, before any handler
             return tool_error(refusal)
-        from agent.incognito import tool_refusal
-        refusal = tool_refusal(name, args)
-        if refusal:
-            return tool_error(refusal)
         entry = self.get_entry(name, scope=scope)
         if not entry:
             return tool_error(f"Unknown tool: {name}")
@@ -1083,11 +1078,6 @@ class ToolRegistry:
         if (reaction_turn_active() and not self.is_shipped_registration(entry)
                 and not self._is_reaction_lifecycle_entry(entry, args)):
             return tool_error(reaction_turn_refusal(f"{name} (not the built-in implementation)"))
-        if not entry.incognito_safe:
-            from agent.incognito import is_incognito
-            if is_incognito(kwargs.get("session_id")):
-                return tool_error("This plugin tool is unavailable in incognito mode.")
-        dispatch_sid = kwargs.get("session_id")
         from tools.arg_validation import check_tool_args, flag_unknown_args
         refusal, unknown, valid = check_tool_args(entry, args)
         if refusal is not None:
@@ -1097,14 +1087,10 @@ class ToolRegistry:
             # parent_agent, ...) are signature-inspected like hook payloads, so a narrow ``handle(args)``
             # plugin handler is not broken by every field the dispatcher injects (#68318).
             kwargs = _kwargs_accepted_by(entry.handler, kwargs)
-            from contextlib import nullcontext
-            from agent.incognito import incognito_scope, is_incognito as _private
-            # Only a private dispatch is scoped, so handler storage resolves to its interval; public calls are untouched.
-            with (incognito_scope(True, session_id=dispatch_sid) if _private(dispatch_sid) else nullcontext()):
-                if entry.is_async:
-                    result = run_async(entry.handler(args, **kwargs))
-                else:
-                    result = entry.handler(args, **kwargs)
+            if entry.is_async:
+                result = run_async(entry.handler(args, **kwargs))
+            else:
+                result = entry.handler(args, **kwargs)
             return flag_unknown_args(self._normalize_handler_result(name, result), name, unknown, valid)
         except Exception as e:
             # exc_info already renders the exception, so keep the message copy bounded.

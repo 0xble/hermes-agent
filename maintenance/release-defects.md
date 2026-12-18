@@ -65,6 +65,24 @@ here; move a section into a behavior-specific unit when that unit starts owning 
   and the turn still settles with its response. A settled admission is never claimed again, so its
   leftover clock is inert, and the next automation settle sweeps every clock whose admission is no
   longer queued, started or steered.
+- Fork patch identity: `provider-exhausted-automation-retry`. A failed provider call counts as an
+  API call, so a turn that ended on rate-limit, billing or overload exhaustion fell outside the
+  `api_calls == 0` proof and was never re-offered. The same FIFO requeues it once, after a
+  cooldown floored at the provider's reset, when its own messages hold only the input and the
+  failed-turn boundary. The input is archived so the replay writes it once, a Stop still settles
+  the claim `interrupted`, and a second exhaustion settles failed with a recovery note. A Stop
+  ends a pending retry through one fence: a stamp keyed by the route (an explicit `/stop` ends the
+  route's re-offers whose failed claim began before it) or by the producer's request (a Stop
+  landing while that claim's requeue commits). Both identities survive a `/new` move, the stamps
+  are set on the loop before anything awaits, never removed in-process, and persisted to
+  `state_meta`; only the claim reads them, before any completion-note decision, and settles a
+  stopped retry interrupted with a recovery note. A re-offer is not a second unattended wake.
+  A turn that ran a tool, a queued chain, a turn a person
+  steered into, and any result whose own messages do not positively show the single failed call
+  are never replayed. Goal and loop wakes keep their own retry owner, and the legacy one-copy
+  synthetic retry shares the same single budget: a legacy copy is never re-offered, a re-offer is
+  never copied, and the legacy path copies only a turn proven to have run no tool.
+- **Contract tests:** `tests/gateway/test_provider_exhausted_automation.py::test_the_226344_receipt_is_requeued_with_backoff_then_delivered_once`, `tests/gateway/test_provider_exhausted_automation.py::test_a_failed_turn_that_ran_tools_is_not_requeued_and_leaves_a_recovery_note`.
 - Source: `gateway/session_automation_retry.py`, `gateway/session_authority.py`,
   `gateway/session_ingress.py`, `gateway/session_automation.py`, `gateway/run_turn.py`,
   `gateway/run_turn_runner.py`.
@@ -1567,10 +1585,7 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
 - Preserve pending deliveries and the latest interrupted output when shutdown races a worker.
   A cancelled restart must release its polling task. See `tests/gateway/test_cancel_pending_restart.py`
   and `tests/agent/subagents/test_delegate_interrupted_partial_output.py`.
-- Filter private paths on the original sync records so the skill path survives. Keep terminal
-  masking active during private turns without persisting output to the host or remote sandbox.
-  Hosted processes must also skip local shutdown receipts. See `tests/tools/test_incognito_private_temp_sinks.py`
-  and `tests/tools/test_process_registry_exit_marker_semantics.py`.
+- Hosted processes must skip local shutdown receipts. See `tests/tools/test_process_registry_exit_marker_semantics.py`.
 - Use the selected browser session for inspection, entry and readback, even when another tab
   has the same origin. Keep the original task for authorization. See
   `tests/tools/test_browser_vault_origin_guard.py` and `tests/tools/test_browser_vault_manager_card.py`.
@@ -1610,6 +1625,40 @@ Contract tests: `tests/gateway/test_admission_canary.py`, `tests/hermes_cli/test
   `tests/agent/test_async_token_accounting.py` and
   `tests/gateway/test_loop_lock_waits.py`. Reverting restores global read
   waits without changing stored usage or schema.
+
+## Turn Lease Release After Count Failure
+
+- Fork patch identity: `turn-lease-release-after-count-failure`.
+- The turn finalizer's slot release publishes the in-flight work count. Counting walked
+  `authority.sessions` live, and a route published during that walk raised `dictionary changed size
+  during iteration` out of `_release_running_agent_state`. `_release_turn_lease` never ran, so the
+  finished generation held its session lease until restart and every later message waited it out.
+- `uncounted_runtime_work`, `executing_sessions` (status units, profile stop join) and
+  `_authority_tasks` snapshot the session and managed-worker maps before walking them.
+  `_persist_active_agents` logs a counting failure instead of raising out of a slot release, and the
+  next boundary republishes the count. The finalizer releases the generation-scoped lease in a
+  `finally` around the state release, and the one-turn override restore sits inside the protected
+  region. The release stays token-scoped, so a successor's lease is never freed, and the original
+  error still propagates.
+- Guards: `tests/gateway/test_turn_lease.py` (count failure, raising cleanup, successor safety) and
+  `tests/gateway/test_runtime_worker_shutdown.py` (route published mid-count and mid-listing).
+- Upstream `main` and `v1.0.4` still release sequentially and walk the live map. Offer upstream, and
+  retire when a released upstream passes these guards without this patch.
+
+## Worker-saved prepared summaries
+
+- Fork patch identity: `release-defects`.
+- A managed worker saves a closed chat's prepared summary under
+  `_prepared_compaction_summary` as a `session.sidecars` patch. The key is in
+  `SESSION_SIDECAR_KEYS` (`persistence/workers/vocabulary.py`). The worker checks
+  `SIDECAR_PATCH_MAX_BYTES` (1 MiB) before journaling and the owner checks it on receipt.
+  Archive and prune operations retain their original key set and cannot write this summary.
+- The worker store drops a sidecar patch the owner refuses as `invalid_params`
+  on its first send instead of latching it. The receipt rolled back, so only
+  that best-effort write fails, never the close-time flush or finish (#8072).
+- Retire when upstream lets workers save prepared summaries and keeps refused
+  best-effort sidecars non-fatal. Guard:
+  `tests/persistence_sqlite/workers/test_runtime_worker_prepared_summary.py`.
 
 ## Setup-timeout resend notice on automated turns
 

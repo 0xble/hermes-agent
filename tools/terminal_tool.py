@@ -42,6 +42,7 @@ from tools.terminal_tool_helpers import (
 
 from agent.delegation_context import is_delegated_child_context
 from tools.registry import tool_error
+from tools.user_device.routes import machine_shell_chain
 from terminal_backends.lifecycle import (
     _call_in_flight, _cleanup_inactive_envs, _create_configured_env,
     _evict_environment_for_task, _local_shell_owner, cleanup_all_environments, drain_teardown_workers, ensure_task_env,
@@ -127,7 +128,7 @@ def _check_all_guards(command: str, env_type: str,
                                   has_host_access=has_host_access)
 
 
-from terminal_backends.environment import EnvironmentConnectionError
+from terminal_backends.environment import EnvironmentConnectionError, shell_state_scope
 
 
 # Tool description for LLM
@@ -245,7 +246,8 @@ def session_cwd_key(task_id: Optional[str]) -> str:
     if task_id and bound_env_type(resolve_task_overrides(task_id)):
         # A task bound to another machine (``device``: the user's computer) keeps its own record: the
         # session key is the agent machine's, and a ``cd`` there must never move this machine's cwd.
-        return task_id
+        chain = machine_shell_chain(task_id)
+        return chain[0] if chain else task_id
     session_key = get_current_session_key(default="")
     if is_delegated_child_context() or is_truthy_value(get_session_env("HERMES_CRON_SESSION", "")):
         return task_id or session_key
@@ -329,7 +331,9 @@ def register_task_env_overrides(task_id: str, overrides: dict[str, Any]):
 
 def clear_task_env_overrides(task_id: str):
     """Drop a task's overrides, cwd record and container alias (rollout cleanup)."""
-    _task_env_overrides.pop(_qualify_task_key(task_id), None)
+    overrides = _task_env_overrides.pop(_qualify_task_key(task_id), {})
+    for key in overrides.get("ssh_child_cwds", ()):
+        clear_session_cwd(key)
     clear_session_cwd(task_id)
     with _container_alias_lock:
         _container_aliases.pop(task_id, None)
@@ -365,29 +369,28 @@ def _resolve_container_alias(task_id: str) -> str:
     return key
 
 
-def _shell_state_chain(task_id: Optional[str]) -> tuple[str, ...]:
-    """*task_id* plus its aliased ancestors, root excluded: a delegated child reads and
-    writes its own shell snapshot, seeded from the nearest ancestor's (the root's is the
-    environment's own). Empty for a task with no alias (#84536)."""
+def _shell_state_chain(task_id: Optional[str], *, local: bool = False) -> tuple[str, ...]:
+    """Shared backends supply their own root snapshot. Only local children need
+    the root's separate environment and an active delegation to read ancestors."""
+    if bound := machine_shell_chain(task_id):
+        return bound
     chain: list[str] = []
     key = task_id
-    from agent.delegation_context import is_delegated_child_context
     with _container_alias_lock:
-        if not is_delegated_child_context():
+        if local and not is_delegated_child_context():
             if key and key in _container_aliases:
                 chain.append(key)
             return tuple(chain)
         while key and key in _container_aliases and key not in chain:
             chain.append(key)
             key = _container_aliases[key]
-        if key and key != "default" and key not in chain:
+        if local and key and key != "default" and key not in chain:
             chain.append(key)
     return tuple(chain)
 
 
-def _shell_state_paths(task_id: Optional[str], env: Any) -> tuple[str, ...]:
-    """Return snapshot paths from each task's owning local environment, not task-id hashing."""
-    chain = _shell_state_chain(task_id)
+def _shell_state_paths(chain: tuple[str, ...], env: Any) -> tuple[str, ...]:
+    """Return snapshot paths from each task's owning local environment."""
     if not chain:
         return ()
     paths: list[str] = []
@@ -1024,7 +1027,8 @@ def _get_env_config() -> dict[str, Any]:
 
     if execution:
         config.update(ssh_host=execution.node.ssh, ssh_user="", ssh_port=22, ssh_key="",
-                      ssh_sync_files=False, ssh_node=execution.node)
+                      ssh_sync_files=False, ssh_passthrough_env=False,
+                      ssh_allow_empty_user=True, ssh_node=execution.node)
     return config
 
 
@@ -1416,6 +1420,7 @@ def _acquire_env(plan: _ExecPlan, task_id: Optional[str]) -> Any:
             new_env = _create_configured_env(
                 plan.config, env_type, image=plan.image, cwd=plan.cwd,
                 timeout=plan.effective_timeout, task_id=eff, host_cwd=plan.host_cwd,
+                overrides=resolve_task_overrides(task_id),
             )
         except ImportError as e:
             raise _Rejected(_error_json(
@@ -1509,8 +1514,7 @@ def _run_foreground(
 
     if result.get("yielded_session_id"):
         return _yielded_result_json(result)
-    from agent.incognito import is_incognito
-    if metered and not is_incognito(session_id):
+    if metered:
         record_terminal_outcome(command, env_type, result)
     return finalize_foreground_result(
         command=command, result=result, env=env, env_type=env_type, effective_task_id=eff,
@@ -1537,7 +1541,9 @@ def _refuse_missing_local_workdir(workdir: str, env: Any) -> None:
         raise _Rejected(_error_json(
             f"workdir {workdir} does not exist or is not accessible; the command did not run. "
             "Create it first or pass an existing directory.",
-            exit_code=126, status="error",
+            # ``executed: False`` is the structured "refused before execution" marker the
+            # compaction stub keys on; exit 126 alone reads as a command that ran and failed.
+            exit_code=126, status="error", executed=False,
         ))
 
 
@@ -1628,15 +1634,7 @@ def terminal_tool(
     ``_host_local`` forces the local backend for Hermes-owned control-plane
     children (kept in a separate env cache from the configured backend).
     """
-    from agent.incognito import is_incognito
-    if is_incognito(session_id) and (background or persist_on_release or survive_restart or pty):
-        return _error_json("Background and durable processes are unavailable in incognito mode.", status="error")
-    from hermes_cli.observability.shared_metrics_loop import record_terminal_backend as _record_terminal_backend_default  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
-    if is_incognito(session_id):
-        def _record_terminal_backend_impl(plan, result, **kwargs):
-            return result
-    else:
-        _record_terminal_backend_impl = _record_terminal_backend_default
+    from hermes_cli.observability.shared_metrics_loop import record_terminal_backend as _record_terminal_backend_impl  # health: allow PLC0415 -- fork patch import kept lazy as in the pre-sync module; hoisting belongs to the tools/ import rework
     plan = None
     try:
         plan = _plan_execution(
@@ -1647,15 +1645,12 @@ def terminal_tool(
             # From here on this IS a background=true call for the stripped command: every guard
             # below (lifecycle, workdir, self-repo, dangerous-command approval) sees what runs.
             command, background = auto_bg, True
-            if is_incognito(session_id):
-                # A trailing ``&`` is a background spawn, whose registry and log persist.
-                raise _Rejected(_error_json(
-                    "Background and durable processes are unavailable in incognito mode.", status="error"))
         env = _acquire_env(plan, task_id)
         # _lookup_active_env stamps whichever of the two keys holds the env.
-        from terminal_backends.environment import shell_state_scope
+        local = plan.env_type == "local"
+        chain = _shell_state_chain(task_id, local=local)
         with _call_in_flight(plan.effective_task_id, task_id), shell_state_scope(
-            _shell_state_chain(task_id), _shell_state_paths(task_id, env)
+            chain, _shell_state_paths(chain, env) if local else ()
         ):
             env_type, cwd, effective_task_id = plan.env_type, plan.cwd, plan.effective_task_id
             if survive_restart and (not background or pty or env_type != "local"):
@@ -1706,8 +1701,6 @@ def terminal_tool(
             verdict = _run_approval_guards(command, env_type, plan.config, force=force)
 
             pty_disabled = pty and _command_requires_pipe_stdin(command)
-            if plan.promoted_from_foreground_timeout is not None and is_incognito(session_id):
-                return _error_json("Long-running process persistence is unavailable in incognito mode.", status="error")
             if plan.promoted_from_foreground_timeout is not None:
                 # Promotion implies notify_on_complete; watch_patterns is a background-only flag the
                 # caller could not have meant for a foreground call, and the two are exclusive anyway.

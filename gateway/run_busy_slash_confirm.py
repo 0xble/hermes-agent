@@ -25,14 +25,8 @@ class GatewayBusySlashConfirmMixin:
         ``approvals.destructive_slash_confirm`` is off; otherwise via ``_request_slash_confirm``:
         ``once`` runs it, ``always`` persists the opt-out then runs it, ``cancel`` skips it.
         """
-        confirm_required = True
-        try:
-            approvals = self._read_user_config().get("approvals")
-            if isinstance(approvals, dict):
-                confirm_required = bool(approvals.get("destructive_slash_confirm", True))
-        except Exception:  # health: allow BLE001 -- an unreadable config keeps the safe default (confirm required)
-            logger.debug("destructive_slash_confirm config read failed; confirming", exc_info=True)
-        if not confirm_required:
+        from approval.slash_confirm import gate_on
+        if not gate_on(self._read_user_config(), "destructive_slash_confirm"):
             return await execute()
 
         session_key = self._session_key_for_source(event.source)
@@ -61,22 +55,10 @@ class GatewayBusySlashConfirmMixin:
         """Confirm-callback body: ``cancel`` → message; ``always`` persists the opt-out, then runs."""
         if choice == "cancel":
             return t("gateway.confirm.cancelled", command=command)
-        persisted = False
-        if choice == "always":
-            try:
-                from cli import save_config_value
-                # save_config_value swallows its own errors and reports the outcome in the return
-                # value, so the try block alone says nothing about whether the write landed.
-                persisted = bool(save_config_value("approvals.destructive_slash_confirm", False))
-                if persisted:
-                    logger.info("User opted out of destructive slash confirm (session=%s)", session_key)
-                else:
-                    logger.warning(
-                        "Could not persist destructive_slash_confirm=false "
-                        "(session=%s); config.yaml is not writable", session_key,
-                    )
-            except Exception as exc:  # health: allow BLE001 -- the opt-out write is best-effort; the confirmed command still runs
-                logger.warning("Failed to persist destructive_slash_confirm=false: %s", exc)
+        from approval.slash_confirm import persist_opt_out
+        persisted = choice == "always" and persist_opt_out("destructive_slash_confirm")
+        if persisted:
+            logger.info("User opted out of destructive slash confirm (session=%s)", session_key)
         result = await execute()
         # Only plain-string results get the note: it would mangle an EphemeralReply.
         if choice == "always" and isinstance(result, str):
@@ -154,14 +136,18 @@ class GatewayBusySlashConfirmMixin:
             return {}
         return cfg if isinstance(cfg, dict) else {}
 
-    def _check_slash_access(self, source: SessionSource, canonical_cmd: str) -> Optional[str]:
+    def _check_slash_access(
+        self, source: SessionSource, canonical_cmd: str, *alternatives: str
+    ) -> Optional[str]:
         """Denial message if ``source`` cannot run ``canonical_cmd``, else None (both dispatch paths
         use it so an in-flight agent can't bypass admin gating; no ``allow_admin_from`` → None)."""
         from gateway.slash_access import display_command, policy_for_runner_source
         if not canonical_cmd:
             return None
         policy = policy_for_runner_source(self, source)
-        if not policy.enabled or policy.can_run(source.user_id, canonical_cmd):
+        if not policy.enabled or any(
+            policy.can_run(source.user_id, key) for key in (canonical_cmd, *alternatives)
+        ):
             return None
         logger.info(
             "Slash command /%s denied for %s:%s (not admin, not in user_allowed_commands)",
@@ -181,8 +167,7 @@ class GatewayBusySlashConfirmMixin:
         """The denial when no key of ``invocation_keys`` admits ``/<canonical> <args>``, else None. A
         decision only: an admitted command then runs through the hooks and its handler as usual."""
         from gateway.slash_access import invocation_keys
-        denials = [self._check_slash_access(source, key) for key in invocation_keys(canonical, args)]
-        return None if None in denials else denials[0]
+        return self._check_slash_access(source, *invocation_keys(canonical, args))
 
     # Bare-word approval replies → (verb, args) for the synthesized slash command. English words
     # (and the thumbs) always match; ``approval.inputs.*`` adds the active language's synonyms.

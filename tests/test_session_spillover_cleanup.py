@@ -226,7 +226,8 @@ def test_nonfinite_retention_falls_back_and_still_sweeps(_home):
 
 
 def test_legacy_spillover_retirement_respects_message_page_and_shared_references(_home):
-    from hermes_state_media import collect_retired_spillover, retire_spillover
+    from persistence.sqlite.conversation._store.media import retire_spillover
+    from session_retention import collect_retired_spillover
 
     db = open_persistence(profile_scope(home=_home))
     try:
@@ -248,7 +249,7 @@ def test_legacy_spillover_retirement_respects_message_page_and_shared_references
 
         holder._execute_write(delete_page)
         assert unique.exists()
-        collect_retired_spillover(holder)
+        collect_retired_spillover(db, _home)
         assert not unique.exists()
         assert shared.exists() and later.exists()
     finally:

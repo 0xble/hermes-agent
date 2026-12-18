@@ -8,14 +8,12 @@ SELECTs (``_is_session_ended_in_db``), a full routing-index rewrite +
 These tests assert those three I/O calls are invoked *outside* the lock.
 They follow the mock-DB idiom from ``test_session_store_runtime_stale_guard``.
 """
-import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import pytest
 
 from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionEntry, SessionSource, SessionStore
@@ -118,40 +116,6 @@ def _seed_entry(store, key, session_id) -> SessionEntry:
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
-
-@pytest.mark.parametrize("race", ["none", "newer_activity", "repoint"])
-def test_activity_refresh_reads_outside_lock_and_rechecks_live_entry(tmp_path, race):
-    db = _db_with_rows({})
-    store = _make_store(tmp_path, db)
-    key = store._generate_session_key(_source())
-    entry = _seed_entry(store, key, "original")
-    old = entry.last_user_activity_at = datetime.now() - timedelta(minutes=10)
-    newer = old + timedelta(minutes=5)
-    payload = entry.to_dict()
-    payload["last_user_activity_at"] = newer.isoformat()
-    expected = newer
-
-    def load(*args, **kwargs):
-        nonlocal expected
-        assert not store._lock.held
-        # Simulate a worker publishing while the durable read is in flight.
-        with store._lock:
-            if race == "newer_activity":
-                expected = entry.last_user_activity_at = newer + timedelta(minutes=1)
-            elif race == "repoint":
-                replacement = _seed_entry(store, key, "replacement")
-                expected = replacement.last_user_activity_at = old
-        return json.dumps(payload)
-
-    db.routing.load_routing_entry.side_effect = load
-    try:
-        assert store.get_last_user_activity_at(key, refresh=True) == expected
-        db.routing.load_routing_entry.assert_called_once_with(
-            key, routing_scope=store._routing_scope(),
-        )
-    finally:
-        store.close_all_db_handles()
-
 
 class TestStaleCheckOutsideLock:
     def test_is_session_ended_not_holding_lock(self, tmp_path):

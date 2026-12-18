@@ -16,7 +16,7 @@ from plugins.platforms.telegram.adapter import TelegramAdapter
 import approval.gate as approval
 import approval.context as approval_context
 import approval.prompt as approval_prompt
-from tools.approval_gateway_wait import _ApprovalEntry, _await_gateway_decision
+from approval.gateway_wait import _ApprovalEntry, _await_gateway_decision
 
 
 @pytest.mark.parametrize("one_shot", [True, False], ids=["mcp", "terminal"])

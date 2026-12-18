@@ -76,7 +76,6 @@ def applies_to_turn(agent: Any) -> bool:
         return False
     return not (
         is_noninteractive_session(agent) or owned_kanban_task()
-        or getattr(agent, "_quota_retry_owner", None) is not None
         or finite_turn_required() is True or session_source_for(platform) == ONESHOT_SOURCE
     )
 

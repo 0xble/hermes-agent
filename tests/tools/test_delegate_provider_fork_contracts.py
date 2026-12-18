@@ -28,6 +28,7 @@ def _spawn(parent, **options):
         child = MagicMock(
             reasoning_config=copy.deepcopy(kwargs["reasoning_config"]),
             reasoning_override=None,
+            _fallback_activated=False,
             _session_db=kwargs["session_db"],
         )
         children.append(child)

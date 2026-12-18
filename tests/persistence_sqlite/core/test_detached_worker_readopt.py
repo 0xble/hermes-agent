@@ -199,9 +199,7 @@ def test_a_user_stop_after_hand_off_still_fences_the_worker(tmp_path, source):
 
 @pytest.mark.platforms("linux", "macos")
 def test_a_stop_fence_written_during_boot_still_fences(tmp_path, monkeypatch):
-    """The zero-cut predecessor still serves while the successor boots: a fence landing after the
-    boot fence read its records, but before it spares them, still keeps the worker from the
-    successor."""
+    """A stop fence landing between the boot read and worker reservation still prevents reattachment."""
     import gateway.session_detached_workers as detached
     with closing(_open(tmp_path)) as db:
         _row, child, scope = _reserve(tmp_path, db, detach=True)
@@ -335,9 +333,7 @@ conn.recv(4096)
 
 @pytest.mark.platforms("linux", "macos")
 def test_handshake_retries_until_a_handed_off_worker_is_listening(tmp_path, monkeypatch):
-    """Zero-cut promotion: the successor claims the epoch while the predecessor's worker is still
-    on its pipe and not yet listening. A single connect fails ENOENT and the live worker would be
-    killed as lost, so the handshake retries within its window until the worker binds."""
+    """A worker may still be moving from the old pipe. Retry the handshake until it listens."""
     import socket as socket_module
     import threading
     from gateway.control_socket import _private_runtime_dir
@@ -372,33 +368,6 @@ def test_handshake_retries_until_a_handed_off_worker_is_listening(tmp_path, monk
             child.kill()
         child.wait(timeout=5)
         shutil.rmtree(short, ignore_errors=True)
-
-
-def test_a_zero_cut_handover_hands_off_only_running_detachable_workers():
-    """The predecessor hands every running detachable worker to the successor before the
-    successor reattaches at its epoch claim. A worker a Stop reached, one already handed off,
-    a closed one and a non-detachable one stay with the predecessor."""
-    import asyncio
-    import threading
-    from gateway.session_detached_workers import hand_off_workers
-    handed = []
-
-    def fake_worker(name, **overrides):
-        worker = SimpleNamespace(detachable=True, handed_off=False, closed=threading.Event(),
-                                 stop=asyncio.Event(), hand_off=lambda: handed.append(name))
-        for key, value in overrides.items():
-            setattr(worker, key, value)
-        return worker
-
-    stopped = fake_worker('stopped')
-    stopped.stop.set()
-    closed = fake_worker('closed')
-    closed.closed.set()
-    authority = SimpleNamespace(_managed_workers={
-        'a': fake_worker('running'), 'b': stopped, 'c': closed,
-        'd': fake_worker('already', handed_off=True), 'e': fake_worker('plain', detachable=False)})
-    hand_off_workers(SimpleNamespace(session_authority=authority))
-    assert handed == ['running']
 
 
 @pytest.mark.platforms("linux", "macos")

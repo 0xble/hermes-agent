@@ -353,12 +353,16 @@ def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = Non
         return parent
     try:
         from hermes_cli.runtime_provider import resolve_runtime_provider
+        from hermes_cli.runtime_provider_custom import session_provider_identity
         rp = resolve_runtime_provider(
             requested=task_provider, target_model=task_model,
             explicit_api_key=task_api_key, explicit_base_url=task_base_url,
         )
         return {
-            "provider": rp.get("provider") or task_provider, "model": rp.get("model") or task_model,
+            "provider": session_provider_identity(
+                rp.get("provider") or task_provider, rp.get("requested_provider") or task_provider, rp.get("base_url"),
+            ),
+            "model": rp.get("model") or task_model,
             **{key: rp.get(key) for key in ("api_key", "base_url", "api_mode", "credential_pool", "command")},
             "request_overrides": dict(rp.get("request_overrides") or {}),
             "args": list(rp.get("args") or []), "routed": True,
@@ -419,8 +423,17 @@ def _digest_history(messages_snapshot: list[dict], tail: int = 24) -> list[dict]
         tail += 1
     else:
         return msgs
+    digest = (
+        "[Earlier conversation digest — older turns summarised to bound the "
+        "review's cold-write cost on the routed aux model. Recent turns "
+        "follow verbatim below.]\n" + _digest_text(msgs[:-len(keep)])
+    )
+    return [{"role": "user", "content": digest}] + keep
+
+
+def _digest_text(messages: list[dict]) -> str:
     lines: list[str] = []
-    for m in msgs[:-len(keep)]:
+    for m in messages:
         if not isinstance(m, dict):
             continue
         role, text = m.get("role"), _msg_text(m).replace("\n", " ")
@@ -432,12 +445,7 @@ def _digest_history(messages_snapshot: list[dict], tail: int = 24) -> list[dict]
                 lines.append(f"ASSISTANT[tools: {', '.join(names)}]")
             if text:
                 lines.append(f"ASSISTANT: {text[:200]}")
-    digest = (
-        "[Earlier conversation digest — older turns summarised to bound the "
-        "review's cold-write cost on the routed aux model. Recent turns "
-        "follow verbatim below.]\n" + "\n".join(lines)
-    )
-    return [{"role": "user", "content": digest}] + keep
+    return "\n".join(lines)
 
 
 # Review prompts. AIAgent exposes them as class attributes (``_MEMORY_REVIEW_PROMPT`` etc.) so
@@ -858,11 +866,15 @@ _USAGE_COUNTERS = (
 
 
 def _snapshot_review_usage(review_agent: Any) -> dict[str, Any]:
-    """Snapshot in-memory usage counters from a review fork (pre-close)."""
+    """Snapshot in-memory usage counters from a review fork (pre-close). ``routes`` splits them per serving
+    route: a fork that failed over must not bill its primary's tokens to the spare it ended on."""
+    routes = getattr(review_agent, "_route_usage", None)
     return {
         **{key: getattr(review_agent, key, None) for key in ("model", "provider", "base_url")},
         **{key: int(getattr(review_agent, f"session_{key}", 0) or 0) for key in _USAGE_COUNTERS},
         "estimated_cost_usd": getattr(review_agent, "session_estimated_cost_usd", None),
+        "routes": [{"model": model, "provider": provider, "base_url": base_url, **dict(row)}
+                   for (model, provider, base_url), row in routes.items()] if isinstance(routes, dict) else None,
     }
 
 
@@ -879,26 +891,25 @@ def _record_review_usage_to_parent(
     try:
         session_db = getattr(parent_agent, "_session_db", None)
         session_id = session_id or getattr(parent_agent, "session_id", None)
-        counts = {key: int(usage.get(key) or 0) for key in _USAGE_COUNTERS}
-        if session_db is None or not session_id or not any(counts.values()):
-            return  # no DB, or the fork made no successful API calls (e.g. failed at spawn)
-        from agent.agent_init_session import agent_interface
-        if (store := store if store is not None else agent_interface(parent_agent)) is not None:
-            from persistence.conversation.usage import TokenCounts
-            api_calls = counts.pop("api_calls")
-            store.usage.record_auxiliary_usage(
-                session_id, task, model=usage.get("model"),
-                billing_provider=usage.get("provider"), billing_base_url=usage.get("base_url"),
-                tokens=TokenCounts(**counts), estimated_cost_usd=usage.get("estimated_cost_usd"),
-                api_call_count=api_calls,
-            )
+        if not session_id:
             return
-        session_db.record_auxiliary_usage(
-            session_id, task=task, model=usage.get("model"),
-            billing_provider=usage.get("provider"), billing_base_url=usage.get("base_url"),
-            estimated_cost_usd=usage.get("estimated_cost_usd"),
-            api_call_count=counts.pop("api_calls"), **counts,
-        )
+        from agent.agent_init_session import agent_interface
+        store = store if store is not None else agent_interface(parent_agent)
+        if store is None and session_db is None:
+            return
+        routes = usage.get("routes")
+        for row in routes if isinstance(routes, list) else [usage]:
+            counts = {key: int(row.get(key) or 0) for key in _USAGE_COUNTERS}
+            if not any(counts.values()):
+                continue
+            billing = dict(model=row.get("model"), billing_provider=row.get("provider"),
+                           billing_base_url=row.get("base_url"), estimated_cost_usd=row.get("estimated_cost_usd"),
+                           api_call_count=counts.pop("api_calls"))
+            if store is not None:
+                from persistence.conversation.usage import TokenCounts
+                store.usage.record_auxiliary_usage(session_id, task, tokens=TokenCounts(**counts), **billing)
+            else:
+                session_db.record_auxiliary_usage(session_id, task=task, **billing, **counts)
     except Exception as e:
         logger.debug("Background review usage recording failed (non-fatal): %s", e)
 
@@ -978,7 +989,7 @@ def _warn_ignored_reasoning_effort(agent: Any, task_cfg: Optional[dict[str, Any]
     logger.warning("%s", message)
 
 
-def _detach_fork_compression(review_agent: Any) -> None:
+def _detach_fork_compression(review_agent: Any, *, full_snapshot: bool = False) -> None:
     """Detached in-memory compaction for a fork sharing the parent's session_id. Disabling
     compression (the old guard against compacting the parent's live session) removed the only
     bound on the review's snapshot. Persistence is already off, so compaction can only rewrite the
@@ -1003,10 +1014,76 @@ def _detach_fork_compression(review_agent: Any) -> None:
                 "(fail-closed, issue #93057 / #38727)",
                 exc_info=True,
             )
+    review_agent._review_full_snapshot = full_snapshot
     review_agent.compression_in_place = True
     review_agent.compression_enabled = detached
     if detached:
         review_agent._review_defer_compaction_before_first_response = True
+
+
+def _fit_spare_history(history: list[dict], budget: int) -> list[dict] | None:
+    # Generic preflight deliberately waits for real usage on an unfamiliar route.
+    # Bound the cold replay itself, keeping whole recent turns, never orphan tool results.
+    from agent.model_metadata import estimate_messages_tokens_rough
+
+    if estimate_messages_tokens_rough(history) <= budget:
+        return history
+    # Reserve the digest header and give complete recent turns first choice
+    # of the remaining space. A fixed split can drop a turn that fits.
+    summary = {"role": "user", "content": "[Earlier conversation digest, shortened for fallback]\n"}
+    room = remaining = budget - estimate_messages_tokens_rough([summary])
+    if room <= 0:
+        return None
+    keep = len(history)
+    for i in reversed(range(len(history))):
+        remaining -= estimate_messages_tokens_rough([history[i]])
+        if remaining <= 0:
+            break
+        if history[i].get("role") == "user":
+            keep, room = i, remaining
+    # A routed fork may already have summarized the latest user request.
+    # Do not clip that entire synthetic turn to a single 300-character excerpt.
+    first = history[0].get("content") if history else None
+    if isinstance(first, str) and first.startswith("[Earlier conversation digest"):
+        earlier = first + "\n" + _digest_text(history[1:keep])
+    else:
+        earlier = _digest_text(history[:keep])
+    summary["content"] += earlier[-room:]
+    return [summary] + history[keep:]
+
+
+def prepare_review_fallback(
+    agent: Any, messages: list[dict], user_idx: int | None, active_system_prompt: str | None,
+) -> str | None:
+    from agent.conversation_loop import _sync_failover_system_message
+    from agent.error_classifier import FailoverReason
+    from agent.model_metadata import estimate_request_tokens_rough
+
+    if not agent._fallback_activated or user_idx is None:
+        return active_system_prompt
+    route = (agent._fallback_index, agent.provider, agent.model)
+    if getattr(agent, "_review_prepared_route", None) == route:
+        return active_system_prompt
+    agent._review_defer_compaction_before_first_response = False
+    history = messages[:user_idx]
+    if getattr(agent, "_review_full_snapshot", False):
+        history = _digest_history(history)
+    # Each candidate owns its system prompt and context window. Never trim the
+    # task or commit a partial replay before a route can accommodate both.
+    while True:
+        system = "\n\n".join(filter(None, (active_system_prompt, agent.ephemeral_system_prompt)))
+        fixed = estimate_request_tokens_rough(
+            [*(agent.prefill_messages or []), *messages[user_idx:]], system_prompt=system, tools=agent.tools,
+        )
+        fitted = _fit_spare_history(history, _context_derived_review_input_budget(agent) - fixed)
+        if fitted is not None:
+            messages[:user_idx] = fitted
+            agent._review_full_snapshot = False
+            agent._review_prepared_route = (agent._fallback_index, agent.provider, agent.model)
+            return active_system_prompt
+        if not agent._has_pending_fallback() or not agent._try_activate_fallback(reason=FailoverReason.context_overflow):
+            raise ValueError("Background review fallback has no context left for conversation history")
+        active_system_prompt = _sync_failover_system_message(agent, None, active_system_prompt)
 
 
 def _routed_reasoning_config(task_cfg: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
@@ -1029,7 +1106,8 @@ def _routed_reasoning_config(task_cfg: Optional[dict[str, Any]]) -> Optional[dic
 
 
 def _fork_init_kwargs(agent: Any, rt: dict[str, Any], routed: bool, max_iterations: int,
-                      task_cfg: Optional[dict[str, Any]] = None, voice: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+                      task_cfg: Optional[dict[str, Any]] = None, voice: Optional[dict[str, Any]] = None,
+                      *, write_origin: str = "background_review") -> dict[str, Any]:
     """AIAgent constructor kwargs for the review fork. skip_memory=True: an external memory plugin
     scoped to the parent's session_id would leak the harness prompt into the user's real memory
     namespace; built-in MEMORY.md/USER.md state is re-bound by the caller. Toolsets match the
@@ -1044,6 +1122,12 @@ def _fork_init_kwargs(agent: Any, rt: dict[str, Any], routed: bool, max_iteratio
         "enabled_toolsets": getattr(agent, "enabled_toolsets", None),
         "disabled_toolsets": getattr(agent, "disabled_toolsets", None), "skip_memory": True,
     }
+    chain = _background_review_task_config(task_cfg).get("fallback_chain") if write_origin == "background_review" else None
+    if chain:
+        from hermes_cli.fallback_config import review_fallback_chain, scoped_fallback_chain
+        normalized = scoped_fallback_chain(None, chain, pinned=True, owner="background_review")
+        kwargs["fallback_model"] = review_fallback_chain(normalized, kwargs["provider"])
+        kwargs["fallback_chain_owned"] = True
     if isinstance(rt.get("max_tokens"), int):
         kwargs["max_tokens"] = rt["max_tokens"]
     if isinstance(rt.get("command"), str) and rt["command"]:
@@ -1080,8 +1164,9 @@ def build_cache_parity_fork(
     runtime/credentials as the parent, byte-identical system prompt / tools[] / reasoning config on
     the same-model path, shared session_id for prefix warmth, full persistence detachment (no
     state.db writes, rotation, or external memory providers; in-place-only compaction). Returns
-    ``(fork_agent, runtime_dict, routed)``; ``routed`` means a different model (cache cold —
-    replay a digest). The caller owns registration, whitelisting, running, usage attribution and
+    ``(fork_agent, requested_runtime, routed)``. The dictionary describes the original request.
+    Use the separate ``routed`` flag for digest replay: startup failover can break cache parity
+    even for a same-model request. The caller owns registration, whitelisting, running, usage attribution and
     teardown."""
     from run_agent import AIAgent  # local: avoids a circular import at load
     # Inherit the parent's live runtime: AIAgent.__init__'s env auto-resolution fails for
@@ -1096,8 +1181,11 @@ def build_cache_parity_fork(
     # Read once: the effort and the route verdicts that decide its wire form must come from one capture.
     from agent.voice_turn_route import review_reasoning
     voice = None if _routed else review_reasoning(agent)
-    review_agent: Any = AIAgent(**_fork_init_kwargs(agent, _rt, _routed, max_iterations, task_cfg, voice))
-    if voice:
+    review_agent: Any = AIAgent(**_fork_init_kwargs(agent, _rt, _routed, max_iterations, task_cfg, voice, write_origin=write_origin))
+    if not _routed and getattr(review_agent, "_fallback_activated", False) is True:
+        # Construction adopted a cooled primary's spare: cache parity is gone, so replay a digest.
+        _routed = True
+    if voice and not _routed:
         from agent.route_verdicts import apply_route_verdicts
         apply_route_verdicts(review_agent, copy.deepcopy(voice["verdicts"]))
     # A same-route fork shares the parent's warmed prefix; a routed fork's own prefix is never warmed.
@@ -1109,6 +1197,7 @@ def build_cache_parity_fork(
         # The parent's markers as they are now (5m before its first pause, 1h after): same bytes, same cache.
         review_agent._cache_ttl = agent._cache_ttl
     review_agent._memory_write_origin = review_agent._memory_write_context = write_origin
+    review_agent._route_usage = {}  # per-route spend, so a failover bills each model only what it served
     # Fork-turn log tag: the fork shares the parent's session_id (and model on the
     # same-model path), so its turn-start/turn-exit log lines are otherwise
     # indistinguishable from live turns (#118693).
@@ -1169,9 +1258,11 @@ def build_cache_parity_fork(
         # rotation the review's usage was attributed to a different conversation than its parent.
         review_agent._cached_conversation_root = agent._conversation_root_id()
         _inherit_parent_tool_surface(review_agent, agent)
-    _detach_fork_compression(review_agent)
+    _detach_fork_compression(review_agent, full_snapshot=not _routed and write_origin == "background_review")
     # Compaction bounds a single request; this bounds the WHOLE review (checked in
     # conversation_loop via _review_input_budget_exhausted).
+    task_cfg = _background_review_task_config(task_cfg)
+    review_agent._review_max_input_tokens = task_cfg.get("max_input_tokens")
     review_agent._review_input_token_budget = _review_input_token_budget(task_cfg, review_agent)
     return review_agent, _rt, _routed
 
@@ -1302,6 +1393,30 @@ def release_cache_parity_fork(
     return usage
 
 
+def _plugin_skips_skill_review(
+    agent: Any, review_agent: Any, routed: bool, review_memory: bool,
+) -> bool:
+    """``pre_background_review`` plugin hook, fired once per AUTOMATIC review after the fork is
+    built and before its first request. ``model``/``provider`` are the fork's resolved runtime
+    (after any aux-route fallback to the main model); the fork is built without a fallback chain,
+    so they are the only model it can call. No base_url/credentials are passed. A callback returning ``{"action": "skip_skills"}``
+    drops skill work: a skill-only review is skipped, a memory/combined review runs memory-only.
+    Fails open: a hook error never blocks the review."""
+    try:
+        from hermes_cli.plugins import invoke_hook
+        results = invoke_hook(
+            "pre_background_review",
+            model=getattr(review_agent, "model", None), provider=getattr(review_agent, "provider", None),
+            routed=routed, parent_model=getattr(agent, "model", None),
+            parent_provider=getattr(agent, "provider", None), review_memory=review_memory,
+            session_id=getattr(agent, "session_id", None), platform=getattr(agent, "platform", None),
+        )
+    except Exception:
+        logger.debug("pre_background_review hook failed; reviewing as configured", exc_info=True)
+        return False
+    return any(isinstance(r, dict) and r.get("action") == "skip_skills" for r in results or [])
+
+
 def _run_review_fork(
     agent: Any, messages_snapshot: list[dict], prompt: str, task_cfg: Optional[dict[str, Any]],
     review_run: Optional[_BackgroundReviewRun], st: _ReviewForkState, review_memory: bool = False,
@@ -1315,22 +1430,41 @@ def _run_review_fork(
     st.review_agent, _rt, _routed = build_cache_parity_fork(
         agent, task_cfg, max_iterations=_REVIEW_MAX_ITERATIONS)
     st.review_agent._review_attended = explicit
+    skip_skills = not explicit and _plugin_skips_skill_review(agent, st.review_agent, _routed, review_memory)
+    if skip_skills and not review_memory:
+        # Skill-only automatic review vetoed: no provider request is ever made.
+        logger.info("Background skill review skipped by a pre_background_review plugin hook (model %s/%s)",
+                    getattr(st.review_agent, "provider", None), getattr(st.review_agent, "model", None))
+        _release_fork_clients(st.review_agent)
+        st.review_agent = None
+        finish_background_review_run(agent, review_run)
+        return
+    if skip_skills:
+        prompt = getattr(agent, "_MEMORY_REVIEW_PROMPT", _MEMORY_REVIEW_PROMPT)
     _track_review_fork(agent, st.review_agent, register=True)
     from hermes_cli.plugins import set_thread_tool_whitelist, clear_thread_tool_whitelist
     review_whitelist, configured_extra_tools = _review_tool_whitelist(st.review_agent, task_cfg, review_memory)
+    if skip_skills:  # dispatch-side only: the advertised tools[] (and prompt cache) are unchanged
+        review_whitelist.discard("skill_manage")
+        configured_extra_tools.discard("skill_manage")
     extra_list = ", ".join(sorted(configured_extra_tools))
-    deny_extra = f" Configured extra tools also allowed: {extra_list}." if configured_extra_tools else ""
+    # The dispatcher formats {tool_name} later. Configured names must remain literal
+    # or a stray brace can raise during denial and the caller will fail open.
+    literal_extras = extra_list.replace("{", "{{").replace("}", "}}")
+    deny_extra = f" Configured extra tools also allowed: {literal_extras}." if configured_extra_tools else ""
     prompt_extra = f" Exception — these configured tools are also allowed: {extra_list}." if configured_extra_tools else ""
     # Keep the deny/prompt wording in sync with the whitelist: a memory-less review must not
     # tell the model that memory is available, or it will burn iterations on denied calls.
     memory_phrase_deny = " and memory for notes (add only)" if "memory" in review_whitelist else ""
     memory_phrase_prompt = "memory and skill " if "memory" in review_whitelist else "skill "
+    if skip_skills:
+        memory_phrase_prompt = "memory "
     set_thread_tool_whitelist(
         review_whitelist,
         deny_msg_fmt=(
             "Background review denied non-whitelisted tool: "
-            "{tool_name}. Allowed here: skill_view/skills_list/read_file/search_files to read, "
-            "skill_manage(action='patch'|...) to change skills"
+            "{tool_name}. Allowed here: skill_view/skills_list/read_file/search_files to read"
+            + (", skill_manage(action='patch'|...) to change skills" if "skill_manage" in review_whitelist else "")
             + memory_phrase_deny + "." + deny_extra + " Do not retry {tool_name}."
         ),
     )
@@ -1500,9 +1634,6 @@ def spawn_background_review_thread(
         )
 
     def _target() -> None:  # resolves _run_review_in_thread at call time (tests patch it)
-        from agent.incognito import is_incognito
-        if getattr(agent, "incognito", False) or is_incognito(getattr(agent, "session_id", None)):
-            return
         _run_review_in_thread(
             agent, messages_snapshot, prompt, task_cfg=task_cfg, review_run=review_run,
             review_memory=review_memory, explicit=explicit)

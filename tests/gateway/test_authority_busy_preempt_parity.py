@@ -1275,6 +1275,59 @@ async def test_cancel_during_voice_prefetch(tmp_path, monkeypatch, late):
 
 
 @pytest.mark.asyncio
+async def test_cancel_settled_after_delivery_returns_still_fences_echo(tmp_path, monkeypatch):
+    """The cancel commits while the delivery caller is still reading its row, so the caller sees it
+    terminal and returns before ``_settle_cancelled`` runs (seen under CI load). The recording's
+    queued echo must still be fenced."""
+    from gateway.session_contract import SessionRef
+    runner, authority, source, agent, sent, turn = await _setup(tmp_path, monkeypatch, 'steer')
+    _goal_turn(runner, source, turn, agent)
+    key = runner._session_key_for_source(source)
+    voice = tmp_path / 'note.ogg'
+    voice.write_bytes(b'OggS')
+    event = MessageEvent(text='', source=source, message_type=MessageType.VOICE, message_id='late-settle',
+                         media_urls=[str(voice)], media_types=['audio/ogg'], reply_expected=True)
+    release = asyncio.Event()
+    agent._executing_tools = True
+    tasks = []
+
+    async def transcribe(*args):
+        await release.wait()
+        return 'speech', ['speech']
+
+    admissions = authority.persistence.admissions
+    read = admissions.get
+    owed = []
+
+    def cancel_then_read(*, admission_id):
+        if not owed and admission_id in authority.native_waiters:
+            authority.cancel_obligations[admission_id] = None
+            row = admissions.cancel(epoch=authority.epoch, admission_id=admission_id)
+            assert (row.status, row.outcome) == ('terminal', 'cancelled')
+            owed.append(admission_id)
+        return read(admission_id=admission_id)
+
+    monkeypatch.setattr(runner, '_retain_background_task', lambda task: tasks.append(task) or task)
+    monkeypatch.setattr(runner, '_transcribe_pending_audio_event_once', transcribe)
+    monkeypatch.setattr(runner, '_should_echo_stt_transcripts', lambda: True)
+    monkeypatch.setattr(admissions, 'get', cancel_then_read)
+    try:
+        assert await asyncio.wait_for(runner._hm_authority_admission(event, source, key, False), 5) == (True, None)
+        admission_id, = owed
+        authority._settle_cancelled(SessionRef('default', next(iter(authority.sessions))), admission_id)
+        agent._executing_tools = False
+        release.set()
+        await asyncio.gather(*tasks)
+        assert not agent.interrupts
+        assert not sent
+    finally:
+        release.set()
+        agent._executing_tools = False
+        await asyncio.gather(*tasks, return_exceptions=True)
+        runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
 async def test_stop_before_native_admission_task_starts(tmp_path, monkeypatch):
     runner, authority, source, agent, sent, turn = await _setup(tmp_path, monkeypatch, 'steer')
     _goal_turn(runner, source, turn, agent)

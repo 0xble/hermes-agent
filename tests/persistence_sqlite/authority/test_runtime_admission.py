@@ -103,21 +103,17 @@ def _fork_store(home):
     # This is the baseline behavior assertion, before importing the new API.
     assert holder._conn.execute("SELECT name FROM sqlite_master WHERE name='runtime_epoch'").fetchone(), 'canonical runtime schema missing'
     return handle, holder
-def test_incognito_admission_can_claim_and_settle(tmp_path):
-    """Private turn persistence keeps its internal bypass while public writes stay guarded."""
-    from agent.incognito import incognito_scope
-
+def test_admission_can_claim_and_settle(tmp_path):
     handle, db = _fork_store(tmp_path)
     try:
-        epoch = begin_runtime_epoch(db, instance_id='incognito-owner')
+        epoch = begin_runtime_epoch(db, instance_id='owner')
         row, _ = admit_session_input(
-            db, epoch=epoch, principal_id='private', session_id='s', request_id='private',
-            payload={'text': 'private'})
+            db, epoch=epoch, principal_id='input', session_id='s', request_id='input',
+            payload={'text': 'input'})
         claimed = claim_session_input(db, epoch=epoch, session_id='s')
-        with incognito_scope(True, 's'):
-            settled = settle_session_input(
-                db, epoch=epoch, admission_id=claimed['admission_id'],
-                generation=claimed['generation'], outcome='completed')
+        settled = settle_session_input(
+            db, epoch=epoch, admission_id=claimed['admission_id'],
+            generation=claimed['generation'], outcome='completed')
         assert row['admission_id'] == claimed['admission_id'] == settled['admission_id']
         assert settled['status'] == 'terminal'
     finally:

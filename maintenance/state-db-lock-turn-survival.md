@@ -90,7 +90,7 @@ applied without conflicts on fork `main` `d2fa237e7078`.
 - **A.** [NousResearch/hermes-agent#134577](https://github.com/NousResearch/hermes-agent/pull/134577),
   merged upstream 2026-10-07 as `c538ec5f402e`. Commits `9ba015eafa5c`, `96e2fef9a745`,
   `064baef6471f`, `2d89e0fd781e`. Source surfaces: `agent/turn_facade_lease.py` and
-  `hermes_state_compression.py`. Proof surface: `tests/agent/test_turn_facade_lease.py`
+  `persistence/sqlite/conversation/_store/compression.py`. Proof surface: `tests/agent/test_turn_facade_lease.py`
   (`test_refresh_tick_sqlite_lock_keeps_the_turn`,
   `test_lock_tolerance_never_outlives_the_committed_row_expiry`).
 - **B.** [NousResearch/hermes-agent#132559](https://github.com/NousResearch/hermes-agent/pull/132559),

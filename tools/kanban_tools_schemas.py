@@ -51,8 +51,10 @@ KANBAN_SHOW_SCHEMA = _schema(
     "kanban_show",
     (
         "Read a task's full state: body, assignee, parent handoffs, attempts, comments. "
-        "It also carries the title and recent events. Use this to (re)orient yourself before "
-        "starting work, especially on retries. The response includes a "
+        "It also carries the title and recent events. Use this to orient yourself before "
+        "starting work when your first message does not already carry this task's "
+        "``# Kanban task`` context, and to recheck state that may have changed since spawn "
+        "before a consequential write. The response includes a "
         "pre-formatted ``worker_context`` string suitable for inclusion "
         "verbatim in your reasoning. Outside a dispatcher-spawned worker "
         "there is no default task: a bare call returns a pointer to "
@@ -408,9 +410,10 @@ KANBAN_ATTACHMENTS_SCHEMA = _schema(
 KANBAN_CREATE_SCHEMA = _schema(
     "kanban_create",
     (
-        "Create a kanban task, optionally a child of the current one (via ``parents``). Any session "
-        "starts durable work here instead of a background delegate: work that changes the world, runs "
-        "over about 20 minutes, or must not be dropped gets a card (goal_mode=true) with a body that "
+        "Create a task in the Kanban priority queue, optionally a child via ``parents``. Keep bounded changes "
+        "you can verify yourself in this session, even if a check runs in the background. Any session can "
+        "assign work needing an independent owner and durable recovery here instead of a background delegate. "
+        "Use goal_mode=true and a body that "
         "has `Done when:` and `Proof:` lines. First check for existing work: kanban_list for an open "
         "card on the same work (a dispatched worker checks its own card's children with kanban_show "
         "instead) and continue it, and `tasks query '<key words> is:open'` for an "
@@ -551,7 +554,7 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "Turn budget for goal_mode workers. Caps how many "
                 "continuation turns the worker may take before the task "
                 "is blocked for review. Ignored unless goal_mode is "
-                "true. Defaults to the goal-engine default (20)."
+                "true. Defaults to the goal-engine default (250)."
         )),
         "mapping": _prop("string", (
                 "Required whenever this profile configures delegation.backends.model_map.options. "

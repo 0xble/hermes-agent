@@ -4,6 +4,11 @@ import copy
 import pytest
 
 from agent.runtime_session_store import RuntimeSessionStore
+from persistence_assembly import open_persistence, profile_scope
+from tests.fakes.runtime_owner import begin_runtime_epoch
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_read import conversation
+from tests.fixtures.storage_seed import seed_session
 from tests.agent.pruning_helpers import _build, _compressor
 
 
@@ -42,18 +47,7 @@ def test_proactive_prune_keeps_original_and_persistence_healthy(tmp_path, monkey
 
 
 def test_worker_rewrites_pruned_rows_without_handing_off_the_transcript(tmp_path):
-    from hermes_state import SessionDB
-    from hermes_state_runtime import mutate_worker_execution, register_worker_execution
-    from tests.fakes.runtime_owner import begin_runtime_epoch
-
-    db = SessionDB(tmp_path / 'state.db')
-    db.create_session('owned', 'cli')
-    epoch = begin_runtime_epoch(db, instance_id='fixture')
-    scope = dict(epoch=int(epoch), execution_id='worker', session_id='owned', generation=0)
-    register_worker_execution(db, epoch=int(epoch), execution_id='worker', session_id='owned',
-                              generation=0, kind='compute', adoption_secret='test-secret')
-    owner = lambda method, **params: mutate_worker_execution(db, **params)
-    store = RuntimeSessionStore(owner, scope, tmp_path / 'outbox')
+    db, store, _ = _owned_worker(tmp_path)
     try:
         rows = [
             {'role': 'tool', 'content': 'x' * 200_000, 'tool_call_id': f'call-{n}'}
@@ -64,8 +58,8 @@ def test_worker_rewrites_pruned_rows_without_handing_off_the_transcript(tmp_path
         row = rows[-1]
         replacement = {**row, 'content': '[pruned tool result]'}
         store.rewrite_pruned_rows('owned', [(row, replacement)])
-        assert db.get_messages_as_conversation('owned')[-1]['content'] == '[pruned tool result]'
-        assert db._read_one(
+        assert conversation(db, 'owned')[-1]['content'] == '[pruned tool result]'
+        assert raw_holder(db)._read_one(
             "SELECT COUNT(*) FROM messages WHERE session_id=? AND active=0 AND compacted=1",
             ('owned',),
         )[0] == 1
@@ -75,37 +69,22 @@ def test_worker_rewrites_pruned_rows_without_handing_off_the_transcript(tmp_path
 
 
 def test_worker_proactive_prune_uses_row_rewrite_not_transcript_archive(tmp_path):
-    from hermes_state import SessionDB
-    from hermes_state_runtime import mutate_worker_execution, register_worker_execution
-    from tests.fakes.runtime_owner import begin_runtime_epoch
-
-    db = SessionDB(tmp_path / 'state.db')
-    db.create_session('owned', 'cli')
-    epoch = begin_runtime_epoch(db, instance_id='fixture')
-    scope = dict(epoch=int(epoch), execution_id='worker', session_id='owned', generation=0)
-    register_worker_execution(db, epoch=int(epoch), execution_id='worker', session_id='owned',
-                              generation=0, kind='compute', adoption_secret='test-secret')
-    operations = []
-
-    def owner(method, **params):
-        operations.append(params['operation'])
-        return mutate_worker_execution(db, **params)
-
-    store = RuntimeSessionStore(owner, scope, tmp_path / 'outbox')
+    db, store, sent = _owned_worker(tmp_path)
     messages = _build(8, big_indices={0, 1, 2, 3}, big_chars=12_000)
     try:
         store.append_messages_batch('owned', messages)
         for message in messages:
             message['_db_persisted'] = True
-        operations.clear()
+        sent.clear()
         compressor = _compressor(proactive_prune_tokens=1, proactive_prune_min_result_chars=8_000,
                                  proactive_prune_min_reclaim_tokens=0)
         compressor._session_db, compressor._session_id = store, 'owned'
         pruned, count = compressor.prune_tool_results_only(messages, current_tokens=1_000_000)
         assert count > 0 and pruned is not messages
+        operations = [params['operation'] for params in sent]
         assert 'compression.archive' not in operations
         assert 'compression.prune.rewrite' in operations
-        assert db._read_one(
+        assert raw_holder(db)._read_one(
             "SELECT COUNT(*) FROM messages WHERE session_id=? AND active=0 AND compacted=1",
             ('owned',),
         )[0] == count
@@ -115,21 +94,16 @@ def test_worker_proactive_prune_uses_row_rewrite_not_transcript_archive(tmp_path
 
 
 def _owned_worker(tmp_path, **store_kw):
-    from hermes_state import SessionDB
-    from hermes_state_runtime import mutate_worker_execution, register_worker_execution
-    from tests.fakes.runtime_owner import begin_runtime_epoch
-
-    db = SessionDB(tmp_path / 'state.db')
-    db.create_session('owned', 'cli')
+    db = open_persistence(profile_scope(home=tmp_path))
+    seed_session(db, 'owned', 'cli')
     epoch = begin_runtime_epoch(db, instance_id='fixture')
-    scope = dict(epoch=int(epoch), execution_id='worker', session_id='owned', generation=0)
-    register_worker_execution(db, epoch=int(epoch), execution_id='worker', session_id='owned',
-                              generation=0, kind='compute', adoption_secret='test-secret')
+    scope = dict(epoch=epoch, execution_id='worker', session_id='owned', generation=0)
+    db.worker_executions.register(**scope, kind='compute', adoption_secret='test-secret')
     sent = []
 
     def owner(method, **params):
         sent.append(params)
-        return mutate_worker_execution(db, **params)
+        return db.worker_executions.persist_operation(**params)
 
     return db, RuntimeSessionStore(owner, scope, tmp_path / 'outbox', **store_kw), sent
 
@@ -154,7 +128,7 @@ def test_worker_prune_of_many_large_results_fits_one_request_and_keeps_persisten
         assert operations.count('compression.prune.rewrite') == 1 and 'compression.archive' not in operations
         assert store.failure is None and store.journal['pending'] == []
         assert store.context_rewrites == 1  # the prompt-cache clock's compaction witness
-        live = [m['content'] for m in db.get_messages_as_conversation('owned') if m['role'] == 'tool']
+        live = [m['content'] for m in conversation(db, 'owned') if m['role'] == 'tool']
         assert sum(len(c) for c in live) < 1_000_000
         store.queue_token_counts('owned', input_tokens=1)
         assert store.flush_token_counts()
@@ -176,7 +150,7 @@ def test_worker_prune_rewrite_over_capacity_is_refused_without_poisoning_the_sto
             store.rewrite_pruned_rows('owned', [(bulky, {**bulky, 'content': '[pruned]'})])
         assert sent == [] and store.failure is None and store.journal['pending'] == []
         store.append_messages_batch('owned', [{'role': 'user', 'content': 'next turn'}])
-        assert db.get_messages_as_conversation('owned')[-1]['content'] == 'next turn'
+        assert conversation(db, 'owned')[-1]['content'] == 'next turn'
     finally:
         store.close()
         db.close()
@@ -202,10 +176,10 @@ def test_worker_prune_rewrite_refusal_settles_as_a_typed_receipt(tmp_path, case)
         if case == 'unresolved':
             assert not isinstance(raised.value, PruneRowStaleError)
         assert store.failure is None and store.journal['pending'] == []
-        assert db.get_messages_as_conversation('owned')[-1]['content'] == 'original body'
+        assert conversation(db, 'owned')[-1]['content'] == 'original body'
         assert getattr(store, 'context_rewrites', 0) == 0
         store.append_messages_batch('owned', [{'role': 'user', 'content': 'next turn'}])
-        assert db.get_messages_as_conversation('owned')[-1]['content'] == 'next turn'
+        assert conversation(db, 'owned')[-1]['content'] == 'next turn'
     finally:
         store.close()
         db.close()
@@ -216,11 +190,11 @@ def test_worker_prune_rewrite_backfills_legacy_display_slots_before_carrying_one
     try:
         rows = [{'role': 'tool', 'content': f'body {n}', 'tool_call_id': f'call-{n}'} for n in range(3)]
         store.append_messages_batch('owned', rows)
-        db._write_sql("UPDATE messages SET display_identity = NULL, display_order = NULL WHERE session_id = ?",
+        raw_holder(db)._write_sql("UPDATE messages SET display_identity = NULL, display_order = NULL WHERE session_id = ?",
                       ('owned',))
         store.rewrite_pruned_rows('owned', [(rows[1], {**rows[1], 'content': '[pruned]'})])
-        assert [m['content'] for m in db.get_messages_as_conversation('owned')] == ['body 0', '[pruned]', 'body 2']
-        missing = db._read_one(
+        assert [m['content'] for m in conversation(db, 'owned')] == ['body 0', '[pruned]', 'body 2']
+        missing = raw_holder(db)._read_one(
             "SELECT COUNT(*) FROM messages WHERE session_id = ? AND (display_order IS NULL OR display_identity IS NULL)",
             ('owned',))[0]
         assert missing == 0

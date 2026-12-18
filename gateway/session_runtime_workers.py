@@ -11,7 +11,7 @@ WORK_COUNT_PUBLISH_S = 0.25
 
 
 def executing_sessions(authority):
-    for sid, live in getattr(authority, 'sessions', {}).items():
+    for sid, live in list(getattr(authority, 'sessions', {}).items()):
         execution = getattr(getattr(live, 'event_stream', None), 'execution', None) or {}
         task = live.task
         if execution.get('execution_generation') is not None and task is not None and not task.done():
@@ -28,13 +28,15 @@ def uncounted_runtime_work(runner):
     """Count claims absent from the ordinary agent map, including pre-bootstrap managed turns."""
     running = getattr(runner, '_running_agents', {})
     authorities = all_authorities(runner)
+    # Snapshot each map before walking it: routes are published and workers registered while a turn
+    # boundary counts, and a live walk raised out of the release that frees the session (#8065).
     managed = sum(_held(worker) for authority in authorities
-                  for worker in getattr(authority, '_managed_workers', {}).values())
+                  for worker in list(getattr(authority, '_managed_workers', {}).values()))
     # Stream execution stamps clear before outbound delivery. The existing FIFO
     # drain task still owns that send, so count it through its final await.
     return (managed + sum(live.task is not None and not live.task.done()
                 and live.route not in running and sid not in getattr(authority, '_managed_workers', {})
-                for authority in authorities for sid, live in authority.sessions.items())
+                for authority in authorities for sid, live in list(authority.sessions.items()))
             + sum(len(mutation_tasks(authority)) + len(side_agents(authority)) for authority in authorities))
 
 
@@ -248,7 +250,7 @@ def track_mutation(authority, operation):
     return task
 
 
-async def tracked_write(authority, write, then=None, *, ordered=False, after=None, prepare=None, refused=None):
+async def tracked_write(authority, write, then=None, *, ordered=False, after=None, prepare=None, refused=None, runner=None):
     """Run a synchronous ledger write (``write()``) in a worker thread, off the owner loop.
 
     A held SQLite writer (``_WRITE_PATIENCE_S``) must not freeze every session, timer, socket,
@@ -272,9 +274,11 @@ async def tracked_write(authority, write, then=None, *, ordered=False, after=Non
     if ordered and order is None:
         order = authority._ordered_writes = asyncio.Lock()
 
+    hop = asyncio.to_thread if runner is None else runner
+
     async def commit():
         operation = await prepare() if prepare is not None else write
-        return await asyncio.to_thread(operation)
+        return await hop(operation)
 
     async def run():
         try:

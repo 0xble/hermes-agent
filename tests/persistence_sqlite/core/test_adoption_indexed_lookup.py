@@ -77,8 +77,7 @@ def test_adoption_session_revalidations_fetch_only_named_generation_column(worke
     queries = [sql for sql in statements if 'FROM sessions WHERE id=' in sql]
     revalidations = [sql for sql in queries if sql.startswith('SELECT runtime_generation FROM sessions WHERE id=')]
     assert len(revalidations) == 2, queries
-    # The incognito owner resolution (#1198) also reads sessions inside the adoption write; every
-    # such lookup still names one column rather than reading the whole row.
+    # The two generation checks must stay indexed, single-column reads.
     assert all(sql.startswith(('SELECT runtime_generation ', 'SELECT chat_id ', 'SELECT session_key '))
                for sql in queries), queries
 

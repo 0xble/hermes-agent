@@ -23,20 +23,6 @@ def test_lineage_title_reservation_uses_next_alias_atomically(db):
     assert db.sessions.get("two").title == "Shared topic #2"
 
 
-def test_icon_history_is_profile_scoped_and_bounded(db):
-    apply_telegram_topic_migration(raw_holder(db))
-    for index in range(14):
-        db.routing.record_topic_icon_history(
-            chat_id="chat", emoji=f"e{index}", custom_emoji_id=str(index), profile_name="profile-a"
-        )
-    db.routing.record_topic_icon_history(chat_id="chat", emoji="other", profile_name="profile-b")
-
-    assert list(db.routing.recent_topic_icons(chat_id="chat", limit=24, profile_name="profile-a")) == [
-        *(f"e{index}" for index in range(13, 1, -1))
-    ]
-    assert list(db.routing.recent_topic_icons(chat_id="chat", limit=24, profile_name="profile-b")) == ["other"]
-
-
 def test_user_typed_numbered_title_is_kept_when_free(db):
     seed_session(db, "a", "telegram")
     assert db.sessions.set_title_in_lineage("a", "Sprint #3") == "Sprint #3"
@@ -52,20 +38,16 @@ def test_lineage_alias_respects_canonical_bot_chat_guard(db):
         db.sessions.set_title_in_lineage("bot", "Renamed")
 
 
-def test_legacy_archived_fork_icon_tables_are_rebuilt(tmp_path):
-    """The archived fork left ``ownership``/``observed_at`` state rows and a NOT NULL
-    ``custom_emoji_id`` history PK. Migration must rebuild both so writes succeed, keeping
-    manual ownership and collapsing ``default`` to ``auto``."""
+def test_legacy_archived_fork_icon_state_is_rebuilt(tmp_path):
+    """Keep manual ownership and collapse the archived default owner to auto."""
     import sqlite3
 
     path = tmp_path / "state.db"
     seed = open_persistence(profile_scope(home=tmp_path), eager=True)
     seed.close()
     with sqlite3.connect(path) as conn:
-        # The current schema creates both tables; replace them with the archived fork's shapes.
         conn.executescript("""
             DROP TABLE IF EXISTS telegram_topic_icon_state;
-            DROP TABLE IF EXISTS telegram_topic_icon_history;
             CREATE TABLE telegram_topic_icon_state (
                 profile_name TEXT NOT NULL DEFAULT 'default', chat_id TEXT NOT NULL, thread_id TEXT NOT NULL,
                 custom_emoji_id TEXT,
@@ -74,10 +56,6 @@ def test_legacy_archived_fork_icon_tables_are_rebuilt(tmp_path):
             INSERT INTO telegram_topic_icon_state VALUES
                 ('default','c','1','m-id','manual',1.0), ('default','c','2','a-id','auto',1.0),
                 ('default','c','3',NULL,'default',1.0);
-            CREATE TABLE telegram_topic_icon_history (
-                profile_name TEXT NOT NULL DEFAULT 'default', chat_id TEXT NOT NULL,
-                custom_emoji_id TEXT NOT NULL, emoji TEXT NOT NULL, selected_at REAL NOT NULL,
-                PRIMARY KEY (profile_name, chat_id, custom_emoji_id));
         """)
 
     db = open_persistence(profile_scope(home=tmp_path))
@@ -85,9 +63,6 @@ def test_legacy_archived_fork_icon_tables_are_rebuilt(tmp_path):
         apply_telegram_topic_migration(raw_holder(db))
         assert db.routing.get_topic_icon_state(chat_id="c", thread_id="1").owner == "manual"
         assert db.routing.get_topic_icon_state(chat_id="c", thread_id="3").owner == "auto"
-        db.routing.record_topic_icon_history(chat_id="c", emoji="x")  # custom_emoji_id=None must be accepted
-        db.routing.record_topic_icon_history(chat_id="c", emoji="x")  # and duplicates are not a PK conflict
-        assert list(db.routing.recent_topic_icons(chat_id="c")) == ["x", "x"]
         db.routing.record_topic_icon(chat_id="c", thread_id="9", custom_emoji_id=None, emoji="y", owner="auto")
         assert db.routing.get_topic_icon_state(chat_id="c", thread_id="9").emoji == "y"
     finally:

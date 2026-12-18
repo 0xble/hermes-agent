@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import os
-import signal
 import sqlite3
 import subprocess
 import sys
@@ -139,11 +138,13 @@ class Board:
         return res
 
     def kill_workers(self) -> None:
-        for pid in list(self.spawned_pids):
-            try:
-                os.kill(pid, signal.SIGKILL)  # windows-footgun: ok — Linux-gated (module skips off Linux)
-            except (ProcessLookupError, PermissionError):
-                pass
+        # Dispatch also starts a profile gateway. It outlives the submitters in
+        # spawned_pids, so reap the whole scratch profile after each case.
+        from tests.e2e.core.cli_tmux._classic import home_pids, kill_home_processes
+
+        assert self.hermes_home == self.root / "home" / ".hermes"
+        kill_home_processes(self.hermes_home)
+        assert not home_pids(self.hermes_home), "scratch Kanban gateway or worker survived teardown"
 
     # state readback --------------------------------------------------------
     @property

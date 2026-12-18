@@ -8,7 +8,7 @@ Managed-worker receipts (`apply_worker_receipt`, every `worker.persist` family) 
 for the state.db writer at the same moment share one transaction and one commit
 (`persistence/sqlite/workers/_receipt_batch.submit`). The first receipt with nothing in flight leads. It takes the
 writer mutex through `SessionDB._execute_write` and freezes up to `MAX_BATCH` (32) queued receipts
-before entering shared privacy admission. Later receipts must wait for the next admission. Each
+before opening the transaction. Later receipts wait for the next batch. Each
 admitted member runs in its own savepoint. A batch has at most 1 receipt per execution. The oldest
 receipt still queued leads only after the earlier batch has settled.
 
@@ -20,9 +20,7 @@ receipt is never admitted to a batch or to a solo recovery write.
 - `synchronous=FULL` and the WAL settings are unchanged. A crash loses only receipts that were
   never acknowledged, which the worker journal resends.
 - Each receipt keeps its own sequence, epoch and `(execution, sequence, digest)` fence SQL. Its
-  callback runs in the caller's own `contextvars` context, so the in-transaction privacy check sees
-  the caller's incognito scope, not the leader's. Under shared privacy admission, each member
-  checks its captured and current owners. A privacy refusal is final even if the registry changes.
+  callback runs in the caller's own context and contributes to the batch's write metrics.
 - A failed callback rolls back to its savepoint. It can retry alone within its original deadline
   unless it already has a definitive refusal. Peers can still commit.
 - If a callback aborts the shared transaction before COMMIT, admitted members can retry alone
@@ -47,8 +45,8 @@ and a 214 ms p50 receipt latency on the previous path, and 14 commits, 0.5 s and
 Contract tests: `tests/persistence_sqlite/core/test_worker_receipt_group_commit.py`.
 
 The tests cover a burst committing once, a failing member failing alone with its solo error, the
-sequence and digest fences for overlapping receipts, caller context and write metrics, a queued
-owner turning private, confirmed rollback with ordered recovery, a lost answer after COMMIT,
+sequence and digest fences for overlapping receipts, caller context and write metrics,
+confirmed rollback with ordered recovery, a lost answer after COMMIT,
 operations staying solo, deadline expiry under backlog, and a burst benchmark.
 
 ## Retirement and rollback

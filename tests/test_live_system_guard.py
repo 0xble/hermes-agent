@@ -101,16 +101,19 @@ def test_killing_an_own_group_whose_leader_is_reaped_mid_check_is_not_blocked(mo
     os.kill(leader.pid, signal.SIGKILL)
     wait_until(lambda: psutil.Process(leader.pid).status() == psutil.STATUS_ZOMBIE,
                what="the killed leader to become a zombie")
-    real_ppid = psutil.Process.ppid
+    # The first signal already cached the leader's verified identity. A fresh
+    # handle is always required, but a second ppid walk is optional.
+    real_init = psutil.Process.__init__
 
-    def ppid_after_the_reader_reaps(self):
+    def reap_after_lookup(self, pid=None):
+        real_init(self, pid)
         if self.pid == leader.pid and leader.returncode is None:
-            leader.wait()  # the reading thread wins the race
-        return real_ppid(self)
+            leader.wait(timeout=5)  # the reading thread wins the race
 
-    monkeypatch.setattr(psutil.Process, "ppid", ppid_after_the_reader_reaps)
+    monkeypatch.setattr(psutil.Process, "__init__", reap_after_lookup)
     with pytest.raises(ProcessLookupError):
         os.killpg(leader.pid, signal.SIGKILL)  # windows-footgun: ok — posix-only test
+    assert leader.returncode == -signal.SIGKILL
 
 
 @pytest.mark.platforms("posix")

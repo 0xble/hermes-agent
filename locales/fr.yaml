@@ -42,17 +42,6 @@ approval:
     second_one: "{count} seconde"
     second_other: "{count} secondes"
 gateway:
-  attend:
-    usage: "Utilisation : /attend [duration], /attend off ou /attend status. La durée doit être positive, par exemple 30m, 2h, 1h30m ou 1d. Sans durée, la fixation est permanente."
-    disabled: "Le routage en utilisation active n’est pas configuré. Définissez d’abord model.attended."
-    pinned: "Modèle d’utilisation active fixé de façon permanente ({model}). /attend off pour le libérer. Les choix explicites avec /model restent prioritaires."
-    pinned_timed: "Modèle d’utilisation active fixé ({model}) pour {duration}, jusqu’à {until}. /attend off pour le libérer. Les choix explicites avec /model restent prioritaires."
-    released: "Fixation du modèle d’utilisation active levée. Le délai d’inactivité de {minutes} minutes commence maintenant."
-    status_pinned: "Utilisation active : modèle fixé de façon permanente. Route actuelle : {model}."
-    status_timed: "Utilisation active : modèle fixé pour encore {remaining}, jusqu’à {until}. Route actuelle : {model}."
-    status_unpinned: "Utilisation active : modèle non fixé. Route actuelle : {model}."
-    session_changed: "La session a changé. Relancez /attend."
-    configured_model: "route configurée"
   approval_expired: "⚠️ Approbation expirée (l'agent n'attend plus). Demandez à l'agent de réessayer."
   draining: "⏳ Vidage de {count} agent(s) actif(s) avant redémarrage..."
   goal_cleared: "✓ Objectif effacé."
@@ -62,9 +51,6 @@ gateway:
   model:
     error_prefix: "Erreur : {error}"
     switched: "Modèle changé pour `{model}`"
-    attended_switched: "⇄ Switched to {model} while you're active."
-    attended_switched_until_idle: "⇄ Switched to {model} while you're active. Back to {idle_model} after {minutes}m idle."
-    attended_switched_back_idle: "⇄ Back to {idle_model} after {minutes}m idle."
     pick_expires: "Expires in {hours}h, then returns to normal routing."
     pick_expired: "⇄ Back to {model}, model pick expired."
     provider_label: "Fournisseur : {provider}"
@@ -84,7 +70,6 @@ gateway:
     usage_persist: "`/model <name> --global` — conserver"
     reset_done: "✓ Model override reset."
     reset_all_done: "✓ Cleared explicit model and reasoning picks for {count} sessions."
-    attended_migrated: "✓ Moved {converted} sessions to @attended. Failures: {failures}{detail}"
     role_set: "✓ Model alias set to {role} (next turn)"
     role_empty: "❌ Model role cannot be empty"
     role_flags_unsupported: "❌ `/model @role` takes no flags (--global, --once, --session, --provider, --reasoning). Set the role alone, then adjust separately."
@@ -265,6 +250,8 @@ gateway:
     paused: "⏸ Objectif en pause : {goal}"
     no_resume: "Aucun objectif à reprendre."
     resumed: "▶ Objectif repris : {goal}\nReprise immédiate — je passe tout de suite à l'étape suivante."
+    round_budget: "Encore {turns} tours avant une nouvelle pause."
+    continue_range: "/goal continue : N doit être compris entre 1 et {max} tours."
     invalid: "Objectif invalide : {error}"
     set: "⊙ Objectif défini (budget de {budget} tours) : {goal}\nJe continuerai jusqu'à ce que l'objectif soit terminé, que vous le mettiez en pause/effaciez, ou que le budget soit épuisé.\nContrôles : /goal status · /goal pause · /goal resume · /goal clear"
     gate_add_admin_only: "⛔ /goal gate add nécessite un admin du gateway explicitement configuré (allow_admin_from pour les messages privés, group_allow_admin_from pour les groupes)."
@@ -379,6 +366,7 @@ gateway:
   reload_mcp:
     cancelled: "🟡 /reload mcp annulé. Outils MCP inchangés."
     always_followup: "ℹ️ Les prochains appels `/reload mcp` s'exécuteront sans confirmation. Réactivez via `approvals.mcp_reload_confirm: true` dans `config.yaml`."
+    always_save_failed: "⚠️ Impossible d’enregistrer cette préférence : `/reload mcp` redemandera la prochaine fois. Pour le désactiver définitivement, définissez `approvals.mcp_reload_confirm: false` dans config.yaml."
     confirm_prompt: "⚠️ **Confirmer /reload mcp**\n\nRecharger les serveurs MCP reconstruit l'ensemble d'outils de cette session et **invalide le cache de prompt du fournisseur** — le prochain message renverra l'intégralité des jetons d'entrée. Sur les modèles à long contexte ou à raisonnement élevé, cela peut être coûteux.\n\nChoisissez :\n• **Approuver une fois** — recharger maintenant\n• **Toujours approuver** — recharger maintenant et masquer cette confirmation définitivement\n• **Annuler** — laisser les outils MCP inchangés\n\n_Alternative texte : répondez `/approve`, `/always` ou `/cancel`._"
     header: "🔄 **Serveurs MCP rechargés**\n"
     reconnected: "♻️ Reconnectés : {names}"
@@ -387,6 +375,7 @@ gateway:
     none_connected: "Aucun serveur MCP connecté."
     tools_available: "\n🔧 {tools} outil(s) disponible(s) sur {servers} serveur(s)"
     failed: "❌ Échec du rechargement MCP : {error}"
+    not_connected: "⚠️ Non connectés : {names}"
   reload_skills:
     header: "🔄 **Skills rechargées**\n"
     no_new: "Aucune nouvelle skill détectée."
@@ -539,7 +528,6 @@ gateway:
     matrix_scope_mode: "  session_scope: {scope}"
     matrix_scope_key: "  session_key: {session_key}"
     session_id: "**ID de session :** `{session_id}`"
-    incognito: "**Navigation privée :** {state}"
     title: "**Titre :** {title}"
     created: "**Créé :** {timestamp}"
     last_activity: "**Dernière activité :** {timestamp}"
@@ -1775,13 +1763,13 @@ platform:
     prompt_other: "✏️ Autre (saisir)"
     prompt_expired: ⌛ Cette invite n'attend plus de réponse. Envoyez votre réponse comme un message normal.
 slash:
-  attend:
-    description: "Fixer le modèle d’utilisation active de façon permanente ou pour une durée"
   folded:
     goal-add: "Ajouter ou gérer des critères supplémentaires sur l'objectif actif"
     model-runtime: "Activer/désactiver le runtime codex app-server pour les modèles OpenAI/Codex"
     status-egress: "Afficher l'état du proxy de sortie Docker"
     help-pages: "Parcourir toutes les commandes et skills (paginé)"
+    reload-mcp: "Recharger les serveurs MCP depuis la configuration"
+    reload-skills: "Réanalyser {home}/skills/ pour détecter les skills ajoutées ou supprimées"
   rewind:
     description: "Rembobiner jusqu'à un prompt précédent pour le modifier et le renvoyer, ou bifurquer à partir de là (Esc Esc)"
   approve:
@@ -2466,6 +2454,8 @@ cli:
     redirected_turn: "↪ Tour en cours redirigé : '{preview}'"
     model_selection_failed: "✗ Échec de la sélection du modèle : {error}"
     auto_attached_image: "📎 Image jointe automatiquement : {name}"
+    auto_attached_audio: "📎 Audio joint automatiquement : {name} ({duration})"
+    auto_attached_video: "📎 Vidéo jointe automatiquement : {name} ({duration})"
     detected_file: "📄 Fichier détecté : {name}"
     images_attached_one: "📎 {count} image jointe"
     images_attached_other: "📎 {count} images jointes"
@@ -2697,7 +2687,6 @@ cli:
     unrecognized_choice: "🟡 Choix non reconnu '{raw}'. /{command} annulé."
     cancelled: "🟡 /{command} annulé. {unchanged}"
     re_enable_hint: "   Réactivez via `approvals.{setting}: true` dans config.yaml."
-    persist_opt_out_failed: "⚠️  Impossible d'enregistrer la désactivation — {once_verb} une seule fois."
     persist_failed_proceeding: "⚠️  Impossible d'enregistrer la désactivation — on continue une seule fois."
     choice_prompt: "Choix [1/2/3] : "
     destructive_title: "⚠️  /{command} — détruit l'état de la conversation"
@@ -2855,13 +2844,14 @@ cli:
       Cela peut arriver avec certaines installations de Python (p. ex. cPython géré par uv sur macOS)
       où kqueue ne parvient pas à enregistrer le fd 0.
       Essayez de réinstaller Python via pyenv ou Homebrew, puis relancez : hermes setup
-    warning: "Avertissement : {warning}"
   chat:
     initializing_agent: "Initialisation de l'agent..."
     context_refs: "[@ contexte : {count} réf., {tokens} tokens]"
     context_injection_refused: "Injection de contexte refusée."
     skipped_unreadable_images: "⚠ {count} chemin(s) d'image illisible(s) ignoré(s)"
     attaching_images_natively: "📎 {count} image(s) jointe(s) nativement (le modèle prend en charge la vision) : {names}"
+    attaching_media_natively: "📎 envoi natif de {count} pièce(s) jointe(s) (le modèle prend l'audio/la vidéo) : {names}"
+    media_sent_as_path: "⚠ {name} envoyé comme chemin de fichier : {reason}"
     new_message_interrupting: "⚡ Nouveau message détecté, interruption..."
     unknown_error: "Erreur inconnue"
     continuous_voice_stopped: "Mode vocal continu arrêté à cause d'une erreur."
@@ -3655,8 +3645,6 @@ cli:
     choice_cancel: "Annuler"
     choice_cancel_hint: "laisser les outils MCP inchangés"
     unchanged: "Outils MCP inchangés."
-    always_msg: "🔒 Les prochains appels /reload mcp s'exécuteront sans confirmation."
-    once_verb: "rechargement"
     reloading: "🔄 Rechargement des serveurs MCP..."
     reconnected: "♻️  Reconnectés : {names}"
     added: "➕ Ajoutés : {names}"

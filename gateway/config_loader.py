@@ -105,7 +105,6 @@ _TOPLEVEL_BRIDGE: tuple = (
     ("systemd_watchdog_seconds", "systemd_watchdog_seconds", "nested", None, None),
     ("streaming", "streaming", "dict", None, None),
     ("durable_outbox", "durable_outbox", "presence", None, None),
-    ("zero_cut_handover", "zero_cut_handover", "presence", lambda v: isinstance(v, dict), None),
     ("missed_inbound_recovery", "missed_inbound_recovery", "presence", lambda v: isinstance(v, dict), None),
     *_presence(
         "reset_triggers", "always_log_local", "write_sessions_json", "loop_watchdog",
@@ -171,7 +170,7 @@ def merge_platform_sections(yaml_cfg: dict, gateway_cfg: Any, gw_data: dict, *, 
                 continue
             existing = platforms_data.get(plat_name, {})
             existing = existing if isinstance(existing, dict) else {}
-            merged_extra = {**existing.get("extra", {}), **plat_block.get("extra", {})}
+            merged_extra = {**_coerce_dict(existing.get("extra")), **plat_block.get("extra", {})}
             if "enabled" in plat_block:
                 merged_extra["_enabled_explicit"] = True
             merged = {**existing, **plat_block}

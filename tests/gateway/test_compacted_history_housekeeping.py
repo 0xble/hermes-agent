@@ -50,7 +50,7 @@ def _verified_receipt(path, *, age_hours=1, verified=True, matching_size=True, s
 
 
 @pytest.mark.parametrize("gate", ["open", "stale", "missing", "unverified", "wrong_size", "low_disk",
-                                  "window_closed", "default_off", "owner_missing", "standby", "startup"])
+                                  "window_closed", "default_off", "owner_missing", "startup"])
 def test_scheduled_compacted_history_pass(tmp_path, monkeypatch, caplog, gate):
     import hermes_cli.config
     import hermes_cli.maintenance_window
@@ -59,7 +59,6 @@ def test_scheduled_compacted_history_pass(tmp_path, monkeypatch, caplog, gate):
     receipt = tmp_path / "backup.json"
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     assert get_hermes_home().resolve() == tmp_path.resolve()
-    monkeypatch.setattr("gateway.zero_cut_standby.is_standby", lambda: gate == "standby")
     if gate != "missing":
         _verified_receipt(receipt, age_hours=40 if gate == "stale" else 1, verified=gate != "unverified",
                           matching_size=gate != "wrong_size")
@@ -161,10 +160,7 @@ def test_partial_pass_yields_to_foreground_writer_and_resumes(tmp_path, monkeypa
         store.close()
 
 
-@pytest.mark.parametrize("blocker", ["over_ceiling", "private_session"])
-def test_one_blocked_session_does_not_pin_the_sweep(tmp_path, monkeypatch, caplog, blocker):
-    import hermes_state_incognito
-
+def test_one_blocked_session_does_not_pin_the_sweep(tmp_path, monkeypatch, caplog):
     receipt = tmp_path / "backup.json"
     _verified_receipt(receipt)
     monkeypatch.setattr(retention, "_MIN_FREE_BYTES", 0)
@@ -178,19 +174,13 @@ def test_one_blocked_session_does_not_pin_the_sweep(tmp_path, monkeypatch, caplo
             db._execute_write(lambda conn, sid=sid: conn.executemany(
                 "INSERT INTO messages(session_id, role, content, timestamp, active, compacted) "
                 "VALUES (?, 'user', ?, ?, 0, 1)", [(sid, f"{sid} {i}", old + i) for i in range(2)]))
-        if blocker == "over_ceiling":
-            # Deleting this row never finishes: the budget's progress handler interrupts it
-            # at every writer ceiling, so the real shrink/defer path must step past it.
-            db._write_sql(
-                "CREATE TRIGGER slow_row BEFORE DELETE ON messages WHEN old.content='a-blocked 0' BEGIN "
-                "SELECT count(*) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) "
-                "SELECT x FROM c); END")
-            kept = {"a-blocked 0"}
-        else:
-            private = hermes_state_incognito.private_write
-            monkeypatch.setattr(hermes_state_incognito, "private_write", lambda session_ids=(): (
-                "a-blocked" in repr(session_ids)) or private(session_ids))
-            kept = {"a-blocked 0", "a-blocked 1"}
+        # Deleting this row never finishes: the budget's progress handler interrupts it
+        # at every writer ceiling, so the real shrink/defer path must step past it.
+        db._write_sql(
+            "CREATE TRIGGER slow_row BEFORE DELETE ON messages WHEN old.content='a-blocked 0' BEGIN "
+            "SELECT count(*) FROM (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) "
+            "SELECT x FROM c); END")
+        kept = {"a-blocked 0"}
         with caplog.at_level("INFO"):
             retention.run_compacted_history_retention(db, receipt)
         with db._read_ctx() as conn:

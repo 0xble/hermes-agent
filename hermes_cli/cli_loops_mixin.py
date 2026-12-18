@@ -14,6 +14,9 @@ from hermes_cli.goal_notices import goal_notices_enabled, loop_notices_enabled
 from rich.markup import escape as _escape
 
 
+from session_rules.automation import DEFAULT_MAX_TURNS
+
+
 def _goal_blocks_loop_tick(mgr) -> bool:
     """``loops.goal_blocks_loop_tick`` for this loop's session: asked of the gateway when the manager
     is the gateway's (it reads the goal row and its barrier where they live)."""
@@ -698,25 +701,16 @@ class CLILoopsMixin:
         """GoalManager bound to the current session_id (see ``_session_bound_manager``)."""
         def max_turns():
             from hermes_cli.config import load_config
+            from hermes_cli.goals import normalize_goal_max_turns
             try:
                 goals_cfg = (load_config() or {}).get("goals") or {}
-                return int(goals_cfg.get("max_turns", 20) or 20)
-            except Exception:  # health: allow BLE001 -- main's fallback: an unreadable goals config is the 20-turn default
-                return 20
+                return normalize_goal_max_turns(goals_cfg.get("max_turns", DEFAULT_MAX_TURNS))
+            except Exception:  # health: allow BLE001 -- main's fallback: an unreadable goals config is the default budget
+                return DEFAULT_MAX_TURNS
 
         def load():
-            from hermes_cli.goals import GoalManager, normalize_goal_max_turns
-            from hermes_cli.config import load_config
-
-            def make(sid):
-                try:
-                    goals_cfg = (load_config() or {}).get("goals") or {}
-                    value = goals_cfg.get("max_turns", 20)
-                    max_turns = normalize_goal_max_turns(value)
-                except Exception:
-                    max_turns = 20
-                return GoalManager(session_id=sid, default_max_turns=max_turns)
-            return make
+            from hermes_cli.goals import GoalManager
+            return lambda sid: GoalManager(session_id=sid, default_max_turns=max_turns())
 
         def remote(sid, connection):
             from hermes_cli.gateway_automation import GatewayGoalManager

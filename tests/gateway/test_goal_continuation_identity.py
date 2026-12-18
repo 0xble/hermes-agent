@@ -1,6 +1,7 @@
 """Goal lifecycle fences through real continuation producers and gateway admission."""
 from __future__ import annotations
 
+import asyncio
 import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -65,6 +66,7 @@ async def _control_event(runner, record):
 
 
 async def _post_turn_event(runner):
+    runner.adapter._session_tasks = {runner.target.session_key: asyncio.current_task()}
     # Exercise the actual judge/manager and shared constructor, not a hand-built event.
     from hermes_cli.goals import GoalManager
 
@@ -1102,8 +1104,8 @@ async def _fire_then_compress(runner, state, prompt):
     manager._save()
     real_fire = LoopManager.fire_tick
 
-    def fire_then_compress(self, run_generation=0, *, can_claim=None):
-        wakeup = real_fire(self, run_generation, can_claim=can_claim)
+    def fire_then_compress(self, run_generation=0, *, can_claim=None, queued=False):
+        wakeup = real_fire(self, run_generation, can_claim=can_claim, queued=queued)
         _rotate_wake(state, "loop")  # compression lands between the claim and admission
         return wakeup
 

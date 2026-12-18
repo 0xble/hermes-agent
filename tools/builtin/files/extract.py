@@ -99,16 +99,8 @@ def _check_size(size: int, limit: int) -> None:
 
 @contextlib.contextmanager
 def _temp_copy(data: bytes, suffix: str) -> Generator[str, None, None]:
-    """Materialize backend bytes in a private host temp file; removed even when parsing fails.
-
-    An incognito turn stages it inside its private interval; with no interval bound the copy is
-    refused (``ExtractionError``) rather than written to the shared temp directory."""
-    from agent.incognito_private_dir import PrivateIntervalUnavailable, private_temp_parent
-    try:
-        parent = private_temp_parent("doc-extract")
-    except PrivateIntervalUnavailable as exc:
-        raise ExtractionError("Document extraction unavailable: private interval is unresolved") from exc
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False, dir=parent) as fh:
+    """Materialize backend bytes in a private host temp file; removed even when parsing fails."""
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as fh:
         fh.write(data)
     try:
         yield fh.name

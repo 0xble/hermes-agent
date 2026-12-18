@@ -11,7 +11,7 @@ The differences were real config edits and a few per-job overrides, not volatile
 fields, and 2 to 30 new configs appeared a day.
 
 The shared form stores the config once under `gateway.local_policy_config.v1:<sha256>`
-and keeps `policy.config_ref` in the receipt (`hermes_state_local.encode_receipt`).
+and keeps `policy.config_ref` in the receipt (`persistence.sqlite._state.local_receipt.encode_receipt`).
 `decode_receipt` restores `config_json`, so every reader still sees the inline policy.
 
 ## Rollout in two steps
@@ -24,11 +24,11 @@ So readers ship first and writers follow:
    decode: `local_receipt`, `local_snapshot`, the creation retry check in
    `commit_local_session` and `adopt_untracked_compression`. Every writer still stores
    the inline form, so this step changes nothing on its own.
-2. **Encoder.** `commit_local_session`, `_commit_policy`
-   (`hermes_state_mutation_prepared.py`), `_commit_local_target`
-   (`hermes_state_local_lineage.py`) and branch (`hermes_state_mutation_branch.py`) store the
+2. **Encoder.** `commit_local_session` in `persistence/sqlite/authority/_local.py`, `_commit_policy`
+   (`persistence/sqlite/authority/_runtime_picks.py`), `_commit_local_target`
+   (`persistence/sqlite/conversation/_store/local_lineage.py`) and `branch_in_transaction` (`persistence/sqlite/authority/_mutation_publish.py`) store the
    shared form. It landed after all 12 releases then retained carried the decoder, checked by
-   `def decode_receipt` in each release's `hermes_state_local.py`. Before rolling back past a
+   `def decode_receipt` in each older release's `hermes_state_local.py`. For a store using the persistence package, check `persistence/sqlite/_state/local_receipt.py`. Before rolling back past a
    release without the decoder, check the same way.
 
 Either way:

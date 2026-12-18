@@ -21,12 +21,16 @@ __all__ = [
     "adopt_captured",
     "clear_retry_clock",
     "defer_refused",
+    "record_retry_stop",
     "refusal_held",
+    "retry_view",
     "retry_clock",
     "retry_clock_cleanup_due",
 ]
 
 REFUSAL_PREFIX = 'automation_refusal:'
+_STOP_PREFIX = 'automation_stop:'
+_STOP_TTL_S = 7 * 86400
 
 # Clocks no claim can read again: their admission settled (or is gone). A row back in the FIFO (``queued``), under a
 # live claim (``started``) or handed to one as a steer, which can return to its FIFO place, keeps its clock.
@@ -59,7 +63,29 @@ def clear_retry_clock(holder, *, epoch, admission_id) -> None:
     holder._execute_write(write)
 
 
-def defer_refused(holder, *, epoch, admission_id, generation, retried, stop_accepted) -> bool:
+def record_retry_stop(holder, *, epoch, key, stamp) -> None:
+    def write(conn):
+        _epoch(conn, epoch)
+        conn.execute("INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value="
+                     "CASE WHEN CAST(value AS REAL) < CAST(excluded.value AS REAL) THEN excluded.value ELSE value END",
+                     (_STOP_PREFIX + key, repr(stamp)))
+        conn.execute(f"DELETE FROM state_meta WHERE key>'{_STOP_PREFIX}' AND key<'{_STOP_PREFIX[:-1]};' "
+                     "AND CAST(value AS REAL) < ?", (stamp - _STOP_TTL_S,))
+    holder._execute_write(write)
+
+
+def retry_view(holder, *, admission_id, keys) -> tuple[dict, dict[str, float]]:
+    """One snapshot for the clock and the Stop stamps fencing it."""
+    clock = REFUSAL_PREFIX + admission_id
+    wanted = [clock, *(_STOP_PREFIX + key for key in keys)]
+    with holder._read_ctx() as conn:
+        values = dict(conn.execute(f"SELECT key, value FROM state_meta WHERE key IN ({','.join('?' * len(wanted))})",
+                                   wanted))
+    return json.loads(values.pop(clock, '{}')), {k.removeprefix(_STOP_PREFIX): float(v) for k, v in values.items()}
+
+
+def defer_refused(holder, *, epoch, admission_id, generation, retried, stop_accepted, exhaustion_due_at=None,
+                  since=None, transcript_mark=None) -> bool:
     """Requeue the refused claim with its next backoff (True); False, writing only the cleared clock, when
     ``stop_accepted()`` answers True inside the write, so a Stop that lands while the write waits is honored."""
     def write(conn):
@@ -77,8 +103,19 @@ def defer_refused(holder, *, epoch, admission_id, generation, retried, stop_acce
         conn.execute("UPDATE session_admissions SET status='queued',owner_epoch=NULL,generation=NULL "
                      "WHERE admission_id=?", (admission_id,))
         old = conn.execute('SELECT value FROM state_meta WHERE key=?', (REFUSAL_PREFIX + admission_id,)).fetchone()
-        attempt = min(4, int(json.loads(old[0]).get('attempt', 0)) + 1) if old else 1
-        state = {'attempt': attempt, 'due_at': time.time() + min(60.0, 10.0 * 2 ** (attempt - 1))}
+        prior = json.loads(old[0]) if old else {}
+        now = time.time()
+        attempt = int(prior.get('attempt', 0)) + 1
+        if exhaustion_due_at is None:
+            attempt = min(4, attempt)
+            state = {'attempt': attempt, 'due_at': now + min(60.0, 10.0 * 2 ** (attempt - 1))}
+        else:
+            from ._admission_store import _archive_unstarted_turn
+            state = {'attempt': attempt, 'due_at': exhaustion_due_at}
+            if type(transcript_mark) is int:
+                _archive_unstarted_turn(conn, current['target_session_id'], transcript_mark)
+        if exhaustion_due_at is not None or prior.get('exhausted'):
+            state.update(exhausted=True, since=prior.get('since', since if since is not None else now))
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
                      'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                      (REFUSAL_PREFIX + admission_id, json.dumps(state)))
@@ -108,7 +145,22 @@ def acknowledge_goal_wait(conn, ack) -> None:
     """``GoalWaitAck`` inside the admission's write: every read and write on this connection, never a nested save."""
     from hermes_cli.goals import GoalState, _meta_key
     from hermes_cli.session_controls import _definition_fingerprint, _wake_session_matches, compression_successor
+    from persistence.authority.admissions import GoalContinuation
+    if isinstance(ack, GoalContinuation):
+        from hermes_cli.goals_evaluation import continuation_pending
+        row = conn.execute('SELECT value FROM state_meta WHERE key=?', (_meta_key(ack.session_id),)).fetchone()
+        current = GoalState.from_json(row[0]) if row and row[0] else None
+        if not continuation_pending(current, GoalState.from_json(ack.decided)):
+            raise AuthorityRefusal('admission_conflict', field='goal_continuation')
+        return
     session_id, stamped = ack.session_id, ack.stamped_session_id
+    # A human admission between the busy probe and this transaction owns the next turn.
+    if ack.human_owners:
+        marks = ','.join('?' * len(ack.human_owners))
+        if conn.execute(f"SELECT 1 FROM session_admissions WHERE target_session_id IN ({marks}) "
+                        "AND status IN ('queued','started') "
+                        "AND principal_id NOT LIKE 'automation:%' LIMIT 1", ack.human_owners).fetchone():
+            raise AuthorityRefusal('admission_conflict', field='goal_human_turn')
     if ack.route_in_store:
         row = conn.execute('SELECT entry_json FROM gateway_routing WHERE scope=? AND session_key=?',
                            (ack.route_scope, ack.route_key)).fetchone()
@@ -131,6 +183,7 @@ def acknowledge_goal_wait(conn, ack) -> None:
     state = GoalState.from_json(raw) if raw else None
     if (state is None or state.status != 'active' or state.created_at != ack.instance
             or state.waiting_since != ack.waiting_since or ack.waiting_since <= 0
+            or state.waiting_retry_count != ack.retry_count
             or _definition_fingerprint('goal', raw) != ack.fingerprint):
         raise AuthorityRefusal('admission_conflict', field='goal_wait')
     state.last_automatic_continuation_at = max(state.last_automatic_continuation_at, time.time())

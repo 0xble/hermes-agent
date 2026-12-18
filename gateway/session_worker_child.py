@@ -43,20 +43,32 @@ async def worker_child_request(connection, ref, params):
     from gateway.session_worker import _SCOPE, _claim, _verify
     if set(params) != _SCOPE | {'epoch', 'sequence', 'operation', 'payload'}:
         raise AuthorityRefusal('invalid_params')
+    authority = connection.authority
+    store = authority_persistence(authority)
     claim = await _claim(connection, params)
     if 'worker:adopt' not in connection.actor.capabilities:
         raise AuthorityRefusal('permission_denied')
     await _verify(connection, params, claim)
-    authority = connection.authority
-    workers = authority_persistence(authority).worker_executions
+    workers = store.worker_executions
 
-    def reserve():
-        refused, limits = None, (0, 0)
+    def read_limits():
         try:
             authority._require_admission_open()
-            limits = delegation_limits(authority, params['execution_id'], params['session_id'])
+            return None, delegation_limits(authority, params['execution_id'], params['session_id'])
         except AuthorityRefusal as exc:
-            refused = exc.reason
+            return exc.reason, (0, 0)
+
+    # The limits read the profile's config.yaml (a file outside the store): asyncio.to_thread. The
+    # reservation is one SQLite write: the store's own pool, re-checking admission right before it.
+    refused, limits = await asyncio.to_thread(read_limits)
+
+    def reserve():
+        nonlocal refused, limits
+        if refused is None:
+            try:
+                authority._require_admission_open()
+            except AuthorityRefusal as exc:
+                refused, limits = exc.reason, (0, 0)
         reservation = workers.reserve_child(
             **{key: params[key] for key in ('epoch', 'execution_id', 'session_id', 'generation', 'sequence',
                                             'profile_id', 'pid', 'birth')},
@@ -65,8 +77,6 @@ async def worker_child_request(connection, ref, params):
         child = reservation.child
         if child is None:
             return {'refused': reservation.refused}
-        wire = {'session_id': child.session_id, 'execution_id': child.execution_id, 'generation': child.generation}
-        if child.quota is not None:
-            wire['quota'] = child.quota
-        return {'child': wire}
-    return await asyncio.to_thread(reserve)
+        return {'child': {'session_id': child.session_id, 'execution_id': child.execution_id,
+                          'generation': child.generation}}
+    return await store.aio.call(reserve)

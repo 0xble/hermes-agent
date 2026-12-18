@@ -4,7 +4,9 @@
 
 - **Fork patch identity:** `session-controls`
 
-Session controls let one Hermes session pause, resume, clear, or replace another session's goal, and pause, resume, or stop another session's loop. A fresh verbatim quote from the requester's latest typed message authorizes an action when supplied. Cross-session goal clear and replace without a quote are session-authorized and apply immediately. A supplied quote remains subject to the normal freshness and safety checks. A self-targeted destructive goal change without a fresh quote creates an asynchronous Telegram Approve/Deny request, so the requesting session keeps working while Brian decides.
+Session controls let one Hermes session pause, resume, clear or replace another session's goal and pause, resume or stop its loop. With `loops.autonomy`, a session can also revise or replace another session's loop. The target can be idle.
+
+Without goal autonomy, a session can clear or replace another session's goal immediately under its own authority when it supplies no quote. A supplied quote must match the latest typed user message and pass the checks below. A destructive change to the requesting session's own goal needs a valid quote or Telegram approval.
 
 Agents reach this primitive through the `goal_set` and `loop_set` tools, which the `goal-lifecycle` and `loop-lifecycle` plugins in the agents repository register. Those plugins call `apply_control` (and `resolve_target`) when a control action carries `target` or `user_quote`; core itself registers no tool, so a build without those plugins has no initiating entry point.
 
@@ -37,6 +39,7 @@ Hermes homes. The core lineage controls alone do not prove plugin permission.
 ## Required behavior
 
 - Store one audit/outbox record per control under `state_meta` with a 24-hour pending expiry.
+- Targeted loop edits require `loops.autonomy` and a reason. They preserve a user pause. They never ask for a quote or send an approval card. Commit the schedule and its versioned receipt together, leaving the next wake to the [loop scheduler](loop-lifecycle.md).
 - Every explicit goal pause, including autonomous self and cross-session controls, persists
   `status="paused"` and clears native wait barriers in the control transaction. Its audit/outbox
   record carries `outcome="paused"` and a paused notice. Autonomy applies to automatic blocker
@@ -105,9 +108,13 @@ executor in `gateway/telegram_retire.py`. Core registers no `/retire` slash
 command, so a plugin can own that name (plugin registration skips built-in
 names). Pending retirement gates new user work but accepts already-owned
 internal completions. A `failed` or `delete_unresolved` retirement admits the
-user again, so the agent can retry or cancel it through the tool. Only an explicit user request to retire or delete this topic
-authorizes invocation, including a deferred request after its named conditions
-are verified and its result delivered. Finishing, inactivity, splitting or handing
+user again, so the agent can retry or cancel it through the tool. A row held as
+`merge_receipt_missing` is the exception: its topic is confirmed gone, so late
+input is refused quietly in every phase. An operator `cancel_retire` ends the
+retirement but keeps the absence marker, so input stays refused. Only an
+explicit user request to retire or delete this topic authorizes invocation,
+including a deferred request after its named conditions are verified and its
+result delivered. Finishing, inactivity, splitting or handing
 off never grants permission. `now` requires an explicit interruption request.
 Retirement waits until the active turn settles before discovering obligations.
 
@@ -115,6 +122,10 @@ Retirement waits until the active turn settles before discovering obligations.
 routes, background processes and watchers, durable delegations and pending
 results, and the task ledger's exact-session assignment inbox. Active task claim
 tokens cannot be moved by assignment, so they hold retirement until settlement.
+When the topic is already gone, a requested merge without its saved destination
+and context handoff records `disposition.status=merge_receipt_missing` once and
+stays unfinished, with no send, unbind or automatic retry. A delayed preparation cannot
+override that hold, even when cancelling without an explicit generation.
 Existing tasks retain their original assigner and report recipient. Self-owned
 work reports in the destination topic. Task creation and assignment use the
 ledger APIs, with exact task/context and typed-assignment readbacks before a
@@ -156,7 +167,8 @@ brief survives as a context prefix or in task history. Acceptance reads the
 ledger's `assignments.accepted_at`, post-`todo` status, append-only notes or
 exact-destination-authored updates. Recovery never edits or recreates accepted
 tasks and never sends another handoff for them. A failed retirement admits ordinary
-user messages and says to ask for a retry or cancellation.
+user messages and says to ask for a retry or cancellation, except a
+`merge_receipt_missing` hold, which refuses them quietly.
 Keyed native-task lookup reuses the existing task without another add. Its ID,
 key, title and destination creator are read back. Cron task briefs and
 legacy-brief readback share an authored-definition projection: prompt,

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any, Mapping, Sequence
 
 __all__ = [
@@ -16,12 +17,15 @@ __all__ = [
     "MAX_HANDOFF_ROWS",
     "MAX_STAGED_BYTES",
     "MAX_STAGED_CHUNKS",
+    "PREPARED_SUMMARY_MODEL_CONFIG_KEY",
     "PROACTIVE_PRUNE_COLD_CREDIT_MODEL_CONFIG_KEY",
     "PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY",
     "REASONING_REJECTED_CARRIERS_MODEL_CONFIG_KEY",
     "RECEIPT_PAYLOAD_MAX_BYTES",
     "ROW_ANNOTATION_KEYS",
+    "SESSION_SIDECAR_KEYS",
     "SIDECAR_KEYS",
+    "SIDECAR_PATCH_MAX_BYTES",
     "STAGEABLE_FIELDS",
     "TRANSCRIPT_BATCH_MAX",
     "USAGE_ANCHOR_MODEL_CONFIG_KEY",
@@ -29,6 +33,7 @@ __all__ = [
     "WORKER_MESSAGE_FIELDS",
     "WORKTREES_MODEL_CONFIG_KEY",
     "row_annotations",
+    "sidecar_patch_too_large",
 ]
 
 #: A delegated child's execution id is its parent's id, this separator and a random suffix, so every descendant of an execution shares one id prefix.
@@ -67,7 +72,7 @@ ROW_ANNOTATION_KEYS = ("_row_id", "timestamp", "_db_row_snapshot", "_canonical_r
 
 # Each ``model_config`` key that code running in a managed worker writes is named here once, and its writer
 # imports the name, so a new worker-written key is added where SIDECAR_KEYS is built. A key written under any
-# other name is refused by the owner and fails the worker.
+# other name is refused. A definite first-send sidecar refusal fails only that write.
 USAGE_ANCHOR_MODEL_CONFIG_KEY = "_usage_anchor"
 # The route the session's last API call ran on (model, provider, base_url): an idle reader's endpoint, which
 # the runtime resolver chose with credentials and env no reader without a turn should repeat.
@@ -79,6 +84,8 @@ WORKTREES_MODEL_CONFIG_KEY = "_worktrees"
 FALLBACK_PROBE_AT_MODEL_CONFIG_KEY = "_fallback_probe_at"
 CODEX_THREAD_ID_MODEL_CONFIG_KEY = "codex_thread_id"
 REASONING_REJECTED_CARRIERS_MODEL_CONFIG_KEY = "reasoning_rejected_carriers"
+# A closed chat's completed prepared summary (agent/prepared_compaction.py), saved for the session's next agent.
+PREPARED_SUMMARY_MODEL_CONFIG_KEY = "_prepared_compaction_summary"
 
 #: The ``model_config`` keys a worker may patch (``patch_session_sidecars`` and a compaction's ``model_config_patch``).
 SIDECAR_KEYS = frozenset({
@@ -87,6 +94,19 @@ SIDECAR_KEYS = frozenset({
     WORKTREES_MODEL_CONFIG_KEY, FALLBACK_PROBE_AT_MODEL_CONFIG_KEY, CODEX_THREAD_ID_MODEL_CONFIG_KEY,
     REASONING_REJECTED_CARRIERS_MODEL_CONFIG_KEY,
 })
+
+# The provider fallback marks its route turn-scoped (#152333). A prepared summary is saved
+# only through the size-bounded session writer, never as part of a compaction or prune.
+SESSION_SIDECAR_KEYS = SIDECAR_KEYS | {"_fallback_route", PREPARED_SUMMARY_MODEL_CONFIG_KEY}
+
+#: The largest encoded ``session.sidecars`` patch the owner merges into the shared session row.
+SIDECAR_PATCH_MAX_BYTES = 1024 * 1024
+
+
+def sidecar_patch_too_large(patch: Mapping[str, Any]) -> bool:
+    """Check the same encoded envelope before journaling and before committing."""
+    return len(json.dumps(patch).encode("utf-8")) > SIDECAR_PATCH_MAX_BYTES
+
 
 #: The ``model_config`` keys the worker's constructor upsert accepts.
 WORKER_CONSTRUCTOR_CONFIG_KEYS = frozenset({"max_iterations", "max_tokens", "reasoning_config", "yolo_mode"})

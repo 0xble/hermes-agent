@@ -47,6 +47,13 @@ def isolated_registry(tmp_path, monkeypatch):
     return registry
 
 
+@pytest.fixture
+def watcher_registry(isolated_registry, owner):
+    # The running gateway holds the profile store open. Bounded watcher ticks
+    # measure delivery, without spending the shutdown drain on schema setup.
+    return isolated_registry
+
+
 def _runner(adapter, *, origins=None):
     runner = object.__new__(GatewayRunner)
     runner._running = True
@@ -124,10 +131,10 @@ def _stop_after_sleeps(monkeypatch, runner, count, *, minutes_apart=False):
     monkeypatch.setattr(asyncio, "sleep", _bounded_sleep)
 
 
-def test_restart_counts_completion_during_watcher_handoff(monkeypatch, isolated_registry):
+def test_restart_counts_completion_during_watcher_handoff(monkeypatch, watcher_registry):
     event = _distinct_async_event("deleg_restart_handoff")
     _persist_pending_completion(event)
-    isolated_registry.completion_queue.put(dict(event))
+    watcher_registry.completion_queue.put(dict(event))
     adapter = SimpleNamespace(handle_message=AdmittingHandler())
     runner = _runner(adapter)
     _stop_after_sleeps(monkeypatch, runner, count=2)
@@ -147,10 +154,10 @@ def test_restart_counts_completion_during_watcher_handoff(monkeypatch, isolated_
     assert queued_notice_units(runner) == []
 
 
-def test_duplicate_async_queue_replay_injects_once(monkeypatch, isolated_registry):
+def test_duplicate_async_queue_replay_injects_once(monkeypatch, watcher_registry):
     """Byte-identical queue replays produce one turn in one gateway lifecycle."""
     isolated = queue.Queue()
-    monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
+    monkeypatch.setattr(watcher_registry, "completion_queue", isolated)
     isolated.put(dict(_async_event()))
     isolated.put(dict(_async_event()))
 
@@ -531,10 +538,10 @@ async def test_settling_on_the_way_out_of_a_cancel_waits_only_the_bound(monkeypa
 
 
 def test_unroutable_async_event_remains_retryable(
-    monkeypatch, isolated_registry,
+    monkeypatch, watcher_registry,
 ):
     isolated = queue.Queue()
-    monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
+    monkeypatch.setattr(watcher_registry, "completion_queue", isolated)
     event = _async_event("deleg_desktop_or_cli")
     event["session_key"] = "20260711_unparseable_ui_session"
     isolated.put(event)
@@ -586,10 +593,10 @@ def test_concurrent_claims_share_the_same_narrow_delivery_seam():
 
 
 def test_failed_async_injection_is_retried_and_only_success_is_acked(
-    monkeypatch, isolated_registry,
+    monkeypatch, watcher_registry,
 ):
     isolated = queue.Queue()
-    monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
+    monkeypatch.setattr(watcher_registry, "completion_queue", isolated)
     isolated.put(_async_event())
 
     adapter = SimpleNamespace(
@@ -1220,7 +1227,7 @@ def _distinct_async_event(delegation_id, session_key="agent:main:telegram:dm:123
 
 
 def test_same_tick_async_batch_coalesces_into_one_turn_and_acks_all_rows(
-    monkeypatch, isolated_registry,
+    monkeypatch, watcher_registry,
 ):
     """Three same-session async completions in one drain -> one synthetic turn.
 
@@ -1230,7 +1237,7 @@ def test_same_tick_async_batch_coalesces_into_one_turn_and_acks_all_rows(
     from agent.subagents import background as async_delegation
 
     isolated = queue.Queue()
-    monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
+    monkeypatch.setattr(watcher_registry, "completion_queue", isolated)
     events = [_distinct_async_event(f"deleg_batch_{i}") for i in range(3)]
     for event in events:
         _persist_pending_completion(event)
@@ -1259,10 +1266,10 @@ def test_same_tick_async_batch_coalesces_into_one_turn_and_acks_all_rows(
 
 
 def test_same_tick_async_events_for_different_sessions_do_not_coalesce(
-    monkeypatch, isolated_registry,
+    monkeypatch, watcher_registry,
 ):
     isolated = queue.Queue()
-    monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
+    monkeypatch.setattr(watcher_registry, "completion_queue", isolated)
     isolated.put(_distinct_async_event("deleg_route_a"))
     isolated.put(_distinct_async_event(
         "deleg_route_b", session_key="agent:main:telegram:dm:99999:678",
@@ -1282,11 +1289,11 @@ def test_same_tick_async_events_for_different_sessions_do_not_coalesce(
 
 
 def test_single_async_event_latency_and_text_are_unchanged(
-    monkeypatch, isolated_registry,
+    monkeypatch, watcher_registry,
 ):
     """A lone completion keeps the plain per-event formatter output."""
     isolated = queue.Queue()
-    monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
+    monkeypatch.setattr(watcher_registry, "completion_queue", isolated)
     isolated.put(_distinct_async_event("deleg_single"))
 
     adapter = SimpleNamespace(handle_message=AdmittingHandler())
@@ -1302,13 +1309,13 @@ def test_single_async_event_latency_and_text_are_unchanged(
 
 
 def test_failed_coalesced_async_batch_releases_claims_and_retries(
-    monkeypatch, isolated_registry,
+    monkeypatch, watcher_registry,
 ):
     """A rejected consolidated injection leaves every durable row pending."""
     from agent.subagents import background as async_delegation
 
     isolated = queue.Queue()
-    monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
+    monkeypatch.setattr(watcher_registry, "completion_queue", isolated)
     events = [_distinct_async_event(f"deleg_retry_{i}") for i in range(2)]
     for event in events:
         _persist_pending_completion(event)
@@ -1332,13 +1339,13 @@ def test_failed_coalesced_async_batch_releases_claims_and_retries(
 
 
 def test_sibling_claimed_by_other_consumer_is_not_double_delivered(
-    monkeypatch, isolated_registry,
+    monkeypatch, watcher_registry,
 ):
     """A sibling owned elsewhere is excluded from the consolidated turn."""
     from agent.subagents import background as async_delegation
 
     isolated = queue.Queue()
-    monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
+    monkeypatch.setattr(watcher_registry, "completion_queue", isolated)
     events = [_distinct_async_event(f"deleg_owned_{i}") for i in range(2)]
     for event in events:
         _persist_pending_completion(event)
@@ -1363,7 +1370,7 @@ def test_sibling_claimed_by_other_consumer_is_not_double_delivered(
 
 
 def test_async_delegation_ledger_io_stays_off_the_event_loop(
-    monkeypatch, isolated_registry,
+    monkeypatch, watcher_registry,
 ):
     """A same-session batch claims and acks every row from a worker thread.
 
@@ -1396,7 +1403,7 @@ def test_async_delegation_ledger_io_stays_off_the_event_loop(
         monkeypatch.setattr(async_delegation, name, _watch(name, getattr(async_delegation, name)))
 
     isolated = queue.Queue()
-    monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
+    monkeypatch.setattr(watcher_registry, "completion_queue", isolated)
     events = [_distinct_async_event(f"deleg_offloop_{i}") for i in range(3)]
     for event in events:
         _persist_pending_completion(event)
@@ -1421,7 +1428,7 @@ def test_async_delegation_ledger_io_stays_off_the_event_loop(
 
 
 def test_sibling_claim_lock_defers_claimed_rows_for_retry(
-    monkeypatch, isolated_registry,
+    monkeypatch, watcher_registry,
 ):
     """A locked state.db on a later sibling must not leave earlier siblings claimed.
 
@@ -1433,7 +1440,7 @@ def test_sibling_claim_lock_defers_claimed_rows_for_retry(
     from agent.subagents import background as async_delegation
 
     isolated = queue.Queue()
-    monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
+    monkeypatch.setattr(watcher_registry, "completion_queue", isolated)
     events = [_distinct_async_event(f"deleg_lock_{i}") for i in range(3)]
     for event in events:
         _persist_pending_completion(event)
@@ -1974,7 +1981,7 @@ def test_cancelled_preflight_settle_is_not_duplicated(
 
 @pytest.mark.parametrize("event_kind", ["task_failure", "terminal_fallback"])
 def test_gateway_main_path_acknowledges_exact_outbox_event_and_restart_does_not_replay(
-    monkeypatch, isolated_registry, event_kind,
+    monkeypatch, watcher_registry, event_kind,
 ):
     """Gateway admission settles the outbox event, not the delegation lifecycle row."""
     import agent.subagents.background as async_delegation
@@ -1994,7 +2001,7 @@ def test_gateway_main_path_acknowledges_exact_outbox_event_and_restart_does_not_
     _persist_pending_completion(event)
     async_delegation._persist_outbox_event(event, result, event_kind=event_kind)
 
-    isolated_registry.completion_queue.put(dict(event))
+    watcher_registry.completion_queue.put(dict(event))
     adapter = SimpleNamespace(handle_message=AdmittingHandler())
     runner = _runner(adapter)
     runner._completion_notification_batch_window = 0
@@ -2079,10 +2086,10 @@ def test_cancelled_settle_waits_for_queued_worker():
 
 
 def test_unresolvable_async_event_is_consumed_once_and_dropped(
-    monkeypatch, isolated_registry, caplog,
+    monkeypatch, watcher_registry, caplog,
 ):
     isolated = queue.Queue()
-    monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
+    monkeypatch.setattr(watcher_registry, "completion_queue", isolated)
     event = _async_event("deleg_unresolvable")
     event["session_key"] = ""
     _persist_pending_completion(event)
@@ -2105,7 +2112,7 @@ def test_unresolvable_async_event_is_consumed_once_and_dropped(
 
 
 def test_unresolvable_async_drop_settles_off_the_event_loop(
-    monkeypatch, isolated_registry,
+    monkeypatch, watcher_registry,
 ):
     """The terminal drop settle writes state.db, so it must run in a worker thread."""
     import threading
@@ -2113,7 +2120,7 @@ def test_unresolvable_async_drop_settles_off_the_event_loop(
     import agent.subagents.background as async_delegation
 
     isolated = queue.Queue()
-    monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
+    monkeypatch.setattr(watcher_registry, "completion_queue", isolated)
     event = _async_event("deleg_unresolvable_off_loop")
     event["session_key"] = ""
     _persist_pending_completion(event)
@@ -2143,10 +2150,10 @@ def test_unresolvable_async_drop_settles_off_the_event_loop(
 
 
 def test_resolvable_async_event_without_adapter_remains_retryable(
-    monkeypatch, isolated_registry,
+    monkeypatch, watcher_registry,
 ):
     isolated = queue.Queue()
-    monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
+    monkeypatch.setattr(watcher_registry, "completion_queue", isolated)
     event = _async_event("deleg_transient_route")
     _persist_pending_completion(event)
     isolated.put(event)
@@ -2165,10 +2172,10 @@ def test_resolvable_async_event_without_adapter_remains_retryable(
 
 
 def test_raw_api_session_async_event_routes_to_api_dispatcher(
-    monkeypatch, isolated_registry,
+    monkeypatch, watcher_registry,
 ):
     isolated = queue.Queue()
-    monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
+    monkeypatch.setattr(watcher_registry, "completion_queue", isolated)
     event = _async_event("deleg_raw_api")
     event["session_key"] = "raw-api-session-42"
     event.pop("origin_profile", None)
@@ -2199,10 +2206,10 @@ def test_raw_api_session_async_event_routes_to_api_dispatcher(
     ids=["unregistered-platform", "session-store-failure"],
 )
 def test_routed_async_event_with_unresolved_source_remains_retryable(
-    monkeypatch, isolated_registry, session_key, store_fails,
+    monkeypatch, watcher_registry, session_key, store_fails,
 ):
     isolated = queue.Queue()
-    monkeypatch.setattr(isolated_registry, "completion_queue", isolated)
+    monkeypatch.setattr(watcher_registry, "completion_queue", isolated)
     event = _async_event("deleg_unresolved_source")
     event["session_key"] = session_key
     _persist_pending_completion(event)
@@ -2230,7 +2237,7 @@ def test_routed_async_event_with_unresolved_source_remains_retryable(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["route-free", "closed-parent"])
 @pytest.mark.parametrize("event_kind", ["lifecycle", "task_failure", "terminal_fallback"])
-async def test_terminal_drop_sql_failure_retries_exact_event(monkeypatch, isolated_registry, route, event_kind):
+async def test_terminal_drop_sql_failure_retries_exact_event(monkeypatch, watcher_registry, route, event_kind):
     """A real SQL rejection is not a terminal receipt, and must preserve the queue copy."""
     import agent.subagents.background as ad
 
@@ -2257,20 +2264,20 @@ async def test_terminal_drop_sql_failure_retries_exact_event(monkeypatch, isolat
     if route == "closed-parent":
         runner.session_store.persistence = SimpleNamespace(
             aio=SimpleNamespace(sessions=SimpleNamespace(get=AsyncMock(return_value=None))))
-    isolated_registry.completion_queue.put(evt)
+    watcher_registry.completion_queue.put(evt)
     _stop_after_sleeps(monkeypatch, runner, count=2, minutes_apart=True)
     await runner._async_delegation_watcher(interval=0)
     with ad._DB_LOCK, ad._transaction() as conn:
         state = conn.execute(f"SELECT delivery_state, delivery_attempts, delivery_claim FROM {table} WHERE {key}=?", (identity,)).fetchone()
         conn.execute("DROP TRIGGER reject_terminal_drop")
     assert state == ("pending", 0, None)
-    assert list(isolated_registry.completion_queue.queue) == [evt]
+    assert list(watcher_registry.completion_queue.queue) == [evt]
     adapter.handle_message.assert_not_awaited()
 
     runner._running = True
     _stop_after_sleeps(monkeypatch, runner, count=2, minutes_apart=True)
     await runner._async_delegation_watcher(interval=0)
-    assert isolated_registry.completion_queue.empty()
+    assert watcher_registry.completion_queue.empty()
     with ad._DB_LOCK, ad._transaction() as conn:
         assert conn.execute(f"SELECT delivery_state FROM {table} WHERE {key}=?", (identity,)).fetchone() == ("dropped",)
         if event_kind != "lifecycle":
@@ -2314,23 +2321,23 @@ async def test_mixed_group_retains_only_unsettled_real_delivery(monkeypatch, iso
     ("session_key", "agent:broken"), ("parent_session_id", "owner-unavailable"),
     ("platform", "telegram"), ("chat_id", "123"), ("user_id", "456"),
 ])
-def test_partial_route_hints_are_not_terminal(monkeypatch, isolated_registry, field, value):
+def test_partial_route_hints_are_not_terminal(monkeypatch, watcher_registry, field, value):
     import agent.subagents.background as ad
 
     evt = _async_event("partial_route")
     evt["session_key"] = ""
     evt[field] = value
     _persist_pending_completion(evt)
-    isolated_registry.completion_queue.put(evt)
+    watcher_registry.completion_queue.put(evt)
     runner = _runner(SimpleNamespace(handle_message=AdmittingHandler()))
     _stop_after_sleeps(monkeypatch, runner, count=3)
     asyncio.run(runner._async_delegation_watcher(interval=0))
     row = ad.get_durable_delegation(evt["delegation_id"])
     assert (row["delivery_state"], row["delivery_attempts"]) == ("pending", 0)
-    assert list(isolated_registry.completion_queue.queue) == [evt]
+    assert list(watcher_registry.completion_queue.queue) == [evt]
 
 
-def test_route_free_outbox_siblings_drop_exact_rows_without_restart_replay(monkeypatch, isolated_registry):
+def test_route_free_outbox_siblings_drop_exact_rows_without_restart_replay(monkeypatch, watcher_registry):
     import agent.subagents.background as ad
 
     lifecycle = _async_event("route_free_outbox")
@@ -2344,11 +2351,11 @@ def test_route_free_outbox_siblings_drop_exact_rows_without_restart_replay(monke
                        results=[{"task_index": 0, "status": "error", "error": "failed"}])
         ad._persist_outbox_event(evt, None, event_kind=kind)
         events.append(evt)
-        isolated_registry.completion_queue.put(evt)
+        watcher_registry.completion_queue.put(evt)
     runner = _runner(SimpleNamespace(handle_message=AdmittingHandler()))
     _stop_after_sleeps(monkeypatch, runner, count=3)
     asyncio.run(runner._async_delegation_watcher(interval=0))
-    assert isolated_registry.completion_queue.empty()
+    assert watcher_registry.completion_queue.empty()
     with ad._DB_LOCK, ad._transaction() as conn:
         assert conn.execute("SELECT event_id, delivery_state FROM async_delegation_events ORDER BY event_id").fetchall() == sorted((evt["_delivery_event_id"], "dropped") for evt in events)
     assert ad.get_durable_delegation(lifecycle["delegation_id"])["delivery_state"] == "pending"
@@ -2646,4 +2653,3 @@ def test_settle_callback_does_not_run_when_no_settle_can_start(monkeypatch):
 
     asyncio.run(_exercise())
     assert calls == []
-

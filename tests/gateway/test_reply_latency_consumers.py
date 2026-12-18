@@ -12,17 +12,20 @@ from unittest.mock import patch
 import pytest
 
 from gateway import reply_latency as latency
-from tests.gateway.test_reply_latency_logs import Adapter, event
+from tests.gateway.test_reply_latency_logs import Adapter, event, records
 
 
 def reader(name):
-    root = Path('/Users/brianle/Repos/scripts')
+    root = Path.home() / 'Repos' / 'scripts'
     if not root.is_dir():
-        pytest.skip('consumer integration requires /Users/brianle/Repos/scripts checkout')
+        pytest.skip('consumer integration requires ~/Repos/scripts checkout')
     path = root / 'src' / 'hermes' / f'{name}.py'
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
-    with patch.object(sys, 'dont_write_bytecode', True):
+    # Match the script entrypoint's sibling imports without leaking them to other tests.
+    with (patch.object(sys, 'dont_write_bytecode', True),
+          patch.object(sys, 'path', [str(path.parent), *sys.path]),
+          patch.dict(sys.modules)):
         spec.loader.exec_module(module)
     return module
 
@@ -34,8 +37,9 @@ def sink_rows(home=None):
 
 
 @pytest.mark.asyncio
-async def test_gateway_log_remains_accepted_by_external_text_reader(caplog, tmp_path):
-    consumer = reader('report-reply-latency')
+async def test_progress_is_visible_before_a_confirmed_text_reply(caplog):
+    from gateway.reply_latency_report import read_records
+
     caplog.set_level('INFO', logger='gateway.reply_latency')
     adapter = Adapter()
     incoming = event(adapter, 'inbound')
@@ -43,14 +47,14 @@ async def test_gateway_log_remains_accepted_by_external_text_reader(caplog, tmp_
     latency.bind_agent_start(incoming)
     receipt = latency.current_receipt()
     latency.record_first_reply(receipt, 'Working', kind='progress_send')
+    assert [r['event'] for r in records(caplog)] == ['received', 'agent_start']
     await adapter.send_final_ledgered(incoming, 'route', 'Answer', {}, reply_to=None)
-    lines = [r.message for r in caplog.records if r.message.startswith(consumer.MARKER)]
-    parsed = [consumer.parse_record(line.partition(consumer.MARKER)[2]) for line in lines]
+    parsed = records(caplog)
     assert [r['event'] for r in parsed] == ['received', 'agent_start', 'first_reply']
-    assert all(r.get('delivery_kind', 'text_send').startswith('text_') for r in parsed)
-    log = tmp_path / 'gateway.log'
-    log.write_text('\n'.join(lines))
-    assert consumer.main(['--json', str(log)]) == 0
+    assert all(r['message_id'] == 'inbound' for r in parsed)
+    row, = read_records()
+    assert row['first_visible_kind'] == 'progress_send'
+    assert row['first_visible'] <= row['final_delivery'] == parsed[-1]['timestamp']
     assert {'admitted', 'first_visible', 'final_delivery'} <= {r['event'] for r in sink_rows()}
     assert [r['delivery_kind'] for r in sink_rows() if r['event'] == 'first_reply'] == ['text_send']
 
@@ -86,8 +90,10 @@ async def test_factory_reader_accepts_writer_and_proves_window_coverage(monkeypa
                                        1800000000, clock[0], clock[0])
     assert evidence['errors'] == []
     assert evidence['coverage'] is True
-    assert list(evidence['replies'].values()) == [{'received': 1800000000.0,
-                                                 'first_reply': 1800000005.0}]
+    assert list(evidence['replies'].values()) == [{
+        'received': 1800000000.0, 'admitted': 1800000000.0, 'agent_start': 1800000000.0,
+        'first_visible': 1800000002.0, 'first_reply': 1800000005.0,
+    }]
 
 
 def test_idless_receipts_are_unique_and_factory_can_pair_each_reply():

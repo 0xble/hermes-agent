@@ -12,7 +12,7 @@ Confirmed evidence from Repository gate runs:
 
 - The former `tests/gateway/test_generation_transfer_runner.py` quarantine followed transfer/drain race failures in runs `36627699252`, `36953199648` and `36955974020`. Commit `e26135fcb0a154741163f9027771453fd6141a28` withdrew that overlap/forward-only implementation and its tests. The stale nightly selector survived until the 2026-11-09 nightly failed with `no such test path`. Remove that selector, not current restart coverage.
 
-Current transfer coverage stays in the ordinary blocking Python shards: `tests/gateway/test_zero_cut_handover.py` covers polling-stop/lease ordering and successor-lock ownership, `tests/plugins/test_received_handover.py` covers buffered text/media and held-input execution across transfer, and `tests/gateway/test_shutdown_unstarted_turn_replay.py` covers replay by the successor under a new admission generation. These exercise the maintained implementations rather than the withdrawn overlap runner. `scripts/ci/tests/test_portable.py` verifies that every nightly selector discovers real tests and that ordinary coverage is partitioned exactly once.
+The ordinary Python shards cover Telegram lock release and shutdown bounds in `tests/gateway/test_bounded_adapter_teardown.py`, replay of unstarted work in `tests/gateway/test_shutdown_unstarted_turn_replay.py` and ambiguous-send handling in `tests/gateway/test_durable_outbox.py`. `scripts/ci/tests/test_portable.py` checks nightly test discovery and ordinary coverage partitioning.
 
 Not quarantined because the failures were real regressions or had a quick repair:
 
@@ -39,4 +39,4 @@ A child process that a test spawns with a rebuilt environment loses `HERMES_DISA
 
 Run active quarantined files on every nightly with `scripts/run_tests.sh --file-retries 0`. A withdrawn implementation retires its selector with an explicit coverage disposition. A maintained implementation leaves quarantine only after its race has a deterministic fix and exact-SHA evidence passes.
 
-Contract tests: `tests/gateway/test_zero_cut_handover.py` `tests/plugins/test_received_handover.py` `tests/gateway/test_shutdown_unstarted_turn_replay.py` `scripts/ci/tests/test_qualify_nightly.py`
+Contract tests: `tests/gateway/test_bounded_adapter_teardown.py` `tests/gateway/test_durable_outbox.py` `tests/gateway/test_shutdown_unstarted_turn_replay.py` `scripts/ci/tests/test_qualify_nightly.py`

@@ -64,7 +64,7 @@ def client(kanban_home):
 # ---------------------------------------------------------------------------
 
 def test_board_empty(client):
-    r = client.get("/api/plugins/kanban/board")
+    r = client.get("/api/plugins/kanban/board?include_cancelled=true")
     assert r.status_code == 200
     data = r.json()
     # All canonical columns present (triage + the rest), each empty.
@@ -576,6 +576,21 @@ def test_dispatch_dry_run(client):
     body = r.json()
     # DispatchResult is serialized as a dataclass dict.
     assert isinstance(body, dict)
+
+
+@pytest.mark.parametrize("caps, spawned", [
+    ("max_in_progress: 1", 0), ("max_in_progress_per_profile: 1", 0), ("max_spawn: 0", 0),
+    ("max_in_progress: 3", 2),  # control: free slots still dispatch
+])
+def test_dispatch_nudge_honours_configured_caps(client, kanban_home, caps, spawned):
+    """#143222: Desktop nudges POST /dispatch (no ?max) after every board edit; with one worker
+    already running, the nudge may only fill the slots the configured caps leave free."""
+    (kanban_home / "config.yaml").write_text(f"kanban:\n  {caps}\n")
+    with kbc.connect() as conn:
+        ids = [kb.create_task(conn, title=f"t{i}", assignee="default") for i in range(4)]
+        assert kb.claim_task(conn, ids[0]) is not None
+    body = client.post("/api/plugins/kanban/dispatch?dry_run=true").json()
+    assert len(body["spawned"]) == spawned
 
 # ---------------------------------------------------------------------------
 # Triage column (new v1 status)

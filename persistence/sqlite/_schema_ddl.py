@@ -5,10 +5,12 @@ import re
 import sqlite3
 from typing import Sequence
 
-from persistence.housekeeping.maintenance import SESSION_PROJECTION_FIELDS
+from persistence.housekeeping.maintenance import (
+    SESSION_CHANGE_JOURNAL, SESSION_CHANGE_JOURNAL_ROWS, SESSION_PROJECTION_FIELDS, SESSIONS_LIST_REVISION_KEY,
+    SESSIONS_LIST_REVISION_TRIGGERS,
+)
 from persistence.sqlite._state.keys import CRON_PRINCIPAL_ID, POLICY_PREFIX
 from persistence.sqlite._state.common import HELD_MEDIA_WHERE
-from hermes_state_session_signature import SESSION_SIGNATURE_TABLE_SQL, SESSION_SIGNATURE_TRIGGER_SQL
 
 # Pre-split logger identity so log filtering/capture is unchanged.
 logger = logging.getLogger("hermes_state")
@@ -31,6 +33,32 @@ def _sql_json_extract(expression: str, path: str) -> str:
         f"THEN {expression} ELSE json_object() END)"
     )
     return f"json_extract({safe_json}, {_sql_literal(path)})"
+
+
+_REPLY_ANCHOR_SQL = _sql_json_extract("display_metadata", "$.reply_anchor")
+REPLY_ANCHOR_INDEX = "idx_messages_reply_anchor"
+# Keyed by the guarded JSON expression only, not by session or chat, so one seek sees every
+# qualifying row in the store and a duplicate anywhere still denies.
+REPLY_ANCHOR_DDL = (
+    f"CREATE INDEX IF NOT EXISTS {REPLY_ANCHOR_INDEX} ON messages({_REPLY_ANCHOR_SQL}) "
+    f"WHERE platform_message_id IS NOT NULL AND {_REPLY_ANCHOR_SQL} IS NOT NULL"
+)
+REPLY_ANCHOR_BUILD_HINT = (
+    "python -c 'from pathlib import Path; import sys; from persistence.sqlite._schema import build_reply_anchor_index; "
+    "build_reply_anchor_index(Path(sys.argv[1]))' <absolute state.db path>"
+)
+# A reply can route a new turn, so even a completed retirement fences the session.
+# Per-row session lookups keep this to one seek on the anchor index.
+REPLY_ANCHOR_ROWS_SQL = (
+    "SELECT id, session_id, message_uid, platform_message_id, display_metadata, _compressed_summary, "
+    "EXISTS (SELECT 1 FROM sessions WHERE sessions.id = messages.session_id) AS session_exists, "
+    "(SELECT source FROM sessions WHERE sessions.id = messages.session_id) AS session_source, "
+    "(SELECT chat_id FROM sessions WHERE sessions.id = messages.session_id) AS session_chat "
+    f"FROM messages INDEXED BY {REPLY_ANCHOR_INDEX} "
+    "WHERE NOT EXISTS (SELECT 1 FROM state_meta WHERE key = ? || messages.session_id) "
+    "AND active = 1 AND compacted = 0 AND role = 'assistant' "
+    f"AND platform_message_id IS NOT NULL AND {_REPLY_ANCHOR_SQL} = ? LIMIT ?"
+)
 
 
 def _non_continuation_child_sql(child: str = "", parent: str = "?") -> str:
@@ -393,6 +421,12 @@ CREATE TABLE IF NOT EXISTS state_meta (
     value TEXT
 );
 
+-- Which session each sessions_list_revision bump touched (written by the same triggers, newest rows only).
+CREATE TABLE IF NOT EXISTS {SESSION_CHANGE_JOURNAL} (
+    revision INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS gateway_routing (
     scope TEXT NOT NULL DEFAULT '',
     session_key TEXT NOT NULL,
@@ -590,7 +624,7 @@ CREATE INDEX IF NOT EXISTS idx_session_model_usage_session ON session_model_usag
 CREATE INDEX IF NOT EXISTS idx_session_model_usage_model ON session_model_usage(model);
 CREATE INDEX IF NOT EXISTS idx_async_delegations_delivery
     ON async_delegations(delivery_state, completed_at);
-""" + SESSION_SIGNATURE_TABLE_SQL
+"""
 
 # These state_meta indexes read ``value``; create_state_meta_value_indexes builds them after _reconcile_columns.
 # Local-lineage lookup (persistence.sqlite.conversation._store.local.local_lineage_index)
@@ -635,33 +669,45 @@ def create_state_meta_value_indexes(cursor: sqlite3.Cursor) -> None:
                 LOCAL_POLICY_ROUTE_INDEX_SQL, LOCAL_RECEIPT_TARGET_INDEX_SQL):
         cursor.execute(sql)
 
-SESSIONS_LIST_REVISION_KEY = "sessions_list_revision"
-SESSIONS_LIST_REVISION_TRIGGERS = (
-    "sessions_list_revision_insert", "sessions_list_revision_delete", "sessions_list_revision_update",
-)
-_LIST_REVISION_BUMP = (
-    f"    INSERT INTO state_meta(key, value) VALUES ('{SESSIONS_LIST_REVISION_KEY}', 1)\n"
-    "    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;\n"
-)
+_LIST_REVISION_NOW = f"(SELECT CAST(value AS INTEGER) FROM state_meta WHERE key = '{SESSIONS_LIST_REVISION_KEY}')"
+
+
+def _list_revision_bump(row: str) -> str:
+    """Bump the revision and journal the touched row under it; the prune also drops rows a reset revision outran."""
+    return (
+        f"    INSERT INTO state_meta(key, value) VALUES ('{SESSIONS_LIST_REVISION_KEY}', 1)\n"
+        "    ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;\n"
+        f"    INSERT OR REPLACE INTO {SESSION_CHANGE_JOURNAL}(revision, session_id) VALUES ({_LIST_REVISION_NOW}, {row}.id);\n"
+        f"    DELETE FROM {SESSION_CHANGE_JOURNAL}\n"
+        f"    WHERE revision <= {_LIST_REVISION_NOW} - {SESSION_CHANGE_JOURNAL_ROWS} OR revision > {_LIST_REVISION_NOW};\n"
+    )
+
+
+
 _LIST_REVISION_FIELDS = ", ".join(SESSION_PROJECTION_FIELDS)
-_LIST_REVISION_CHANGES = "\n  OR ".join(f"old.{field} IS NOT new.{field}" for field in SESSION_PROJECTION_FIELDS)
+# A legacy NOCASE column can hide a rename. SQLite also compares INTEGER and
+# REAL values as equal even though the client fingerprints distinguish them.
+_LIST_REVISION_CHANGES = "\n  OR ".join(
+    f"old.{field} IS NOT new.{field} COLLATE BINARY OR typeof(old.{field}) IS NOT typeof(new.{field})"
+    for field in SESSION_PROJECTION_FIELDS
+)
 SESSIONS_LIST_REVISION_SQL = f"""
 DROP TRIGGER IF EXISTS {SESSIONS_LIST_REVISION_TRIGGERS[0]};
 CREATE TRIGGER IF NOT EXISTS {SESSIONS_LIST_REVISION_TRIGGERS[0]}
 AFTER INSERT ON sessions
 BEGIN
-{_LIST_REVISION_BUMP}END;
+{_list_revision_bump("new")}END;
 DROP TRIGGER IF EXISTS {SESSIONS_LIST_REVISION_TRIGGERS[1]};
 CREATE TRIGGER IF NOT EXISTS {SESSIONS_LIST_REVISION_TRIGGERS[1]}
 AFTER DELETE ON sessions
 BEGIN
-{_LIST_REVISION_BUMP}END;
+{_list_revision_bump("old")}END;
 DROP TRIGGER IF EXISTS {SESSIONS_LIST_REVISION_TRIGGERS[2]};
 CREATE TRIGGER IF NOT EXISTS {SESSIONS_LIST_REVISION_TRIGGERS[2]}
 AFTER UPDATE OF {_LIST_REVISION_FIELDS} ON sessions
 WHEN {_LIST_REVISION_CHANGES}
 BEGIN
-{_LIST_REVISION_BUMP}END;
+{_list_revision_bump("new")}END;
 """
 
 # Indexes on later-added columns must run AFTER _reconcile_columns(), or executescript fails on legacy DBs.
@@ -827,7 +873,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_model_config_key_live
     ON sessions(started_at DESC)
     WHERE json_extract((CASE WHEN json_valid(model_config) THEN model_config ELSE json_object() END), '$.cron_inbox') IS NOT NULL
       AND COALESCE(end_reason, '') != 'compression';
-""" + SESSION_SIGNATURE_TRIGGER_SQL
+"""
 
 
 # ── Deferred FTS rebuild bookkeeping (schema v23) ──

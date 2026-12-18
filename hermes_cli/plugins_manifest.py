@@ -292,6 +292,7 @@ def _detect_kind_from_source(source_text: str) -> Optional[str]:
     of the general manager's eager import (its PluginContext has no ``register_cron_scheduler``, #62951)."""
     if any(marker in source_text for marker in (
             "register_memory_provider", "MemoryProvider", "register_cron_scheduler", "CronScheduler",
+            "register_secret_store", "SecretStoreProvider",
             "register_computer_use_provider", "ComputerUseProvider")):
         return "exclusive"
     if "register_provider" in source_text and "ProviderProfile" in source_text:
@@ -414,9 +415,6 @@ class PluginManifest:
     # Language pack declaration: ids whose ``locales/<id>[.tui|.desktop].yaml`` the loader registers
     # automatically (no Python needed). ``locale_metadata`` carries the optional per-id
     # ``{endonym, rtl}`` from the mapping form of a ``provides_locales`` entry.
-    # Conversation content reaches callbacks only with an explicit YAML boolean opt-in.
-    # An omitted declaration is fail-closed, including plugin tools.
-    incognito_safe: bool = False
     provides_locales: list[str] = field(default_factory=list)
     locale_metadata: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Dotted paths in Hermes' own config sections the plugin reads (``memory.mem0``), so
@@ -610,7 +608,7 @@ def parse_manifest_file(
             "Parsed manifest: key=%s name=%s kind=%s source=%s path=%s", key, name, kind, source, plugin_dir)
         provides_locales, locale_metadata = parse_provides_locales(data.get("provides_locales"), key)
         return PluginManifest(
-            name=name, version=declared_version(text), incognito_safe=data.get("incognito_safe") is True,
+            name=name, version=declared_version(text),
             description=data.get("description", ""), author=_display_author(data.get("author", "")),
             requires_env=_env_name_list(data.get("requires_env")),
             optional_env=_env_name_list(data.get("optional_env")),

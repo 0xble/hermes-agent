@@ -600,21 +600,22 @@ async def test_legacy_send_error_redacts_bot_token_without_traceback(monkeypatch
     monkeypatch.setattr(redact, "_REDACT_ENABLED", False)
     token = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef"
     adapter = _make_adapter({"rich_messages": False})
-    adapter._bot.send_message = AsyncMock(
-        side_effect=BadRequest(
-            f"Bad Request: https://api.telegram.org/bot{token}/sendMessage"
-        )
-    )
+    failure = BadRequest(f"Bad Request: https://api.telegram.org/bot{token}/sendMessage")
+    # PTB versions differ in how they capitalize the URL when stripping the error prefix.
+    exposed = str(failure).split("bot123456789:", 1)[1].split("/", 1)[0]
+    assert exposed.casefold() == token.split(":", 1)[1].casefold()
+    expected = str(failure).replace(exposed, "***")
+    adapter._bot.send_message = AsyncMock(side_effect=failure)
 
     with caplog.at_level(logging.ERROR):
         result = await adapter.send("12345", "Plain legacy content.")
 
     assert result.success is False
     assert result.error is not None
-    assert token not in result.error
-    assert "bot123456789:***/sendMessage" in result.error
-    assert token not in caplog.text
-    assert "bot123456789:***/sendMessage" in caplog.text
+    assert token.casefold() not in result.error.casefold()
+    assert expected in result.error
+    assert token.casefold() not in caplog.text.casefold()
+    assert expected in caplog.text
     adapter._bot.do_api_request.assert_not_called()
 
 
@@ -1005,11 +1006,12 @@ async def test_legacy_edit_error_logs_redacted_bot_token_without_traceback(monke
     monkeypatch.setattr(redact, "_REDACT_ENABLED", False)
     token = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef"
     adapter = _make_adapter()
-    adapter._bot.edit_message_text = AsyncMock(
-        side_effect=BadRequest(
-            f"Bad Request: https://api.telegram.org/bot{token}/editMessageText"
-        )
-    )
+    failure = BadRequest(f"Bad Request: https://api.telegram.org/bot{token}/editMessageText")
+    # PTB versions differ in how they capitalize the URL when stripping the error prefix.
+    exposed = str(failure).split("bot123456789:", 1)[1].split("/", 1)[0]
+    assert exposed.casefold() == token.split(":", 1)[1].casefold()
+    expected = str(failure).replace(exposed, "***")
+    adapter._bot.edit_message_text = AsyncMock(side_effect=failure)
 
     with caplog.at_level(logging.WARNING):
         result = await adapter.edit_message(
@@ -1018,10 +1020,10 @@ async def test_legacy_edit_error_logs_redacted_bot_token_without_traceback(monke
 
     assert result.success is False
     assert result.error is not None
-    assert token not in result.error
-    assert "bot123456789:***/editMessageText" in result.error
-    assert token not in caplog.text
-    assert "bot123456789:***/editMessageText" in caplog.text
+    assert token.casefold() not in result.error.casefold()
+    assert expected in result.error
+    assert token.casefold() not in caplog.text.casefold()
+    assert expected in caplog.text
 
 
 # --------------------------------------------------------------------------

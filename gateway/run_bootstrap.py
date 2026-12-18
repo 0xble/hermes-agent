@@ -1,6 +1,7 @@
 """Process startup phases; diagnostics remain in the gateway facade."""
 from __future__ import annotations
 
+import asyncio
 import importlib
 import logging
 import os
@@ -11,6 +12,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, Optional
 
+from gateway.action_handoff import bind_restart_record
 from gateway.config import GatewayConfig
 from gateway.run_runtime_listener import exit_on_invalid_api_port
 
@@ -333,6 +335,7 @@ def _start_gateway_claim_pid_file(force: bool = False) -> bool:
     from hermes_cli.gateway_multiplex_mode import publish_pending_multiplex_decision
     publish_pending_multiplex_decision()
     _claim_host_gateway_role(force=force)
+    bind_restart_record()
     return True
 
 
@@ -454,7 +457,7 @@ async def _start_gateway_start_control_socket(runner, *, home: Path | None = Non
         # a truthful liveness/identity query for updater and fleet consumers. Returns None on failure and
         # start_gateway aborts startup: the listener mints every local client's attach ticket, so a
         # gateway without it can serve no local session. See #92091.
-        from gateway import writer_census as census, zero_cut_standby as zcs
+        from gateway import writer_census as census
         from gateway.control_socket import GatewayControlServer, build_identify_payload
         from gateway.run_control_identity import make_runtime_identify
         from gateway.run_profile_reconcile import (
@@ -466,10 +469,8 @@ async def _start_gateway_start_control_socket(runner, *, home: Path | None = Non
         from gateway.run_active_work_verb import active_work_verb
         from gateway.relay.link import relay_link_verb
         from gateway.cron_fire import FIRE_VERB, RUN_NOW_VERB, cron_fire_verb, cron_run_now_verb
-        from gateway.session_snapshot import make_session_snapshot_handler
         from gateway.slash_commands import _spawn_detached_update
         from gateway.update_launcher import make_agent_update_handler
-        from gateway.zero_cut_handover_drain import request_handover, status as handover_status
         from hermes_cli.config import is_managed
         from hermes_constants import get_process_hermes_home
 
@@ -505,22 +506,12 @@ async def _start_gateway_start_control_socket(runner, *, home: Path | None = Non
             resolve_hermes_bin=lambda: _resolve_update_hermes_bin(home),
             spawn=_spawn_detached_update, is_managed=is_managed,
         )
-        from hermes_cli.pool_claim import is_pool_unclaimed
-        pool_verbs = {}
-        if is_pool_unclaimed():  # a warm-pool slot only: what its claim route asks of this gateway
-            from gateway.pool_claim import apply_claim_verb
-            pool_verbs["apply-claim"] = apply_claim_verb(runner, _main_loop)
-
         _control_server = GatewayControlServer(
             home=home,
             verb_handlers={"pause-for-update": _pause_for_update_handler,
                            "cancel-update-pause": _cancel_update_pause_handler,
                            "identify": _identify_runtime,
                            "agent-update": _agent_update_handler,
-                           "session-snapshot": make_session_snapshot_handler(runner, _main_loop),
-                           "promote": lambda: asyncio.run_coroutine_threadsafe(zcs.promote(runner), _main_loop).result(),
-                           "handover": lambda: request_handover(runner, _main_loop),
-                           "handover-status": lambda: handover_status(runner),
                            "writer-census": lambda: census.writer_census(runner),
                            "rescan-profiles": _rescan_profiles_handler,
                            "migrate-profile-identity": migrate_profile_identity_verb(runner),
@@ -542,7 +533,7 @@ async def _start_gateway_start_control_socket(runner, *, home: Path | None = Non
                            # scheduled jobs never depend on the API server channel.
                            FIRE_VERB: cron_fire_verb(runner, _main_loop),
                            # Its Run now, while serve relays its chats here (dashboard.sessions: gateway).
-                           RUN_NOW_VERB: cron_run_now_verb(runner, _main_loop), **pool_verbs})
+                           RUN_NOW_VERB: cron_run_now_verb(runner, _main_loop)})
         _control_server.ticket_store = runner.session_ticket_store
         # The public client lookup answers from the same descriptor ``identify`` does.
         from gateway.control_resolve import resolve_profile_handler
@@ -568,19 +559,14 @@ async def _start_gateway_start_control_socket(runner, *, home: Path | None = Non
 
 def _start_gateway_start_cron_and_housekeeping(runner):
     """Start the cron scheduler thread + gateway housekeeping thread; returns
-    ``(cron_stop, cron_provider, cron_thread, housekeeping_thread)``. A zero-cut standby starts neither
-    (four ``None``): promotion calls this again and keeps the handles on the runner."""
+    ``(cron_stop, cron_provider, cron_thread, housekeeping_thread)``."""
     from gateway.housekeeping import HOUSEKEEPING_THREAD_NAME
     from gateway.run import (_cron_tick_profile_homes, _start_gateway_housekeeping, asyncio, logger, threading)
-    from gateway.zero_cut_standby import is_standby
-    if is_standby():
-        return (None, None, None, None)
     # The event loop is passed so cron delivery can use live adapters (E2EE support).
     from cron.scheduler_provider import disarm_external_schedules, effective_cron_scheduler, resolve_cron_scheduler
     cron_stop = threading.Event()
-    # An unclaimed warm-pool slot's ticker has its own stop: the claim swaps the scheduler under housekeeping.
-    from hermes_cli.pool_claim import is_pool_unclaimed
-    runner._cron_ticker_stop = ticker_stop = threading.Event() if is_pool_unclaimed() else cron_stop
+    # Both a warm claim and a profile rescan can retire the scheduler without stopping housekeeping.
+    runner._cron_ticker_stop = ticker_stop = threading.Event()
     # ONE gateway process per host multiplexes every profile, so its cron ticker owns EVERY
     # profile's store — `gateway.multiplex_profiles` gates adapters, not cron. Gating the tick set
     # on that flag left every non-launch profile's jobs in a store no ticker visited: they
@@ -659,6 +645,39 @@ def _start_cron_ticker(runner, cron_provider, cron_stop: threading.Event, cron_p
     return cron_thread
 
 
+async def fall_back_to_builtin_cron(runner) -> None:
+    """A gateway that booted an external provider on a one-profile host starts the built-in ticker
+    once the host has a second profile, whether or not it then multiplexes (a standalone sibling, the
+    migration opt-out): from then on no process arms the external registry
+    (``effective_cron_scheduler``), and that provider's ``start()`` already returned, so new and
+    edited jobs had no trigger until a restart. Cancels the triggers it armed before, as boot does on
+    a multi-profile host. One way until restart: deleting the second profile later leaves the
+    built-in ticker running. Runs on every profile rescan; a no-op once on the built-in ticker.
+    Profile listing stats every profile's files, so it runs off the loop (#165417)."""
+    from cron.scheduler_provider import InProcessCronScheduler, disarm_external_schedules, effective_cron_scheduler
+    from gateway.run import _cron_tick_profile_homes
+    current = getattr(runner, "_cron_provider", None)
+    if current is None or isinstance(current, InProcessCronScheduler) or getattr(runner, "_cron_thread", None) is None:
+        return  # no external provider, or a sessions-only gateway that never ticks
+    homes = await asyncio.to_thread(_cron_tick_profile_homes, runner.config)
+    provider = await asyncio.to_thread(effective_cron_scheduler, current, ticked=homes)
+    if provider is current or runner._cron_provider is not current:
+        return  # still one profile, or another rescan swapped it while this one listed profiles
+    if not runner._running or getattr(runner, "_draining", False):
+        return  # never start a ticker under shutdown
+    ticker_stop = threading.Event()
+    ticker = _start_cron_ticker(runner, provider, ticker_stop, homes)
+    # Chronos may already be polling locally after an identity rejection.
+    runner._cron_ticker_stop.set()
+    runner._cron_ticker_stop = ticker_stop
+    # Published together once the ticker runs: a failed start keeps the external provider, so the
+    # next rescan retries instead of seeing a built-in provider with no ticker behind it.
+    runner._cron_provider, runner._cron_thread = provider, ticker
+    logger.warning("cron.provider '%s' does not support multiplex_profiles; using built-in ticker", current.name)
+    from agent.memory_provider import spawn_context_thread
+    spawn_context_thread(disarm_external_schedules, name="cron-disarm-external", args=(current, homes)).start()
+
+
 async def _start_gateway_shutdown_tail(
     runner, _control_server, cron_stop: threading.Event, cron_provider,
     cron_thread: Any, housekeeping_thread: threading.Thread,
@@ -687,10 +706,6 @@ async def _start_gateway_shutdown_tail(
     # cron_thread.join() would block the loop, so that delivery could never run — it timed out and the
     # message was silently dropped (#58818). Awaiting keeps the loop alive so the in-flight delivery
     # finishes before we tear down.
-    # A standby started none of these at boot; its promotion did, and kept the handles on the runner.
-    if cron_stop is None:
-        cron_stop, cron_provider, cron_thread, housekeeping_thread = getattr(
-            runner, "_zero_cut_cron_handles", (None, None, None, None))
     if cron_stop is not None:
         cron_stop.set()
         # A warm-pool claim can swap all three handles while the gateway is running.
@@ -931,8 +946,7 @@ async def _start_gateway_listener_and_runner(
 
     # After the PID claim: a losing replacement must not clobber crash evidence.
     from gateway.run_client_owned import start_daemon_lifecycle
-    from gateway.zero_cut_standby import is_standby
-    _unclean_exit = start_daemon_lifecycle(client_owned=client_owned, standby=is_standby())
+    _unclean_exit = start_daemon_lifecycle(client_owned=client_owned)
     _ensure_windows_gateway_venv_imports()
     preload_stop_path_modules()
     return await _start_gateway_run_runner(runner, _signal_initiated_shutdown), ws_preload, _unclean_exit
@@ -1012,10 +1026,35 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
                         client_owned: bool = False, sessions_only: bool = False) -> bool:
     """Run the gateway without ever turning an inherited daemon TTY (tmux respawn loop, hidden
     Windows console) into a lazy-install ``input()`` prompt that blocks the event loop (#125607)."""
+    # A retired secondary launchd job must never claim this home's ordinary gateway.
+    if os.environ.get("HERMES_GATEWAY_SLOT", "").strip().lower() == "b":
+        from gateway.restart import GATEWAY_FATAL_CONFIG_EXIT_CODE
+        logger.error("Retire the legacy secondary gateway service before starting Hermes.")
+        raise SystemExit(GATEWAY_FATAL_CONFIG_EXIT_CODE)
     from pm.extras import suppress_interactive_install_prompts
+    from hermes_cli.pool_claim import claim_started, is_pool_unclaimed
+    if is_pool_unclaimed() and claim_started().exists():
+        from gateway.restart import GATEWAY_FATAL_CONFIG_EXIT_CODE
+        logger.error("Incomplete pool claim; retire this slot")
+        raise SystemExit(GATEWAY_FATAL_CONFIG_EXIT_CODE)
     with suppress_interactive_install_prompts():
         return await _start_gateway_runtime(
             config, replace, verbosity, force, idle_exit, client_owned, sessions_only)
+
+
+async def _boot_platform_baseline(config: Optional[GatewayConfig]):
+    """The launch home's platform files just before the start reads its config (none for a caller-supplied
+    config, which the platform watcher never reconciles): the runner's watcher compares against these,
+    so an edit landing during the boot that follows (MCP discovery can take minutes) is applied once it
+    runs. A failed read leaves it to the runner's own, at its start."""
+    if config is not None:
+        return None
+    from gateway.run_platform_reconcile import boot_platform_baseline
+    from gateway.run_shutdown import _log_suppressed
+    from hermes_constants import get_process_hermes_home
+    with _log_suppressed(logging.DEBUG, "boot platform baseline failed", exc_info=True):
+        return await asyncio.to_thread(boot_platform_baseline, get_process_hermes_home())
+    return None
 
 
 def _record_process_exit_state(runner) -> None:
@@ -1087,17 +1126,13 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
     from hermes_cli.resource_limits import apply_gil_switch_interval
     apply_gil_switch_interval()
 
-    # Pin the launchd slot and active/standby role once, before any slot-scoped path is read.
-    from gateway.gateway_slot import pin_gateway_slot
-    pin_gateway_slot(config)
-    from gateway.zero_cut_standby import is_standby, mark_ready
-
     # Snapshot the revision while sys.modules matches disk so a later `git pull` is detected safely.
     from gateway.code_skew import record_boot_fingerprint
     record_boot_fingerprint()
 
     # Config verdicts come before the duplicate-instance guard: `--replace` must not stop a healthy
     # gateway for a launch that cannot start.
+    boot_baseline = await _boot_platform_baseline(config)  # the files as the read below sees them
     resolved_config = config if config is not None else load_gateway_config_for_runner()
     from gateway.run_client_owned import config_for_owner
     resolved_config = config_for_owner(resolved_config, client_owned)
@@ -1116,8 +1151,7 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
 
     # Multiplex-only: the ONE host gateway decides first. Attach to it, make it serve this profile,
     # replace it (--replace) or refuse — before anything below binds a port or claims a PID file.
-    # A standby never consults or claims the host record: the active slot owns it.
-    _host_decision = None if is_standby() else await _host_attach_or_none(replace, force)
+    _host_decision = await _host_attach_or_none(replace, force)
     if _host_decision is not None:
         return _host_decision
 
@@ -1145,10 +1179,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
 
     # Only the authoritative gateway may rewrite a pending state.db compaction request. Keep
     # this before constructing the runner, whose initialization opens the store.
-    from gateway.zero_cut_standby import is_standby
     from gateway.run import _run_requested_state_db_compaction
-    if not is_standby():
-        _run_requested_state_db_compaction()
+    _run_requested_state_db_compaction()
     _control_server = None
     runner = None
     _planned_stop_watcher_stop = None
@@ -1157,9 +1189,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         # A platform plugin owed to the credentials this profile has installs beside the start, never
         # long ahead of it: one landing within the head start is in the runner's config; a slower one
         # (a clone, another installer's lock) leaves the ready platforms serving and starts when it lands.
-        # A zero-cut standby installs nothing: the serving slot owns the home until promotion.
         from gateway.run_platform_reconcile import recover_plugins_for_start, start_recovered_platforms
-        _recovered, _plugin_recovery = (False, None) if is_standby() else await recover_plugins_for_start(skip=sessions_only)
+        _recovered, _plugin_recovery = await recover_plugins_for_start(skip=sessions_only)
         if _recovered and config is None:
             resolved_config = _reload_config_keeping_multiplex_verdict(resolved_config)
 
@@ -1180,6 +1211,7 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         # ``--replace`` is explicit startup authority, not a durable reconnect policy: GatewayRunner scopes
         # it to cold adapter connects and clears it before the background reconnect watcher starts.
         runner._platform_lock_takeover_on_start = bool(replace)
+        runner._boot_platform_baseline = boot_baseline
 
         # Unexpected signals exit non-zero so service managers revive us; planned stops write a marker first.
         _signal_initiated_shutdown = [False]
@@ -1225,8 +1257,7 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         if _control_server is None and hasattr(runner, "session_runtime_descriptor"):
             raise RuntimeError("gateway session bootstrap control listener unavailable")
         # Now the attach channel answers: republish the host record with the settled served set.
-        if not is_standby():
-            _refresh_host_gateway_record(runner)
+        _refresh_host_gateway_record(runner)
         _log_standalone_profiles_at_boot(runner)
         from gateway.run_api import await_session_socket_preload
         _early_verdict, ws_preload, _unclean_exit = await _start_gateway_listener_and_runner(
@@ -1248,7 +1279,6 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
             # READY only once adapters, cron and housekeeping run; missing systemd state just disables watchdog.
             if hasattr(runner, "session_runtime_descriptor"):
                 publish_gateway_runtime_ready(runner)
-            mark_ready()
             runner._start_systemd_watchdog()
             from gateway.run_client_owned import arm_owner_ready_services
             arm_owner_ready_services(runner, idle_exit=idle_exit, client_owned=client_owned)

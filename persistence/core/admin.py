@@ -179,7 +179,7 @@ class StoreAdmin(Protocol):
         """Advance one weekly sweep that deletes inactive, compacted message rows older than 14 days, in short
         budgeted write slices inside ``maintenance.deletion_window``, resuming from committed progress. It runs only
         when ``receipt`` is a fresh verified backup receipt for this store's ``store_instance_id`` and the disk keeps
-        its headroom; a pinned conversation, a private session and a row under a live compression lock are spared.
+        its headroom; pinned conversations and rows under live compression locks are spared.
         It never checkpoints or vacuums."""
         ...
 

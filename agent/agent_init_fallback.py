@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any, Dict, List
+from typing import Any, Dict, List, NoReturn, Optional
 
 from agent.route_binding import _close_failed_route_client
 
@@ -22,17 +23,9 @@ def _fallback_entries(fallback_model) -> list[dict[str, Any]]:
     ]
 
 
-def _pin_init_fallbacks(agent, fallback_model, model_pinned, fallback_chain_owned=False, quota_admission=None):
+def _pin_init_fallbacks(agent, fallback_model, model_pinned, fallback_chain_owned=False):
     from hermes_cli.fallback_config import same_model_fallbacks
 
-    if quota_admission is not None:
-        from agent.quota_routing import install
-        install(agent, quota_admission)  # the fence must exist before the chain below is filtered
-    fence = getattr(agent, "_quota_fence", None)
-    if fence is not None:
-        # The mapping owns the fallback chain. The billing fence, not a model pin, guards each bind.
-        agent._pinned_fallback_model = None
-        return fence.filter(_fallback_entries(fallback_model))
     allow_billing_fallback = bool(getattr(agent, "allow_billing_fallback", False))
     agent._pinned_fallback_model = agent.model if model_pinned and not fallback_chain_owned else None
     # A route owner may explicitly provide its own fallback chain. That chain is already scoped
@@ -47,9 +40,6 @@ def _bind_init_fallback(agent, provider, model, client, *, entry=None, explicit_
     from agent.fallback_attribution import note_fallback
     from hermes_cli.fallback_config import same_fallback_model
 
-    from agent.quota_routing import recovery_allowed
-    if not recovery_allowed(agent, provider, model):
-        return False, False
     pinned = getattr(agent, "_pinned_fallback_model", None)
     if isinstance(pinned, str) and pinned and not same_fallback_model(pinned, model) and not getattr(agent, "_billing_fallback_attempt", False):
         return False, False
@@ -104,13 +94,18 @@ class InitFallbackPick:
     client: Any = None
     bound: bool = False
     refused: tuple[tuple[str, str], ...] = ()
+    index: int = -1  # the picked rung's position in the walked entries
 
 
-def walk_init_fallback_chain(agent, fallback_model) -> InitFallbackPick:
-    """Put ``agent`` on the first fallback rung whose credentials resolve (the primary had none)."""
+def walk_init_fallback_chain(agent, fallback_model, *, primary: Optional[tuple[Any, Any]] = None) -> InitFallbackPick:
+    """Put ``agent`` on the first fallback rung whose credentials resolve (the primary had none, or could
+    not build its client). ``primary`` is the ``(provider, model)`` the user chose, for the notice; default
+    the agent's current route."""
     from agent.auxiliary_client import resolve_provider_client
+    from hermes_cli.fallback_config import pre_agent_fallback_notice
+    primary_provider, primary_model = primary or (agent.provider, agent.model)
     refused = []
-    for fb in _fallback_entries(fallback_model):
+    for index, fb in enumerate(_fallback_entries(fallback_model)):
         fb_provider = str(fb["provider"])
         try:
             from hermes_cli.fallback_config import resolve_entry_api_key
@@ -135,13 +130,70 @@ def walk_init_fallback_chain(agent, fallback_model) -> InitFallbackPick:
         accepted, needs_client = _bind_init_fallback(
             agent, fb_provider, model, fb_client, entry=fb, explicit_key=explicit_key,
         )
+        if accepted:
+            agent._pending_fallback_notice = pre_agent_fallback_notice(
+                primary_provider, primary_model, fb_provider, model,
+            )
         if not accepted:
             if fb_client is not getattr(agent, "client", None):
                 _close_failed_route_client(agent, fb_client)
             refused.append((fb_provider, "outside the allowed fallback routes"))
             continue
-        return InitFallbackPick(client=fb_client) if needs_client else InitFallbackPick(bound=True)
+        return  InitFallbackPick(client=fb_client, index=index) if needs_client else InitFallbackPick(bound=True, index=index)
     return InitFallbackPick(refused=tuple(refused))
+
+
+def raise_init_provider_unresolved(agent, refused) -> NoReturn:
+    """No usable credentials for the primary and no usable fallback rung (``refused`` names why):
+    raise the diagnostic for the case (exhausted pool, missing key for an explicit provider, none set)."""
+    _explicit = (agent.provider or "").strip().lower()
+    _refused_entries = refused
+    # A burned credential pool (#119533) is otherwise indistinguishable from missing config,
+    # so name it even when no fallback entries are configured.
+    _pool_exhausted = False
+    _pool = None
+    if _explicit and _explicit != "auto":
+        with suppress(Exception):
+            from agent.credential_pool import load_pool
+            _pool = load_pool(_explicit)
+            _pool_exhausted = _pool.has_credentials() and not _pool.has_available(model=agent.model)
+    if _refused_entries or _pool_exhausted:
+        # Neutral wording: the explicit-provider branch below raises the provider-specific
+        # missing-credentials message, not the generic "No LLM provider configured" one.
+        logger.warning(
+            "Init-time provider resolution failed: primary %r unresolvable (%s); fallback entries refused: %s",
+            agent.provider,
+            "credential pool exhausted" if _pool_exhausted else "no usable credentials",
+            "; ".join(f"{_p} ({_r})" for _p, _r in _refused_entries) or "none configured",
+        )
+    # A fully-exhausted pool is a billing/quota failure, NOT a config problem: name it for EVERY
+    # explicit provider. ``openrouter`` / ``custom`` have no provider-specific missing-credentials
+    # branch, so a burned override pool there fell through to the generic "No LLM provider
+    # configured" setup message even though the config default was fine (#94785). Prefer a billing
+    # verdict (402 / classifier "billing") and fall back to the existing cooldown wording (which
+    # names the 429 reset time, #56810); raise before the missing-credentials branch so a genuine
+    # 402 is never described as a missing key or a transient rate limit.
+    if _pool_exhausted:
+        from agent.auxiliary_unavailable import (
+            ProviderCredentialsExhaustedError,
+            pool_billing_message,
+            pool_cooldown_message,
+        )
+        _exhausted_message = (
+            pool_billing_message(_explicit, model=agent.model, pool=_pool)
+            or pool_cooldown_message(_explicit)
+        )
+        if _exhausted_message:
+            raise ProviderCredentialsExhaustedError(_exhausted_message, provider=_explicit)
+    if _explicit and _explicit not in {"auto", "openrouter", "custom"}:
+        # Explicit non-OpenRouter provider with no creds and no usable fallback: fail fast.
+        from agent.auxiliary_unavailable import ProviderNotConfiguredError, missing_provider_credentials_message
+        raise ProviderNotConfiguredError(missing_provider_credentials_message(_explicit))
+    from agent.auxiliary_unavailable import ProviderNotConfiguredError, no_provider_message_for_profile
+    raise ProviderNotConfiguredError(no_provider_message_for_profile() or (
+        "No LLM provider configured. Run `hermes model` to "
+        "select a provider, or run `hermes setup` for first-time "
+        "configuration."))
 
 
 def bind_init_fallback_runtime(agent) -> None:

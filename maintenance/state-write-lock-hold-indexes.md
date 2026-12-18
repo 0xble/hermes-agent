@@ -90,8 +90,8 @@ work removed. Live latency also depends on storage and process scheduling.
 
 ## Source surfaces
 
-`hermes_state_keys.py`, `hermes_state_common.py`, `hermes_state_local.py`, `hermes_state_mutation_retirement.py`,
-`gateway/session_ingress_media.py`, `hermes_state.py`, `hermes_state_sessions.py`,
+`hermes_state_keys.py`, `persistence/sqlite/_schema_ddl.py`, `persistence/sqlite/authority/_local.py`, `persistence/sqlite/conversation/_store/retirement.py`,
+`gateway/session_ingress_media.py`, `hermes_state.py`, `persistence/sqlite/conversation/_store/sessions.py`,
 `persistence/sqlite/workers/_context.py`, `persistence/sqlite/conversation/_store/worker_lifecycle.py`,
 `gateway/run.py`, `tools/results.py` and the contract tests below.
 

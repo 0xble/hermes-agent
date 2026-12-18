@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import sqlite3
 
-from hermes_state_incognito import WITHHELD
+from hermes_state_transactions import DEFERRED
 from typing import Mapping, Optional, Sequence
 
 from persistence import CompressionPublishRefused, Conflict, MessageId, SessionId
@@ -71,7 +71,7 @@ class SQLiteLineageRepository:
                 if type(exc) is not RuntimeError:
                     raise
                 raise CompressionPublishRefused(parent_session_id, str(exc)) from exc
-        if published is WITHHELD:  # a private session: nothing was published
+        if published is DEFERRED:
             return ()
         return tuple(_stamp(message, {}) for message in messages)
 

@@ -30,9 +30,9 @@ No new schema, background reconciler, timeout, service or retention policy is re
 
 ## Porting Boundary
 
-The fork implementation is [0xble/hermes-agent#853](https://github.com/0xble/hermes-agent/pull/853). Its incremental planning machinery predates this change and is not present in the fetched upstream revision `c714c42431e518fcd1c8870eff5c667d5de33b57`.
+The fork implementation is [0xble/hermes-agent#853](https://github.com/0xble/hermes-agent/pull/853). Its incremental planning machinery predates this change and is separate from the [upstream reconciliation method](https://github.com/NousResearch/hermes-agent/blob/bfc3c81caa2837c53baa6930c3c9a458b1c0acc0/persistence/sqlite/conversation/_store/messages.py#L1213).
 
-For upstream, port the bounded payload reader and batched repair writer into `hermes_state_messages.py::_reconcile_display_orders` first. That upstream method still streams 1,000-row payload pages and applies repairs through `executemany`. The full incremental planner is not required to remove those handoffs. Do not cherry-pick the fork's mixin blindly.
+For upstream, port the bounded payload reader and batched repair writer into `persistence/sqlite/conversation/_store/messages.py::_reconcile_display_orders` first. That upstream method still streams 1,000-row payload pages and applies repairs through `executemany`. The independent change lives in `persistence/sqlite/conversation/_store/display_fold.py` on the fork.
 
 Searches of upstream PRs for `display fold`, `display_index`, `write lock`, `sqlite compaction` and `GIL display` found related display correctness work, but no equivalent batched display-repair implementation. Existing [content-rewrite reconciliation work](https://github.com/NousResearch/hermes-agent/pull/129592) remains a correctness constraint.
 
@@ -45,4 +45,4 @@ Searches of upstream PRs for `display fold`, `display_index`, `write lock`, `sql
 - Large-payload tests retain the legacy display-read memory bound and check progress through oversized, sparse and unordered stale-row selections.
 - The load harness runs real archive, FTS and commit work under 1 CPU-bound Python thread. It alternates pinned baseline/candidate pairs, checks the stored fold after every sample, retains raw measurements, and reports nearest-rank p99 writer hold separately from API latency.
 
-The reproducible harness is [`scripts/bench_display_writer_hold.py`](../scripts/bench_display_writer_hold.py). Synthetic results do not establish live p99 for a large or cold database.
+The [historical writer-hold harness](https://github.com/0xble/hermes-agent/blob/7f72c289f09790920610b600bf82c706bd47af72/scripts/bench_display_writer_hold.py) runs with the store from that same commit. Synthetic results do not establish live p99 for a large or cold database.

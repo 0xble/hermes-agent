@@ -1,4 +1,4 @@
-"""Contract for the single-entry routing reads and the active-turn marker clear zero-cut busy routing uses."""
+"""Single-entry routing reads and token-matched clearing of active-turn markers."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ def test_load_routing_entry_reads_one_stored_entry(backend, scope_a):
 
 
 def test_clear_routing_active_turn_is_a_compare_and_swap(backend, scope_a):
-    """CONTRACT: only the named token's marker clears (token, start stamp, owner pid and slot); a newer token or a
+    """CONTRACT: only the named token's marker clears (token, start stamp, legacy owner PID and slot); a newer token or a
     missing entry is left alone and reads False; the rest of the entry is kept."""
     routing = backend.open(scope_a).routing
     entry = {"session_id": "s", "active_turn_token": "t1", "active_turn_started_at": 1.0,

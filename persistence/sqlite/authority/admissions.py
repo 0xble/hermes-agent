@@ -18,6 +18,7 @@ from persistence.authority.admissions import (
     CapturedResult,
     AdmissionGate,
     ClaimedAdmission,
+    GoalContinuation,
     GoalWaitAck,
     QueuedFold,
     QueuedReplacement,
@@ -78,7 +79,7 @@ class SQLiteAdmissionRepository:
               replaces: QueuedReplacement | None = None, supersedes: str | None = None,
               api_target: ApiTargetClaim | None = None, rewrite: TranscriptRewrite | None = None,
               hosted: HostedMemberGuard | None = None, fold: QueuedFold | None = None,
-              goal_wait: GoalWaitAck | None = None, unique_request: bool = False) -> tuple[AdmissionRecord, bool]:
+              goal_wait: GoalWaitAck | GoalContinuation | None = None, unique_request: bool = False) -> tuple[AdmissionRecord, bool]:
         with refused():
             row, created = store.admit_session_input(
                 self._store.holder(), epoch=epoch, principal_id=principal_id, session_id=session_id,
@@ -162,10 +163,20 @@ class SQLiteAdmissionRepository:
                                                    new_target=new_target)
 
     def defer_refused(self, *, epoch: int, admission_id: str, generation: int, retried: bool,
-                      stop_accepted: Callable[[], bool]) -> bool:
+                      stop_accepted: Callable[[], bool], exhaustion_due_at: float | None = None,
+                      since: float | None = None, transcript_mark: int | None = None) -> bool:
         with refused():
             return retry.defer_refused(self._store.holder(), epoch=epoch, admission_id=admission_id,
-                                       generation=generation, retried=retried, stop_accepted=stop_accepted)
+                                       generation=generation, retried=retried, stop_accepted=stop_accepted,
+                                       exhaustion_due_at=exhaustion_due_at, since=since, transcript_mark=transcript_mark)
+
+    def record_retry_stop(self, *, epoch: int, key: str, stamp: float) -> None:
+        with refused():
+            retry.record_retry_stop(self._store.holder(), epoch=epoch, key=key, stamp=stamp)
+
+    def retry_view(self, *, admission_id: str, keys: Sequence[str]) -> tuple[Mapping[str, Any], Mapping[str, float]]:
+        with refused():
+            return retry.retry_view(self._store.holder(), admission_id=admission_id, keys=keys)
 
     def clear_retry_clock(self, *, epoch: int, admission_id: str) -> None:
         with refused():

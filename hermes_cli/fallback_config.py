@@ -377,6 +377,21 @@ def get_cron_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any
     # alias table, which lives outside the cron block.
     return get_fallback_chain({**config, "fallback_providers": declared, "fallback_model": None})
 
+def review_fallback_chain(
+    chain: list[dict[str, Any]] | None, primary_provider: str | None,
+) -> list[dict[str, Any]] | None:
+    """Filter after alias expansion. MoA advisor spend can be lost when the aggregator fails over."""
+    if not chain:
+        return None
+    if (primary_provider or "").strip().lower() == "moa":
+        logger.warning("Review fallback_chain ignored: a MoA review primary does not fail over")
+        return None
+    kept = [entry for entry in chain if str(entry.get("provider") or "").strip().lower() != "moa"]
+    if len(kept) != len(chain):
+        logger.warning("Review fallback_chain: MoA entries are not review spares and were dropped")
+    return kept or None
+
+
 def scoped_fallback_chain(
     inherited: list[dict[str, Any]] | None, declared: Any, *, pinned: bool, owner: str,
 ) -> list[dict[str, Any]] | None:

@@ -18,7 +18,7 @@ this guard merely because test imports or PID-record checks become stricter.
 ## Adoption Rules
 
 Preserve `gateway/runtime_ownership.py::assert_runtime_epoch_owner` around the
-complete `hermes_state_runtime.py::begin_runtime_epoch` write. Authority comes
+complete `persistence/sqlite/authority/_runtime_ends.py::begin_runtime_epoch` write. Authority comes
 from the calling process's exact resolved-home reservation or the current
 thread's active exclusive-maintenance reservation. Reservation release must not
 race the write. A PID record, endpoint ticket, host lock, or another process's
@@ -51,8 +51,7 @@ calling-process ownership at the epoch writer and the regression passes without
 the fork guard. Retain temporary-home reservations in tests unless the upstream
 fixture contract supplies them.
 
-Main's foreign-owner and zero-cut successor checks remain additional refusal
-conditions, not permission to skip this reservation. Keep new test fixtures on
+A foreign owner or an uninspectable lock still blocks a claim. Keep new test fixtures on
 the same real temporary-home helper, and retain `HERMES_TEST_ISOLATION` across
 peer launch allowlists so asynchronous authority startup can reserve its home.
 

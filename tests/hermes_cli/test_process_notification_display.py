@@ -27,7 +27,8 @@ def _event(sid, exit_code, command="cd /tmp && bash long-build.sh"):
 @pytest.mark.parametrize("mode", ["concise", "off"])
 def test_cli_survivor_batch_renders_after_drain(tmp_path, monkeypatch, mode):
     home = tmp_path / "home"
-    monkeypatch.setattr("terminal_backends.process_registry.get_hermes_home", lambda: home)
+    # The producer and the draining registry must see the same profile.
+    monkeypatch.setenv("HERMES_HOME", str(home))
     registry = ProcessRegistry()
     session = ProcessSession(
         id="proc_cli_survivor", command="make test", task_id="display-session",

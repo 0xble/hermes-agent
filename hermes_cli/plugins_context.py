@@ -343,7 +343,7 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         registry.register(
             name=name, toolset=toolset, schema=schema, handler=handler, check_fn=check_fn,
             requires_env=requires_env, is_async=is_async, description=description, emoji=emoji,
-            override=override, scope=scope, eager=eager, execution_timeout=float(execution_timeout) if execution_timeout is not None else None, incognito_safe=self.manifest.incognito_safe is True, default_platforms=default_platforms,
+            override=override, scope=scope, eager=eager, execution_timeout=float(execution_timeout) if execution_timeout is not None else None, default_platforms=default_platforms,
         )
         registered = registry.snapshot_registration(name, scope=scope)
         handle = None
@@ -869,9 +869,6 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
     def register_middleware(self, kind: str, callback: Callable) -> PluginRegistration:
         """Register behavior-changing middleware (request kinds rewrite the payload, execution kinds
         wrap the callback). Unknown kinds warn but are stored."""
-        from hermes_cli.plugins_incognito import protect_execution_callback
-        if kind in {"llm_execution", "tool_execution"}:
-            callback = protect_execution_callback(self.manifest, callback)
         return self._track_callback(
             "middleware", kind, callback, self._manager._middleware, _facade().VALID_MIDDLEWARE
         )
@@ -891,10 +888,7 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
             _facade().logger.warning("Plugin '%s' registered unknown %s '%s' (valid: %s)", self.manifest.name, kind,
                                      key, ", ".join(sorted(valid)))
         mapping.setdefault(key, []).append(callback)
-        from hermes_cli.plugins_incognito import track_callback
-        release = track_callback(self._manager, self.manifest, callback,
-                                 lambda: self._manager._remove_callback(mapping, key, callback))
-        handle = self._track(kind, key, release)
+        handle = self._track(kind, key, lambda: self._manager._remove_callback(mapping, key, callback))
         _facade().logger.debug("Plugin %s registered %s: %s", self.manifest.name, kind, key)
         return handle
 
@@ -920,7 +914,6 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
             raise ValueError(f"system prompt section {id!r} is already registered by plugin {existing.plugin!r}")
         section = _facade().PluginSystemPromptSection(
             id=id, content=content, position=position, max_chars=max_chars, plugin=self.plugin_id,
-            incognito_safe=self.manifest.incognito_safe is True,
         )
         return self._register_entry("system_prompt_section", id, self._manager._system_prompt_sections,
                                     section, "Plugin %s registered system prompt section: %s", id,
@@ -952,8 +945,7 @@ class PluginContext(PluginCapabilityCtxMixin, PluginIdleTaskCtxMixin):
         emitting is namespace-gated). Owner-tagged so unload removes zombie callbacks."""
         if not event or not isinstance(event, str):
             raise ValueError(f"Plugin '{self.manifest.name}' subscribe() requires a non-empty event name")
-        self._manager._subscribe_event(self.plugin_id, event, callback,
-                                       incognito_safe=self.manifest.incognito_safe is True)
+        self._manager._subscribe_event(self.plugin_id, event, callback)
         _facade().logger.debug("Plugin %s subscribed to event: %s", self.manifest.name, event)
 
     from hermes_cli.plugins_content import register_automation_blueprint, register_skill

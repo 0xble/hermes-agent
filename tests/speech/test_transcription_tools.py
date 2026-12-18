@@ -159,8 +159,8 @@ class TestExplicitProviderRespected:
 
     def test_seeded_local_without_stored_selection_autodetects(self, monkeypatch):
         """The DEFAULT_CONFIG-seeded stt.provider: local (no raw-config
-        selection) is treated as never-configured: autodetect runs instead of
-        hard-pinning to a missing local backend."""
+        selection) is treated as never-configured: autodetect runs, and a Groq
+        key alone never makes it pick the paid API."""
         monkeypatch.setenv("GROQ_API_KEY", "gsk-test")
         with patch("speech.transcription.transcriber._HAS_FASTER_WHISPER", False), \
              patch("speech.transcription.transcriber._has_local_command", return_value=False), \
@@ -168,7 +168,7 @@ class TestExplicitProviderRespected:
              patch("speech.transcription.transcriber.read_selection", return_value=None), \
              patch("speech.transcription.transcriber._HAS_OPENAI", True):
             from speech.transcription.transcriber import _get_provider
-            assert _get_provider({"provider": "local"}) == "groq"
+            assert _get_provider({"provider": "local"}) == "none"
 
     def test_explicit_local_uses_local_command_fallback(self, monkeypatch):
         """Local-to-local_command fallback is fine — both are local."""
@@ -182,7 +182,7 @@ class TestExplicitProviderRespected:
             assert result == "local_command"
 
 
-    def test_auto_detect_prefers_groq_over_openai(self, monkeypatch):
+    def test_auto_detect_never_bills_groq_or_openai_keys(self, monkeypatch):
         monkeypatch.setenv("GROQ_API_KEY", "gsk-test")
         monkeypatch.setenv("OPENAI_API_KEY", "sk-real-key")
         with patch("speech.transcription.transcriber._HAS_FASTER_WHISPER", False), \
@@ -190,7 +190,7 @@ class TestExplicitProviderRespected:
              patch("speech.transcription.transcriber._HAS_OPENAI", True):
             from speech.transcription.transcriber import _get_provider
             result = _get_provider({})
-            assert result == "groq"
+            assert result == "none"
 
 
 # ============================================================================
@@ -533,7 +533,7 @@ class TestTranscribeLocalExtended:
         import platform
         if platform.machine().lower() not in {"arm64", "aarch64"}:
             pytest.skip("requires native Apple Silicon")
-        from tools.transcription_local import _load_local_whisper_model
+        from speech.transcription.local import _load_local_whisper_model
         with patch("faster_whisper.WhisperModel") as model:
             _load_local_whisper_model("base", device="cpu", compute_type="float32")
         model.assert_called_once_with("base", local_files_only=True, device="cpu", compute_type="int8")
@@ -807,8 +807,8 @@ class TestGetProviderMistral:
             from speech.transcription.transcriber import _get_provider
             assert _get_provider({"provider": "mistral"}) == "none"
 
-    def test_auto_detect_mistral_after_openai(self, monkeypatch):
-        """Auto-detect: mistral is tried after openai when both are unavailable."""
+    def test_auto_detect_never_bills_mistral_key(self, monkeypatch):
+        """A mistral key alone never selects it: unset is Nous-or-local only."""
         monkeypatch.delenv("GROQ_API_KEY", raising=False)
         monkeypatch.delenv("VOICE_TOOLS_OPENAI_KEY", raising=False)
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -818,7 +818,8 @@ class TestGetProviderMistral:
              patch("speech.transcription.transcriber._HAS_OPENAI", False), \
              patch("speech.transcription.transcriber._HAS_MISTRAL", True):
             from speech.transcription.transcriber import _get_provider
-            assert _get_provider({}) == "mistral"
+            assert _get_provider({}) == "none"
+            assert _get_provider({"provider": "mistral"}) == "mistral"
 
 # ============================================================================
 # transcribe_audio — Mistral dispatch
@@ -1042,8 +1043,8 @@ class TestTranscribeXAI:
 class TestGetProviderXAI:
     """xAI-specific provider selection tests."""
 
-    def test_auto_detect_xai_after_mistral(self, monkeypatch):
-        """Auto-detect: xai is tried after mistral when all above are unavailable."""
+    def test_auto_detect_never_bills_xai_key(self, monkeypatch):
+        """A xai key alone never selects it: unset is Nous-or-local only."""
         monkeypatch.delenv("GROQ_API_KEY", raising=False)
         monkeypatch.delenv("VOICE_TOOLS_OPENAI_KEY", raising=False)
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -1054,7 +1055,8 @@ class TestGetProviderXAI:
              patch("speech.transcription.transcriber._HAS_OPENAI", False), \
              patch("speech.transcription.transcriber._HAS_MISTRAL", False):
             from speech.transcription.transcriber import _get_provider
-            assert _get_provider({}) == "xai"
+            assert _get_provider({}) == "none"
+            assert _get_provider({"provider": "xai"}) == "xai"
 
 # ============================================================================
 # transcribe_audio — xAI dispatch
@@ -1135,8 +1137,8 @@ class TestTranscribeElevenLabs:
 class TestGetProviderElevenLabs:
     """ElevenLabs-specific provider selection tests."""
 
-    def test_auto_detect_elevenlabs_after_xai(self, monkeypatch):
-        """Auto-detect: elevenlabs is tried after xai when all above are unavailable."""
+    def test_auto_detect_never_bills_elevenlabs_key(self, monkeypatch):
+        """A elevenlabs key alone never selects it: unset is Nous-or-local only."""
         monkeypatch.delenv("GROQ_API_KEY", raising=False)
         monkeypatch.delenv("VOICE_TOOLS_OPENAI_KEY", raising=False)
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
@@ -1148,7 +1150,8 @@ class TestGetProviderElevenLabs:
              patch("speech.transcription.transcriber._HAS_OPENAI", False), \
              patch("speech.transcription.transcriber._HAS_MISTRAL", False):
             from speech.transcription.transcriber import _get_provider
-            assert _get_provider({}) == "elevenlabs"
+            assert _get_provider({}) == "none"
+            assert _get_provider({"provider": "elevenlabs"}) == "elevenlabs"
 
 # ============================================================================
 # transcribe_audio — ElevenLabs dispatch
@@ -1551,7 +1554,8 @@ class TestLocalModelLock:
 class TestLocalBaseUrlNoApiKey:
     """#25193 — empty api_key with a local base_url should not raise."""
 
-    def test_local_base_url_returns_placeholder_key(self):
+    def test_local_base_url_returns_placeholder_key(self, monkeypatch):
+        monkeypatch.setattr("tools.tool_backend_helpers.read_selection", lambda *_a, **_k: "openai")  # an explicit OpenAI pick
         from speech.transcription.transcriber import _resolve_openai_audio_client_config
         with patch(
             "speech.transcription.transcriber._load_stt_config",

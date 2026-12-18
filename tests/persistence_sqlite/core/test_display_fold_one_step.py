@@ -10,7 +10,9 @@ import hashlib
 import random
 import sqlite3
 
-from hermes_state_display_fold import _DISPLAY_FOLD_COLUMNS_SQL, DisplayFoldMixin, fold_rows
+from persistence.sqlite.conversation._store.display_fold import (
+    _DISPLAY_FOLD_COLUMNS_SQL, _visible_display_index, fold_rows,
+)
 from persistence.sqlite.conversation._store.identity import display_identity
 
 
@@ -19,13 +21,15 @@ def _table():
     conn.row_factory = sqlite3.Row
     conn.execute(
         "CREATE TABLE messages (id INTEGER PRIMARY KEY, role, content, timestamp, tool_call_id, tool_calls, "
-        "tool_name, display_kind, display_metadata, display_order, display_identity)")
+        "tool_name, display_kind, display_metadata, display_order, display_identity, api_content)")
     rng = random.Random(7)
     values = [None, "", "é \x00\x1f\"\\ 😀 text", "x" * 5000, b"\x00\xff" * 20, b"", 0, -1, 2**63 - 1,
               -(2**63), 1.0, 0.1, 1 / 3, 2.0**-1074, 1.7976931348623157e308, 0.0, -0.0, float(2**53 + 1)]
     for row_id in range(1, 400):
-        cells = [rng.choice(values) if rng.random() < 0.5 else rng.uniform(1.6e9, 1.8e9) for _ in range(10)]
-        conn.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?)", (row_id, *cells))
+        cells = [rng.choice(values) if rng.random() < 0.5 else rng.uniform(1.6e9, 1.8e9) for _ in range(11)]
+        if row_id % 3 == 0:
+            cells[6] = "steer"
+        conn.execute("INSERT INTO messages VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (row_id, *cells))
     return conn
 
 
@@ -34,6 +38,8 @@ def test_one_step_rows_equal_cursor_rows_in_value_type_and_order():
     expected = [dict(row) for row in conn.execute(f"{_DISPLAY_FOLD_COLUMNS_SQL} ORDER BY id")]
     got = fold_rows(conn, f"{_DISPLAY_FOLD_COLUMNS_SQL} WHERE id > ? ORDER BY id DESC", (0,))
     assert [row["id"] for row in got] == [row["id"] for row in expected]
+    assert any(row["display_kind"] == "steer" and row["api_content"] is not None for row in got)
+    assert all(row["api_content"] is None for row in got if row["display_kind"] != "steer")
     for want, have in zip(expected, got):
         assert {k: (type(v), repr(v)) for k, v in have.items()} == {k: (type(v), repr(v)) for k, v in want.items()}
 
@@ -59,7 +65,7 @@ def test_a_page_without_real_zeros_is_one_row_step():
     conn.row_factory = sqlite3.Row
     conn.execute(
         "CREATE TABLE messages (id INTEGER PRIMARY KEY, role, content, timestamp, tool_call_id, tool_calls, "
-        "tool_name, display_kind, display_metadata, display_order, display_identity)")
+        "tool_name, display_kind, display_metadata, display_order, display_identity, api_content)")
     conn.executemany("INSERT INTO messages (id, role, content, timestamp) VALUES (?, 'user', ?, ?)",
                      [(i, f"m{i}", 1.7e9 + i) for i in range(1, 1001)])
     counting = _CountingConn(conn)
@@ -96,7 +102,7 @@ def test_in_lock_display_index_is_one_row_step_per_index(tmp_path):
             expected = sorted(tuple(row) for row in conn.execute(
                 "SELECT id, display_identity, display_order FROM messages WHERE session_id = ?", (sid,)))
             counting = _CountingConn(conn)
-            got = DisplayFoldMixin._visible_display_index(db, counting, sid)
+            got = _visible_display_index(db, counting, sid)
         assert [tuple(row) for row in got] == expected
         assert counting.rows_stepped == 2
     finally:

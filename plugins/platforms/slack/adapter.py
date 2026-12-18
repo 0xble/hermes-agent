@@ -1004,9 +1004,6 @@ _SLACK_EXT_TO_AUDIO_MIME = {
     ".aac": "audio/aac", ".flac": "audio/flac"}
 
 
-_SLACK_MAX_DOCUMENT_BYTES = 20 * 1024 * 1024
-
-
 def _resolve_slack_audio_ext(file_obj: dict[str, Any], mimetype: str) -> str:
     """Pick a cache extension matching an inbound audio file's bytes.
     Order: STT-accepted filename ext → mimetype lookup → ``.m4a``. Never ``.ogg``: OpenAI rejects
@@ -4341,13 +4338,14 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
         return channel_context, thread_root_media_urls, thread_root_media_types
 
     @staticmethod
-    def _media_message_type(media_types: list[str]) -> MessageType:
-        """PHOTO/VIDEO/VOICE/DOCUMENT by the first matching media prefix; TEXT when none."""
+    def _media_message_type(media_types: list[str], *, voice_clip: bool = True) -> MessageType:
+        """PHOTO/VIDEO/VOICE/DOCUMENT by the first matching media prefix; TEXT when none. Audio is
+        VOICE (speech-to-text) for a recorded clip and AUDIO (an audio file attachment) otherwise."""
         if not media_types:
             return MessageType.TEXT
         for prefix, kind in (
             ("image/", MessageType.PHOTO), ("video/", MessageType.VIDEO),
-            ("audio/", MessageType.VOICE)):
+            ("audio/", MessageType.VOICE if voice_clip else MessageType.AUDIO)):
             if any(m.startswith(prefix) for m in media_types):
                 return kind
         return MessageType.DOCUMENT
@@ -4684,7 +4682,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
         unfurls, file text, history) must never mutate arguments."""
         if is_command_text:
             text = command_probe_text
-        msg_type = MessageType.COMMAND if is_command_text else self._media_message_type(media_types)
+        voice_clip = any(_is_slack_voice_clip(f) for f in event.get("files") or () if isinstance(f, dict))
+        msg_type = MessageType.COMMAND if is_command_text else self._media_message_type(media_types, voice_clip=voice_clip)
         user_name = await self._resolve_user_name(user_id, chat_id=channel_id, team_id=team_id)
         channel_name = await self._resolve_channel_name(channel_id, team_id=team_id)
         if is_dm and thread_ts and msg_type != MessageType.COMMAND:  # titles the AI Agent Messages tab
@@ -4827,13 +4826,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
         if file_size is not None and file_size < 0:
             logger.warning("[Slack] Document has invalid size metadata: %s", file_size)
             return None
-        if file_size is not None and file_size > _SLACK_MAX_DOCUMENT_BYTES:
+        if file_size is not None and file_size > _SLACK_INBOUND_DOCUMENT_MAX_BYTES:
             logger.warning("[Slack] Document too large: %s", file_size)
             return None
-        if file_size is not None and file_size > _SLACK_INBOUND_DOCUMENT_MAX_BYTES:
-            raise _SlackInboundFileTooLarge(
-                f"Slack attachment {attachment_label(f)} exceeds the "
-                f"{_SLACK_INBOUND_DOCUMENT_MAX_BYTES // (1024 * 1024)} MB inbound document limit.")
         raw_bytes = await self._download_slack_file_bytes(
             url, team_id=team_id, max_bytes=_SLACK_INBOUND_DOCUMENT_MAX_BYTES)
         cached_path = await cache_document_from_bytes_async(
@@ -4893,12 +4888,12 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
                     notices.append(marker)
                     raw_size = f.get("size")
                     try:
-                        oversized = raw_size not in (None, "") and int(raw_size) > _SLACK_MAX_DOCUMENT_BYTES
+                        oversized = raw_size not in (None, "") and int(raw_size) > _SLACK_INBOUND_DOCUMENT_MAX_BYTES
                     except (TypeError, ValueError):
                         oversized = False
                     if oversized:
                         notices.append(skipped_attachment_notice(
-                            "Slack", attachment_label(f), raw_size, _SLACK_MAX_DOCUMENT_BYTES, mimetype))
+                            "Slack", attachment_label(f), raw_size, _SLACK_INBOUND_DOCUMENT_MAX_BYTES, mimetype))
                     else:
                         notices.append(
                             f"Slack attachment {attachment_label(f)} was not cached because its "

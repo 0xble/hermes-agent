@@ -432,11 +432,10 @@ def _pet_changed_payload() -> dict:
     return {"enabled": False}
 
 
-# path -> ((file identity, database/WAL mtime), session-table digest, incremental projection).
-# Journal-backed stores read only changed session rows after the first scan. The mtime guard keeps the
-# normal 0.5 s watch pass stat-only; SQLite is read only after another process actually commits (and
-# for ``utils.RACY_MTIME_WINDOW_NS`` after it, see _settled_mtime).
-_sessions_db_sig_cache: dict[str, tuple[object, tuple | None, object]] = {}
+# path -> ((file identity, database/WAL mtime), signature, whether that is a fallback). The
+# mtime guard keeps the normal 0.5 s watch pass stat-only; the store is read only after another process
+# actually commits (and for ``utils.RACY_MTIME_WINDOW_NS`` after it, see _settled_mtime).
+_sessions_db_sig_cache: dict[str, tuple[object, tuple | None, bool]] = {}
 
 
 _MTIME_FALLBACK = "mtime-fallback"
@@ -503,46 +502,11 @@ def _session_db_content_sig(db_path: Path):
     database mtime directly therefore emits sessions.changed while no session
     changed (#98005). Cache behind the DB/WAL mtime, then inspect only the
     sessions columns that drive Desktop projections. Legacy stores safely use
-    the subset of columns they have.
+    the subset of columns they have. A failed read after a good digest keeps it:
+    digest -> mtime -> digest would broadcast twice.
     """
-    mtime = _newest_mtime_ns((db_path, db_path.with_name(f"{db_path.name}-wal")))
-    cache_key = str(db_path)
-    cached = _sessions_db_sig_cache.get(cache_key)
-
-    if cached is not None and cached[0] == mtime:
-        return cached[1]
-    if not db_path.exists():
-        _sessions_db_sig_cache[cache_key] = (mtime, None, None)
-
-        return None
-
-    conn = None
-    revision = None
-    try:
-        from hermes_state import _connect_tracked_db
-        from sqlite_support import read_only_db_uri
-        from hermes_state_session_signature import session_content_signature
-
-        conn = _connect_tracked_db(read_only_db_uri(db_path), tracking_path=db_path,
-                                   uri=True, timeout=0.05)
-        # Journal bounds, changed rows and the digest must share one snapshot.
-        conn.execute("BEGIN")
-        signature, revision = session_content_signature(conn, db_path, cached[2] if cached else None)
-        if signature is None:
-            signature = ("mtime-fallback", mtime)
-    except Exception:
-        # A busy/locked read after a good one keeps the last digest and leaves the cached mtime
-        # stale so the next pass re-reads: digest -> mtime -> digest would broadcast twice.
-        if cached is not None and cached[1] is not None and cached[1][0] != "mtime-fallback":
-            return cached[1]
-        signature = ("mtime-fallback", mtime)
-    finally:
-        if conn is not None:
-            conn.close()
-
-    _sessions_db_sig_cache[cache_key] = (_settled_mtime(mtime), signature, revision)
-
-    return signature
+    return _db_content_sig(
+        db_path, _sessions_db_sig_cache, _session_rows_sig, fallback=lambda mtime: (_MTIME_FALLBACK, mtime))
 
 
 # Filesystem timestamps come from a coarse clock (~4 ms ticks; whole seconds on some filesystems) and
@@ -658,10 +622,10 @@ def _sessions_sig():
 def _seed_sessions_fingerprints(sigs: dict) -> None:
     """Populate initial row fingerprints once at watcher seed so the first post-boot write
     attributes exact changed ``session_id``s without scanning on idle or heartbeat ticks."""
-    from tui_gateway.change_notice_log import read_session_fingerprints
+    from tui_gateway.change_notice_log import seed_session_baseline
 
     for entry in sigs.values():
-        entry.fingerprints = {} if entry.sig is None else read_session_fingerprints(entry.db_path)
+        seed_session_baseline(entry)
 
 
 def _sessions_changed_payload(before: dict, after: dict) -> dict | None:
@@ -677,7 +641,7 @@ def _sessions_changed_payload(before: dict, after: dict) -> dict | None:
         curr = after.get(profile)
         if prev == curr:
             if prev is not None and curr is not None:
-                curr.fingerprints = prev.fingerprints
+                curr.inherit_baseline(prev)
             continue
         if prev is None and curr is not None and curr.sig is None:
             curr.fingerprints = {}
@@ -734,6 +698,16 @@ def _projects_changed_payload(before: dict, after: dict) -> dict | None:
     }
 
 
+def _model_catalog_sig() -> tuple:
+    """mtimes of each watched profile's cached model catalog manifest and of the OpenRouter list
+    filtered from it. The manifest moves only when a fetch replaces it (a 304 renews a sidecar and
+    leaves the file alone); the OpenRouter list is rebuilt in the background after that, so an open
+    picker re-reads twice."""
+    return tuple(sorted((profile, *(_watcher_mtime_ns(root / "cache" / name)
+                                    for name in ("model_catalog.json", "openrouter_curated_catalog.json")))
+                        for profile, root in _watched_profile_homes().items()))
+
+
 def _pairing_sig():
     """Per-file stat signature of every profile's pairing ledgers (legacy ``pairing/`` and
     ``platforms/pairing/``): the gateway process writes pending codes, so the files are the only
@@ -788,9 +762,9 @@ def _bot_relay_outbox_sig():
     global _bot_relay_outbox_seen
     # Local on purpose: bots.relay pulls ~55 modules (~24 ms) that importing change_watcher does not
     # load today; after the first poll this is a sys.modules lookup.
-    from bots.relay import OUTBOX_DIR, relay_mailbox_root, relay_root
+    from bots.relay import OUTBOX_DIR, relay_root
     with contextlib.suppress(OSError):
-        for entry in (relay_root(relay_mailbox_root(_watcher_home())) / OUTBOX_DIR).iterdir():
+        for entry in (relay_root(_watcher_home()) / OUTBOX_DIR).iterdir():
             if entry.name.endswith(".json"):
                 _bot_relay_outbox_seen = max(_bot_relay_outbox_seen, _watcher_mtime_ns(entry) or 0)
     return _bot_relay_outbox_seen or None
@@ -955,6 +929,8 @@ _CHANGE_WATCHES: dict[str, tuple[float, Any, Any] | tuple[float, Any, Any, Any]]
     "projects.changed": (2.0, _projects_sig, dict, _projects_changed_payload),
     "pairing.changed": (2.0, _pairing_sig, dict),
     "skills.changed": (5.0, _skills_sig, dict, _skills_changed_payload),
+    # A stale /model open revalidates the manifest off-thread; an open picker re-reads model.options on this.
+    "model_catalog.changed": (2.0, _model_catalog_sig, dict),
     # 1s so a queued DM envelope reaches the Desktop's push-triggered drain fast.
     "bot_relay.outbox.pending": (1.0, _bot_relay_outbox_sig, dict),
     # An open room view re-reads its log delta + status on this; its slow poll is only the backstop.
@@ -1091,6 +1067,9 @@ def _ensure_skin_watcher() -> None:
     if _skin_watcher_started:
         return
     _skin_watcher_started = True
+    # Startup can warm the catalog before the first tick, which otherwise seeds silently.
+    with contextlib.suppress(OSError, RuntimeError):
+        _change_sigs["model_catalog.changed"] = _model_catalog_sig()
     _note_skin_broadcast()  # seed the baseline so only a real change repaints
 
     def _loop() -> None:

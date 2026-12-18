@@ -27,7 +27,6 @@ from persistence.gateway.routing import (
     END_REASON_SUPERSEDED_BY_REPAIR,
     ORPHAN_ADOPTION_MAX_GAP_S,
     PEER_RESET_END_REASONS,
-    TOPIC_ICON_HISTORY_LIMIT,
     TOPIC_SCHEMA_META_KEY,
     NeverActivePrune,
     NeverActiveSession,
@@ -206,8 +205,8 @@ class InMemoryRoutingRepository:
         self._index()[routing_scope] = {key: StoredRoute.of(key, text) for key, text in rows if key not in skipped}
         return skipped
 
-    def apply_routing_delta(self, upserts: Mapping[str, str], removed: Iterable[str], *, routing_scope: str = "",
-                            held: set[str] | None = None) -> set[str] | None:
+    def apply_routing_delta(self, upserts: Mapping[str, str], removed: Iterable[str], *,
+                            routing_scope: str = "") -> set[str] | None:
         now = time.time()
         upserts = {key: text for key, text in upserts.items() if key and text}
         index = self._index().setdefault(routing_scope, {})
@@ -831,18 +830,5 @@ class InMemoryRoutingRepository:
 
     def get_topic_icon_state(self, *, chat_id: str, thread_id: str, profile_name: str = "default") -> TopicIconState | None:
         return self._store().get("topic_icons", {}).get((normalize_topic_profile_name(profile_name), str(chat_id), str(thread_id)))
-
-    def record_topic_icon_history(self, *, chat_id: str, emoji: str, custom_emoji_id: str | None = None,
-                                  profile_name: str = "default") -> None:
-        history: dict = self._store().setdefault("topic_icon_history", {})
-        picks = history.setdefault((normalize_topic_profile_name(profile_name), str(chat_id)), [])
-        picks.insert(0, str(emoji))
-        del picks[TOPIC_ICON_HISTORY_LIMIT:]
-
-    def recent_topic_icons(self, *, chat_id: str, limit: int = TOPIC_ICON_HISTORY_LIMIT,
-                           profile_name: str = "default") -> tuple[str, ...]:
-        picks = self._store().get("topic_icon_history", {}).get((normalize_topic_profile_name(profile_name), str(chat_id)), [])
-        return tuple(picks[:max(1, int(limit))])
-
 
 register_repository("routing", InMemoryRoutingRepository)

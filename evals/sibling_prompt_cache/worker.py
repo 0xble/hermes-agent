@@ -45,7 +45,7 @@ from run_agent import AIAgent
 from agent.subagents.spawn import delegate_task
 
 calls = []
-_orig = trc.record_response_usage
+_orig = trc.bill_response
 
 
 def _rec(agent, *a, **k):
@@ -56,7 +56,7 @@ def _rec(agent, *a, **k):
     return out
 
 
-trc.record_response_usage = _rec
+trc.bill_response = _rec
 
 parent = AIAgent(base_url=URL, api_key=KEY, provider=PROVIDER, api_mode=API_MODE, model=MODEL, quiet_mode=True,
                  platform="cli", session_db=SessionDB(db_path=Path(home) / "state.db"),

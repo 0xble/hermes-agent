@@ -569,7 +569,6 @@ async def test_wait_spool_follows_inbound_exit_intent(monkeypatch, tmp_path, exi
     from tests.gateway.test_stop_pauses_goal_and_holds_wakes import _runner
 
     runner, adapter, source, key, session_id = await _runner(monkeypatch)
-    runner._mark_attended_user_activity = AsyncMock(return_value=False)
     runner._run_post_turn_hooks = AsyncMock()
     adapter._message_handler = runner._handle_stop_command
     event = _event()

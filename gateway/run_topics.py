@@ -20,7 +20,6 @@ from gateway.config import Platform
 from gateway.platforms.base import _prefix_within_utf16_limit, utf16_len
 from gateway.platforms.event import MessageEvent
 from gateway.session import SessionSource
-from persistence.gateway.routing import TOPIC_ICON_HISTORY_LIMIT
 from gateway.session_identity import replace_source
 from persistence import TopicAlreadyLinked
 from utils import is_truthy_value
@@ -672,8 +671,8 @@ class GatewayTopicThreadsMixin:
         """Report whether an explicit /title reached the bound Telegram topic.
 
         The icon follows the new name under the same rules as an automatic rename (override, model
-        pick, keyword fallback) and rides the same Bot API call. Unlike an automatic rename it also
-        replaces a manually chosen icon: /title is the user saying the topic's subject changed.
+        pick) and rides the same Bot API call. A manual icon stays in place
+        until the user chooses another.
 
         ``session_key`` lets /title bind a topic nothing has bound yet: the first turn records the
         binding only when it starts, so a /title sent while that turn waits, or in a topic that only
@@ -692,12 +691,11 @@ class GatewayTopicThreadsMixin:
                 return False
             topic_name = self._sanitize_telegram_topic_title(title)
             options, model_icon = await self._explicit_title_icon_proposal(source, adapter, session_id, topic_name)
-            async with self._telegram_topic_chat_lock(source):
-                icon_id, state_record, history_record, owner = None, None, None, "auto"
+            async with self._telegram_topic_edit_lock(source):
+                icon_id, state_record, owner = None, None, "auto"
                 if options:
-                    icon_id, state_record, history_record, owner = await self._select_telegram_topic_icon(
-                        source, adapter, topic_name, model_icon=model_icon, options=options,
-                        preserve_manual=False)
+                    icon_id, state_record, owner = await self._select_telegram_topic_icon(
+                        source, adapter, topic_name, model_icon=model_icon, options=options)
                 # The icon pick awaits the model; the topic may have been rebound meanwhile.
                 if not await self._telegram_topic_bound_to(source, session_id):
                     logger.info("Explicit /title rename skipped for topic %s: rebound during icon pick", thread)
@@ -709,7 +707,7 @@ class GatewayTopicThreadsMixin:
                     logger.info("Explicit /title rename for topic %s was not accepted by Telegram", thread)
                     return False
                 with suppress(Exception):
-                    await self._persist_telegram_topic_icon_records(source, state_record, history_record, owner)
+                    await self._persist_telegram_topic_icon_records(source, state_record, owner)
                 return True
         except Exception:
             logger.warning("Explicit Telegram topic rename failed after storing title", exc_info=True)
@@ -768,7 +766,7 @@ class GatewayTopicThreadsMixin:
     ) -> tuple:
         """``(icon options, model icon)`` for an explicit /title; the model sees only the user's title.
 
-        Runs outside the per-chat lock so a slow model call does not hold up other renames. Any
+        Runs outside the topic lock so a slow model call does not hold up other renames. Any
         failure yields no options, which renames the title and leaves the icon unchanged.
         """
         extra = self._telegram_platform_extra(source)
@@ -792,8 +790,6 @@ class GatewayTopicThreadsMixin:
             try:
                 return options, await asyncio.wait_for(asyncio.to_thread(_pick), _EXPLICIT_TITLE_ICON_TIMEOUT_S)
             except TimeoutError:
-                # No options, not options without a model icon: the latter would still run the
-                # keyword fallback and change the icon on the path that promised to leave it alone.
                 logger.info("Icon pick for explicit /title exceeded %ss; renaming without it",
                             _EXPLICIT_TITLE_ICON_TIMEOUT_S)
                 return None, None
@@ -828,7 +824,6 @@ class GatewayTopicThreadsMixin:
         session_id: str,
         title: str,
         *,
-        user_message: str = "",
         model_icon: Optional[str] = None,
     ) -> None:
         """Schedule a topic rename from the auto-title background thread."""
@@ -837,15 +832,13 @@ class GatewayTopicThreadsMixin:
         self._schedule_rename_from_title_thread(
             source,
             lambda copied: self._rename_telegram_topic_for_session_title(
-                copied, session_id, title, user_message=user_message, model_icon=model_icon
+                copied, session_id, title, model_icon=model_icon
             ),
             "Telegram topic title rename",
         )
 
     def _telegram_topic_icon_context(self, source: SessionSource) -> Optional[dict]:
-        """Icon inputs for the combined title+icon model call, or None when icons are off or the
-        adapter has not cached Telegram's allowed-icon catalog yet (first topic falls back to the
-        deterministic chooser; the catalog is fetched during the rename and cached after)."""
+        """Share the catalog warmed at connect with title generation, when available."""
         extra = getattr(getattr(getattr(self, "config", None), "platforms", {}).get(source.platform), "extra", {}) or {}
         if not is_truthy_value(extra.get("auto_topic_icons")):
             return None
@@ -853,16 +846,8 @@ class GatewayTopicThreadsMixin:
         options = getattr(adapter, "_forum_topic_icon_options", None) if adapter is not None else None
         if not options:
             return None
-        recent: list = []
-        sync_db = self._sync_session_db()
-        if sync_db is not None and source.chat_id:
-            with suppress(Exception):
-                recent = list(sync_db.routing.recent_topic_icons(
-                    chat_id=str(source.chat_id), limit=TOPIC_ICON_HISTORY_LIMIT,
-                    profile_name=self._telegram_topic_profile_name(source)))
         return {
             "options": list(options),
-            "recent": recent,
             "instructions": str(extra.get("topic_icon_instructions") or ""),
         }
 
@@ -882,107 +867,65 @@ class GatewayTopicThreadsMixin:
         adapter,
         topic_name: str,
         *,
-        user_message: str = "",
         model_icon: Optional[str] = None,
         options: Optional[list] = None,
-        preserve_manual: bool = True,
     ) -> tuple:
-        """``(custom_emoji_id, state_record, history_record, owner)`` for a topic rename.
-
-        Override, then model proposal, then keyword fallback; a manually chosen icon is kept when
-        ``preserve_manual_topic_icons`` is on and the caller has not waived it (``preserve_manual``). Records are persisted by the caller only after
-        Telegram accepts the edit. Returns no icon when ``auto_topic_icons`` is off.
-        """
-        icon_custom_emoji_id = None
-        icon_state_to_record = None
-        icon_history_to_record = None
-        icon_state_owner = "auto"
+        """Propose a single icon. Record the choice only after Telegram accepts the edit."""
         extra = self._telegram_platform_extra(source)
+        unchanged = (None, None, "auto")
         if not is_truthy_value(extra.get("auto_topic_icons")):
-            return None, None, None, icon_state_owner
-        sync_session_db = await asyncio.to_thread(self._sync_session_db)
+            return unchanged
         try:
+            store = await asyncio.to_thread(self._sync_session_db)
+            if store is None:
+                return unchanged
             if options is None:
                 options = await adapter.get_forum_topic_icon_options()
-            profile_name = self._telegram_topic_profile_name(source)
-            recent = (
-                list(await sync_session_db.aio.routing.recent_topic_icons(
-                    chat_id=str(source.chat_id), limit=TOPIC_ICON_HISTORY_LIMIT, profile_name=profile_name))
-                if sync_session_db
-                else []
-            )
-            from agent.topic_icons import choose_topic_icon_deterministic, resolve_override, validate_model_icon
-            icon_via = "override"
-            icon_emoji = resolve_override(topic_name, extra.get("topic_icon_overrides"), options)
-            if not icon_emoji:
-                icon_via, icon_emoji = "model", validate_model_icon(model_icon, options)
-            if not icon_emoji:
-                icon_via, icon_emoji = "keyword", choose_topic_icon_deterministic(topic_name, user_message, options, recent)
-            logger.info("Telegram topic %s icon %s via %s (model proposed %r)",
-                        source.thread_id, icon_emoji, icon_via if icon_emoji else "none", model_icon)
-            selected = next(
-                (item for item in options if item.get("emoji") == icon_emoji),
-                None,
-            )
-            icon_custom_emoji_id = selected.get("custom_emoji_id") if selected else None
-            preserve_manual = preserve_manual and is_truthy_value(
-                extra.get("preserve_manual_topic_icons", True), default=True)
-            manual_icon_id = None
-            manual_icon_getter = getattr(type(adapter), "get_manual_topic_icon", None)
-            if preserve_manual and callable(manual_icon_getter):
-                manual_icon_id = manual_icon_getter(adapter, str(source.chat_id), str(source.thread_id))
-            if manual_icon_id:
-                manual_selected = next(
-                    (item for item in options if item.get("custom_emoji_id") == manual_icon_id),
-                    None,
-                )
-                icon_custom_emoji_id = None
-                icon_state_owner = "manual"
-                icon_state_to_record = (
-                    manual_icon_id,
-                    manual_selected.get("emoji") if manual_selected else None,
-                    profile_name,
-                )
-            state = (
-                await sync_session_db.aio.routing.get_topic_icon_state(
-                    chat_id=str(source.chat_id), thread_id=str(source.thread_id), profile_name=profile_name)
-                if sync_session_db
-                else None
-            )
-            if state and state.owner == "manual" and preserve_manual:
-                icon_custom_emoji_id = None
-            if sync_session_db and icon_custom_emoji_id:
-                icon_state_to_record = (icon_custom_emoji_id, icon_emoji, profile_name)
-                icon_history_to_record = (icon_emoji, icon_custom_emoji_id, profile_name)
+            profile = self._telegram_topic_profile_name(source)
+            if is_truthy_value(extra.get("preserve_manual_topic_icons", True), default=True):
+                chat, thread = str(source.chat_id), str(source.thread_id)
+                getter = getattr(type(adapter), "get_manual_topic_icon", None)
+                manual = getter(adapter, chat, thread) if callable(getter) else None
+                if manual:
+                    emoji = next((i.get("emoji") for i in options if i.get("custom_emoji_id") == manual), None)
+                    return None, (manual, emoji, profile), "manual"
+                state = await store.aio.routing.get_topic_icon_state(
+                    chat_id=chat, thread_id=thread, profile_name=profile)
+                if state and state.owner == "manual":
+                    return unchanged
+            from agent.topic_icons import resolve_override, validate_model_icon
+            emoji = resolve_override(topic_name, extra.get("topic_icon_overrides"), options)
+            if not emoji:
+                emoji = validate_model_icon(model_icon, options)
+            if emoji:
+                icon_id = next((i.get("custom_emoji_id") for i in options if i.get("emoji") == emoji), None)
+                if icon_id:
+                    return icon_id, (icon_id, emoji, profile), "auto"
         except Exception:
-            logger.debug("Failed to select Telegram topic icon", exc_info=True)
-        return icon_custom_emoji_id, icon_state_to_record, icon_history_to_record, icon_state_owner
+            logger.debug("Keeping current Telegram topic icon", exc_info=True)
+        return unchanged
 
     async def _persist_telegram_topic_icon_records(
-        self, source: SessionSource, state_record, history_record, owner: str,
+        self, source: SessionSource, state_record, owner: str,
     ) -> None:
+        if not state_record:
+            return
         sync_session_db = await asyncio.to_thread(self._sync_session_db)
-        if not (state_record and sync_session_db):
+        if not sync_session_db:
             return
         custom_id, emoji, profile_name = state_record
         await sync_session_db.aio.routing.record_topic_icon(
             chat_id=str(source.chat_id), thread_id=str(source.thread_id),
             custom_emoji_id=custom_id, emoji=emoji, owner=owner, profile_name=profile_name,
         )
-        if history_record:
-            history_emoji, history_id, history_profile = history_record
-            await sync_session_db.aio.routing.record_topic_icon_history(
-                chat_id=str(source.chat_id), emoji=history_emoji, custom_emoji_id=history_id,
-                profile_name=history_profile,
-            )
 
-    def _telegram_topic_chat_lock(self, source: SessionSource) -> asyncio.Lock:
-        """Per-chat lock serializing icon selection so recent-history rotation is race-free."""
+    def _telegram_topic_edit_lock(self, source: SessionSource) -> asyncio.Lock:
+        """Serialize Telegram edits and their receipts for the same topic."""
         locks = getattr(self, "_telegram_topic_icon_locks", None)
         if not isinstance(locks, dict):
             locks = {}
             self._telegram_topic_icon_locks = locks
-        key = (self._telegram_topic_profile_name(source), str(source.chat_id or ""))
+        key = (self._telegram_topic_profile_name(source), str(source.chat_id or ""), str(source.thread_id or ""))
         return locks.setdefault(key, asyncio.Lock())
 
     async def _rename_telegram_topic_for_session_title(
@@ -991,13 +934,12 @@ class GatewayTopicThreadsMixin:
         session_id: str,
         title: str,
         *,
-        user_message: str = "",
         model_icon: Optional[str] = None,
     ) -> None:
-        """Serialize per-chat title/icon selection so recent-history rotation is race-free."""
-        async with self._telegram_topic_chat_lock(source):
+        """Keep the edit and the recorded icon in the same order."""
+        async with self._telegram_topic_edit_lock(source):
             await self._rename_telegram_topic_for_session_title_unlocked(
-                source, session_id, title, user_message=user_message, model_icon=model_icon
+                source, session_id, title, model_icon=model_icon
             )
 
     async def _rename_telegram_topic_for_session_title_unlocked(
@@ -1006,7 +948,6 @@ class GatewayTopicThreadsMixin:
         session_id: str,
         title: str,
         *,
-        user_message: str = "",
         model_icon: Optional[str] = None,
     ) -> None:
         """Best-effort rename of a Telegram DM topic when Hermes auto-titles a session."""
@@ -1044,9 +985,9 @@ class GatewayTopicThreadsMixin:
         if adapter is None:
             return
         topic_name = self._sanitize_telegram_topic_title(title)
-        icon_custom_emoji_id, icon_state_to_record, icon_history_to_record, icon_state_owner = (
+        icon_custom_emoji_id, icon_state_to_record, icon_state_owner = (
             await self._select_telegram_topic_icon(
-                source, adapter, topic_name, user_message=user_message, model_icon=model_icon))
+                source, adapter, topic_name, model_icon=model_icon))
 
         # The binding can change while icon discovery is awaiting Telegram. Recheck
         # immediately before the write so a stale title/icon cannot cross sessions.
@@ -1064,7 +1005,7 @@ class GatewayTopicThreadsMixin:
                 return
         async def _persist_icon_records() -> None:
             await self._persist_telegram_topic_icon_records(
-                source, icon_state_to_record, icon_history_to_record, icon_state_owner)
+                source, icon_state_to_record, icon_state_owner)
 
         try:
             rename_topic = getattr(adapter, "rename_dm_topic", None)

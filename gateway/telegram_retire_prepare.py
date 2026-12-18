@@ -17,8 +17,8 @@ _REWAKE_SECONDS = 300
 
 def validate_decision(existing, owners, generation):
     """Reject malformed owner choices and preparation for a superseded request."""
-    if generation and (not existing or existing["generation"] != generation
-                       or existing["phase"] not in {"pending", "waiting"}):
+    from gateway.telegram_retire import _accepts_preparation
+    if generation and not _accepts_preparation(existing, generation):
         raise TopicRequestError("Retirement preparation was superseded. No topic was changed.")
     if owners is not None and (not isinstance(owners, dict)
                                or any(not isinstance(k, str) or not isinstance(v, str) or not v.strip()

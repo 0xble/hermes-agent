@@ -148,8 +148,7 @@ class RouteBind(NamedTuple):
     """``bound`` is ``bind_route_entry``'s result; ``refusal`` says why it is None."""
 
     bound: Optional[tuple[str, str]]
-    # "pinned": the session's model pin refused a different model. "fenced": the quota fence refused
-    # the route. "no_client": the provider has no usable client. Only "no_client" is a broken route.
+    # A pinned model can refuse an otherwise usable route. Only "no_client" marks a broken route.
     refusal: Optional[str] = None
 
 
@@ -167,11 +166,7 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
 
 def try_bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: str, *,
                          commit_pool_choice: bool = True, explicit_switch: bool = False) -> RouteBind:
-    """``bind_route_entry`` plus the reason a route was not bound, so a policy refusal (model pin,
-    quota fence) is not reported or cached as an unconfigured provider."""
-    from agent.quota_routing import recovery_allowed
-    if not explicit_switch and not recovery_allowed(agent, provider, model):
-        return RouteBind(None, "fenced")
+    """Report a model-pin refusal separately from an unconfigured provider."""
     pinned = getattr(agent, "_pinned_fallback_model", None)
     if not explicit_switch and isinstance(pinned, str) and pinned:
         from hermes_cli.fallback_config import same_fallback_model
@@ -200,10 +195,6 @@ def try_bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model
         elif not api_mode_explicit and api_mode == "chat_completions":
             api_mode = _fallback_api_mode_resolved(agent, provider, model, base_url)
 
-    if not explicit_switch and not recovery_allowed(agent, provider, model):
-        if client is not getattr(agent, "client", None):
-            _close_failed_route_client(agent, client)
-        return RouteBind(None, "fenced")
     if (
         not explicit_switch
         and isinstance(pinned, str)

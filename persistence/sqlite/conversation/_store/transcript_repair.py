@@ -65,7 +65,11 @@ def transcript_row_snapshot(row: Mapping[str, Any]) -> str:
             tag, data = b"S", value.encode("utf-8", "surrogatepass")
         else:
             tag, data = (b"F" if isinstance(value, float) else b"I"), repr(value).encode("ascii")
-        digest.update(tag + len(data).to_bytes(8, "big") + data)
+        framed = tag + len(data).to_bytes(8, "big") + data
+        # At 2,048 bytes hashlib releases the GIL. Reacquiring it per column
+        # under CPU contention can stall every other writer in this transaction.
+        for start in range(0, len(framed), 2047):
+            digest.update(framed[start:start + 2047])
     return digest.hexdigest()
 
 

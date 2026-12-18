@@ -19,7 +19,7 @@ from terminal_backends.backends import (
     _local_config_from_config,
     _ssh_config_from_config,
 )
-from terminal_backends.config import _quiet
+from terminal_backends.config import _is_container_backend, _quiet
 from terminal_backends.environment_foreground import kill_live_foreground_processes
 from terminal_backends.teardown_scope import owner_scope, wait_for_finalizers
 
@@ -29,15 +29,23 @@ logger = logging.getLogger("tools.terminal_tool")
 
 def _create_configured_env(
     config: dict[str, Any], env_type: str, *, image: str, cwd: str, timeout: int,
-    task_id: str, host_cwd: Optional[str],
+    task_id: str, host_cwd: Optional[str], overrides: Optional[dict[str, Any]] = None,
 ):
     """``_create_environment`` with the ssh/local/container kwargs shaped from *config*
     (shared by the terminal tool, the file tools and the lazy :func:`ensure_task_env` bring-up)."""
     from terminal_backends.backends import _create_environment
-    from terminal_backends.config import _is_container_backend  # health: allow PLC0415 -- upstream v1.0.0 keeps this import lazy; hoisting belongs to the tools/ import rework
+    ssh_cfg = None
+    if env_type == "ssh":
+        if overrides is None:
+            from tools.terminal_tool import resolve_task_overrides  # health: allow PLC0415 -- breaks circular import with tools.terminal_tool
+            overrides = resolve_task_overrides(task_id)
+        merged = config
+        if overrides and config.get("ssh_node") is None:
+            merged = {**config, **{k: v for k, v in overrides.items() if k.startswith("ssh_")}}
+        ssh_cfg = _ssh_config_from_config(merged)
     env = _create_environment(
         env_type=env_type, image=image, cwd=cwd, timeout=timeout,
-        ssh_config=_ssh_config_from_config(config) if env_type == "ssh" else None,
+        ssh_config=ssh_cfg,
         container_config=(
             _container_config_from_config(config) if _is_container_backend(env_type) else None
         ),
@@ -302,7 +310,8 @@ def ensure_task_env(task_id: Optional[str] = None):
             _last_activity[effective_task_id] = time.time()
         return existing
 
-    image = _select_image(env_type, resolve_task_overrides(task_id), config)
+    overrides = resolve_task_overrides(task_id)
+    image = _select_image(env_type, overrides, config)
 
     _start_cleanup_thread()
 
@@ -318,6 +327,7 @@ def ensure_task_env(task_id: Optional[str] = None):
                 config, env_type, image=image, cwd=config["cwd"],
                 timeout=config["timeout"], task_id=effective_task_id,
                 host_cwd=_resolve_task_host_cwd(config, task_id),
+                overrides=overrides,
             )
         except Exception as exc:
             logger.warning(

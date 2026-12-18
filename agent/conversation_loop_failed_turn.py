@@ -43,8 +43,7 @@ def _close_durable_failed_turn(agent, result: Any) -> None:
             return
         if (
             result.get("compression_exhausted") or result.get("compression_deferred")
-            # quota_deferred: the open tail IS the Kanban checkpoint the next claim resumes from.
-            or result.get("failure_reason") in ("context_overflow", "content_policy_blocked", "quota_deferred")
+            or result.get("failure_reason") in ("context_overflow", "content_policy_blocked")
         ):
             return
         messages = result.get("messages")

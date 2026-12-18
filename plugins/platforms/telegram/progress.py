@@ -1,12 +1,8 @@
-"""Telegram progress formatting and daily-pause explanation."""
+"""Render tool names and progress text as literals on Telegram."""
 
 import re
-from typing import Optional
-
-from gateway.platforms.base import OUTBOUND_PROGRESS, utf16_len
 
 _BACKTICK_RUN_RE = re.compile(r'`+')
-TELEGRAM_PROGRESS_PAUSE_NOTICE = "*Live updates paused · daily limit*"
 
 
 def _progress_code_span(text: str) -> str:
@@ -22,23 +18,6 @@ def _progress_code_span(text: str) -> str:
 
 
 class TelegramProgressMixin:
-    def progress_edit_pause_reason(self, chat_id: str) -> Optional[str]:
-        """Optional adapter capability for the turn's skipped-edit explanation."""
-        return "daily budget" if self._daily_sheds(chat_id, OUTBOUND_PROGRESS) else None
-
-    def format_progress_text(self, chat_id: str, text: str) -> str:
-        """Explain a frozen first bubble without spending another Telegram call."""
-        if self.progress_edit_pause_reason(chat_id):
-            notice = f"\n{TELEGRAM_PROGRESS_PAUSE_NOTICE}"
-            # The policy sheds split tails too, so reserve the notice inside the first bubble.
-            text = self.truncate_message(
-                text, self.MAX_MESSAGE_LENGTH - utf16_len(self.format_message(notice)),
-                len_fn=lambda value: utf16_len(self.format_message(value)),
-                indicator_overhead=self.CHUNK_INDICATOR_OVERHEAD,
-            )[0]
-            return text + notice
-        return text
-
     def format_progress_literal(self, text: str) -> str:
         """Tool names and previews in progress lines are code spans, so neither the rich Markdown
         parser nor ``format_message`` reads ``mcp__a__b``, ``**/*.md``, ``README.md`` or ``\\s+``

@@ -1149,12 +1149,13 @@ class LoopManager(LoopRevisionsMixin):
 
     @snapshot_control
     def abandon_tick(self, *, tick: Optional[tuple[Any, Any]] = None, owns_turn=None,
-                     rollback_started: bool = False) -> bool:
+                     rollback_started: bool = False, keep_due: bool = False) -> bool:
         """Release a pre-start claim, or skip a started tick without replaying it.
 
         ``fire_tick`` normally claims and starts in one CAS, so admission failures after that
         boundary must clear ``awaiting_response`` while retaining ``ticks_fired``. The legacy
         ``claimed`` phase remains refundable for recovery of rows written before the atomic CAS.
+        A queued turn held by hermes pause never ran. With keep_due, it remains immediately due.
         """
         s = self._state
         if s is None or not s.awaiting_response:
@@ -1179,12 +1180,14 @@ class LoopManager(LoopRevisionsMixin):
 
         def settle(state: LoopState) -> None:
             state.release_tick()
-            if phase == "claimed" or rollback_started:
-                state.ticks_fired = max(0, fired - 1)  # legacy pre-start claim: nothing ran
+            if phase == "claimed" or rollback_started or keep_due:
+                state.ticks_fired = max(0, fired - 1)  # no turn ran
             # Deterministic caps also govern a released tick (a revise may have lowered them).
             cap = self._cap_stop(state)
             if cap is not None:
                 self._apply_stop(state, cap[0], cap[1])
+            elif keep_due:
+                state.next_due_at = state.last_fired_at
             elif phase == "claimed":
                 state.next_due_at = time.time()
             else:

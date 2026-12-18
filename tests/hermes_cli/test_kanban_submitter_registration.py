@@ -45,7 +45,7 @@ def test_live_submitter_registers_before_owner_admission_and_keeps_expired_claim
     assert len(admitted) == 1
 
 
-def test_reclaimed_submitter_never_contacts_owner_or_replaces_new_run(tmp_path, monkeypatch):
+def test_reclaimed_submitter_never_contacts_owner_or_replaces_new_run(tmp_path, monkeypatch, capsys):
     db, task = _claim(tmp_path, monkeypatch)
     with connect_closing(db) as conn:
         assert kb.reclaim_task(conn, task.id)
@@ -55,7 +55,11 @@ def test_reclaimed_submitter_never_contacts_owner_or_replaces_new_run(tmp_path, 
         raise AssertionError("stale submitter contacted the owner")
 
     monkeypatch.setattr(kanban_worker_client, "run", owner)
-    assert kanban_worker_client._submit() == 1
+    # A reclaimed attempt must not write an error trailer to its replacement's log.
+    assert kanban_worker_client.main() == 0
+    stderr = capsys.readouterr().err
+    assert 'reclaimed before it started' in stderr
+    assert '[kanban-worker-exit]' not in stderr
     with connect_closing(db) as conn:
         current = kb.get_task(conn, task.id)
         assert current.current_run_id == replacement.current_run_id and current.worker_pid is None
@@ -100,8 +104,7 @@ def test_registration_refusal_never_submits_work(tmp_path, monkeypatch, refusal,
 
 
 def test_owner_sqlite_error_keeps_its_traceback(tmp_path, monkeypatch):
-    db, _task = _claim(tmp_path, monkeypatch)
-    from hermes_cli import kanban_worker_client
+    _claim(tmp_path, monkeypatch)
 
     async def owner(*_args, **_kwargs):
         raise sqlite3.OperationalError('owner admission failed')

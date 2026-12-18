@@ -8,7 +8,7 @@ except ModuleNotFoundError as exc:
         raise
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import sqlite3
@@ -40,6 +40,9 @@ def admission_answer_budget():
 class _Claim:
     """What the owner has said about this attempt, carried across connections."""
     answered: float  # monotonic time of the owner's last answer
+    # Last check of the bound turn's own result. Kept across connections, so a run of short-lived
+    # connections that each answer ``started`` cannot postpone the check forever.
+    storage_checked: float = field(default_factory=lambda: time.monotonic() - STORAGE_RESULT_CHECK_S)
     session_id: Optional[str] = None
     admission_id: Optional[str] = None
 
@@ -125,6 +128,8 @@ async def _discard(events):
 
 # Every poll is an RPC the owner serves on its loop: N workers at 5/s is the load that stalls a busy host.
 RECEIPT_POLL_S = 1.0
+# How often a still-open receipt is checked against the bound turn's own result (a board read).
+STORAGE_RESULT_CHECK_S = 10.0
 
 
 async def _await_receipt(client, params, board_db, claim):
@@ -151,6 +156,12 @@ async def _await_receipt(client, params, board_db, claim):
         # polling 5x/s is precisely the loop load that stalls fleet hosts (#145022 field data:
         # 21 profiles on one gateway, one tick spawned=6/crashed=6).
         await asyncio.sleep(RECEIPT_POLL_S)
+        if time.monotonic() - claim.storage_checked >= STORAGE_RESULT_CHECK_S:
+            claim.storage_checked = time.monotonic()
+            # The storage outage that failed the turn's save can keep the owner from settling it,
+            # so the receipt stays open forever. The bound turn's own typed result ends the wait.
+            if (await asyncio.to_thread(_bound_result, params, board_db)).get('terminal_storage_failure') is True:
+                return {**receipt, 'status': 'unknown'}
         receipt = await _receipt(client, claim)
         claim.answered = time.monotonic()
     return receipt
@@ -226,7 +237,12 @@ def _submit() -> Optional[int]:
         params = {'board': os.environ['HERMES_KANBAN_BOARD'], 'task_id': os.environ['HERMES_KANBAN_TASK'],
             'run_id': int(os.environ['HERMES_KANBAN_RUN_ID']), 'claim_lock': os.environ['HERMES_KANBAN_CLAIM_LOCK']}
         board_db = os.environ['HERMES_KANBAN_DB']
-        if not _register_worker(params, board_db):
+        try:
+            registered = _register_worker(params, board_db)
+        except (sqlite3.Error, RuntimeError) as exc:
+            print(f'Kanban owner refused: {exc}', file=sys.stderr)
+            return 1
+        if not registered:
             # No exit trailer: the task log now belongs to the run that replaced this one.
             print("kanban: this worker's run was reclaimed before it started; exiting", file=sys.stderr)
             return None
@@ -238,7 +254,7 @@ def _submit() -> Optional[int]:
         for key in ('HERMES_SESSION_SOURCE', 'HERMES_TENANT', 'TERMINAL_CWD'):
             os.environ.pop(key, None)
         return asyncio.run(run(params, board_db))
-    except (KeyError, ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
+    except (KeyError, ValueError, OSError) as exc:
         print(f'Kanban owner refused: {exc}', file=sys.stderr)
         return 1
 

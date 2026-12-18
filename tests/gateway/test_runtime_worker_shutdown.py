@@ -318,3 +318,81 @@ def test_shutdown_interrupt_reaches_counted_side_agents():
                              _interrupt_deferred_agent_workers=lambda reason: 0)
     GatewayShutdownMixin._interrupt_running_agents(runner, 'Gateway shutting down')
     assert interrupts == ['Gateway shutting down']
+
+
+@pytest.mark.asyncio
+async def test_work_count_survives_a_session_published_while_counting():
+    """Regression for #8065: a route published mid-count raised out of the slot release."""
+    from gateway.session_runtime_workers import uncounted_runtime_work
+
+    release = asyncio.Event()
+    task = asyncio.create_task(release.wait())
+    sessions = {}
+
+    class Publishing:
+        route = 'delivering-route'
+
+        @property
+        def task(self):
+            sessions.setdefault('published', SimpleNamespace(task=task, route='new-route'))
+            return task
+
+    sessions['delivering'] = Publishing()
+    authority = SimpleNamespace(sessions=sessions, _managed_workers={})
+    runner = SimpleNamespace(session_authority=authority, _running_agents={})
+    try:
+        assert uncounted_runtime_work(runner) == 1
+        assert uncounted_runtime_work(runner) == 2
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_work_units_survive_a_session_published_while_listing():
+    """The status listing walks the same live session map as the count (#8065)."""
+    from gateway.session_runtime_workers import uncounted_runtime_work_units
+
+    release = asyncio.Event()
+    task = asyncio.create_task(release.wait())
+    sessions = {}
+
+    class Publishing:
+        route = 'delivering-route'
+        task = None
+
+        @property
+        def event_stream(self):
+            sessions.setdefault('published', SimpleNamespace(
+                task=task, route='new-route',
+                event_stream=SimpleNamespace(execution={'execution_generation': 1})))
+            return SimpleNamespace(execution={'execution_generation': 1})
+
+    Publishing.task = task
+    sessions['delivering'] = Publishing()
+    authority = SimpleNamespace(sessions=sessions, _managed_workers={})
+    runner = SimpleNamespace(session_authority=authority, _running_agents={})
+    try:
+        assert [u['session'] for u in uncounted_runtime_work_units(runner)] == ['delivering']
+        assert {u['session'] for u in uncounted_runtime_work_units(runner)} == {'delivering', 'published'}
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def test_running_agent_items_survive_a_session_created_while_listing():
+    """The cache cap and turn-boundary count list running turns while sessions are created (#8065)."""
+    from gateway.run import GatewayRunner
+
+    runner = object.__new__(GatewayRunner)
+    sessions = runner._sessions_map()
+
+    class Creating:
+        @property
+        def turn(self):
+            sessions.setdefault('created', SimpleNamespace(turn=SimpleNamespace(agent='new-agent')))
+            return SimpleNamespace(agent='agent')
+
+    sessions['running'] = Creating()
+    assert runner._running_agent_items() == [('running', 'agent')]
+    assert dict(runner._running_agent_items()) == {'running': 'agent', 'created': 'new-agent'}

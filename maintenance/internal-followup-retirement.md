@@ -71,7 +71,7 @@ inventing a platform message ID.
 `gateway/run_turn.py`, `locales/*.yaml` (`followup_declined_notice`,
 `followup_possible_duplicate_notice`),
 `gateway/platforms/base.py`, `gateway/session_transcript.py`,
-`hermes_state_messages.py`, `gateway/shutdown_flush.py`,
+`persistence/sqlite/conversation/_store/messages.py`, `gateway/shutdown_flush.py`,
 `tests/gateway/test_shutdown_followup_restart.py`, and
 `tests/gateway/test_proxy_mode.py`.
 

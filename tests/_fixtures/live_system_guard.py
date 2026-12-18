@@ -8,6 +8,7 @@ Imported into ``tests/conftest.py`` so pytest registers the fixture there;
 rootdir conftest (the rootdir is the repo root, where ``pyproject.toml`` lives).
 """
 import errno
+import sys
 from pathlib import Path
 
 import pytest
@@ -99,16 +100,6 @@ def _live_system_guard(request, monkeypatch):
     except ImportError:
         _psutil = None
     _owned_processes = {}
-    if _psutil is not None:
-        try:
-            children = _psutil.Process(test_pid).children(recursive=True)
-        except _psutil.Error:
-            children = []
-        for child in children:
-            try:
-                _owned_processes[child.pid] = child.create_time()
-            except _psutil.Error:
-                continue  # Unverifiable children still need a live ancestry check.
 
     def _is_own_subtree(pid: int) -> bool:
         # PID 0 means our group; -1 means every signalable process.
@@ -151,7 +142,17 @@ def _live_system_guard(request, monkeypatch):
         if _psutil is None:
             return
         try:
-            children = _psutil.Process(pid or test_pid).children(recursive=True)
+            process = _psutil.Process(pid or test_pid)
+            if sys.platform == "darwin":
+                # psutil scans the whole host for every snapshot on macOS.
+                # libproc only suggests candidates. Verify each one below.
+                try:
+                    from tools.code_kernel_memory import _descendants
+                    children = _descendants(process)
+                except (ImportError, OSError, AttributeError, _psutil.Error):
+                    children = process.children(recursive=True)
+            else:
+                children = process.children(recursive=True)
         except _psutil.Error:
             return
         for child in children:
@@ -159,6 +160,8 @@ def _live_system_guard(request, monkeypatch):
                 _is_own_subtree(child.pid)
             except ProcessLookupError:
                 continue
+
+    _remember_descendants(test_pid)
 
     def _is_owned_session_member(pid: int, pgid: int) -> bool:
         # An orphan may lose its Python ancestry before our first signal. A

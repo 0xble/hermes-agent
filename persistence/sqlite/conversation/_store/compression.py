@@ -13,9 +13,10 @@ from persistence.sqlite.conversation._store.core import _session_row_dict
 from persistence.sqlite.conversation._store.identity import _compaction_messages, _newest_message_uid_rows
 from persistence.sqlite.conversation._store.messages import _carry_parent_timestamps, _execute_transcript_write, _insert_message_rows, _is_explicit_fork_child_row, _tail_rows_after_watermark, clone_tail_survivors
 from persistence.sqlite.conversation._store.sql_common import (
-    _COMPRESSION_LOCK_ROW_SQL as _LOCK_ROW_SQL, _DELEGATE_CHILD_SQL, _ENDED_ROW_SQL, _sql_session_last_active,
+    _COMPRESSION_LOCK_ROW_SQL as _LOCK_ROW_SQL, _ENDED_ROW_SQL, _PUBLISHED_CONTINUATION_SQL,
+    _SUBAGENT_CHILD_CLAUSE, _sql_session_last_active,
 )
-from hermes_state_incognito import WITHHELD
+from hermes_state_transactions import DEFERRED
 from persistence.sqlite._holder import ReadHolder, StoreHolder
 
 
@@ -31,15 +32,6 @@ _COOLDOWN_ROW_SQL = (
 )
 
 
-# A worker run's own segment, however an older row records it: ``created_source`` is unset on a row from
-# before schema history 29 (nothing backfills it), and the peer stamp may have relabelled ``source``. A row a chat
-# adopted is the chat's conversation: its continuation carries ``_chat_adopted``, its new workers do not.
-_WORKER_PARENT_SQL = ("((COALESCE(parent.created_source, '') = 'subagent' OR COALESCE(parent.source, '') = 'subagent'"
-    f" OR COALESCE({_sql_json_extract('parent.model_config', '$._delegate_from')}, '') <> '')"
-    f" AND {_sql_json_extract('parent.model_config', '$._chat_adopted')} IS NULL)")
-# A chat's continuation is never a row its subagent created; a worker's own segments continue each other
-# (compression copies ``created_source`` from the parent, so a subagent parent's continuation is one too).
-_SUBAGENT_CHILD_CLAUSE = f"AND NOT (NOT {_WORKER_PARENT_SQL} AND {_DELEGATE_CHILD_SQL.format(a='child')})"
 _CHAIN_STEP_SQL = f"""
                     SELECT child.id
                     FROM sessions parent
@@ -204,7 +196,7 @@ def reopen_if_explicitly_closed(
             "WHERE id = ? AND ended_at = ? AND end_reason = ?",
             (session_id, row["ended_at"], reason))
         return str(reason)
-    reason = holder._execute_write(_do, patience_s=patience_s, session_ids=(session_id,))
+    reason = holder._execute_write(_do, patience_s=patience_s)
     if reason is not None:
         logger.warning(
             "Session %s carried a stale %r end stamp while %s; cleared so the conversation can "
@@ -261,25 +253,12 @@ def reopen_orphaned_compression_session(holder: StoreHolder, session_id: str) ->
     """Reopen a compression parent only when no continuation was published (older
     builds could leave a closed parent after an interrupted handoff). Conservative:
     an active lease or any canonical child means another path owns the lineage."""
-    from persistence.sqlite.conversation._store.sessions import _NON_CONTINUATION_CHILD_FILTER_SQL
     if not session_id:
         return False
     def _do(conn):
         if not _ended_by_compression(conn.execute(_ENDED_ROW_SQL, (session_id,)).fetchone()):
             return False
-        # Any non-branch/non-delegate/non-reset/non-tool child is a continuation, ended or not.
-        child = conn.execute(
-            """
-                SELECT 1
-                FROM sessions
-                WHERE parent_session_id = ?
-                """
-            + _NON_CONTINUATION_CHILD_FILTER_SQL.format(alias="")
-            + """
-                LIMIT 1
-                """,
-            (session_id,) * 4,
-        ).fetchone()
+        child = conn.execute(_PUBLISHED_CONTINUATION_SQL, (session_id,)).fetchone()
         if child is not None:
             return False
         # refresh_compression_lock() lets an owner revive its own expired row, so reclaim
@@ -313,7 +292,7 @@ def reopen_orphaned_compression_session(holder: StoreHolder, session_id: str) ->
         # rowcount==1 is guaranteed by the parent SELECT in this same txn. A False return added past
         # this point must raise instead: the lease DELETE above commits unless _do raises.
         return updated.rowcount == 1
-    return bool(holder._execute_write(_do, session_ids=(session_id,), skip_result=False))
+    return bool(holder._execute_write(_do, skip_result=False))
 
 
 def _publish_child_session_row(holder: StoreHolder, conn, parent, *, parent_session_id, child_session_id, source,
@@ -404,7 +383,7 @@ def publish_compression_child(
         cwd=cwd, profile_name=profile_name, compression_lock_holder=compression_lock_holder,
         require_compression_lease=require_compression_lease, require_lease_refresh=require_lease_refresh,
         lease_ttl_seconds=lease_ttl_seconds, watermark=watermark, watermark_ceiling=watermark_ceiling), messages,
-        session_id=child_session_id, session_ids=(parent_session_id, child_session_id), skip_result=WITHHELD)
+        session_id=child_session_id, skip_result=DEFERRED)
     # The caller adopts the committed handoff in memory: one dict per message_uid, as stored.
     messages[:] = _newest_message_uid_rows(messages)
     return result
@@ -555,8 +534,8 @@ def restore_compression_failure_cooldown_row(holder: StoreHolder, session_id: st
             "UPDATE sessions SET compression_failure_cooldown_until = ?, "
             "compression_failure_error = ? WHERE id = ?", (deadline, error, session_id))
         return cursor.rowcount == 1
-    written = holder._execute_write(_do, session_ids=(session_id,), skip_result=WITHHELD)
-    if written is WITHHELD:
+    written = holder._execute_write(_do, skip_result=DEFERRED)
+    if written is DEFERRED:
         return
     if not written:
         logger.warning("compression cooldown rollback session missing: %s", session_id)
@@ -662,7 +641,7 @@ def increment_compression_overload_streak(holder: StoreHolder, session_id: str) 
             "UPDATE sessions SET compression_overload_streak = compression_overload_streak + 1"
             " WHERE id = ? RETURNING compression_overload_streak", (session_id,)).fetchone()
         return None if row is None else int(row[0])
-    return holder._execute_write(_do, session_ids=(session_id,))
+    return holder._execute_write(_do)
 
 
 def _session_turn_lease_key_on_conn(holder: StoreHolder, conn, session_id: str) -> str:

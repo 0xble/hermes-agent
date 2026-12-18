@@ -115,7 +115,6 @@ def prepare_startup(gateway, monkeypatch):
     monkeypatch.setattr("gateway.run_runtime.recover_gateway_native_sessions", AsyncMock())
     monkeypatch.setattr("gateway.run._restart_notification_pending", lambda: False)
     monkeypatch.setattr("gateway.run._planned_restart_notification_pending", lambda: False)
-    monkeypatch.setattr("gateway.zero_cut_standby.is_standby", lambda: False)
     monkeypatch.setattr("gateway.cron_store_notices.install_cron_store_notices", Mock())
     monkeypatch.setattr("terminal_backends.process_registry.process_registry.pending_watchers", [{"session_id": "recovered"}])
 

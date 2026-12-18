@@ -15,10 +15,11 @@ and their package data, the gateway control-socket review verbs and invisible ca
 `--review-json`/`--clear-review` CLI flags and `review_json`/`clear_review` tool arguments, the
 `cron.review.excluded_threads` default, the user-guide section and the exclusive tests.
 
-Legacy state: a job that still carries a `review` key, including `review: null`, loads and runs as
-an ordinary job, and the key is ignored. A leftover `cron.review` block in `config.yaml` is
-ignored. The `deliveries` table keeps `reviewing` in its status check. Recovery returns any such
-row to `pending` with its original content, and it is then delivered normally.
+Existing jobs run normally even with a leftover `review` key, including `review: null`.
+Hermes ignores the old `cron.review` block. A local destination stays local and requires
+no review module. The queue schema still accepts `reviewing`. Once the old owner stops,
+recovery returns an unsent `reviewing` row to `pending` with its original content.
+An interrupted send with an uncertain result stays `unknown` so recovery cannot send it twice.
 
 Kept: `keep_pinned_lane`, `output_local_only` and the `cron.wrap_response: false` fallback-notice
 behavior are used by live jobs and configuration. They now belong to
@@ -26,4 +27,4 @@ behavior are used by live jobs and configuration. They now belong to
 the replay row-version fix that once carried this trailer also stay. This record stays so
 published `Fork-Patch` trailers keep an accountable owner.
 
-Contract tests: none, retired.
+Contract tests: `tests/cron/test_retired_review_jobs.py`, `tests/cron/test_delivery_queue.py::test_legacy_reviewing_row_from_a_dead_gateway_is_requeued_and_delivered_once`.

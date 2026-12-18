@@ -60,7 +60,6 @@ def _runner_with_real_runtime_resolution():
         setattr(runner, helper, types.MethodType(getattr(GatewayTurnMixin, helper), runner))
     runner._load_session_agent_runtime = GatewayTurnMixin._load_session_agent_runtime
     runner._session_model_override.return_value = None
-    runner._attended_route_for_session.return_value = None
     runner._session_model_override_epoch.return_value = 0
     # Pass the resolved runtime straight through so the kwargs handed to AIAgent are the resolved ones.
     # (Production pops ``request_overrides`` out of the runtime into the route; mirror that so the
@@ -118,7 +117,7 @@ def test_pre_agent_fallback_does_not_become_last_good_model(monkeypatch):
     })
     model, runtime, _, cache_model = load_session_agent_runtime(
         source=None, skey="test", user_config={}, config=None, override=None,
-        last_model="primary", attended_route=None,
+        last_model="primary", model_role=None,
     )
     assert (model, runtime["provider"]) == ("temporary", "backup")
     assert not cache_model

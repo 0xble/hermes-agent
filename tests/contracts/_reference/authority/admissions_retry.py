@@ -61,7 +61,8 @@ class AdmissionRetryMixin:
                 authority["meta"].pop(key, None)
 
     def defer_refused(self, *, epoch: int, admission_id: str, generation: int, retried: bool,
-                      stop_accepted: Callable[[], bool]) -> bool:
+                      stop_accepted: Callable[[], bool], exhaustion_due_at: float | None = None,
+                      since: float | None = None, transcript_mark: int | None = None) -> bool:
         state = self._state()
         with state.transaction() as staged:
             authority = staged.authority
@@ -77,9 +78,37 @@ class AdmissionRetryMixin:
                 authority["meta"].pop(key, None)
                 return False
             row.update(status="queued", owner_epoch=None, generation=None)
-            attempt = min(4, int((authority["meta"].get(key) or {}).get("attempt", 0)) + 1)
-            authority["meta"][key] = {"attempt": attempt, "due_at": time.time() + min(60.0, 10.0 * 2 ** (attempt - 1))}
+            prior = authority["meta"].get(key) or {}
+            attempt = prior.get("attempt", 0) + 1
+            now = time.time()
+            if exhaustion_due_at is None:
+                attempt = min(4, attempt)
+                due_at = now + min(60.0, 10.0 * 2 ** (attempt - 1))
+            else:
+                due_at = exhaustion_due_at
+                if type(transcript_mark) is int:
+                    self._archive_unstarted_turn(authority, staged.scope, row["target_session_id"], transcript_mark)
+            clock = {"attempt": attempt, "due_at": due_at}
+            if prior.get("exhausted") or exhaustion_due_at is not None:
+                clock.update(exhausted=True, since=prior.get("since", now if since is None else since))
+            authority["meta"][key] = clock
             return True
+
+    def record_retry_stop(self, *, epoch: int, key: str, stamp: float) -> None:
+        state = self._state()
+        with state.transaction() as staged:
+            state.require_epoch(staged.authority, epoch)
+            meta = staged.authority["meta"]
+            stop = ("automation_stop", key)
+            meta[stop] = max(stamp, meta.get(stop, stamp))
+            for k in list(meta):
+                if isinstance(k, tuple) and k[:1] == ("automation_stop",) and meta[k] < stamp - 7 * 86400:
+                    del meta[k]
+
+    def retry_view(self, *, admission_id: str, keys: Sequence[str]) -> tuple[Mapping[str, Any], Mapping[str, float]]:
+        meta = self._state().snapshot["meta"]
+        stamps = {key: meta["automation_stop", key] for key in keys if ("automation_stop", key) in meta}
+        return dict(meta.get(_clock_key(admission_id)) or {}), stamps
 
     def adopt_captured(self, *, epoch: int, admission_id: str, generation: int) -> AdmissionRecord | None:
         state = self._state()

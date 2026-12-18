@@ -278,4 +278,9 @@ def test_efficiency_schema_accepts_exactly_the_contract_values(schema_version):
         for field_name, spec in dims.items():
             if "enum" in spec:
                 assert set(spec["enum"]) == set(expected[field_name]), (metric, field_name)
-        assert set(dims) == set(expected) | ({"model", "provider"} & set(dims)), metric
+        fields = contract._METRIC_FIELDS[metric]
+        if schema_version == 3 and metric == contract.CACHE_BREAK_METRIC:
+            # v3 predates per-prefix diagnostics. Its rows must still drain unchanged.
+            fields = fields - {"prefix_diverged_at"}
+            assert fields in contract._LEGACY_METRIC_FIELDS[metric]
+        assert set(dims) == fields, metric

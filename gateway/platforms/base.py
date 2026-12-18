@@ -19,6 +19,7 @@ import time
 import uuid
 import weakref
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from hermes_dir_acl import make_user_dir, unusable_dir_remedy
 from gateway.platforms.base_log_safety import _log_safe_path, describe_proxy_error, env_proxy_for_redaction, safe_proxy_url_for_log, safe_url_for_log
 from gateway.platforms.base_image_sniff import _looks_like_image
@@ -66,14 +67,7 @@ def transcode_to_ogg_opus(path: str, *, bitrate: str = "32k", timeout: int = 60,
     if not ffmpeg:
         return None
     if output_path is None:
-        from agent.incognito_private_dir import PrivateIntervalUnavailable, private_temp_parent
-
-        try:
-            parent = private_temp_parent("voice-transcode")
-        except PrivateIntervalUnavailable:
-            logger.warning("Refusing voice transcode: private interval is unresolved")
-            return None
-        fd, ogg_path = tempfile.mkstemp(prefix="voice_transcode_", suffix=".ogg", dir=parent)
+        fd, ogg_path = tempfile.mkstemp(prefix="voice_transcode_", suffix=".ogg")
         os.close(fd)
     else:
         ogg_path = output_path
@@ -301,11 +295,8 @@ def build_auto_tts_output_path(platform) -> str:
     backends like Edge TTS. Everything else keeps the MP3 default. See #36685, #57049.
     """
     from tools.tts_tool import wants_opus_voice
-    from agent.incognito_private_dir import private_temp_parent
     ext = "ogg" if wants_opus_voice(_platform_name(platform)) else "mp3"
-    # Raises PrivateIntervalUnavailable (an OSError) for a private turn with no bound interval.
-    private_parent = private_temp_parent("hermes_voice")
-    voice_dir = Path(private_parent) if private_parent is not None else Path(tempfile.gettempdir()) / "hermes_voice"
+    voice_dir = Path(tempfile.gettempdir()) / "hermes_voice"
     audio_path = str(voice_dir / f"tts_reply_{uuid.uuid4().hex[:12]}.{ext}")
     os.makedirs(os.path.dirname(audio_path), exist_ok=True)
     return audio_path
@@ -640,22 +631,13 @@ async def read_httpx_body_with_limit(response, *, media_type: str, body=None) ->
 def _cache_dir_accessors(kind: str, constant_name: str, new_subpath: str, old_name: str):
     """``(get_<kind>_cache_dir, cleanup_<kind>_cache)`` pair. The getter resolves fresh via
     get_hermes_dir (active profile) unless a test monkeypatched the module constant away from
-    its import-time default, and creates the directory; private turns use their interval cache
-    and fail closed when no interval is bound."""
+    its import-time default, and creates the directory."""
     def get_dir() -> Path:
-        from agent.incognito import is_incognito
-        if is_incognito():
-            from agent.incognito_private_dir import PrivateIntervalUnavailable, private_path_for_current_session
-            private_root = private_path_for_current_session()
-            if private_root is None:
-                raise PrivateIntervalUnavailable("no private interval is bound to this incognito turn")
-            d = private_root / new_subpath
-        else:
-            d = get_hermes_dir(new_subpath, old_name)
-            current = globals().get(constant_name)
-            default = _CACHE_DIR_IMPORT_DEFAULTS.get(constant_name)
-            if current is not None and default is not None and current != default:
-                d = Path(current)
+        d = get_hermes_dir(new_subpath, old_name)
+        current = globals().get(constant_name)
+        default = _CACHE_DIR_IMPORT_DEFAULTS.get(constant_name)
+        if current is not None and default is not None and current != default:
+            d = Path(current)
         _secure_media_cache_dir(d)
         return d
 
@@ -944,13 +926,6 @@ def _media_delivery_allowed_roots() -> list[Path]:
         root for chunk in media_delivery_allow_dirs().split(os.pathsep)
         for raw_root in chunk.split(",")
         if (root := Path(os.path.expanduser(raw_root.strip()))).is_absolute())
-    # Private turns may only deliver files created in their own interval. Besides
-    # enforcing the boundary, returning early avoids probing public profile/kanban roots.
-    from agent.incognito import is_incognito
-    from agent.incognito_private_dir import private_path_for_current_session
-    private_root = private_path_for_current_session()
-    if is_incognito():
-        return [private_root / "cache"] if private_root is not None else []
 
     roots = [*map(Path, MEDIA_DELIVERY_SAFE_ROOTS), *_profile_cache_roots(),
              *_kanban_attachment_roots(), *operator_roots]
@@ -1274,22 +1249,7 @@ _MEDIA_EXT_ALTERNATION = "|".join(sorted((e.lstrip(".") for e in MEDIA_DELIVERY_
 # ``MEDIA:`` as a boundary so glued tags (``MEDIA:/a.pngMEDIA:/b.png``) never merge; sentence-final
 # ``.`` is a boundary only before whitespace/EOL (``data.csv.`` -> ``data.csv``, ``archive.tar.gz``
 # extends past ``.tar``); CJK full-width punctuation terminates paths (``早报.pdf（782.6 KB）``).
-# A ``MEDIA:`` tag with an unknown extension is left in the text so it can still be picked up by the
-# bare-path detector (extract_local_files) downstream rather than silently deleted. Path anchors: ``~/``
-# (Unix home-relative), ``/`` (Unix absolute), ``X:\\`` or ``X:/`` (Windows drive-letter absolute — #34632).
-# Emphasis tolerance: models routinely wrap the tag in Markdown emphasis (``**MEDIA:/x.pdf**``,
-# ``*MEDIA:/x.pdf*``, ``_MEDIA:/x.pdf_``) when they present a file to the user. The old single-quote anchor
-# (``[`"']?``) and the closing lookahead (which lacked ``*``/``_``) failed to match such tags, so the file
-# was silently never delivered and the literal ``MEDIA:`` text leaked into the chat. Allow a short run of
-# emphasis/quote markers on both sides so the tag is recognised regardless of cosmetic Markdown. Code-block
-# / inline-code / blockquote contexts are still neutralised earlier by ``_mask_protected_spans`` (#35695),
-# so example tags remain non-deliverable. The trailing lookahead also accepts ``MEDIA:`` as a boundary, so
-# the next tag stops the current match cleanly (#68773). The whitespace guard keeps multi-part extensions
-# intact — for ``archive.tar.gz`` the ``.`` after ``tar`` is followed by ``g``, so the match must extend to
-# ``.gz`` instead of stopping early at ``.tar``. CJK full-width punctuation accepted as MEDIA path
-# terminators, mirroring the ASCII set in the looka below. Chinese-language agent output naturally writes
-# ``MEDIA:D:\path\早报.pdf（782.6 KB）`` or ``MEDIA:...pdf：内容`` — without these, the lookahead fails and the
-# attachment is silently dropped (#88038).
+# An underscore closes Markdown emphasis only at a boundary, not in report.pdf_backup.
 _MEDIA_CJK_TERMINATORS = "（）〈〉《》：，。；！？、\u201c\u201d\u2018\u2019【】"
 
 # Image tags ``extract_images`` turns into attachments (the streamed display hides the same tags).
@@ -1297,11 +1257,13 @@ MD_IMAGE_TAG_PATTERN = r'!\[([^\]]*)\]\((https?://[^\s\)]+)\)'
 HTML_IMAGE_TAG_PATTERN = r'<img\s+src=["\']?(https?://[^\s"\'<>]+)["\']?\s*/?>\s*(?:</img>)?'
 _IMAGE_URL_MARKERS = ('.png', '.jpg', '.jpeg', '.gif', '.webp', 'fal.media', 'fal-cdn', 'replicate.delivery')
 
+_MEDIA_KNOWN_PATH = r'''(?:~/|/|[A-Za-z]:[/\\])(?:(?!MEDIA:)\S)+?(?:[^\S\n]+(?:(?!MEDIA:)\S)+?)*?\.(?:''' + _MEDIA_EXT_ALTERNATION + r''')'''
 MEDIA_TAG_CLEANUP_RE = re.compile(
     r'''[`"'*_]{0,3}MEDIA:\s*'''
     r'''(?P<path>`[^`\n]+?`|"[^"\n]+?"|'[^'\n]+?'|'''
-    r'''(?:~/|/|[A-Za-z]:[/\\])\S+?(?:[^\S\n]+\S+?)*?\.(?:''' + _MEDIA_EXT_ALTERNATION + r'''))'''
-    r'''(?:(?=[\s`"'*_,;:)\]}\[''' + _MEDIA_CJK_TERMINATORS + r''']|MEDIA:|\.(?:\s|$)|$)[`"'*_]{0,3}\.?|'''
+    # Prefer the full known path (report.pdf_backup copy.txt) before a suffix-only match.
+    + _MEDIA_KNOWN_PATH + "|" + _MEDIA_KNOWN_PATH + r"_(?:(?!MEDIA:)\S)+?)"
+    r'''(?:(?=_{0,3}(?:[\s`"'*,;:)\]}\[''' + _MEDIA_CJK_TERMINATORS + r''']|MEDIA:|\.(?:\s|$)|$))[`"'*_]{0,3}\.?|'''
     # Escaped ``\n``/``\r``/``\t`` ends the path only before a real boundary (else ``\`` is a separator);
     # the run leaves with the tag, but quotes/emphasis after it open the next text, so they stay.
     r'''(?:\\[nrt])+(?=[\s`"'*_,;:)\]}\[''' + _MEDIA_CJK_TERMINATORS + r''']|MEDIA:|$))''',
@@ -1342,9 +1304,7 @@ def _match_extensionless_path(scan_text: str, match: re.Match) -> Optional[tuple
     captured path first, then extended across single spaces (max 8 tokens, never past a newline
     or the next ``MEDIA:``).
 
-    When that fails validation, the candidate is progressively extended forward across single spaces
-    (validation-gated, bounded at 8 tokens, never past a newline or a subsequent ``MEDIA:`` keyword) so
-    unknown-extension paths containing spaces deliver (#24032). Returns ``(safe_path, end_offset)`` where
+    Unknown-extension paths containing spaces deliver (#24032). Returns ``(safe_path, end_offset)`` where
     ``end_offset`` is the index in ``scan_text`` just past the matched path, or ``None`` when nothing
     validates.
     """
@@ -1434,10 +1394,25 @@ def _deliverable_tag_spans(text: str) -> list:
     return spans
 
 
+_BACKUP_END = re.compile(r"\.(?:" + _MEDIA_EXT_ALTERNATION + r")_\S+(?=\s)", re.IGNORECASE)
+
+
+def _media_tag_matches(masked: str):
+    # A spaced match can run into prose ending in a known extension. Keep a real full
+    # filename first; otherwise stop at a real backup, before the first-space fallback.
+    for match in MEDIA_TAG_CLEANUP_RE.finditer(masked):
+        raw = match.group("path")
+        if (end := _BACKUP_END.search(raw)) and not _existing_regular_file(_normalize_media_tag_path(raw)):
+            shorter = MEDIA_TAG_CLEANUP_RE.match(masked, match.start(), match.start("path") + end.end())
+            if shorter and _existing_regular_file(_normalize_media_tag_path(shorter.group("path"))):
+                match = shorter
+        yield match
+
+
 def _extensionless_media_matches(masked: str):
     """Yield ``(match, safe_path, end_offset)`` for every extension-less / unknown-extension MEDIA tag in
     ``masked`` that validates, skipping one inside a REAL known-extension file's tag (spaced path, #78383)."""
-    known = [m.span() for m in MEDIA_TAG_CLEANUP_RE.finditer(masked) if "MEDIA:" not in m.group("path")
+    known = [m.span() for m in _media_tag_matches(masked) if "MEDIA:" not in m.group("path")
              and _existing_regular_file(_normalize_media_tag_path(m.group("path")))]
     for match in MEDIA_EXTENSIONLESS_TAG_RE.finditer(masked):
         path = _normalize_media_tag_path(match.group("path"))
@@ -1450,7 +1425,7 @@ def _extensionless_media_matches(masked: str):
 def _real_media_tag_spans(masked: str) -> list:
     """(start, end) spans of deliverable MEDIA tags on a masked copy: known-extension tags
     unconditionally, extension-less / unknown ones only if validate_media_delivery_path accepts."""
-    spans: list = [m.span() for m in MEDIA_TAG_CLEANUP_RE.finditer(masked)]
+    spans: list = [m.span() for m in _media_tag_matches(masked)]
     spans.extend((match.start(), end) for match, _, end in _extensionless_media_matches(masked))
     return spans
 
@@ -1710,13 +1685,8 @@ def in_ingress_consumer() -> bool:
     return consumer is not None and consumer is asyncio.current_task()
 
 
-# Outbound class of the sends made in the current context. Unlabelled sends are finals, which a
-# platform's volume budget never sheds. Non-final notices and progress bubbles are labelled at their
-# call sites so a platform near a quota can spend its remaining volume on answers.
+# Keep the original send type when an outbox entry is replayed. Unlabelled sends are finals.
 OUTBOUND_FINAL = "final"
-# ``SendResult.error`` for a notice or progress send a platform's volume budget dropped on purpose:
-# final, so no retry, plain-text fallback or delivery-failure notice may spend the budget again.
-SEND_SHED_BY_BUDGET = "daily_budget_shed"
 OUTBOUND_NOTICE = "notice"
 OUTBOUND_PROGRESS = "progress"
 OUTBOUND_TOOL_PROGRESS = "tool_progress"
@@ -1726,7 +1696,7 @@ _OUTBOUND_CLASS: "_contextvars.ContextVar[Optional[str]]" = _contextvars.Context
 
 @contextlib.contextmanager
 def outbound_class(kind: str):
-    """Label sends and edits as notices, tool progress, or expendable cosmetic progress."""
+    """Label sends and edits as notices, tool progress, or cosmetic progress."""
     token = _OUTBOUND_CLASS.set(kind)
     try:
         yield
@@ -2059,6 +2029,9 @@ _strip_media_directives = _strip_media_tag_directives
 class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
     """Base class for platform adapters: connect/auth, receive, send, handle media."""
 
+    # Paths removed after delivery. Deferred transports must retain their own copy.
+    staged_media_paths: ContextVar[frozenset[str]] = ContextVar("staged_media_paths", default=frozenset())
+
     # Reaction exposure is derived from this adapter class without constructing an adapter. ``None``
     # means ``PlatformRegistry`` checks whether ``add_reaction`` is overridden; adapters may set an
     # explicit bool when their transport capability differs from the method implementation.
@@ -2068,9 +2041,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
     supports_code_blocks: bool = False
     # Typing indicator renders TEXT (status line); the gateway then feeds set_status_text().
     supports_status_text: bool = False
-    # Platform adapters may override the regular typing heartbeat cadence. Telegram narrows this
-    # from its own Bot API expiry window; every other adapter keeps the historical 2s default.
-    typing_refresh_interval: float = 2.0
 
     # Can wake a fresh turn AFTER a turn ends (detached-subagent completions); False for stateless
     # adapters (API server). Propagated to ``HERMES_SESSION_ASYNC_DELIVERY`` so tools never promise
@@ -2499,8 +2469,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         from gateway.status import acquire_scoped_lock, take_over_scoped_lock_holder
         from gateway.status_lock_dir import ScopedLockDirUnusable
         from gateway.status_scoped_locks import scoped_lock_conflict
-        self._platform_lock_scope, self._platform_lock_identity, self._platform_lock_nonce = scope, identity, uuid.uuid4().hex
-        lock_meta = {"platform": self.platform.value, "nonce": self._platform_lock_nonce}
+        self._platform_lock_scope, self._platform_lock_identity = scope, identity
+        lock_meta = {"platform": self.platform.value}
         try:
             acquired, existing = acquire_scoped_lock(scope, identity, metadata=lock_meta)
         except ScopedLockDirUnusable as exc:
@@ -2802,9 +2772,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         """Session- and sender-scoped key for text batching (an override keeps the sender in it)."""
         return self._event_session_key(event) + dm_thread_batch_suffix(event.source, self.config.extra) + shared_sender_suffix(event)
 
-    from gateway.incognito import private_ingress as _private_text_ingress
-
-    @_private_text_ingress
     def _enqueue_text_event(self, event: MessageEvent) -> None:
         """Buffer a text event (merging into a pending one) and restart the flush timer."""
         if self._drop_unresolved(event):
@@ -3589,7 +3556,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             if path not in seen_paths:
                 seen_paths.add(path)
                 media.append((path, has_voice_tag and os.path.splitext(path)[1].lower() in _AUDIO_EXTS))
-        for match in MEDIA_TAG_CLEANUP_RE.finditer(scan_content):
+        for match in _media_tag_matches(scan_content):
             path = _normalize_media_tag_path(match.group("path"))
             if path:  # never expanduser a NUL path: it raises, and _add must still see it to drop its tag
                 _add(path if "\x00" in path else os.path.expanduser(path))
@@ -3645,15 +3612,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             cleaned = cleaned.replace(raw, '')
         return list(unique), re.sub(r'\n{3,}', '\n\n', cleaned).strip()
 
-    def _typing_tick_retry_delay(self, result: Any, *, timed_out: bool, failed: bool) -> Optional[float]:
-        """Seconds before retrying one ``_keep_typing`` tick, or ``None`` to wait for the next tick.
-        The 2s default cadence already re-covers a missed tick, so the base adapter never retries."""
-        return None
-
-    def _typing_tick_anchor_before_send(self) -> bool:
-        """Whether a typing tick's deadline starts before its send request."""
-        return False
-
     async def _keep_typing(self, chat_id: str, interval: float = 2.0, metadata=None,
                            stop_event: asyncio.Event | None = None) -> None:
         """Refresh the typing indicator every ``interval`` seconds until cancelled (platform typing
@@ -3669,39 +3627,18 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             while True:
                 if stop_event is not None and stop_event.is_set():
                     return
-                deadline = loop.time() + interval if self._typing_tick_anchor_before_send() else None
                 if not self._typing_is_paused(chat_id, metadata):
-                    retry_used = False
-                    while True:
-                        timed_out = failed = False
-                        result = None
-                        try:
-                            result = await asyncio.wait_for(self.send_typing(chat_id, metadata=metadata),
-                                                           timeout=_send_typing_timeout)
-                        except TimeoutError:
-                            timed_out = True
-                        except Exception as typing_err:
-                            failed = True
-                            logger.debug("[%s] send_typing error (non-fatal): %s", self.name, typing_err)
-                        if deadline is None:
-                            deadline = loop.time() + interval
-                        retry_delay = self._typing_tick_retry_delay(
-                            result, timed_out=timed_out, failed=failed)
-                        # Retry only if the sleep plus a full bounded send still ends before the
-                        # next regular tick; otherwise low intervals send two actions back to back.
-                        remaining = deadline - loop.time()
-                        if (retry_used or retry_delay is None
-                                or remaining <= retry_delay + _send_typing_timeout):
-                            break
-                        retry_used = True
-                        await asyncio.sleep(retry_delay)
-                        if (stop_event is not None and stop_event.is_set()) or self._typing_is_paused(chat_id, metadata):
-                            break
-                if deadline is None:
-                    deadline = loop.time() + interval
+                    try:  # asyncio.timeout: 3.11's wait_for swallows a same-tick cancel (stuck "typing")
+                        async with asyncio.timeout(_send_typing_timeout):
+                            await self.send_typing(chat_id, metadata=metadata)
+                    except TimeoutError:
+                        pass  # Slow network — abandon this tick, stay on schedule.
+                    except Exception as typing_err:
+                        logger.debug("[%s] send_typing error (non-fatal): %s", self.name, typing_err)
                 if stop_event is None:
-                    await asyncio.sleep(max(0.0, deadline - loop.time()))
+                    await asyncio.sleep(interval)
                     continue
+                deadline = loop.time() + interval
                 while not stop_event.is_set():
                     remaining = deadline - loop.time()
                     if remaining <= 0:
@@ -3714,10 +3651,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         finally:
             # A retired owner leaves its live successor's status, pause, phrase and prompt intact.
             if not self._typing_owner_retired(chat_id, metadata, asyncio.current_task()):
-                cancel_retrigger = getattr(self, "_cancel_typing_retrigger", None)
-                if cancel_retrigger is not None:
-                    with contextlib.suppress(Exception):
-                        cancel_retrigger(chat_id, metadata)
                 # A send_typing after an outer stop_typing() may have recreated the platform loop.
                 await self._stop_typing_quietly(chat_id, metadata)
                 self._typing_paused.discard(scope)
@@ -3737,10 +3670,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
                 await asyncio.wait_for(asyncio.shield(typing_task), timeout=timeout)
             return
-        cancel_retrigger = getattr(self, "_cancel_typing_retrigger", None)
-        if cancel_retrigger is not None:
-            with contextlib.suppress(Exception):
-                cancel_retrigger(chat_id, metadata)
         call_typing_with_metadata(self.pause_typing_for_chat, chat_id, metadata=metadata)
         try:
             if typing_task is not None and not typing_task.done():
@@ -4185,9 +4114,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
 
     def _send_retry_is_final(self, result: SendResult) -> bool:
         """True when a failed send must be returned as-is: neither a retry nor the plain-text
-        fallback can fix it (a structured auth/target refusal, or a non-final send a platform's
-        volume budget shed on purpose)."""
-        return getattr(result, "error", None) == SEND_SHED_BY_BUDGET
+        fallback can fix it (a structured auth/target refusal). Default: never."""
+        return False
 
     @staticmethod
     def _is_partial_delivery(result: SendResult) -> bool:
@@ -4451,9 +4379,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         """Cancel a busy session only after the runner accepts the interrupt."""
         from gateway.platforms.base_session_command import dispatch_active_session_command
         await dispatch_active_session_command(self, event, session_key, cmd)
-    from gateway.incognito import private_ingress as _private_ingress
-
-    @_private_ingress
     async def handle_message(self, event: MessageEvent) -> None:
         """Process an incoming message; returns quickly by spawning a background
         task so new messages (and interrupts) can arrive while an agent runs."""
@@ -4470,12 +4395,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
 
         if event.allow_gateway_control:
             coerce_plaintext_gateway_command(event)
-        from gateway.incognito import slash_refusal
-        refusal = slash_refusal(event)
-        if refusal is not None:
-            await self.send(event.source.chat_id, refusal, reply_to=event.message_id,
-                            metadata={"thread_id": event.source.thread_id})
-            return
         # Identity FIRST: every key below (routing check, guard lookup, batch lane) derives from it.
         if self._drop_unresolved(event):
             return
@@ -5144,19 +5063,16 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             return None
         if getattr(event, "voice_consult", False) and not getattr(event, "voice_text_mirror", False):
             return None  # a voice-only consult's reply never posts here
-        kwargs: dict[str, Any] = {"interval": self.typing_refresh_interval, "metadata": metadata}
+        kwargs: dict[str, Any] = {"metadata": metadata}
         if self._accepts_kwarg(self._keep_typing, "stop_event", var_kw=False, unknown=True):
             kwargs["stop_event"] = interrupt_event
         return asyncio.create_task(self._keep_typing(event.source.chat_id, **kwargs))
 
     async def _extract_response_content(self, response: str, event: MessageEvent, session_key: str,
-                                        *, is_ephemeral_response: bool) -> _ExtractedResponse:
-        """Split a handler response into deliverable text, copy blocks and attachments. Order matters:
-        copy blocks are removed first so MEDIA/image/file directives inside a block remain literal body text.
-        Remaining text then follows the existing MEDIA → image → residual directive → bare local path
-        pipeline. History dedup is bare-path only, off-loop, fail-open. An emptied non-empty response is
-        recovered."""
+                                        *, is_ephemeral_response: bool, cleanup=None) -> _ExtractedResponse:
+        """Extract copy blocks before media directives and bare paths, then stage attachments."""
         pre_extract = response
+        skip_bare_paths = is_ephemeral_response or isinstance(response, CommandReply)
         # All inline bodies stay opaque through directive extraction. Telegram keeps
         # display markers for literal quotes; interrupted blocks never become copy sends.
         response, copy_blocks, inline_bodies = split_copy_blocks_protected(self, response)
@@ -5164,8 +5080,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             copy_blocks = []
         # Captured after copy extraction: [[as_document]] inside a copy block is literal copied text.
         force_document = "[[as_document]]" in response
-        # Gateway-authored text (slash-command output, ephemeral notices) only mentions paths.
-        skip_bare_paths = is_ephemeral_response or isinstance(response, CommandReply)
         # The handler's routed profile scope is gone by now; Docker MEDIA translation and the
         # bare-path validator infer the sandbox from the ACTIVE profile (#109024).
         with self._media_delivery_scope(event.source):
@@ -5182,8 +5096,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             if not skip_bare_paths:
                 local_files, text_content = self.extract_local_files(text_content)
                 local_files = self.filter_local_delivery_paths(local_files, session_key=session_key)
-            from gateway.platforms.docker_media_paths import hand_back_unreadable_media
-            await hand_back_unreadable_media([p for p, _ in media_files] + local_files)
         history = (await self._bounded_history_media_paths_for_session(session_key)
                    if local_files else None)
         if history:
@@ -5194,9 +5106,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
                 local_files = [p for p in local_files if p not in history]
         if local_files:
             logger.info("[%s] extract_local_files found %d file(s) in response", self.name, len(local_files))
-        # A2 (#29346): extraction can reduce a non-empty response to empty text with no attachment, and the
-        # `if text_content` guard below then drops it silently. Recover on every platform (#33842 was
-        # Discord-only); the guard avoids duplicating an attachment.
         if not (text_content or copy_blocks or images or local_files or media_files):
             _recovered = _strip_media_directives(response).strip()
             if _recovered:
@@ -5208,6 +5117,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         if inline_bodies:
             # Same outer trim as text without blocks; bodies inside stay byte-exact.
             text_content = restore_inline_copy_bodies(text_content, inline_bodies).strip()
+        with self._media_delivery_scope(event.source):
+            from gateway.platforms.docker_media_paths import stage_docker_media
+            media_files, local_files = await stage_docker_media(media_files, local_files, cleanup)
         return footer_onto_photo_caption(self, _ExtractedResponse(
             text_content=text_content, copy_blocks=copy_blocks, images=images, media_files=media_files,
             local_files=local_files, force_document_attachments=force_document, pre_extract=pre_extract), _IMAGE_EXTS)
@@ -5357,12 +5269,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         _spoken_text = self._spoken_reply_text(extracted)
         if self._wants_auto_tts(
                 event, session_key, interrupt_event, _spoken_text, media_files):
-            # This block runs after the handler's own scope and session vars ended, and a drain
-            # started outside ingress never had them: re-enter the private lane so the spoken
-            # copy of a private reply is staged in its interval, never in public temp.
-            from gateway.incognito import private_lane_scope
-            with private_lane_scope(session_key):
-                _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(_spoken_text, event.source)
+            _tts_paths, _tts_requested_path = await self._synthesize_auto_tts(_spoken_text, event.source)
         # TTS plays before text; generated files are removed afterwards.
         _tts_caption_delivered = False
         for _tts_index, _tts_path in enumerate(_tts_paths):
@@ -5404,7 +5311,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
         typing_task = self._start_typing_refresh(event, interrupt_event, _typing_metadata)
         from gateway.outbox import bind_event_turn, scoped_turn_entry, restore_turn
         turn_token = scoped_turn_entry()
-        delivery_generation = None
+        delivery_generation, cleanup = None, contextlib.ExitStack()
         try:
             await self._run_processing_hook("on_processing_start", event)
             event._turn_marker_handoff = self.gateway_runner is not None  # it can release the marker
@@ -5434,7 +5341,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
                 logger.debug("[%s] Handler returned empty/None response for %s", self.name, event.source.chat_id)
             else:
                 extracted = await self._extract_response_content(
-                    response, event, session_key, is_ephemeral_response=is_ephemeral_response)
+                    response, event, session_key, is_ephemeral_response=is_ephemeral_response, cleanup=cleanup)
                 text_content, media_files = extracted.text_content, extracted.media_files
                 # Final content gets notify=True; typing metadata stays unmarked (thread-strict).
                 from agent.notice_style import notice_metadata
@@ -5512,7 +5419,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, TypingStateMixin, ABC):
             if isinstance(e, (SystemExit, KeyboardInterrupt)) and not isinstance(e, _outage):  # rest contained
                 raise
         finally:
-            restore_turn(turn_token)
+            try:
+                cleanup.close()
+            finally:
+                restore_turn(turn_token)
             await self._release_turn_marker(event)
             event._turn_marker_handoff = False  # a later run of this object clears its own marker
             # Stop typing BEFORE the post-delivery callback: a stuck callback must not keep it

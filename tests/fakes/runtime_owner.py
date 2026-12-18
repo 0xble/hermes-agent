@@ -8,7 +8,6 @@ from pathlib import Path
 
 from gateway.runtime_ownership import exclusive_maintenance, process_ownership
 from hermes_state import _ensure_test_isolation
-from hermes_state_runtime import begin_runtime_epoch as _begin
 
 
 def __getattr__(name):
@@ -53,7 +52,8 @@ def _begin_epoch(db, instance_id):
     runtime = getattr(db, 'runtime', None) if getattr(db, 'scope', None) is not None else None
     if runtime is not None:
         return runtime.begin_epoch(instance_id=instance_id)
-    return _begin(db, instance_id=instance_id)
+    from persistence.sqlite.authority._runtime_ends import begin_runtime_epoch as begin_holder_epoch
+    return begin_holder_epoch(db, instance_id=instance_id)
 
 
 def begin_runtime_epoch(db, *, instance_id):
@@ -69,8 +69,7 @@ def begin_runtime_epoch(db, *, instance_id):
         return _begin_epoch(db, instance_id)
 
 
-async def initialize_session_authority(runner, *, profile_id, instance_id, persistence=None, db=None, register=True,
-                                       claim=True):
+async def initialize_session_authority(runner, *, profile_id, instance_id, persistence=None, db=None, register=True):
     selected = _handle(persistence if persistence is not None else db)
     if selected is None:
         selected = runner.session_store._scoped_persistence()
@@ -83,7 +82,7 @@ async def initialize_session_authority(runner, *, profile_id, instance_id, persi
     try:
         from gateway.session_authority import initialize_session_authority as _initialize
         return await _initialize(runner, profile_id=profile_id, instance_id=instance_id,
-                                 persistence=selected, register=register, claim=claim)
+                                 persistence=selected, register=register)
     finally:
         if acquired and home is not None:
             process_ownership.release(home)

@@ -10,11 +10,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import marshal
 import sqlite3
 
 from storage_errors import is_sqlite_lock_error
 import os
 import time
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from collections.abc import Mapping
@@ -59,7 +61,6 @@ _SQL_IN_CHUNK = 900
 # Sessions deleted per write transaction during bulk prunes: keeps each writer-mutex hold brief
 # (tens of milliseconds instead of minutes on multi-GB stores) so turn-lease refreshes, heartbeats,
 # and live session turns interleave without hitting SQLITE_BUSY / WriterMutexTimeout.
-logger = logging.getLogger("hermes_state")
 _PRUNE_TX_BATCH = 200
 
 
@@ -170,6 +171,17 @@ def _select_matching_ids(conn, batch: list[str], sql_template: str, extra_params
         rows = conn.execute(sql_template.format(ph=_placeholders(chunk)), (*chunk, *extra_params)).fetchall()
         matched.extend(row[0] for row in rows)
     return matched
+
+
+@contextmanager
+def _prune_progress(removed_ids: list[str]):
+    """Record progress on the translated exception, not its SQLite cause."""
+    try:
+        yield
+    except BaseException as exc:
+        if removed_ids:
+            exc.__dict__["committed_ids"] = tuple(SessionId(sid) for sid in removed_ids)
+        raise
 
 
 _GHOST_PREDICATE = (
@@ -373,17 +385,16 @@ _SERVED_TREE_SQL = (
 
 
 def _prune_conversation_groups(holder, candidate_ids: list[str]) -> list[list[str]]:
-    """*candidate_ids* in order, each local reset/compression conversation's candidates moved together
-    to its first one: ``retire_prunable`` sweeps such a conversation only when every segment is in the
-    same transaction, so a batch boundary between them would keep it forever once batches shrink."""
+    """Indivisible local conversations and compression chains, ready for paced batching."""
     from persistence.sqlite.admin.prune_budget import check_prune_budget, prune_sql
     from ..conversation._store.local import local_conversation_ids
-    groups: dict[str, list[str]] = {}
+    conversations: dict[str, tuple[str, ...]] = {}
     with holder._read_ctx() as conn, prune_sql(conn):
+        parents = _continuation_parents(conn, candidate_ids)
         for sid in candidate_ids:
             check_prune_budget()
-            groups.setdefault(local_conversation_ids(conn, sid)[0], []).append(sid)
-    return list(groups.values())
+            conversations[sid] = tuple(local_conversation_ids(conn, sid))
+    return _group_lineage_batches(candidate_ids, conversations, parents=parents, batch_size=1)
 
 
 def _finish_prune_maintenance(holder) -> None:
@@ -443,7 +454,7 @@ def _prune_sessions_pass(holder, older_than_days, source, filters, exclude_activ
                          deleted_ids, within_deletion_window) -> int:
     """One prune pass under the caller's budget; appends each fenced id to *deleted_ids*."""
     from hermes_cli.maintenance_window import deletion_window_open
-    from persistence.sqlite.admin.prune_budget import run_prune_write
+    from persistence.sqlite.admin.prune_budget import PruneBudgetExpired, run_prune_write
     from persistence.sqlite.admin.prune_pacing import PrunePacer
     from ..conversation._store.deletion import (
         defer_retirement, delete_unreferenced_prompts_paged, finish_pending_deletes, stage_delete,
@@ -458,16 +469,14 @@ def _prune_sessions_pass(holder, older_than_days, source, filters, exclude_activ
     # the full predicate and the active guards, so a concurrent change is a harmless no-op and the callback
     # stays idempotent under _execute_write's whole-callback retry.
     candidates = [str(row["id"]) for row in holder._read_all(
-        f"SELECT s.id FROM sessions s WHERE {where} ORDER BY s.started_at DESC", where_params)]
+        f"SELECT s.id FROM sessions s WHERE {where} ORDER BY s.started_at DESC, s.id", where_params)]
     _prune_tombstones_paged(holder)
     removed_count = 0
     groups = _prune_conversation_groups(holder, candidates)
-    pacer, position, held = PrunePacer(max_size=25), 0, [0.0]
+    pacer, position, held = PrunePacer(max_size=min(25, _PRUNE_TX_BATCH)), 0, [0.0]
     while position < len(groups):
         if within_deletion_window and not deletion_window_open():
-            logger.info("session prune stopped: maintenance.deletion_window closed with %d candidate(s) "
-                        "left for the next run", sum(map(len, groups[position:])))
-            break
+            raise PruneBudgetExpired("session prune stopped: maintenance.deletion_window closed")
         batch_start = position
         requested: list[str] = []
 
@@ -502,7 +511,7 @@ def _prune_sessions_pass(holder, older_than_days, source, filters, exclude_activ
                 stage_delete(conn, session_ids)
             return session_ids
 
-        def _do(conn):
+        def _do_batch(conn):
             started = time.monotonic()
             try:
                 return _batch(conn, requested)
@@ -515,7 +524,7 @@ def _prune_sessions_pass(holder, older_than_days, source, filters, exclude_activ
             while position < len(groups) and (not requested or len(requested) + len(groups[position]) <= pacer.size):
                 requested += groups[position]
                 position += 1
-            return holder._execute_write(_do, skip_result=[]) or []
+            return holder._execute_write(_do_batch, skip_result=[]) or []
 
         def shrink():
             # A local conversation is one indivisible group: a single group cannot shrink further.
@@ -532,8 +541,8 @@ def _prune_sessions_pass(holder, older_than_days, source, filters, exclude_activ
         finish_pending_deletes(holder, required_ids=batch_removed)
         if position < len(groups):
             pacer.pause(held[0])
-    if removed_count:
-        delete_unreferenced_prompts_paged(holder)
+    # A previous pass may have committed its final deletion and then lost the cleanup write.
+    delete_unreferenced_prompts_paged(holder)
     return removed_count
 
 
@@ -577,7 +586,8 @@ class SQLiteSessionMaintenance(SessionPortability):
         if within_deletion_window and not deletion_window_open():
             raise DeletionWindowClosedError("session prune refused: maintenance.deletion_window is closed")
         removed_ids: list[str] = []
-        with translated():
+        incomplete = False
+        with _prune_progress(removed_ids), translated():
             holder = self._store.holder()
             budget = PruneBudget(within_deletion_window, max_seconds, db_path=holder.db_path,
                                  window_already_admitted=within_deletion_window)
@@ -586,20 +596,23 @@ class SQLiteSessionMaintenance(SessionPortability):
                     _prune_sessions_pass(holder, older_than_days, source, filters, exclude_active_write_guards,
                                          media_root, removed_ids, within_deletion_window)
                     _finish_prune_maintenance(holder)
+                incomplete = bool(budget.deferred_ids) or budget.incomplete
             except (PruneBudgetExpired, PruneWriteContended) as exc:
-                # A deadline, or a read or write outside the retry runner that met a foreground
-                # writer: the committed fences stand and the next pass resumes the rest.
+                incomplete = True
                 logger.info("%s", exc)
-            except BaseException as exc:
-                if removed_ids:
-                    exc.__dict__["committed_ids"] = tuple(SessionId(sid) for sid in removed_ids)
-                raise
-        return PruneResult(count=len(removed_ids), deleted_ids=tuple(SessionId(sid) for sid in removed_ids))
+            except sqlite3.OperationalError as exc:
+                if not removed_ids or not is_sqlite_lock_error(exc):
+                    raise
+                incomplete = True
+                logger.warning("prune_sessions stopped early after %d committed deletes due to lock contention",
+                               len(removed_ids))
+        return PruneResult(count=len(removed_ids), deleted_ids=tuple(SessionId(sid) for sid in removed_ids),
+                           incomplete=incomplete)
 
     def prune_empty_ghost_sessions(self, *, media_root: str) -> tuple[SessionId, ...]:
         cutoff = time.time() - 86400
         removed_ids: list[str] = []
-        with translated():
+        with _prune_progress(removed_ids), translated():
             holder = self._store.holder()
             with holder._read_ctx() as rconn:
                 candidate_ids = [r[0] for r in rconn.execute(
@@ -646,7 +659,7 @@ class SQLiteSessionMaintenance(SessionPortability):
         cutoff = time.time() - STALE_OPEN_EMPTY_MIN_AGE.total_seconds()
         srcs = STALE_OPEN_EMPTY_SOURCES
         removed_ids: list[str] = []
-        with translated():
+        with _prune_progress(removed_ids), translated():
             holder = self._store.holder()
             stale_predicate = (
                 f"ended_at IS NULL AND {_not_pinned_sql('sessions')} AND title IS NULL "
@@ -888,6 +901,10 @@ class SQLiteSessionMaintenance(SessionPortability):
             if own_snapshot:
                 conn.execute("BEGIN")
             try:
+                # A raw copy over a closed rollback-journal file can preserve both
+                # the schema cookie and the revision. Compare content in that mode.
+                if conn.execute("PRAGMA main.journal_mode").fetchone()[0] != "wal":
+                    return None
                 if conn.execute(
                     "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='state_meta'"
                 ).fetchone() is None:
@@ -918,8 +935,8 @@ class SQLiteSessionMaintenance(SessionPortability):
             rows = conn.execute(f"SELECT {', '.join(fields)} FROM sessions{order}")
             digest = hashlib.blake2b(digest_size=16)
             for row in rows:
-                digest.update(repr(tuple(row)).encode("utf-8", "backslashreplace"))
-                digest.update(b"\0")
+                # Process-local, binary scalar encoding without reference interning.
+                digest.update(marshal.dumps(tuple(row), 2))
             return fields, digest.digest()
 
     def retained_tree_is_live(self, worktree_path: str, *, pending_only: bool = False) -> bool:

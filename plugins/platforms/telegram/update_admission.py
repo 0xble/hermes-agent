@@ -11,6 +11,7 @@ No cross-process coordination or exactly-once effects are promised.
 import asyncio
 import json
 import logging
+import re
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -19,9 +20,9 @@ from functools import wraps
 from telegram import Update
 from telegram.ext import Application, ApplicationHandlerStop, ConversationHandler, SimpleUpdateProcessor
 
-from agent.incognito import is_incognito
 from gateway.platforms._shared import coerce_port
 from gateway.platforms.helpers import bounded_put
+from plugins.platforms.telegram.flood_guard import FloodRefusal, call_with_flood_guard
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,73 @@ _SEEN_CAP = 4096
 # which Telegram may restart update IDs at a random value, so a set lookup stays safe
 # where a persisted numeric high-watermark would not.
 RECEIPT_TTL_SECONDS = 24 * 60 * 60
+
+
+def load_retired_topics(adapter) -> frozenset[tuple[int, int]]:
+    """The old marker is read-only. Never turn a private topic into a saved one."""
+    store = getattr(adapter, "_session_store", None)
+    directory = getattr(store, "sessions_dir", adapter._update_receipt_dir / "sessions")
+    try:
+        records = json.loads((directory / "incognito.json").read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return frozenset()
+    except (OSError, ValueError):
+        raise ValueError("Cannot read retired Telegram topic markers") from None
+    if not isinstance(records, dict):
+        raise ValueError("Invalid retired Telegram topic markers")
+    topics = set()
+    for key in records:
+        match = re.fullmatch(r"agent:main:telegram:dm:([1-9][0-9]*):([1-9][0-9]*)", key)
+        if not match:
+            raise ValueError("Unrecognized private route in retired Telegram topic markers")
+        topics.add(tuple(map(int, match.groups())))
+    return frozenset(topics)
+
+
+async def _skip_retired_input(adapter, update: Update) -> bool:
+    """Reject before claims, media downloads, observers or any plugin sees the body."""
+    message = update.effective_message
+    if message is None:
+        return False
+    text = getattr(message, "text", None) or getattr(message, "caption", None) or ""
+    command = re.match(r"^\s*/incognito(?:@\w+)?(?:\s|$)", text, re.IGNORECASE)
+    topics = getattr(adapter, "_retired_topics", ())
+    if not topics and not command:
+        return False
+    chat = message.chat
+    if chat.type != "private":
+        return bool(command)
+    thread = getattr(message, "message_thread_id", None)
+    if thread is None and topics:
+        adopted = adapter._admit_topic_follow(message)
+        if adopted is not None:
+            thread = int(adopted)
+    key = (chat.id, thread)
+    if key not in topics and not command:
+        reply = getattr(message, "reply_to_message", None)
+        return reply is not None and any(
+            (reply.chat.id, anchor) in topics for anchor in (reply.message_thread_id, reply.message_id)
+        )
+    sender = update.effective_user
+    if (update.message is not None and sender is not None and not sender.is_bot and sender.id == chat.id
+            and not getattr(message, "forum_topic_created", None)):
+        notices = adapter._retirement_notices
+        if key not in notices and await asyncio.to_thread(
+            adapter._is_callback_user_authorized, str(sender.id), chat_id=str(chat.id),
+            chat_type="private", thread_id=str(thread) if thread is not None else None,
+        ) and key not in notices:
+            bounded_put(notices, key, True, 128)
+            try:
+                await call_with_flood_guard(adapter, chat.id, lambda: adapter._bot.send_message(
+                    chat_id=chat.id, message_thread_id=thread,
+                    text="Incognito mode has been retired. I skipped this message. Start a new topic for a saved conversation.",
+                ))
+            except FloodRefusal:
+                # A later message can receive the notice once the chat opens.
+                notices.pop(key, None)
+            except Exception:  # health: allow BLE001 -- suppress the retired input even if the notice fails, without logging private request data
+                logger.warning("[Telegram] Could not send the retirement notice")
+    return True
 
 
 def _receipt_path(adapter, bot_id):
@@ -80,12 +148,7 @@ def _field_names(update: Update) -> str:
 
 
 def _record_receipt(adapter, key: str) -> None:
-    # Membership still deduplicates private updates, but a later public flush must
-    # never serialize their IDs. The writer already admits only float timestamps.
-    private = is_incognito()
-    bounded_put(adapter._seen_update_ids, key, None if private else time.time(), _SEEN_CAP)
-    if private:
-        return
+    bounded_put(adapter._seen_update_ids, key, time.time(), _SEEN_CAP)
     adapter._update_receipts_dirty.add(key.split(":", 1)[0])
     task = adapter._update_receipt_flush
     if task is None or task.done():
@@ -375,6 +438,8 @@ class TelegramApplication(Application):
     async def _process_update_on_consumer(self, update):
         if not isinstance(update, Update):
             return await super().process_update(update)
+        if await _skip_retired_input(self.adapter, update):
+            return
         bot_id = self.bot.id
         key = f"{bot_id}:{update.update_id}"
         _load_receipts(self.adapter, bot_id)

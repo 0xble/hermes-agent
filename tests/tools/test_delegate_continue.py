@@ -188,6 +188,69 @@ def test_an_inherited_route_refuses_once_the_parent_switched_provider():
     assert (model.builds[1]["provider"], model.builds[1]["base_url"]) == ("openrouter", "https://openrouter.ai/api/v1")
 
 
+def test_an_inherited_route_refuses_once_the_parent_switched_named_provider_on_a_shared_url():
+    """Two named custom providers on one gateway URL differ only by name, which owns the key and pool."""
+    from agent.subagents.spawn import delegate_task
+
+    model = _ScriptedModel()
+    parent = _parent()
+    parent.provider, parent.base_url, parent.requested_provider = "custom", "https://gw.invalid/v1", "custom:a"
+    with patch("run_agent.AIAgent", side_effect=model):
+        sid, _ = _spawn(parent, "write the parser")
+        parent.requested_provider, parent.api_key = "custom:b", "b-key"
+        out = json.loads(delegate_task(action="continue", subagent_id=sid, message="more", background=True,
+                                       parent_agent=parent))
+        assert "Spawn a new task" in out["error"], out
+        assert len(model.builds) == 1
+
+        parent.requested_provider, parent.api_key = "custom:a", "a-key-refreshed"
+        out = json.loads(delegate_task(action="continue", subagent_id=sid, message="more", background=True,
+                                       parent_agent=parent))
+        assert out.get("status") == "dispatched", out
+        _completion(out["delegation_id"])
+    assert model.builds[1]["requested_provider"] == "custom:a"
+
+
+def test_inherited_review_preserves_policy_and_named_endpoint_owner():
+    """A review can resume with a refreshed key only under the original named endpoint owner."""
+    from agent.subagents.spawn import delegate_task
+
+    spare = {"provider": "custom:claude-proxy", "model": "claude-opus-5-5"}
+    review = {"_policy_only": True, "_review_chain": True, "reasoning_effort": "none", "fallback_providers": [spare]}
+
+    model = _ScriptedModel()
+    parent = _parent()
+    parent.provider, parent.base_url, parent.requested_provider = "custom", "https://gw.invalid/v1", "custom:a"
+    parent.api_key = "a-key"
+    with patch("run_agent.AIAgent", side_effect=model):
+        out = json.loads(delegate_task(goal="review the diff", background=True, parent_agent=parent,
+                                       credentials_cfg=review))
+        assert out["status"] == "dispatched", out
+        _completion(out["delegation_id"])
+        sid = out["subagent_ids"][0]
+        first = model.builds[0]
+        assert (first["model"], first["requested_provider"]) == (parent.model, "custom:a")
+
+        parent.requested_provider, parent.api_key = "custom:b", "b-key"
+        out = json.loads(delegate_task(action="continue", subagent_id=sid, message="more", background=True,
+                                       parent_agent=parent))
+        assert "Spawn a new task" in out["error"], out
+        assert len(model.builds) == 1
+
+        parent.requested_provider, parent.api_key = "custom:a", "a-key-refreshed"
+        out = json.loads(delegate_task(action="continue", subagent_id=sid, message="more", background=True,
+                                       parent_agent=parent))
+        assert out.get("status") == "dispatched", out
+        _completion(out["delegation_id"])
+    again = model.builds[1]
+    assert model.turns[1]["session_id"] == model.turns[0]["session_id"]
+    assert (again["requested_provider"], again["api_key"]) == ("custom:a", "a-key-refreshed")
+    for key in ("fallback_model", "reasoning_config"):
+        assert again[key] == first[key], key
+    assert [(e["provider"], e["model"]) for e in again["fallback_model"]] == [(spare["provider"], spare["model"])]
+    assert again["reasoning_config"] == {"enabled": False}
+
+
 def test_continue_on_a_running_child_points_to_steer():
     from agent.subagents.spawn import _register_subagent, _unregister_subagent, delegate_task
 

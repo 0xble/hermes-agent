@@ -29,8 +29,8 @@ def test_wait_guidance_matches_consumer_policy(monkeypatch, tmp_path, mode, surf
     # A finite turn consumes its own completions before it ends when notifications are enabled.
     if notify and (surface == "telegram" or mode == "concise"):
         assert timeout == 30
-        assert "End the turn" in note and "do not wait again" in note
+        assert "End the turn" in note and "avoid further waits" in note and "wait again" not in note
     else:
         assert timeout == 120
         assert "wait again" in note and "kill" in note
-        assert "End the turn" not in note and "do not wait again" not in note
+        assert "End the turn" not in note and "avoid further waits" not in note and "do not wait again" not in note

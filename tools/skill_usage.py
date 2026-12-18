@@ -396,9 +396,6 @@ def load_usage() -> dict[str, dict[str, Any]]:
 
 def save_usage(data: dict[str, dict[str, Any]]) -> bool:
     """Write the usage map atomically; True when it committed."""
-    from agent.incognito import is_incognito
-    if is_incognito():
-        return False
     path = _usage_file()
     try:
         atomic_write_text(path, json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False), tmp_prefix=".usage_")
@@ -768,8 +765,7 @@ def _record_view_now(name: str, task_id: Optional[str], session_id: Optional[str
 
 
 def record_view_async(skill_name: str, *, task_id: Optional[str] = None, session_id: Optional[str] = None) -> None:
-    """Queue the view+use bumps for a skill_view and return at once. The caller's context is copied so the
-    incognito scope still gates the write."""
+    """Queue the view and use counts for a skill view in the caller’s context."""
     global _worker
     with _worker_lock:
         if _worker is None or not _worker.is_alive():

@@ -84,9 +84,6 @@ def _write_payload(flush_dir: Path, payload: dict[str, Any], file_id: Optional[s
 
 def _flush_value(flush_dir: Path, kind: str, session_key: str, value: Any, **extra: Any) -> bool:
     """Serialise and write one pending value; return True when a payload was written."""
-    from agent.incognito import is_incognito
-    if is_incognito(session_key):
-        return False  # the live FIFO remains in RAM, restart intentionally drops it
     try:
         serialised = _serialise_value(value)
         if serialised is None or not has_user_content(serialised):
@@ -177,9 +174,6 @@ def spool_dropped_transcript_message(session_id: str, message: dict[str, Any]) -
     message under ``<hermes_home>/pending_messages/``), so a runtime cap rotation no longer silently
     discards user data while the process stays up (#78182).
     """
-    from agent.incognito import is_incognito
-    if is_incognito(session_id):
-        return None
     try:
         return _write_payload(_get_flush_dir(), {
             "session_key": session_id, "reason": TRANSCRIPT_CAP_DROP_REASON, "ts": int(time.time()),
@@ -522,6 +516,22 @@ def _drop_drain_deferred(path: Path, text: str, data: dict[str, Any], *, keep_ex
     return False
 
 
+def _pending_wake_disposition(path, session_key, text, data, *, keep_expired):
+    from gateway.shutdown_goal_wakes import retire_regenerable_goal_continuation
+
+    # A proven synthetic slot flush has no follow-up admission owner. Transfer it to the
+    # durable goal watcher instead of appending an unexecuted goal prompt to history.
+    drain_deferred = data.get("drain_deferred") is True
+    hand_off_slot_wake = not drain_deferred and data.get("goal_continuation_only") is True
+    if retire_regenerable_goal_continuation(session_key, data, hand_off_slot_wake=hand_off_slot_wake):
+        return DROP_PENDING
+    if hand_off_slot_wake:
+        return False  # no durable owner yet: retain the spool rather than appending it
+    if drain_deferred and _drop_drain_deferred(path, text, data, keep_expired=keep_expired):
+        return DROP_PENDING
+    return None
+
+
 def _resolve_payload_session(session_resolver, source_key, payload: dict[str, Any], session_key: str):
     """``(session_id, persistence)`` for a pending payload, or None to preserve its file.
 
@@ -682,12 +692,12 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
     data = _upgrade_shutdown_follow_up(payload, data)
     data = {**data, "_recovery_spool_ts": payload.get("ts")}
     text = data.get("text", "")
-    from gateway.shutdown_goal_wakes import retire_regenerable_goal_continuation
-    if retire_regenerable_goal_continuation(session_key, data) or (
-            data.get("drain_deferred") is True and _drop_drain_deferred(
-                path, text, data,
-                keep_expired=data.get("shutdown_follow_up") is True and deferred_followup is not None)):
-        return DROP_PENDING
+    disposition = _pending_wake_disposition(
+        path, session_key, text, data,
+        keep_expired=data.get("shutdown_follow_up") is True and deferred_followup is not None,
+    )
+    if disposition is not None:
+        return disposition
     if not session_key or not has_user_content(data):
         logger.warning("Cannot recover structurally invalid pending message from %s; "
                        "the flush file has been preserved", path)

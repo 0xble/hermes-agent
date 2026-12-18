@@ -16,6 +16,7 @@ from typing import Any, Callable
 from persistence.authority.coordination import (
     COMPLETION_DELIVERIES, DELEGATION_COMPLETION_STATUSES, DELEGATION_EVENT_KEYS,
     DELEGATION_MAX_DELIVERY_ATTEMPTS, DELEGATION_ORIGIN_SOURCES, DELEGATION_ROUTE_KEYS, DELEGATION_TASK_KEYS,
+    cancelled_delegation_payload,
 )
 from persistence.authority.vocabulary import admission_fingerprint
 from persistence.core.errors import AuthorityRefusal
@@ -90,19 +91,8 @@ def reserve_admission_worker(holder, *, epoch, admission_id, principal_id, profi
             write_detached_record(conn, scope, admission_id, detach_socket)
         return scope | {'epoch': epoch}
 
-    # An incognito admission's lineage never reaches SQL: its owners are resolved before the write
-    # and again on the writer's connection, and a private one refuses instead of writing.
-    # A missing admission resolves no owners, so the write raises its own refusal in contract order.
-    from persistence.sqlite.authority.runtime_privacy import admission_owners, execute_owned_write
-
-    def owners(conn):
-        try:
-            return admission_owners(conn, admission_id)
-        except AuthorityRefusal as exc:
-            if exc.reason == 'not_found':
-                return ()
-            raise
-    return execute_owned_write(holder, write, (), resolve=owners)
+    from hermes_state_transactions import execute_owned_write
+    return execute_owned_write(holder, write)
 
 
 def lose_admission_worker(holder, row, scope):
@@ -133,7 +123,7 @@ def lose_admission_worker(holder, row, scope):
 def reserve_child_execution(holder, conn, session_id, payload, *, epoch, execution_id, identity, principal, limits, refused):
     from session_rules.session_ids import new_session_id
     secret = payload.get('secret') if isinstance(payload, dict) else None
-    if not isinstance(payload, dict) or set(payload) - {'quota'} != {'secret'} or not isinstance(secret, str) or not 16 <= len(secret) <= 256:
+    if not isinstance(payload, dict) or set(payload) != {'secret'} or not isinstance(secret, str) or not 16 <= len(secret) <= 256:
         raise AuthorityRefusal('invalid_params')
     max_children, max_depth = limits
     prefix = execution_id + CHILD_SEPARATOR
@@ -155,24 +145,7 @@ def reserve_child_execution(holder, conn, session_id, payload, *, epoch, executi
     claim = admission_fingerprint(canonical_target=child_sid, payload=scope | {'principal': principal})
     conn.execute("INSERT INTO worker_executions(execution_id,session_id,kind,owner_epoch,generation,status,adoption_digest) "
                  "VALUES(?,?,'child',?,0,'running',?)", (child_eid, child_sid, epoch, _secret_digest(claim)))
-    child = {'session_id': child_sid, 'execution_id': child_eid, 'generation': 0}
-    if 'quota' in payload:
-        child['quota'] = _record_child_admission(holder, conn, payload['quota'], child_sid)
-    return {'child': child}
-
-
-def _record_child_admission(holder, conn, request, child_sid):
-    """The worker's pace pick for this child, recorded with the reservation so burst control counts it.
-    A malformed request is answered with no admission (the child starts on its first entry), never an
-    error that would strand the parent's journal."""
-    from pathlib import Path
-    from agent import quota_routing as qr
-    try:
-        return qr.record_child(conn, Path(holder.db_path).resolve().parent, request, child_sid)
-    except ValueError as exc:
-        import logging
-        logging.getLogger(__name__).warning('child quota admission refused: %s', exc)
-        return None
+    return {'child': {'session_id': child_sid, 'execution_id': child_eid, 'generation': 0}}
 
 
 # ``child.reserve`` through the worker's receipt stream.
@@ -283,10 +256,14 @@ def _complete(holder, conn, session_id, payload, *, execution_id):
     _number(event.get('completed_at'))
     if row['state'] != 'running':
         raise AuthorityRefusal('admission_conflict')
+    result = payload['result']
+    if row['delivery_state'] == 'dropped':
+        delivery = 'dropped'
+        event, result = cancelled_delegation_payload(event, result)
     conn.execute('''UPDATE async_delegations SET state=?,completed_at=?,updated_at=?,event_json=?,result_json=?,
         delivery_state=? WHERE delegation_id=?''', (event['status'], event['completed_at'], time.time(),
-        json.dumps(event), json.dumps(payload['result']), delivery, event['delegation_id']))
-    return {'value': None}
+        json.dumps(event), json.dumps(result), delivery, event['delegation_id']))
+    return {'value': 'dropped' if delivery == 'dropped' else None}
 
 
 # ``delegation.child``: merge one finished child into a running delegation's partial result.
@@ -303,7 +280,7 @@ def _child(holder, conn, session_id, payload, *, execution_id):
     results.append(entry)
     conn.execute('UPDATE async_delegations SET result_json=?,updated_at=? WHERE delegation_id=?',
         (json.dumps({'results': results, 'partial': True}), time.time(), payload['delegation_id']))
-    return {'value': None}
+    return {'value': 'dropped' if row['delivery_state'] == 'dropped' else None}
 
 
 # ``delegation.read``: the delegation's public fields and its result.

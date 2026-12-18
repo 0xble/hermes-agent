@@ -152,6 +152,232 @@ def test_one_card_lost_to_ambiguous_eof_is_charged(board):
     assert not json.loads(run["metadata"]).get("infrastructure")
 
 
+@pytest.mark.parametrize("fault", ["storage", "expired", "prose", "refusal", "wrong_claim", "wrong_pid"])
+def test_terminal_storage_loss_parks_only_the_bound_attempt(board, monkeypatch, fault):
+    import os
+    from types import SimpleNamespace
+    from agent.runtime_session_store import WorkerPersistenceError
+    from gateway import session_kanban as worker
+    from tests.hermes_cli.test_kanban_managed_worker_loss import _absent_pid
+
+    tid = "t_persist"
+    run = board.running(tid, admission=("terminal", "failed"), claim_expires_in=-60 if fault == "expired" else 900)
+    claim = board.state(tid)["claim_lock"]
+    context = dict(task_id=tid, run_id=run, claim_lock=claim, db=board.conn.execute(
+        "PRAGMA database_list").fetchone()[2])
+    binding = dict(pid=os.getpid(), claim_lock=claim)
+    board.event(tid, run, "worker_bound", binding, 1)
+    board.conn.commit()
+
+    def fail(*args):
+        if fault == "prose":
+            raise RuntimeError("storage_unavailable")
+        raise WorkerPersistenceError("permission_denied" if fault == "refusal" else "storage_unavailable")
+
+    monkeypatch.setattr(worker, "_run_task_turns", fail)
+    with pytest.raises(RuntimeError, match="storage_unavailable|permission_denied"):
+        worker._run_worker_turns(SimpleNamespace(), {"policy": {"kanban_json": json.dumps(context)}}, [])
+    if fault in ("wrong_claim", "wrong_pid"):
+        replacement = dict(binding, claim_lock="other") if fault == "wrong_claim" else dict(
+            binding, pid=_absent_pid(base=3_975_000))
+        board.event(tid, run, "worker_bound", replacement, 2)
+    if fault != "expired":  # the owner loss note is best effort
+        board.event(tid, run, "worker_lost", dict(binding, reason="managed_worker_exception", bound=True), 3)
+    board.conn.commit()
+    board.tick()
+    row = board.state(tid)
+    meta = json.loads(board.run(run)["metadata"] or "{}")
+    if fault in ("storage", "expired"):
+        assert (row["status"], row["consecutive_failures"]) == ("blocked", 0)
+        assert meta["infrastructure"] and meta["terminal_storage_failure"]
+        assert _gave_up(board, tid) is None
+        board.tick()
+        assert board.state(tid)["status"] == "blocked"
+    else:
+        assert row["consecutive_failures"] == 1 and not meta.get("infrastructure")
+
+
+def _storage_result(board, tid, *, pid, foreign=False, expired=False, admission=("terminal", "failed")):
+    """A bound attempt whose turn recorded a typed terminal storage failure."""
+    run = board.running(tid, admission=admission, claim_expires_in=-60 if expired else 900, heartbeat_age=30)
+    lock = board.state(tid)["claim_lock"]
+    if foreign:
+        lock = "foreign-host:" + lock.split(":", 1)[1]
+        board.conn.execute("UPDATE tasks SET claim_lock = ? WHERE id = ?", (lock, tid))
+    binding = dict(pid=pid, claim_lock=lock)
+    board.event(tid, run, "worker_bound", binding, 1)
+    board.event(tid, run, "worker_result", dict(binding, exit_code=1, last_output="",
+                                                 terminal_storage_failure=True), 2)
+    board.conn.commit()
+    return run
+
+
+@pytest.mark.parametrize("foreign,recorded", [(False, True), (False, False), (True, True)])
+def test_missing_submitter_pid_parks_only_local_proven_storage_loss(board, foreign, recorded):
+    """The dispatcher can exit after spawn, before writing the submitter PID."""
+    from tests.hermes_cli.test_kanban_managed_worker_loss import _absent_pid
+
+    tid = "t_spawn"
+    if recorded:
+        run = _storage_result(board, tid, pid=_absent_pid(), foreign=foreign, expired=True)
+        board.event(tid, run, "worker_lost", dict(reason="owner restarted", restart=True), 3)
+    else:
+        run = board.running(tid, claim_expires_in=900)
+    board.conn.execute("UPDATE tasks SET worker_pid = NULL, worker_started_at = NULL WHERE id = ?", (tid,))
+    board.conn.execute("UPDATE task_runs SET worker_pid = NULL, worker_started_at = NULL WHERE id = ?", (run,))
+    board.conn.commit()
+    board.tick()
+    row = board.state(tid)
+    assert row["consecutive_failures"] == 0
+    if recorded and not foreign:
+        assert row["status"] == "blocked"
+        meta = json.loads(board.run(run)["metadata"])
+        assert meta["terminal_storage_failure"] and not meta.get("owner_restart")
+        assert board.run(run)["outcome"] == "crashed"
+        board.tick()
+        assert board.state(tid)["status"] == "blocked"
+    else:
+        assert row["status"] == "running"
+
+
+def test_a_foreign_hosts_storage_result_is_never_requeued_by_ttl_reclaim(board):
+    """Host locality judges pids, not durable evidence: a foreign sweeper must not replay it."""
+    import psutil
+    pid = 3_970_000
+    while psutil.pid_exists(pid):
+        pid += 1
+    _storage_result(board, "t_foreign", pid=pid, foreign=True, expired=True)
+    board.tick()
+    row = board.state("t_foreign")
+    assert (row["status"], row["consecutive_failures"]) == ("running", 0)
+
+
+def test_a_live_submitter_on_an_unsettled_storage_failure_is_timed_out_and_parked(board):
+    """The owner could not settle the admission, so the receipt stays open: max-runtime still
+    ends the submitter, and the run is parked uncharged rather than released for replay."""
+    import psutil
+    pid = 3_975_000
+    while psutil.pid_exists(pid):
+        pid += 1
+    tid = "t_stuck"
+    run = _storage_result(board, tid, pid=pid, admission=("started", None))
+    board.conn.execute("UPDATE tasks SET max_runtime_seconds = 1 WHERE id = ?", (tid,))
+    board.conn.commit()
+    signals = []
+    assert kbd.enforce_max_runtime(board.conn, signal_fn=lambda p, s: signals.append(p)) == []
+    assert signals == [board.state(tid)["worker_pid"]]
+    assert board.state(tid)["status"] == "running"
+    board.tick()
+    row = board.state(tid)
+    meta = json.loads(board.run(run)["metadata"] or "{}")
+    assert (row["status"], row["consecutive_failures"]) == ("blocked", 0)
+    assert meta["terminal_storage_failure"] is True
+
+
+def test_a_live_bound_interpreter_still_writing_its_result_keeps_the_claim(board, monkeypatch):
+    """The submitter died (timeout kill) but the bound interpreter has not recorded its verdict:
+    neither the timeout nor the crash sweep may release a run whose effects are still landing."""
+    import os
+    tid = "t_racing"
+    run = board.running(tid, admission=("started", None), claim_expires_in=900, heartbeat_age=30)
+    lock = board.state(tid)["claim_lock"]
+    board.event(tid, run, "worker_bound", dict(pid=os.getpid(), claim_lock=lock,
+                                               started_at=kbd._process_fingerprint(os.getpid())), 1)
+    board.conn.execute("UPDATE tasks SET max_runtime_seconds = 1 WHERE id = ?", (tid,))
+    board.conn.commit()
+    from hermes_cli import kanban_owner_recovery
+    # The interpreter outlives the wait (it is this test process): the fence must still hold.
+    monkeypatch.setattr(kanban_owner_recovery, "wait_for_bound_result", lambda conn, task_id: None, raising=False)
+    kbd.enforce_max_runtime(board.conn, signal_fn=lambda p, s: None)
+    board.tick()
+    row = board.state(tid)
+    assert (row["status"], row["claim_lock"], row["consecutive_failures"]) == ("running", lock, 0)
+
+
+def test_ttl_reclaim_alone_ends_a_stale_submitter_on_a_storage_failure_and_keeps_the_claim(board):
+    """With max-runtime and stale-heartbeat checks off, the TTL path must still end a submitter
+    stuck on an unsettled receipt, and must not release the run for replay."""
+    from tests.hermes_cli.test_kanban_managed_worker_loss import _absent_pid
+    tid = "t_ttl_stuck"
+    _storage_result(board, tid, pid=_absent_pid(base=3_980_000), expired=True, admission=("started", None))
+    board.conn.execute("UPDATE tasks SET last_heartbeat_at = ? WHERE id = ?",
+                       (board.state(tid)["claim_expires"] - kb.DEFAULT_CLAIM_HEARTBEAT_MAX_STALE_SECONDS - 600, tid))
+    board.conn.commit()
+    submitter, signals = board.state(tid)["worker_pid"], []
+    assert kb.release_stale_claims(board.conn, signal_fn=lambda p, s: signals.append(p)) == 0
+    assert signals == [submitter]
+    row = board.state(tid)
+    assert (row["status"], row["consecutive_failures"]) == ("running", 0) and row["claim_lock"]
+
+
+@pytest.mark.parametrize("current_output, charged", [("", True), ("WriterMutexTimeout: waited 30s", False)])
+def test_an_earlier_attempts_save_failure_in_the_log_never_excuses_a_current_card_failure(
+        board, current_output, charged):
+    """The per-task log spans attempts. A bound run's exact result is judged by its own output."""
+    from tests.hermes_cli.test_kanban_managed_worker_loss import _absent_pid
+    tid = "t_stale_log"
+    run = board.running(tid, claim_expires_in=900, heartbeat_age=30, worker_lost="managed_worker_exception")
+    lock = board.state(tid)["claim_lock"]
+    binding = dict(pid=_absent_pid(base=3_985_000), claim_lock=lock)
+    board.event(tid, run, "worker_bound", binding, 1)
+    board.event(tid, run, "worker_result", dict(binding, exit_code=1, last_output=current_output), 2)
+    board.conn.commit()
+    log = kb.worker_log_path(tid)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("previous attempt: WriterMutexTimeout: waited 30s\n", encoding="utf-8")
+    board.tick()
+    meta = json.loads(board.run(run)["metadata"] or "{}")
+    assert board.state(tid)["consecutive_failures"] == (1 if charged else 0)
+    assert bool(meta.get("infrastructure")) is not charged
+
+
+_PROVIDER_WALL = ("Provider said: HTTP 503: server_is_overloaded. "
+                  "The fallback chain was exhausted; no eligible route remains.")
+_OWNER_DEADLINE = ("The gateway restarted or became unavailable and the worker did not return "
+                   "before the retry deadline.")
+
+
+@pytest.mark.parametrize("reason, log_tail", [
+    ("EOFError", _PROVIDER_WALL), ("managed_worker_failed", _OWNER_DEADLINE)])
+@pytest.mark.parametrize("current_output, charged", [("", True), ("card raised ValueError", True)])
+def test_an_earlier_attempts_owner_loss_in_the_log_never_excuses_an_exact_current_failure(
+        board, reason, log_tail, current_output, charged):
+    """Provider-wall and owner-deadline matching read the exact result's output, not the log tail."""
+    from tests.hermes_cli.test_kanban_managed_worker_loss import _absent_pid
+    tid = "t_stale_owner_log"
+    run = board.running(tid, claim_expires_in=900, heartbeat_age=30, worker_lost=reason)
+    lock = board.state(tid)["claim_lock"]
+    binding = dict(pid=_absent_pid(base=3_987_000), claim_lock=lock)
+    board.event(tid, run, "worker_bound", binding, 1)
+    board.event(tid, run, "worker_result", dict(binding, exit_code=1, last_output=current_output), 2)
+    board.conn.commit()
+    log = kb.worker_log_path(tid)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(f"previous attempt: {log_tail}\n", encoding="utf-8")
+    board.tick()
+    meta = json.loads(board.run(run)["metadata"] or "{}")
+    assert board.state(tid)["consecutive_failures"] == (1 if charged else 0)
+    assert bool(meta.get("infrastructure")) is not charged
+    assert log_tail not in json.dumps(meta)
+
+
+@pytest.mark.parametrize("reason, current_output", [
+    ("EOFError", _PROVIDER_WALL), ("managed_worker_failed", _OWNER_DEADLINE)])
+def test_an_exact_results_own_owner_loss_output_stays_uncharged(board, reason, current_output):
+    from tests.hermes_cli.test_kanban_managed_worker_loss import _absent_pid
+    tid = "t_exact_owner_loss"
+    run = board.running(tid, claim_expires_in=900, heartbeat_age=30, worker_lost=reason)
+    lock = board.state(tid)["claim_lock"]
+    binding = dict(pid=_absent_pid(base=3_989_000), claim_lock=lock)
+    board.event(tid, run, "worker_bound", binding, 1)
+    board.event(tid, run, "worker_result", dict(binding, exit_code=1, last_output=current_output), 2)
+    board.conn.commit()
+    board.tick()
+    meta = json.loads(board.run(run)["metadata"] or "{}")
+    assert board.state(tid)["consecutive_failures"] == 0
+    assert meta.get("infrastructure") is True
+
+
 def test_card_side_worker_exception_is_not_mistaken_for_a_channel_loss(board):
     """The worker's broad exception frame is deliberately not infrastructure."""
     run_id = board.running("t_card_exception", claim_expires_in=900, heartbeat_age=30,
@@ -473,3 +699,53 @@ def test_save_failures_past_the_retry_cap_block_with_a_clear_reason(board):
     payload = _gave_up(board, "t_broken")
     assert payload["reason"] == "retry_budget"
     assert f"{limit + 1} times in a row" in payload["error"]
+
+
+def test_an_adoption_the_owner_could_not_store_is_an_owner_loss_before_binding(monkeypatch, tmp_path):
+    """``worker.adopt`` is the worker's first owner call, before it binds to the card or builds an
+    agent. An owner whose state.db write failed there answers ``storage_unavailable``: nothing of
+    the card ran, so the loss is the owner's (the bounded, uncharged pre-bind retry), never a crash.
+    Any other refusal of the adoption stays a card crash."""
+    import json
+
+    from agent.managed_worker import adopt_execution, worker_error_reason
+    from agent.runtime_session_store import WorkerPersistenceError
+
+    answers = iter(["storage_unavailable", "permission_denied"])
+
+    def owner(ws):
+        request = json.loads(ws.recv())
+        ws.send(json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                            "error": {"code": 5001, "message": next(answers)}}))
+
+    rpc, server = _owner_rpc(monkeypatch, tmp_path, owner)
+    scope = {"session_id": "s", "execution_id": "e", "generation": 1, "epoch": 3}
+    try:
+        with pytest.raises(WorkerPersistenceError) as unstored:
+            adopt_execution(rpc, scope)
+        rpc.close()
+        with pytest.raises(WorkerPersistenceError) as refused:
+            adopt_execution(rpc, scope)
+    finally:
+        server.shutdown()
+    assert worker_error_reason(unstored.value) == "managed_worker_failed"
+    assert worker_error_reason(refused.value) == "managed_worker_exception"
+
+
+def test_a_storage_failure_after_a_boot_recovered_restart_is_parked_not_a_restart(board):
+    """A turn cut short by an owner restart returns exit 1 after boot recovery noted the restart.
+    When that same result carries a terminal storage failure, the park wins: the run is booked a
+    crash on the infrastructure path (no charge, no owner-restart streak slot)."""
+    from tests.hermes_cli.test_kanban_managed_worker_loss import _absent_pid
+    tid = "t_restart_storage"
+    run = _storage_result(board, tid, pid=_absent_pid(base=3_990_000))
+    lock = board.state(tid)["claim_lock"]
+    board.event(tid, run, "worker_lost", dict(reason="owner restarted", claim_lock=lock, run_id=run,
+                                              pid=None, bound=True, restart=True), 3)
+    board.conn.commit()
+    board.tick()
+    row, meta = board.state(tid), json.loads(board.run(run)["metadata"] or "{}")
+    assert (row["status"], row["consecutive_failures"]) == ("blocked", 0)
+    assert meta["terminal_storage_failure"] and meta["infrastructure"]
+    assert "owner_restart" not in meta
+    assert row["last_failure_error"]

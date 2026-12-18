@@ -447,7 +447,7 @@ def test_deferred_scan_of_an_absent_store_is_unchanged(tmp_path: Path) -> None:
 
 def test_deadline_bounds_the_scan(tmp_path: Path, monkeypatch) -> None:
     _make_multi_page_state_db(tmp_path)
-    monkeypatch.setattr("persistence.sqlite.admin._doctor._INTEGRITY_CHECK_PROGRESS_OPS", 1_000)
+    monkeypatch.setattr("gateway.lifecycle_ledger._INTEGRITY_CHECK_PROGRESS_OPS", 1_000)
 
     verdict = check_state_db_integrity(home=tmp_path, deadline_s=0.01)
 
@@ -471,7 +471,7 @@ def test_bounded_background_scan_never_renews_the_startup_lease(tmp_path: Path, 
 def test_no_deadline_keeps_the_historic_verdict_contract(tmp_path: Path, monkeypatch) -> None:
     """``deadline_s=None`` must be byte-for-byte today's behaviour: the handler never aborts."""
     _make_multi_page_state_db(tmp_path)
-    monkeypatch.setattr("persistence.sqlite.admin._doctor._INTEGRITY_CHECK_PROGRESS_OPS", 1_000)
+    monkeypatch.setattr("gateway.lifecycle_ledger._INTEGRITY_CHECK_PROGRESS_OPS", 1_000)
 
     assert check_state_db_integrity(home=tmp_path) == "ok"
     assert check_state_db_integrity(home=tmp_path, deadline_s=None) == "ok"

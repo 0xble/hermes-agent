@@ -649,7 +649,7 @@ def test_updater_waits_for_deferred_gateway_ack_without_second_reload(tmp_path, 
         receipt = update_receipt.finalize_update_receipt("success")
         assert json.loads(receipt.read_text())["outcome"] == "success"
         assert not (home / "release-txn.json").exists()
-        assert calls == [(plist, {"use_planned_handover": False})]
+        assert calls == [(plist, {})]
     finally:
         timer.join()
         for process in processes:

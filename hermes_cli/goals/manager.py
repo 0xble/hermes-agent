@@ -13,7 +13,6 @@ from hermes_cli.goals_relay_receipts import (
 
 
 import asyncio
-import contextlib
 import json
 import logging
 import math
@@ -56,7 +55,7 @@ from hermes_cli.goals_autonomy import (
     acted_tools_row, autonomous_verdict, retire_goal,
 )
 from hermes_cli.goals_status import GoalStatusMixin
-from hermes_cli.goals_evaluation import render_background_block
+from hermes_cli.goals_evaluation import judge_snapshot, render_background_block, save_during_evaluation
 from hermes_cli.goals_peers import GoalPeersMixin, parse_pending_peers, validate_peer_completion
 from hermes_cli.goals_authoring_refs import (
     _goal_authoring_is_labeled_reference, _goal_authoring_is_ordinal_hash,
@@ -602,8 +601,8 @@ def migrate_goal_to_session(old_session_id: str, new_session_id: str, *, reason:
             return False
         logger.debug("GoalManager: migrated goal %s -> %s (%s)", old_session_id, new_session_id, reason or "rotation")
         return True
-    except Exception as exc:  # pragma: no cover - defensive
-        logger.debug("GoalManager: goal migration failed: %s", exc)
+    except Exception:  # pragma: no cover - defensive
+        logger.debug("GoalManager: goal migration failed", exc_info=True)
         return False
 
 
@@ -738,6 +737,8 @@ def _decision(status, should_continue: bool, prompt: Optional[str], verdict: str
 
 # Paused goals stay paused until the user resumes them; every surface's paused row names this.
 GOAL_RESUME_HINT = "/goal resume to continue"
+# A budget pause's paused_reason starts with this; Desktop's Continue button keys on it (goal-display-state.ts).
+BUDGET_PAUSE_PREFIX = "turn budget exhausted"
 # A judge pause records why in paused_reason; Desktop's goal badge keys on both (goal-display-state.ts).
 UNACHIEVABLE_PAUSE_PREFIX = "judged unachievable: "
 NEEDS_USER_PAUSE_PREFIX = "waiting on you: "
@@ -807,11 +808,9 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         self.refresh()
         self.superseded = False
 
-    @contextlib.contextmanager
     def unless_replaced(self):
-        """Expose replacement to callers of the transactional goal evaluator."""
-        self.superseded = False
-        yield
+        """A direct judge save cannot overwrite a newer round, even for the same goal."""
+        return judge_snapshot(self)
 
     # --- introspection ------------------------------------------------
 
@@ -849,11 +848,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
     # --- mutation -----------------------------------------------------
 
     def _save(self) -> Optional[GoalState]:
-        snapshot = getattr(self, "_evaluation_snapshot", None)
-        if snapshot is not None:
-            from hermes_cli.goals_evaluation import assert_goal_snapshot
-            db, expected = snapshot
-            assert_goal_snapshot(self.session_id, expected, db)
+        if save_during_evaluation(self):
             return self._state
         if self._cursor is None:
             save_goal(self.session_id, self._state)
@@ -1052,7 +1047,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
 
     @snapshot_control
     def resume(self, *, reset_budget: bool = True, user_override: bool = True,
-               by: str = "user") -> Optional[GoalState]:
+               by: str = "user", max_turns: Optional[int] = None) -> Optional[GoalState]:
         """Resume through a live-row mutation, optionally recording a user override.
 
         ``by="agent"`` lifts only the agent's own pause, never a user or system pause."""
@@ -1073,6 +1068,8 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
                     "reason": f"Brian resumed over block: {prior_block_reason}",
                     "user_quote": "", "user_message": "", "before": before, "after": before,
                 })
+            if by == "user" and max_turns is not None:
+                state.max_turns = normalize_goal_max_turns(max_turns, state.max_turns)
             self._resume_state(state, reset_budget=reset_budget)
             return state
         return self._mutate_current(_apply)
@@ -1130,7 +1127,7 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
             if state.waiting_on_session is not None:
                 state.waiting_on_session_live_at_park = _session_waiting(state.waiting_on_session)
             state.waiting_reason = (reason or "").strip() or None
-            state.waiting_since = time.time()
+            state.waiting_since = state.last_wake_control_at = time.time()
             # A live barrier's first recheck is derived from waiting_since below rather than
             # persisted here.  The three goal surfaces can park the same state in separate
             # calls, so storing a wall-clock value at park time makes their state snapshots
@@ -1178,17 +1175,6 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
             waiting_on_delegations=max(0, int(on_delegations)), waiting_seconds=seconds,
             waiting_explicit=bool(explicit) and not on_delegations,
         )
-
-    @snapshot_control
-    def stop_waiting(self) -> bool:
-        """Clear any active wait barrier (pid / session / time). Returns True if one was cleared."""
-        def _apply(s):
-            if s is None or (s.waiting_on_pid is None and s.waiting_on_session is None
-                             and not s.waiting_on_user_message and not s.waiting_until):
-                return False
-            s.clear_wait()
-            return True
-        return self._mutate_current(_apply)
 
     @snapshot_control
     def mark_automatic_continuation_dispatched(
@@ -1534,9 +1520,9 @@ class GoalManager(GoalPeersMixin, GoalAutonomyMixin, GoalStatusMixin, GoalRevisi
         if goal_autonomy_enabled():
             return self._autonomy_budget_checkpoint(state, reason)
         return self._pause_decision(
-            f"turn budget exhausted ({_goal_budget_label(state.turns_used, state.max_turns)})", verdict, reason,
+            f"{BUDGET_PAUSE_PREFIX} ({_goal_budget_label(state.turns_used, state.max_turns)})", verdict, reason,
             f"⏸ Goal paused — {_goal_budget_label(state.turns_used, state.max_turns)} turns used{note}. "
-            "Use /goal resume to keep going, or /goal clear to stop.",
+            f"Use /goal continue for {state.max_turns} more turns (or /goal continue <N>), or /goal clear to stop.",
         )
 
     def start_blocker_verify(self) -> dict[str, Any]:

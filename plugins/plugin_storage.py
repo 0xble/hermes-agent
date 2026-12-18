@@ -31,14 +31,7 @@ def plugin_data_dir(name: str) -> Path:
     Raises ``FileNotFoundError`` when the active named profile was deleted or renamed (a session
     still bound to it) instead of recreating that profile's home."""
     from hermes_constants import get_hermes_home, mkdir_under_hermes_home
-    from agent.incognito_private_dir import private_path_for_current_session
-    private_root = private_path_for_current_session()
-    root = (private_root / "plugin-data" if private_root is not None
-            else get_hermes_home() / "plugin-data") / _validate_name(name)
-    if private_root is not None:
-        root.mkdir(parents=True, exist_ok=True)
-        return root
-    return mkdir_under_hermes_home(root)
+    return mkdir_under_hermes_home(get_hermes_home() / "plugin-data" / _validate_name(name))
 
 
 def plugin_db(name: str, filename: str = "data.db") -> sqlite3.Connection:

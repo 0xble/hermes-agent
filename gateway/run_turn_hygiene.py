@@ -234,6 +234,7 @@ class GatewayTurnHygieneMixin:
             configured_model, configured_provider, configured_base_url = hs.model, hs.provider, hs.base_url
 
             with suppress(Exception):
+                # Off the event loop: the auth-store lock and config/pool reads would stall every session.
                 hs.model, _hyg_runtime = await self._resolve_session_agent_runtime_async(
                     source=source, session_key=session_key,
                     user_config=hs.data if isinstance(hs.data, dict) else None,

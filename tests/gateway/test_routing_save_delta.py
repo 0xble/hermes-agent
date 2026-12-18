@@ -12,7 +12,7 @@ import json
 
 from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionSource, SessionStore
-from hermes_state_mutation_retirement import RETIRED_PREFIX
+from tests.fixtures.storage_holder import retired_session_key
 
 FULL_REPLACE_SQL = "NOT IN (SELECT key FROM json_each"
 FULL_READ_SQL = "SELECT session_key, entry_json FROM gateway_routing WHERE scope"
@@ -103,7 +103,7 @@ def test_delta_save_skips_and_reports_a_retired_route(tmp_path, monkeypatch):
         ghost = copy.copy(entries[0])
         ghost.session_id = "retired-session"
         _sqlite_holder(store)._write_sql("INSERT INTO state_meta (key, value) VALUES (?, ?)",
-                             (RETIRED_PREFIX + "retired-session", "{}"))
+                             (retired_session_key("retired-session"), "{}"))
         with store._lock:
             store._entries[ghost_key] = ghost
         statements, _ = _traced_save(store)
@@ -187,44 +187,6 @@ def test_failed_write_forces_the_next_save_to_reread_the_stored_rows(tmp_path, m
         store.close_all_db_handles()
 
 
-def test_private_interval_writes_the_public_diff_and_keeps_private_rows_byte_exact(tmp_path, monkeypatch):
-    from agent.incognito import register_session
-
-    store, entries = _make_store(tmp_path, monkeypatch, count=4)
-    private_sid = entries[0].session_id
-    try:
-        store._save_entries()
-        private_key, changed, removed, quiet = (e.session_key for e in entries)
-        stored_private = _rows(store)[private_key]
-        register_session(private_sid)
-        with store._lock:
-            store._entries[private_key].last_prompt_tokens = 31337
-            store._entries[changed].last_prompt_tokens = 4242
-            del store._entries[removed]
-        store._routing_baseline = None  # a first save, or a reconcile, during the private interval
-        statements, row_changes = _traced_save(store)
-
-        assert _full_table(statements) == [], statements
-        assert all(quiet not in s for s in statements)
-        assert all(private_key not in s for s in _routing_writes(statements)), "a private route is never written"
-        assert row_changes == 2
-        rows = _rows(store)
-        assert rows[private_key] == stored_private
-        assert json.loads(rows[changed])["last_prompt_tokens"] == 4242
-        assert removed not in rows and quiet in rows
-
-        # A private route dropped from the index keeps its stored row until the interval ends.
-        with store._lock:
-            del store._entries[private_key]
-        statements, _ = _traced_save(store)
-        assert _full_table(statements) == []
-        assert _rows(store)[private_key] == stored_private
-        register_session(private_sid, False)
-        _traced_save(store)
-        assert private_key not in _rows(store)
-    finally:
-        register_session(private_sid, False)
-        store.close_all_db_handles()
 
 
 def test_delayed_full_save_does_not_regress_a_newer_fast_save(tmp_path, monkeypatch):
@@ -263,7 +225,7 @@ def test_retired_replacement_is_reported_even_if_key_exists(tmp_path, monkeypatc
         key = entries[0].session_key
         before = _rows(store)[key]
         _sqlite_holder(store)._write_sql("INSERT INTO state_meta (key, value) VALUES (?, ?)",
-                                         (RETIRED_PREFIX + "retired-session", "{}"))
+                                         (retired_session_key("retired-session"), "{}"))
         proposed = json.dumps({**json.loads(before), "session_id": "retired-session"})
         rejected = _routing(store).apply_routing_delta({key: proposed}, [], routing_scope=store._routing_scope())
         assert rejected == {key}

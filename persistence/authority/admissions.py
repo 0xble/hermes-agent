@@ -36,6 +36,7 @@ __all__ = [
     "CarrierRewind",
     "ClaimedAdmission",
     "GateRefusal",
+    "GoalContinuation",
     "GoalWaitAck",
     "QueuedFold",
     "QueuedReplacement",
@@ -179,9 +180,11 @@ class CapturedResult:
 
 @dataclass(frozen=True, slots=True)
 class QueuedReplacement:
-    """``admit`` replaces the still-queued ``admission_id``."""
+    """Replace a queued input. A route move names its source and carries its retry clock
+    with the same automation principal and request into the new session."""
 
     admission_id: str
+    source_session_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,6 +213,16 @@ class GoalWaitAck:
     instance: Any
     waiting_since: float
     fingerprint: str | None
+    human_owners: tuple[str, ...] = ()
+    retry_count: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class GoalContinuation:
+    """Admit the original decision only while the same goal still owns that turn."""
+
+    session_id: str
+    decided: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -275,12 +288,12 @@ class AdmissionRepository(Protocol):
 
     # Writes
 
-    def admit(self, *, epoch: int, principal_id: str, session_id: str, request_id: str, payload: Mapping[str, Any], intent: Literal['queue', 'steer', 'redirect'] = 'queue', gate: AdmissionGate = None, replaces: QueuedReplacement | None = None, supersedes: str | None = None, api_target: ApiTargetClaim | None = None, rewrite: TranscriptRewrite | None = None, hosted: HostedMemberGuard | None = None, fold: QueuedFold | None = None, goal_wait: GoalWaitAck | None = None, unique_request: bool = False) -> tuple[AdmissionRecord, bool]:
+    def admit(self, *, epoch: int, principal_id: str, session_id: str, request_id: str, payload: Mapping[str, Any], intent: Literal['queue', 'steer', 'redirect'] = 'queue', gate: AdmissionGate = None, replaces: QueuedReplacement | None = None, supersedes: str | None = None, api_target: ApiTargetClaim | None = None, rewrite: TranscriptRewrite | None = None, hosted: HostedMemberGuard | None = None, fold: QueuedFold | None = None, goal_wait: GoalWaitAck | GoalContinuation | None = None, unique_request: bool = False) -> tuple[AdmissionRecord, bool]:
         """Admit one input; the bool is ``created``.
 
         The digest covers the target, the payload without the owner's ``surface_v1.client`` stamp (``vocabulary.retry_input``) and the intent; the stored payload keeps the stamp.
 
-        Order: identity texts, intent and payload encoding (``invalid_params``); the tombstone read on a retired target (epoch fence; an exact retry replays its tombstone with ``created`` False, an unseen identity is ``not_found``, another digest ``admission_conflict`` with :data:`ADMITTED_REQUEST_CONFLICT`); then one write: epoch, session (``not_found``), the (principal, target, request) row (another digest ``admission_conflict`` with :data:`ADMITTED_REQUEST_CONFLICT`; an exact live replay runs only the ``replaces`` check and returns ``created`` False), the queue cap (``queue_full`` at :data:`ADMISSION_QUEUE_MAX` queued rows), ``gate`` (its refusal is raised when given; a callable is answered here, on every attempt), then the typed extras: ``replaces`` (the replaced row must still be queued, else ``admission_started``; it is cancelled and bound to this identity), ``supersedes`` (that queued row on this target is cancelled, else ``stale_generation``), ``api_target`` (another target holds this API request id, live or, for a client key, tombstoned: ``admission_conflict``; the settings are stored), ``rewrite`` (the ``/retry`` rewrite; a failure other than a refusal is ``RetryRewriteRefused``), ``hosted`` (the hosted member check, ``permission_denied``), ``fold`` (the folded row must still be queued on this target with no later queued row outside ``skip_ids``, else ``stale_generation``; it is cancelled and its payload becomes ``session_rules.automation.folded_payload`` of it; a folded row holding an automation retry clock refuses ``stale_generation`` too), ``goal_wait`` (:class:`GoalWaitAck`), ``unique_request`` (any admission of ``principal_id`` already carrying ``request_id``, on any target, refuses ``duplicate``: a producer whose identity names one event across route rebinds); then the queued insert.
+        Order: identity texts, intent and payload encoding (``invalid_params``); the tombstone read on a retired target (epoch fence; an exact retry replays its tombstone with ``created`` False, an unseen identity is ``not_found``, another digest ``admission_conflict`` with :data:`ADMITTED_REQUEST_CONFLICT`); then one write: epoch, session (``not_found``), the (principal, target, request) row (another digest ``admission_conflict`` with :data:`ADMITTED_REQUEST_CONFLICT`; an exact live replay runs only the ``replaces`` check and returns ``created`` False), the queue cap (``queue_full`` at :data:`ADMISSION_QUEUE_MAX` queued rows), ``gate`` (its refusal is raised when given; a callable is answered here, on every attempt), then the typed extras: ``replaces`` (the replaced row must still be queued, else ``admission_started``; it is cancelled and bound to this identity), ``supersedes`` (that queued row on this target is cancelled, else ``stale_generation``), ``api_target`` (another target holds this API request id, live or, for a client key, tombstoned: ``admission_conflict``; the settings are stored), ``rewrite`` (the ``/retry`` rewrite; a failure other than a refusal is ``RetryRewriteRefused``), ``hosted`` (the hosted member check, ``permission_denied``), ``fold`` (the folded row must still be queued on this target with no later queued row outside ``skip_ids``, else ``stale_generation``; it is cancelled and its payload becomes ``session_rules.automation.folded_payload`` of it; a folded row holding an automation retry clock refuses ``stale_generation`` too), ``goal_wait`` (:class:`GoalWaitAck` or :class:`GoalContinuation`), ``unique_request`` (any admission of ``principal_id`` already carrying ``request_id``, on any target, refuses ``duplicate``: a producer whose identity names one event across route rebinds); then the queued insert.
         """
         ...
 
@@ -343,8 +356,21 @@ class AdmissionRepository(Protocol):
         """Point the queued ``principal_id`` automation rows whose ``local_automation_v1.target`` is in ``old_targets`` at ``new_target``, re-keying their digests; nothing moves behind an ``unknown`` row; the revision bumps when any moved."""
         ...
 
-    def defer_refused(self, *, epoch: int, admission_id: str, generation: int, retried: bool, stop_accepted: Callable[[], bool]) -> bool:
-        """Requeue a started automation claim its executor refused before execution, with the next retry clock (attempt capped at 4, due after ``min(60, 10 * 2 ** (attempt - 1))`` seconds): True. ``stop_accepted()`` is answered inside the write: when True the clock is dropped, nothing requeues and the result is False. ``retried``: an earlier attempt reported failure, so a row already back in the queue with no owner, no generation and a clock means it committed (True). Otherwise the row must be ``started`` by ``epoch`` at ``generation``, else ``stale_generation``."""
+    def defer_refused(self, *, epoch: int, admission_id: str, generation: int, retried: bool,
+                      stop_accepted: Callable[[], bool], exhaustion_due_at: float | None = None,
+                      since: float | None = None, transcript_mark: int | None = None) -> bool:
+        """Requeue a proven refusal with bounded backoff. An exhaustion deadline spends the one re-offer,
+        archives the unexecuted turn after the transcript mark and preserves the claim start for Stop.
+        An accepted Stop clears the clock and returns False. A retry recognizes an already committed requeue.
+        Otherwise the admission must still be started under this epoch and generation."""
+        ...
+
+    def record_retry_stop(self, *, epoch: int, key: str, stamp: float) -> None:
+        """Keep the latest Stop for a producer request or route and expire old stamps."""
+        ...
+
+    def retry_view(self, *, admission_id: str, keys: Sequence[str]) -> tuple[Mapping[str, Any], Mapping[str, float]]:
+        """Read the automation retry clock and any requested Stop stamps together."""
         ...
 
     def clear_retry_clock(self, *, epoch: int, admission_id: str) -> None:

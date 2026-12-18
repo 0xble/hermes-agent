@@ -413,11 +413,6 @@ def _hermetic_environment(tmp_path, tmp_path_factory, monkeypatch, request):
     (fake_hermes_home / "memories").mkdir()
     (fake_hermes_home / "skills").mkdir()
     monkeypatch.setenv("HERMES_HOME", str(fake_hermes_home))
-    # Incognito intervals live outside HERMES_HOME. Use a sibling sandbox even when a
-    # test selects tmp_path itself as its home and snapshots every file beneath it.
-    from agent import incognito_private_dir as _incognito_private_dir
-    private_root = tmp_path_factory.mktemp("incognito-private")
-    monkeypatch.setattr(_incognito_private_dir, "_configured_root", lambda: private_root)
     # Synthetic authority ids such as "owned" are relative profile homes in scope
     # readers. Keep their real initialization (including SOUL.md) inside this test,
     # rather than materializing those profiles in the checkout shared by workers.
@@ -674,6 +669,17 @@ def _neutralize_kanban_memory_guard(request, monkeypatch):
     # A fresh spawned-worker registry per test: a test that fakes ``Popen`` in ``_default_spawn``
     # registers its stand-in process, and a later test's tick would ``poll()`` it.
     monkeypatch.setattr(_kbd_mod, "_live_worker_procs", {}, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _neutralize_kanban_load_guard(monkeypatch):
+    """Pin the dispatcher's host-load sample to "unreadable" (no hold) so dispatch tests don't
+    depend on how loaded the runner is. Load-guard tests patch ``_host_load_sample`` themselves."""
+    try:
+        from hermes_cli import kanban_db_dispatch as _kbd_mod
+    except Exception:
+        return
+    monkeypatch.setattr(_kbd_mod, "_host_load_sample", lambda: None, raising=False)
 
 
 @pytest.fixture(autouse=True)

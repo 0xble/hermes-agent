@@ -225,7 +225,7 @@ _SPECS = [
                   "complete (or the turn budget runs out, which blocks the card for "
                   "review). Best for open-ended cards one shot rarely finishes."),
         _arg("--goal-max-turns", type=int, metavar="N", dest="goal_max_turns",
-             help="Turn budget for --goal workers (default 20). Ignored without --goal."),
+             help="Turn budget for --goal workers (default 250). Ignored without --goal."),
         _arg("--initial-status", choices=sorted(kb.VALID_INITIAL_STATUSES), default="running",
              help="Initial card status. Use 'blocked' for cards "
                   "that require immediate human ops (R3 gate) "
@@ -380,6 +380,13 @@ _SPECS = [
         _arg("--dry-run", action="store_true", help="Validate the promotion without mutating state"),
         _arg("--json", dest="json", action="store_true", help="Emit machine-readable JSON result"),
     ], help="Manually move one or more todo/blocked/triage tasks to ready (recovery path)"),
+    _cmd("cancel", [
+        _TASK_ID, _arg("--reason", required=True, help="Why this work is no longer needed"),
+        _arg("--replacement", help="Surviving task ID, if any. Does not move dependencies."),
+    ], help="Cancel an unclaimed task without satisfying dependencies or counting delivery"),
+    _cmd("reopen", [
+        _TASK_ID, _arg("--reason", required=True, help="Why the cancelled task is needed again"),
+    ], help="Return a cancelled task to triage without dispatching it"),
     _cmd("archive", [
         _arg("task_ids", nargs="*", help="Task ids to archive (default mode)"),
         _arg("--rm", dest="purge_ids", nargs="+",

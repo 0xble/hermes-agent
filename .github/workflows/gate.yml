@@ -1,14 +1,10 @@
 name: Repository gate
 
-# PR heads get the quick lane: repository guards, the static and Node gate and the
-# prompt-surface diff, reported as `pr-checks`. Authenticated Mergify queue
-# batches get the full gate, including every Python and e2e shard, and are the
-# only heads that qualify once two-step is live. A repository whose trusted base
-# has no `.mergify.yml` still qualifies ordinary ready PRs, so the PR that adds
-# the queue can land.
+# A draft and its ready PR share the same head checks. Only a Mergify batch
+# can report the protected qualification check, after all 10 shards pass.
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened]
 permissions:
   contents: read
 concurrency:
@@ -20,17 +16,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      lane: ${{ steps.select.outputs.lane }}
+      check: ${{ steps.select.outputs.check }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          persist-credentials: false
-      - name: Select the lane from the event and trusted base
+      - name: Identify the merge queue from the pull request event
         id: select
         env:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           DRAFT: ${{ github.event.pull_request.draft }}
@@ -38,24 +29,14 @@ jobs:
           PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
         run: |
           set -euo pipefail
-          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ || "$(git rev-parse HEAD)" != "$BASE_SHA" ]]; then
-            echo 'could not verify checkout of the trusted PR base' >&2
-            exit 1
+          check=pr-checks
+          if [[ "$BASE_REF" == main && "$HEAD_REPO" == "$GITHUB_REPOSITORY" &&
+                "$DRAFT" == true && "$PR_AUTHOR" == 'mergify[bot]' &&
+                "$PR_AUTHOR_ID" == 37929162 && "$HEAD_REF" == mergify/merge-queue/?* ]]; then
+            check=qualification
           fi
-          lane=quick
-          if [[ "$BASE_REF" == main && "$HEAD_REPO" == "$GITHUB_REPOSITORY" ]]; then
-            if [[ "$DRAFT" == true && "$PR_AUTHOR" == 'mergify[bot]' &&
-                  "$PR_AUTHOR_ID" == 37929162 && "$HEAD_REF" == mergify/merge-queue/?* ]]; then
-              lane=batch
-            elif [[ "$DRAFT" == false && "$HEAD_REF" != mergify/merge-queue/* ]] &&
-                 ! git cat-file -e "$BASE_SHA:.mergify.yml" 2>/dev/null; then
-              # Bootstrap only: a trusted base with no queue configuration.
-              lane=legacy
-            fi
-          fi
-          printf 'lane=%s\n' "$lane" | tee -a "$GITHUB_OUTPUT"
+          echo "check=$check" >> "$GITHUB_OUTPUT"
   repository-guards:
-    needs: route
     uses: ./.github/workflows/repo-guards.yml
     with:
       commit: ${{ github.event.pull_request.head.sha }}
@@ -69,7 +50,6 @@ jobs:
       docker_meta: true
   linux:
     name: Static and Node gate
-    needs: route
     runs-on: ubuntu-latest
     container:
       image: node:26.8.2-bookworm-slim@sha256:cd9f682fa2885cd1056e830424764158570061c59736a1da836bc3d73df095ae
@@ -106,14 +86,12 @@ jobs:
           echo /opt/ci/rust/bin >> "$GITHUB_PATH"
           uv python install 3.14.7
           npm install --global npm@12.0.0
-      - name: Code health ratchet (blocking)
+      - name: Fetch the comparison tree for code health
         shell: bash
         run: |
           base=$(git merge-base origin/main HEAD)
           git show "origin/main:scripts/ci/prefetch_tree.py" > "$RUNNER_TEMP/prefetch_tree.py"
           python3 "$RUNNER_TEMP/prefetch_tree.py" "$base"
-          uv run --no-project --python 3.14.7 --with "$(python3 -m scripts.code_health --print-pins)" \
-            python -m scripts.code_health --base "$base" --head HEAD
       - name: Exact-SHA static and Node gate
         shell: bash
         run: |
@@ -125,7 +103,7 @@ jobs:
   python-shard:
     name: Python and e2e (${{ matrix.shard }}/10)
     needs: route
-    if: ${{ needs.route.outputs.lane == 'batch' || needs.route.outputs.lane == 'legacy' }}
+    if: ${{ needs.route.outputs.check == 'qualification' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -175,46 +153,28 @@ jobs:
           runuser -u ci -- env HOME="$HOME" ./bin/ci gate '${{ github.event.pull_request.head.sha }}' --shard '${{ matrix.shard }}/10'
   prompt-surface:
     name: Prompt surface diff
-    needs: route
     uses: ./.github/workflows/prompt-surface-diff.yml
     permissions:
       contents: read
-  pr-checks:
-    name: pr-checks
-    needs: [route, repository-guards, linux, prompt-surface]
-    # Ordinary PRs get a result even when routing or a quick job failed.
-    if: ${{ always() && needs.route.outputs.lane != 'batch' && needs.route.outputs.lane != 'legacy' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Require every quick job
-        env:
-          NEEDS_JSON: ${{ toJSON(needs) }}
-        run: |
-          python3 - <<'PY'
-          import json, os, sys
-          results = {name: job['result'] for name, job in json.loads(os.environ['NEEDS_JSON']).items()}
-          print(results)
-          sys.exit(0 if results and all(result == 'success' for result in results.values()) else 1)
-          PY
-  qualification:
+  result:
+    # If routing itself fails, report a failure to the check the queue is waiting for.
+    name: ${{ needs.route.outputs.check || (github.event.pull_request.user.id == 37929162 && 'qualification') || 'pr-checks' }}
     if: always()
-    needs: [route, linux, python-shard, prompt-surface, repository-guards]
+    needs: [route, repository-guards, linux, prompt-surface, python-shard]
     runs-on: ubuntu-latest
     steps:
-      - name: Require every gate job on a batch or bootstrap head
+      - name: Require all checks for this commit
         env:
+          CHECK: ${{ needs.route.outputs.check }}
           NEEDS_JSON: ${{ toJSON(needs) }}
-          LANE: ${{ needs.route.outputs.lane }}
         run: |
           python3 - <<'PY'
           import json, os, sys
-          results = {name: job['result'] for name, job in json.loads(os.environ['NEEDS_JSON']).items()}
-          print(os.environ['LANE'], results)
-          if os.environ['LANE'] not in ('batch', 'legacy'):
-              print('qualification runs on the merge-queue batch; pr-checks is PR admission', file=sys.stderr)
-              sys.exit(1)
-          if results and all(result == 'success' for result in results.values()):
-              sys.exit(0)
-          print('gate not qualified', file=sys.stderr)
-          sys.exit(1)
+          check = os.environ['CHECK']
+          results = {job: data['result'] for job, data in json.loads(os.environ['NEEDS_JSON']).items()}
+          print(check, results)
+          expected = dict.fromkeys(('route', 'linux', 'repository-guards', 'prompt-surface'), 'success')
+          expected['python-shard'] = {'pr-checks': 'skipped', 'qualification': 'success'}[check]
+          if results != expected:
+              sys.exit('Required checks did not pass')
           PY

@@ -664,57 +664,6 @@ async def test_secondary_profile_wait_admits_without_taking_launch_db_lock(tmp_p
             process_ownership.release(home)
 
 
-@pytest.mark.asyncio
-async def test_private_topic_suspends_wait_without_refusal_and_resumes_after_off(parked, caplog):
-    # A private interval suspends the goal (#1033): no terminal refusal, no retry, no FIFO row.
-    runner, _adapter, _authority, _source, sid, key, _manager, rows, adapter_calls = parked
-    store = runner.session_store
-    before = goals.load_goal(sid).to_json()
-    store.set_incognito(key, True)
-    try:
-        with caplog.at_level('WARNING', logger='gateway.run_goal_wait'):
-            for _ in range(3):
-                await runner._goal_wakeup_fire_one(sid)
-    finally:
-        store.set_incognito(key, False)
-    assert not [r for r in caplog.records if r.name == 'gateway.run_goal_wait' and r.levelname == 'WARNING']
-    assert sid not in getattr(runner, '_goal_wait_retries', {})
-    assert sid not in getattr(runner, '_goal_wait_terminal', {})
-    assert rows() == []
-    assert goals.load_goal(sid).to_json() == before
-    assert runner._get_replay_scheduler().gate.load() == 0
-    adapter_calls.assert_not_called()
-    await runner._goal_wakeup_fire_one(sid)
-    assert len(rows()) == 1, 'the suspended wait resumes once the topic is public again'
-
-
-@pytest.mark.asyncio
-async def test_private_switch_racing_the_suspend_check_retries_instead_of_parking(parked, monkeypatch, caplog):
-    # /incognito landing after the watcher's suspend check: the durable route snapshot still
-    # refuses the private topic, but #1033 only suspends goals while private. The wait retries
-    # and resumes once the topic is public, instead of being parked until a restart.
-    runner, _adapter, _authority, _source, sid, key, _manager, rows, adapter_calls = parked
-    store = runner.session_store
-    from itertools import count
-    clock = count(1e12, 1000)
-    monkeypatch.setattr('gateway.run_goal_wait.monotonic', lambda: next(clock))
-    store.set_incognito(key, True)
-    try:
-        with monkeypatch.context() as raced:
-            raced.setattr('gateway.run_goals._goal_suspended_while_private', lambda _entry: False)
-            with caplog.at_level('WARNING', logger='gateway.run_goal_wait'):
-                await runner._goal_wakeup_fire_one(sid)
-    finally:
-        store.set_incognito(key, False)
-    assert not [r for r in caplog.records if r.name == 'gateway.run_goal_wait' and r.levelname == 'WARNING']
-    assert sid not in getattr(runner, '_goal_wait_terminal', {})
-    assert sid in getattr(runner, '_goal_wait_retries', {})
-    assert rows() == []
-    assert runner._get_replay_scheduler().gate.load() == 0
-    adapter_calls.assert_not_called()
-    await runner._goal_wakeup_fire_one(sid)
-    assert len(rows()) == 1, 'the raced wait resumes once the topic is public again'
-
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('route', ['missing_durable_route'])
@@ -825,10 +774,11 @@ async def test_retry_and_terminal_maps_pruned_when_goal_no_longer_parked(parked,
 
 async def _continuation_post_turn(runner, source, sid, manager, agent_result, final_text=''):
     """Settle one real goal-continuation event through the production post-turn hooks."""
+    # The watcher stamps the event before acknowledging and clearing the wait.
+    event = captured_event(runner, source, sid, manager)
     manager.stop_waiting()
     manager.state.last_automatic_continuation_at = 0.0
     manager._save()
-    event = captured_event(runner, source, sid, manager)
     runner._final_text_for_post_turn_hooks = lambda result, event=None: final_text
     runner._post_turn_loop_completion = AsyncMock()
     runner._retry_failed_synthetic_event = AsyncMock(return_value=False)
@@ -892,8 +842,8 @@ async def test_user_preemption_does_not_rearm_through_post_turn(parked):
 @pytest.mark.asyncio
 async def test_exhausted_continuation_retry_pauses_without_rearm(parked):
     runner, _adapter, _authority, source, sid, _key, manager, rows, _calls = parked
-    manager.stop_waiting()
     event = captured_event(runner, source, sid, manager)
+    manager.stop_waiting()
     event.metadata['gateway_internal_retry_count'] = 1
     runner._final_text_for_post_turn_hooks = lambda result, event=None: ''
     runner._post_turn_loop_completion = AsyncMock()

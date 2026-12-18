@@ -61,10 +61,9 @@ def record_delete_finished(profile_dir: Path) -> None:
 
 
 def wait_profile_unowned(profile_dir: Path, *, timeout: float | None = None) -> bool:
-    """True once every runtime slot is unowned, reserved through ``exclusive_maintenance``;
+    """True once both runtime locks are unowned, reserved through ``exclusive_maintenance``;
     False when ownership remains held or unknown after ``timeout`` seconds."""
-    from gateway.gateway_slot import SLOT_ACTIVE, SLOT_STANDBY, slot_filename
-    from gateway.runtime_ownership import OwnershipConflict, exclusive_maintenance
+    from gateway.runtime_ownership import OwnershipConflict, RUNTIME_LOCK_NAMES, exclusive_maintenance
     deadline = time.monotonic() + (OWNER_RELEASE_WAIT_SECONDS if timeout is None else timeout)
     while True:
         try:
@@ -73,9 +72,8 @@ def wait_profile_unowned(profile_dir: Path, *, timeout: float | None = None) -> 
         except OwnershipConflict:
             pass
         except OSError:
-            # Read-only, unowned copies remain removable, but every sibling slot must be free.
-            if all(_lock_unheld_read_only(profile_dir / slot_filename('gateway.lock', slot))
-                   for slot in (SLOT_ACTIVE, SLOT_STANDBY)):
+            # A legacy lock blocks deletion just like the current gateway lock.
+            if all(_lock_unheld_read_only(profile_dir / name) for name in RUNTIME_LOCK_NAMES):
                 return True
         if time.monotonic() >= deadline:
             return False

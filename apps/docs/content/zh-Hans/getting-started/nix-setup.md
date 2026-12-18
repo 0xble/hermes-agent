@@ -268,8 +268,8 @@ services.hermes-agent.settings = {
       compression = {
         enabled = true;
         threshold = 0.85;
-        summary_model = "google/gemini-3-flash-preview";
       };
+      auxiliary.compression.model = "google/gemini-3-flash-preview";
       memory = { memory_enabled = true; user_profile_enabled = true; };
       display = { compact = false; personality = "kawaii"; };
       agent = { max_turns = 60; verbose = false; };
@@ -627,13 +627,13 @@ NixOS 模块支持声明式插件安装——无需命令式的 `hermes plugins 
 
 ### 目录插件（`extraPlugins`）
 
-对于只包含 `plugin.yaml` + `__init__.py` 的源码树插件（例如 [hermes-lcm](https://github.com/stephenschoettler/hermes-lcm)）：
+对于只包含 `plugin.yaml` + `__init__.py` 的源码树插件（例如 `example-plugin`）：
 
 ```nix
 services.hermes-agent.extraPlugins = [
   (pkgs.fetchFromGitHub {
-    owner = "stephenschoettler";
-    repo = "hermes-lcm";
+    owner = "example-owner";
+    repo = "example-plugin";
     rev = "v0.7.0";
     hash = "sha256-...";
   })
@@ -723,7 +723,7 @@ services.hermes-agent = {
 
 ```nix
 services.hermes-agent.settings.plugins.enabled = [
-  "hermes-lcm"
+  "example-plugin"
   "rtk-rewrite"
 ];
 ```

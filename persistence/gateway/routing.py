@@ -33,7 +33,6 @@ __all__ = [
     "OrphanReport",
     "RecoveredPeerSession",
     "RoutingRepository",
-    "TOPIC_ICON_HISTORY_LIMIT",
     "TopicAlreadyLinked",
     "TopicBinding",
     "TopicIconState",
@@ -63,8 +62,6 @@ BARE_BILLING_PROVIDERS: frozenset[str] = frozenset({"auto", "custom"})
 #: The ``state_meta`` key ``prepare_topic_storage`` sets to ``"3"``.
 TOPIC_SCHEMA_META_KEY = "telegram_dm_topic_schema_version"
 
-#: Icon picks ``record_topic_icon_history`` keeps per (profile, chat), newest first.
-TOPIC_ICON_HISTORY_LIMIT = 12
 
 
 def route_namespace(session_key: Optional[str]) -> str:
@@ -296,7 +293,7 @@ class RoutingRepository(Protocol):
     # ── writes ──────────────────────────────────────────────────────────────
 
     def clear_routing_active_turn(self, session_key: str, token: str, *, routing_scope: str = "") -> bool:
-        """Compare-and-swap clear the active-turn marker (``active_turn_token``, ``active_turn_started_at``, owner pid and slot) of one stored entry in ``routing_scope``, in one write; False when the row is missing or malformed, a newer turn owns it, or the entry is private."""
+        """Compare-and-swap clear the active-turn marker (``active_turn_token``, ``active_turn_started_at``, owner pid and slot) of one stored entry in ``routing_scope``, in one write; False when the row is missing or malformed or a newer turn owns it."""
         ...
 
     def upsert_routing_entry(self, session_key: str, entry_json: str, *, routing_scope: str = "") -> None:
@@ -307,9 +304,9 @@ class RoutingRepository(Protocol):
         """Replace ``routing_scope``'s whole index with ``entries`` in one write (keys absent from ``entries`` go; other routing scopes are untouched). Pairs with an empty key or entry are dropped; retired routes are skipped, and their keys are returned so the sessions.json mirror leaves them out too. Only the difference is written: a route whose entry is unchanged keeps its row as it was."""
         ...
 
-    def apply_routing_delta(self, upserts: Mapping[str, str], removed: Iterable[str], *, routing_scope: str = "",
-                            held: set[str] | None = None) -> set[str] | None:
-        """Write one routing-index diff the caller computed against the stored rows: only ``upserts`` and ``removed`` are touched, with ``replace_routing_entries``' retired-route skip, and the skipped retired keys among ``upserts`` are returned. During a private interval a stored private row stays byte-exact, a private entry is never written and a stored public row whose entry turned private goes; keys left different from the caller's diff are added to ``held``. None, writing nothing, when the calling turn itself is private."""
+    def apply_routing_delta(self, upserts: Mapping[str, str], removed: Iterable[str], *,
+                            routing_scope: str = "") -> set[str] | None:
+        """Write one routing-index diff the caller computed against the stored rows: only ``upserts`` and ``removed`` are touched, with ``replace_routing_entries``' retired-route skip, and the skipped retired keys among ``upserts`` are returned."""
         ...
 
     def fence_retired_routes(self, session_ids: Iterable[str], *, namespace: str, expiring: Iterable[str] = ()) -> None:
@@ -416,10 +413,6 @@ class RoutingRepository(Protocol):
         """Upsert the topic's applied icon; ``owner`` other than ``auto`` or ``manual`` raises ``ValueError``."""
         ...
 
-    def record_topic_icon_history(self, *, chat_id: str, emoji: str, custom_emoji_id: str | None = None, profile_name: str = "default") -> None:
-        """Append one icon pick for the chat and keep only the newest :data:`TOPIC_ICON_HISTORY_LIMIT` of them."""
-        ...
-
     # ── reads ───────────────────────────────────────────────────────────────
 
     def route_retired(self, session_key: str, entry_json: str) -> bool:
@@ -509,8 +502,4 @@ class RoutingRepository(Protocol):
 
     def get_topic_icon_state(self, *, chat_id: str, thread_id: str, profile_name: str = "default") -> TopicIconState | None:
         """The topic's applied icon, or ``None``."""
-        ...
-
-    def recent_topic_icons(self, *, chat_id: str, limit: int = TOPIC_ICON_HISTORY_LIMIT, profile_name: str = "default") -> tuple[str, ...]:
-        """The chat's most recent icon picks (emoji), newest first, at most ``limit`` (at least 1)."""
         ...

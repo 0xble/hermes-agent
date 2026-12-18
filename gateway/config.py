@@ -10,7 +10,7 @@ import os
 import re
 from pathlib import Path
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
-from typing import Dict, List, Optional, Any, Callable, Mapping
+from typing import Dict, List, Optional, Any, Callable
 from enum import Enum
 
 from hermes_cli.config import get_hermes_home
@@ -21,28 +21,16 @@ from gateway.shutdown_watchdog import (
     DEFAULT_LOOP_WATCHDOG_TIMEOUT_S,
 )
 from hermes_state_guard import _in_test_context
-from utils import fast_safe_load, is_truthy_value
+from utils import fast_safe_load
+from utils.booleans import FALSY_STRINGS, parse_bool
+from utils.booleans import parse_bool_token as _bool_token
+from utils.env import TRUTHY_STRINGS
 
 logger = logging.getLogger(__name__)
 
-_TRUTHY_STRINGS = frozenset({"1", "true", "yes", "on"})
-_FALSY_STRINGS = frozenset({"0", "false", "no", "off"})
-
-
-def _bool_token(value: Any) -> Optional[bool]:
-    """True/False for a recognized truthy/falsy token, else None."""
-    token = str(value).strip().lower()
-    return True if token in _TRUTHY_STRINGS else False if token in _FALSY_STRINGS else None
-
 
 def _coerce_bool(value: Any, default: bool = True) -> bool:
-    """Coerce bool-ish config values, preserving a caller-provided default."""
-    if value is None:
-        return default
-    if isinstance(value, str):
-        parsed = _bool_token(value)
-        return default if parsed is None else parsed
-    return is_truthy_value(value, default=default)
+    return parse_bool(value, default)
 
 
 def _missed_inbound_recovery_default() -> bool:
@@ -83,14 +71,14 @@ def _env_multiplex_profiles_override() -> bool | None:
     a config.yaml opt-in.
     """
     raw = os.getenv("GATEWAY_MULTIPLEX_PROFILES")
-    if not (raw or "").strip():
+    if raw is None or not raw.strip():
         return None
     parsed = _bool_token(raw)
     if parsed is None:
         logger.warning(
             "Ignoring unrecognized GATEWAY_MULTIPLEX_PROFILES=%r "
             "(expected one of %s or %s); falling back to config.yaml.",
-            raw, sorted(_TRUTHY_STRINGS), sorted(_FALSY_STRINGS),
+            raw, sorted(TRUTHY_STRINGS), sorted(FALSY_STRINGS),
         )
     return parsed
 
@@ -197,6 +185,13 @@ UNAUTHORIZED_DM_BEHAVIORS = {"pair", "ignore", "decline"}
 DEFAULT_UNAUTHORIZED_DM_DECLINE_MESSAGE = (
     "Hi! I'm a personal assistant and can only chat with my owner, so I can't help you directly. Sorry!"
 )
+
+
+def _gateway_bool(value: Any, default: bool) -> bool:
+    """Preserve gateway YAML truthiness for non-null, non-string values."""
+    if value is not None and not isinstance(value, str):
+        return bool(value)
+    return parse_bool(value, default)
 
 
 def _normalize_choice(value: Any, choices: set, default: str) -> str:
@@ -407,6 +402,10 @@ def platform_value(key: Any) -> str:
 
 # Built-in values snapshotted before any dynamic _missing_ lookup.
 _BUILTIN_PLATFORM_VALUES = frozenset(m.value for m in Platform.__members__.values())
+
+# Relay exclusivity and scale-to-zero care about inbound messaging. Push is send-only;
+# use platform values because plugin platforms need not be registered at import time.
+PLATFORMS_WITHOUT_MESSAGING_INGRESS = frozenset({"local", "api_server", "webhook", "push"})
 
 # Platforms that bind a host TCP port. In a multiplexer only the default profile binds: a SECONDARY
 # profile's port-binder is built in shared-listener mode and served at /p/<profile>/<path> on the
@@ -631,13 +630,13 @@ class PlatformConfig:
         } if isinstance(raw_overrides, dict) else {}
 
         return cls(
-            enabled=_coerce_bool(data.get("enabled"), False),
+            enabled=_gateway_bool(data.get("enabled"), False),
             token=data.get("token"),
             api_key=data.get("api_key"),
             home_channel=HomeChannel.from_dict(home) if isinstance(home, dict) else None,
             reply_to_mode=_reply_to_mode_choice(data.get("reply_to_mode")),
-            gateway_restart_notification=_coerce_bool(toplevel_or_extra("gateway_restart_notification"), True),
-            typing_indicator=_coerce_bool(toplevel_or_extra("typing_indicator"), True),
+            gateway_restart_notification=_gateway_bool(toplevel_or_extra("gateway_restart_notification"), True),
+            typing_indicator=_gateway_bool(toplevel_or_extra("typing_indicator"), True),
             typing_status_text=toplevel_or_extra("typing_status_text"),  # string passthrough, no coercion
             channel_overrides=channel_overrides,
             extra=extra,
@@ -696,7 +695,7 @@ class StreamingConfig:
         raw_transport = data.get("transport")
         raw_mode = data.get("mode")
         if "enabled" in data:
-            enabled = _coerce_bool(data.get("enabled"), False)
+            enabled = _gateway_bool(data.get("enabled"), False)
         else:
             enabled = raw_mode is not None and _normalize_transport_token(raw_mode) != "off"
         return cls(
@@ -833,7 +832,6 @@ class GatewayConfig:
     # leave it False so the home-file reconcile watcher never replaces their platforms.
     durable_outbox_enabled: bool = False  # gateway.durable_outbox.enabled, opt-in
     durable_outbox_retention_days: int = 7
-    zero_cut_handover_enabled: bool = False  # gateway.zero_cut_handover.enabled, opt-in
     # gateway.missed_inbound_recovery.enabled: answer messages missed while a platform was offline.
     missed_inbound_recovery_enabled: bool = field(default_factory=_missed_inbound_recovery_default)
     loaded_from_home: bool = field(default=False, compare=False, repr=False)
@@ -903,7 +901,6 @@ class GatewayConfig:
             "session_store_max_age_days": self.session_store_max_age_days,
             "durable_outbox": {"enabled": self.durable_outbox_enabled,
                                "retention_days": self.durable_outbox_retention_days},
-            "zero_cut_handover": {"enabled": self.zero_cut_handover_enabled},
             "missed_inbound_recovery": {"enabled": self.missed_inbound_recovery_enabled},
             "profile_routes": [
                 {k: v for k, v in asdict(r).items() if k != "user_id" or v is not None}
@@ -1004,20 +1001,19 @@ class GatewayConfig:
         if type(outbox.get("enabled", False)) is not bool:
             raise ValueError("gateway.durable_outbox.enabled must be a boolean")
         retention = validate_outbox_retention_days(outbox.get("retention_days", 7))
-        zero_cut_handover = _coerce_dict(pick("zero_cut_handover"))
 
         return cls(
             platforms=by_platform("platforms", PlatformConfig.from_dict, dicts_only=True),
             reset_triggers=data.get("reset_triggers", ["/new", "/reset"]),
             quick_commands=_coerce_dict(data.get("quick_commands", {})),
             sessions_dir=Path(data["sessions_dir"]) if "sessions_dir" in data else get_hermes_home() / "sessions",
-            **{name: _coerce_bool(data.get(name), default) for name, default in _TOPLEVEL_BOOL_DEFAULTS.items()},
-            stt_enabled=_coerce_bool(stt_setting("stt_enabled", "enabled"), True),
-            stt_echo_transcripts=_coerce_bool(stt_setting("stt_echo_transcripts", "echo_transcripts"), True),
-            multiplex_profiles=None if multiplex_profiles is None else _coerce_bool(multiplex_profiles, True),
+            **{name: _gateway_bool(data.get(name), default) for name, default in _TOPLEVEL_BOOL_DEFAULTS.items()},
+            stt_enabled=_gateway_bool(stt_setting("stt_enabled", "enabled"), True),
+            stt_echo_transcripts=_gateway_bool(stt_setting("stt_echo_transcripts", "echo_transcripts"), True),
+            multiplex_profiles=None if multiplex_profiles is None else _gateway_bool(multiplex_profiles, True),
             room_link_url=room_link_url if isinstance(room_link_url, str) else None,
             systemd_watchdog_seconds=systemd_watchdog_seconds,
-            loop_watchdog=_coerce_bool(pick("loop_watchdog"), True),
+            loop_watchdog=_gateway_bool(pick("loop_watchdog"), True),
             loop_watchdog_probe_interval_s=bounded_float("loop_watchdog_probe_interval_s", DEFAULT_LOOP_WATCHDOG_INTERVAL_S, 1.0, 3600.0),
             loop_watchdog_probe_timeout_s=bounded_float("loop_watchdog_probe_timeout_s", DEFAULT_LOOP_WATCHDOG_TIMEOUT_S, 1.0, 600.0),
             loop_watchdog_max_strikes=max_strikes,
@@ -1035,7 +1031,6 @@ class GatewayConfig:
             profile_routes=parse_profile_routes(data.get("profile_routes") or []),
             durable_outbox_enabled=outbox.get("enabled", False),
             durable_outbox_retention_days=retention,
-            zero_cut_handover_enabled=_coerce_bool(zero_cut_handover.get("enabled"), False),
             missed_inbound_recovery_enabled=_coerce_bool(
                 _coerce_dict(pick("missed_inbound_recovery")).get("enabled"), _missed_inbound_recovery_default()),
         )
@@ -1059,19 +1054,6 @@ class GatewayConfig:
         """Effective notice-delivery mode ("public"/"private") for a platform."""
         choice = self._extra_choice(platform, "notice_delivery", {"public", "private"}, "public")
         return "public" if choice is None else choice
-
-
-def is_zero_cut_handover_enabled(config: "GatewayConfig | Mapping[str, Any] | None") -> bool:
-    """Return the opt-in zero-cut handover flag from an effective gateway config."""
-    if isinstance(config, GatewayConfig):
-        return bool(config.zero_cut_handover_enabled)
-    if not isinstance(config, Mapping):
-        return False
-    gateway = config.get("gateway", config)
-    if not isinstance(gateway, Mapping):
-        return False
-    setting = gateway.get("zero_cut_handover", {})
-    return _coerce_bool(setting.get("enabled"), False) if isinstance(setting, Mapping) else False
 
 
 def validate_outbox_retention_days(value: Any) -> int:

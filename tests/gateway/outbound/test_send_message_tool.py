@@ -780,25 +780,13 @@ class TestSendTelegramHtmlDetection:
         )
         _install_telegram_mock(monkeypatch, bot)
 
-        from plugins.platforms.telegram import chat_budget
-        fake_time = [0.0]
-        monkeypatch.setattr(chat_budget.time, "monotonic", lambda: fake_time[0])
-
-        async def fake_sleep(seconds):
-            fake_time[0] += seconds
-
-        sleep_mock = AsyncMock(side_effect=fake_sleep)
+        sleep_mock = AsyncMock()
         with patch("asyncio.sleep", new=sleep_mock):
             result = asyncio.run(_send_telegram("tok", "123", "hello"))
 
         assert result["success"] is True
         assert bot.send_message.await_count == 2
-        # The 502 backs off once; the retry then also waits for the chat's outbound budget slot,
-        # because a retry spends the same per-chat allowance as the first attempt.
-        from plugins.platforms.telegram.chat_budget import PRIVATE_GAP_SECS
-        waits = [c.args[0] for c in sleep_mock.await_args_list]
-        assert waits[0] == 1.0
-        assert len(waits) <= 2 and all(0 < w <= PRIVATE_GAP_SECS for w in waits[1:])
+        sleep_mock.assert_awaited_once_with(1.0)
 
 
 class TestStandaloneTelegramRichMessages:
@@ -1964,4 +1952,3 @@ def test_not_configured_error_names_default_root_gateway_and_secret_sources(tmp_
     assert str(os.getpid()) in err and str(profile) in err
     assert "bitwarden" in err
     assert "SECRET-VALUE" not in err
-

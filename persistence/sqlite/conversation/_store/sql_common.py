@@ -31,6 +31,28 @@ def escape_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+def _cwd_prefix_clause(cwd_prefix: str) -> tuple[str, list[str]]:
+    prefix = cwd_prefix.rstrip("/\\") or cwd_prefix
+    # ``_``/``%`` are LIKE wildcards but ordinary path characters: unescaped, a
+    # prefix also matches sibling directories. The ``=`` arm keeps the raw prefix.
+    esc = escape_like(prefix)
+    return (
+        "(s.cwd = ? OR s.cwd LIKE ? ESCAPE '\\' OR s.cwd LIKE ? ESCAPE '\\')",
+        [prefix, f"{esc}/%", f"{esc}\\\\%"],
+    )
+
+
+def _workspace_key_clause(key: str) -> tuple[str, list[str]]:
+    """WHERE for ``workspace_key(row) == key``: git_repo_root equals ``key``, or (rows predating
+    per-session git metadata) cwd is at/under ``key``."""
+    prefix = key.rstrip("/\\") or key
+    cwd_clause, cwd_params = _cwd_prefix_clause(prefix)
+    return (
+        f"(s.git_repo_root = ? OR (COALESCE(s.git_repo_root, '') = '' AND {cwd_clause}))",
+        [prefix, *cwd_params],
+    )
+
+
 def _preview_normalized_window_sql(start: int, length: int) -> str:
     # CR/LF -> space preserves character length, so slice before normalizing.
     # CAST keeps legacy BLOB content on the same character (not byte) boundaries
@@ -156,6 +178,35 @@ _DELEGATE_CHILD_SQL = (f"((COALESCE({_sql_json_extract('{a}.model_config', '$._d
     " OR COALESCE({a}.created_source, '') = 'subagent')"
     f" AND {_sql_json_extract('{a}.model_config', '$._reset_from')} IS NULL"
     f" AND {_sql_json_extract('{a}.model_config', '$._chat_adopted')} IS NULL)")
+
+
+# A worker run's own segment, however an older row records it: ``created_source`` is unset on a row from
+# before schema history 29 (nothing backfills it), and the peer stamp may have relabelled ``source``. A row a chat
+# adopted is the chat's conversation: its continuation carries ``_chat_adopted``, its new workers do not.
+_WORKER_PARENT_SQL = ("((COALESCE(parent.created_source, '') = 'subagent' OR COALESCE(parent.source, '') = 'subagent'"
+    f" OR COALESCE({_sql_json_extract('parent.model_config', '$._delegate_from')}, '') <> '')"
+    f" AND {_sql_json_extract('parent.model_config', '$._chat_adopted')} IS NULL)")
+# A chat's continuation is never a row its subagent created; a worker's own segments continue each other
+# (compression copies ``created_source`` from the parent, so a subagent parent's continuation is one too).
+_CHAT_WORKER_EDGE_SQL = f"(NOT {_WORKER_PARENT_SQL} AND {_DELEGATE_CHILD_SQL.format(a='child')})"
+_SUBAGENT_CHILD_CLAUSE = f"AND NOT {_CHAT_WORKER_EDGE_SQL}"
+
+# Reopening must also protect ended continuations carrying inherited markers. The parent-relative
+# filter rules out direct forks first; any remaining branch or delegate marker names an earlier row.
+_PUBLISHED_CONTINUATION_SQL = f"""
+    SELECT 1 FROM sessions parent JOIN sessions child ON child.parent_session_id = parent.id
+    WHERE parent.id = ?
+      {_non_continuation_child_sql('child.', 'parent.id')}
+      AND (NOT {_CHAT_WORKER_EDGE_SQL}
+           OR COALESCE({_sql_json_extract('child.model_config', '$._delegate_from')}, '') <> ''
+           OR COALESCE({_sql_json_extract('child.model_config', '$._branched_from')}, '') <> '')
+    LIMIT 1"""
+
+# The resume walk (``resolve_resume_session_id``) joins no parent and has no compression gate, so the same rule reads
+# the parent in a subquery: a subagent-created row continues only a worker segment that ended by compression.
+_RESUME_SUBAGENT_CHILD_CLAUSE = (f"AND NOT ({_DELEGATE_CHILD_SQL.format(a='child')} AND NOT EXISTS ("
+    "SELECT 1 FROM sessions parent WHERE parent.id = child.parent_session_id AND parent.end_reason = 'compression'"
+    f" AND {_WORKER_PARENT_SQL}))")
 
 
 # Picker-visible rows: roots + branch/reset children (not subagent runs or compression continuations).

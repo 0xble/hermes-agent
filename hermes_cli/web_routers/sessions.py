@@ -42,6 +42,7 @@ from persistence.core.errors import AuthorityRefusal, CorruptStoreError, Persist
 from persistence.core.health import StorageState
 from persistence.housekeeping.maintenance import PruneCriteria
 from persistence_assembly import profile_scope, storage_health, store_location
+from session_retention import prune_with_cleanup
 from storage_errors import is_malformed_db_error
 
 list_router = APIRouter()
@@ -135,18 +136,15 @@ def _prune_sessions(body: SessionPrune):
                 "newest_started_at": max(r.started_at for r in rows) if rows else None,
                 "sessions": [{k: getattr(r, "session_id" if k == "id" else k) for k in _PRUNE_ROW_KEYS}
                              for r in rows]}
-        from session_retention import after_sessions_removed
-
         sessions_dir = profile_home / "sessions"
-        from hermes_state_prune_pacing import DeletionWindowClosedError, PruneInProgressError
+        from persistence.sqlite.admin.prune_pacing import DeletionWindowClosedError, PruneInProgressError
         try:
-            outcome = store.maintenance.prune_sessions(
+            outcome = prune_with_cleanup(
+                store, store.scope.profile_dir, sessions_dir if sessions_dir.exists() else None,
                 effective_older_than, source, criteria=criteria, exclude_active_write_guards=True,
                 within_deletion_window=not body.now, media_root=_media_root())
         except (DeletionWindowClosedError, PruneInProgressError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        after_sessions_removed(store, store.scope.profile_dir, outcome.deleted_ids, reason="prune",
-                               sessions_dir=sessions_dir if sessions_dir.exists() else None)
         return {"ok": True, "removed": outcome.count, "skipped_open": skipped_open}
 
 

@@ -20,6 +20,8 @@ import sys
 import threading
 import time
 
+from persistence.workers.vocabulary import sidecar_patch_too_large
+
 logger = logging.getLogger(__name__)
 
 OWNER_RESTART_TIMEOUT = 90.0
@@ -115,6 +117,15 @@ class GatewayHandshakeTimeout(TimeoutError):
         if detail:
             message += f": {detail}"
         super().__init__(message)
+
+
+def _refused_sidecar(entry, exc):
+    """An owner's validation refusal of a never-sent ``session.sidecars`` patch. Sidecars are best-effort
+    per-session state, and the owner refused inside the receipt transaction, which rolled back and consumed no
+    sequence, so the outcome is known: the entry is dropped and the caller's write fails, never the worker."""
+    from persistence.core.errors import AuthorityRefusal
+    return (entry['operation'] == 'session.sidecars' and str(exc) == 'invalid_params'
+            and (type(exc) is WorkerPersistenceError or isinstance(exc, AuthorityRefusal)))
 
 
 def owner_link_lost(exc):
@@ -461,8 +472,8 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         # A persist that got no answer is resent only while this Stop reader is watching.
         self.stop_watch = None
         self.path = Path(outbox_dir) / 'pending.json'
-        from agent.runtime_session_privacy import open_public_outbox
-        self._outbox_owner = open_public_outbox(self)
+        from agent.runtime_session_journal import open_outbox
+        self._outbox_owner = open_outbox(self)
         try:
             if self.path.exists():
                 from agent.runtime_session_journal import read_journal
@@ -516,9 +527,9 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
         self.scope = candidate['scope']
         self.journal = candidate
 
-    def _save(self, journal, *, skip_privacy=False):
+    def _save(self, journal):
         from agent.runtime_session_journal import save_journal
-        save_journal(self, journal, skip_privacy=skip_privacy)
+        save_journal(self, journal)
 
     def _session(self, session_id):
         if session_id != self.scope['session_id']:
@@ -554,9 +565,9 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
             raise WorkerPersistBusy(f'worker_persist_busy: {operation} waited {patience_s:g}s behind another write')
         try:
             self._raise_if_failed()
-            from agent.runtime_session_privacy import journal_admission, queue_entry
-            with journal_admission(self.scope, operation=operation, payload=payload):
-                queue_entry(self, operation, payload, best_effort=best_effort)
+            from agent.runtime_session_journal import check_receipt, queue_entry
+            check_receipt(self.scope, operation, payload)
+            queue_entry(self, operation, payload, best_effort=best_effort)
             return self.retry_pending(_first_send=True)[0]
         finally:
             self.lock.release()
@@ -575,24 +586,22 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
 
     def retry_pending(self, *, _first_send=False):
         with self.lock:
-            results = []
+            results, refused = [], False
             try:
                 while self.journal['pending']:
                     entry = self.journal['pending'][0]
-                    from agent.runtime_session_privacy import (authoritative_privacy_denial,
-                        discard_refused_entry, journal_admission)
-                    with journal_admission(self.scope, self.journal):
-                        pass
+                    from agent.runtime_session_journal import check_receipt, discard_refused_entry
+                    check_receipt(self.scope, entry['operation'], entry['payload'])
                     started = time.monotonic()
                     try:
                         result = self._persist_entry(entry)
                     except WorkerAnswerTimeout as exc:
                         result = self._resend_unanswered(entry, exc, started + PERSIST_ANSWER_RETRY_SECONDS)
                     except Exception as exc:
-                        # Reopened/retried entries may already have committed under
-                        # a lost ACK. A later privacy refusal cannot disprove that.
-                        if _first_send and authoritative_privacy_denial(exc):
+                        # A replay may already have committed under a lost ACK.
+                        if _first_send and _refused_sidecar(entry, exc):
                             discard_refused_entry(self, entry)
+                            refused = True
                         raise
                     candidate = dict(self.journal, pending=self.journal['pending'][1:])
                     candidate = self._compression_receipt_journal(candidate, result)
@@ -601,8 +610,7 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                     self.journal = candidate
                     results.append(result)
             except Exception as exc:
-                from agent.runtime_session_privacy import authoritative_privacy_denial
-                if not authoritative_privacy_denial(exc):
+                if not refused:
                     self._record_failure(exc)
                 raise
             self.failure = None
@@ -677,9 +685,6 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
                        compression_lock_holder=None, turn_lease_holder=None,
                        turn_lease_ttl_seconds=300.0, **metadata):
         self._session(session_id)
-        from agent.runtime_session_privacy import private_convenience
-        if private_convenience(self.scope):
-            return 0
         payload = dict(metadata, role=role, content=content, archived=archived,
             compression_lock_holder=compression_lock_holder, turn_lease_holder=turn_lease_holder,
             turn_lease_ttl_seconds=turn_lease_ttl_seconds)
@@ -688,9 +693,6 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
     def append_messages_batch(self, session_id, messages, compression_lock_holder=None,
                               turn_lease_holder=None, chunk_rows=None, turn_lease_ttl_seconds=300.0):
         self._session(session_id)
-        from agent.runtime_session_privacy import private_convenience
-        if private_convenience(self.scope):
-            return 0
         if chunk_rows is not None:
             raise WorkerPersistenceError('unsupported_operation')
         if compression_lock_holder is not None or turn_lease_ttl_seconds != 300.0:
@@ -744,16 +746,10 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
 
     def queue_token_counts(self, session_id, **usage):
         self._session(session_id)
-        from agent.runtime_session_privacy import private_convenience
-        if private_convenience(self.scope):
-            return
         self._apply('usage.main', usage)
 
     def record_auxiliary_usage(self, session_id, task, **usage):
         self._session(session_id)
-        from agent.runtime_session_privacy import private_convenience
-        if private_convenience(self.scope):
-            return
         self._apply('usage.auxiliary', dict(usage, task=task))
 
     def flush_token_counts(self, timeout=5.0):
@@ -840,6 +836,9 @@ class RuntimeSessionStore(RuntimeSessionCompressionMixin, RuntimeSessionLifecycl
 
     def patch_session_model_config(self, session_id, patch):
         self._session(session_id)
+        # A never-sent sidecar must not exhaust the outbox and block mandatory writes.
+        if sidecar_patch_too_large(patch):
+            raise WorkerPersistenceError('invalid_params')
         self._apply('session.sidecars', {'patch': patch})
 
     def update_session_tool_names(self, session_id, pin):

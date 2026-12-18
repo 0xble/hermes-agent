@@ -243,6 +243,8 @@ async def correct(connection, ref, params, *, verb):
         accepted = method(params['text'], human=params.get('human', True), **spoken)
         if accepted:
             person_input_joined(authority, ref, human=params.get('human', True))
+            if params.get('human', True):
+                authority.sessions[ref.session_id].steered_generation = generation
         return {'status': ({'steer': 'queued', 'redirect': 'redirected'}[verb] if accepted else 'rejected'),
                 'text': params['text'], 'execution_generation': generation,
                 'authority_epoch': authority.epoch}
