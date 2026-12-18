@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from hermes_cli._subprocess_compat import harden_git_argv, noninteractive_git_env
+from hermes_cli.worktree_ops import _worktree_add
+from hermes_cli.worktree_registry import record_worktree_repo
 
 logger = logging.getLogger(__name__)
 
@@ -83,27 +85,18 @@ def create_subagent_worktree(parent_cwd: Optional[str], subagent_id: Optional[st
     branch = f"hermes-subagent/{wt_name}"
     wt_path = Path(repo_root) / ".worktrees" / wt_name
     try:
-        wt_path.parent.mkdir(parents=True, exist_ok=True)
         _ensure_gitignore_entry(repo_root)
         base = _run_git(["rev-parse", "HEAD"], cwd=repo_root)
         base_commit = base.stdout.strip() if base.returncode == 0 else ""
-        # The checkout runs the repo-named smudge filter; skip isolation when it cannot be neutralized.
-        from hermes_cli._subprocess_compat import noninteractive_repo_git_env
-        add_env = noninteractive_repo_git_env(repo_root)
-        if add_env is None:
-            logger.warning("subagent worktree: filter discovery failed; not creating a worktree")
+        # Register before checkout so a later sweep can find interrupted adds.
+        record_worktree_repo(repo_root)
+        if _worktree_add(repo_root, wt_path, branch, "HEAD", "HEAD",
+                         on_error=lambda reason: logger.warning("subagent worktree: creation failed: %s", reason)) is None:
             return None
-        result = _run_git(["worktree", "add", str(wt_path), "-b", branch, "HEAD"], cwd=repo_root, env=add_env)
     except Exception as exc:
         logger.warning("subagent worktree: creation failed: %s", exc)
         return None
-    if result.returncode != 0:
-        # Common on repos with zero commits (unborn HEAD) — degrade silently.
-        logger.warning("subagent worktree: git worktree add failed: %s", result.stderr.strip())
-        return None
     logger.info("subagent worktree created: %s (branch %s)", wt_path, branch)
-    from hermes_cli.worktree_registry import record_worktree_repo
-    record_worktree_repo(repo_root)
     return {"path": str(wt_path), "branch": branch, "repo_root": repo_root, "base_commit": base_commit}
 
 

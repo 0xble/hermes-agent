@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
 from hermes_cli._subprocess_compat import kill_and_drain, kill_process_tree, noninteractive_git_env
 from hermes_cli.git_commit_graph import (
@@ -36,8 +36,13 @@ def _cprint(text: str) -> None:
     _impl(text)
 
 
-def _git(args, cwd, timeout: float = 10, *, tree_timeout: bool = False, **kwargs):
+def _git(args, cwd, timeout: float = 10, *, tree_timeout: bool = False,
+         on_tree_success: Optional[Callable[[], None]] = None, **kwargs):
     """Run captured UTF-8 Git; *tree_timeout* also bounds checkout descendants."""
+    if on_tree_success is not None and not tree_timeout:
+        # Only the tree path can see this child's own exit status; dropping the
+        # callback silently would lose the ownership receipt cleanup relies on.
+        raise ValueError("on_tree_success requires tree_timeout=True")
     if args[:1] == ["worktree"]:
         # Match add's repository env for lock/unlock and session re-lock calls,
         # without changing unrelated user-facing Git output or the caller's env.
@@ -64,6 +69,10 @@ def _git(args, cwd, timeout: float = 10, *, tree_timeout: bool = False, **kwargs
                 logger.debug("git cleanup reap timed out; preserving original exception")
             raise
         finally:
+            # A wrapper can time out after Git itself succeeded. Only this child's
+            # exit status can confirm creation, even if a rival chose the same base.
+            if on_tree_success is not None and proc.returncode == 0:
+                on_tree_success()
             release_process_group_once_empty(proc.pid, proc=proc, timeout=0)
         result = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
         if check:
@@ -129,6 +138,42 @@ def release_lsp_clients(wt_path: str) -> None:
         logger.debug("LSP release for worktree %s failed: %s", wt_path, e)
 
 
+def _attempt_admin_entry(repo_root: str, wt_path: Path) -> Optional[tuple[Path, int]]:
+    """``(admin dir, inode)`` named by *wt_path*'s ``.git`` file, or None when it names none.
+
+    The inode tells this registration apart from a later one Git gives the same name.
+    """
+    from hermes_cli._early_recovery import _git_dir
+    common = common_git_dir(repo_root)
+    try:
+        if common is None or not (wt_path / ".git").is_file():
+            return None
+        admin = _git_dir(wt_path).resolve()
+        if admin.parent != (common / "worktrees").resolve():
+            return None
+        return admin, admin.stat().st_ino
+    except OSError:
+        return None
+
+
+def _admin_entry_intact(entry: tuple[Path, int]) -> bool:
+    try:
+        return entry[0].stat().st_ino == entry[1]
+    except OSError:
+        return False
+
+
+def _drop_orphaned_admin_entry(entry: tuple[Path, int], wt_path: Path) -> None:
+    """``git worktree prune`` for this one entry: its checkout is gone and nobody holds it.
+
+    A stale registration keeps its branch checked out, so ``branch -D`` and a same-name
+    retry would both fail. A repository-wide prune would also drop moved, restorable trees.
+    """
+    if (_admin_entry_intact(entry) and not (wt_path / ".git").exists()
+            and not (entry[0] / "locked").exists()):
+        shutil.rmtree(entry[0], ignore_errors=True)
+
+
 def _cleanup_failed_worktree_add(repo_root: str, wt_path: Path, branch_name: str,
                                  *, branch_existed: bool = False,
                                  branch_created: Optional[bool] = None) -> None:
@@ -152,14 +197,25 @@ def _cleanup_failed_worktree_add(repo_root: str, wt_path: Path, branch_name: str
                 branch_created = (_git_dir(wt_path) / "HEAD").read_text(encoding="utf-8-sig").strip() == f"ref: refs/heads/{branch_name}"
             except OSError:
                 pass
-        _git_quiet(["worktree", "remove", "--force", str(wt_path)], repo_root, timeout=15)
-        if wt_path.exists():
-            if not _unlock_owned_worktree(repo_root, str(wt_path), timeout=15, failed_add=True):
-                return  # Git may have refused removal because another tool just locked it.
-            shutil.rmtree(wt_path, ignore_errors=True)
-        # `remove` needs the dir; `prune` drops the admin entry when it is already gone.
-        _git_quiet(["worktree", "prune"], repo_root, timeout=15,
-                   stdin=subprocess.DEVNULL, env=noninteractive_git_env())
+        # Record this attempt's own registration before anything removes it. Only this
+        # entry is ever dropped by hand: a path can also name a moved-away worktree,
+        # or a new checkout once Git's remove completes.
+        admin = _attempt_admin_entry(repo_root, wt_path)
+        try:
+            removed = _git(["worktree", "remove", "--force", str(wt_path)], repo_root, timeout=15,
+                           stdin=subprocess.DEVNULL, env=noninteractive_git_env()).returncode == 0
+        except (subprocess.SubprocessError, OSError) as e:
+            logger.debug("failed-add worktree remove: %s", e)
+            removed = False
+        # A remove that reports failure may still have finished. Once its admin entry
+        # is gone, whatever occupies the path belongs to someone else.
+        if not removed and (admin is None or _admin_entry_intact(admin)):
+            if wt_path.exists():
+                if not _unlock_owned_worktree(repo_root, str(wt_path), timeout=15, failed_add=True):
+                    return  # Git may have refused removal because another tool just locked it.
+                shutil.rmtree(wt_path, ignore_errors=True)
+            if admin is not None:
+                _drop_orphaned_admin_entry(admin, wt_path)
         # A ref update runs the repository's reference-transaction hook (core.hooksPath).
         if branch_created and not branch_existed:
             _git_quiet(["branch", "-D", branch_name], repo_root, timeout=15,
@@ -380,7 +436,12 @@ def _copy_worktree_includes(repo_root: str, wt_path: Path) -> None:
         logger.debug("Error copying .worktreeinclude entries: %s", e)
 
 
-def _worktree_add(repo_root: str, wt_path: Path, branch_name: str, base_ref: str, base_label: str):
+def _print_worktree_add_error(reason: str) -> None:
+    _cprint(f"\033[31m✗ Failed to create worktree: {reason}\033[0m")
+
+
+def _worktree_add(repo_root: str, wt_path: Path, branch_name: str, base_ref: str, base_label: str,
+                  *, on_error: Callable[[str], None] = _print_worktree_add_error):
     """``git worktree add`` with a local-HEAD retry -> ``(base_ref, base_label)``, or None on failure.
 
     Reserve each attempt's empty directory before invoking Git. Only a reserved
@@ -392,12 +453,16 @@ def _worktree_add(repo_root: str, wt_path: Path, branch_name: str, base_ref: str
     # The checkout runs repo-named smudge filters too; refuse when they cannot be neutralized.
     env = noninteractive_repo_git_env(repo_root)
     if env is None:
-        _cprint("\033[31m✗ Failed to create worktree: could not read the repository's filter config\033[0m")
+        on_error("could not read the repository's filter config")
         return None
 
     owns_path = False
     branch_existed = True  # fail closed if a ref probe itself fails
     branch_created = False
+
+    def _mark_branch_created() -> None:
+        nonlocal branch_created
+        branch_created = True
 
     def _add(cfg):
         nonlocal owns_path, branch_existed, branch_created
@@ -418,27 +483,11 @@ def _worktree_add(repo_root: str, wt_path: Path, branch_name: str, base_ref: str
         # Separate ref creation from checkout: a clean Git rollback must not erase
         # ownership proof. Native branch creation preserves tracking setup and
         # atomically refuses a name acquired by a concurrent launcher.
-        try:
-            result = _git([*cfg, "branch", branch_name, base_ref], repo_root, timeout=120,
-                          stdin=subprocess.DEVNULL, env=env, tree_timeout=True)
-        except (OSError, subprocess.SubprocessError):
-            # Git may have committed the ref before the bounded process wrapper timed out.
-            # Reconcile the ref itself before cleanup, but only claim it when it still points
-            # at the requested base. A failed probe leaves ownership unknown and therefore
-            # preserves the ref for a later operator check.
-            try:
-                created = _git(["rev-parse", "--verify", f"refs/heads/{branch_name}"],
-                               repo_root, timeout=5, stdin=subprocess.DEVNULL, env=env)
-                base = _git(["rev-parse", base_ref], repo_root, timeout=5,
-                            stdin=subprocess.DEVNULL, env=env)
-                branch_created = (created.returncode == 0 and base.returncode == 0
-                                  and created.stdout.strip() == base.stdout.strip())
-            except (OSError, subprocess.SubprocessError):
-                branch_created = False
-            raise
+        result = _git([*cfg, "branch", branch_name, base_ref], repo_root, timeout=120,
+                      stdin=subprocess.DEVNULL, env=env, tree_timeout=True,
+                      on_tree_success=_mark_branch_created)
         if result.returncode != 0:
             return result
-        branch_created = True
         # 120s: on a multi-agent box the ~10k-file checkout contends for disk (113s measured under load).
         return _git([*cfg, "worktree", "add", str(wt_path), branch_name], repo_root,
                     timeout=120, stdin=subprocess.DEVNULL, env=env, tree_timeout=True)
@@ -460,13 +509,13 @@ def _worktree_add(repo_root: str, wt_path: Path, branch_name: str, base_ref: str
                 if owns_path:
                     _cleanup_failed_worktree_add(repo_root, wt_path, branch_name, branch_existed=branch_existed,
                                                  branch_created=branch_created)
-                _cprint(f"\033[31m✗ Failed to create worktree: {result.stderr.strip()}\033[0m")
+                on_error(result.stderr.strip())
                 return None
     except Exception as e:
         if owns_path:
             _cleanup_failed_worktree_add(repo_root, wt_path, branch_name, branch_existed=branch_existed,
                                          branch_created=branch_created)
-        _cprint(f"\033[31m✗ Failed to create worktree: {e}\033[0m")
+        on_error(str(e))
         return None
     return base_ref, base_label
 
