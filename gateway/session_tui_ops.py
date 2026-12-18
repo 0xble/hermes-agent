@@ -125,11 +125,11 @@ async def export_session(connection, ref, params):
 
 async def session_history(connection, ref, params):
     """Main's ``session.history``: the display transcript of the conversation's current physical row (compression tip or local receipt entry), ancestors included, each row with its durable ``row_id``; Desktop's edit resolves its turn by it."""
-    _live_ref(connection, ref, params, {'session_id', 'profile'}, 'session:read')
+    live = _live_ref(connection, ref, params, {'session_id', 'profile'}, 'session:read')
     authority = connection.authority
     from gateway.session_local_recovery import transcript_target
     # Authorization restored the live entry; receipt validation and store locking stay off-loop.
-    target = await asyncio.to_thread(transcript_target, authority, ref)
+    target = await asyncio.to_thread(transcript_target, authority, ref, live)
 
     def read():
         from gateway.session_controls import display_projection

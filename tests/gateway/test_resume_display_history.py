@@ -220,6 +220,37 @@ async def test_a_row_appended_during_prepare_counts_against_the_archive_budget(t
 
 
 @pytest.mark.asyncio
+async def test_an_idle_retirement_during_the_resume_prepare_still_resumes(tmp_path, monkeypatch):
+    """Idle retirement may drop the live entry while ``prepare_history`` resolves the target in a worker
+    (CI jobs 154979855854, 155041265071: ``KeyError`` -> -32603). The resume still answers from the
+    receipt, and the re-authorize after the prepare brings the conversation back."""
+    from gateway import session_local_recovery as recovery
+    from gateway.session_retirement import retire_idle
+    authority, actor, ref, physical = await _local_session(tmp_path, monkeypatch)
+    _append(authority.db, physical, 'QUESTION', 'ANSWER')
+    loop, retired, armed = asyncio.get_running_loop(), [], []
+    real_restore, real_prepare = recovery.restore_local_session, recovery.prepare_history
+
+    def restore_then_retire(authority_, sid):
+        restored = real_restore(authority_, sid)
+        if armed and not retired:  # inside prepare_history's worker
+            live = authority_.sessions[sid]
+            retired.append(asyncio.run_coroutine_threadsafe(
+                retire_idle(authority_, sid, live, physical), loop).result(10))
+        return restored
+
+    async def armed_prepare(authority_, ref_):
+        armed.append(True)
+        return await real_prepare(authority_, ref_)
+    monkeypatch.setattr(recovery, 'restore_local_session', restore_then_retire)
+    monkeypatch.setattr(recovery, 'prepare_history', armed_prepare)
+    rows = (await _resume(authority, actor, ref))['messages']
+    assert retired == [True]  # the entry really left memory inside the window
+    assert [row['content'] for row in rows] == ['QUESTION', 'ANSWER']
+    assert ref.session_id in authority.sessions
+
+
+@pytest.mark.asyncio
 async def test_a_delete_during_the_resume_prepare_answers_not_found(tmp_path, monkeypatch):
     """``attach`` awaits the lineage read between its authorize and the live-entry lookup: a delete committed
     by another connection in that window answers ``not_found``, never an internal error (review of #140971)."""

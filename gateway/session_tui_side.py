@@ -232,16 +232,16 @@ async def background(connection, ref, params):
 async def btw(connection, ref, params):
     """``/btw <question>``: a side question over a snapshot of the conversation
     (``agent/side_question.py``); the live history, FIFO and prompt cache stay untouched."""
-    _live, policy, text, task_id = _admit(connection, ref, params, 'btw', attachments=True)
+    live, policy, text, task_id = _admit(connection, ref, params, 'btw', attachments=True)
     authority = connection.authority
-    question = await _side_text(authority, _live, text)
+    question = await _side_text(authority, live, text)
     files = await _side_files(authority, params)
     # The resident agent's conversation (a cache-parity fork replays it); a session with no
     # resident agent (never ran a turn here, or evicted) answers from its stored transcript.
     agent = authority.agent(ref)
     snapshot = list(getattr(agent, '_session_messages', None) or [])
     from gateway.session_local_recovery import transcript_target
-    target = None if snapshot else await asyncio.to_thread(transcript_target, authority, ref)
+    target = None if snapshot else await asyncio.to_thread(transcript_target, authority, ref, live)
 
     handle = _SideQuestionStop()
 
@@ -256,7 +256,7 @@ async def btw(connection, ref, params):
                             **{key: runtime.get(key) for key in ('provider', 'base_url', 'api_key', 'api_mode')}}
             # A fresh or evicted chat has no warm parent. Give its attachments a media-capable
             # fork on the session route instead of sending just their names to a text-only helper.
-            cold = _side_agent(authority, policy, _live, task_id) if files and agent is None else None
+            cold = _side_agent(authority, policy, live, task_id) if files and agent is None else None
             try:
                 return answer_side_question(question, history, parent_agent=agent or cold, main_runtime=main_runtime,
                                             on_fork=handle.set_fork, should_stop=handle.stopped.is_set,
@@ -308,7 +308,7 @@ async def preview_restart(connection, ref, params):
     authority = connection.authority
     cwd, context = (str(params.get(key) or '').strip() for key in ('cwd', 'context'))
     from gateway.session_local_recovery import transcript_target
-    target = await asyncio.to_thread(transcript_target, authority, ref)
+    target = await asyncio.to_thread(transcript_target, authority, ref, live)
     holder = [None]
 
     def progress(text):
