@@ -141,6 +141,11 @@ def _record_signal_delivery(request, *, deliver=False):
         patch.setattr(os, "kill", record_kill)
         if killpg is not None:
             patch.setattr(os, "killpg", killpg)
+        if not deliver and sys.platform == "darwin":
+            # Synthetic process tables live in psutil. Exercise the fallback
+            # instead of asking libproc for the host's real children.
+            patch.setattr("tools.code_kernel_memory.darwin_child_pids",
+                          Mock(side_effect=OSError("libproc unavailable")))
         guard = _live_system_guard.__wrapped__(request, patch)
         next(guard)
         try:
@@ -210,7 +215,7 @@ def _missing_signal_target(state, primitive, pid, target, lookup, monkeypatch):
         "owned", "foreign", "foreign_ancestor_gone", "missing_before", "missing_during_parents",
         "access_denied_before", "access_denied_parents", "access_denied_identity",
         "unexpected_lookup_error", "initial_owned", "initial_recycled",
-        "initial_unverifiable", "recycled_during_parents", "reused_after_lookup",
+        "initial_unverifiable", "initial_foreign", "recycled_during_parents", "reused_after_lookup",
         "missing_leader_owned_member", "missing_leader_foreign_member",
         "missing_leader_unverifiable_member", "missing_leader_unverifiable_scan",
         "missing_leader_reaped_member",
@@ -227,6 +232,8 @@ def test_signal_guard_only_delivers_to_verified_owned_targets(request, monkeypat
     target.parents.return_value = [types.SimpleNamespace(pid=os.getpid())]
     owner = Mock()
     owner.children.return_value = [target] if state.startswith("initial_") else []
+    if state == "initial_foreign":
+        target.parents.return_value = []  # A listed PID is not proof of ownership.
     lookup = Mock(side_effect=lambda value: owner if value == os.getpid() else target)
     monkeypatch.setattr(psutil, "Process", lookup)
     monkeypatch.setattr(psutil, "pids", Mock(return_value=[pid]))
@@ -527,7 +534,7 @@ def test_signal_guard_requires_verified_session_provenance(request, monkeypatch,
     leader.parents.return_value = [types.SimpleNamespace(pid=os.getpid())]
     member = Mock(pid=pgid + 1)
     member.create_time.return_value = 11.0
-    member.parents.return_value = []
+    member.parents.return_value = leader.parents.return_value if state == "cached_stale_member" else []
     owner = Mock()
     owner.children.return_value = [leader, member] if state == "cached_stale_member" else [leader]
     monkeypatch.setattr(psutil, "Process", lambda pid: {
@@ -572,6 +579,7 @@ def test_signal_guard_requires_verified_session_provenance(request, monkeypatch,
         leader.create_time.side_effect = psutil.NoSuchProcess(pgid)
 
     def cached_stale_member():
+        member.parents.return_value = []
         member.create_time.return_value = 12.0
 
     def not_session_leader():
