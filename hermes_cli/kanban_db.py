@@ -3774,6 +3774,34 @@ def specify_triage_task(
     return True
 
 
+def _require_quiet_workers(conn: sqlite3.Connection, task_id: str) -> None:
+    """A block closes the run before its submitter and interpreter necessarily exit."""
+    from hermes_cli.kanban_owner_recovery import _host_local_lock
+
+    workers = conn.execute(
+        "SELECT worker_pid, worker_started_at, claim_lock FROM task_runs "
+        "WHERE task_id=? AND worker_pid IS NOT NULL", (task_id,),
+    )
+    for pid, started, lock in workers:
+        if not _host_local_lock(lock) or _worker_alive(pid, started):
+            raise ValueError(f"cannot change {task_id}: worker exit not confirmed")
+    # A reaped submitter is not proof that its separately bound interpreter stopped.
+    bindings = conn.execute(
+        "SELECT b.payload FROM task_events b WHERE b.task_id=? AND b.kind='worker_bound' "
+        "AND NOT EXISTS (SELECT 1 FROM task_events r WHERE r.run_id=b.run_id "
+        "AND r.task_id=b.task_id AND r.id>b.id AND r.kind='worker_result' "
+        "AND json_extract(r.payload,'$.pid')=json_extract(b.payload,'$.pid') "
+        "AND json_extract(r.payload,'$.claim_lock')=json_extract(b.payload,'$.claim_lock'))",
+        (task_id,),
+    )
+    for binding in bindings:
+        bound = _json_dict(binding[0])
+        pid = bound.get('pid')
+        if (not _host_local_lock(bound.get('claim_lock')) or type(pid) is not int or pid <= 0
+                or _worker_alive(pid, bound.get('started_at'))):
+            raise ValueError(f"cannot change {task_id}: bound worker exit not confirmed")
+
+
 def cancel_task(
     conn: sqlite3.Connection, task_id: str, *, reason: str,
     replacement: Optional[str] = None, actor: Optional[str] = None,
@@ -3791,6 +3819,7 @@ def cancel_task(
         ).fetchone()
         if not row:
             raise ValueError(f"cannot cancel {task_id}: expected an open task with no active run or claim")
+        _require_quiet_workers(conn, task_id)
         if replacement is not None:
             target = conn.execute(
                 "SELECT id FROM tasks WHERE id = ? AND tenant IS ? AND status NOT IN ('archived','cancelled')",
@@ -3821,6 +3850,7 @@ def reopen_cancelled_task(
         )
         if cur.rowcount != 1:
             raise ValueError(f"cannot reopen {task_id}: expected a cancelled task")
+        _require_quiet_workers(conn, task_id)
         _append_event(conn, task_id, "reopened", {
             "from": "cancelled", "status": "triage", "reason": reason.strip(), "actor": actor,
         })

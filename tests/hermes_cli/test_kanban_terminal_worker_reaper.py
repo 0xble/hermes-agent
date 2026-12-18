@@ -79,6 +79,85 @@ def test_worker_alive_after_completion_is_reaped_on_dispatch_tick(conn):
             proc.wait()
 
 
+def test_cancel_waits_for_bound_worker_even_after_submitter_reaped(conn):
+    tid = kb.create_task(conn, title="Superseded", assignee="coder")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id())
+    task = kb.get_task(conn, tid)
+    assert task is not None and task.current_run_id is not None
+    run = task.current_run_id
+    with _sleeper() as interpreter:
+        try:
+            binding = {"pid": interpreter.pid, "claim_lock": task.claim_lock,
+                       "started_at": kbd._process_fingerprint(interpreter.pid)}
+            kb._append_event(conn, tid, "worker_bound", binding, run_id=run)
+            assert kb.block_task(conn, tid, reason="hold publication", expected_run_id=run)
+            held = kb.get_task(conn, tid)
+            assert held is not None and held.worker_pid is None
+            with pytest.raises(ValueError, match="worker"):
+                kb.cancel_task(conn, tid, reason="superseded")
+            assert kb._task_status(conn, tid) == "blocked"
+            assert not any(e.kind == "cancelled" for e in kb.list_events(conn, tid))
+            assert interpreter.poll() is None
+        finally:
+            interpreter.terminate()
+            interpreter.wait(timeout=10)
+    kb.cancel_task(conn, tid, reason="superseded")
+    assert kb._task_status(conn, tid) == "cancelled"
+
+
+def test_cancel_waits_for_closed_runs_live_submitter(conn):
+    tid = kb.create_task(conn, title="Held", assignee="coder")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id())
+    kbd._set_worker_pid(conn, tid, os.getpid())
+    assert kb.block_task(conn, tid, reason="stop work")
+    with pytest.raises(ValueError, match="worker"):
+        kb.cancel_task(conn, tid, reason="obsolete")
+    assert kb._task_status(conn, tid) == "blocked"
+
+
+def test_reopen_needs_matching_result_for_live_binding(conn):
+    tid = kb.create_task(conn, title="Held", assignee="coder")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id())
+    task = kb.get_task(conn, tid)
+    assert task is not None and task.current_run_id is not None
+    assert kb.block_task(conn, tid, reason="hold")
+    # A pre-fix cancellation that left a live interpreter behind.
+    binding = {"pid": os.getpid(), "claim_lock": task.claim_lock,
+               "started_at": kbd._process_fingerprint(os.getpid())}
+    kb._append_event(conn, tid, "worker_bound", binding, run_id=task.current_run_id)
+    conn.execute("UPDATE tasks SET status='cancelled' WHERE id=?", (tid,))
+    kb._append_event(conn, tid, "worker_result", dict(binding, claim_lock="other"), run_id=task.current_run_id)
+    with pytest.raises(ValueError, match="worker"):
+        kb.reopen_cancelled_task(conn, tid, reason="needed")
+    assert kb._task_status(conn, tid) == "cancelled"
+    assert not any(e.kind == "reopened" for e in kb.list_events(conn, tid))
+    kb._append_event(conn, tid, "worker_result", binding, run_id=task.current_run_id)
+    kb.reopen_cancelled_task(conn, tid, reason="needed")
+    assert kb._task_status(conn, tid) == "triage"
+
+
+def test_bound_interpreter_notices_already_cleared_submitter(conn):
+    # The reaper can clear the PID between any two watcher ticks.
+    proc = _sleeper()
+    try:
+        tid, run = _completed_card_with_worker(conn, proc)
+        assert kbd.reap_terminal_workers(conn) == [tid]
+        proc.wait(timeout=10)
+        db = conn.execute('PRAGMA database_list').fetchone()['file']
+        result = subprocess.run([sys.executable, '-c', (
+            'import sys, time; from pathlib import Path; '
+            'from gateway.session_kanban import _watch_submitter; '
+            '_watch_submitter(Path(sys.argv[1]), int(sys.argv[2])); '
+            'print("watching", flush=True); time.sleep(3)'
+        ), db, str(run)], capture_output=True, text=True, timeout=20)
+        assert 'watching' in result.stdout, result.stderr
+        assert result.returncode == 1, result.stderr
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
 def test_recycled_pid_and_legacy_row_are_never_signalled(conn):
     stranger = _sleeper()
     legacy = _sleeper()

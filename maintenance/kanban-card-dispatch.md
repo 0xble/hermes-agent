@@ -6,7 +6,11 @@ Contract tests: `tests/hermes_cli/test_kanban_host_cap.py`, `tests/hermes_cli/ka
 ## Required behavior
 
 - Cancelling unclaimed work records a reason without satisfying a dependency or
-  claiming delivery. Reopening returns it to triage. See `tests/hermes_cli/test_kanban_cli.py`
+  claiming delivery. Reopening returns it to triage. Neither action may proceed while
+  the submitter or its bound interpreter can still work on the ticket. Blocking closes
+  the run, but does not prove either process stopped. After the reaper clears the
+  submitter PID, the interpreter exits at the end of the existing grace period.
+  See `tests/hermes_cli/test_kanban_cli.py`, `tests/hermes_cli/test_kanban_terminal_worker_reaper.py`
   and `tests/plugins/test_kanban_workflow_matrix.py`.
 - The embedded dispatcher keeps its 60 s cadence when the gateway loop's default thread pool
   is saturated. Its reap, auto-decompose and tick hops run on a private single-thread executor,
