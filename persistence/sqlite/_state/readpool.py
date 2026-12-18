@@ -266,8 +266,6 @@ class _PathReadBudget:
 
     def __init__(self) -> None:
         self.permits = threading.BoundedSemaphore(_READ_POOL_MAX)
-        # Reserve reader capacity so long searches do not spill onto the writer.
-        self.search_permits = threading.BoundedSemaphore(max(1, _READ_POOL_MAX // 2))
         self._lock = threading.Lock()
         self.path = ""  # canonical key, set by _read_budget_for (stats and their log line name the file)
         # Counters for sizing the pool from data, cumulative since this budget was created. The budget lives while

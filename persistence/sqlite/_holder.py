@@ -1740,13 +1740,19 @@ class StoreHolder:
         return self._write_rowcount(
             "UPDATE state_meta SET value = ? WHERE key = ? AND value = ?", (value, key, expected)) == 1
 
-    def list_meta_prefix(self, prefix: str) -> list[tuple[str, str]]:
-        """state_meta ``(key, value)`` rows under literal ``prefix``, by index range (LIKE scanned all)."""
+    def list_meta_prefix(self, prefix: str, *, fold_ascii: bool = False) -> list[tuple[str, str]]:
+        """Match a literal prefix by index, preserving insertion order for the public API."""
         if not prefix:
             return []
-        rows = self._read_all(
-            "SELECT key, value FROM state_meta WHERE key >= ? AND key < ?", prefix_range(prefix),
-        )
+        if fold_ascii:
+            rows = self._read_all(
+                "SELECT key, value FROM state_meta WHERE key LIKE ? ESCAPE '\\' ORDER BY rowid",
+                (_escape_like(prefix) + "%",),
+            )
+        else:
+            rows = self._read_all(
+                "SELECT key, value FROM state_meta WHERE key >= ? AND key < ?", prefix_range(prefix),
+            )
         return [(row[0], row[1]) for row in rows]
 
     def queue_token_counts(self, session_id: str, **kwargs) -> None:

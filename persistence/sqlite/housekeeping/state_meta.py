@@ -92,7 +92,7 @@ class SQLiteStateMetaRepository:
         if not prefix:
             raise ValueError("state_meta prefix must be non-empty")
         with translated():
-            rows = self._store.holder().list_meta_prefix(prefix)
+            rows = self._store.holder().list_meta_prefix(prefix, fold_ascii=True)
         # The store's LIKE folds ASCII case and reads in table order.
         return tuple(StateMetaEntry(key, value) for key, value in rows)
 

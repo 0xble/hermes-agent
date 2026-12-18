@@ -836,4 +836,8 @@ def defer_compaction_behind_reply(agent: Any, compressor: Any, request_pressure_
     context_length = int(getattr(compressor, "context_length", 0) or 0)
     if not isinstance(state, PreparedCompaction) or context_length <= 0 or request_pressure_tokens >= context_length * DEFER_FIT_RATIO:
         return False
+    # A deferred first compression can meet a newly lowered provider window before
+    # the summarizer was ever checked. Keep the first probe and failure notice inline.
+    if not getattr(agent, "_compression_feasibility_checked", False):
+        return False
     return state.will_prepare(agent, compressor, request_pressure_tokens)

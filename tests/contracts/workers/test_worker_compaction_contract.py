@@ -27,7 +27,7 @@ HOLDER = "compression-holder-a"
 CHILD = SessionId("sess-worker-cont")
 ROOT = SessionId("sess-worker-root")
 STAMP = datetime(2026, 9, 25, 12, 0, tzinfo=UTC).timestamp()
-GOAL = json.dumps({"goal": "ship it", "status": "active"})
+GOAL = json.dumps({"goal": "ship it", "status": "active", "producer_extension": {"claim": 3}})
 
 
 def _row(content: str, role: str = "user", **extra) -> dict:
@@ -200,11 +200,16 @@ def test_publication_moves_the_conversation_and_the_worker_in_one_receipt(backen
     # A continuation, not a fork: it contends for its parent's turn-lease conversation.
     assert store.coordination.try_acquire_turn_lease(session_id=SESSION, holder="turn-a", ttl_seconds=300.0) is True
     assert store.coordination.try_acquire_turn_lease(session_id=CHILD, holder="turn-b", ttl_seconds=300.0) is False
-    # Both copies are written through the goal state class: every field of its JSON, the defaults filled in.
-    moved = json.loads(GoalState.from_json(GOAL).to_json())
-    assert len(moved) == 20 and moved["goal"] == "ship it"
-    assert json.loads(store.state_meta.get(f"goal:{CHILD}")) == moved
-    assert json.loads(store.state_meta.get(f"goal:{SESSION}")) == dict(moved, status="cleared")
+    # The worker must carry producer-only fields while the shared reader still
+    # sees a complete, active goal on the child and a cleared parent.
+    child_goal = store.state_meta.get(f"goal:{CHILD}")
+    parent_goal = store.state_meta.get(f"goal:{SESSION}")
+    assert child_goal == GOAL
+    assert json.loads(parent_goal) == dict(json.loads(GOAL), status="cleared")
+    moved = json.loads(GoalState.from_json(child_goal).to_json())
+    assert moved == json.loads(GoalState.from_json(GOAL).to_json())
+    assert moved["goal"] == "ship it" and moved["status"] == "active"
+    assert GoalState.from_json(parent_goal).status == "cleared"
     # The worker now addresses the child; its old assignment is refused.
     assert wx.compression_lock_holder(**ident(epoch, generation=generation, sequence=2, session_id=CHILD)) is None
     with refused("permission_denied"):

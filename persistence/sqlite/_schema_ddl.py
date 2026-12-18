@@ -420,6 +420,8 @@ CREATE TABLE IF NOT EXISTS state_meta (
     key TEXT PRIMARY KEY,
     value TEXT
 );
+-- The public prefix API folds ASCII. The binary primary key cannot serve LIKE.
+CREATE INDEX IF NOT EXISTS idx_state_meta_prefix_nocase ON state_meta(key COLLATE NOCASE);
 
 -- Which session each sessions_list_revision bump touched (written by the same triggers, newest rows only).
 CREATE TABLE IF NOT EXISTS {SESSION_CHANGE_JOURNAL} (
