@@ -197,13 +197,16 @@ def test_large_upgrade_defers_and_offline_build_refuses_any_holder(tmp_path, cap
         build_reply_anchor_index(path)
     raw.close()
 
+    # The holder reports its own pid: a Windows venv python.exe is a launcher whose child
+    # interpreter, not Popen.pid, opens the database.
     holder = subprocess.Popen(
-        [sys.executable, "-c", "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); "
-         "c.execute('SELECT 1 FROM messages LIMIT 1').fetchone(); print('ready', flush=True); sys.stdin.read()",
+        [sys.executable, "-c", "import os, sqlite3, sys; c = sqlite3.connect(sys.argv[1]); "
+         "c.execute('SELECT 1 FROM messages LIMIT 1').fetchone(); print(os.getpid(), flush=True); sys.stdin.read()",
          str(path)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
-        assert holder.stdout is not None and holder.stdout.readline().strip() == "ready"
-        with pytest.raises(RuntimeError, match=f"pid {holder.pid}"):
+        assert holder.stdout is not None
+        holder_pid = int(holder.stdout.readline())
+        with pytest.raises(RuntimeError, match=rf"pid {holder_pid}\b"):
             build_reply_anchor_index(path)
     finally:
         holder.communicate("")
