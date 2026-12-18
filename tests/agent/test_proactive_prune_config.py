@@ -97,6 +97,13 @@ class TestProactivePruneConfig:
             {"role": "user", "content": f"recent-{idx}"}
             for idx in range(agent.context_compressor.protect_last_n + 3)
         ]
+        # Later user messages alone do not prove the model saw the tool result.
+        unread = messages + tail
+        kept, count = agent.context_compressor.prune_tool_results_only(unread, current_tokens=48_001)
+        assert count == 0 and kept is unread
+        assert kept[3]["content"] == "O" * 30_000
+
+        messages.append({"role": "assistant", "content": "Read the old result."})
         messages.extend(tail)
 
         result, pruned = agent.context_compressor.prune_tool_results_only(
@@ -107,6 +114,8 @@ class TestProactivePruneConfig:
         assert result is not messages
         old_result = next(m for m in result if m.get("tool_call_id") == old_call_id)
         assert len(old_result["content"]) < 30_000
+        archive = Path(old_result["content"].rsplit("full result: ", 1)[1]).expanduser()
+        assert archive.read_bytes() == b"O" * 30_000
         assert [m["content"] for m in result[-agent.context_compressor.protect_last_n:]] == [
             m["content"] for m in tail[-agent.context_compressor.protect_last_n:]
         ]
@@ -129,7 +138,3 @@ class TestProactivePruneConfig:
         # back to the shipped default, never coerce to 1 token.
         agent = _make_agent(monkeypatch, tmp_path, proactive_prune_tokens=True)
         assert agent.context_compressor.proactive_prune_tokens == 48_000
-
-
-
-

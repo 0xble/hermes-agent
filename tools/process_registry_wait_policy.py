@@ -208,11 +208,16 @@ def _finite_turn_reserves(registry, session, task_id) -> bool:
 
 def _add_wait_guidance(registry, session, result: dict, task_id) -> None:
     """A notification flag is not proof that the waiting agent receives the exit."""
-    delivers = _can_deliver_completion() and _caller_receives_completion(session) and (
-        not finite_turn_delivers_completions() or _finite_turn_reserves(registry, session, task_id))
-    advice = (" You will be notified on exit — do other work instead of waiting again." if delivers
-              else " No automatic update here; wait again if you need the result.")
-    result["timeout_note"] = result.get("timeout_note", "") + advice
+    note = result.get("timeout_note", "")
+    promised = process_registry_wait.NOTIFY_GUIDANCE
+    if note and not note.endswith(promised):
+        return  # The backend already explained why this caller must collect the result.
+    delivers = (_completion_delivery_supported(explicit_notify=True)
+                and process_registry_wait.completion_reaches_session(session)
+                and _caller_receives_completion(session)
+                and (not finite_turn_delivers_completions() or _finite_turn_reserves(registry, session, task_id)))
+    advice = promised if delivers else " No automatic update here. Before finishing, wait again with a bounded timeout or stop the process."
+    result["timeout_note"] = note.removesuffix(promised) + advice
 
 
 def apply_wait_poll_policy(action: str, session_id: str, result: dict, task_id: str | None = None) -> dict:
@@ -237,6 +242,10 @@ def apply_wait_poll_policy(action: str, session_id: str, result: dict, task_id: 
         if action not in ("wait", "poll") or result.get("status") != "interrupted":
             _forget(session.id)
         return result
+    # A Kanban worker must park its ticket. Keep the backend's bounded wait
+    # instructions intact and never promise a wake to a worker that exited.
+    if process_registry_wait.is_kanban_worker():
+        return result
     if action == "wait" and session.notify_on_complete:
         _add_wait_guidance(process_registry, session, result, task_id)
     if session.exited or _count_unchanged(session) < _PROMOTE_AFTER:
@@ -250,7 +259,6 @@ def apply_wait_poll_policy(action: str, session_id: str, result: dict, task_id: 
         # armed the notice; BEFORE enabling notify_on_complete, so a running watcher cannot race an exit
         # between claim and promote and deliver a duplicate notice. process_manage passes the calling
         # task: its stop gate must own and hold the job; legacy direct callers (no task) just hold it.
-        from gateway.session_finite import hold_for_finite_turn  # health: allow PLC0415 -- lazy gateway import
         if task_id is None:
             session_finite.hold_for_finite_turn(session)
         elif not _finite_turn_reserves(process_registry, session, task_id):

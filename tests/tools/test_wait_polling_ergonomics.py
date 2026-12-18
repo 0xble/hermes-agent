@@ -13,6 +13,7 @@ import pytest
 import agent.subagents.registry as delegation
 from terminal_backends import process_registry as processes
 from agent.subagents.spawn import delegate_task
+from tools import process_manage_tool
 from tools.registry import registry
 
 CEILING = 180
@@ -40,6 +41,7 @@ def _timed_out_wait(monkeypatch, *, notify, requested=None, owner_task_id="", pa
     session._completion_event = Completion()
     store._running[session.id] = session
     monkeypatch.setattr(processes, "process_registry", store)
+    monkeypatch.setattr(process_manage_tool, "process_registry", store)
     args = {"action": "wait", "session_id": session.id}
     if requested is not None:
         args["timeout"] = requested
@@ -58,7 +60,8 @@ def _assert_must_collect(waited, note):
 def test_notified_and_reachable_gets_short_default_and_end_turn(monkeypatch):
     waited, note = _timed_out_wait(monkeypatch, notify=True)
     assert waited == 30
-    assert "end the turn" in note and "do not wait again" in note
+    assert "end the turn" in note and "avoid further waits" in note
+    assert note.count("you will be notified") == 1 and "wait again" not in note
 
 
 @pytest.mark.parametrize("notify", [True, False])
@@ -138,6 +141,7 @@ def test_yield_release_uses_full_wait_guidance_for_unroutable_process(monkeypatc
     )
     store._running[session.id] = session
     monkeypatch.setattr(processes, "process_registry", store)
+    monkeypatch.setattr(process_manage_tool, "process_registry", store)
     raw = registry.dispatch("process_manage", {"action": "wait", "session_id": session.id})
     result = json.loads(raw) if isinstance(raw, str) else raw
     assert result["status"] == "interrupted"

@@ -268,7 +268,7 @@ def test_memory_error_under_rlimit_reports_ceiling(monkeypatch, platform, rlimit
     ))
     runner = {
         "sys": SimpleNamespace(platform=platform, argv=["runner.py", str(200 * 1024**2)],
-                               stderr=io.StringIO()),
+                               path=list(sys.path), modules={}, stderr=io.StringIO()),
         "io": io, "contextlib": contextlib, "traceback": traceback, "_CAPTURE_LIMIT": 1000000,
     }
     # Execute the real runner handlers with fake OS limits, never lower this

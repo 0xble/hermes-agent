@@ -113,8 +113,8 @@ def _install_terminal_path(monkeypatch, path, late_checkpoint):
         lock_checks.append(True)
 
     @contextmanager
-    def traced_transaction():
-        with transaction() as conn:
+    def traced_transaction(*, immediate=False):
+        with transaction(immediate=immediate) as conn:
             conn.set_trace_callback(assert_writer_fenced)
             yield conn
 

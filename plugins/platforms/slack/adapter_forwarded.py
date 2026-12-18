@@ -31,8 +31,13 @@ def slack_file_marker(file_obj: dict[str, Any]) -> str:
     """Render a compact text marker for a Slack file so text-only context shows attachments. Name is
     sanitized (newlines/brackets stripped) so a hostile filename can't fake context structure."""
     name = str(file_obj.get("name") or file_obj.get("title") or file_obj.get("id") or "file")
-    name = re.sub(r"[\r\n\[\]]+", " ", name).strip() or "file"
-    mimetype = str(file_obj.get("mimetype") or "")
+    # Markers also appear in the sender's turn when a file was unavailable.
+    # Names and media types belong to the uploader and must stay inert there.
+    def clean(value: str) -> str:
+        return re.sub(r"[\r\n\[\]]+", " ", value).strip().replace("@", "_")
+
+    name = clean(name) or "file"
+    mimetype = clean(str(file_obj.get("mimetype") or ""))
     for kind in ("image", "video", "audio"):
         if mimetype.startswith(kind + "/"):
             return f"[{kind}: {name}]"

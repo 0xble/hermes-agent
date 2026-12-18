@@ -1004,9 +1004,6 @@ _SLACK_EXT_TO_AUDIO_MIME = {
     ".aac": "audio/aac", ".flac": "audio/flac"}
 
 
-_SLACK_MAX_DOCUMENT_BYTES = 20 * 1024 * 1024
-
-
 def _resolve_slack_audio_ext(file_obj: dict[str, Any], mimetype: str) -> str:
     """Pick a cache extension matching an inbound audio file's bytes.
     Order: STT-accepted filename ext → mimetype lookup → ``.m4a``. Never ``.ogg``: OpenAI rejects
@@ -4829,13 +4826,9 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
         if file_size is not None and file_size < 0:
             logger.warning("[Slack] Document has invalid size metadata: %s", file_size)
             return None
-        if file_size is not None and file_size > _SLACK_MAX_DOCUMENT_BYTES:
+        if file_size is not None and file_size > _SLACK_INBOUND_DOCUMENT_MAX_BYTES:
             logger.warning("[Slack] Document too large: %s", file_size)
             return None
-        if file_size is not None and file_size > _SLACK_INBOUND_DOCUMENT_MAX_BYTES:
-            raise _SlackInboundFileTooLarge(
-                f"Slack attachment {attachment_label(f)} exceeds the "
-                f"{_SLACK_INBOUND_DOCUMENT_MAX_BYTES // (1024 * 1024)} MB inbound document limit.")
         raw_bytes = await self._download_slack_file_bytes(
             url, team_id=team_id, max_bytes=_SLACK_INBOUND_DOCUMENT_MAX_BYTES)
         cached_path = await cache_document_from_bytes_async(
@@ -4895,12 +4888,12 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
                     notices.append(marker)
                     raw_size = f.get("size")
                     try:
-                        oversized = raw_size not in (None, "") and int(raw_size) > _SLACK_MAX_DOCUMENT_BYTES
+                        oversized = raw_size not in (None, "") and int(raw_size) > _SLACK_INBOUND_DOCUMENT_MAX_BYTES
                     except (TypeError, ValueError):
                         oversized = False
                     if oversized:
                         notices.append(skipped_attachment_notice(
-                            "Slack", attachment_label(f), raw_size, _SLACK_MAX_DOCUMENT_BYTES, mimetype))
+                            "Slack", attachment_label(f), raw_size, _SLACK_INBOUND_DOCUMENT_MAX_BYTES, mimetype))
                     else:
                         notices.append(
                             f"Slack attachment {attachment_label(f)} was not cached because its "

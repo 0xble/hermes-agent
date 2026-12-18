@@ -4,6 +4,7 @@ At every gateway start ``recover_session_inputs`` scanned the whole wide admissi
 and ``release_handed_off_receipts`` read every local receipt inside the write lock (30-70 s) while
 finding nothing to release, so no message, receipt or lease could be written for ~50 s.
 """
+import asyncio
 import json
 import re
 
@@ -118,7 +119,7 @@ def test_handed_off_receipt_scan_never_takes_the_writer_when_nothing_moved(store
         raise AssertionError('the receipt scan must not run inside the write lock')
 
     monkeypatch.setattr(db, '_execute_write', _writer)
-    release_handed_off_receipts(store, epoch=epoch)
+    asyncio.run(release_handed_off_receipts(store, epoch=epoch))
 
 
 def test_handed_off_receipt_is_released_by_a_writer_that_rechecks_only_candidates(store, db):
@@ -128,7 +129,7 @@ def test_handed_off_receipt_is_released_by_a_writer_that_rechecks_only_candidate
     db._write_sql('UPDATE sessions SET session_key = ? WHERE id = ?', ('agent:main:telegram:dm:1', 'moved'))
     _receipt(db, 'moved', 'moved', 'agent:main:local:moved')
 
-    statements = _traced(db, lambda: release_handed_off_receipts(store, epoch=epoch))
+    statements = _traced(db, lambda: asyncio.run(release_handed_off_receipts(store, epoch=epoch)))
 
     assert db.get_meta(POLICY_PREFIX + 'moved') is None
     assert db.get_meta(POLICY_PREFIX + 'local-0') is not None

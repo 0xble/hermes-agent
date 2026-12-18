@@ -137,8 +137,8 @@ _needs_gofmt = pytest.mark.skipif(not __import__("shutil").which("gofmt"), reaso
 
 def _go_lint(path):
     fops = _make_fops()
-    with patch.object(fops, "_lsp_will_handle", return_value=False):
-        return fops._check_lint(str(path))
+    with patch.object(fops.linter, "_lsp_will_handle", return_value=False):
+        return fops.linter.check(str(path))
 
 
 @_needs_gofmt

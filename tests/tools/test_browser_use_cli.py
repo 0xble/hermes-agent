@@ -896,8 +896,9 @@ class TestNativeScreenshots:
         assert bu_cli._find_screenshot(out, since=time.time()) is None
 
     def test_vision_model_gets_multimodal_envelope(self, tmp_path, monkeypatch):
-        shot = self._shot(tmp_path)
-        cli = _fake_cli(tmp_path, f'cat > /dev/null\necho "{shot}"\n')
+        # The screenshot must be created during the call, after CLI setup.
+        shot = str(tmp_path / "shot.png")
+        cli = _fake_cli(tmp_path, f'cat > /dev/null\nprintf "fake image" > "{shot}"\necho "{shot}"\n')
         monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
         monkeypatch.setattr(
             "tools.vision_tools._should_use_native_vision_fast_path", lambda: True
@@ -914,8 +915,9 @@ class TestNativeScreenshots:
         assert shot in result["text_summary"]
 
     def test_text_only_model_gets_plain_result_with_path(self, tmp_path, monkeypatch):
-        shot = self._shot(tmp_path)
-        cli = _fake_cli(tmp_path, f'cat > /dev/null\necho "{shot}"\n')
+        # The screenshot must be created during the call, after CLI setup.
+        shot = str(tmp_path / "shot.png")
+        cli = _fake_cli(tmp_path, f'cat > /dev/null\nprintf "fake image" > "{shot}"\necho "{shot}"\n')
         monkeypatch.setattr(bu_cli, "_find_cli", lambda: [cli])
         monkeypatch.setattr(
             "tools.vision_tools._should_use_native_vision_fast_path", lambda: False
@@ -980,7 +982,7 @@ class TestHeaderVariants:
             "tools.vision_tools._should_use_native_vision_fast_path", lambda **kw: False
         )
         monkeypatch.setattr(
-            "tools.browser_tool_lightpanda_fallback.lightpanda_engine_status", lambda: (False, "")
+            "browser.lightpanda.lightpanda_engine_status", lambda: (False, "")
         )
         assert bu_cli._description_header() == bu_cli._HEADER_BASE + bu_cli._HEADER_TEXT_ONLY
 
@@ -1190,7 +1192,7 @@ class TestLightpandaHeader:
             "tools.vision_tools._should_use_native_vision_fast_path", lambda **kw: True
         )
         monkeypatch.setattr(
-            "tools.browser_tool_lightpanda_fallback.lightpanda_engine_status", lambda: (True, "used")
+            "browser.lightpanda.lightpanda_engine_status", lambda: (True, "used")
         )
         header = bu_cli._description_header()
         assert header.startswith(bu_cli._HEADER_BASE)
@@ -1205,7 +1207,7 @@ class TestLightpandaHeader:
             "tools.vision_tools._should_use_native_vision_fast_path", lambda **kw: True
         )
         monkeypatch.setattr(
-            "tools.browser_tool_lightpanda_fallback.lightpanda_engine_status", lambda: (False, "cloud")
+            "browser.lightpanda.lightpanda_engine_status", lambda: (False, "cloud")
         )
         assert bu_cli._description_header() == bu_cli._HEADER_BASE + bu_cli._HEADER_VISION
 

@@ -72,8 +72,6 @@ async def test_command_reply_mentions_path_without_uploading_it(tmp_path, monkey
 @pytest.mark.parametrize("path", ["idle", "busy"])
 async def test_gateway_dispatch_marks_slash_replies_as_command_replies(path):
     """Both dispatch paths hand the adapter a ``CommandReply``, which is what stops the upload."""
-    from types import SimpleNamespace
-
     from gateway.platforms.base import CommandReply
     from gateway.run import GatewayRunner
     from hermes_cli.commands import resolve_command
@@ -81,7 +79,7 @@ async def test_gateway_dispatch_marks_slash_replies_as_command_replies(path):
     runner = object.__new__(GatewayRunner)
     reply = "▶ Goal resumed: see ~/handoff.md"
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="42")
-    event = SimpleNamespace(text="/goal resume", get_command=lambda: "goal")
+    event = MessageEvent(text="/goal resume", source=source)
 
     async def _resolve(event, source, qk):
         return False, None, "goal", "goal"

@@ -215,8 +215,8 @@ def test_fallback_commit_then_raise_preserves_the_committed_outbox_identity(tmp_
     transaction = ad._transaction
 
     @contextmanager
-    def commit_then_raise():
-        with transaction() as conn:
+    def commit_then_raise(*, immediate=False):
+        with transaction(immediate=immediate) as conn:
             yield conn
         raise RuntimeError("synthetic post-commit transaction failure")
 
@@ -426,7 +426,7 @@ def test_unavailable_database_holds_the_result_until_ownership_is_proven(tmp_pat
     transaction = ad._transaction
 
     @contextmanager
-    def unavailable():
+    def unavailable(*, immediate=False):
         raise sqlite3.OperationalError("synthetic database outage")
         yield  # pragma: no cover — contextmanager's generator protocol
 
@@ -530,7 +530,7 @@ def test_rejected_terminal_copies_never_claim_after_winner_changes(tmp_path, mon
     assert all(ad.claim_event_delivery(dict(evt), "purged-retry") is None for evt in copies)
 
     @contextmanager
-    def unavailable():
+    def unavailable(*, immediate=False):
         raise sqlite3.OperationalError("synthetic later database outage")
         yield  # pragma: no cover
 

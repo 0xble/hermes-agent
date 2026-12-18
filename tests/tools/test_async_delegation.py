@@ -978,8 +978,8 @@ def test_queued_admission_does_not_submit_when_ledger_write_raises(monkeypatch):
             return self._conn.execute(sql, params)
 
     @contextmanager
-    def transaction():
-        with original_transaction() as conn:
+    def transaction(*, immediate=False):
+        with original_transaction(immediate=immediate) as conn:
             yield RaisingConnection(conn)
 
     monkeypatch.setattr(ad, "_transaction", transaction)
@@ -1023,8 +1023,8 @@ def test_queued_admission_does_not_submit_when_ledger_write_changes_zero_rows(mo
             return self._conn.execute(sql, params)
 
     @contextmanager
-    def transaction():
-        with original_transaction() as conn:
+    def transaction(*, immediate=False):
+        with original_transaction(immediate=immediate) as conn:
             yield ZeroRowsConnection(conn)
 
     monkeypatch.setattr(ad, "_transaction", transaction)

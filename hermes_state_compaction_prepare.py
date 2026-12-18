@@ -23,7 +23,7 @@ class CompactionSnapshotChanged(RuntimeError):
 
 
 def _session_freshness(conn: sqlite3.Connection, session_id: str) -> tuple:
-    from agent.transcript_repair import _OWNED_COLUMNS
+    from persistence.sqlite.conversation._store.transcript_repair import _OWNED_COLUMNS
 
     session = conn.execute(
         'SELECT transcript_revision, runtime_revision, runtime_generation FROM sessions WHERE id = ?',

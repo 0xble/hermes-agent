@@ -71,7 +71,7 @@ def _insert_page(conn, sql, session_id, page):
 
 def insert_message_rows(db, conn, session_id, messages, *, prune_checkpoints=True):
     """Keep FTS and row publication atomic, with bounded Python/SQLite crossings."""
-    from agent.transcript_repair import stamp_inserted_row_snapshots
+    from persistence.sqlite.conversation._store.transcript_repair import stamp_inserted_row_snapshots
     from hermes_state_messages import _INSERT_MESSAGE_SQL, _coerce_timestamp, _parse_tool_calls, _tool_calls_count
 
     now_ts = time.time()

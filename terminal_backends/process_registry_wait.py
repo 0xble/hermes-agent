@@ -27,6 +27,7 @@ NOTIFIABLE_DEFAULT_TIMEOUT = 30
 # wait is capped here and the worker parks the ticket (kanban_schedule with ``until``) instead.
 KANBAN_WORKER_MAX_WAIT = 60
 
+NOTIFY_GUIDANCE = " You will be notified on completion. End the turn or do other work and avoid further waits."
 KANBAN_PARK_GUIDANCE = (
     " You are a Kanban worker: do not keep waiting on CI, a merge, a review or any external event. "
     "Park the ticket with kanban_schedule(until=<ISO8601 a few minutes ahead>, reason=<what to check and the "
@@ -112,8 +113,7 @@ def wait_plan(
     if is_kanban_worker():
         return (min(KANBAN_WORKER_MAX_WAIT, max_timeout), KANBAN_PARK_GUIDANCE)
     if notify_on_complete and completion_reaches_session and reachable:
-        return (min(NOTIFIABLE_DEFAULT_TIMEOUT, max_timeout),
-                " You will be notified on completion; do not wait again. End the turn or do other work.")
+        return min(NOTIFIABLE_DEFAULT_TIMEOUT, max_timeout), NOTIFY_GUIDANCE
     from agent.delegation_context import is_delegated_child_context
 
     if is_delegated_child_context():

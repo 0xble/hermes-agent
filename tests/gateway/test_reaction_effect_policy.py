@@ -224,7 +224,7 @@ def test_reaction_turn_policy_classifies_every_tool_and_denies_the_rest():
     for name in REACTION_TURN_ALLOWLIST & set(registry.get_all_tool_names()):
         assert registry.is_shipped_registration(registry.get_entry(name)), name
     with reaction_origin_turn():
-        for name in ("goal_set", "loop_set", "cronjob_manage", "todo_list", "read_file", "write_file", "patch"):
+        for name in ("goal_set", "loop_set", "cronjob_manage", "todo_list", "read_file", "write_file", "patch", "video_read"):
             assert hosted_tool_refusal(name) is None, name
         for name in ("react", "kanban_create", "telegram_topic", "message_agent", "browser_vault", "delegate_task",
                      "skill_manage", "mcp_gmail_send", "connector_pay", "brand_new_outbound_tool"):

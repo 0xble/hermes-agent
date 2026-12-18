@@ -438,7 +438,7 @@ class SessionMessagesMixin(SessionMessageReactionsMixin, DisplayFoldMixin, Sessi
         """Append messages on the caller's transaction without committing it."""
         self._check_transcript_write_guards(conn, session_id, compression_lock_holder,
             turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds)
-        from agent.transcript_repair import resolve_and_repair_transcript_batch
+        from persistence.sqlite.conversation._store.transcript_repair import resolve_and_repair_transcript_batch
         inserted_rows = resolve_and_repair_transcript_batch(
             conn,
             session_id,
@@ -1511,7 +1511,7 @@ class SessionMessagesMixin(SessionMessageReactionsMixin, DisplayFoldMixin, Sessi
         so replay keeps the provider prompt cache byte-stable."""
         from session_rules.replay import _strip_background_review_harness, _strip_stale_tool_call_markers
         # Runtime import avoids the transcript_repair -> hermes_state_messages module cycle.
-        from agent.transcript_repair import transcript_row_snapshot
+        from persistence.sqlite.conversation._store.transcript_repair import transcript_row_snapshot
         # Only the unaddressed live replay gets the digest: row-addressed loaders (include_row_ids) keep the
         # legacy resumed-dict path, whose rewrite never re-writes columns the projection does not decode
         # (a CAS-match rewrite of a resumed row would otherwise null token_count).

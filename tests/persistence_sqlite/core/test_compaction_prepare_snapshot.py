@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from agent.transcript_repair import _OWNED_COLUMNS
+from persistence.sqlite.conversation._store.transcript_repair import _OWNED_COLUMNS
 from hermes_state_publication import publication_metrics
 from persistence.sqlite import _holder
 from persistence.sqlite.conversation._store import coverage, prune_rewrite

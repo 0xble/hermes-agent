@@ -40,7 +40,7 @@ def test_request_deadline_covers_operation_steps(monkeypatch, operation, argumen
         raise Captured
         yield  # pragma: no cover
 
-    monkeypatch.setattr(client, "_worker_command", lambda *args: [])
+    monkeypatch.setattr(client, "_worker_command", lambda *args, launch=None: [])
     monkeypatch.setattr(processes, "worker_process", capture)
     with pytest.raises(Captured):
         client._request(operation, arguments)

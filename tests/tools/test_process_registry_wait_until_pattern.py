@@ -9,6 +9,7 @@ import time
 import pytest
 
 import terminal_backends.process_registry as module
+from tools import process_manage_tool
 from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
 
@@ -101,11 +102,11 @@ def test_tool_dispatch_passes_until_pattern(monkeypatch):
         return {"status": "matched"}
 
     monkeypatch.setattr(module.process_registry, "wait", fake_wait)
-    handler, _redact = module._SESSION_ACTIONS["wait"]
+    handler, _redact = process_manage_tool._SESSION_ACTIONS["wait"]
 
     assert handler("proc_x", {"timeout": 5, "until_pattern": "READY"}) == {"status": "matched"}
     assert seen == {"sid": "proc_x", "timeout": 5, "until_pattern": "READY"}
-    assert "until_pattern" in module.PROCESS_SCHEMA["parameters"]["properties"]
+    assert "until_pattern" in process_manage_tool.PROCESS_SCHEMA["parameters"]["properties"]
 
 
 def test_pattern_never_confirms_a_redacted_secret(registry, monkeypatch):
@@ -219,11 +220,10 @@ def _hook(monkeypatch, transform):
 
 def _public_wait(registry, monkeypatch, sid, **args):
     """process_manage(action='wait') exactly as the caller receives it."""
-    import tools.process_registry_ssh as ssh
     monkeypatch.setattr(module, "process_registry", registry)
-    monkeypatch.setattr(ssh, "process_registry", registry, raising=False)
+    monkeypatch.setattr(process_manage_tool, "process_registry", registry)
     import json
-    raw = module.registry.dispatch("process_manage", {"action": "wait", "session_id": sid, **args})
+    raw = process_manage_tool.registry.dispatch("process_manage", {"action": "wait", "session_id": sid, **args})
     return json.loads(raw) if isinstance(raw, str) else raw
 
 

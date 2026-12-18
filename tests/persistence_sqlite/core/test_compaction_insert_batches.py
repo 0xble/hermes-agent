@@ -6,7 +6,7 @@ import sqlite3
 import pytest
 
 from agent.message_metadata import DB_ROW_SNAPSHOT
-from agent.transcript_repair import transcript_row_snapshot
+from persistence.sqlite.conversation._store.transcript_repair import transcript_row_snapshot
 from persistence.sqlite.conversation._store import messages as transcript
 from persistence.sqlite.conversation._store.sessions import create_session
 from persistence_assembly import open_persistence, profile_scope

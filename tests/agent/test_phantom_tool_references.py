@@ -11,8 +11,7 @@ class TestEssentialSkillsUndisableable:
             "skills:\n  disabled:\n    - hermes-agent\n    - some-other-skill\n",
             encoding="utf-8",
         )
-        monkeypatch.setattr(su, "get_config_path", lambda: cfg)
-        su._RAW_CONFIG_CACHE.clear()
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         disabled = su.get_disabled_skill_names(platform="cli")
         assert "hermes-agent" not in disabled
         assert "some-other-skill" in disabled
@@ -86,8 +85,7 @@ class TestSeedEssentialsOptOut:
         home = tmp_path / ".hermes"
         home.mkdir()
         self._config(home, "skills:\n  seed_essentials: false\n  disabled:\n    - hermes-agent\n")
-        monkeypatch.setattr(su, "get_config_path", lambda: home / "config.yaml")
-        su._RAW_CONFIG_CACHE.clear()
+        monkeypatch.setenv("HERMES_HOME", str(home))
         disabled = su.get_disabled_skill_names(platform="cli")
         assert "hermes-agent" in disabled
 
@@ -97,20 +95,17 @@ class TestSeedEssentialsOptOut:
         home = tmp_path / ".hermes"
         home.mkdir()
         self._config(home, "skills:\n  disabled:\n    - hermes-agent\n")
-        monkeypatch.setattr(su, "get_config_path", lambda: home / "config.yaml")
-        su._RAW_CONFIG_CACHE.clear()
+        monkeypatch.setenv("HERMES_HOME", str(home))
         disabled = su.get_disabled_skill_names(platform="cli")
         assert "hermes-agent" not in disabled
 
     def test_cli_writer_keeps_essential_in_opt_out_home(self, monkeypatch, tmp_path):
-        import agent.skill_utils as su
         import hermes_cli.skills_config as sc
 
         home = tmp_path / ".hermes"
         home.mkdir()
         self._config(home, "skills:\n  seed_essentials: false\n")
-        monkeypatch.setattr(su, "get_config_path", lambda: home / "config.yaml")
-        su._RAW_CONFIG_CACHE.clear()
+        monkeypatch.setenv("HERMES_HOME", str(home))
         saved = {}
         monkeypatch.setattr(sc, "save_config", lambda cfg: saved.update(cfg))
         cfg = {"skills": {"seed_essentials": False}}
@@ -118,24 +113,20 @@ class TestSeedEssentialsOptOut:
         assert cfg["skills"]["disabled"] == ["hermes-agent", "other"]
 
     def test_delete_guard_lifted_in_opt_out_home(self, monkeypatch, tmp_path):
-        import agent.skill_utils as su
         from tools.skill_manager_guards import _pinned_guard
 
         home = tmp_path / ".hermes"
         home.mkdir()
         self._config(home, "skills:\n  seed_essentials: false\n")
-        monkeypatch.setattr(su, "get_config_path", lambda: home / "config.yaml")
-        su._RAW_CONFIG_CACHE.clear()
+        monkeypatch.setenv("HERMES_HOME", str(home))
         assert _pinned_guard("hermes-agent") is None
 
     def test_delete_guard_holds_by_default(self, monkeypatch, tmp_path):
-        import agent.skill_utils as su
         from tools.skill_manager_guards import _pinned_guard
 
         home = tmp_path / ".hermes"
         home.mkdir()
-        monkeypatch.setattr(su, "get_config_path", lambda: home / "config.yaml")
-        su._RAW_CONFIG_CACHE.clear()
+        monkeypatch.setenv("HERMES_HOME", str(home))
         msg = _pinned_guard("hermes-agent")
         assert msg is not None and "essential" in msg.lower()
 
@@ -146,9 +137,7 @@ class TestSeedEssentialsOptOut:
         home.mkdir()
         (home / ss.NO_BUNDLED_SKILLS_MARKER).write_text("", encoding="utf-8")
         self._config(home, "skills:\n  seed_essentials: false\n")
-        import agent.skill_utils as su
-        monkeypatch.setattr(su, "get_config_path", lambda: home / "config.yaml")
-        su._RAW_CONFIG_CACHE.clear()
+        monkeypatch.setenv("HERMES_HOME", str(home))
 
         bundled = tmp_path / "bundled"
         d = bundled / "autonomous-ai-agents" / "hermes-agent"
