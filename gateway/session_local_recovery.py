@@ -470,10 +470,13 @@ def _route_already_restored(store, route, target, lineage):
 def transcript_target(authority, ref, live=None):
     """The current physical transcript of logical *ref* (a local receipt's entry, else the tip).
 
-    A worker-thread caller passes the *live* entry it read on the loop right after ``authorize``:
-    idle retirement may drop ``authority.sessions[ref]`` while the worker runs, and the caller's
-    re-authorize afterwards restores it."""
-    live = authority.sessions[ref.session_id] if live is None else live
+    A worker-thread caller passes the *live* entry it read on the loop right after ``authorize``,
+    which already restored it there. The read is then storage-only: it never re-reads or restores the
+    live map, since idle retirement may drop the entry while the worker runs and only the owner loop
+    may restore or republish it."""
+    if live is not None:
+        return stored_transcript_target(authority, ref, live)
+    live = authority.sessions[ref.session_id]
     if live.source is not None and live.source.platform == Platform.LOCAL:
         restore_local_session(authority, ref.session_id)
     return stored_transcript_target(authority, ref, live)
