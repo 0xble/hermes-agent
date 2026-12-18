@@ -70,16 +70,17 @@ def _closed_by_user(authority, session_id):
     return bool(row.get('ended_at')) and row.get('end_reason') not in _RECOVERABLE_END_REASONS
 
 
-def _wakes_unviewed_parent(authority, session_id, live, descriptor):
+def _wakes_unviewed_parent(authority, session_id, live, descriptor, *, re_offer=False):
     """A result the parent carries on from (``resumes_parent``) or a failed async delegation
     (``wakes_parent``) with no viewer attached: the parent dispatched that work and is waiting on it,
     so it runs as the parent's turn instead of stalling until a human returns. Not in a chat the user
     closed (``_closed_by_user``); a failed delegation not past ``UNATTENDED_WAKE_LIMIT`` (a process
-    exit is a resume whatever its exit code)."""
+    exit is a resume whatever its exit code). A *re_offer* (the FIFO retrying a claim that never ran
+    past a provider limit) is the wake its first claim already counted."""
     failed = descriptor.get('wakes_parent')
     if not (failed or descriptor.get('resumes_parent')) or _closed_by_user(authority, session_id):
         return False
-    if not failed:
+    if not failed or re_offer:
         return True
     if live.unattended_wakes >= UNATTENDED_WAKE_LIMIT:
         return False
@@ -100,7 +101,7 @@ async def reopen_for_turn(authority, ref):
     await tracked_write(authority, partial(reopen, authority, ref))
 
 
-async def note_if_unviewed(authority, ref, row):
+async def note_if_unviewed(authority, ref, row, *, re_offer=False):
     """The claimed *row*'s response when it was written as a note instead of running, else None.
     It is the FIFO head, so the note lands after every input committed before it and before every
     input committed after; the viewer check and the decision share one loop step."""
@@ -112,7 +113,7 @@ async def note_if_unviewed(authority, ref, row):
     from gateway.session_runtime_workers import tracked_write
     descriptor = row['payload']['local_automation_v1']
     if (live is None or (live.subscribers and _producer(descriptor['identity']) not in _ALWAYS_NOTED)
-            or _wakes_unviewed_parent(authority, ref.session_id, live, descriptor)):
+            or _wakes_unviewed_parent(authority, ref.session_id, live, descriptor, re_offer=re_offer)):
         # The claim left a closed row closed for a note; the turn reopens it as any first turn does.
         await reopen_for_turn(authority, ref)
         return None

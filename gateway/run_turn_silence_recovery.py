@@ -84,6 +84,8 @@ async def run_silence_followup(runner, response: dict, turn_ctx: TurnContext) ->
         if key:
             completed.discard(key)
     logger.info("Rejected human-turn silence; re-prompting once for session %s", turn_ctx.session_key)
+    from gateway.session_automation_retry import mark_chain_followup
+    mark_chain_followup()  # the first execution ran: its claim is never re-offered
     followup = await runner._run_agent(
         message="", context_prompt=turn_ctx.context_prompt,
         history=response.get("messages", turn_ctx.history), source=turn_ctx.source,
@@ -110,4 +112,5 @@ async def run_silence_followup(runner, response: dict, turn_ctx: TurnContext) ->
                       followup.get("_terminal_inbound_id") or turn_ctx.inbound_message_id
                       if isinstance(followup, dict) else turn_ctx.inbound_message_id
                   )}
-    return merged
+    from gateway.session_automation_retry import mark_chain_result
+    return mark_chain_result(merged)

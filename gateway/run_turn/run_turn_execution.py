@@ -1059,6 +1059,8 @@ class GatewayTurnExecutionMixin:
                 with actor_scope:
                     loop_completion_identity = await self._run_in_executor_with_context(
                         loop_completion.capture_loop_identity, session_id)
+                    from gateway.session_automation_retry import mark_chain_followup
+                    mark_chain_followup()  # the opener ran: its claim is never re-offered
                     followup_result = await self._run_agent(
                         message=next_message, context_prompt=turn_ctx.context_prompt, history=updated_history,
                         source=next_source, session_id=session_id, session_key=next_session_key,
@@ -1118,7 +1120,8 @@ class GatewayTurnExecutionMixin:
                 # must see that turn's goal-continuation identity and origin, not the head's.
                 "queued_terminal_goal_identity": self._post_turn_goal_identity(pending_event, queued=True),
             }
-        return merged
+        from gateway.session_automation_retry import mark_chain_result
+        return mark_chain_result(merged)
 
     async def _run_agent_cleanup_turn_tasks(
         self, turn_ctx: TurnContext, *, progress_task: Any, log_task: Any, interrupt_monitor: asyncio.Task,
