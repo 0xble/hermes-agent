@@ -15,6 +15,11 @@ def internal_input(event):
                 and turn_origin_for_event(event) in {'goal_loop', 'cron', 'process'}))
 
 
+def recovered_human_followup(event):
+    """A follow-up restart recovery rebuilt from its own spool, not wire input: recovery owns its notice."""
+    return getattr(event, '_hermes_recovered_followup', False) is True and not internal_input(event)
+
+
 def _chat_key(source):
     return (getattr(getattr(source, 'platform', None), 'value', None),
             getattr(source, 'chat_id', None))

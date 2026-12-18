@@ -47,12 +47,19 @@ async def admit_message(authority, event):
     busy_acceptance.set(None)  # the drain task this schedules must not inherit the busy caller's future
     busy_commit.set(None)
     ingress = messaging_admission.set(True if accepted is None else accepted)
+    _track_recovered_admission(event)
     try:
         receipt = await _admit_within_patience(authority, event)
     except (RuntimeStoreError, AdmissionStorageBusy) as exc:
+        _settle_recovered_admission(event, False)
         return _refusal_reply(authority, event, exc)
+    except BaseException:
+        _settle_recovered_admission(event, False)
+        raise
     finally:
         messaging_admission.reset(ingress)
+    if receipt is not None:
+        _settle_recovered_admission(event, True)
     if receipt is None:
         # A held state.db writer outlasted this caller's wait: the admission keeps retrying in the
         # background and its reply (or a refusal notice) goes out on its own. The chat already has
@@ -93,6 +100,20 @@ async def _admit_within_patience(authority, event):
     return None
 
 
+def _track_recovered_admission(event):
+    """Give restart recovery the admission's own outcome for a follow-up it rebuilt: the adapter task
+    can end before a detached or busy-path admission commits, so a missing reply proves nothing."""
+    from gateway.session_refusals import recovered_human_followup
+    if recovered_human_followup(event):
+        event._hermes_admission_outcome = asyncio.get_running_loop().create_future()
+
+
+def _settle_recovered_admission(event, committed):
+    outcome = getattr(event, '_hermes_admission_outcome', None)
+    if outcome is not None and not outcome.done():
+        outcome.set_result(committed)
+
+
 _detached_admissions = set()
 
 
@@ -104,8 +125,10 @@ def _finish_detached(authority, event, task):
         try:
             await task
         except asyncio.CancelledError:
+            _settle_recovered_admission(event, False)
             return
         except Exception as exc:
+            _settle_recovered_admission(event, False)
             logger.warning('Detached native admission %s ended without a commit',
                            getattr(event, 'message_id', None), exc_info=True)
             try:
@@ -120,6 +143,7 @@ def _finish_detached(authority, event, task):
                 if adapter is not None:
                     await authority.runner._send_busy_reply(event, adapter, notice)
             return
+        _settle_recovered_admission(event, True)
         from gateway.reply_latency import record_admitted
         record_admitted(event)
     done = asyncio.ensure_future(finish())
@@ -131,7 +155,13 @@ def _refusal_reply(authority, event, exc):
     """The chat's answer to an admission refused before commit: a notice, None, or the error raised
     again for the generic turn-error path."""
     from gateway.session_authority import AdmissionStorageBusy
-    from gateway.session_refusals import internal_input, log_internal_refusal, user_notice_due
+    from gateway.session_refusals import (
+        internal_input, log_internal_refusal, recovered_human_followup, user_notice_due)
+    if isinstance(exc, (AdmissionStorageBusy, RuntimeStoreError)) and recovered_human_followup(event):
+        # Restart recovery still holds this input's spool and sends the one notice it earns.
+        logger.warning('Recovered follow-up %s not admitted: %s', getattr(event, 'message_id', None),
+                       getattr(exc, 'reason', type(exc).__name__))
+        return None
     if isinstance(exc, AdmissionStorageBusy):
         # The writer stayed held past every retry (``_patient_write``): nothing was committed. Say
         # so plainly, for each message, instead of a generic turn error (#6594).

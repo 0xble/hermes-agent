@@ -298,6 +298,38 @@ async def test_restored_followup_accepted_without_turn_gets_note_and_skipped_out
 
 
 @pytest.mark.asyncio
+async def test_followup_with_durable_input_row_settles_resumed_without_a_note(tmp_path, monkeypatch, caplog):
+    """Regression for #7468: the authority runs a restored copy of the event, so the replayed event
+    can lack a turn result after the turn ran. Its durable input row is the receipt."""
+    runner, adapter, entry, source = _setup(tmp_path, monkeypatch)
+    event = MessageEvent(text="saved question", source=source, user_id=source.user_id)
+    assert flush_pending_to_file({entry.session_key: event}, reason="shutdown_follow_up") == 1
+    db = Mock()
+    recover_pending_to_db(db, session_resolver=lambda *args, **kwargs: (entry.session_id, db),
+                          deferred_followup=partial(_defer_followup, runner, {}, None))
+    durable_ids = set()
+    monkeypatch.setattr(runner.session_store, "has_platform_message_id",
+                        lambda session_id, message_id: message_id in durable_ids, raising=False)
+    attempts = []
+
+    async def admit_on_another_copy(event):
+        attempts.append(event)
+        event._gateway_accepted = True
+        durable_ids.add(event._hermes_recovery_id)
+
+    adapter.handle_message = admit_on_another_copy
+    with caplog.at_level("INFO", logger="gateway.run"):
+        await runner._drain_startup_restore_queue()
+        await asyncio.gather(*list(runner._background_tasks))
+    assert len(attempts) == 1
+    assert adapter.sent == []
+    outcomes = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Restart recovery outcome:")]
+    assert outcomes == [f"Restart recovery outcome: session={entry.session_key} outcome=resumed"]
+    assert entry.session_key not in runner._restart_followup_keys
+    assert not list((tmp_path / "pending_messages").glob("*.json"))
+
+
+@pytest.mark.asyncio
 async def test_restored_followup_failed_real_turn_gets_no_preserved_notice(tmp_path, monkeypatch, caplog):
     runner, adapter, entry, source = _setup(tmp_path, monkeypatch)
     event = MessageEvent(text="saved question", source=source, user_id=source.user_id)

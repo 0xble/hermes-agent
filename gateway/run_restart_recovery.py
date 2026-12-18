@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import time
+import weakref
 from contextlib import nullcontext, suppress
 from typing import TYPE_CHECKING
 
@@ -287,10 +288,30 @@ class RestartRecoveryMixin:
             logger.warning("Restored follow-up recovery note failed for %s", session_key, exc_info=True)
             return False
 
+    async def _recovered_followup_admitted(self, event) -> bool:
+        """The admission's own outcome when one started, else a durable input row as the receipt.
+
+        The adapter task can end before a detached or busy-path admission commits, and the turn
+        runs on a copy restored from the committed row, so neither a missing turn result nor a
+        missing transcript row proves a refusal while the admission is still deciding.
+        """
+        admission = getattr(event, "_hermes_admission_outcome", None)
+        if admission is not None and await asyncio.shield(admission):
+            return True
+        return await self._recovered_input_durable(event)
+
     async def _finish_recovered_followup(self, event, session_key: str, reason: str) -> None:
         """A future turn can outlive its predecessor's marker; its refusal still needs a note."""
 
         declined = getattr(event, "_hermes_recovered_declined", False) is True
+        if not declined and await self._recovered_followup_admitted(event):
+            # The durable FIFO owns a committed input: its turn, its reply and any notice after
+            # commit. A "still preserved" note would be false, and a replay of the spool would
+            # resolve to the same row by its recovery id.
+            self._retire_recovered_followup_spool(event)
+            self._release_restart_followup_key(session_key)
+            self._record_recovered_followup_outcome(event, session_key, "resumed")
+            return
         # A declined input never ran, so the predecessor's interruption note does not cover it.
         noted = False if declined else self._interruption_note_delivered(session_key)
         if not noted:
@@ -559,6 +580,13 @@ class RestartRecoveryMixin:
                 if recovered:
                     await self._finish_recovered_followup(event, recovery_key, "adapter-offline")
                 return False
+            if getattr(event, "_hermes_recovered_followup", False) is True and source is not None:
+                # A source rebuilt from durable state carries no transport provenance, and durable
+                # admission refuses a source whose adapter it cannot prove. This follow-up was built
+                # by the runner from its own spool, never from the wire, so it takes the adapter this
+                # dispatch chose, replacing any earlier one a reconnect has since swapped out. A
+                # startup-queued wire event never carries the marker and keeps the forged-source refusal.
+                source._transport_adapter_ref = weakref.ref(adapter)
             # Mark the replay so _handle_message does not re-queue it while the restore gate is closed.
             with suppress(Exception):
                 event._hermes_startup_restore_replay = True
