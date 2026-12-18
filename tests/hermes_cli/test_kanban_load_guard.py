@@ -79,7 +79,7 @@ def test_fails_open_when_load_unreadable(kanban_home, all_assignees_spawnable, m
 def test_fails_open_when_cpu_count_unreadable(monkeypatch):
     monkeypatch.setattr(kbd, "_host_load_sample", _REAL_LOAD_SAMPLE)
     monkeypatch.setattr(kbd, "configured_max_load_per_cpu", lambda: 1.5)
-    monkeypatch.setattr(kbd.os, "getloadavg", lambda: (500.0, 500.0, 500.0))
+    monkeypatch.setattr(kbd.os, "getloadavg", lambda: (500.0, 500.0, 500.0), raising=False)
     monkeypatch.setattr(kbd.os, "cpu_count", lambda: None)
     assert kbd._host_load_sample() is None
     assert kbd._host_load_hold() is None
@@ -90,8 +90,40 @@ def test_fails_open_when_getloadavg_raises(monkeypatch):
         raise OSError("unavailable")
     monkeypatch.setattr(kbd, "_host_load_sample", _REAL_LOAD_SAMPLE)
     monkeypatch.setattr(kbd, "configured_max_load_per_cpu", lambda: 1.5)
-    monkeypatch.setattr(kbd.os, "getloadavg", boom)
+    monkeypatch.setattr(kbd.os, "getloadavg", boom, raising=False)
     assert kbd._host_load_hold() is None
+
+
+def test_fails_open_when_cpu_count_raises(monkeypatch):
+    def boom():
+        raise OSError("unavailable")
+    monkeypatch.setattr(kbd, "_host_load_sample", _REAL_LOAD_SAMPLE)
+    monkeypatch.setattr(kbd, "configured_max_load_per_cpu", lambda: 1.5)
+    monkeypatch.setattr(kbd.os, "getloadavg", lambda: (500.0, 500.0, 500.0), raising=False)
+    monkeypatch.setattr(kbd.os, "cpu_count", boom)
+    assert kbd._host_load_sample() is None
+    assert kbd._host_load_hold() is None
+
+
+def test_fails_open_without_getloadavg(monkeypatch):
+    monkeypatch.setattr(kbd, "_host_load_sample", _REAL_LOAD_SAMPLE)
+    monkeypatch.setattr(kbd, "configured_max_load_per_cpu", lambda: 1.5)
+    monkeypatch.delattr(kbd.os, "getloadavg", raising=False)
+    assert kbd._host_load_sample() is None
+    assert kbd._host_load_hold() is None
+
+
+def test_unconfigured_home_never_holds(kanban_home, all_assignees_spawnable, monkeypatch):
+    # No max_load_per_cpu in config.yaml: the shipped default must leave dispatch unchanged.
+    monkeypatch.setattr(kbd, "_host_load_sample", lambda: (500.0, 4))
+    assert kbd.configured_max_load_per_cpu() is None
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="t", assignee="worker")
+        spawned: list[str] = []
+        res = kbd.dispatch_once(conn, spawn_fn=_spawner(spawned))
+        assert res.load_hold is None
+        assert spawned == [tid]
+        assert _events(conn, tid, "load_held") == []
 
 
 def test_records_only_cards_this_home_can_claim(kanban_home, all_assignees_spawnable, monkeypatch):
@@ -123,7 +155,7 @@ def test_unassigned_card_with_usable_default_is_recorded(kanban_home, all_assign
 
 
 def test_real_sampler_reads_host(monkeypatch):
-    monkeypatch.setattr(kbd.os, "getloadavg", lambda: (1.0, 90.0, 3.0))
+    monkeypatch.setattr(kbd.os, "getloadavg", lambda: (1.0, 90.0, 3.0), raising=False)
     monkeypatch.setattr(kbd.os, "cpu_count", lambda: 28)
     assert _REAL_LOAD_SAMPLE() == (90.0, 28)
     monkeypatch.setattr(kbd, "_host_load_sample", _REAL_LOAD_SAMPLE)

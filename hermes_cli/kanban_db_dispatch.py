@@ -2099,9 +2099,9 @@ def _host_load_sample() -> Optional[tuple[float, int]]:
     Module-level so tests patch one seam (conftest pins it to None: no restriction)."""
     try:
         load5 = float(os.getloadavg()[1])
+        cpus = os.cpu_count()
     except (AttributeError, OSError):
         return None
-    cpus = os.cpu_count()
     return (load5, cpus) if cpus else None
 
 
