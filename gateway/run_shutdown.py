@@ -857,33 +857,20 @@ class GatewayShutdownMixin(InterruptionNotesMixin, GatewaySessionEndMixin, Gatew
     async def _mark_running_sessions_resume_pending(self, log_prefix: str) -> list:
         """Bulk-mark running turns durably; return all interruption candidates for notes."""
         from gateway.run import _AGENT_PENDING_SENTINEL
-        from gateway.platforms.event import carries_person_input
+        from gateway.run_shutdown_pending import resume_marker
         reason = "restart_timeout" if self._restart_requested else "shutdown_timeout"
         markers = []
-        # Pre-mark sessions as resume_pending BEFORE the drain wait. If the process is killed by the service
-        # manager during the drain, the durable marker is already written so the next gateway boot can
-        # recover in-flight sessions (#27856).
+        # Write before draining so the next boot can recover turns if the service manager kills us (#27856).
         for _sk, _agent in list(self._running_agents.items()):
             if _agent is _AGENT_PENDING_SENTINEL or self._restart_resume_skipped(_sk):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                 continue
             with _log_suppressed(logging.DEBUG, "%s failed for %s: %s", log_prefix, _sk):
                 _state = getattr(self, "_peek_session_state", lambda _key: None)(_sk)
-                _event = getattr(getattr(_state, "turn", None), "event", None)
-                _human = bool(_event is not None and getattr(self, "_is_attended_turn_event", lambda _event: not _event.internal)(_event))
+                turn = getattr(_state, "turn", None)
+                _event = getattr(turn, "event", None)
+                _human = bool(_event is not None and getattr(self, "_is_attended_turn_event", lambda event: not event.internal)(_event))
                 _entry = getattr(self.session_store, "_entries", {}).get(_sk)
-                _turn_id = getattr(_entry, "active_turn_token", None)
-                marker = (_sk, _turn_id, _human)
-                # Progress stays the opener's; who can resend is the input running now (an in-band
-                # follow-up's). A draining turn may have released its event before the second pass.
-                _running = (getattr(_state.turn, "follow_up_event", None) or _event) if _event is not None else None
-                # The verdict the marker owner last recorded wins: an in-band follow-up's re-judgement
-                # lands before its event is installed as the running one.
-                person_input = getattr(_event, "_resend_person_input", None)
-                if type(person_input) is not bool:
-                    person_input = carries_person_input(_running) if _running is not None else getattr(
-                        _entry, "active_turn_person_input", None,
-                    )
-                markers.append((*marker, person_input) if type(person_input) is bool and person_input != _human else marker)
+                markers.append(resume_marker(_sk, turn, _entry, _human))
         # One awaited durable write still finishes before the drain (or interruption).
         # The timeout pass returns existing markers for notes without re-saving them.
         if markers:

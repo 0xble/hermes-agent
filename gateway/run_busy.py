@@ -19,7 +19,7 @@ import os
 import time
 from agent.i18n import t
 from agent.session_activity import format_iteration_progress
-from approval.slash_confirm import approval_input_words as approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
+from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.compression_probe import UnreadableLockEpisodes
 from gateway.config import Platform
 from gateway.platforms.event import MessageEvent, MessageType, carries_person_input, turn_origin_for_event

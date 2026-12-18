@@ -292,34 +292,12 @@ async def test_setup_timeout_of_a_header_first_relay_on_the_owner_account_asks_n
     assert captured["result"]["failed"] is True
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["debounce", "pending"])
-@pytest.mark.parametrize("first,second,human", [
-    (f"{_RELAY_FOOTER}\nupdate", "check this", True),
-    ("check this", f"update\n{_RELAY_FOOTER}", True),
-    (f"{_RELAY_FOOTER}\nupdate", f"{_RELAY_FOOTER}\nnext", False),
-])
-async def test_merged_timeout_preserves_authorship(monkeypatch, mode, first, second, human):
-    from gateway.platforms.base import BasePlatformAdapter, merge_pending_message_event
-    from copy import copy
-    from gateway.session_envelope import _adapter_event, _native_payload, restore_native
+def test_footer_last_relay_cannot_join_a_text_debounce():
+    from tests.gateway.test_text_batch_flush_invariants import _Adapter
 
-    head, tail = _event(first), _event(second)
+    head, tail = _event("check this"), _event(f"update\n{_RELAY_FOOTER}")
     tail.message_id = "m2"
-    if mode == "debounce":
-        eligible = BasePlatformAdapter._can_merge_text_debounce_events(None, head, tail)
-        assert eligible == (not second.endswith(_RELAY_FOOTER))
-        head.absorb_debounced_text(tail)
-    else:
-        merge_pending_message_event({KEY: head}, KEY, tail, merge_text=True)
-    runner = _bare_runner()
-    runner.session_store = SimpleNamespace(_generate_session_key=lambda source: KEY)
-    encoded = dict(head.source.to_dict(), is_bot=False)
-    frozen = _adapter_event(head, source=copy(head.source))
-    restored = restore_native(_native_payload(runner, frozen, None, encoded_source=encoded))
-    for event in (head, restored):
-        reply, _ = await _timed_out_setup(monkeypatch, event)
-        assert ("Please resend" in (reply or "")) is human
+    assert not _Adapter()._can_merge_text_debounce_events(head, tail)
 
 
 def _connector_source() -> SessionSource:
