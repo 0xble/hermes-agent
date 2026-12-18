@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import time
+import weakref
 from contextlib import nullcontext, suppress
 from typing import TYPE_CHECKING
 
@@ -291,6 +292,14 @@ class RestartRecoveryMixin:
         """A future turn can outlive its predecessor's marker; its refusal still needs a note."""
 
         declined = getattr(event, "_hermes_recovered_declined", False) is True
+        if not declined and await self._recovered_input_durable(event):
+            # The authority runs a restored copy of the event, so this one can lack a turn result
+            # after the turn ran. A durable input row is the receipt: a "still preserved" note
+            # would be false, and boot recovery would drop the spool anyway.
+            self._retire_recovered_followup_spool(event)
+            self._release_restart_followup_key(session_key)
+            self._record_recovered_followup_outcome(event, session_key, "resumed")
+            return
         # A declined input never ran, so the predecessor's interruption note does not cover it.
         noted = False if declined else self._interruption_note_delivered(session_key)
         if not noted:
@@ -559,6 +568,13 @@ class RestartRecoveryMixin:
                 if recovered:
                     await self._finish_recovered_followup(event, recovery_key, "adapter-offline")
                 return False
+            if getattr(event, "_hermes_recovered_followup", False) is True and source is not None:
+                # A source rebuilt from durable state carries no transport provenance, and durable
+                # admission refuses a source whose adapter it cannot prove. This follow-up was built
+                # by the runner from its own spool, never from the wire, so it takes the adapter this
+                # dispatch chose, replacing any earlier one a reconnect has since swapped out. A
+                # startup-queued wire event never carries the marker and keeps the forged-source refusal.
+                source._transport_adapter_ref = weakref.ref(adapter)
             # Mark the replay so _handle_message does not re-queue it while the restore gate is closed.
             with suppress(Exception):
                 event._hermes_startup_restore_replay = True
