@@ -45,7 +45,28 @@ def test_live_checkout_keeps_install(monkeypatch, tmp_path):
     checkout.mkdir()
     state = home / "installs" / install_key(checkout)
     record_install_use(checkout)
-    _age(state / "install.json", time.time() - 8 * 24 * 60 * 60)
+    choices = {"declined-extras.json": '["voice"]', "facts.json": '{"extras": ["cli"]}'}
+    for name, value in choices.items():
+        (state / name).write_text(value)
+    legacy = state / "environments" / "old"
+    legacy.mkdir(parents=True)
+    (legacy / "reader").write_text("active")
+    future = time.time() + 45 * 24 * 60 * 60
+
+    assert collect_install_orphans(now=future) == []
+    assert (legacy / "reader").read_text() == "active"
+    assert {name: (state / name).read_text() for name in choices} == choices
+
+
+def test_idle_install_of_a_live_release_is_kept(monkeypatch, tmp_path):
+    import time
+
+    home = _setup(monkeypatch, tmp_path)
+    release = home / "releases" / ("a" * 40)
+    release.mkdir(parents=True)
+    state = home / "installs" / install_key(release)
+    record_install_use(release)
+    _age(state / "install.json", time.time() - 30 * 24 * 60 * 60)
 
     assert collect_install_orphans(now=time.time()) == []
     assert state.is_dir()
