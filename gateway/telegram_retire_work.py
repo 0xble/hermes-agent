@@ -9,7 +9,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import re
 from dataclasses import asdict, replace
 from hermes_platform.resolver import locate_command
 
@@ -529,31 +528,7 @@ async def transfer(runner, source, state, item, dest):
             raise RuntimeError("Process ownership changed before transfer")
 
 
-async def recover_context_receipt(runner, source, state):
-    """Older failures saved the receipt in error text before saving the map."""
-    match = re.fullmatch(
-        r"Handoff receipt ([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}) "
-        r"is not confirmed at (\S+?)(?:: .*)?", state.get("error") or "")
-    if not match:
-        return
-    receipt_id, target = match.groups()
-    handoffs = state["handoffs"].values()
-    if any(handoff.get("receipt_id") == receipt_id for handoff in handoffs):
-        return
-    candidates = [handoff for handoff in handoffs
-                  if handoff.get("item", {}).get("kind") == "context"
-                  and not handoff.get("receipt_id") and not handoff.get("moved")
-                  and address(source, handoff["destination"]["session_id"]) == target]
-    if len(candidates) != 1:
-        raise RuntimeError(f"Handoff receipt {receipt_id} has no unambiguous saved context destination")
-    # This records an existing receipt identity, not a delivery claim. The normal
-    # exact-target status read below must still confirm delivered/replied.
-    candidates[0].update(receipt_id=receipt_id, address=target)
-    await save(runner, source, state)
-
-
 async def settle_handoffs(runner, source, state):
-    await recover_context_receipt(runner, source, state)
     # Reconcile receipts independently of source inventory. A crash after moving
     # an item must not forget a still-unconfirmed handoff just because it moved.
     for item_id, handoff in state["handoffs"].items():

@@ -295,11 +295,6 @@ async def request(runner, source, *, target=None, now=False, cancel=False, owner
             and selected_context == previous.get("context", "")):
         state = previous
     else:
-        if existing and existing["phase"] == "failed":
-            from gateway.telegram_retire_work import recover_context_receipt
-            # Do not lose the only existing receipt identity when a user retry
-            # replaces the generation and its historical error text.
-            await recover_context_receipt(runner, source, existing)
         state = {
             "generation": uuid.uuid4().hex, "phase": "pending", "session_id": session_id,
             "session_key": session_key, "target": selected_target, "owners": selected_owners,

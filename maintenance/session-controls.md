@@ -190,10 +190,9 @@ key, item ID and handoff generation, with a SHA-256 of its canonical authored
 item. The full original snapshot remains in the retirement record and cron jobs
 are transferred in place, not removed. The manifest includes retrieval and hash
 verification instructions. No new attachment service or ledger schema is needed.
-Legacy context receipts found only in an exact historical error are attached to
-the unique matching saved context destination before retry replaces that error.
-Recovery reads that exact receipt and validates its identity, target and delivery
-status. Missing or ambiguous saved destinations hold retirement without resending.
+Every handoff note's id is saved in its handoff record before the bounded receipt
+wait, so recovery reads that exact receipt and validates its identity, target and
+delivery status, and never resends.
 
 Deletion requires the same generation's complete successful closing SendResult,
 including a message ID and the original thread. Partial, deferred, held,
