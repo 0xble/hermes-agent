@@ -5,6 +5,19 @@ Bodies are rebound onto server.py's globals (method_ctx.bind_module) and referen
 
 from __future__ import annotations
 
+if False:
+    from .server import (
+        _clarify_block,
+        _clear_session_context,
+        _is_registry_command,
+        _profile_home,
+        _session_home_scope,
+        _session_profile_runtime_scope,
+        _session_source,
+        _set_session_context,
+        _tools_mod,
+    )
+
 from .method_ctx import bind_module
 
 
@@ -27,7 +40,8 @@ def _run_plugin_command(handler, arg: str, session=None, sid: str = "") -> str:
     key = str(session.get("session_key") or "") if session else ""
     tokens = _set_session_context(key, cwd=str(session.get("cwd") or "")) if session else []
     context = {"source": None, "session_key": key, "platform": _session_source(session),
-               "session_id": getattr(session.get("agent"), "session_id", None) or key if session else ""}
+               "session_id": getattr(session.get("agent"), "session_id", None) or key if session else "",
+               "session_agent": session.get("agent") if session else None}
     # ctx.ask_choice: the ``clarify`` server request this backend's clarify tool sends.
     choices = _tools_mod("hermes_cli.plugin_choices")
     try:

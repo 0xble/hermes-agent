@@ -7,8 +7,8 @@ from contextlib import contextmanager
 
 import pytest
 
-from tools import async_delegation as ad
-from tools.process_registry import process_registry
+import agent.subagents.background as ad
+from terminal_backends.process_registry import process_registry
 
 
 def _record(delegation_id="deleg_race", *, session_key="synthetic-parent", parent_session_id="root"):
@@ -215,8 +215,8 @@ def test_fallback_commit_then_raise_preserves_the_committed_outbox_identity(tmp_
     transaction = ad._transaction
 
     @contextmanager
-    def commit_then_raise():
-        with transaction() as conn:
+    def commit_then_raise(*, immediate=False):
+        with transaction(immediate=immediate) as conn:
             yield conn
         raise RuntimeError("synthetic post-commit transaction failure")
 
@@ -426,7 +426,7 @@ def test_unavailable_database_holds_the_result_until_ownership_is_proven(tmp_pat
     transaction = ad._transaction
 
     @contextmanager
-    def unavailable():
+    def unavailable(*, immediate=False):
         raise sqlite3.OperationalError("synthetic database outage")
         yield  # pragma: no cover — contextmanager's generator protocol
 
@@ -530,7 +530,7 @@ def test_rejected_terminal_copies_never_claim_after_winner_changes(tmp_path, mon
     assert all(ad.claim_event_delivery(dict(evt), "purged-retry") is None for evt in copies)
 
     @contextmanager
-    def unavailable():
+    def unavailable(*, immediate=False):
         raise sqlite3.OperationalError("synthetic later database outage")
         yield  # pragma: no cover
 
@@ -610,7 +610,7 @@ def test_failed_gateway_primary_requeues_permanently_rejected_sibling(tmp_path, 
 
 def test_tui_poller_never_shows_an_unproven_terminal_result(tmp_path, monkeypatch):
     import threading
-    from tools.process_registry_notifications import format_process_notification
+    from agent.completion_notices.rendering import format_process_notification
     from tui_gateway import server
 
     q = queue.Queue()

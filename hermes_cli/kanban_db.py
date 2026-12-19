@@ -31,7 +31,8 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from hermes_cli.kanban_workflow import DEFAULT_STATUSES as VALID_STATUSES
-from toolsets import get_toolset_names
+from hermes_cli.kanban_db_project_link import board_project_link, lookup_project, project_from_source_task
+from tools.toolsets import get_toolset_names
 from utils import unlink_files_older_than
 
 _log = logging.getLogger(__name__)
@@ -94,7 +95,7 @@ def _git_out(cwd: Path, *args: str, timeout: int = 30) -> Optional[str]:
     try:
         result = subprocess.run(
             ["git", "-C", str(cwd), *args],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
             timeout=timeout, check=False,
         )
     except Exception:
@@ -1069,7 +1070,7 @@ def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
 
 def _resolve_project_link(
     conn: sqlite3.Connection, project_id: Optional[str], project_source_task_id: Optional[str],
-    workspace_kind: str, workspace_path: Optional[str],
+    workspace_kind: str, workspace_path: Optional[str], owner: Optional[str] = None,
 ) -> tuple[Optional[str], Any, Optional[str], str]:
     """``(project_id, project_obj, project_repo, workspace_kind)`` for ``create_task``.
 
@@ -1085,15 +1086,11 @@ def _resolve_project_link(
     from hermes_cli import projects_db as _pdb
 
     project_repo: Optional[str] = None
-    try:
-        with _pdb.connect_closing() as _pconn:
-            project_obj = _pdb.get_project(_pconn, project_id)
-    except Exception:
-        project_obj = None
+    project_obj = lookup_project(_pdb, project_id, owner)
     if project_obj is None and project_source_task_id:
-        project_obj, project_repo = _project_from_source_task(
-            conn, _pdb, project_id, str(project_source_task_id),
-        )
+        project_obj, project_repo = project_from_source_task(
+            get_task(conn, str(project_source_task_id)), _pdb, project_id,
+            workspace_kind, workspace_path)
         if project_obj is not None and workspace_kind == "scratch":
             workspace_kind = "worktree"
     if project_obj is None:
@@ -1109,48 +1106,6 @@ def _resolve_project_link(
         # ``<repo>/.worktrees/<task-id>`` keyed on the new task id.
         project_repo = str(project_obj.primary_path)
     return project_obj.id, project_obj, project_repo, workspace_kind
-
-
-def _project_from_source_task(
-    conn: sqlite3.Connection, _pdb: Any, project_id: str, source_task_id: str,
-) -> tuple[Any, Optional[str]]:
-    """Recover a Project (and its repo) from a canonical project-linked
-    worktree task on this board. Worker profiles have their own projects.db
-    while the Kanban DB is shared, so this carries the repo + branch
-    convention forward without opening the creator's store and without
-    reusing the source task's literal worktree path. ``(None, None)`` when
-    the source task is not a ``<repo>/.worktrees/<id>`` project worktree."""
-    source_task = get_task(conn, source_task_id)
-    if not (
-        source_task is not None
-        and source_task.project_id == project_id
-        and source_task.workspace_kind == "worktree"
-        and source_task.workspace_path
-    ):
-        return None, None
-    source_path = Path(source_task.workspace_path)
-    if not (
-        source_path.is_absolute()
-        and source_path.name == source_task.id
-        and source_path.parent.name == ".worktrees"
-    ):
-        return None, None
-    project_slug = None
-    if source_task.branch_name:
-        prefix, separator, leaf = source_task.branch_name.partition("/")
-        if separator and (leaf == source_task.id or leaf.startswith(f"{source_task.id}-")):
-            with contextlib.suppress(ValueError):
-                project_slug = _pdb.normalize_slug(prefix)
-    if project_slug is None:
-        with contextlib.suppress(ValueError):
-            project_slug = _pdb.normalize_slug(project_id)
-    if not project_slug:
-        return None, None
-    project_repo = str(source_path.parent.parent)
-    project_obj = _pdb.Project(
-        id=project_id, slug=project_slug, name=project_slug, created_at=0, primary_path=project_repo,
-    )
-    return project_obj, project_repo
 
 
 def _normalize_task_skills(skills: Optional[Iterable[str]]) -> Optional[list[str]]:
@@ -1231,20 +1186,9 @@ def _check_create_policy(
     ctx = contextvars.copy_context()
 
     def dispatch() -> None:
-        from agent.incognito import current_session_id, incognito_scope, is_incognito
-
-        # Off-turn calls have registry provenance but no bound storage or nested hook scope.
-        origin = current_session_id() if is_incognito() and current_session_id() else session_id
-        with incognito_scope(enabled=False, session_id=origin):
-            try:
-                for decision in invoke_hook("kanban_task_pre_create", **payload):
-                    if isinstance(decision, dict) and decision.get("action") == "block":
-                        raise ValueError(decision.get("message") or "Kanban creation refused by plugin")
-            except (Exception, asyncio.CancelledError):
-                if not is_incognito():
-                    raise
-                # Both exception diagnostics and intentional vetoes can quote the private body.
-                raise ValueError("Kanban creation refused in a private scope") from None
+        for decision in invoke_hook("kanban_task_pre_create", **payload):
+            if isinstance(decision, dict) and decision.get("action") == "block":
+                raise ValueError(decision.get("message") or "Kanban creation refused by plugin")
 
     def call() -> None:
         ctx.run(dispatch)
@@ -1290,7 +1234,8 @@ def create_task(
     dependency edges; an explicit ``session_id`` still wins.
     ``project_source_task_id``: cross-profile fallback when ``project_id`` is not
     in the active profile's projects.db — see ``_resolve_project_link``.
-    ``workspace_kind=None`` (omitted) inherits a project-scoped board's project;
+    ``workspace_kind=None`` (omitted) inherits a project-scoped board's project,
+    resolved in the agent that owns it when the board recorded one;
     an explicit ``"scratch"`` or ``project_id=""`` is a request for no project.
     """
     from hermes_cli.kanban_db_graph import (
@@ -1311,11 +1256,9 @@ def create_task(
     # (deterministic worktree + branch) without each surface repeating it.
     # An explicit ``scratch`` (or ``project_id=""``) is a request for no project:
     # it must not be upgraded to a worktree in the board's repo (#106342).
+    board_project_id, project_owner = board_project_link(_board_meta_for, board)
     if project_id is None and workspace_kind != "scratch":
-        try:
-            project_id = (_board_meta_for(board).get("project_id") or "").strip() or None
-        except Exception:
-            pass
+        project_id = board_project_id
     if workspace_kind is None:
         workspace_kind = "scratch"
     if workspace_kind not in VALID_WORKSPACE_KINDS:
@@ -1329,8 +1272,8 @@ def create_task(
         raise ValueError("branch_name is only valid for worktree workspaces")
 
     project_id, project_obj, project_repo, workspace_kind = _resolve_project_link(
-        conn, project_id, project_source_task_id, workspace_kind, workspace_path
-    )
+        conn, project_id, project_source_task_id, workspace_kind, workspace_path,
+        owner=project_owner if project_id and project_id == board_project_id else None)
     parents = tuple(p for p in parents if p)
     skills_list = _normalize_task_skills(skills)
 
@@ -2185,7 +2128,7 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
 # --- Claim / complete / block ---
 
 def _parents_satisfied(conn: sqlite3.Connection, task_id: str) -> bool:
-    """Return whether every direct parent is terminal for dependency gating."""
+    """Return whether every parent is satisfied. Cancellation never releases a dependency."""
     return conn.execute(
         "SELECT 1 FROM task_links l "
         "JOIN tasks p ON p.id = l.parent_id "
@@ -3822,10 +3765,35 @@ def invalidate_descendants_for_parent_reopen(
     return {"invalidated": invalidated, "terminations": terminations}
 
 
+# An operator must reassess the previous hold before a reopened ticket can run.
+# Comments and edits do not clear it. Check again under the write lock in case
+# cancellation and reopening both happened while the decomposer was running.
+_TRIAGE_HOLD_ID = """(
+    SELECT CASE WHEN kind = 'reopened' THEN id END FROM task_events WHERE task_id = tasks.id
+    AND kind IN ('reopened', 'specified', 'promoted_manual', 'decomposed')
+    ORDER BY id DESC LIMIT 1
+)"""
+
+
+def sweep_triage_ids(conn: sqlite3.Connection, tenant: Optional[str], *, limit: int = -1) -> list[str]:
+    rows = conn.execute(
+        f"SELECT id FROM tasks WHERE status = 'triage' AND {_TRIAGE_HOLD_ID} IS NULL "
+        "AND (? IS NULL OR tenant = ?) ORDER BY priority DESC, created_at ASC LIMIT ?",
+        (tenant, tenant, limit),
+    )
+    return [row[0] for row in rows]
+
+
+def triage_hold_id(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+    """The exact reopen pending reassessment, independent of audit authorship."""
+    row = conn.execute(f"SELECT {_TRIAGE_HOLD_ID} FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    return row[0] if row else None
+
+
 def specify_triage_task(
     conn: sqlite3.Connection, task_id: str, *, title: Optional[str] = None,
     body: Optional[str] = None, assignee: Optional[str] = None, author: Optional[str] = None,
-    expected: Optional[Task] = None,
+    expected: Optional[Task] = None, reviewed_reopen: Optional[int] = None,
 ) -> bool:
     """Update title/body/assignee (when given) and move ``triage -> todo`` in one
     txn; False when not in triage. Lands in ``todo`` (not ``ready``) so parent
@@ -3840,7 +3808,7 @@ def specify_triage_task(
             "SELECT title, body, assignee FROM tasks WHERE id = ? AND status = 'triage'",
             (task_id,),
         ).fetchone()
-        if existing is None:
+        if existing is None or triage_hold_id(conn, task_id) != reviewed_reopen:
             return False
         if expected is not None and (
             existing["title"] != expected.title or existing["body"] != expected.body
@@ -3874,6 +3842,98 @@ def specify_triage_task(
     return True
 
 
+def _require_quiet_workers(conn: sqlite3.Connection, task_id: str) -> None:
+    """A block closes the run before its submitter and interpreter necessarily exit."""
+    from hermes_cli.kanban_db_dispatch import _worker_exit_confirmed
+    from hermes_cli.kanban_owner_recovery import _host_local_lock
+
+    def require_exit(run, pid, lock, started):
+        refusal = f"cannot change {task_id}: worker exit not confirmed for run {run}"
+        if type(pid) is not int or not 0 < pid <= 2**31 - 1 or not isinstance(lock, str) or not lock:
+            raise ValueError(f"{refusal} (invalid worker identity)")
+        if not _host_local_lock(lock):
+            raise ValueError(f"{refusal} (check PID {pid} on the original host {lock.partition(':')[0]})")
+        if not _worker_exit_confirmed(pid, started):
+            raise ValueError(f"{refusal} (PID {pid} still present, reuse not proven)")
+
+    for run, pid, lock, started in conn.execute(
+        "SELECT id, worker_pid, claim_lock, worker_started_at FROM task_runs "
+        "WHERE task_id=? AND worker_pid IS NOT NULL", (task_id,),
+    ):
+        require_exit(run, pid, lock, started)
+
+    # A reaped submitter says nothing about its interpreter. Scan backwards so
+    # only a later result for this exact binding can establish finalization.
+    results = set()
+    for run, kind, raw in conn.execute(
+        "SELECT run_id, kind, payload FROM task_events WHERE task_id=? "
+        "AND kind IN ('worker_bound','worker_result') ORDER BY id DESC", (task_id,),
+    ):
+        event = _json_dict(raw)
+        pid, lock = event.get("pid"), event.get("claim_lock")
+        valid = run is not None and type(pid) is int and pid > 0 and isinstance(lock, str) and lock
+        if kind == "worker_result":
+            if valid:
+                results.add((run, pid, lock))
+        elif not valid or (run, pid, lock) not in results:
+            require_exit(run, pid, lock, event.get("started_at"))
+
+
+def cancel_task(
+    conn: sqlite3.Connection, task_id: str, *, reason: str,
+    replacement: Optional[str] = None, actor: Optional[str] = None,
+) -> list[str]:
+    """Retire unclaimed work. A replacement is evidence, never a dependency waiver."""
+    if not reason.strip():
+        raise ValueError("cancellation requires a reason")
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT status, tenant, scheduled_until FROM tasks WHERE id = ? "
+            "AND status IN ('triage','todo','scheduled','ready','blocked','review') "
+            "AND current_run_id IS NULL AND claim_lock IS NULL AND worker_pid IS NULL "
+            "AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = tasks.id AND ended_at IS NULL)",
+            (task_id,),
+        ).fetchone()
+        if not row:
+            raise ValueError(f"cannot cancel {task_id}: expected an open task with no active run or claim")
+        _require_quiet_workers(conn, task_id)
+        if replacement is not None:
+            target = conn.execute(
+                "SELECT id FROM tasks WHERE id = ? AND tenant IS ? AND status NOT IN ('archived','cancelled')",
+                (replacement, row["tenant"]),
+            ).fetchone()
+            if not target or _would_cycle(conn, replacement, task_id):
+                raise ValueError("replacement must be a surviving task in the same tenant, not self or a descendant")
+        held = child_ids(conn, task_id)
+        conn.execute("UPDATE tasks SET status = 'cancelled', scheduled_until = NULL WHERE id = ?", (task_id,))
+        _append_event(conn, task_id, "cancelled", {
+            "reason": reason.strip(), "actor": actor, "replacement": replacement,
+            "from": row["status"], "scheduled_until": row["scheduled_until"], "children": held,
+        })
+    notify_task_updated(conn, task_id, ("status",))
+    return held
+
+
+def reopen_cancelled_task(
+    conn: sqlite3.Connection, task_id: str, *, reason: str, actor: Optional[str] = None,
+) -> None:
+    """Require triage to reassess old holds rather than immediately replaying a cancelled job."""
+    if not reason.strip():
+        raise ValueError("reopening requires a reason")
+    with write_txn(conn):
+        cur = conn.execute(
+            "UPDATE tasks SET status = 'triage' WHERE id = ? AND status = 'cancelled' "
+            "AND current_run_id IS NULL AND claim_lock IS NULL AND worker_pid IS NULL", (task_id,),
+        )
+        if cur.rowcount != 1:
+            raise ValueError(f"cannot reopen {task_id}: expected a cancelled task")
+        _require_quiet_workers(conn, task_id)
+        _append_event(conn, task_id, "reopened", {
+            "from": "cancelled", "status": "triage", "reason": reason.strip(), "actor": actor,
+        })
+    notify_task_updated(conn, task_id, ("status",))
+
+
 def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> bool:
     """Archive a task; a *running* task's host-local worker is terminated.
 
@@ -3900,7 +3960,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
         cur = conn.execute(
             "UPDATE tasks SET status = 'archived', "
             "    claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
-            "WHERE id = ? AND status != 'archived'", (task_id,),
+            "WHERE id = ? AND status NOT IN ('archived', 'cancelled')", (task_id,),
         )
         if cur.rowcount != 1:
             return False
@@ -4047,7 +4107,7 @@ def task_age(task: Task) -> dict:
     return {
         "created_age_seconds": now - _c if _c is not None else None,
         "started_age_seconds": now - _s if _s is not None else None,
-        "time_to_complete_seconds": _co - (_s or _c) if _co is not None else None,
+        "time_to_complete_seconds": (_co - _base) if (_co is not None and (_base := _s if _s is not None else _c) is not None) else None,
     }
 
 

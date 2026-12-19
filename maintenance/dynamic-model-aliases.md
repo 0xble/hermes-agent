@@ -46,6 +46,53 @@ Gateway model confirmation and reasoning status use the same `AliasRoute` value 
 
 Preset-local cron fallback metadata and its unused route field are retired. Cron retains its existing explicit `cron.fallback_providers` and pinned-job fallback policy. Named delegation options use the official plugin fallback schema.
 
+## Gateway model picks
+
+A concrete pick takes precedence over a saved alias. A saved alias takes
+precedence over the channel and profile defaults. A running turn retains its
+selection across topic edits. Each new request resolves the held alias against
+the current profile before building the request. An active fallback keeps its
+route. If an alias disappears, the request fails explicitly so the user can
+choose another model.
+
+A positive finite `model.pick_ttl_hours` gives a plain model pick a wall-clock
+deadline. The next turn at or after that deadline clears the pick under the
+routing lock and announces the resolved model once. A timed or one-turn pick
+preserves a held alias. A durable concrete selection replaces it. Explicit
+reasoning overrides take precedence over the alias effort and model defaults.
+
+Automatic activity-based switching is retired. Legacy activity, route and pin
+fields round-trip in stored sessions without affecting model selection.
+Previously saved picks with no deadline remain until changed or reset.
+An existing alias named `attended` remains a manual choice.
+
+Without slash-admin gating, the restricted env path for `/model reset --all`
+accepts a human DM principal listed in the platform or gateway env allowlist.
+It reuses canonical principal matching and platform-only adapter-resolved IDs.
+Role, relay, upstream adapter, bot and pairing-store admission alone do not
+satisfy this path. Pairing approvals mirrored into a configured env allowlist
+count as listed principals after reload, indistinguishable from manually added
+IDs. A wildcard in either env list, or the platform's allow-all flag, disables
+this env path even for an explicitly listed owner.
+
+Explicit slash-admin gating remains authoritative. The pre-existing adapter
+`allow_from` fallback remains unchanged for compatibility. Its wildcard admits
+any DM sender, including bots and non-owners, independently of the env path.
+
+The gateway administrator command `/model reset --all` clears model, role and
+reasoning overrides. An in-flight turn keeps its assignment until it finishes.
+
+Fork patch identities: `model-pick-expiry`, `live-model-preset-roles`.
+Retired fork patch identities: `attended-model-switching`, `quota-routing`.
+
+Background sessions use their configured mapping and ordinary fallback rules.
+The optional pacing experiment no longer assigns a model by quota or records
+provider admissions. Explicit pins and the proxy request class still apply.
+
+Fork-Patch-Backfill: cd3d18e27b6e7bf54a5f3bb22d81c571e3e2e95d; live-model-preset-roles
+
+Contract tests: `tests/gateway/test_model_pick_expiry.py`, `tests/gateway/test_model_role_hold.py`, `tests/gateway/test_model_role_lifecycle.py`, `tests/gateway/test_topic_model_readback.py`, `tests/gateway/test_session_store_lock_io.py`, `tests/tui_gateway/test_tui_gateway_server.py`.
+
 ## Required behavior
 
 - A Kanban card's `--model` (`model_override`) without `--provider` may name a configured alias
@@ -67,7 +114,7 @@ Preset-local cron fallback metadata and its unused route field are retired. Cron
   and fallback chain, which the worker owns as a cross-model chain. A mapping the config no longer
   defines blocks the card (`needs_input`). A card with no mapping and no model pin runs on
   `kanban.default_mapping` and records a `mapping_defaulted` event. A raw `model_override` replaces
-  the mapping's model as an escape hatch. A mapped card is an explicit pin for quota routing.
+  the mapping's model as an escape hatch.
   Brian asked for this on 2026-12-06 (issue #6917). A profile with no roles runs an unpinned card
   on the subagent route instead: `delegation.model` with its provider, effort and
   `fallback_providers`, or the profile's route when `delegation.model` is unset. Brian moved card

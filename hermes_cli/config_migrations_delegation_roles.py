@@ -7,60 +7,6 @@ from hermes_yaml import roundtrip_yaml
 ROLE_SETTINGS = """\
 default: worker
 options:
-  - name: worker
-    description: "Perform mechanically specified edits, extraction/classification from supplied inputs, existing-tool runs and routine summaries with objective checks. Not discovering or reconciling source facts (explorer), novel code (coder), or recommendations/critique (planner); urgency, importance and volume alone do not escalate."
-    provider: custom:openai-proxy
-    model: gpt-6-luna
-    reasoning_effort: low
-    service_tier: normal
-    fallback_providers:
-      - provider: custom:claude-proxy
-        model: claude-haiku-5-5
-        reasoning_effort: low
-      - provider: custom:claude-proxy
-        model: claude-sonnet-5-5
-        reasoning_effort: low
-      - provider: custom:openai-proxy
-        model: muse-wonder-full-1.0
-        reasoning_effort: low
-      - provider: xai-oauth
-        model: grok-4.7
-        reasoning_effort: low
-  - name: explorer
-    description: "Locate, verify and extract facts from files, official sources, pages, photos or screenshots, returning source locations and gaps. Not recommendations or non-code critique (planner), creating pictures (visual), or interface design (designer)."
-    provider: custom:openai-proxy
-    model: gpt-6.1-terra
-    reasoning_effort: medium
-    service_tier: normal
-    fallback_providers:
-      - provider: custom:claude-proxy
-        model: claude-haiku-5-5
-        reasoning_effort: medium
-      - provider: custom:claude-proxy
-        model: claude-sonnet-5-5
-        reasoning_effort: medium
-      - provider: custom:openai-proxy
-        model: muse-wonder-full-1.0
-        reasoning_effort: medium
-      - provider: xai-oauth
-        model: grok-4.7
-        reasoning_effort: medium
-  - name: coder
-    description: "Implement and debug substantive code with tests, including routine multi-file changes, specified UI and standard charts where the design is already settled. Not interface design judgment (designer), demonstrated hard failures or unresolved irreversible execution risk (critical), or code review (AutoReview)."
-    provider: custom:openai-proxy
-    model: gpt-6.1-sol
-    reasoning_effort: high
-    service_tier: normal
-    fallback_providers:
-      - provider: custom:claude-proxy
-        model: claude-sonnet-5-5
-        reasoning_effort: high
-      - provider: custom:openai-proxy
-        model: muse-wonder-full-1.0
-        reasoning_effort: high
-      - provider: xai-oauth
-        model: grok-4.7
-        reasoning_effort: high
   # Claude routes remain disabled until the proxy protects Brian's 25% reserve.
   # - name: critical
   #   description: "Solve unusually hard engineering problems or implement high-consequence changes with unresolved risk to money, production data or security; a prior capable failure is evidence, not a prerequisite. Not routine implementation (coder), read-only synthesis or plan critique (planner), routine summaries (worker), or urgency alone."
@@ -157,6 +103,60 @@ options:
   #     - provider: xai-oauth
   #       model: grok-4.7
   #       reasoning_effort: medium
+  - name: worker
+    description: "Perform mechanically specified edits, extraction/classification from supplied inputs, existing-tool runs and routine summaries with objective checks. Not discovering or reconciling source facts (explorer), novel code (coder), or recommendations/critique (planner); urgency, importance and volume alone do not escalate."
+    provider: custom:openai-proxy
+    model: gpt-6-luna
+    reasoning_effort: low
+    service_tier: normal
+    fallback_providers:
+      - provider: custom:claude-proxy
+        model: claude-haiku-5-5
+        reasoning_effort: low
+      - provider: custom:claude-proxy
+        model: claude-sonnet-5-5
+        reasoning_effort: low
+      - provider: custom:openai-proxy
+        model: muse-wonder-full-1.0
+        reasoning_effort: low
+      - provider: xai-oauth
+        model: grok-4.7
+        reasoning_effort: low
+  - name: explorer
+    description: "Locate, verify and extract facts from files, official sources, pages, photos or screenshots, returning source locations and gaps. Not recommendations or non-code critique (planner), creating pictures (visual), or interface design (designer)."
+    provider: custom:openai-proxy
+    model: gpt-6.1-terra
+    reasoning_effort: medium
+    service_tier: normal
+    fallback_providers:
+      - provider: custom:claude-proxy
+        model: claude-haiku-5-5
+        reasoning_effort: medium
+      - provider: custom:claude-proxy
+        model: claude-sonnet-5-5
+        reasoning_effort: medium
+      - provider: custom:openai-proxy
+        model: muse-wonder-full-1.0
+        reasoning_effort: medium
+      - provider: xai-oauth
+        model: grok-4.7
+        reasoning_effort: medium
+  - name: coder
+    description: "Implement and debug substantive code with tests, including routine multi-file changes, specified UI and standard charts where the design is already settled. Not interface design judgment (designer), demonstrated hard failures or unresolved irreversible execution risk (critical), or code review (AutoReview)."
+    provider: custom:openai-proxy
+    model: gpt-6.1-sol
+    reasoning_effort: high
+    service_tier: normal
+    fallback_providers:
+      - provider: custom:claude-proxy
+        model: claude-sonnet-5-5
+        reasoning_effort: high
+      - provider: custom:openai-proxy
+        model: muse-wonder-full-1.0
+        reasoning_effort: high
+      - provider: xai-oauth
+        model: grok-4.7
+        reasoning_effort: high
 """
 
 # Cron jobs keep Sol as their primary route, then use the same subscription
@@ -212,6 +212,8 @@ def retire_opus_review_fallbacks(config: dict, changes: list[str]) -> None:
 def role_settings():
     # Ruamel preserves absolute comment columns when this block is nested in
     # delegation.backends.model_map. Its option entries start at column 8.
+    # Keep the examples before the first item. Trailing comments can move past
+    # sibling keys when the config writer merges the nested sequence.
     nested = "\n".join("      " + line if line.startswith("  #") else line for line in ROLE_SETTINGS.splitlines())
     return roundtrip_yaml().load(nested)
 

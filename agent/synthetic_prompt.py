@@ -44,7 +44,7 @@ from hermes_cli.loops import (
     _SILENCE_CONTRACT_WAKEUP_PROMPT_WITH_UNTIL_TEMPLATE,
 )
 from tools.delegation_resume import AUTO_RESUME_NOTICE_OPEN
-from tools.process_registry_notifications import (
+from agent.completion_notices.rendering import (
     PROCESS_NOTICE_OPEN, PROCESS_NOTICE_OPENERS, PROCESS_NOTIFICATION_END,
 )
 

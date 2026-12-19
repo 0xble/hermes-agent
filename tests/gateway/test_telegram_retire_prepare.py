@@ -12,19 +12,19 @@ from gateway import telegram_retire as retire
 from gateway.telegram_retire_prepare import closing_note, queue_preparation
 from gateway.telegram_topic_sessions import TopicRequestError
 from gateway.wake import WakeNotAccepted
-from hermes_state import AsyncSessionDB, SessionDB
+from persistence_assembly import open_persistence, profile_scope
 
 
 @pytest.fixture
 def runtime(tmp_path):
-    db = SessionDB(tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     source = SessionSource(platform=Platform.TELEGRAM, chat_id="101", thread_id="17", chat_type="dm",
                            message_id="original")
     state = {"generation": "gen", "phase": "pending", "session_id": "old", "session_key": "old-key"}
     async def accept(event):
         event._gateway_accepted = True
     adapter = SimpleNamespace(handle_message=AsyncMock(side_effect=accept), send=AsyncMock())
-    runner = SimpleNamespace(_session_db=AsyncSessionDB(db), _delivery_adapter_for=lambda _: adapter)
+    runner = SimpleNamespace(persistence=db, _session_db=db, _delivery_adapter_for=lambda _: adapter)
     yield SimpleNamespace(db=db, runner=runner, source=source, state=state, adapter=adapter)
     db.close()
 
@@ -229,7 +229,7 @@ async def test_cap_refused_preparation_leaves_no_dedupe_and_sends_nothing(runtim
     r = runtime
     gw = _bootstrap(monkeypatch, tmp_path)
     # One runner in production: share retire state and the dedupe maps with the gateway double.
-    gw._session_db = r.runner._session_db
+    monkeypatch.setattr(type(gw), "persistence", property(lambda _: r.runner.persistence))
     r.runner._telegram_retire_preparations = gw._telegram_retire_preparations = {}
     r.runner._telegram_retire_prepared_at = gw._telegram_retire_prepared_at = {}
     gw._claim_active_session_slot = lambda _key, _source: (None, "Hermes is at the active session limit (4/4).")
@@ -292,7 +292,7 @@ async def test_spawned_cap_refusal_backs_off_before_adapter_finalizer_reenters(r
 
     r = runtime
     runner = _bootstrap(monkeypatch, tmp_path)
-    runner._session_db = r.runner._session_db
+    monkeypatch.setattr(type(runner), "persistence", property(lambda _: r.runner.persistence))
     runner.config.max_concurrent_sessions = 1
     _occupy_session(runner)
     class RetirementAdapter(WakeAdapter):

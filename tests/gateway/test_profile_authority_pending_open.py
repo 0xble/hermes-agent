@@ -17,13 +17,12 @@ from gateway.session_authorities import SessionAuthorities
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pending_cache", ["store", "runner"])
 async def test_profile_rejoin_joins_the_existing_store_open(tmp_path, monkeypatch, pending_cache):
-    import hermes_state
-    import hermes_state_registry as registry
+    import persistence_assembly
+    from persistence_assembly import close_stores_under, profile_scope
 
     home = (tmp_path / "profiles" / "satellite").resolve()
     home.mkdir(parents=True)
     monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(hermes_state, "DEFAULT_DB_PATH", hermes_state._IMPORT_DEFAULT_DB_PATH)
     with patch.object(SessionStore, "_ensure_loaded"):
         store = SessionStore(sessions_dir=home / "sessions", config=GatewayConfig())
     runner = object.__new__(GatewayRunner)
@@ -31,19 +30,19 @@ async def test_profile_rejoin_joins_the_existing_store_open(tmp_path, monkeypatc
     runner._init_session_db()
     runner.session_authorities = SessionAuthorities(home, multiplexed=True)
     runner.session_runtime_descriptor = {"instance_id": "restored-owner"}
-    first = store._db
-    assert runner._session_db._db is first
-    assert registry.close_all_under(home) == 1  # the snapshot handoff's unserve
+    first = store.persistence
+    assert runner._session_db is first
+    assert close_stores_under(home) == 1  # the snapshot handoff's unserve
 
     entered, release, joining = threading.Event(), threading.Event(), threading.Event()
-    acquire = registry.acquire
+    acquire = persistence_assembly.open_persistence
 
-    def pending_acquire(path):
+    def pending_acquire(scope, **kwargs):
         entered.set()
         assert release.wait(10), "the test must release the existing open"
-        return acquire(path)
+        return acquire(scope, **kwargs)
 
-    monkeypatch.setattr(registry, "acquire", pending_acquire)
+    monkeypatch.setattr(persistence_assembly, "open_persistence", pending_acquire)
     cache = store._db_handle_cache
     get = cache.get
 
@@ -55,14 +54,16 @@ async def test_profile_rejoin_joins_the_existing_store_open(tmp_path, monkeypatc
         return get(path, opener, **kwargs)
 
     monkeypatch.setattr(cache, "get", observe_join)
+    # The snapshot handoff closed every store: the next scoped read opens the store afresh.
+    store._db_handle_cache.close_all(lambda handle: handle.close())
 
-    async def initialize(_runner, *, db, **kwargs):
-        return SimpleNamespace(db=db)
+    async def initialize(_runner, *, persistence, **kwargs):
+        return SimpleNamespace(persistence=persistence)
 
     monkeypatch.setattr("gateway.session_authority.initialize_session_authority", initialize)
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
-            opening = pool.submit(lambda: store._db if pending_cache == "store" else runner._session_db)
+            opening = pool.submit(lambda: store.persistence if pending_cache == "store" else runner._session_db)
             assert await asyncio.to_thread(entered.wait, 10)
             rejoin = asyncio.create_task(_build_profile_authority(runner, "satellite", home, register=False))
             try:
@@ -71,15 +72,17 @@ async def test_profile_rejoin_joins_the_existing_store_open(tmp_path, monkeypatc
                 release.set()
             fresh = await asyncio.wrap_future(opening)
             authority = await rejoin
-        db = getattr(fresh, "_db", fresh)
-        assert authority.db is db and db is not first
-        assert runner._session_db._db is db is store._db
-        assert not runner._session_db_handle_cache.last_error(home / "state.db")
-        shared = registry.acquire(home / "state.db")
+        db = fresh
+        # The authority holds its own reference on the store the pending open produced.
+        assert authority.persistence.serves_same_store(db) and db is not first
+        assert runner._session_db is db is store.persistence
+        assert not runner._session_db_handle_cache.last_error(home)
+        assert not store._db_handle_cache.last_error(home)
+        shared = acquire(profile_scope(home=home))
         try:
-            assert shared is db, "rejoin must not open a second writer"
+            assert shared.serves_same_store(db), "rejoin must not open a second writer"
         finally:
-            registry.release(shared)
+            shared.close()
     finally:
         release.set()
         store.close_all_db_handles()

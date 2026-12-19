@@ -8,6 +8,9 @@ import logging
 import sys
 
 from agent.i18n import t
+from agent.credits_tracker import AgentNotice
+from agent.manual_compression_feedback import summary_blocked_by_data_policy
+from agent.notice_clear import deliver_notice_clear
 from agent.session_activity import ActivityProvenance
 from agent.notice_style import ContextNotice
 
@@ -20,11 +23,17 @@ def deliver_kept_startup_notices(agent) -> None:
     agent's own start, in any process) when someone sees them: the CLI's print sink or a driver's
     ``notice_callback``. A cron run, subagent, curator, kanban worker or background fork leaves them in the
     home for the next such turn: claiming them there would drop them."""
+    from agent.agent_init_plugin_deps import warn_dependency_blocked_plugins
     from agent.side_question_lease import is_unattended_turn
-    if getattr(agent, "suppress_status_output", False) or is_unattended_turn(agent):
+    watched = not (getattr(agent, "suppress_status_output", False) or is_unattended_turn(agent)) and (
+        (getattr(agent, "platform", None) or "cli") == "cli" or bool(getattr(agent, "notice_callback", None)))
+    # Decided here, not at init: a gateway hygiene agent gets its platform and a background-review fork
+    # its _persist_disabled after construction, so at init they look like the user's chat agent.
+    warn_dependency_blocked_plugins(say=(lambda message: agent._emit_startup_warning(message)) if watched else None)
+    if not watched:
         return
-    if (getattr(agent, "platform", None) or "cli") != "cli" and not getattr(agent, "notice_callback", None):
-        return
+    from agent.agent_init_compression_notice import offer_codex_native_compaction
+    offer_codex_native_compaction(agent)
     from hermes_cli.left_core_migration import claim_kept_notices
     for message in claim_kept_notices():
         agent._emit_startup_warning(message)
@@ -41,18 +50,10 @@ class StatusOutputMixin:
         if diagnostic and not self._warning_presentation_enabled():
             return
         print_fn = getattr(self, "_print_fn", None)  # unset while __init__ is still printing
-        if print_fn is None and self._private_turn():
-            # Raw stdout bypasses the privacy log filter and a gateway redirects it to a log
-            # file. Status and warnings still reach the user through status_callback.
-            return
         try:
             (print_fn or print)(*args, **kwargs)
         except (OSError, ValueError):
             pass
-
-    def _private_turn(self) -> bool:
-        from agent.incognito import is_incognito
-        return getattr(self, "incognito", False) is True or is_incognito(getattr(self, "session_id", None))
 
     def _vprint(self, *args, force: bool = False, diagnostic: bool = False, **kwargs):
         """Verbose print — suppressed while tokens are streaming (allowed during tool execution) and after
@@ -183,6 +184,9 @@ class StatusOutputMixin:
         # cooldown + anti-thrash (ineffective) are both "compression blocked".
         if _warn_kind in ("cooldown", "ineffective"):
             self._touch_activity(f"compression blocked ({reason})", provenance=ActivityProvenance.AGENT_COMPRESSION_COOLDOWN)
+        # The refusal's own warning already named the compression-model setting; "/compress to retry" is refused again.
+        if summary_blocked_by_data_policy(getattr(getattr(self, "context_compressor", None), "_last_summary_error", None)):
+            return
         self._emit_warning(CONTEXT_OVERFLOW_BLOCKED_WARNING_TEMPLATE.format(
             tokens=preflight_tokens, threshold=threshold_tokens, reason=reason,
         ))
@@ -204,13 +208,21 @@ class StatusOutputMixin:
         """Reset the blocked-overflow warning dedup so it can re-fire on the next blocked turn."""
         self._last_ctx_overflow_warn = None
 
-    def _emit_notice(self, notice) -> None:
-        """Fire a structured ``AgentNotice`` to the active driver (TUI / CLI)."""
+    def _emit_notice(self, notice: AgentNotice) -> None:
+        """Fire a structured ``AgentNotice`` to the active driver (TUI / CLI). The annotation is the
+        contract the plugin host uses to rebuild a notice a hosted provider sent over the wire."""
         self._call_callback("notice_callback", notice, origin="_emit_notice")
 
-    def _emit_notice_clear(self, key: str) -> None:
-        """Clear a previously-fired sticky notice by ``key`` (e.g. on recovery)."""
-        self._call_callback("notice_clear_callback", key, origin="_emit_notice_clear")
+    def _emit_notice_clear(self, key: str, *, scope: str | None = None) -> None:
+        """Clear a previously-fired sticky notice by ``key``; ``scope`` names what ended
+        (``NotificationClearPayload.scope``: ``session`` | ``account``). Never raises."""
+        cb = getattr(self, "notice_clear_callback", None)
+        if cb is None:
+            return
+        try:
+            deliver_notice_clear(cb, key, scope)
+        except Exception:
+            logger.debug("notice_clear_callback error in _emit_notice_clear", exc_info=True)
 
     def _emit_wait_notice(self, text: str) -> None:
         """Rewrite the live status line (CLI spinner, TUI ``thinking.delta``, gateway activity)
@@ -253,14 +265,15 @@ class StatusOutputMixin:
             buf.clear()
 
     def _emit_pending_fallback_notice(self) -> None:
-        """Surface the one-shot fallback-switch notice on successful recovery: a provider switch is durable
-        state operators must see, unlike the retry chatter ``_clear_status_buffer`` drops. Emitted once, then
-        cleared; on terminal failure the buffered switch line is flushed instead (``_flush_status_buffer``)."""
+        """Surface a fallback switch decided before the turn (the primary's credentials failed while the
+        agent was built) at turn start, before the fallback answers. In-turn switches announce themselves
+        when they happen (``fallback_notice.announce_fallback_switch``). Emitted once, then cleared."""
         notice = getattr(self, "_pending_fallback_notice", None)
         if not notice:
             return
         # Clear before emitting so a (swallowed) callback error can't leave a stale re-emit.
         self._pending_fallback_notice = None
+        from agent.fallback_notice import announce_fallback_switch
         for item in notice if isinstance(notice, list) else [notice]:
             try:
                 self._emit_diagnostic_status(ContextNotice(item))
@@ -270,7 +283,7 @@ class StatusOutputMixin:
 
     def _flush_status_buffer(self) -> None:
         """Emit buffered retry messages — call on terminal failure so the user sees what was tried."""
-        # The buffered trace already carries the switch line; drop the one-shot notice.
+        # A pre-turn switch notice was already shown at turn start; never repeat it after a failure.
         self._pending_fallback_notice = None
         buf = getattr(self, "_retry_status_buffer", None)
         if not buf:

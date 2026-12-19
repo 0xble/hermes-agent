@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT))
 
 def _load(base, source, name, directory):
     path = directory / (name + ".py")
-    path.write_bytes(subprocess.check_output(["git", "show", f"{base}:{source}"], cwd=ROOT))
+    path.write_bytes(subprocess.check_output(["git", "show", f"{base}:{source}"], cwd=ROOT, timeout=30))
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
@@ -41,45 +41,48 @@ def _spin(stop, ready):
 
 
 def _case(directory, base, rounds, loaded):
-    from agent import transcript_repair
-    from hermes_state import SessionDB
-    from hermes_state_messages import SessionMessagesMixin
-    from hermes_state_write_metrics import current_write_metrics
+    from hermes_state_write_metrics import current_write_metrics, timed_write_phase
+    from persistence.sqlite.conversation._store import messages as transcript, transcript_repair
+    from persistence.sqlite.conversation._store.sessions import create_session
+    from persistence_assembly import open_persistence, profile_scope
 
-    old_insert = _load(base, "hermes_state_messages.py", "baseline_messages", directory).SessionMessagesMixin._insert_message_rows
-    old_hash = _load(base, "agent/transcript_repair.py", "baseline_repair", directory).transcript_row_snapshot
-    new_insert, new_hash = SessionMessagesMixin._insert_message_rows, transcript_repair.transcript_row_snapshot
+    prefix = "persistence/sqlite/conversation/_store/"
+    old = _load(base, prefix + "messages.py", "baseline_messages", directory)
+    old_insert = timed_write_phase("insert_incl_fts")(old._insert_message_rows)
+    baseline = _load(base, prefix + "transcript_repair.py", "baseline_repair", directory)
+    assert baseline._OWNED_COLUMNS == transcript_repair._OWNED_COLUMNS
+    old_hash = baseline.transcript_row_snapshot
+    new_insert, new_hash = transcript._insert_message_rows, transcript_repair.transcript_row_snapshot
     variants = {"before": (old_insert, old_hash), "batch_only": (new_insert, old_hash),
                 "hash_only": (old_insert, new_hash), "after": (new_insert, new_hash)}
-    path = directory / ("loaded.sqlite" if loaded else "idle.sqlite")
-    db = SessionDB(path)
+    store = open_persistence(profile_scope(home=directory / ("loaded" if loaded else "idle")))
+    db = store._bound_store().holder()
+    reconcile = transcript._reconcile_display_orders
     samples = {name: [] for name in variants}
     try:
-        assert db._fts_cjk_available, "matched benchmark requires the native third index"
-        db.create_session("s", source="synthetic")
-        db.append_messages_batch("s", [
+        create_session(db, "s", source="synthetic")
+        transcript.append_messages_batch(db, "s", [
             {"role": "assistant" if i % 2 else "user", "content": f"benchword 日本語検索 {i} " + "x" * 4096,
              "reasoning_content": "r" * 4096 if i % 2 else None, "timestamp": 1700000000 + i}
             for i in range(400)])
         db._write_sql("UPDATE messages SET active=0, compacted=1 WHERE id <= 200")
         initial = [tuple(row) for row in db._read_all("SELECT id, active, compacted, display_identity, display_order FROM messages ORDER BY id")]
-        tail = db.get_messages_as_conversation("s", include_row_ids=True)
+        tail = transcript.get_messages_as_conversation(db, "s", include_row_ids=True)
         template = [{"role": "user", "content": "benchword freshsummary 日本語検索", "timestamp": 1800000000,
                      "_compressed_summary": True, "message_uid": "a" * 32}, *tail]
-        reconcile = db._reconcile_display_orders
         seen = []
 
-        def observe(conn, sid, plan=None):
+        def observe(holder, conn, sid, plan=None):
             seen.append(current_write_metrics.get())
-            return reconcile(conn, sid, plan)
+            return reconcile(holder, conn, sid, plan)
 
-        db._reconcile_display_orders = observe
+        transcript._reconcile_display_orders = observe
         expected = None
         for iteration in range(-1, rounds):
             order = list(variants) if iteration % 2 == 0 else list(reversed(variants))
             for name in order:
                 insert, digest = variants[name]
-                db._insert_message_rows = insert.__get__(db)
+                transcript._insert_message_rows = insert
                 transcript_repair.transcript_row_snapshot = digest
                 messages = copy.deepcopy(template)
                 stop, ready = threading.Event(), threading.Event()
@@ -89,13 +92,14 @@ def _case(directory, base, rounds, loaded):
                     ready.wait()
                 started = time.perf_counter()
                 try:
-                    db.archive_and_compact("s", messages, watermark=400, tail_count=200)
+                    transcript.archive_and_compact(db, "s", messages, watermark=400, tail_count=200)
                     api_ms = (time.perf_counter() - started) * 1000
                 finally:
                     stop.set()
                     if thread:
                         thread.join()
-                metrics = seen[-1]
+                assert len(seen) == 1
+                metrics = seen.pop()
                 sample = {"hold_ms": 1000 * (metrics.phases["callback_total"] + metrics.phases["commit"]),
                           "insert_ms": 1000 * metrics.phases["insert_incl_fts"],
                           "per_row_ms": 1000 * metrics.phases["insert_incl_fts"] / 201,
@@ -109,7 +113,7 @@ def _case(directory, base, rounds, loaded):
                 for row, msg in zip(active, messages):
                     assert row["id"] == msg["_row_id"]
                     assert msg["_db_row_snapshot"] == digest(row)
-                for table in ("messages_fts", "messages_fts_trigram", "messages_fts_cjk"):
+                for table in ("messages_fts", "messages_fts_trigram"):
                     ids = [row[0] for row in db._read_all(f"SELECT rowid FROM {table} WHERE {table} MATCH 'benchword' ORDER BY rowid")]
                     assert ids == [row["id"] for row in rows]
                     db._write_sql(f"INSERT INTO {table}({table}, rank) VALUES('integrity-check', 1)")
@@ -130,8 +134,10 @@ def _case(directory, base, rounds, loaded):
             for name, values in samples.items()}}
     finally:
         transcript_repair.transcript_row_snapshot = new_hash
-        db.close()
-        assert sum(p.stat().st_size for p in directory.glob("*.sqlite*")) < 1024 ** 3
+        transcript._insert_message_rows = new_insert
+        transcript._reconcile_display_orders = reconcile
+        store.close()
+        assert sum(p.stat().st_size for p in directory.rglob("state.db*")) < 1024 ** 3
 
 
 def main():
@@ -142,20 +148,20 @@ def main():
     args = parser.parse_args()
     if args.rounds < 3:
         parser.error("at least 3 measured rounds required")
-    with tempfile.TemporaryDirectory(prefix="compaction-insert-", dir=os.environ["TMPDIR"]) as temp:
+    base = subprocess.check_output(
+        ["git", "rev-parse", "--verify", "--end-of-options", args.baseline + "^{commit}"],
+        cwd=ROOT, text=True, timeout=30,
+    ).strip()
+    with tempfile.TemporaryDirectory(prefix="compaction-insert-") as temp:
         directory = Path(temp)
         # Bind isolation BEFORE any Hermes import, just like the test fixtures.
         os.environ["HERMES_HOME"] = str(directory / "home")
         os.environ["HERMES_TEST_ISOLATION"] = os.environ["HERMES_HOME"]
-        library = directory / "home" / "lib" / "libfts5_cjk.so"
-        library.parent.mkdir(parents=True)
-        subprocess.run(["gcc", "-shared", "-fPIC", "-O2", f"-I{ROOT / 'native/fts5_cjk/vendor'}",
-                        str(ROOT / "native/fts5_cjk/fts5_cjk.c"), "-o", str(library)], check=True)
         logging.getLogger("hermes_state").setLevel(logging.ERROR)
-        result = {"baseline": args.baseline, "python": sys.version, "sqlite": sqlite3.sqlite_version,
+        result = {"baseline": base, "python": sys.version, "sqlite": sqlite3.sqlite_version,
                   "platform": platform.platform(), "switchinterval": sys.getswitchinterval(),
                   "rows": 201, "rounds": args.rounds,
-                  "cases": [_case(directory, args.baseline, args.rounds, loaded) for loaded in (False, True)]}
+                  "cases": [_case(directory, base, args.rounds, loaded) for loaded in (False, True)]}
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps({"summary": [{"loaded": case["loaded"], "summary": case["summary"]} for case in result["cases"]]}, indent=2))
 

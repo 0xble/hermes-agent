@@ -1,9 +1,7 @@
-"""Cron's standalone delivery lane: the out-of-process send for a target the live adapter did not
-deliver, and the delivery-ledger hand-off for a payload both lanes failed (#125363, #127187).
+"""Send out of process when the live adapter could not deliver.
 
-Split out of ``cron.scheduler_delivery``, which imports these names and remains the seam: its
-``_deliver_standalone`` reads them as module globals, and this module reads the facade's
-``_get_standalone_send_timeout`` late-bound, so patching ``cron.scheduler_delivery`` still works.
+The delivery facade resolves the timeout at call time. Its reconnect module
+owns handoff to the delivery ledger after both lanes fail.
 """
 
 from __future__ import annotations
@@ -11,22 +9,17 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextvars
-import functools
 import logging
 from typing import TYPE_CHECKING, Any, Optional
+
+from gateway.session_context import mask_session_context
 
 if TYPE_CHECKING:
     from cron.scheduler_delivery import _TargetDelivery
 
 logger = logging.getLogger("cron.scheduler")
 
-# Live-lane rejections an adapter returns BEFORE sending anything (no client while it rebuilds): the
-# only ones whose ``retryable`` proves the chat has nothing yet. ``SendResult.retryable`` alone means
-# "can try again" and is also set after a failed POST that may have landed (QQBot ``_send_chunk``,
-# Teams, Slack), so it never licenses a full replay by itself.
-_PRE_SEND_LIVE_REJECTIONS = frozenset({"Not connected"})
-
-
+@mask_session_context()
 def _standalone_send(
     t: _TargetDelivery, content: str, media_files: list, *, copy_block: bool = False) -> tuple[Any, Optional[str]]:
     """Run the standalone sender for one target: ``(result, None)`` or ``(None, error)`` (already
@@ -56,6 +49,7 @@ def _standalone_send(
 
     def _failed(e) -> tuple[None, str]:
         msg = f"delivery to {t.where} failed: {e}"
+        logger.error("Job '%s': %s", job["id"], msg, exc_info=e)
         # An exception escaping the sender says nothing about what already went out, unless it
         # proves the request never left.
         from gateway.platforms._shared import request_never_left
@@ -110,74 +104,6 @@ def _standalone_send(
     except Exception as e:
         logger.error("Job '%s': delivery to %s failed: %s", job["id"], t.where, e, exc_info=True)
         return _failed(e)
-
-
-def _queue_for_live_reconnect(
-    t: _TargetDelivery, content: str, media_files: list, delivery_errors: list,
-    *, copy_blocks: list[str] | None = None,
-) -> None:
-    """Hand a payload the live lane rejected retryably and the standalone lane then definitively
-    failed (or provably could not attempt) to the delivery ledger, as a failed row owned by the
-    adapter that rejected it: the post-reconnect sweep / retry timer redelivers it (#125363).
-    Retryable = the reconnect-only ``send_path_degraded`` string, or a pre-send rejection
-    (``_PRE_SEND_LIVE_REJECTIONS``) the adapter itself marked retryable (``SendResult.retryable``
-    carried on ``DeliverySendError``) — e.g. Telegram's "Not connected" while the bot client
-    rebuilds; the same wording with ``retryable=False`` is a permanent fatal. Only reached when the standalone
-    lane proved nothing was sent (a sender dict's explicit ``retryable``, or a failure before the
-    sender ran); a timeout, a lost answer or a partial send is NOT queued, so a replay cannot
-    duplicate. The ledger carries text only; dropped attachments are reported."""
-    try:
-        from gateway.delivery_ledger import (
-            compute_obligation_id, is_reconnect_only, ledger_enabled, mark_failed, record_obligation)
-        retryable_live_rejection = is_reconnect_only(t.live_error) or (
-            t.live_retryable is True and t.live_error in _PRE_SEND_LIVE_REJECTIONS)
-        if not retryable_live_rejection or not ledger_enabled():
-            return
-        session_key = f"cron:{t.platform_name}:{t.chat_id}" + (f":{t.thread_id}" if t.thread_id else "")
-        job_ref = f"job:{t.job.get('id', '?')}"
-        rows = [(job_ref, content)] if content else []
-        from gateway.copy_blocks import wrap_copy_block
-        rows += [(f"{job_ref}#copy{index}", wrap_copy_block(block))
-                 for index, block in enumerate(copy_blocks or [])]
-        for message_ref, queued_content in rows:
-            obligation_id = compute_obligation_id(session_key, message_ref, queued_content)
-            record_obligation(
-                obligation_id=obligation_id, session_key=session_key, platform=t.platform_name,
-                chat_id=str(t.chat_id), thread_id=t.thread_id, content=queued_content,
-                adapter_profile=getattr(getattr(t.transport, "adapter", None), "_owner_profile", None))
-            mark_failed(obligation_id, str(t.live_error))
-        # Arm the in-process drain: this row lands in ``pending_retries`` (backoff tier 0, due in
-        # ~30s), but the only arming sites for the flood worker are boot adoption and the
-        # agent-reply finalizer — cron enters neither, so without this a retryable-marked row on
-        # an adapter that never reconnects waits for the next boot's sweep (#127188 review).
-        # Idempotent per (platform, profile): an already-parked worker is just woken to re-scan
-        # deadlines in case this row is due sooner. Marshal onto the gateway loop — the cron
-        # worker runs on its own thread without one.
-        adapter = getattr(t.transport, "adapter", None)
-        schedule = getattr(getattr(adapter, "gateway_runner", None), "_schedule_flood_redelivery", None)
-        loop = getattr(t, "loop", None)
-        if callable(schedule) and loop is not None:
-            loop.call_soon_threadsafe(
-                functools.partial(
-                    schedule, t.platform_name,
-                    profile=getattr(adapter, "_owner_profile", None)))
-    except Exception:
-        logger.warning("Job '%s': could not queue %s for post-reconnect redelivery",
-                       t.job.get("id"), t.where, exc_info=True)
-        return
-    row_count = len(rows)
-    if is_reconnect_only(t.live_error) or t.live_retryable is True:
-        row_label = "row" if row_count == 1 else "rows"
-        note = f"queued {row_count} delivery {row_label} for {t.where} for redelivery once the live adapter reconnects"
-    elif row_count == 1 and content:
-        note = f"queued text for {t.where} for redelivery once the live adapter reconnects"
-    else:
-        row_label = "row" if row_count == 1 else "rows"
-        note = f"queued {row_count} delivery {row_label} for {t.where} for redelivery once the live adapter reconnects"
-    if media_files:
-        note += f" ({len(media_files)} attachment(s) not queued)"
-    logger.warning("Job '%s': %s", t.job.get("id"), note)
-    delivery_errors.append(note)
 
 
 # Late-bound (see module docstring): the facade imports this module, so these load after it.

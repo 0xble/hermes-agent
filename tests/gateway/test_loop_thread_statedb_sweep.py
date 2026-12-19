@@ -59,7 +59,7 @@ def _source(**overrides) -> SessionSource:
 
 @pytest.fixture
 def lane(tmp_path, monkeypatch):
-    """A real runner on an attended-routing profile (the production per-turn path)."""
+    """A real runner with an older profile on the production per-turn path."""
     home = tmp_path / "owner"
     home.mkdir()
     cfg = {"model": {"default": "base", "provider": "baseline", "attended": {
@@ -78,7 +78,7 @@ def lane(tmp_path, monkeypatch):
     monkeypatch.setattr("gateway.run._resolve_runtime_agent_kwargs_for_provider", lambda provider, **_: {
         "provider": provider, "api_key": "fixture", "api_mode": "chat_completions",
     })
-    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda _: None)
+    monkeypatch.setattr("gateway.run._credential_pool_for_provider", lambda provider, target_model=None, base_url=None: None)
     monkeypatch.setattr("gateway.run._resolve_gateway_model",
                         lambda config=None: (config or cfg)["model"]["default"])
     yield SimpleNamespace(runner=runner, source=source, key=entry.session_key, cfg=cfg)
@@ -88,10 +88,10 @@ def lane(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_attended_route_resolution_reads_route_state_off_the_loop(lane, monkeypatch):
+async def test_session_override_lookup_stays_off_the_loop(lane, monkeypatch):
     store = lane.runner.session_store
-    route_active = _Probe(True)
-    monkeypatch.setattr(store, "get_attended_route_active", route_active)
+    route_active = _Probe(None)
+    monkeypatch.setattr(store, "get_model_override", route_active)
     loop_thread = _arm()
     await lane.runner._resolve_session_agent_runtime_async(
         source=lane.source, session_key=lane.key, user_config=copy.deepcopy(lane.cfg))
@@ -154,7 +154,7 @@ async def test_topic_retire_request_reads_binding_off_the_loop():
 
     peek = _Probe(None)
     runner = SimpleNamespace(
-        _session_db=SimpleNamespace(get_meta=AsyncMock(return_value=None)),
+        persistence=SimpleNamespace(aio=SimpleNamespace(state_meta=SimpleNamespace(get=AsyncMock(return_value=None)))),
         session_store=SimpleNamespace(peek_session_id=peek),
         _session_key_for_source=lambda source: "agent:main:telegram:dm:123:9",
     )
@@ -170,7 +170,7 @@ async def test_topic_existence_check_reads_routing_off_the_loop():
 
     peek = _Probe("sess")
     runner = SimpleNamespace(
-        _session_db=None, session_store=SimpleNamespace(peek_session_id=peek),
+        _sync_session_db=lambda: None, session_store=SimpleNamespace(peek_session_id=peek),
         _session_key_for_source=lambda source: "k",
     )
     loop_thread = _arm()
@@ -232,13 +232,12 @@ async def test_delivery_validates_automation_topic_off_the_loop(tmp_path, metada
 
 
 @pytest.mark.asyncio
-async def test_role_hold_without_attended_routing_reads_route_state_off_the_loop(lane, monkeypatch):
+async def test_saved_role_lookup_stays_off_the_loop(lane, monkeypatch):
     cfg = {"model": {"default": "base", "provider": "baseline"},
            "model_aliases": {"fast": {"model": "first", "provider": "provider-a"}}}
     (lane.runner._resolve_profile_home_for_source(lane.source) / "config.yaml").write_text(yaml.safe_dump(cfg))
-    await lane.runner._set_session_model_role(lane.key, "fast")
-    route_active = _Probe(True)
-    monkeypatch.setattr(lane.runner.session_store, "get_attended_route_active", route_active)
+    route_active = _Probe("fast")
+    monkeypatch.setattr(lane.runner.session_store, "get_model_role", route_active)
     loop_thread = _arm()
     await lane.runner._resolve_session_agent_runtime_async(
         source=lane.source, session_key=lane.key, user_config=cfg)
@@ -332,14 +331,14 @@ async def test_hygiene_gate_waits_for_a_cooldown_scheduled_by_an_unwinding_attem
     assert "sid" not in runner._hygiene_pending_cooldowns
 
 
-def test_failure_streak_does_not_resurrect_an_evicted_session(tmp_path):
+def test_failure_streak_does_not_resurrect_an_evicted_session(tmp_path, monkeypatch):
     from gateway.run import _hygiene_cooldown_for_failure
-    from hermes_state import SessionDB
+    from persistence_assembly import open_persistence, profile_scope
 
     runner = object.__new__(GatewayRunner)
-    db = SessionDB(db_path=tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     try:
-        runner._session_db = db
+        monkeypatch.setattr(GatewayRunner, "persistence", db)
         assert _hygiene_cooldown_for_failure(runner, "agent:main:telegram:dm:9", 300.0) == 300.0
         assert runner._peek_session_state("agent:main:telegram:dm:9") is None
         assert _hygiene_cooldown_for_failure(runner, "agent:main:telegram:dm:9", 300.0) == 900.0

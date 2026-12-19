@@ -14,6 +14,7 @@ from datetime import datetime, timezone, UTC
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
+from browser import session_lifecycle
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 from tools.browser_tool_origin import origin as _bt
 from tools import browser_tool_cdp as _cdp
@@ -64,7 +65,7 @@ def _best_effort(label: str, fn) -> None:
 
 
 def _stop_all_lightpanda() -> None:
-    from tools.browser_lightpanda import stop_all_lightpanda
+    from browser.lightpanda import stop_all_lightpanda
     stop_all_lightpanda()
 
 
@@ -312,7 +313,7 @@ def _terminate_verified_daemon(daemon_pid: int, session_name: str, log) -> bool:
     between check and kill is refused); False (logged via ``log``) when no fingerprint.
     Raises on OS errors."""
     from gateway.status import get_process_start_time
-    from tools.process_registry import ProcessRegistry
+    from terminal_backends.process_registry import ProcessRegistry
     daemon_start = get_process_start_time(daemon_pid)
     if daemon_start is None:
         log("Refusing to reap browser daemon PID %d (session %s): no start-time fingerprint available",
@@ -385,7 +386,7 @@ def _reap_orphaned_browser_sessions():
     # Lightpanda servers keep their own records (no socket dir); sweep them with the
     # same owner-liveness rule BEFORE the daemon scan, which may return early.
     def _reap_lp():
-        from tools.browser_lightpanda import reap_orphaned_lightpanda
+        from browser.lightpanda import reap_orphaned_lightpanda
         reap_orphaned_lightpanda()
     _best_effort("Lightpanda orphan reap", _reap_lp)
 
@@ -752,7 +753,7 @@ def _cleanup_single_browser_session(task_id: str) -> None:
     # accept one and would make _get_session_info() renew the session mid-cleanup.
     if (session_info.get("features") or {}).get("lightpanda"):
         try:
-            from tools.browser_lightpanda import stop_lightpanda
+            from browser.lightpanda import stop_lightpanda
             stop_lightpanda(session_info.get("session_name", ""))
         except Exception as e:
             _bt.logger.warning("lightpanda stop failed for task %s: %s", task_id, e)
@@ -779,23 +780,16 @@ def _cleanup_single_browser_session(task_id: str) -> None:
 
 
 def cleanup_profile_browsers(home_key: str) -> None:
-    """Close one profile home's browser sessions, CDP supervisors and harness daemons, and drop its
-    cached config slots (``/browser connect`` on a multiplexed gateway). Other profiles' browsers stay."""
+    session_lifecycle.cleanup_profile_browsers(home_key)
+
+
+def cleanup_profile_sessions(home_key: str) -> None:
+    """Release this backend's handles through its protected, task-aware close path."""
     with _bt._cleanup_lock:
         task_ids = [task for task, info in _bt._active_sessions.items() if info.get("home_key") == home_key]
     for task_id in task_ids:
         _cleanup_single_browser_session(task_id)
         _drop_last_active_binding(task_id)
-
-    def _stop_supervisors():
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
-        SUPERVISOR_REGISTRY.stop_home(home_key)
-    _best_effort("CDP supervisor stop", _stop_supervisors)
-
-    def _stop_harness():
-        from tools.browser_use_cli import stop_harness_daemons
-        stop_harness_daemons(home_key)
-    _best_effort("Browser Use harness daemon stop", _stop_harness)
     for cache in ("_cached_command_timeout", "_cached_snapshot_threshold"):
         with contextlib.suppress(AttributeError, TypeError):
             getattr(_bt, cache).pop(home_key, None)
@@ -809,7 +803,7 @@ def cleanup_all_browsers() -> None:
         cleanup_browser(task_id)
 
     try:  # tear down CDP supervisors so background threads exit
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
+        from browser.supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
         SUPERVISOR_REGISTRY.stop_all()
     except Exception:
         pass

@@ -9,6 +9,7 @@ _REPO = Path(__file__).resolve().parents[2]
 
 
 def test_gateway_files_have_messaging_dependencies_and_required_shard_coverage():
+    # POSIX form: the workflow and classify_changes name files with "/" on every host.
     gateway_files = {
         path.relative_to(_REPO).as_posix()
         for path in (_REPO / "tests" / "gateway").rglob("test_*.py")

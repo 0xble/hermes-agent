@@ -2,10 +2,12 @@
 
 Split out of ``tools/browser_tool.py``. Facade-owned state is read through ``_bt`` (``tools.browser_tool``, resolved per call) — no import cycle."""
 
-import contextlib
-import os
-import threading
-from typing import Optional, Tuple
+from browser.session_cdp import (
+    env_cdp_url as env_cdp_url,
+    live_cdp_generation as live_cdp_generation,
+    live_cdp_override as live_cdp_override,
+    set_live_cdp_override as set_live_cdp_override,
+)
 
 from agent.proxy_bypass import loopback_request_kwargs
 from tools.browser_tool_origin import origin_module as _origin
@@ -49,63 +51,6 @@ def _resolve_cdp_override(cdp_url: str) -> str:
     return raw
 
 
-# Live ``/browser connect`` endpoints, one per profile home (``hermes_home_key()``): a multiplexed
-# gateway serves every profile from this process, so a process-wide value would reach them all.
-_live_overrides: dict[str, str] = {}
-_live_overrides_lock = threading.Lock()
-
-
-def live_cdp_override() -> str:
-    """The current profile's live ``/browser connect`` endpoint, or "".
-
-    On a multiplexed gateway a context with no profile bound (a bare ``threading.Thread`` or stdlib
-    executor that did not copy the caller's context) answers "" rather than the launch profile's
-    endpoint, the way ``get_secret`` fails closed. Single-profile processes are unchanged."""
-    from agent.secret_scope import is_multiplex_active
-    from hermes_constants import get_hermes_home_override, hermes_home_key
-    if get_hermes_home_override() is None and is_multiplex_active():
-        return ""
-    with _live_overrides_lock:
-        return _live_overrides.get(hermes_home_key(), "")
-
-
-def set_live_cdp_override(url: Optional[str]) -> None:
-    """Set (or with a falsy ``url`` clear) the current profile's live endpoint and bump its generation."""
-    from hermes_constants import hermes_home_key
-    key = hermes_home_key()
-    with _live_overrides_lock:
-        if url:
-            _live_overrides[key] = url
-        else:
-            _live_overrides.pop(key, None)
-        _live_generations[key] = _live_generations.get(key, 0) + 1
-
-
-# Per-profile count of live-endpoint publishes. A browser session records the value it saw before
-# resolving its endpoint; ``_get_session_info`` closes one whose profile published in between (it may
-# have resolved the old URL after ``/browser connect``'s second reap had already run).
-_live_generations: dict[str, int] = {}
-
-
-def live_cdp_generation(home_key: Optional[str] = None) -> int:
-    """The current (or ``home_key``'s) profile's live-endpoint generation."""
-    from hermes_constants import hermes_home_key
-    with _live_overrides_lock:
-        return _live_generations.get(home_key or hermes_home_key(), 0)
-
-
-def env_cdp_url() -> str:
-    """``BROWSER_CDP_URL`` from this profile's secret scope. A routed profile (multiplex, or a scope
-    bound for another home) reads only its own ``.env``: ``os.environ`` holds the launch profile's
-    value. Single-profile reads fall through to ``os.environ`` as before (``get_secret``)."""
-    from agent.secret_scope import current_secret_scope, get_secret, serves_routed_profile
-    if serves_routed_profile():
-        value = (current_secret_scope() or {}).get("BROWSER_CDP_URL")
-    else:
-        value = get_secret("BROWSER_CDP_URL")
-    return (value or "").strip()
-
-
 def _get_cdp_override_raw() -> str:
     """Return the *configured* CDP override without any network I/O.
 
@@ -133,7 +78,7 @@ def _get_dialog_policy_config() -> tuple[str, float]:
     """Read ``browser.dialog_policy`` + ``browser.dialog_timeout_s``; supervisor defaults when absent/invalid."""
     _bt = _origin()
     # Deferred so browser_tool imports in minimal environments.
-    from tools.browser_supervisor_dialogs import DEFAULT_DIALOG_POLICY, DEFAULT_DIALOG_TIMEOUT_S, _VALID_POLICIES
+    from browser.supervisor_dialogs import DEFAULT_DIALOG_POLICY, DEFAULT_DIALOG_TIMEOUT_S, _VALID_POLICIES
     policy, timeout_s = DEFAULT_DIALOG_POLICY, DEFAULT_DIALOG_TIMEOUT_S
     try:
         from hermes_cli.config import read_raw_config
@@ -179,7 +124,7 @@ def _ensure_cdp_supervisor(task_id: str) -> None:
     if not cdp_url:
         return
     try:
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
+        from browser.supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
         policy, timeout_s = _get_dialog_policy_config()
         SUPERVISOR_REGISTRY.get_or_start(task_id=task_id, cdp_url=cdp_url, dialog_policy=policy, dialog_timeout_s=timeout_s)
     except Exception as exc:
@@ -189,7 +134,7 @@ def _ensure_cdp_supervisor(task_id: str) -> None:
 def _stop_cdp_supervisor(task_id: str) -> None:
     """Stop the CDP supervisor for ``task_id`` if one exists. No-op otherwise."""
     try:
-        from tools.browser_supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
+        from browser.supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
         SUPERVISOR_REGISTRY.stop(task_id)
     except Exception as exc:
         _origin().logger.debug("CDP supervisor stop for task=%s failed (non-fatal): %s", task_id, exc)

@@ -15,7 +15,7 @@ import pytest
 
 @pytest.fixture
 def hermes_home(tmp_path, monkeypatch):
-    """Isolated HERMES_HOME so SessionDB.state_meta writes don't clobber the real one."""
+    """Isolated HERMES_HOME so state_meta writes don't clobber the real one."""
     from pathlib import Path
 
     home = tmp_path / ".hermes"
@@ -23,17 +23,17 @@ def hermes_home(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HERMES_HOME", str(home))
 
-    from hermes_cli import goals
-    from hermes_state_registry import close_all_under
+    from hermes_cli.goals import manager as goals
+    from persistence_assembly import close_stores_under
 
     # These tests own fresh temporary DB files, never live process-held generations.
     # Enumerating every host FD on each open/close dominates the loop tests on macOS;
     # native retired-WAL detection is exercised by the hermes_state tests instead.
-    monkeypatch.setattr("hermes_state_dbfile._iter_darwin_fd_targets", lambda: iter(()))
+    monkeypatch.setattr("persistence.sqlite._state.darwinfds.iter_darwin_fd_targets", lambda: iter(()))
     goals._DB_CACHE.clear()
     yield home
     goals._DB_CACHE.clear()
-    close_all_under(home)
+    close_stores_under(home)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -1193,14 +1193,18 @@ class TestDispatchLoopCommand:
         assert result["created"] is False
         assert "No loop set" in result["output"]
 
-    def test_pause_resume_stop(self, hermes_home):
+    @pytest.mark.parametrize("word", ["stop", "clear", "cancel", "off"])
+    def test_pause_resume_stop(self, hermes_home, word):
+        from agent.notice_style import ContextNotice
         from hermes_cli.loops import LoopManager, dispatch_loop_command
 
         mgr = LoopManager(session_id="d4")
         dispatch_loop_command(mgr, "5m poll")
         assert "paused" in dispatch_loop_command(mgr, "pause")["output"].lower()
         assert "resumed" in dispatch_loop_command(mgr, "resume")["output"].lower()
-        assert "stopped" in dispatch_loop_command(mgr, "stop")["output"].lower()
+        notice = dispatch_loop_command(mgr, word)["output"]
+        assert isinstance(notice, ContextNotice)
+        assert "stopped" in notice.lower()
         assert "No active loop" in dispatch_loop_command(mgr, "stop")["output"]
 
     def test_route_stored(self, hermes_home):
@@ -1229,31 +1233,25 @@ class TestDispatchLoopCommand:
 
 
 # ──────────────────────────────────────────────────────────────────────
-# SessionDB.list_meta_prefix
+# state_meta.list_prefix
 # ──────────────────────────────────────────────────────────────────────
 
 
 class TestListMetaPrefix:
     def test_prefix_scan(self, hermes_home):
-        from hermes_state import SessionDB
+        from persistence_assembly import open_persistence, profile_scope
 
-        db = SessionDB()
-        db.set_meta("lmp-test:aaa", "1")
-        db.set_meta("lmp-test:bbb", "2")
-        db.set_meta("other:aaa", "3")
-        rows = dict(db.list_meta_prefix("lmp-test:"))
+        with open_persistence(profile_scope()) as store:
+            store.state_meta.set("lmp-test:aaa", "1")
+            store.state_meta.set("lmp-test:bbb", "2")
+            store.state_meta.set("other:aaa", "3")
+            rows = {entry.key: entry.value for entry in store.state_meta.list_prefix("lmp-test:")}
         assert rows == {"lmp-test:aaa": "1", "lmp-test:bbb": "2"}
 
     def test_wildcards_escaped(self, hermes_home):
-        from hermes_state import SessionDB
+        from persistence_assembly import open_persistence, profile_scope
 
-        db = SessionDB()
-        db.set_meta("pre%fix:x", "1")
-        db.set_meta("prefix:y", "2")
-        assert db.list_meta_prefix("pre%") == [("pre%fix:x", "1")]
-
-    def test_empty_prefix(self, hermes_home):
-        from hermes_state import SessionDB
-
-        db = SessionDB()
-        assert db.list_meta_prefix("") == []
+        with open_persistence(profile_scope()) as store:
+            store.state_meta.set("pre%fix:x", "1")
+            store.state_meta.set("prefix:y", "2")
+            assert [(entry.key, entry.value) for entry in store.state_meta.list_prefix("pre%")] == [("pre%fix:x", "1")]

@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from tools.process_registry import ProcessRegistry, ProcessSession
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
 
 def _python_command(source):

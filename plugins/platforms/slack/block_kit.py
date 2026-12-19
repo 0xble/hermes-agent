@@ -296,7 +296,7 @@ def _list_block(items: list[tuple[int, bool, str, int]]) -> Block:
     cur_key: Optional[tuple[int, bool]] = None
     for indent, ordered, text, number in items:
         key = (indent, ordered)
-        if key != cur_key:
+        if cur is None or key != cur_key:
             cur = {
                 "type": "rich_text_list",
                 "style": "ordered" if ordered else "bullet",

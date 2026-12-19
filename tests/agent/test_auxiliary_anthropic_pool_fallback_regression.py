@@ -18,7 +18,69 @@ a temporarily dead pool entry must never hard-fail when a valid standalone
 credential exists.
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import pytest
+
+
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("configured", [False, True])
+@pytest.mark.parametrize("selection", ["matching", "wrong", "empty", "standalone"])
+def test_auxiliary_pool_respects_the_selected_endpoint(monkeypatch, configured, selection, cached):
+    from agent import auxiliary_client as aux
+
+    proxy = "http://127.0.0.1:8787"
+    direct = SimpleNamespace(base_url="https://api.anthropic.com", access_token="direct")
+    local = SimpleNamespace(base_url=proxy, access_token="local")
+    pool = MagicMock()
+    pool.entries.return_value = [direct, local] if selection == "matching" else [direct]
+    pool.token_account_reset.return_value = None
+    pool.select.return_value = {"matching": local, "wrong": direct}.get(selection)
+    pool.peek.return_value = direct
+    monkeypatch.setattr(aux, "_client_cache", {})
+    monkeypatch.setattr(aux, "load_pool", lambda provider: pool)
+    cfg = {"model": {"provider": "anthropic", "base_url": proxy}} if configured else {}
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", lambda: cfg)
+    legacy = "standalone" if selection == "standalone" else "direct"
+    with (
+        patch("agent.anthropic_credentials.resolve_anthropic_token", return_value=legacy),
+        patch("agent.anthropic_adapter.build_anthropic_client") as build,
+    ):
+        endpoint = None if configured else proxy
+        if cached:
+            result = aux._get_cached_client("anthropic", base_url=endpoint)
+            if result[0] is not None:
+                assert aux._get_cached_client("anthropic", base_url=endpoint)[0] is result[0]
+                build.assert_called_once()
+        else:
+            result = aux._try_anthropic(explicit_base_url=endpoint)
+    if selection in ("wrong", "empty"):
+        assert result == (None, None)
+        build.assert_not_called()
+    else:
+        assert result[0] is not None
+        assert build.call_args.args == ("local" if selection == "matching" else legacy, proxy)
+    assert pool.select.call_args.kwargs["endpoint_url"] == proxy
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_unpinned_auxiliary_route_follows_the_selected_row(monkeypatch, cached):
+    from agent import auxiliary_client as aux
+
+    row = SimpleNamespace(base_url="http://127.0.0.1:8787", access_token="local")
+    monkeypatch.setattr(aux, "_client_cache", {})
+    with (
+        patch("hermes_cli.config.load_config_readonly", return_value={}),
+        patch.object(aux, "_load_pool_with_credentials", return_value=None),
+        patch.object(aux, "_select_pool_entry", return_value=(True, row)),
+        patch("agent.anthropic_adapter.build_anthropic_client") as build,
+    ):
+        if cached:
+            aux._get_cached_client("anthropic")
+        else:
+            aux._try_anthropic()
+    assert build.call_args.args == ("local", row.base_url)
 
 
 class TestAnthropicPoolExhaustedFallsBackToEnv:
@@ -53,11 +115,12 @@ class TestAnthropicPoolExhaustedFallsBackToEnv:
             "agent.auxiliary_client._select_pool_entry", return_value=(True, None)
         ), patch(
             "agent.anthropic_credentials.resolve_anthropic_token", return_value=None
-        ):
+        ) as resolve, patch("agent.auxiliary_client._get_aux_model_for_provider", return_value="claude-opus-4-1"):
             from agent.auxiliary_client import _try_anthropic
 
-            client, model = _try_anthropic()
+            client, model = _try_anthropic(requested_model="claude-haiku-4-5")
 
+        resolve.assert_called_once_with(model="claude-haiku-4-5")
         assert client is None
         assert model is None
 
@@ -67,7 +130,7 @@ class TestAnthropicPoolExhaustedFallsBackToEnv:
         monkeypatch.setenv("ANTHROPIC_TOKEN", "«redacted:sk-…»-oauth-token")
         captured = {}
 
-        def _fake_build(token, base_url):
+        def _fake_build(token, base_url, **_kwargs):
             captured["base_url"] = base_url
             return MagicMock()
 

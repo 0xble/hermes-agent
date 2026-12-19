@@ -101,7 +101,7 @@ def parse_observations(parts: dict[str, str]) -> dict:
 
 
 def node_doctor(node: Node) -> dict:
-    from tools.environments.local import served_profile_child_env, _sanitize_subprocess_env
+    from terminal_backends.local import served_profile_child_env, _sanitize_subprocess_env
 
     checks = {key: _observe(None, "not observed") for key in
               ("reachable", "daemon_running", "permission_mode", "locked", "awake", "accessibility", "screen_recording", "version")}

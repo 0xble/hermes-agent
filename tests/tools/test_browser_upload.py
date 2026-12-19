@@ -225,7 +225,7 @@ def test_nt_namespace_path_rejected_before_resolve(mock_post, monkeypatch, tmp_p
 
 
 def test_registered_only_for_camofox_and_in_browser_toolset(monkeypatch):
-    import toolsets
+    from tools import toolsets
     from tools.registry import registry
     import tools.browser_tool  # noqa: F401  (registers browser tools)
 

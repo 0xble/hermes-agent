@@ -51,6 +51,9 @@ class _FakeGateway:
     def _running_agent_count(self):
         return len(self._running_agents)
 
+    def _restart_resume_skipped(self, _session_key):
+        return False
+
     def _active_cron_job_count(self):
         # stop() reads this alongside _running_agent_count when logging the
         # drain snapshot (#60432) -- this fake has no cron scheduler, so
@@ -96,7 +99,7 @@ class _FakeGateway:
     async def _drain_active_agents(self, timeout, cron_timeout=None):
         return {}, False
 
-    async def _finalize_shutdown_agents(self, agents):
+    async def _finalize_shutdown_agents(self, agents, *, interrupted=False, stop_event=None, deadline=None):
         for agent in agents.values():
             self._cleanup_agent_resources(agent)
 

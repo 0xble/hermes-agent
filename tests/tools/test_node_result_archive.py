@@ -9,8 +9,7 @@ import pytest
 pytest_plugins = ("tests.agent.test_run_agent", "tests.tools.test_named_node_execution")
 from tests.agent.test_run_agent import agent as _agent
 from tests.tools.test_named_node_execution import call, peers as _peers
-from tools.budget_config import BudgetConfig
-from tools.tool_result_storage import extract_persisted_path
+from tools.results import BudgetConfig, extract_persisted_path
 
 pytestmark = pytest.mark.platforms("posix")
 
@@ -39,8 +38,8 @@ def budget(mode):
 @pytest.fixture
 def archive_transport(peers, monkeypatch):
     # These peers have separate namespaces, not the controller's spillover mount.
-    monkeypatch.setattr("tools.tool_result_storage._sandbox_visible_spillover_path", lambda *args: None)
-    from tools.environments.ssh import SSHEnvironment
+    monkeypatch.setattr("tools.results._sandbox_visible_spillover_path", lambda *args: None)
+    from terminal_backends.ssh import SSHEnvironment
 
     roots = peers[0]
     initialize = SSHEnvironment.__init__
@@ -80,10 +79,10 @@ def read_archive(row, node, label):
 @pytest.mark.parametrize("mode", ["result", "aggregate"])
 @pytest.mark.parametrize("explicit", [True, False], ids=["explicit", "default"])
 def test_producing_node_survives_dispatch_return_and_default_change(archive_transport, agent, monkeypatch, route, mode, explicit):
-    import model_tools
+    from tools import calls as call_path
 
     *_, home = archive_transport
-    dispatch = model_tools.handle_function_call
+    dispatch = call_path.handle_function_call
 
     def dispatch_then_change_default(name, args, *positional, **kwargs):
         result = dispatch(name, args, *positional, **kwargs)
@@ -95,7 +94,7 @@ def test_producing_node_survives_dispatch_return_and_default_change(archive_tran
     args = {"command": command("studio")}
     if explicit:
         args["node"] = "macstudio"
-    with patch("model_tools.handle_function_call", side_effect=dispatch_then_change_default), patch(
+    with patch("tools.calls.handle_function_call", side_effect=dispatch_then_change_default), patch(
         "agent.tool_executor._budget_for_agent", return_value=budget(mode)
     ):
         rows = run_batch(agent, [tool_call("terminal", args, "producing-node")], route)
@@ -107,8 +106,8 @@ def test_producing_node_survives_dispatch_return_and_default_change(archive_tran
 @pytest.mark.parametrize("route", ["concurrent", "segmented"])
 @pytest.mark.parametrize("mode", ["result", "aggregate"])
 def test_mixed_batch_keeps_each_result_on_its_node(archive_transport, agent, route, mode):
-    import model_tools
-    dispatch = model_tools.handle_function_call
+    from tools import calls as call_path
+    dispatch = call_path.handle_function_call
     calls = [tool_call("terminal", {"node": node, "command": command(node)}, "mixed-" + node)
              for node in ("macstudio", "macbook")]
     calls.append(tool_call("web_search", {}, "unrelated-controller"))
@@ -117,7 +116,7 @@ def test_mixed_batch_keeps_each_result_on_its_node(archive_transport, agent, rou
         return "controller-only\n" * 500 if name == "web_search" else dispatch(name, args, *positional, **kwargs)
 
     with patch("agent.tool_executor._budget_for_agent", return_value=budget(mode)), patch(
-        "model_tools.handle_function_call", side_effect=mixed_dispatch
+        "tools.calls.handle_function_call", side_effect=mixed_dispatch
     ):
         rows = run_batch(agent, calls, route)
     assert [row["tool_call_id"] for row in rows] == [call.id for call in calls]
@@ -136,10 +135,10 @@ def test_mixed_batch_keeps_each_result_on_its_node(archive_transport, agent, rou
 
 
 def test_remote_archive_failure_does_not_publish_controller_path(archive_transport, agent):
-    import model_tools
+    from tools import calls as call_path
 
     _, _, offline, *_ = archive_transport
-    dispatch = model_tools.handle_function_call
+    dispatch = call_path.handle_function_call
 
     def disconnect_after_result(name, args, *positional, **kwargs):
         result = dispatch(name, args, *positional, **kwargs)
@@ -147,7 +146,7 @@ def test_remote_archive_failure_does_not_publish_controller_path(archive_transpo
         return result
 
     try:
-        with patch("model_tools.handle_function_call", side_effect=disconnect_after_result), patch(
+        with patch("tools.calls.handle_function_call", side_effect=disconnect_after_result), patch(
             "agent.tool_executor._budget_for_agent", return_value=budget("result")
         ):
             rows = run_batch(agent, [tool_call("terminal", {"node": "macstudio", "command": command("studio")}, "offline")], "sequential")
@@ -158,7 +157,7 @@ def test_remote_archive_failure_does_not_publish_controller_path(archive_transpo
 
 
 def test_process_handle_uses_original_environment_after_registry_default_changes(archive_transport, agent):
-    from tools import process_registry as pr
+    from terminal_backends import process_registry as pr
 
     *_, registry, home = archive_transport
     spawned = call("terminal", {"node": "macstudio", "command": command("process"), "background": True})
@@ -178,10 +177,10 @@ def test_process_handle_uses_original_environment_after_registry_default_changes
 @pytest.mark.parametrize("route", ["sequential", "concurrent", "segmented"])
 @pytest.mark.parametrize("mode", ["result", "aggregate"])
 def test_multimodal_archive_keeps_images_and_producing_node(archive_transport, agent, monkeypatch, route, mode):
-    import model_tools
+    from tools import calls as call_path
 
     *_, home = archive_transport
-    dispatch = model_tools.handle_function_call
+    dispatch = call_path.handle_function_call
     image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}
     produced = []
     monkeypatch.setattr(agent, "_model_supports_vision", lambda: True)
@@ -197,7 +196,7 @@ def test_multimodal_archive_keeps_images_and_producing_node(archive_transport, a
         return {"_multimodal": True, "content": [{"type": "text", "text": result["output"]}, image],
                 "text_summary": result["output"]}
 
-    with patch("model_tools.handle_function_call", side_effect=multimodal), patch(
+    with patch("tools.calls.handle_function_call", side_effect=multimodal), patch(
         "agent.tool_executor._budget_for_agent", return_value=budget(mode)
     ):
         rows = run_batch(agent, [tool_call("terminal", {"command": command("multimodal")}, "multimodal-" + mode)], route)
@@ -214,11 +213,11 @@ def test_multimodal_archive_keeps_images_and_producing_node(archive_transport, a
 
 @pytest.mark.parametrize("mode", ["result", "aggregate"])
 def test_archive_destination_does_not_leak_between_sessions(archive_transport, agent, mode):
-    import model_tools
-    from tools.approval_context import set_current_session_key, reset_current_session_key
+    from tools import calls as call_path
+    from approval.context import set_current_session_key, reset_current_session_key
 
     *_, home = archive_transport
-    dispatch = model_tools.handle_function_call
+    dispatch = call_path.handle_function_call
     rows = []
 
     def change_default(name, args, *positional, **kwargs):
@@ -228,7 +227,7 @@ def test_archive_destination_does_not_leak_between_sessions(archive_transport, a
         (home / "config.yaml").write_text(json.dumps(config))
         return result
 
-    with patch("model_tools.handle_function_call", side_effect=change_default), patch(
+    with patch("tools.calls.handle_function_call", side_effect=change_default), patch(
         "agent.tool_executor._budget_for_agent", return_value=budget(mode)
     ):
         for session, node in (("archive-chat-a", "macstudio"), ("archive-chat-b", "macbook")):
@@ -244,7 +243,7 @@ def test_archive_destination_does_not_leak_between_sessions(archive_transport, a
 def test_legacy_controller_archive_remains_controller_owned(archive_transport, agent):
     *_, home = archive_transport
     (home / "config.yaml").write_text(json.dumps({"nodes": {"hosts": {}}}))
-    with patch("model_tools.handle_function_call", return_value="legacy-controller\n" * 500), patch(
+    with patch("tools.calls.handle_function_call", return_value="legacy-controller\n" * 500), patch(
         "agent.tool_executor._budget_for_agent", return_value=budget("result")
     ):
         rows = run_batch(agent, [tool_call("web_search", {}, "controller")], "sequential")

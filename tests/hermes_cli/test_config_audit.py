@@ -190,12 +190,13 @@ def test_protection_added_while_a_write_waits_is_honoured(tmp_path, monkeypatch)
     monkeypatch.setattr(hermes_cli, "_LAUNCH_SESSION_ENV", {"HERMES_SESSION_ID": "s1"})
     holder = subprocess.Popen(
         [sys.executable, "-c",
-         "import sys, time; from pathlib import Path; from pm.filesystem import lock_path\n"
-         "fd = lock_path(Path(sys.argv[1]), timeout=10); print('held', flush=True)\n"
-         "sys.stdin.readline(); p = Path(sys.argv[2])\n"
-         "p.write_text(p.read_text().replace('  - display.tool_progress\\n', "
+         "import sys; from pathlib import Path; from hermes_cli.config_backend import path_write_lock\n"
+         "p = Path(sys.argv[1])\n"
+         "with path_write_lock(p, 'config'):\n"
+         "    print('held', flush=True); sys.stdin.readline()\n"
+         "    p.write_text(p.read_text().replace('  - display.tool_progress\\n', "
          "'  - display.tool_progress\\n  - agent.max_turns\\n'))\n",
-         str(home / ".config-write.lock"), str(config_path)],
+         str(config_path)],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     assert holder.stdout is not None and holder.stdout.readline().strip() == "held"
     result: list = []
@@ -358,8 +359,12 @@ def test_fourth_review_link_path_seed_refusal_editor_line_and_save_span(tmp_path
     reads = []
     original = config_mod.require_readable_config_before_write
 
+    from hermes_cli.auth_store_paths import _resolved_key, store_lock_path
+    from hermes_cli.config_backend import _WRITE_LOCK_HOLDERS
+
     def tracked(path):
-        reads.append(bool(config_audit._LOCK_HOLD.__dict__.get("homes", {}).get(str(home))))
+        holder = _WRITE_LOCK_HOLDERS.get(_resolved_key(store_lock_path(path, append_suffix=True)))
+        reads.append(getattr(holder, "depth", 0) > 0)
         return original(path)
     monkeypatch.setattr(config_mod, "require_readable_config_before_write", tracked)
     doc = yaml.safe_load(config_path.read_text())

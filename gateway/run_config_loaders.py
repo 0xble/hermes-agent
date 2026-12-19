@@ -17,6 +17,8 @@ from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, cast
 
+import hermes_time
+
 from gateway.config import Platform
 from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, DEFAULT_GATEWAY_POST_INTERRUPT_GRACE_TIMEOUT,
@@ -29,8 +31,9 @@ from gateway.restart import (
 )
 from gateway.session import SessionSource
 from gateway.session_state import SERVICE_TIER_UNSET as _SERVICE_TIER_UNSET
-from hermes_cli.config import cfg_get, resolve_ephemeral_system_prompt_from_config
+from hermes_cli.config import cfg_get
 from hermes_cli.fallback_config import get_fallback_chain
+from hermes_cli.personality import resolve_ephemeral_system_prompt
 from utils import is_truthy_value
 
 if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
@@ -47,24 +50,33 @@ def _profile_channel_overrides(home: Path, platform: Platform):
     ``platform_section`` picks (a top-level ``<platform>:`` block first) wins for the overrides and
     the platform keys it sets. ``GatewayConfig.from_dict(raw)`` alone reads only the nested form."""
     from gateway.config import GatewayConfig, PlatformConfig
-    from gateway.config_loader import merge_platform_sections, platform_section
+    from gateway.config_loader import merge_platform_sections, platform_section, with_yaml_fallback
     from gateway.run import _load_gateway_config
-    raw = _load_gateway_config(home / "config.yaml")
-    name, gateway_section = str(platform.value), raw.get("gateway")
-    merged = merge_platform_sections(raw, gateway_section, {}).get(name) or {}
-    overrides, extra = merged.get("channel_overrides"), PlatformConfig.from_dict(merged).extra
-    section, toplevel = platform_section(raw, name, (
-        gateway_section.get("platforms") if isinstance(gateway_section, dict) else None))
-    if isinstance(section, dict) and isinstance(section.get("channel_overrides"), dict):
-        overrides = section["channel_overrides"]
-    if toplevel and isinstance(section, dict):
-        # A root block's keys win, except over what the user authored under ``platforms.<p>.extra``.
-        authored = merged.get("extra")
-        extra = {**extra, **PlatformConfig.from_dict(section).extra,
-                 **(authored if isinstance(authored, dict) else {})}
-    return GatewayConfig.from_dict({"platforms": {name: {
-        "channel_overrides": overrides if isinstance(overrides, dict) else {},
-        "allow_silence": extra.get("allow_silence")}}})
+    name = str(platform.value)
+
+    def only(overrides: Any, allow_silence: Any) -> GatewayConfig:
+        return GatewayConfig.from_dict({"platforms": {name: {
+            "channel_overrides": overrides if isinstance(overrides, dict) else {},
+            "allow_silence": allow_silence}}})
+
+    def read() -> GatewayConfig:
+        raw = _load_gateway_config(home / "config.yaml")
+        gateway_section = raw.get("gateway")
+        merged = merge_platform_sections(raw, gateway_section, {}).get(name) or {}
+        overrides, extra = merged.get("channel_overrides"), PlatformConfig.from_dict(merged).extra
+        section, toplevel = platform_section(raw, name, (
+            gateway_section.get("platforms") if isinstance(gateway_section, dict) else None))
+        if isinstance(section, dict) and isinstance(section.get("channel_overrides"), dict):
+            overrides = section["channel_overrides"]
+        if toplevel and isinstance(section, dict):
+            # A root block's keys win, except over what the user authored under ``platforms.<p>.extra``.
+            authored = merged.get("extra")
+            extra = {**extra, **PlatformConfig.from_dict(section).extra,
+                     **(authored if isinstance(authored, dict) else {})}
+        return only(overrides, extra.get("allow_silence"))
+
+    # That profile's own gateway load drops a config.yaml it cannot process, overrides included.
+    return with_yaml_fallback(home, read, lambda: only(None, None))
 
 
 DEFAULT_HUMAN_DELAY_RANGE_MS: tuple[int, int] = (800, 2500)
@@ -93,10 +105,10 @@ def _allow_silence_value(value: Any) -> Optional[bool]:
     """One parse for a room's and a platform's ``allow_silence``: a bool as is; a falsy token
     (a quoted ``"false"``) is False at both levels; anything else, a quoted ``"true"`` included,
     is None: opting in to silence takes a real boolean."""
-    from gateway.config import _bool_token
+    from utils.booleans import parse_bool_token
     if isinstance(value, bool):
         return value
-    return False if isinstance(value, str) and _bool_token(value) is False else None
+    return False if isinstance(value, str) and parse_bool_token(value) is False else None
 
 
 def _effective_allow_silence(platform_config, source: SessionSource) -> Optional[bool]:
@@ -125,7 +137,7 @@ def _effective_allow_silence(platform_config, source: SessionSource) -> Optional
 _DM_CHAT_TYPES = frozenset({"dm", "private", "direct", ""})
 
 
-def resolve_default_runtime_agent_kwargs() -> dict:
+def resolve_default_runtime_agent_kwargs(target_model: str | None = None) -> dict:
     """Resolve provider credentials for gateway-created AIAgent instances.
     ``resolve_runtime_provider()`` may fall back to env vars; behavioral config is config.yaml only.
     An ``AuthError`` from the primary walks the configured fallback chain through the shared
@@ -147,8 +159,10 @@ def resolve_default_runtime_agent_kwargs() -> dict:
         _primary_model = _primary_route.model.strip()
         _primary_provider = _primary_route.provider.strip()
 
+    _primary_model = target_model or _primary_model
     try:
-        runtime, fallback_entry = resolve_runtime_with_fallback(_load_gateway_config())
+        runtime, fallback_entry = resolve_runtime_with_fallback(
+            _load_gateway_config(), target_model=_primary_model or None)
     except Exception as exc:
         raise RuntimeError(format_runtime_provider_error(exc)) from exc
 
@@ -228,7 +242,7 @@ class GatewayConfigLoadersMixin:
         prompt = session_env("HERMES_EPHEMERAL_SYSTEM_PROMPT")
         if prompt:
             return prompt
-        return resolve_ephemeral_system_prompt_from_config(_load_gateway_config())
+        return resolve_ephemeral_system_prompt(_load_gateway_config())
 
     def _channel_override(self, platform: Platform, chat_id: str, thread_id, parent_id, source=None):
         """``channel_overrides`` entry for this channel/thread in *source*'s serving profile (the
@@ -238,6 +252,21 @@ class GatewayConfigLoadersMixin:
         if not config:
             return None
         return _get_channel_override(config, platform, chat_id, thread_id=thread_id, parent_id=parent_id)
+
+    def _idle_compact_after_for_source(self, source: SessionSource, user_config: dict) -> int:
+        """``compression.idle_compact_after_seconds`` for *source*'s chat: the first ``channel_overrides``
+        entry along chat -> thread -> parent that sets it (0 = off in that channel), else the global
+        value from the turn's *user_config*. A channel policy, so it outlives ``/new``."""
+        override = self._channel_override(source.platform, source.chat_id or "", source.thread_id,
+                                          source.parent_chat_id, source)
+        value = getattr(override, "idle_compact_after_seconds", None)
+        if value is not None:
+            return value
+        configured = cfg_get(user_config or {}, "compression", "idle_compact_after_seconds", default=0)
+        try:
+            return max(0, int(configured or 0))
+        except (TypeError, ValueError):
+            return 0
 
     def _serving_channel_config(self, source: SessionSource, *, unbound_reads_home: bool = False):
         """The config whose ``channel_overrides`` serve *source*.
@@ -426,31 +455,16 @@ class GatewayConfigLoadersMixin:
                 if profile_home is None
                 else loader(model, profile_home=profile_home)
             ) or {}
-        # Attended routing is resolved in one place. Do not independently inspect
-        # activity here: the runtime and reasoning paths must make the same choice.
-        resolver = getattr(self, "_attended_resolution_for_session", None)
-        if callable(resolver) and resolved_session_key and user_config is not None:
-            try:
-                from gateway.attended_model import parse_attended_config
-                attended_cfg = parse_attended_config(user_config)
-                attended_baseline = {}
-                if attended_cfg.enabled and attended_cfg.model:
-                    attended_baseline = (
-                        loader(attended_cfg.model, profile_home=profile_home, config=user_config)
-                    ) or {}
-                decision = resolver(
-                    source=source, session_key=resolved_session_key,
-                    user_config=user_config,
-                    override=self._session_model_override(resolved_session_key),
-                    default_reasoning=baseline or {},
-                    attended_reasoning=attended_baseline, assignment=assignment,
-                )
-                effort = getattr(decision, "reasoning_effort", "") if decision is not None else ""
-                if effort:
+        if resolved_session_key and user_config is not None:
+            from gateway.model_pick import resolve_model_role, selected_role
+            role = selected_role(self, resolved_session_key, assignment)
+            if role:
+                pick = (assignment.get("override") if assignment is not None
+                        else self._session_model_override(resolved_session_key))
+                route = resolve_model_role(role, pick, user_config)
+                if route and route.reasoning_effort != "":
                     from hermes_constants import parse_reasoning_effort
-                    return parse_reasoning_effort(effort)
-            except Exception:
-                logger.debug("attended reasoning resolution failed", exc_info=True)
+                    return parse_reasoning_effort(route.reasoning_effort)
         return baseline
 
     def _session_reasoning_override(self, session_key: Optional[str]) -> dict | None:
@@ -1007,7 +1021,7 @@ class GatewayConfigLoadersMixin:
             from hermes_cli.fallback_config import same_model_fallbacks
             new_chain = same_model_fallbacks(new_chain, pinned)
         rate_limited_until = getattr(agent, "_rate_limited_until", 0) or 0
-        if getattr(agent, "_fallback_activated", False) and rate_limited_until > time.monotonic():
+        if getattr(agent, "_fallback_activated", False) and rate_limited_until > hermes_time.deadline_clock():
             return
         old_chain = list(getattr(agent, "_fallback_chain", []) or [])
         agent._fallback_chain = new_chain

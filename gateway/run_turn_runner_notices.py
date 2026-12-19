@@ -126,9 +126,9 @@ class TurnRunner:
         return send, release
 
 
-    def _emit_and_clear_attended_notice(self, state, attended_notice):
-        """Emit the captured switch notice before consuming its queued marker."""
-        if attended_notice:
-            self._emit_persistent_attended_notice(attended_notice)
+    def _emit_and_clear_pick_expiry_notice(self, state, pick_expiry_notice):
+        """Emit the model pick expiry notice before consuming its queued marker."""
+        if pick_expiry_notice:
+            self._emit_persistent_pick_expiry_notice(pick_expiry_notice)
             if state is not None:
-                state.conversation.pending_attended_notice = None
+                state.conversation.pending_pick_expiry_notice = None

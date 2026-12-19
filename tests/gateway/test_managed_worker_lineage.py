@@ -13,11 +13,12 @@ from tests.gateway.fixtures.local_recovery_probe import Model, child_env, daemon
 from tests.waiting import async_wait_until
 
 
-@pytest.mark.parametrize(('mode', 'invariant'), [
-    (mode, invariant) for mode in ('normal', 'managed', 'safe')
-    for invariant in ('finish', 'reset', 'rewind')
-] + [('managed', 'initialization')])
-def test_worker_lineage_and_settlement(tmp_path, mode, invariant):
+@pytest.mark.parametrize('invariant', ['finish', 'reset', 'rewind'])
+def test_worker_lineage_and_settlement_normal(tmp_path, invariant):
+    run_worker_lineage_case(tmp_path, 'normal', invariant)
+
+
+def run_worker_lineage_case(tmp_path, mode, invariant):
     root = Path(__file__).resolve().parents[2]
     home, user = tmp_path / 'state', tmp_path / 'user'
     home.mkdir(mode=0o700)
@@ -87,11 +88,10 @@ def test_worker_lineage_and_settlement(tmp_path, mode, invariant):
                 # Settlement follows enqueueing the warning, not the QueueListener's file flush.
                 # A worker that fails its own initialization reports managed_worker_exception: it is
                 # the card's failure, not the managed channel's loss (managed_worker_failed).
-                await async_wait_until(
-                    lambda: 'Managed worker lost: managed_worker_exception' in
-                    (home / 'logs/errors.log').read_text(),
-                    what='managed worker loss logged')
-                errors = (home / 'logs/errors.log').read_text()
+                log = home / 'logs/errors.log'
+                await async_wait_until(lambda: log.is_file() and 'Managed worker lost: managed_worker_exception'
+                                       in log.read_text(), timeout=30, interval=.02, what='worker loss logged')
+                errors = log.read_text()
                 assert 'Managed worker lost: managed_worker_exception' in errors
                 assert 'Managed worker lost: managed_worker_failed' not in errors
                 assert 'invalid_worker_frame' not in errors

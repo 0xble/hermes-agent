@@ -100,9 +100,6 @@ def _store_full_snapshot(snapshot_text: str) -> Optional[str]:
     backend. The stored copy is force-redacted (page-rendered secrets must not
     hit disk unmasked) and named by content hash so identical snapshots dedupe.
     """
-    from agent.incognito import is_incognito
-    if is_incognito():
-        return None
     try:
         import hashlib
         from hermes_constants import get_hermes_dir
@@ -115,7 +112,7 @@ def _store_full_snapshot(snapshot_text: str) -> Optional[str]:
                 + f"\n\n[... stored copy truncated at {_bt.MAX_STORED_SNAPSHOT_CHARS:,} chars "
                 f"of {len(content):,} ...]"
             )
-        from tools.spill_safety import ensure_spill_dir, write_text_exclusive
+        from utils.spill_safety import ensure_spill_dir, write_text_exclusive
 
         cache_dir = get_hermes_dir("cache/web", "web_cache")
         ensure_spill_dir(cache_dir, private=False)
@@ -146,7 +143,7 @@ def _truncate_snapshot(snapshot_text: str, max_chars: Optional[int] = None) -> s
     stored_path = _store_full_snapshot(snapshot_text)
     if stored_path:
         # Agent-visible path: read_file runs inside the active backend (#72389).
-        from tools.credential_files import to_agent_visible_cache_path
+        from terminal_backends.credential_files import to_agent_visible_cache_path
         stored_path = to_agent_visible_cache_path(stored_path, fallback_to_host=False)
 
     lines = snapshot_text.split('\n')

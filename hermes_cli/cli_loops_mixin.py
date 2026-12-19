@@ -14,6 +14,9 @@ from hermes_cli.goal_notices import goal_notices_enabled, loop_notices_enabled
 from rich.markup import escape as _escape
 
 
+from session_rules.automation import DEFAULT_MAX_TURNS
+
+
 def _goal_blocks_loop_tick(mgr) -> bool:
     """``loops.goal_blocks_loop_tick`` for this loop's session: asked of the gateway when the manager
     is the gateway's (it reads the goal row and its barrier where they live)."""
@@ -65,6 +68,11 @@ _QUEUE_VERBS: dict[str, tuple[str, bool]] = {
 }
 
 
+# ``/statusbar <sub> [args]`` -> the handler that owns what the status bar shows for <sub>.
+_STATUSBAR_SUBCOMMANDS: dict[str, str] = {
+    "battery": "_handle_battery_command", "indicator": "_handle_indicator_command"}
+
+
 def _print_decision_message(decision: dict) -> bool:
     """Print a manager decision's ``message`` (if any) via _cprint; True when one was printed."""
     from cli import _cprint
@@ -93,7 +101,7 @@ def _is_explicit_synthetic_turn(text: Any) -> bool:
     prefixes.
     """
     try:
-        from tools.process_registry_notifications import TimelineNotification
+        from agent.completion_notices.rendering import TimelineNotification
     except ImportError:
         TimelineNotification = None
     if TimelineNotification is not None and isinstance(text, TimelineNotification):
@@ -119,7 +127,7 @@ class ScheduledWakeup(str):
 
 def _turn_origin_for_cli_message(text: Any) -> str:
     """Classify inputs by their producer, never by text a human can type."""
-    from tools.process_registry_notifications import TimelineNotification
+    from agent.completion_notices.rendering import TimelineNotification
 
     if isinstance(text, TimelineNotification):
         return "process"
@@ -210,7 +218,7 @@ class CLILoopsMixin:
 
     def _cmd_title(self, cmd_original: str):
         from cli import _cprint
-        from hermes_state import format_session_db_unavailable
+        from storage_user_copy import format_session_db_unavailable
         parts = cmd_original.split(maxsplit=1)
         # The title lives on the conversation's live segment (its compression tip).
         title_id = self._title_session_id()
@@ -239,8 +247,8 @@ class CLILoopsMixin:
         # long) prints that one reason and stops — never a second, contradictory
         # "empty after cleanup" error (SC-05).
         try:
-            from hermes_state import SessionDB
-            new_title = SessionDB.sanitize_title(raw_title)
+            from persistence.conversation.sessions import sanitize_title
+            new_title = sanitize_title(raw_title)
         except ValueError as e:
             _cprint(f"  {e}")
             return True
@@ -324,12 +332,13 @@ class CLILoopsMixin:
         with self._busy_command(self._slow_command_status(cmd_original)):
             self._handle_skills_command(cmd_original)
 
-    def _cmd_egress(self, cmd_original: str):
-        from hermes_cli.slash_exec import CommandContext, execute_command
-        text = execute_command("egress", CommandContext(surface="cli")).text
-        self._console_print(text, highlight=False, markup=False)
-
     def _cmd_statusbar(self, cmd_original: str):
+        # ``/statusbar battery|indicator [args]`` are what /battery and /indicator do.
+        parts = cmd_original.split(None, 2)
+        sub = parts[1].lower() if len(parts) > 1 else ""
+        if sub in _STATUSBAR_SUBCOMMANDS:
+            rest = parts[2] if len(parts) > 2 else ""
+            return getattr(self, _STATUSBAR_SUBCOMMANDS[sub])(f"/{sub} {rest}".strip())
         self._status_bar_visible = not self._status_bar_visible
         self._console_print(
             f"  {t('cli.display.status_bar_visible') if self._status_bar_visible else t('cli.display.status_bar_hidden')}")
@@ -343,9 +352,8 @@ class CLILoopsMixin:
         _print_version_info(check_updates=True)
 
     def _cmd_reload(self, cmd_original: str):
-        from hermes_cli.config import reload_env
-        count = reload_env()
-        print(f"  {t('cli.reload.env_reloaded', count=count)}")
+        from hermes_cli.cli_reload_command import run_reload_command
+        run_reload_command(self, cmd_original)
 
     def _cmd_reload_skills(self, cmd_original: str):
         with self._busy_command(self._slow_command_status(cmd_original)):
@@ -693,25 +701,16 @@ class CLILoopsMixin:
         """GoalManager bound to the current session_id (see ``_session_bound_manager``)."""
         def max_turns():
             from hermes_cli.config import load_config
+            from hermes_cli.goals import normalize_goal_max_turns
             try:
                 goals_cfg = (load_config() or {}).get("goals") or {}
-                return int(goals_cfg.get("max_turns", 20) or 20)
-            except Exception:  # health: allow BLE001 -- main's fallback: an unreadable goals config is the 20-turn default
-                return 20
+                return normalize_goal_max_turns(goals_cfg.get("max_turns", DEFAULT_MAX_TURNS))
+            except Exception:  # health: allow BLE001 -- main's fallback: an unreadable goals config is the default budget
+                return DEFAULT_MAX_TURNS
 
         def load():
-            from hermes_cli.goals import GoalManager, normalize_goal_max_turns
-            from hermes_cli.config import load_config
-
-            def make(sid):
-                try:
-                    goals_cfg = (load_config() or {}).get("goals") or {}
-                    value = goals_cfg.get("max_turns", 20)
-                    max_turns = normalize_goal_max_turns(value)
-                except Exception:
-                    max_turns = 20
-                return GoalManager(session_id=sid, default_max_turns=max_turns)
-            return make
+            from hermes_cli.goals import GoalManager
+            return lambda sid: GoalManager(session_id=sid, default_max_turns=max_turns())
 
         def remote(sid, connection):
             from hermes_cli.gateway_automation import GatewayGoalManager
@@ -798,6 +797,13 @@ class CLILoopsMixin:
                 return
             # Tools write through separate managers while this CLI keeps its cached instance.
             mgr.refresh()
+            if mgr.blocker_check_due():
+                decision = mgr.start_blocker_verify()
+                if goal_notices_enabled():
+                    _print_decision_message(decision)
+                if prompt := decision.get("continuation_prompt"):
+                    self._pending_input.put(ScheduledWakeup(prompt))
+                return
             if not mgr.is_parked():
                 return
             prompt = mgr.lifted_barrier_prompt()
@@ -951,18 +957,9 @@ class CLILoopsMixin:
         response = str(result.get("final_response") or "")
         return response, is_successful_goal_turn(result, response)
 
-    def _maybe_continue_goal_after_turn(self) -> None:
-        """Post-turn hook: judge the goal and maybe re-queue a continuation. A real user
-        message already queued preempts judging (re-judged after their turn). Ctrl+C
-        AUTO-PAUSES instead of judging — the judge on partial output nearly always says
-        "continue" and would re-queue exactly what was cancelled; pausing is recoverable
-        via ``/goal resume``. Successful empty turns still reach the evaluator."""
-        from cli import _DIM, _RST, _cprint, _looks_like_slash_command
-        mgr = self._get_goal_manager()
-        if mgr is None:
-            return
-        if not mgr.is_active():
-            return
+    def _goal_input_waiting(self) -> bool:
+        """A queued user message gets priority over automatic continuation."""
+        from cli import _looks_like_slash_command
 
         # Slash commands don't count as "real user messages": they're dispatched via
         # process_command, not chat(), so a queued /subgoal would consume its slot without
@@ -977,12 +974,36 @@ class CLILoopsMixin:
                     has_real_message = any(
                         not (isinstance(e, str) and _looks_like_slash_command(e)) for e in entries)
                 except Exception:
+                    logging.debug("Could not inspect queued goal input", exc_info=True)
                     has_real_message = True  # can't introspect — defer to be safe
                 if has_real_message:
-                    return
+                    return True
         except Exception:
-            pass
+            logging.debug("Could not check the goal input queue", exc_info=True)
+        return False
+
+    def _maybe_continue_goal_after_turn(self) -> None:
+        """Post-turn hook: judge the goal and maybe re-queue a continuation. A real user
+        message already queued preempts judging (re-judged after their turn). Ctrl+C
+        AUTO-PAUSES instead of judging — the judge on partial output nearly always says
+        "continue" and would re-queue exactly what was cancelled; pausing is recoverable
+        via ``/goal resume``. Successful empty turns still reach the evaluator."""
+        from cli import _DIM, _RST, _cprint
+        mgr = self._get_goal_manager()
+        # A goal paused waiting on the user is judged too: this reply may clear its blocker.
+        if mgr is None or not mgr.judges_after_turn():
+            return
+
+        if self._goal_input_waiting():
+            return
         if getattr(self, "_last_turn_interrupted", False):
+            if not mgr.is_active():
+                # Already paused on the user: an interrupted reply is no blocker check, and an
+                # interrupted verify turn is a failed one (the next check is scheduled).
+                decision = mgr.abandon_blocker_verify()
+                if goal_notices_enabled():
+                    _print_decision_message(decision)
+                return
             try:
                 mgr.pause(reason="user-interrupted (Ctrl+C)")
             except Exception as exc:
@@ -991,6 +1012,11 @@ class CLILoopsMixin:
             return
 
         last_response, successful = self._post_turn_response()
+        if not mgr.is_active() and (not successful or getattr(self, "_last_turn_failed", False) or not last_response.strip()):
+            decision = mgr.abandon_blocker_verify()
+            if goal_notices_enabled():
+                _print_decision_message(decision)
+            return
         if not successful or getattr(self, "_last_turn_failed", False):
             # A user turn starts a fresh retry budget; never let an earlier continuation's failure
             # suppress the visible notice or consume this continuation's one retry.
@@ -1023,10 +1049,12 @@ class CLILoopsMixin:
             _active_deleg = count_active_delegations(getattr(self.agent, "session_id", None))
         except Exception:
             _bg_procs = None
+        # The idle verify turns are this surface's automatic blocker checks, so a reply's miss is free.
         decision = mgr.evaluate_after_turn(
             last_response, user_initiated=getattr(self, "_goal_turn_user_initiated", True),
             turn_started_at=getattr(self, "_last_turn_started_at", None),
-            background_processes=_bg_procs, active_delegations=_active_deleg)
+            background_processes=_bg_procs, active_delegations=_active_deleg,
+            count_reply_misses=False)
         if goal_notices_enabled():
             _print_decision_message(decision)
         if decision.get("should_continue"):

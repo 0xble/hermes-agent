@@ -212,6 +212,34 @@ def _storage_result(board, tid, *, pid, foreign=False, expired=False, admission=
     return run
 
 
+@pytest.mark.parametrize("foreign,recorded", [(False, True), (False, False), (True, True)])
+def test_missing_submitter_pid_parks_only_local_proven_storage_loss(board, foreign, recorded):
+    """The dispatcher can exit after spawn, before writing the submitter PID."""
+    from tests.hermes_cli.test_kanban_managed_worker_loss import _absent_pid
+
+    tid = "t_spawn"
+    if recorded:
+        run = _storage_result(board, tid, pid=_absent_pid(), foreign=foreign, expired=True)
+        board.event(tid, run, "worker_lost", dict(reason="owner restarted", restart=True), 3)
+    else:
+        run = board.running(tid, claim_expires_in=900)
+    board.conn.execute("UPDATE tasks SET worker_pid = NULL, worker_started_at = NULL WHERE id = ?", (tid,))
+    board.conn.execute("UPDATE task_runs SET worker_pid = NULL, worker_started_at = NULL WHERE id = ?", (run,))
+    board.conn.commit()
+    board.tick()
+    row = board.state(tid)
+    assert row["consecutive_failures"] == 0
+    if recorded and not foreign:
+        assert row["status"] == "blocked"
+        meta = json.loads(board.run(run)["metadata"])
+        assert meta["terminal_storage_failure"] and not meta.get("owner_restart")
+        assert board.run(run)["outcome"] == "crashed"
+        board.tick()
+        assert board.state(tid)["status"] == "blocked"
+    else:
+        assert row["status"] == "running"
+
+
 def test_a_foreign_hosts_storage_result_is_never_requeued_by_ttl_reclaim(board):
     """Host locality judges pids, not durable evidence: a foreign sweeper must not replay it."""
     import psutil

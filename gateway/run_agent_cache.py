@@ -320,7 +320,7 @@ class GatewayAgentCacheMixin:
 
     def _load_session_model_override(self, session_key: str) -> tuple[Optional[dict], str]:
         """Load non-secret persisted fields, scope, and credentials; never mutate runner state."""
-        from gateway.run import _resolve_runtime_agent_kwargs_for_provider
+        from gateway.run_turn_prepare import resolve_override_runtime_kwargs
         store = getattr(self, "session_store", None)
         if store is None:
             return None, "session"
@@ -344,7 +344,7 @@ class GatewayAgentCacheMixin:
             # since the switch) keep the credential-less override — _resolve_session_agent_runtime
             # retries the resolution for that provider on each turn (default route + notice meanwhile).
             try:
-                runtime = _resolve_runtime_agent_kwargs_for_provider(provider, target_model=persisted.get("model") or None)
+                runtime = resolve_override_runtime_kwargs(provider, persisted.get("model"), override.get("base_url"))
                 for k in ("api_key", "api_mode", "credential_pool", "requested_provider", "max_tokens"):
                     override[k] = runtime.get(k)
                 override["request_overrides"] = dict(runtime.get("request_overrides") or {})
@@ -374,6 +374,7 @@ class GatewayAgentCacheMixin:
     def _apply_model_override(override: Optional[dict], model: str, runtime_kwargs: dict) -> tuple:
         """Layer a detached override snapshot, without consulting live session state."""
         from gateway.run import _credential_pool_for_provider
+        from hermes_cli.runtime_provider_missing_key import NO_KEY_PLACEHOLDER
         if not override:
             return model, runtime_kwargs
         model = override.get("model", model)
@@ -387,12 +388,16 @@ class GatewayAgentCacheMixin:
         if "request_overrides" in override:
             ro = override.get("request_overrides")
             runtime_kwargs["request_overrides"] = dict(ro) if isinstance(ro, dict) and ro else ro
-        if (
+        if override.get("owns_credentials") or runtime_kwargs.get("api_key") == NO_KEY_PLACEHOLDER:
+            # These routes must never inherit a pool from the previous provider.
+            runtime_kwargs["credential_pool"] = override.get("credential_pool")
+        elif (
             runtime_kwargs.get("api_key")
             and runtime_kwargs.get("credential_pool") is None
             and override.get("provider")
         ):
-            runtime_kwargs["credential_pool"] = _credential_pool_for_provider(override.get("provider"))
+            runtime_kwargs["credential_pool"] = _credential_pool_for_provider(
+                override.get("provider"), model, base_url=override.get("base_url"))
         return model, runtime_kwargs
 
     def _snapshot_session_model_override(self, session_key: str) -> dict:
@@ -425,13 +430,12 @@ class GatewayAgentCacheMixin:
 
     def _is_intentional_model_switch(self, session_key: str, agent: Any, config_model: str) -> bool:
         """True when *agent* running a model other than *config_model* is deliberate: a /model session
-        override names that model, an attended route selected that model, or the Nous gateway moved the
+        override names that model, a held alias selected that model, or the Nous gateway moved the
         session off the ``nous/welcome`` alias that *config_model* still carries (``anon_auth.apply_model_switch``)."""
         override = self._session_model_override(session_key)
         if override is not None and override.get("model") == agent.model:
             return True
-        decision = getattr(agent, "_gateway_attended_decision", None)
-        if getattr(decision, "reason", None) in {"attended", "role"} and getattr(decision, "model", None) == agent.model:
+        if getattr(agent, "_gateway_role_model", None) == agent.model:
             return True
         # Exactly the recorded move (alias -> backing): a later fallback onto some other model is
         # ordinary drift and still evicts.
@@ -447,10 +451,9 @@ class GatewayAgentCacheMixin:
         from gateway.run import _resolve_gateway_model
         primary = getattr(agent, "_primary_runtime", None) or {}
         provider = primary.get("provider", getattr(agent, "provider", "")) or ""
-        decision = getattr(agent, "_gateway_attended_decision", None)
-        decision_model = getattr(decision, "model", None)
-        if getattr(decision, "reason", None) in {"attended", "role"} and decision_model:
-            return decision_model
+        role_model = getattr(agent, "_gateway_role_model", None)
+        if isinstance(role_model, str) and role_model:
+            return role_model
         override = self._session_model_override(session_key) or {}
         if override.get("model") and override.get("provider") in (None, "", provider):
             model = override["model"]
@@ -652,7 +655,7 @@ class GatewayAgentCacheMixin:
             state.persistent.approvals = None
             state.persistent.update_prompt_pending = False
         for mod, attr, what in (
-            ("tools.slash_confirm", "clear", "slash-confirm"), ("tools.approval", "clear_session", "approval"),
+            ("approval.slash_confirm", "clear", "slash-confirm"), ("approval.gate", "clear_session", "approval"),
         ):
             try:
                 clear = getattr(importlib.import_module(mod), attr)
@@ -792,8 +795,7 @@ class GatewayAgentCacheMixin:
             cancel_preagent_setup(self, session_key)
         # The turn's hard interrupt reaches only its in-turn children; background delegations were
         # detached at dispatch and would otherwise run to completion and wake the session later.
-        # Each interrupted unit still returns as a completion (status=interrupted, partial output).
-        from tools.async_delegation import interrupt_for_session
+        from agent.subagents.background import interrupt_for_session
         interrupt_for_session(
             session_key=session_key, reason=invalidation_reason,
             parent_session_id=str(getattr(running_agent, "session_id", "") or ""))
@@ -887,11 +889,12 @@ class GatewayAgentCacheMixin:
         from gateway.run import _AGENT_PENDING_SENTINEL
         _cache_lock = getattr(self, "_agent_cache_lock", None)
         _cache = getattr(self, "_agent_cache", None)
-        if self._session_db is None or not session_id or not _cache_lock or _cache is None:
+        store = self.persistence
+        if store is None or not session_id or not _cache_lock or _cache is None:
             return
         try:
-            _sess_row = await self._session_db.get_session(session_id)
-            _live = _sess_row.get("message_count", 0) if _sess_row else None
+            _sess_row = await store.aio.sessions.get(session_id)
+            _live = _sess_row.message_count if _sess_row else None
         except Exception:
             return
         if _live is None:
@@ -928,7 +931,7 @@ class GatewayAgentCacheMixin:
         if source.platform != Platform.DISCORD:
             return None
         adapter = self._delivery_adapter_for(source)
-        guild_id = self._get_guild_id(event)
+        guild_id = self._voice_call_guild_for(event, source, adapter)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         if not (guild_id and adapter and hasattr(adapter, "get_voice_channel_context")):
             return None
         try:
@@ -1127,10 +1130,6 @@ class GatewayAgentCacheMixin:
                 evicted = _cache.pop(session_key, None)
         self._release_evicted_entry(session_key, evicted, state, commit_memory=commit_memory,
                                     release_after_turn=release_after_turn)
-
-    def _release_parked_incognito_agent(self, session_key: str, parked: Any) -> None:
-        """Retire the pre-incognito agent that /new will never restore, exactly as an eviction would."""
-        self._release_evicted_entry(session_key, parked, self._peek_session_state(session_key))
 
     def _release_evicted_entry(self, session_key: str, evicted: Any, state: Any, *,
                                commit_memory: bool = False, release_after_turn: bool = False) -> None:
@@ -1548,7 +1547,7 @@ class GatewayAgentCacheMixin:
             )
         for key, agent in evict_plan:
             logger.info("Agent cache at cap; evicting LRU session=%s (cache_size=%d)", key, len(_cache))
-            if agent is not None:
+            if agent is not None and not self._compact_then_release(key, agent):
                 # Commit end-of-session memory, then soft-release, both on the daemon thread so the
                 # (possibly network-bound) provider call never blocks the held cache lock.
                 self._spawn_release_thread(self._commit_then_release_soft, (agent, key), f"agent-cache-evict-{key[:24]}",
@@ -1578,6 +1577,8 @@ class GatewayAgentCacheMixin:
                 self._pop_for_session_end(_cache, key)
         for key, agent in to_evict:
             logger.info("Agent cache idle-TTL evict: session=%s (idle=%.0fs)", key, now - getattr(agent, "_last_activity_ts", now))
+            if self._compact_then_release(key, agent):
+                continue  # step 2 at release: compacted first, released by that job
             self._spawn_release_thread(self._commit_then_release_soft, (agent, key), f"agent-cache-idle-{key[:24]}",
                                        inline_fallback=False, session_key=key)
         return len(to_evict)

@@ -72,7 +72,7 @@ async def test_auto_tts_copy_caption_fallbacks_keep_body_visible_but_never_spoke
 async def test_plain_media_captions_render_markers_before_truncating(monkeypatch, tmp_path, operation, internal):
     import plugins.platforms.telegram.adapter as tg
     import telegram
-    from tools import url_safety
+    from utils import url_safety
 
     # Exercise the real URL policy without depending on the host's DNS answers.
     monkeypatch.setattr(url_safety, "_getaddrinfo", lambda host, port=None: [
@@ -81,7 +81,7 @@ async def test_plain_media_captions_render_markers_before_truncating(monkeypatch
     monkeypatch.setattr(telegram, "InputMediaPhoto", lambda **kw: SimpleNamespace(**kw))
     # Caption rendering has a fake transport. Keep the real URL guard, but give
     # it a deterministic public DNS answer rather than the host's proxy DNS.
-    monkeypatch.setattr("tools.url_safety.socket.getaddrinfo", lambda *a, **kw: [
+    monkeypatch.setattr("utils.url_safety.socket.getaddrinfo", lambda *a, **kw: [
         (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", 443)),
     ])
     adapter = _make_adapter()
@@ -122,7 +122,7 @@ async def test_plain_media_captions_render_markers_before_truncating(monkeypatch
 async def test_image_private_dns_still_uses_text_fallback(monkeypatch, caplog, internal):
 
     from gateway.platforms.base import SendResult
-    from tools import url_safety
+    from utils import url_safety
 
     monkeypatch.setattr(url_safety, "_getaddrinfo", lambda host, port=None: [
         (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.4.8", port)),
@@ -139,7 +139,7 @@ async def test_image_private_dns_still_uses_text_fallback(monkeypatch, caplog, i
 
     assert result.success
     assert any(
-        record.name == "tools.url_safety"
+        record.name == "utils.url_safety"
         and record.getMessage() == "Blocked request to private/internal address: example.com -> 198.18.4.8"
         for record in caplog.records
     )

@@ -22,7 +22,10 @@ def profiles(tmp_path, monkeypatch):
     a.mkdir()
     b.mkdir()
     monkeypatch.delenv("BROWSER_CDP_URL", raising=False)
-    monkeypatch.setattr(bt_cdp, "_live_overrides", {})
+    from browser import session_cdp
+
+    monkeypatch.setattr(session_cdp, "_live_overrides", {})
+    monkeypatch.setattr(session_cdp, "_live_generations", {})
     return a, b
 
 
@@ -51,7 +54,8 @@ def test_a_bare_thread_on_a_multiplexed_gateway_never_resolves_the_launch_profil
 def test_single_profile_bare_thread_keeps_the_process_override(profiles):
     bt_cdp.set_live_cdp_override("http://127.0.0.1:9402")
     assert _in_bare_thread(bt_cdp.live_cdp_override) == "http://127.0.0.1:9402"
-    assert hermes_home_key() in bt_cdp._live_overrides
+    from browser import session_cdp
+    assert session_cdp._live_overrides[hermes_home_key()] == bt_cdp.live_cdp_override()
 
 
 # --- macOS AF_UNIX budget for a served profile's harness sockets -------------------------------------

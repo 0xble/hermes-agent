@@ -51,7 +51,9 @@ async def test_retired_adapter_egress_is_profile_scoped_and_fail_closed(
     retired.gateway_runner = runner
     await getattr(retired, method)(*args, **kwargs)
     getattr(other, method).assert_not_awaited()
-    if replacement_present:
+    # The stock typing path stops at a disconnected adapter. It must never forward
+    # a cosmetic action to a replacement, including the same profile.
+    if replacement_present and method != "send_typing":
         getattr(expected, method).assert_awaited_once()
     else:
         getattr(expected, method).assert_not_awaited()

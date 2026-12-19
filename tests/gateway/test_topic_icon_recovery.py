@@ -19,13 +19,13 @@ async def test_topic_create_and_edit_accept_catalog_presentation_variants():
 
 
 @pytest.mark.asyncio
-async def test_unsupported_create_icon_falls_back_to_the_closest_catalog_spelling():
+async def test_unsupported_create_icon_does_not_silently_change_identity():
     adapter = SimpleNamespace(get_forum_topic_icon_options=AsyncMock(return_value=[
         {"emoji": "👨", "custom_emoji_id": "person"},
         {"emoji": "⚡", "custom_emoji_id": "lightning"},
     ]))
     icon = await _create_icon(adapter, "👨‍💻")
-    assert (icon.custom_emoji_id, icon.emoji, icon.fallback) == ("person", "👨", True)
+    assert icon.custom_emoji_id is None and icon.emoji is None
     assert "'👨‍💻'" in icon.warnings[0] and "Available icons: 👨 ⚡" in icon.warnings[0]
 
 

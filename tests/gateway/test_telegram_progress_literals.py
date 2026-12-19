@@ -16,7 +16,6 @@ from agent.display import ToolPreview
 from gateway.config import PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.run_turn_runner import TurnRunner
-from gateway.stream_events import ToolCallChunk
 from plugins.platforms.telegram.adapter import TelegramAdapter
 
 REGEX = r"^\s+(foo|bar)\s*$"
@@ -178,11 +177,10 @@ def test_compact_url_preview_stays_plain_for_auto_linking():
     assert adapter.format_tool_preview(ToolPreview("README.md")) == "`README.md`"
 
 
-def test_stream_event_formatter_shares_the_literal_path():
-    adapter = _telegram()
-    line = adapter.format_tool_event(
-        ToolCallChunk("mcp__paper__get_guide", preview="references/index.md", args={"path": "references/index.md"}),
-        mode="verbose", preview_max_len=0)
+def test_verbose_progress_keeps_the_mcp_label_and_literal_args():
+    runner, ctx = _runner(_telegram(), "verbose")
+    runner._progress_build_message("mcp__paper__get_guide", "references/index.md", {"path": "references/index.md"})
+    line = ctx.progress_queue.get_nowait()
 
     assert line.startswith("🔌 `paper · get_guide`(")
     assert '`{"path": "references/index.md"}`' in line

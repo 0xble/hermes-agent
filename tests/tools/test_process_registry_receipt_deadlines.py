@@ -10,13 +10,13 @@ import time
 
 import pytest
 
-from tools.process_registry import ProcessRegistry, ProcessSession
+from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
 
 @pytest.mark.platforms("posix")
 def test_reader_receipt_contention_does_not_block_bounded_shutdown(tmp_path, monkeypatch):
     """A reader already finalizing cannot hold shutdown behind an unrelated writer."""
-    from tools import process_registry_results as receipts
+    from terminal_backends import process_registry_results as receipts
 
     registry = ProcessRegistry()
     home = tmp_path / "home"
@@ -98,7 +98,7 @@ def test_reader_receipt_contention_does_not_block_bounded_shutdown(tmp_path, mon
 @pytest.mark.platforms("posix")
 def test_final_receipt_owner_cannot_be_overwritten_by_kill_race(tmp_path, monkeypatch, kill, pause):
     """A real child's reader and kill path share one final receipt owner."""
-    from tools import process_registry_results as receipts
+    from terminal_backends import process_registry_results as receipts
 
     registry = ProcessRegistry()
     home = tmp_path / "home"
@@ -198,7 +198,7 @@ def test_final_receipt_owner_cannot_be_overwritten_by_kill_race(tmp_path, monkey
 @pytest.mark.platforms("posix")
 def test_kill_refreshes_receipt_after_reader_finalization(tmp_path, monkeypatch, kill):
     """SIGTERM's reader receipt must be refreshed if the kill commits afterward."""
-    from tools import process_registry_results as receipts
+    from terminal_backends import process_registry_results as receipts
 
     registry = ProcessRegistry()
     home = tmp_path / "home"
@@ -249,7 +249,7 @@ def test_kill_refreshes_receipt_after_reader_finalization(tmp_path, monkeypatch,
 
 def test_output_drain_does_not_retry_a_stable_terminal_receipt(tmp_path, monkeypatch):
     """A bounded amount of new output must not cause repeated terminal writes."""
-    from tools import process_registry_results as receipts
+    from terminal_backends import process_registry_results as receipts
 
     monkeypatch.setattr(receipts, "get_hermes_home", lambda: tmp_path)
     session = ProcessSession(id="output-drain", command="draining-child", cwd=None)
@@ -276,7 +276,7 @@ def test_output_drain_does_not_retry_a_stable_terminal_receipt(tmp_path, monkeyp
 @pytest.mark.parametrize("phase", ["classify", "age_delete", "cap_delete"])
 def test_prune_stops_classifying_after_deadline(tmp_path, monkeypatch, phase):
     """Expiry stops both legacy classification and deletion; later pruning repairs the cap."""
-    from tools import process_registry_results as receipts
+    from terminal_backends import process_registry_results as receipts
 
     home = tmp_path / "home"
     directory = home / "logs" / "process-results"

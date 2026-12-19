@@ -202,7 +202,7 @@ def _call_has_handle(call: dict, result: dict, seen: _WakeEvidence) -> bool:
         return _is_handle(name, _object(fn.get("arguments")), result, seen)
     if name != "tool_call":
         return False
-    from tools.tool_search_validation import normalize_tool_call_entries
+    from tools.deferral import normalize_tool_call_entries
 
     entries, error = normalize_tool_call_entries(_object(fn.get("arguments")))
     if error:

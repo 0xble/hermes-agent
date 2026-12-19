@@ -126,7 +126,7 @@ async def dispatch_busy_burst(adapter, event, session_key):
     """``dispatch_shared_busy`` for one busy input, merging a same-sender PHOTO+PHOTO or
     queue-mode TEXT+TEXT burst first."""
     runner = getattr(adapter._message_handler, '__self__', None) or adapter.gateway_runner
-    if event.internal or not callable(getattr(runner, '_schedule_attended_user_activity', None)):
+    if event.internal or not callable(getattr(runner, '_is_user_authorized_for_source', None)):
         return await _dispatch_busy_burst(adapter, runner, event, session_key)
     # The authorization profile's secrets load off the event loop once, here. Every gate this input
     # reaches, including the handler's re-check in the commit and observer tasks that copy this
@@ -141,18 +141,13 @@ async def _dispatch_busy_burst(adapter, runner, event, session_key):
     from gateway.session_ingress import dispatch_shared_busy
     # This lane returns before the runner's busy handler. Authorize each original input before
     # it can merge into an authorized head, and stamp before any burst/backpressure wait.
-    schedule = getattr(runner, '_schedule_attended_user_activity', None)
-    if callable(schedule) and not event.internal:
+    if not event.internal and callable(getattr(runner, '_is_user_authorized_for_source', None)):
         # Keep internal work on the handler's existing automation admission. An external input's
         # allow_gateway_control flag alone never bypasses the scoped user/bot gates.
         if not _authorized(runner, event, session_key):
             return
-        from gateway.run import _async_profile_runtime_scope
-
-        def profile_scope():  # resolved and hydrated in the stamp task, off this receive path
-            home = runner._resolve_profile_home_for_source(event.source)
-            return runner._async_scope_or_null(_async_profile_runtime_scope, home)
-        schedule(event, event.source, session_key, profile_scope=profile_scope)
+        from gateway.reply_latency import record_received
+        record_received(event)
     stamp_busy_arrival(adapter, event)
     kind, bursts = _kind(adapter, event), _state(adapter, '_shared_bursts')
     while (burst := bursts.get(session_key)) is not None:
@@ -166,7 +161,10 @@ async def _dispatch_busy_burst(adapter, runner, event, session_key):
             burst.last_ts = time.monotonic()
             _arm(adapter, session_key, burst)
             return await _accepted(adapter, burst, event)
-        await asyncio.shield(_flush(adapter, session_key, burst))  # a different sender or kind: in order
+        # A different sender, kind or quote: the held burst commits first. Its commit is now the route's
+        # tail, and this input takes its place behind it NOW, before anything is awaited, so a later
+        # arrival cannot start a burst that commits ahead of this one.
+        _flush(adapter, session_key, burst)
     previous = _state(adapter, '_shared_burst_commits').get(session_key)
     if kind is not None and previous is not None and not previous.done() and _serial(adapter):
         await asyncio.wait({previous})  # one uncommitted burst per chat: the reader waits, as on main
@@ -284,6 +282,15 @@ async def when_returned_inputs_durable(adapter, persist):
             latest = adapter.__dict__.pop('_durable_persist', None)
         await latest()
     _track(adapter, asyncio.create_task(later()))
+
+
+def fence_held_burst(adapter, session_key, epoch):
+    """A reset may still be awaiting confirmation when the timer starts admission.
+    Keep the old epoch on that input; Cancel leaves the epoch unchanged.
+    """
+    burst = adapter.__dict__.get('_shared_bursts', {}).get(session_key)
+    if burst is not None:
+        burst.head._burst_stop_epoch = epoch
 
 
 def discard_busy_burst(adapter, session_key):

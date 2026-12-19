@@ -157,7 +157,7 @@ class TurnLivenessWatchdog:
         idle_seconds = 0.0 if activity_ts is None else max(0.0, now - activity_ts)
         # Waiting on a contended state.db writer is not a stall: the turn is queued behind other
         # writers, not wedged. Time inside a SessionDB write counts as activity up to its end.
-        from hermes_state import storage_write_activity
+        from persistence.sqlite._state.write import storage_write_activity
 
         writing, write_ended_at = storage_write_activity(getattr(self._agent, "_execution_thread_id", None))
         if writing:
@@ -174,7 +174,7 @@ class TurnLivenessWatchdog:
         returning, where no activity stamps exist. The frame at the moment of the stall
         is the only direct evidence; the turn thread's frame is marked so the log names
         the wedged call site (in-tree precedent for thread-stack diagnostics:
-        ``tools/delegate_tool_child_run.py``). Best-effort: never raises into the tick.
+        ``agent/subagents/child_run.py``). Best-effort: never raises into the tick.
         """
         try:
             import sys

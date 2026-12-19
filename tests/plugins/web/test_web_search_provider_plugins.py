@@ -292,7 +292,7 @@ class TestFirecrawlScrapeTimeout:
             assert host == "example.com"
             return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (address, 443))]
 
-        monkeypatch.setattr("tools.url_safety._getaddrinfo", resolve)
+        monkeypatch.setattr("utils.url_safety._getaddrinfo", resolve)
         p = firecrawl_provider.FirecrawlWebSearchProvider()
         results = asyncio.run(p.extract(["https://example.com"]))
 

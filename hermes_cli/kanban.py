@@ -63,7 +63,7 @@ def _run_state_kwargs(args: argparse.Namespace, cmd: str) -> tuple[Optional[dict
     sn = getattr(args, "state_name", None)
     if (st is None) != (sn is None):
         return None, _err(f"kanban {cmd}: pass both --state-type and --state-name, or omit both", 2)
-    return ({} if st is None else {"state_type": st, "state_name": sn}), 0
+    return ({} if st is None else {"state_type": str(st), "state_name": str(sn)}), 0
 
 
 def _parse_workspace_flag(value: Optional[str]) -> tuple[Optional[str], Optional[str]]:
@@ -210,7 +210,7 @@ def _profile_author() -> str:
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "init", "create", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
     "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
-    "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
+    "schedule", "unblock", "promote", "cancel", "reopen", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review",
     "gc",
@@ -974,7 +974,7 @@ def _goal_gate_error(conn, tid: str, evidence: str, handoff: str, blocked_hint: 
     applied to every terminal handoff so request-review can't bypass it. Returns the error line, or
     None to allow."""
     verdict, rejection = _goal_mode_handoff_rejection(kb.get_task(conn, tid), evidence)
-    if verdict == "blocked":
+    if verdict in ("blocked", "needs_user"):
         return (f"kanban: goal {handoff} of {tid} rejected: judge ruled "
                 f"the goal unachievable — {rejection}. {blocked_hint}")
     if rejection is not None:
@@ -1238,6 +1238,23 @@ def _cmd_promote(args: argparse.Namespace) -> int:
     return 0 if not failed else 1
 
 
+def _cmd_disposition(args: argparse.Namespace) -> int:
+    with kbc.connect_closing() as conn:
+        try:
+            if args.kanban_action == "cancel":
+                held = kb.cancel_task(conn, args.task_id, reason=args.reason,
+                                      replacement=args.replacement, actor=_profile_author())
+                print(f"Cancelled {args.task_id}")
+                if held:
+                    print("Reconcile dependencies (not released): " + ", ".join(held))
+            else:
+                kb.reopen_cancelled_task(conn, args.task_id, reason=args.reason, actor=_profile_author())
+                print(f"Reopened {args.task_id} in triage")
+        except ValueError as exc:
+            return _err(str(exc))
+    return 0
+
+
 def _cmd_archive(args: argparse.Namespace) -> int:
     ids = list(args.task_ids or [])
     purge_ids = list(getattr(args, "purge_ids", None) or [])
@@ -1392,13 +1409,15 @@ def _cmd_context(args: argparse.Namespace) -> int:
 def _run_triage_sweep(args: argparse.Namespace, verb: str, mod, run_one, json_key: str,
                       json_fields: tuple[str, ...], human_ok) -> int:
     """Shared driver for ``specify`` / ``decompose``: validate ids (one task id XOR ``--all``), run
-    ``run_one(tid, author=...)`` per id, print JSON or human lines, exit code."""
+    each candidate, print JSON or human lines, and return the exit code."""
     all_flag = bool(getattr(args, "all_triage", False))
     author = getattr(args, "author", None) or _profile_author()
     want_json = bool(getattr(args, "json", False))
     tenant = getattr(args, "tenant", None)
     if args.task_id and all_flag:
         return _err("kanban: pass either a task id OR --all, not both", 2)
+    # Only a named task can acknowledge an existing reopen, never a sweep.
+    reviewed_reopen = None
     if all_flag:
         ids = mod.list_triage_ids(tenant=tenant)
         if not ids:
@@ -1409,12 +1428,14 @@ def _run_triage_sweep(args: argparse.Namespace, verb: str, mod, run_one, json_ke
             return 0
     elif args.task_id:
         ids = [args.task_id]
+        with kbc.connect_closing() as conn:
+            reviewed_reopen = kb.triage_hold_id(conn, args.task_id)
     else:
         return _err(f"kanban: {verb} requires a task id or --all", 2)
 
     ok_count = 0
     for tid in ids:
-        outcome = run_one(tid, author=author)
+        outcome = run_one(tid, author=author, reviewed_reopen=reviewed_reopen)
         if outcome.ok:
             ok_count += 1
         if want_json:
@@ -1470,6 +1491,7 @@ _HANDLERS = {
     "schedule": _cmd_schedule, "unblock": _cmd_unblock,
     "request-review": _cmd_request_review, "request-changes": _cmd_request_changes,
     "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,
+    "cancel": _cmd_disposition, "reopen": _cmd_disposition,
     "archive": _cmd_archive, "tail": _cmd_tail, "dispatch": _cmd_dispatch,
     "daemon": _cmd_daemon, "watch": _cmd_watch, "stats": _cmd_stats,
     "log": _cmd_log, "runs": _cmd_runs, "heartbeat": _cmd_heartbeat,

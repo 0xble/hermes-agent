@@ -48,7 +48,7 @@ def discover(*a, **kw):
 gateway_runtime._observe_replacing_stale = lambda *a, **kw: discover()
 gateway_runtime.discover_gateway_endpoint = discover
 gateway_runtime._update_fenced = lambda *a: False
-gateway_runtime._starting_multiplexer_root = lambda *a: None
+gateway_runtime._starting_multiplexer_root = lambda home, *, repair=None: None
 import hermes_cli.gateway_runtime_multiplex as multiplex
 multiplex.multiplexer_serves_home = lambda *a: None
 multiplex.implied_host_root = lambda *a: None

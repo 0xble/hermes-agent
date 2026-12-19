@@ -17,6 +17,7 @@ import logging
 import math
 import threading
 import time
+import hermes_time
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -45,8 +46,8 @@ def _now() -> float:
 
 
 def _mono() -> float:
-    """Monotonic seam for the wait budget (tests drive a manual clock through it)."""
-    return time.monotonic()
+    """Suspend-inclusive clock seam for the wait budget and ``_rate_limited_until`` (tests drive a manual clock)."""
+    return hermes_time.deadline_clock()
 
 
 def wait_budget_seconds(agent: Any) -> float:
@@ -75,7 +76,6 @@ def applies_to_turn(agent: Any) -> bool:
         return False
     return not (
         is_noninteractive_session(agent) or owned_kanban_task()
-        or getattr(agent, "_quota_retry_owner", None) is not None
         or finite_turn_required() is True or session_source_for(platform) == ONESHOT_SOURCE
     )
 
@@ -94,7 +94,7 @@ def earliest_eligibility_seconds(agent: Any, api_error: Any, error_context: Any)
         delays.append(declared)
     if (retry_after := provider_retry_after_seconds(api_error)) is not None:
         delays.append(retry_after)
-    local = float(getattr(agent, "_rate_limited_until", 0) or 0) - time.monotonic()
+    local = float(getattr(agent, "_rate_limited_until", 0) or 0) - _mono()
     if local > _LOCAL_COOLDOWN_FLOOR_S:
         delays.append(local)
     try:

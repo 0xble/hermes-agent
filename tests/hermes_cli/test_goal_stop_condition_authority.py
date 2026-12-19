@@ -7,20 +7,21 @@ import pytest
 
 from hermes_cli import session_controls as sc
 from hermes_cli.goals import GoalContract, GoalManager
+from tests.fixtures.storage_seed import append_message, ensure_session
 
 
 @pytest.fixture
 def goal_session(tmp_path, monkeypatch):
     from hermes_cli import goals
-    from hermes_state_registry import acquire, release_or_close
+    from persistence_assembly import open_persistence, profile_scope
 
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
     goals._DB_CACHE.clear()
-    db = acquire(home / "state.db")
+    db = open_persistence(profile_scope(home=home))
     goals._DB_CACHE[str(home)] = db
-    db.create_session("work", "telegram", profile_name="default", chat_id="work",
+    ensure_session(db, "work", "telegram", profile_name="default", chat_id="work",
                       chat_type="private", session_key="agent:main:telegram:dm:work")
     mgr = GoalManager("work")
     mgr.set("Ship the incentive method", max_turns=20, contract=GoalContract(
@@ -31,7 +32,7 @@ def goal_session(tmp_path, monkeypatch):
     mgr.add_subgoal("Keep the payout ceiling")
     yield db, mgr
     goals._DB_CACHE.clear()
-    release_or_close(db)
+    db.close()
 
 
 def _replace(mgr, user_quote="Clear the stop condition", **changes):
@@ -56,7 +57,7 @@ def _replace(mgr, user_quote="Clear the stop condition", **changes):
 ])
 def test_explicit_stop_removal_keeps_the_goal_and_user_requirements(goal_session, message):
     db, mgr = goal_session
-    db.append_message("work", "user", message)
+    append_message(db, "work", "user", message)
     before = json.loads(mgr.state.to_json())
 
     result = _replace(mgr, user_quote=message)
@@ -98,9 +99,9 @@ def test_explicit_stop_removal_keeps_the_goal_and_user_requirements(goal_session
 ])
 def test_unbound_or_broader_stop_edits_require_approval(goal_session, changes, message, source):
     db, mgr = goal_session
-    db.append_message("work", "user", message)
+    append_message(db, "work", "user", message)
     if source is not None:
-        db.append_message("work", "user", source)
+        append_message(db, "work", "user", source)
     before = json.loads(mgr.state.to_json())
 
     result = _replace(mgr, user_quote=message, **changes)
@@ -112,7 +113,7 @@ def test_unbound_or_broader_stop_edits_require_approval(goal_session, changes, m
 def test_underspecified_replacement_does_not_grant_quote_authority(goal_session):
     db, mgr = goal_session
     message = "Replace the goal with what we discussed"
-    db.append_message("work", "user", message)
+    append_message(db, "work", "user", message)
     before = json.loads(mgr.state.to_json())
 
     result = _replace(mgr, user_quote=message, goal="An agent-authored objective")
@@ -130,7 +131,7 @@ def test_underspecified_replacement_does_not_grant_quote_authority(goal_session)
 ])
 def test_stop_removal_checks_the_exact_quote_context(goal_session, source, quote, refusal):
     db, mgr = goal_session
-    db.append_message("work", "user", source)
+    append_message(db, "work", "user", source)
     before = json.loads(mgr.state.to_json())
 
     result = _replace(mgr, user_quote=quote)

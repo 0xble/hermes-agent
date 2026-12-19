@@ -1,6 +1,6 @@
 """A worker's resend of an unanswered persist joins the owner's write in flight.
 
-After a 20 s answer wait the worker drops its link and resends the identical journal entry, while
+After the answer deadline the worker drops its link and resends the identical journal entry, while
 the first write still runs (or waits for the state.db writer lock) on the executor. Each resend
 must await that write, not queue another: during a writer convoy, one executor job per entry
 instead of one per resend keeps the gateway's thread pool free for everything else.
@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from gateway import session_worker
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal as RuntimeStoreError
 
 
 def _params(sequence=7, **changes):
@@ -23,7 +23,7 @@ def _params(sequence=7, **changes):
 
 
 @pytest.fixture
-def owner(monkeypatch):
+def owner(owner, monkeypatch):
     state = SimpleNamespace(calls=[], release=threading.Event(), outcome={'count': 1, 'annotations': []},
                             later={'count': 1, 'annotations': []})
 
@@ -33,7 +33,7 @@ def owner(monkeypatch):
     async def verify(connection, params, claim):
         return None
 
-    def mutate(db, **kwargs):
+    def mutate(**kwargs):
         state.calls.append(kwargs['sequence'])
         assert state.release.wait(10)
         if isinstance(state.outcome, Exception):
@@ -43,10 +43,8 @@ def owner(monkeypatch):
 
     monkeypatch.setattr(session_worker, '_claim', claim)
     monkeypatch.setattr(session_worker, '_verify', verify)
-    monkeypatch.setattr(session_worker, 'require_serving', lambda authority: None)
-    monkeypatch.setattr(session_worker, 'mutate_worker_execution', mutate)
-    authority = SimpleNamespace(db=None, wake_after_worker=lambda session_id: None, worker_persist_flights={})
-    state.connection = SimpleNamespace(authority=authority,
+    monkeypatch.setattr(owner.persistence.worker_executions, 'persist_operation', mutate)
+    state.connection = SimpleNamespace(authority=owner,
                                        actor=SimpleNamespace(capabilities=frozenset({'worker:adopt'})))
     return state
 

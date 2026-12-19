@@ -9,8 +9,20 @@ from websockets.exceptions import ConnectionClosed
 from cron import executions, jobs, scheduler_authority
 from gateway import session_cron
 from hermes_cli import gateway_client
-from hermes_state_runtime import claim_session_input, settle_session_input
 from tests.cron.test_cron_recovery import _owner
+from tests.fixtures.storage_holder import raw_holder
+
+
+def _settle_completed(db, epoch, session_id):
+    """Claim the session's queued fire and settle it with the cron result the owner run would record."""
+    row = db.admissions.claim(epoch=epoch, session_id=session_id)
+    db.admissions.settle(epoch=epoch, admission_id=row.admission_id, generation=row.generation, outcome='completed',
+                         result={'result': {'cron_result': [True, 'document', 'answer', None]}, 'usage': {}})
+
+
+def _admission_count(db):
+    with raw_holder(db)._read_ctx() as conn:
+        return conn.execute('SELECT COUNT(*) FROM session_admissions').fetchone()[0]
 
 
 @pytest.mark.asyncio
@@ -50,10 +62,7 @@ async def test_ambiguous_submit_keeps_its_journal_until_verified(tmp_path, monke
                         return
                     receipt = await session_cron.operation(authority, 'submit', params)
                     commits.append(receipt)
-                    row = claim_session_input(db, epoch=authority.epoch, session_id=receipt['session_id'])
-                    settle_session_input(db, epoch=authority.epoch, admission_id=row['admission_id'],
-                        generation=row['generation'], outcome='completed',
-                        result={'result': {'cron_result': [True, 'document', 'answer', None]}, 'usage': {}})
+                    _settle_completed(db, authority.epoch, receipt['session_id'])
                     answer = receipt
                 finally:
                     watcher.cancel()
@@ -100,7 +109,7 @@ async def test_ambiguous_submit_keeps_its_journal_until_verified(tmp_path, monke
                     if commit_later:
                         assert result == (True, 'document', 'answer', None)
                         assert len(commits) == 1
-                        assert db._read_one('SELECT COUNT(*) FROM session_admissions')[0] == 1
+                        assert _admission_count(db) == 1
                         await asyncio.to_thread(scheduler_authority.reconcile_pending)
                         assert executions.get_execution(execution_id)['status'] == 'completed'
                         assert not journal.exists()
@@ -147,10 +156,7 @@ async def test_lost_status_answer_rereads_the_exact_admission(tmp_path, monkeypa
             method, params = request['method'], request['params']
             requests.append((ws, method, params))
             if method == 'cron.status' and len(requests) == 2:
-                row = claim_session_input(db, epoch=authority.epoch, session_id=params['session_id'])
-                settle_session_input(db, epoch=authority.epoch, admission_id=row['admission_id'],
-                    generation=row['generation'], outcome='completed',
-                    result={'result': {'cron_result': [True, 'document', 'answer', None]}, 'usage': {}})
+                _settle_completed(db, authority.epoch, params['session_id'])
                 # Status committed no work; its lost answer only authorizes another exact read.
                 await ws.wait_closed()
                 return
@@ -171,6 +177,6 @@ async def test_lost_status_answer_rereads_the_exact_admission(tmp_path, monkeypa
             assert requests[1][0] is not requests[2][0]
             assert requests[1][2] == requests[2][2]
             assert set(requests[2][2]) == {'admission_id', 'session_id'}
-            assert db._read_one('SELECT COUNT(*) FROM session_admissions')[0] == 1
+            assert _admission_count(db) == 1
     finally:
         db.close()

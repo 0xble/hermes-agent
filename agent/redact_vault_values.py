@@ -22,6 +22,7 @@ from typing import Any
 # output with profile A's passwords (which would also confirm to B that the bytes exist), and
 # bounded per profile: a fill-heavy session evicts its oldest entries rather than growing forever.
 _VAULT_REDACTION_MAX_PER_PROFILE = 64
+REDACTED_VAULT_VALUE = "«redacted-vault-secret»"
 # Registered values below these lengths (one-time codes, CVCs, select labels/values, short PINs)
 # mask only as standalone tokens, never inside a longer word, number or URL: a 3-digit CVC would
 # otherwise corrupt every permalink and order number that happens to contain it. Digits-only
@@ -44,7 +45,7 @@ def redaction_generation() -> int:
     return _REDACTION_GENERATION
 
 
-def _vault_scope() -> str:
+def vault_scope() -> str:
     from hermes_constants import get_hermes_home
     return str(get_hermes_home())
 
@@ -61,7 +62,7 @@ def register_vault_redaction_value(value) -> None:
     normalized = value.replace("\r", "").replace("\n", "")
     global _REDACTION_GENERATION
     with _VAULT_REDACTION_LOCK:
-        bucket = _VAULT_REDACTION_VALUES.setdefault(_vault_scope(), {})
+        bucket = _VAULT_REDACTION_VALUES.setdefault(vault_scope(), {})
         for v in (value, normalized):
             if v:
                 bucket.pop(v, None)  # re-registering refreshes recency
@@ -72,7 +73,7 @@ def register_vault_redaction_value(value) -> None:
 
 
 def _date_scope(tab: str, origin: str) -> tuple[str, str, str]:
-    return (_vault_scope(), str(tab), str(origin).lower())
+    return (vault_scope(), str(tab), str(origin).lower())
 
 
 def register_vault_date_component(token: str, value: str, *,
@@ -139,7 +140,7 @@ def clear_vault_date_components(tab: str, origin: str | None = None) -> None:
         changed = False
         for registry in (_VAULT_DATE_PARTS, _VAULT_CARD_PARTS):
             for key in list(registry):
-                if key[:2] == (_vault_scope(), str(tab)) and (origin is None or key[2] != str(origin).lower()):
+                if key[:2] == (vault_scope(), str(tab)) and (origin is None or key[2] != str(origin).lower()):
                     del registry[key]
                     changed = True
         if changed:
@@ -148,27 +149,27 @@ def clear_vault_date_components(tab: str, origin: str | None = None) -> None:
 
 def has_vault_date_components(tab: str) -> bool:
     with _VAULT_REDACTION_LOCK:
-        return any(key[:2] == (_vault_scope(), str(tab)) for key in _VAULT_DATE_PARTS)
+        return any(key[:2] == (vault_scope(), str(tab)) for key in _VAULT_DATE_PARTS)
 
 
 def has_vault_scoped_components(tab: str) -> bool:
     """Whether browser egress should resolve this session's current origin."""
     with _VAULT_REDACTION_LOCK:
-        return any(key[:2] == (_vault_scope(), str(tab))
+        return any(key[:2] == (vault_scope(), str(tab))
                    for registry in (_VAULT_DATE_PARTS, _VAULT_CARD_PARTS) for key in registry)
 
 
 def has_any_vault_date_components() -> bool:
     """A stateless CDP endpoint has no task ownership; deny it while any page is protected."""
     with _VAULT_REDACTION_LOCK:
-        return any(key[0] == _vault_scope() for key in _VAULT_DATE_PARTS)
+        return any(key[0] == vault_scope() for key in _VAULT_DATE_PARTS)
 
 
 def _date_parts(tab: str | None, origin: str = "") -> tuple:
     """Keep birthday semantics; card parts need an owned tab, not necessarily a known origin."""
     with _VAULT_REDACTION_LOCK:
         merged = {}
-        scope = (_vault_scope(), "default" if tab is None else str(tab))
+        scope = (vault_scope(), "default" if tab is None else str(tab))
         for key, bucket in _VAULT_DATE_PARTS.items():
             if key[:2] == scope:
                 merged.update(bucket)
@@ -202,13 +203,13 @@ def redact_registered_vault_number(value: Any, *,
         return value
     text = str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
     with _VAULT_REDACTION_LOCK:
-        registered = text in _VAULT_REDACTION_VALUES.get(_vault_scope(), ())
+        registered = text in _VAULT_REDACTION_VALUES.get(vault_scope(), ())
     parts = _date_parts(tab, origin)
     if registered or any(text == part for _, part in parts):
-        return "«redacted-vault-secret»"
+        return REDACTED_VAULT_VALUE
     if any(field == "expiry" and (pattern := _expiry_pattern(part)) is not None
            and re.fullmatch(pattern, text) for field, part in parts):
-        return "«redacted-vault-secret»"
+        return REDACTED_VAULT_VALUE
     return value
 
 
@@ -216,15 +217,23 @@ def clear_vault_redaction_values() -> None:
     """Drop the current profile's registered values (profile teardown / explicit lock)."""
     global _REDACTION_GENERATION
     with _VAULT_REDACTION_LOCK:
-        changed = _vault_scope() in _VAULT_REDACTION_VALUES
-        _VAULT_REDACTION_VALUES.pop(_vault_scope(), None)
+        changed = vault_scope() in _VAULT_REDACTION_VALUES
+        _VAULT_REDACTION_VALUES.pop(vault_scope(), None)
         for registry in (_VAULT_DATE_PARTS, _VAULT_CARD_PARTS):
             for key in list(registry):
-                if key[0] == _vault_scope():
+                if key[0] == vault_scope():
                     del registry[key]
                     changed = True
         if changed:
             _REDACTION_GENERATION += 1
+
+
+def vault_values(scope: str) -> tuple[str, ...]:
+    """The vault values registered for the profile home *scope*, longest first (a substring never
+    shadows its superstring)."""
+    with _VAULT_REDACTION_LOCK:
+        bucket = _VAULT_REDACTION_VALUES.get(scope)
+        return tuple(sorted(bucket, key=len, reverse=True)) if bucket else ()
 
 
 def _is_short_value(value: str) -> bool:
@@ -246,20 +255,17 @@ def _short_values_pattern(values: tuple[str, ...]) -> re.Pattern[str]:
         head = r"(?<![^\W_])" if value[0].isalnum() else ""
         tail = r"(?![^\W_])" if value[-1].isalnum() else ""
         alternatives.append(f"{head}{re.escape(value)}{tail}")
-    return re.compile("|".join([re.escape("«redacted-vault-secret»"), *alternatives]))
+    return re.compile("|".join([re.escape(REDACTED_VAULT_VALUE), *alternatives]))
 
 
 def redact_registered_vault_values(text: str, *,
                                    tab: str | None = None, origin: str = "") -> str:
     """Redact exact vault values and date components on the owning tab and origin."""
-    if not isinstance(text, str) or not text:
+    if not (_VAULT_REDACTION_VALUES or _VAULT_DATE_PARTS or _VAULT_CARD_PARTS) or not isinstance(text, str) or not text:
         return text
-    with _VAULT_REDACTION_LOCK:
-        bucket = _VAULT_REDACTION_VALUES.get(_vault_scope())
-        values = sorted(bucket, key=len, reverse=True) if bucket else ()
     parts = _date_parts(tab, origin)
     short_values = []
-    for value in values:
+    for value in vault_values(vault_scope()):
         if _is_short_value(value):
             short_values.append(value)
             continue
@@ -267,19 +273,19 @@ def redact_registered_vault_values(text: str, *,
             # Checkout masks commonly insert spaces, NBSPs or dashes into a
             # registered PAN. Match only this known number, not arbitrary PANs.
             pattern = r"(?<!\d)" + r"[\s-]*".join(value) + r"(?!\d)"
-            text = re.sub(pattern, "«redacted-vault-secret»", text)
+            text = re.sub(pattern, REDACTED_VAULT_VALUE, text)
         if value in text:
-            text = text.replace(value, "«redacted-vault-secret»")
+            text = text.replace(value, REDACTED_VAULT_VALUE)
     if short_values:
-        text = _short_values_pattern(tuple(short_values)).sub("«redacted-vault-secret»", text)
+        text = _short_values_pattern(tuple(short_values)).sub(REDACTED_VAULT_VALUE, text)
     # Full expiries must be consumed before month/year components can split them.
     for field, value in parts:
         if field == "expiry" and (pattern := _expiry_pattern(value)) is not None:
             text = re.sub(rf"(?<![A-Za-z0-9_]){pattern}(?![A-Za-z0-9_])",
-                          "«redacted-vault-secret»", text)
+                          REDACTED_VAULT_VALUE, text)
     for _, value in sorted(parts, key=lambda part: len(part[1]), reverse=True):
         text = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(value)}(?![A-Za-z0-9_])",
-                      "«redacted-vault-secret»", text)
+                      REDACTED_VAULT_VALUE, text)
     return text
 
 

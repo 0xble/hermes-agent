@@ -62,7 +62,7 @@ def endpoint(tmp_path, monkeypatch, grant_computer_use_approvals):
     monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
     monkeypatch.setattr(tool, "_should_route_through_aux_vision", lambda: False)
     # A remote adapter must never call either controller acquisition/start path.
-    from tools.bot_desktop import runtime
+    from bots.desktop import runtime
     from tools.computer_use import cua_backend_driver, cua_backend, cua_backend_capture
 
     def wrong_target(*args, **kwargs):

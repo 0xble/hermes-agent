@@ -11,7 +11,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tools.delegate_tool import _build_top_level_description, delegate_task
+from agent.subagents.spawn import delegate_task
+from tools.delegate_task_tool import _build_top_level_description
 from tools.delegate_tool_tasks import kanban_create_warning
 
 
@@ -40,7 +41,7 @@ def _completed():
 
 
 def _run(**kwargs):
-    with patch("tools.delegate_tool._run_single_child", return_value=_completed()):
+    with patch("agent.subagents.spawn._run_single_child", return_value=_completed()):
         return json.loads(delegate_task(parent_agent=_parent(), **kwargs))
 
 
@@ -97,7 +98,7 @@ def test_warning_helper_is_none_without_a_hit():
 
 def test_background_dispatch_result_carries_the_warning():
     parent = _parent()
-    with patch("tools.delegate_tool._run_batch", return_value=json.dumps({"status": "dispatched", "mode": "background"})):
+    with patch("agent.subagents.spawn._run_batch", return_value=json.dumps({"status": "dispatched", "mode": "background"})):
         result = json.loads(delegate_task(goal="Then create a Kanban card for it.", parent_agent=parent))
     assert result["status"] == "dispatched"
     assert "cannot create or edit Kanban cards" in result["warning"]

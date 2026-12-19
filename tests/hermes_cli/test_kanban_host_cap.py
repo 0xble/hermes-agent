@@ -73,7 +73,7 @@ def test_run_daemon_resolves_and_passes_max_in_progress(
 
     monkeypatch.setattr(kbd, "dispatch_once", fake_dispatch_once)
     # No explicit config → the default host cap must flow through.
-    monkeypatch.setattr(kbd, "configured_max_in_progress", lambda: None)
+    monkeypatch.setattr("hermes_cli.config.load_config_readonly", dict)
 
     def on_tick(res):
         stop.set()
@@ -101,7 +101,9 @@ def test_configured_max_in_progress_parsing(monkeypatch):
         monkeypatch.setattr(
             cfgmod, "load_config_readonly", lambda c=config: c
         )
-        assert kbd.configured_max_in_progress() == expected, config
+        assert kbd.resolve_dispatch_caps()["max_in_progress"] == (
+            kbd.DEFAULT_MAX_IN_PROGRESS if expected is None else expected
+        ), config
 
 
 def test_an_unset_host_cap_defaults_to_12_on_every_host(monkeypatch):

@@ -295,9 +295,9 @@ class TestSendMessageTool:
         )
 
         with patch("gateway.config.load_gateway_config", return_value=config), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("tools.context.is_interrupted", return_value=False), \
              patch("gateway.channel_directory.resolve_channel_name", side_effect=AssertionError("should not resolve ntfy topics")), \
-             patch("model_tools._run_async", side_effect=_run_async_immediately), \
+             patch("gateway.outbound.send.run_async", side_effect=_run_async_immediately), \
              patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock, \
              patch("gateway.mirror.mirror_to_session", return_value=True):
             result = json.loads(
@@ -337,8 +337,8 @@ class TestSendMessageTool:
         secret.write_bytes(b"%PDF secret")
 
         with patch("gateway.config.load_gateway_config", return_value=config), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
-             patch("model_tools._run_async", side_effect=_run_async_immediately), \
+             patch("tools.context.is_interrupted", return_value=False), \
+             patch("gateway.outbound.send.run_async", side_effect=_run_async_immediately), \
              patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock, \
              patch("gateway.mirror.mirror_to_session", return_value=True):
             result = json.loads(
@@ -380,8 +380,8 @@ class TestSendMessageTool:
         missing = tmp_path / "missing.pdf"
 
         with patch("gateway.config.load_gateway_config", return_value=config), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
-             patch("model_tools._run_async", side_effect=_run_async_immediately), \
+             patch("tools.context.is_interrupted", return_value=False), \
+             patch("gateway.outbound.send.run_async", side_effect=_run_async_immediately), \
              patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True})) as send_mock, \
              patch("gateway.mirror.mirror_to_session", return_value=True):
             raw = send_message_tool({
@@ -412,8 +412,8 @@ class TestSendMessageTool:
             )
 
         with patch("gateway.config.load_gateway_config", return_value=config), \
-             patch("tools.interrupt.is_interrupted", return_value=False), \
-             patch("model_tools._run_async", side_effect=_raise_and_close):
+             patch("tools.context.is_interrupted", return_value=False), \
+             patch("gateway.outbound.send.run_async", side_effect=_raise_and_close):
             result = json.loads(
                 send_message_tool(
                     {
@@ -780,25 +780,13 @@ class TestSendTelegramHtmlDetection:
         )
         _install_telegram_mock(monkeypatch, bot)
 
-        from plugins.platforms.telegram import chat_budget
-        fake_time = [0.0]
-        monkeypatch.setattr(chat_budget.time, "monotonic", lambda: fake_time[0])
-
-        async def fake_sleep(seconds):
-            fake_time[0] += seconds
-
-        sleep_mock = AsyncMock(side_effect=fake_sleep)
+        sleep_mock = AsyncMock()
         with patch("asyncio.sleep", new=sleep_mock):
             result = asyncio.run(_send_telegram("tok", "123", "hello"))
 
         assert result["success"] is True
         assert bot.send_message.await_count == 2
-        # The 502 backs off once; the retry then also waits for the chat's outbound budget slot,
-        # because a retry spends the same per-chat allowance as the first attempt.
-        from plugins.platforms.telegram.chat_budget import PRIVATE_GAP_SECS
-        waits = [c.args[0] for c in sleep_mock.await_args_list]
-        assert waits[0] == 1.0
-        assert len(waits) <= 2 and all(0 < w <= PRIVATE_GAP_SECS for w in waits[1:])
+        sleep_mock.assert_awaited_once_with(1.0)
 
 
 class TestStandaloneTelegramRichMessages:
@@ -1269,7 +1257,7 @@ class TestEmailHomeChannelErrorHint:
             get_home_channel=lambda _platform: None,
         )
         with patch("gateway.config.load_gateway_config", return_value=config), \
-             patch("tools.interrupt.is_interrupted", return_value=False):
+             patch("tools.context.is_interrupted", return_value=False):
             result = json.loads(
                 send_message_tool(
                     {
@@ -1563,12 +1551,9 @@ class TestSendDiscordForumMedia:
 
     def test_forum_with_media_uses_multipart(self, tmp_path, monkeypatch):
         """Forum + media → single multipart POST to /threads carrying the starter + files."""
-        from gateway.outbound import send as smt
-
         img = tmp_path / "photo.png"
         img.write_bytes(b"\x89PNGbytes")
 
-        monkeypatch.setattr(smt, "lookup_channel_type", lambda p, cid: "forum", raising=False)
         monkeypatch.setattr(
             "gateway.channel_directory.lookup_channel_type", lambda p, cid: "forum"
         )

@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from tools import tool_search as ts
+import tools.deferral as ts
 from tools.connectors import search_gate
 
 MANAGE = {"type": "function", "function": {"name": "manage_connections", "description": "x",
@@ -28,7 +28,7 @@ class Gateway:
         self.connected, self.failure = connected, failure
         self.count_reads = self.searches = 0
         monkeypatch.setattr(search_gate, "read_connected_count", self._count)
-        monkeypatch.setattr(ts, "connector_entries_by_group", self._search)
+        monkeypatch.setattr(ts, "search_connectors", self._search)
 
     def _count(self, call=None):
         self.count_reads += 1
@@ -39,7 +39,7 @@ class Gateway:
 
     def _search(self, queries, connector_search=None, call=None):
         self.searches += 1
-        return [[] for _ in queries], self.failure
+        return [ts.ConnectorGroup() for _ in queries], self.failure
 
 
 def _search():
@@ -171,9 +171,9 @@ def test_a_slow_connected_search_is_cut_at_the_deadline(monkeypatch):
     def stalled(queries, connector_search=None, call=None):
         gw.searches += 1
         release.wait(10)
-        return [[] for _ in queries], None
+        return [ts.ConnectorGroup() for _ in queries], None
 
-    monkeypatch.setattr(ts, "connector_entries_by_group", stalled)
+    monkeypatch.setattr(ts, "search_connectors", stalled)
     monkeypatch.setattr(ts, "HOSTED_LEG_DEADLINE_SECONDS", 0.2)
     started = time.monotonic()
     try:
@@ -196,7 +196,7 @@ def test_hosted_leg_runs_while_the_local_catalog_builds(monkeypatch):
     def search(queries, connector_search=None, call=None):
         order.append("hosted")
         started.set()
-        return [[] for _ in queries], None
+        return [ts.ConnectorGroup() for _ in queries], None
 
     real_build = ts.build_catalog
 
@@ -205,10 +205,10 @@ def test_hosted_leg_runs_while_the_local_catalog_builds(monkeypatch):
         order.append("catalog")
         return real_build(defs)
 
-    monkeypatch.setattr(ts, "connector_entries_by_group", search)
+    monkeypatch.setattr(ts, "search_connectors", search)
     monkeypatch.setattr(ts, "build_catalog", build)
     _search()
-    assert order == ["hosted", "catalog"]
+    assert order == ["hosted", "catalog", "catalog"]
 
 
 def test_gate_is_per_profile(monkeypatch, tmp_path):

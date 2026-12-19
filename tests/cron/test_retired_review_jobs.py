@@ -36,3 +36,15 @@ def test_a_job_with_a_leftover_review_field_loads_updates_and_formats_as_ordinar
     updated = jobs.update_job(created["id"], {"name": "brief renamed"})
     assert updated is not None and updated["name"] == "brief renamed"
     assert "review" not in _format_job(updated)
+
+
+def test_leftover_review_keeps_local_delivery_local(cron_env, monkeypatch):
+    from cron import scheduler_delivery
+
+    job = {"id": "old-brief", "deliver": "local", "review": {"subject": "weekly"}}
+    recorded = []
+    monkeypatch.setattr(scheduler_delivery, "_record_delivery_verification",
+                        lambda item, targets: recorded.append((item["id"], targets)))
+    assert scheduler_delivery._deliver_result(job, "saved locally") is None
+    assert recorded == [("old-brief", [])]
+    assert job["_delivery_reached_none"] is False

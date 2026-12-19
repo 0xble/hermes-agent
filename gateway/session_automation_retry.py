@@ -13,9 +13,9 @@ import logging
 import sqlite3
 import time
 
-from hermes_state_runtime import RuntimeStoreError, _admission, _epoch
+from gateway.session_persistence import authority_persistence
+from persistence.core.errors import STORE_FAILURES
 
-_PREFIX = 'automation_refusal:'
 _WRITE_RETRY_MIN_S, _WRITE_RETRY_MAX_S = 0.25, 5.0
 # A turn that ended on provider exhaustion before any tool ran is re-offered ONCE, after a cooldown
 # floored at the provider's own reset (capped). A second exhaustion settles it with a recovery note.
@@ -105,7 +105,8 @@ async def defer_claimed_refusal(authority, ref, row, result, *, event=None):
 async def _cleanup_clock(authority, row):
     from gateway.session_runtime_workers import tracked_write
     try:
-        if await asyncio.to_thread(_clock_cleanup_due, authority.db, row['admission_id']):
+        store = authority_persistence(authority)
+        if await asyncio.to_thread(store.admissions.retry_clock_cleanup_due, admission_id=row['admission_id']):
             await tracked_write(authority, lambda: _clear_refusal(authority, row))
     except Exception:
         # The turn already ran (or a Stop ended it): its result settles whatever happens to this
@@ -208,10 +209,6 @@ def _captured_chain() -> bool:
 # for the life of the process, and written to state.db for the next one. Only the claim reads them
 # (``read_claim_retry``): a claim that read before a Stop was already running, and the Stop
 # interrupts it like any running turn.
-_STOP_PREFIX = 'automation_stop:'
-_STOP_TTL_S = 7 * 86400  # far past any re-offer's life; bounds the stamps a busy route leaves behind
-
-
 def _request_key(row) -> str:
     return 'request:' + json.dumps([row.get('principal_id'), row.get('request_id')])
 
@@ -233,8 +230,9 @@ def _note_stop(authority, key) -> float:
     return stops[key]
 
 
-def _durable_write(authority, write):
-    return authority.db._execute_write(write)
+def _durable_write(authority, stop):
+    key, stamp = stop
+    authority_persistence(authority).admissions.record_retry_stop(epoch=authority.epoch, key=key, stamp=stamp)
 
 
 async def _persist_stop(authority, key, stamp):
@@ -243,19 +241,12 @@ async def _persist_stop(authority, key, stamp):
     process, so a slow write never leaves a window."""
     from gateway.session_runtime_workers import track_mutation
 
-    def write(conn):
-        conn.execute("INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value="
-                     "CASE WHEN CAST(value AS REAL) < CAST(excluded.value AS REAL) THEN excluded.value ELSE value END",
-                     (_STOP_PREFIX + key, repr(stamp)))
-        conn.execute(f"DELETE FROM state_meta WHERE key>'{_STOP_PREFIX}' AND key<'{_STOP_PREFIX[:-1]};' "
-                     "AND CAST(value AS REAL) < ?", (stamp - _STOP_TTL_S,))
-
     async def run():
         backoff = 0.0
         while True:
             try:
-                return await asyncio.to_thread(_durable_write, authority, write)
-            except (OSError, sqlite3.OperationalError) as exc:
+                return await asyncio.to_thread(_durable_write, authority, (key, stamp))
+            except (OSError, sqlite3.OperationalError, *STORE_FAILURES) as exc:
                 backoff = min(max(backoff * 2, _WRITE_RETRY_MIN_S), _WRITE_RETRY_MAX_S)
                 logging.getLogger(__name__).warning(
                     'Stop of an automation retry not recorded (%r); retrying in %.1fs', exc, backoff)
@@ -300,13 +291,8 @@ def _retry_stopped(authority, route, row, state, durable=None) -> bool:
     return max(stops.get(key, 0.0), durable.get(key) or 0.0) >= since
 
 
-def _claim_view(db, admission_id, keys):
-    """The retry clock and the durable Stop stamps for *keys*, in 1 read."""
-    with db._read_ctx() as conn:
-        clock = conn.execute('SELECT value FROM state_meta WHERE key=?', (_PREFIX + admission_id,)).fetchone()
-        stamps = {key: conn.execute('SELECT CAST(value AS REAL) FROM state_meta WHERE key=?',
-                                    (_STOP_PREFIX + key,)).fetchone() for key in keys}
-    return (json.loads(clock[0]) if clock else {}), {key: (row[0] if row else None) for key, row in stamps.items()}
+def _claim_view(store, admission_id, keys):
+    return store.admissions.retry_view(admission_id=admission_id, keys=keys)
 
 
 async def read_claim_retry(authority, ref, row):
@@ -323,9 +309,10 @@ async def read_claim_retry(authority, ref, row):
     backoff = 0.0
     while True:
         try:
-            state, durable = await asyncio.to_thread(_claim_view, authority.db, row['admission_id'], keys)
+            state, durable = await asyncio.to_thread(
+                _claim_view, authority_persistence(authority), row['admission_id'], keys)
             break
-        except (OSError, sqlite3.OperationalError) as exc:
+        except (OSError, sqlite3.OperationalError, *STORE_FAILURES) as exc:
             if authority._drain_stopping(ref, authority.sessions.get(ref.session_id)):
                 raise AutomationRuntimeDeferred() from exc
             backoff = min(max(backoff * 2, _WRITE_RETRY_MIN_S), _WRITE_RETRY_MAX_S)
@@ -586,7 +573,7 @@ async def _commit_refusal(authority, ref, row, exhausted=None, *, since=None):
             try:
                 return await asyncio.to_thread(
                     _record_refusal, authority, ref, row, retried=retried, exhausted=exhausted, since=since)
-            except (OSError, sqlite3.OperationalError) as exc:
+            except (OSError, sqlite3.OperationalError, *STORE_FAILURES) as exc:
                 if authority._drain_stopping(ref, authority.sessions.get(ref.session_id)):
                     raise AutomationRuntimeDeferred() from exc
                 backoff = min(max(backoff * 2, _WRITE_RETRY_MIN_S), _WRITE_RETRY_MAX_S)
@@ -612,20 +599,9 @@ def is_automation(row):
             or 'automation' in (payload.get('native_text_v1') or {}))
 
 
-def refusal_held(conn, admission_id):
-    """True inside a write when this queued admission carries a proven refusal's backoff."""
-    return conn.execute('SELECT 1 FROM state_meta WHERE key=?', (_PREFIX + admission_id,)).fetchone() is not None
-
-
-def move_retry_state(conn, old_id, new_id):
-    """Move the deadline and spent budget in the transaction that replaces a route wake."""
-    conn.execute('UPDATE state_meta SET key=? WHERE key=?', (_PREFIX + new_id, _PREFIX + old_id))
-
-
-def retry_state(db, admission_id):
-    with db._read_ctx() as conn:
-        row = conn.execute('SELECT value FROM state_meta WHERE key=?', (_PREFIX + admission_id,)).fetchone()
-    return json.loads(row[0]) if row else {}
+def retry_state(store, admission_id):
+    """The admission's retry clock (``attempt``, ``due_at``), ``{}`` without one."""
+    return dict(store.admissions.retry_clock(admission_id=admission_id))
 
 
 class AutomationRuntimeDeferred(Exception):
@@ -639,41 +615,14 @@ def _record_refusal(authority, ref, row, *, retried=False, exhausted=None, since
     that lands while the write waits for the writer lock is honored too. ``retried``: an earlier
     attempt reported failure; finding the claim already requeued means that attempt committed.
     *since*: when the failed claim began; an exhaustion re-offer keeps its first one."""
-    def write(conn):
-        _epoch(conn, authority.epoch)
-        current = _admission(conn, row['admission_id'])
-        old = conn.execute('SELECT value FROM state_meta WHERE key=?', (_PREFIX + row['admission_id'],)).fetchone()
-        prior = json.loads(old[0]) if old else {}
-        stopped = _stop_accepted(authority, ref, row)
-        if (retried and current['status'] == 'queued' and current['owner_epoch'] is None
-                and current['generation'] is None and old is not None):
-            return True  # the earlier attempt committed; a Stop since then stamped this request
-        if (current['status'] != 'started' or current['owner_epoch'] != authority.epoch
-                or current['generation'] != row['generation']):
-            raise RuntimeStoreError('stale_generation')
-        if stopped:
-            conn.execute('DELETE FROM state_meta WHERE key=?', (_PREFIX + row['admission_id'],))
-            return False
-        conn.execute("UPDATE session_admissions SET status='queued',owner_epoch=NULL,generation=NULL "
-                     "WHERE admission_id=?", (row['admission_id'],))
+    due_at = None
+    if exhausted is not None:
         now = time.time()
-        if exhausted is None:
-            attempt = min(4, int(prior.get('attempt', 0)) + 1) if old else 1
-            state = {'attempt': attempt, 'due_at': now + min(60.0, 10.0 * 2 ** (attempt - 1))}
-            if prior.get('exhausted'):
-                state.update(exhausted=True, since=prior.get('since', since if since is not None else now))
-        else:
-            from hermes_state_runtime import _archive_unstarted_turn
-            state = {'attempt': int(prior.get('attempt', 0)) + 1, 'exhausted': True,
-                     'since': prior.get('since', since if since is not None else now),
-                     'due_at': now + _exhaustion_cooldown(exhausted.get('failure_resets_at'), now)}
-            if type(row.get('transcript_mark')) is int:
-                _archive_unstarted_turn(authority.db, conn, row['target_session_id'], row['transcript_mark'])
-        conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
-                     'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                     (_PREFIX + row['admission_id'], json.dumps(state)))
-        return True
-    return authority.db._execute_write(write)
+        due_at = now + _exhaustion_cooldown(exhausted.get('failure_resets_at'), now)
+    return authority_persistence(authority).admissions.defer_refused(
+        epoch=authority.epoch, admission_id=row['admission_id'], generation=row['generation'], retried=retried,
+        stop_accepted=lambda: _stop_accepted(authority, ref, row), exhaustion_due_at=due_at,
+        since=since, transcript_mark=row.get('transcript_mark'))
 
 
 def _exhaustion_cooldown(resets_at, now):
@@ -684,30 +633,19 @@ def _exhaustion_cooldown(resets_at, now):
     return delay
 
 
-# Clocks no claim can read again: their admission settled (or is gone). A row back in the FIFO
-# (``queued``), under a live claim (``started``) or handed to one as a steer, which can return to
-# its FIFO place, keeps its clock.
-_ORPHANED = (f"key>'{_PREFIX}' AND key<'{_PREFIX[:-1]};' AND substr(key,{len(_PREFIX) + 1}) NOT IN "
-             "(SELECT admission_id FROM session_admissions "
-             "WHERE status IN ('queued','started') OR outcome='steering')")
-
-
-def _clock_cleanup_due(db, admission_id):
-    with db._read_ctx() as conn:
-        return conn.execute(f'SELECT 1 FROM state_meta WHERE key=? OR ({_ORPHANED}) LIMIT 1',
-                            (_PREFIX + admission_id,)).fetchone() is not None
-
-
 def _clear_refusal(authority, row):
     """Delete this executed admission's clock, and any a failed cleanup left on a settled one."""
-    def write(conn):
-        _epoch(conn, authority.epoch)
-        conn.execute(f'DELETE FROM state_meta WHERE key=? OR ({_ORPHANED})', (_PREFIX + row['admission_id'],))
-    authority.db._execute_write(write)
+    authority_persistence(authority).admissions.clear_retry_clock(epoch=authority.epoch,
+                                                                  admission_id=row['admission_id'])
 
 
-async def claimable_head(authority, queued):
-    """``(row, passing)``: the queued row the next claim validates and the ids it may pass.
+# Per live owner, count all committed passes, including during backoff. A relay that has
+# already waited through a burst gets the next turn once ready, never before its retry deadline.
+_RELAY_PASS_LIMIT = 4
+
+
+async def claimable_head(authority, queued, *, passed_head=('', 0)):
+    """``(row, passing, expires)``: selected input, skipped ids and pending head retry deadline.
 
     Normally the FIFO head. A queued unattended turn (goal continuation, Kanban wake, relay,
     cron or process notice) yields to the first person's input queued behind it: a synthetic
@@ -718,18 +656,73 @@ async def claimable_head(authority, queued):
     a local completion written as a note (no model call, and the person's turn should see it),
     and a plugin-injected turn, which a person's queued input already cuts short by ending its
     background wait.
+
+    A relayed inter-session note is the exception among plugin turns. Ending its background wait
+    does not end the relay's own model work, which can run for minutes, and nothing in the
+    person's turn depends on a note from another session landing first.
     """
     if not queued:
-        return None, ()
+        return None, (), None
     head = queued[0]
-    if await retry_ready(authority, head) and not _yields_to_person(head):
-        return head, ()
-    for index, row in enumerate(queued[1:], 1):
+    deadline = await retry_deadline(authority, head)
+    return select_head(queued, passed_head, deadline)
+
+
+def select_head(queued, passed_head, deadline):
+    """Apply the same priority rule to the claim and the final refusal snapshot."""
+    head = queued[0]
+    ready = deadline <= time.time()
+    if ready and not _can_yield(head, passed_head):
+        return head, (), None
+    selected, passing = _select(head, queued[1:], ready=ready)
+    return selected, passing, None if ready else deadline
+
+
+def _can_yield(head, passed_head):
+    from gateway.run_plugin_injection import relay_admission
+    return _yields_to_person(head) and not (
+        passed_head[0] == head['admission_id'] and passed_head[1] >= _RELAY_PASS_LIMIT and relay_admission(head))
+
+
+def _select(head, tail, *, ready):
+    from gateway.run_plugin_injection import relay_admission
+    passing = [head['admission_id']]
+    # Backoff already allowed local submissions past the deferred head. Require
+    # native receipt proof only to displace a runnable relay or a later relay.
+    requires_receipt = ready and relay_admission(head)
+    for row in tail:
         if not _yields_to_person(row):
-            if _person_input(row):
-                return row, tuple(item['admission_id'] for item in queued[:index])
+            if _person_input(row) and (not requires_receipt or _native_person(row)):
+                return row, tuple(passing)
             break
+        requires_receipt = requires_receipt or relay_admission(row)
+        passing.append(row['admission_id'])
     return head, ()
+
+
+def claim_guard(first, passed_head, expires):
+    """Recheck priority under the writer lock, without consulting mutable owner state."""
+    if expires is not None:
+        # A blocked head may have exhausted its passes or require stronger proof once ready.
+        return lambda records: time.time() < expires
+    if first is None or not _can_yield(first, passed_head):
+        return None
+
+    def accept_tail(records):
+        from gateway.session_authority import admission_row
+        selected, _ = _select(first, map(admission_row, records), ready=True)
+        return selected is first
+
+    return accept_tail
+
+
+def _native_person(row):
+    # Relay turns borrow the person's source. Only native ingress stamps a human receipt.
+    native = (row.get('payload') or {}).get('native_text_v1') or {}
+    return (str(row.get('principal_id')).startswith('messaging:')
+            and (native.get('attended_activity') or {}).get('received_at') is not None
+            and not (native.get('source') or {}).get('is_bot')
+            and 'automation' not in native and 'webhook_delivery' not in native)
 
 
 def _person_input(row):
@@ -739,13 +732,18 @@ def _person_input(row):
 
 def _yields_to_person(row):
     """An unattended row a person's later input may pass (see ``claimable_head``)."""
-    from gateway.run_plugin_injection import _plugin_admission
+    from gateway.run_plugin_injection import _plugin_admission, relay_admission
     from gateway.session_completion_notes import noted_completion
     from gateway.session_unattended_unknown import is_unattended
-    return is_unattended(row) and not noted_completion(row) and not _plugin_admission(row)
+    return (is_unattended(row) and not noted_completion(row)
+            and (relay_admission(row) or not _plugin_admission(row)))
 
 
 async def retry_ready(authority, row):
+    return await retry_deadline(authority, row) <= time.time()
+
+
+async def retry_deadline(authority, row):
     """Honor a proven refusal's deadline without probing the executor's model or credentials.
 
     Initial admissions, notes and managed-worker handoffs must reach their own executor.
@@ -754,10 +752,10 @@ async def retry_ready(authority, row):
     still run before every eventual claim.
     """
     if not is_automation(row):
-        return True
-    state = await asyncio.to_thread(retry_state, authority.db, row['admission_id'])
-    if state.get('due_at', 0) <= time.time():
-        return True
-    # A Stop makes a waiting retry due now; its claim settles it (``read_claim_retry``).
+        return 0
+    state = await asyncio.to_thread(retry_state, authority_persistence(authority), row['admission_id'])
+    # An in-process Stop makes a waiting retry immediately claimable for interruption.
     live = authority.sessions.get(row.get('target_session_id'))
-    return _retry_stopped(authority, getattr(live, 'route', None), row, state)
+    if _retry_stopped(authority, getattr(live, 'route', None), row, state):
+        return 0
+    return state.get('due_at', 0)

@@ -2,13 +2,21 @@
 
 ## Implemented Exhaustion Boundary
 
-Compression exhaustion is not `/new`. The gateway retains the current session,
-its transcript, topic binding, manual title provenance and conversation-scoped
-settings. It neither resets immediately nor schedules a deferred reset after the
-active admission settles. Already accepted FIFO input stays on the same owner.
-Explicit `/new` and other requested reset operations retain their existing behavior.
+A real Telegram event uses the native fresh-session reset after compression
+exhaustion. Retry the dropped request at most once, only with a delivery path
+and no evidence of prior tool execution, visible output or queued follow-ups.
+An offset beyond the compacted transcript cannot prove that a turn ran no tools.
+Use the upstream turn boundary and refuse replay if the boundary is unknown.
+Voice, internal and detached events do not get this retry.
 
-A non-deferred messaging failure keeps the agent's failure response and appends
+Other messaging sessions keep the transcript, topic binding, manual title and
+scoped settings. Accepted FIFO input stays with the same owner. On both paths,
+a buffered steer follows a safe replay as literal input, or returns on the
+receipt if no adapter is waiting. A steer never runs as a slash command.
+Explicit
+`/new` and requested resets retain their existing behavior.
+
+A non-deferred failure on a retained messaging session keeps the agent's failure response and appends
 the existing `gateway.compress.hygiene_failed` notice: history was kept, `/compress`
 can retry, and `/new` is an explicit alternative. Deferred failures keep their
 existing response. API callers keep their existing typed failure and response.
@@ -264,7 +272,10 @@ MCP excerpts. None is proof of released equivalent behavior.
 
 Use `bash scripts/run_tests.sh`; no direct pytest or machine-slot bypass.
 
-The implemented exhaustion boundary is exercised by
+The Telegram retry and its refusal conditions are exercised by
+`tests/e2e/core/platforms/test_telegram_exhausted_request_replayed.py` and
+`tests/gateway/test_exhaustion_replay_order.py`.
+The retained-session boundary is exercised by
 `tests/gateway/test_compression_exhaustion_keeps_context.py`,
 `tests/gateway/test_native_fifo_context_exhaustion.py`,
 `tests/gateway/test_api_session_compression_exhaustion.py` and the compression
@@ -280,7 +291,7 @@ input commits a `session_admissions` row (`hermes_state_runtime.admit_session_in
 via `gateway/session_authority.py`) before it is accepted. After a hard kill, the
 replacement runtime's `recover_session_inputs` marks only the started turn `unknown`
 (never replayed) and leaves queued rows with their payloads; once the lost turn is
-resolved, the next claim runs them. `tests/hermes_state/test_runtime_admission.py`
+resolved, the next claim runs them. `tests/persistence_sqlite/authority/test_runtime_admission.py`
 covers that recovery, including queued input surviving a kill with no shutdown flush.
 
 Input held in an adapter's in-process slot instead (internal events, one-turn model
@@ -309,4 +320,4 @@ needed. A source rollback restores the old unsafe auto-reset behavior, so pause
 oversized-topic traffic until the parent confirms a safe route. Never restart,
 deploy or roll back from a source worker.
 
-Contract tests: `tests/gateway/test_compression_exhaustion_keeps_context.py`, `tests/gateway/test_native_fifo_context_exhaustion.py`, `tests/gateway/test_api_session_compression_exhaustion.py`, `tests/gateway/test_model_role_lifecycle.py`, `tests/gateway/test_auto_reset_clean_context.py`, `tests/agent/test_native_preflight_estimate.py`.
+Contract tests: `tests/gateway/test_leftover_steer_hosts.py`, `tests/gateway/test_exhaustion_replay_order.py`, `tests/e2e/core/platforms/test_telegram_exhausted_request_replayed.py`, `tests/gateway/test_compression_exhaustion_keeps_context.py`, `tests/gateway/test_native_fifo_context_exhaustion.py`, `tests/gateway/test_api_session_compression_exhaustion.py`, `tests/gateway/test_model_role_lifecycle.py`, `tests/gateway/test_auto_reset_clean_context.py`, `tests/agent/test_native_preflight_estimate.py`.

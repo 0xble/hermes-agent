@@ -99,7 +99,7 @@ def test_detached_restart_keeps_force_for_the_replacement(monkeypatch):
                 and any("hermes_cli.main" in str(arg) for arg in cmd)):
             return real_popen(cmd, **kwargs)
         launched.append(cmd)
-        return SimpleNamespace()
+        return SimpleNamespace(pid=1, wait=lambda: 0)
 
     monkeypatch.setattr(start.subprocess, "Popen", _popen)
 

@@ -21,11 +21,13 @@ def test_tui_goal_notice_policy_preserves_continuation(monkeypatch, enabled):
     manager.evaluate_after_turn.return_value = {
         "message": "Goal judged", "should_continue": True, "continuation_prompt": "Continue work",
     }
-    monkeypatch.setattr(server, "_active_goal_manager", lambda session: manager)
+    lookup = Mock(return_value=manager)
+    monkeypatch.setattr(server, "_active_goal_manager", lookup)
     session = {"session_key": "notice-policy", "agent": SimpleNamespace(session_id="notice-policy")}
 
     prompt = server._goal_followup_after_turn("view", session, {}, "complete", "Completed work")
 
+    lookup.assert_called_once_with(session, judging=True)
     manager.evaluate_after_turn.assert_called_once()
     assert prompt == "Continue work"
     assert emitted == ([("status.update", "view", {"kind": "goal", "text": "Goal judged"})] if enabled else [])
@@ -39,7 +41,7 @@ def test_tui_human_revival_keeps_snapshot_and_progress(monkeypatch, notices):
         f"goals:\n  notices: {str(notices).lower()}\n")
     manager = goals.GoalManager("quiet-tui-revival")
     manager.set("finish the bounded work")
-    with patch("hermes_cli.goals.judge_goal", return_value=(
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=(
         "blocked", "the irreversible constraint needs a human decision", False, None, False)):
         manager.evaluate_after_turn("Waiting for a decision")
     assert manager.state.status == "paused"
@@ -55,7 +57,7 @@ def test_tui_human_revival_keeps_snapshot_and_progress(monkeypatch, notices):
     assert manager.is_active()
     assert manager.state.turns_used == spent
     assert goals.GoalManager(manager.session_id).is_active()
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "work remains", False, None, False)):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "work remains", False, None, False)):
         assert manager.evaluate_after_turn("Decision received")["should_continue"]
 
 

@@ -12,27 +12,19 @@ import pytest
 @contextmanager
 def _runtime_slot_owner(home, slot):
     code = '''
-import sys
-from pathlib import Path
-from gateway.gateway_slot import pin_gateway_slot
-from gateway.runtime_ownership import OwnershipConflict, ProfileOwnership
-pin_gateway_slot({'gateway': {'zero_cut_handover': {'enabled': True}}})
-owner = ProfileOwnership()
-try:
+import fcntl, sys
+with open(sys.argv[1], 'a+') as handle:
     try:
-        owner.reserve([Path(sys.argv[1])])
-    except OwnershipConflict:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
         print('blocked', flush=True)
     else:
         print('held', flush=True)
         sys.stdin.read()
-finally:
-    owner.close()
 '''
     child = subprocess.Popen(
-        [sys.executable, '-u', '-c', code, str(home)],
+        [sys.executable, '-u', '-c', code, str(home / ('gateway.b.lock' if slot == 'b' else 'gateway.lock'))],
         cwd=Path(__file__).resolve().parents[2],
-        env={**os.environ, 'HERMES_HOME': str(home), 'HERMES_GATEWAY_SLOT': slot},
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         assert child.stdout is not None
@@ -58,6 +50,7 @@ def test_whole_home_maintenance_holds_every_slot_and_unwinds_partial_reservation
 
     home, earlier_home = tmp_path / 'z-owned', tmp_path / 'a-free'
     home.mkdir(mode=0o700)
+    earlier_home.mkdir(mode=0o700)
     with ExitStack() as holders:
         for slot in held_slots:
             assert holders.enter_context(_runtime_slot_owner(home, slot))
@@ -79,7 +72,7 @@ def test_whole_home_maintenance_holds_every_slot_and_unwinds_partial_reservation
         with ExitStack() as free:
             for slot in ('a', 'b'):
                 assert free.enter_context(_runtime_slot_owner(earlier_home, slot))
-    # Runtime a and b must still coexist independently once maintenance/holders are gone.
+    # Both lock files are free again after successful or failed reservations.
     with ExitStack() as free:
         for slot in ('a', 'b'):
             assert free.enter_context(_runtime_slot_owner(home, slot))
@@ -251,3 +244,28 @@ def test_unusable_gateway_lock_held_or_linked_is_never_unlinked(tmp_path):
     finally:
         holder.stdin.close()
         holder.wait(timeout=10)
+
+
+@pytest.mark.asyncio
+async def test_legacy_secondary_service_cannot_replace_the_active_gateway(monkeypatch):
+    from gateway import run_bootstrap
+    from gateway.restart import GATEWAY_FATAL_CONFIG_EXIT_CODE
+
+    monkeypatch.setenv("HERMES_GATEWAY_SLOT", "b")
+    monkeypatch.setattr(run_bootstrap, "_start_gateway_runtime", lambda *_: pytest.fail("started"))
+    with pytest.raises(SystemExit) as error:
+        await run_bootstrap.start_gateway(replace=True)
+    assert error.value.code == GATEWAY_FATAL_CONFIG_EXIT_CODE
+
+
+def test_backup_and_cleanup_skip_legacy_runtime_names(tmp_path):
+    from hermes_cli import backup, data_cleanup
+
+    assert "gateway.b.pid" in backup._EXCLUDED_NAMES
+    assert {"gateway_state.b.json", "gateway.b.pid", "gateway.b.lock"} <= backup._IMPORT_SKIP_NAMES
+    project = tmp_path / "project"
+    project.mkdir()
+    lock = tmp_path / "gateway.b.lock"
+    lock.write_text("runtime", encoding="utf-8")
+    plan = data_cleanup.plan_data_removal(tmp_path, project)
+    assert lock in plan.keep

@@ -58,7 +58,8 @@ def test_tool_dispatch_blocks_until_discovery_finishes_then_honors_veto(monkeypa
     import threading
 
     from hermes_cli import plugins
-    import model_tools
+    import tools.calls as calls_module
+    from tools.registry import registry
 
     manager = plugins.PluginManager()
     entered, release = threading.Event(), threading.Event()
@@ -78,7 +79,7 @@ def test_tool_dispatch_blocks_until_discovery_finishes_then_honors_veto(monkeypa
         return json.dumps({"ok": True})
 
     def dispatch():
-        return model_tools.handle_function_call(
+        return calls_module.handle_function_call(
             "discovery_probe", {}, skip_tool_request_middleware=True,
             skip_tool_execution_middleware=True,
         )
@@ -86,7 +87,7 @@ def test_tool_dispatch_blocks_until_discovery_finishes_then_honors_veto(monkeypa
     monkeypatch.setattr(manager, "_discover_and_load_inner", load)
     monkeypatch.setattr(manager, "_refresh_secret_sources_after_discovery", lambda: None)
     monkeypatch.setattr(plugins, "get_plugin_manager", lambda: manager)
-    monkeypatch.setattr(model_tools.registry, "dispatch", execute)
+    monkeypatch.setattr(registry, "dispatch", execute)
     join = plugins._join_background_discovery
     monkeypatch.setattr(plugins, "_join_background_discovery", lambda: join(timeout=0))
     worker = threading.Thread(target=manager.discover_and_load, daemon=True)

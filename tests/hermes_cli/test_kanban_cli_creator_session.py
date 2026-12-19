@@ -129,9 +129,9 @@ def test_persisted_session_id_survives_session_store_errors(tmp_path, monkeypatc
     monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
 
     def guarded(*args, **kwargs):
-        raise RuntimeError("live system guard: SessionDB is single-threaded")
+        raise RuntimeError("live system guard: the session store is single-threaded")
 
-    monkeypatch.setattr("hermes_state.SessionDB", guarded)
+    monkeypatch.setattr("persistence_assembly.open_persistence_reader", guarded)
     assert persisted_session_id("local-anything") is None
     kb.init_db()
     with kbc.connect_closing() as conn:

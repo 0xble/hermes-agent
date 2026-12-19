@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { type PluginRestOptions, type PluginStorage, queryClient } from '@hermes/plugin-sdk'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -37,7 +38,7 @@ describe('kanban event cursor', () => {
     })
 
     const rest = async <T>(path: string, _opts?: PluginRestOptions): Promise<T> => {
-      if (path === '/board?board=ops') {
+      if (path === '/board?include_cancelled=true&board=ops') {
         return board as Promise<T>
       }
 
@@ -82,11 +83,11 @@ describe('kanban event cursor', () => {
     })
 
     const rest = async <T>(path: string, _opts?: PluginRestOptions): Promise<T> => {
-      if (path === '/board?board=ops') {
+      if (path === '/board?include_cancelled=true&board=ops') {
         return ops as Promise<T>
       }
 
-      if (path === '/board?board=ship') {
+      if (path === '/board?include_cancelled=true&board=ship') {
         return BOARD(7) as T
       }
 

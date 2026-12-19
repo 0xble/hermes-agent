@@ -21,10 +21,12 @@ from agent.api_error_summary import is_provider_stream_parse_error
 from agent.attended_reset_wait import wait_out_short_reset
 from agent.error_classifier import RETRYABLE_CLIENT_REASONS, TRANSIENT_REASONS, FailoverReason, classify_api_error
 from agent.retry_budget import record_failed_attempt, retry_refused
-from agent.route_verdicts import route_visit
+from agent.route_verdicts import count_failed_route_attempt, route_visit
+from agent.turn_retry_state import RouteAttemptTally
 from agent.turn_overflow import recover_from_overflow
+from agent.turn_failure_copy import _NONRETRYABLE_LABELS
 from agent.turn_recovery import (
-    _NONRETRYABLE_LABELS, abort_turn_on_interrupt, compute_error_backoff, free_tier_cooldown_ends_turn,
+    abort_turn_on_interrupt, compute_error_backoff, free_tier_cooldown_ends_turn,
     interruptible_backoff_sleep, log_api_error_attempt,
     max_retries_exhausted_result, nonretryable_client_error_result, recover_after_classification,
     recover_before_classification, route_classified_error, settle_delivered_partial,
@@ -87,14 +89,18 @@ def handle_api_error(
     conversation_history: Any, approx_tokens: Any, retry_count: Any, max_retries: Any,
     compression_attempts: Any, max_compression_attempts: Any, api_call_count: Any,
     api_request_id: Any, api_start_time: Any, effective_task_id: Any, turn_id: Any,
-    current_turn_user_idx: Any = None,
+    current_turn_user_idx: Any = None, route_attempts: Optional[RouteAttemptTally] = None,
 ) -> ApiErrorVerdict:
     """Recover from ``api_error`` in the original order. Every fallback activation must leave
     the retry loop with ``restart_with_rebuilt_messages`` armed (``"break"``) so the pre-API
     preflight re-runs against the fallback's context window (#84733)."""
     _provider_overflow_recovery_pending = False
+    failed_on_route = count_failed_route_attempt(agent, route_attempts)
 
     def _verdict(action: str, result: Optional[dict[str, Any]] = None) -> ApiErrorVerdict:
+        if action == "return" and isinstance(result, dict) and result.get("failed"):
+            # Every terminal exit, classified early returns included (on_session_end).
+            result = result | {"failure_attempts": failed_on_route}
         return ApiErrorVerdict(
             action=action, thinking_spinner=thinking_spinner, messages=messages,
             active_system_prompt=active_system_prompt, conversation_history=conversation_history,
@@ -147,7 +153,7 @@ def handle_api_error(
 
     # Process is exiting mid-flight: retries/rotation/fallbacks are futile and the
     # retry trace spams the shell. One log line.
-    from tools.interpreter_shutdown import interpreter_shutting_down
+    from agent.interpreter_shutdown import interpreter_shutting_down
 
     if interpreter_shutting_down(api_error):
         logger.warning(
@@ -180,6 +186,10 @@ def handle_api_error(
         classified.retryable, classified.should_compress,
         classified.should_rotate_credential, classified.should_fallback,
     )
+    # The provider's own words for the switch notice, should this error end in a fallback.
+    summarize = getattr(agent, "_summarize_api_error", None)
+    from agent.fallback_notice import record_fallback_trigger
+    record_fallback_trigger(agent, classified.reason, str(summarize(api_error) if callable(summarize) else api_error))
     agent._invoke_api_request_error_hook(
         task_id=effective_task_id, turn_id=turn_id, api_request_id=api_request_id,
         api_call_count=api_call_count, api_start_time=api_start_time, api_kwargs=api_kwargs,
@@ -199,20 +209,6 @@ def handle_api_error(
         _retry.pooled_proxy_billing_retry_attempted = True
         logger.info("billing error from pooled proxy, retrying once on same route")
         return _verdict("continue")
-
-    # A retry-owner Kanban worker owns CPA's typed pre-send defer: no in-turn retry, rotation or
-    # fallback (another route would leave the admitted family). The run ends as a neutral requeue
-    # and the next claim resumes the durable checkpoint (agent/kanban_defer.py).
-    if getattr(agent, "_quota_retry_owner", None) is not None:
-        from agent.kanban_defer import typed_defer
-        defer = typed_defer(api_error)
-        if defer is not None:
-            logger.info("kanban turn deferred by CPA: %s (retry after %s)", defer["code"], defer["retry_after"])
-            return _verdict("return", {
-                "final_response": None, "messages": messages, "api_calls": api_call_count,
-                "completed": False, "failed": True, "error": f"deferred before send: {defer['code']}",
-                "failure_reason": "quota_deferred", "failure_retryable": False, "quota_defer": defer,
-            })
 
     if getattr(agent, "_turn_independent_attempt_active", False) is True:
         from agent.fallback_endpoint_domain import note_endpoint_failure
@@ -449,6 +445,35 @@ def _is_local_validation_error(api_error: Any) -> bool:
     return not (isinstance(api_error, TypeError) and "nonetype" in _text and "not iterable" in _text)
 
 
+def rebuild_primary_before_fallback(agent: Any, api_error: BaseException) -> bool:
+    """False when the socket never opened (httpx ``ConnectError``/``ConnectTimeout`` in the cause
+    chain; the SDK wrapper is shared with read-side failures) and a fallback is pending: a rebuilt
+    client on the same dead endpoint repeats the failure after a 3-8 s sleep, so the chain goes
+    first (#165075). With no chain pending, the rebuild is the only recovery left."""
+    seen: set[int] = set()
+    exc: Optional[BaseException] = api_error
+    while exc is not None and id(exc) not in seen:
+        if type(exc).__name__ in ("ConnectError", "ConnectTimeout"):
+            return not agent._has_pending_fallback()
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return True
+
+
+def _rebuild_primary_once(agent: Any, api_error: Any, _retry: Any, retry_count: int, max_retries: int) -> bool:
+    """Rebuild the primary client once per API call block; True opens a fresh attempt cycle."""
+    if _retry.primary_recovery_attempted or not agent._try_recover_primary_transport(
+        api_error, retry_count=retry_count, max_retries=max_retries,
+    ):
+        return False
+    _retry.primary_recovery_attempted = True
+    # Fresh attempt cycle: re-open fallback state so a follow-on 429 can still activate fallback_providers.
+    _retry.has_retried_429 = False
+    agent._fallback_index = 0
+    agent._fallback_activated = False
+    return True
+
+
 @dataclass
 class UnrecoveredErrorVerdict:
     """``action``: ``"continue"`` (retry), ``"break"`` (fallback armed / redirect pending) or
@@ -542,6 +567,7 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
         classified.reason == FailoverReason.reasoning_mandatory
         and getattr(_retry, "reasoning_mandatory_retry_visit", None) == route_visit(agent)
     )
+    _hook_declines_fallback = bool((getattr(classified, "error_context", None) or {}).get("hook_declines_fallback"))
     is_client_error = (
         is_local_validation_error
         or shrink_spent
@@ -550,7 +576,7 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
             not hold_noninteractive_transient
             and not classified.retryable
             and not classified.should_compress
-            and classified.reason not in RETRYABLE_CLIENT_REASONS
+            and (classified.reason not in RETRYABLE_CLIENT_REASONS or _hook_declines_fallback)
         )
     ) and not is_context_length_error
 
@@ -581,8 +607,11 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
         # model's own malformed tool-call JSON, #12770; MoA preset/adapter faults, #55933): skip
         # the cascade. An UNCLASSIFIED local ValueError/TypeError keeps its historical fallback;
         # a recognised verdict that opts out wins even when the exception is a ValueError subclass.
+        # A provider error-classifier hook that declined fallback vetoes every eager reason below.
         _unclassified_local = is_local_validation_error and classified.reason == FailoverReason.unknown
-        if classified.should_fallback or _unclassified_local or shrink_spent or reasoning_spent:
+        if not _hook_declines_fallback and (
+            classified.should_fallback or _unclassified_local or shrink_spent or reasoning_spent
+        ):
             # Announce the fallback only when a chain exists, else "trying fallback..." lies
             # before a silent abort.
             if agent._has_pending_fallback():
@@ -703,36 +732,35 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
             retry_count = max_retries
 
     if retry_count >= max_retries:
-        # Before fallback, rebuild the primary client once per API call block for
-        # transient transport errors (stale pool, TCP reset). Not after a spent unattended
-        # window with a fallback pending: the route already had its recovery time.
-        if (
+        # Before fallback, rebuild the primary client once per API call block for transient
+        # transport errors (stale pool, TCP reset). A socket that never opened defers the rebuild
+        # behind a pending fallback chain; it is still owed when no fallback activates. A spent
+        # unattended window or capped wait does not buy the dead route another recovery cycle.
+        primary_recovery_allowed = (
             not over_wait_cap and not skip_to_fallback and not fast_failover and not bound_spent
             and not _retry.primary_recovery_attempted
-            and agent._try_recover_primary_transport(api_error, retry_count=retry_count, max_retries=max_retries)
-        ):
-            _retry.primary_recovery_attempted = True
+        )
+        defer_rebuild = primary_recovery_allowed and not rebuild_primary_before_fallback(agent, api_error)
+        if (not defer_rebuild and primary_recovery_allowed
+                and _rebuild_primary_once(agent, api_error, _retry, retry_count, max_retries)):
             retry_count = 0
-            # Fresh attempt cycle: re-open fallback state so a follow-on 429 can still
-            # activate fallback_providers.
-            _retry.has_retried_429 = False
-            agent._fallback_index = 0
-            agent._fallback_activated = False
             return _verdict("continue")
-        if agent._has_pending_fallback():
-            agent._buffer_diagnostic_status(f"⚠️ Max retries ({max_retries}) exhausted — trying fallback...")
-        reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
-        # An empty-chain rate-limit arm already happened in classified-error routing.
-        # Do not arm again on terminal exhaustion, including after a durable-write failure.
-        if (
-            (not getattr(_retry, "shared_cooldown_arm_attempted", False) or agent._has_pending_fallback())
-            and agent._try_activate_fallback(reason=classified.reason, reset_at=reset_at)
-        ):
-            # Direct ``return _verdict("break")`` is load-bearing: the restart handler
-            # re-runs the pre-API preflight against the fallback's context window.
-            active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
-            retry_count = compression_attempts = 0
-            return _verdict("break")
+        if not _hook_declines_fallback:
+            if agent._has_pending_fallback():
+                agent._buffer_diagnostic_status(f"⚠️ Max retries ({max_retries}) exhausted — trying fallback...")
+            reset_at = error_context.get("reset_at") if isinstance(error_context, dict) else None
+            # An empty-chain rate-limit arm already happened in classified-error routing.
+            # Do not arm again on terminal exhaustion, including after a durable-write failure.
+            if ((not getattr(_retry, "shared_cooldown_arm_attempted", False) or agent._has_pending_fallback())
+                    and agent._try_activate_fallback(reason=classified.reason, reset_at=reset_at)):
+                # Direct ``return _verdict("break")`` is load-bearing: the restart handler
+                # re-runs the pre-API preflight against the fallback's context window.
+                active_system_prompt = _arm_fallback_restart(agent, api_messages, active_system_prompt, _retry)
+                retry_count = compression_attempts = 0
+                return _verdict("break")
+        if defer_rebuild and _rebuild_primary_once(agent, api_error, _retry, retry_count, max_retries):
+            retry_count = 0
+            return _verdict("continue")
         # Fallback first (above); only with nothing left to move to does the bounded auto-recovery
         # ladder park the turn on a transient outage instead of ending it (#85426, #107307).
         from agent.turn_recovery_autorecover import auto_recover_after_exhaustion
@@ -780,3 +808,14 @@ def settle_unrecovered_error(  # health: allow CC -- preserves the ordered recov
         # instead of re-firing the stale request.
         return _verdict("break")
     return _verdict("fallthrough")
+
+
+def recover_with_pool_unless_declined(
+    agent: Any, classified: Any, has_retried_429: bool, *, status_code: Any, error_context: Any,
+) -> tuple[bool, bool]:
+    """Pool rotation unless a provider error-classifier hook explicitly declined rotation."""
+    if (getattr(classified, "error_context", None) or {}).get("hook_declines_rotation"):
+        return False, has_retried_429
+    return agent._recover_with_credential_pool(
+        status_code=status_code, has_retried_429=has_retried_429, classified_reason=classified.reason,
+        error_context=error_context, billing_unverified=classified.billing_unverified)

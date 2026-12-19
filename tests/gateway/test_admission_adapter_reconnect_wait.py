@@ -56,8 +56,9 @@ def _adapter_lost_after_claim(monkeypatch, runner):
 
 
 def _statuses(authority, receipt):
-    from hermes_state_runtime import list_session_admissions
-    rows = list_session_admissions(authority.db, session_id=receipt.ref.session_id, pending_only=False)
+    from gateway.session_authority import admission_row
+    rows = [admission_row(r) for r in authority.persistence.admissions.list(
+        session_id=receipt.ref.session_id, pending_only=False)]
     assert all('provenance' in row['payload']['native_text_v1'] for row in rows)
     return [row['status'] for row in rows]
 
@@ -92,7 +93,7 @@ async def test_turn_waits_out_a_brief_adapter_reconnect(tmp_path, monkeypatch):
         assert executed == ['during-reconnect']
         assert _statuses(authority, receipt) == ['terminal']
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -114,7 +115,7 @@ async def test_turn_still_fails_when_the_adapter_never_returns(tmp_path, monkeyp
         assert any(record.getMessage().startswith('Admitted turn ') and record.exc_info
                    and 'not_found' in str(record.exc_info[1]) for record in caplog.records)
     finally:
-        authority.db.close()
+        authority.persistence.close()
 
 
 @pytest.mark.asyncio
@@ -163,4 +164,4 @@ async def test_initial_admission_waits_out_an_adapter_reconnect(tmp_path, monkey
     finally:
         if not reconnect.done():
             reconnect.cancel()
-        authority.db.close()
+        authority.persistence.close()

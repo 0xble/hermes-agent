@@ -3,7 +3,7 @@ import subprocess
 
 pytest_plugins = ("tests.tools.test_named_node_execution",)
 from tests.tools.test_named_node_execution import call, peers as _peers
-from tools.environments.ssh import SSHEnvironment
+from terminal_backends.ssh import SSHEnvironment
 from tools import terminal_tool as tt
 
 import pytest

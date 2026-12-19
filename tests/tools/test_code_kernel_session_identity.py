@@ -13,7 +13,7 @@ import pytest
 
 from gateway import session_context
 from gateway.session_context import scoped_current_session_id, scoped_session_key
-from tools.approval_context import reset_current_session_key, set_current_session_key
+from approval.context import reset_current_session_key, set_current_session_key
 from tools import code_kernel_remote
 from tools.code_execution_env import _scrub_child_env, session_identity_env
 from tools.code_execution_tool import execute_code
@@ -162,7 +162,7 @@ def test_remote_kernel_cell_request_carries_the_callers_identity(monkeypatch):
         with scoped_current_session_id("remote-sess"), scoped_session_key("remote-key"):
             code_kernel_remote._run_attached_cell(
                 kernel, ("owner",), "pass", env=None, task_env_id="turn", sandbox_tools=frozenset(),
-                timeout=5, max_tool_calls=1, reused=True, state_reset=False, state_lost=False)
+                timeout=5, max_tool_calls=1, reused=True, state_reset=False, lost_why="")
     contextvars.copy_context().run(turn)
     (request,) = written
     assert request["env"]["HERMES_SESSION_ID"] == "remote-sess"

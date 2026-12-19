@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- file carries upstream v0.23.5 plus retained fork code from the sync; the folder extraction lands as follow-up, not inside the merge
 """Process/completion/update notifications, media delivery and async-delegation delivery for GatewayRunner.
 ``gateway.run`` internals stay lazy for import cycles and facade patches.
 """
@@ -7,15 +8,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
-import dataclasses
 import json
 import logging
 import math
 import time
 from contextlib import suppress
-from datetime import datetime, timezone, UTC
+from datetime import datetime, UTC
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 _UpdatePaths = Any
 _UpdateTarget = Any
@@ -26,13 +26,18 @@ from gateway.config import Platform
 from agent.notice_style import ContextNotice, notice_metadata
 from gateway.platforms.base import BasePlatformAdapter, _mark_notify_metadata
 from gateway.platforms.event import MessageEvent, MessageType
-from gateway.session import SessionEntry, SessionSource
+from gateway.session import SessionSource
 from gateway.run_profile_home import completion_event_scope_or_refuse
 from gateway.run_shutdown import _delivery_target_key, _log_suppressed, _notice_target_key, _send_error, _send_failed
 from gateway.run_notifications_update import GatewayUpdateNotificationsMixin
-from gateway.run_notifications_ledger import (
-    claim_off_loop, claim_siblings_off_loop, settle_durable_claim, settle_durable_claims,
-)
+from functools import partial
+from gateway import run_notifications_ledger as _ledger
+from gateway.run_notifications_ledger import settle_durable_claim
+
+# Gateway work uses the tracked daemon pool. Standalone calls use the caller's executor.
+claim_off_loop = partial(_ledger.claim_off_loop, tracked=True)
+claim_siblings_off_loop = partial(_ledger.claim_siblings_off_loop, tracked=True)
+settle_durable_claims = partial(_ledger.settle_durable_claims, tracked=True)
 from gateway.run_notifications_ownership import GatewayNotificationOwnershipMixin, _local_completion_card, owns_notice_work
 from gateway.run_notifications_restart import GatewayRestartNoticeMixin
 from gateway.run_notifications_sources import GatewayProcessEventSourcesMixin, _raw_process_event_session_id
@@ -41,6 +46,12 @@ from gateway.watch_match_coalesce import coalesce_pending_watch_matches
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
+
+
+def _process_event_turn_origin(evt: dict) -> str:
+    """The ``turn_origin()`` of the turn a process-registry event wakes: an async delegation's result,
+    or a background process's own notice (completion, watch match, liveness tick)."""
+    return "delegation_result" if str(evt.get("type") or "").startswith("async_delegation") else "process_notification"
 
 
 def _watch_notification_metadata(evt: dict, source) -> dict[str, Any]:
@@ -59,7 +70,7 @@ def _watch_notification_metadata(evt: dict, source) -> dict[str, Any]:
         metadata["automation_identities"] = evt["_automation_identities"]
     if source.platform == Platform.LOCAL:
         metadata.update(_local_completion_card(evt))
-        from tools.process_registry_notifications import completion_resumes_parent, delegation_wakes_parent
+        from agent.completion_notices.rendering import completion_resumes_parent, delegation_wakes_parent
         if delegation_wakes_parent(evt):
             metadata["completion_wakes_parent"] = True
         if completion_resumes_parent(evt) and "notification_category" not in metadata:
@@ -250,6 +261,10 @@ class GatewayNotificationsMixin(
 ):
     """Process/completion/update notifications, media delivery and async-delegation delivery for GatewayRunner."""
 
+    if TYPE_CHECKING:
+        # Supplied by GatewayAuthorizationMixin on GatewayRunner.
+        _authorization_adapter: Callable[[Platform | None, str | None], BasePlatformAdapter | None]
+
     # Coalescing keys. Both partition by the spawning session (``parent_session_id``): a batch is
     # formatted into one message before per-event /new boundary validation, so a held result from a
     # closed session must never share a batch with its replacement's. Delegations also split the
@@ -315,7 +330,7 @@ class GatewayNotificationsMixin(
             # Compression migrates the goal to the continuation session and clears this row,
             # while the event keeps the spawning id: follow the chain to its live tip.
             db = _get_session_db()
-            tip = db.get_compression_tip(parent_session_id) if db is not None else None
+            tip = db.lineage.tip(parent_session_id) if db is not None else None
             if tip and tip != parent_session_id:
                 state = load_goal(tip)
         if state is None or state.status != "active":
@@ -326,7 +341,7 @@ class GatewayNotificationsMixin(
         if state.waiting_on_session:
             return state.waiting_on_session == process_id
         if state.waiting_on_pid is not None:
-            from tools.process_registry import process_registry
+            from terminal_backends.process_registry import process_registry
             session = process_registry.get(process_id) if process_id else None
             return session is not None and getattr(session, "pid", None) == state.waiting_on_pid
         return False
@@ -470,14 +485,14 @@ class GatewayNotificationsMixin(
         delivered_any = False
         from gateway.runtime_footer import caption_landed, caption_with_footer
         captioned = False
-        with _log_suppressed(logging.WARNING, "Post-stream media extraction failed: %s"):
+        with _log_suppressed(logging.WARNING, "Post-stream media extraction failed: %s"), contextlib.ExitStack() as cleanup:
             # Capture [[as_document]] before extract_media strips it: images then go via send_document.
             force_document_attachments = "[[as_document]]" in response
             from gateway.platforms.base import BasePlatformAdapter, should_send_media_as_audio
             media_files, cleaned = adapter.extract_media(response)
             media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
-            from gateway.platforms.docker_media_paths import hand_back_unreadable_media
-            await hand_back_unreadable_media([p for p, _ in media_files])
+            from gateway.platforms.docker_media_paths import stage_docker_media
+            media_files, _ = await stage_docker_media(media_files, [], cleanup)
             # Strip image URLs (parity with the non-streaming chain); no extract_local_files here.
             # Do NOT deduplicate explicit MEDIA tags against prior turns here (#73771). This rescan is
             # already EXPLICIT-ONLY (see docstring): a MEDIA: directive in the final streamed reply is the
@@ -560,7 +575,7 @@ class GatewayNotificationsMixin(
             # turn's, so the completion path never sees the flag: ledger it now under THIS turn's
             # inbound id, through the same adapter-owned bracket the completion path uses.
             await self._ledger_uncertain_streamed_final(
-                MessageEvent(text="", source=source, ledger_message_id=inbound_message_id),
+                self._queued_ledger_event(source, inbound_message_id, session_key),
                 session_key, response, adapter)
         note_event = MessageEvent(text="", source=source, message_id=event_message_id)
         delivered_confirmed = text_already_delivered
@@ -650,6 +665,14 @@ class GatewayNotificationsMixin(
             await adapter._reconcile_restart_note_after_delivery(note_event, session_key)
         return True
 
+    def _queued_ledger_event(self, source: SessionSource, inbound_message_id: Optional[str],
+                             session_key: Optional[str]) -> MessageEvent:
+        """The ledger event of a queued-lane final stands for the turn running now, so it carries that
+        turn's private-reply verdict: a synthetic event has no reply owner of its own."""
+        event = MessageEvent(text="", source=source, ledger_message_id=inbound_message_id)
+        event._reply_private = bool(session_key) and self._running_turn_reply_is_private(session_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        return event
+
     async def _send_queued_final_text(
         self, adapter, source: SessionSource, text_content: str, metadata: Optional[dict[str, Any]],
         event_message_id: Optional[str], transcript_message_uid: Optional[str], session_key: Optional[str],
@@ -664,8 +687,7 @@ class GatewayNotificationsMixin(
         inbound id the ledger falls back to the event's own (empty) message id. Adapters without
         the base contract and sends without a session key keep the plain send."""
         if session_key and isinstance(adapter, BasePlatformAdapter):
-            queued_event = MessageEvent(
-                text="", source=source, ledger_message_id=inbound_message_id)
+            queued_event = self._queued_ledger_event(source, inbound_message_id, session_key)
             if transcript_message_uid:
                 queued_event._transcript_message_uid = str(transcript_message_uid)  # type: ignore[attr-defined]
             result, _ = await adapter.send_final_ledgered(
@@ -731,82 +753,6 @@ class GatewayNotificationsMixin(
             self._update_notification_task = asyncio.create_task(self._watch_update_progress())
         except RuntimeError:
             logger.debug("Skipping update notification watcher: no running event loop")
-
-    @classmethod
-    def _update_paths(cls) -> GatewayNotificationsMixin._UpdatePaths:
-        from gateway.run import _hermes_home
-        return cls._UpdatePaths(
-            pending=_hermes_home / ".update_pending.json",
-            claimed=_hermes_home / ".update_pending.claimed.json", output=_hermes_home / ".update_output.txt",
-            exit_code=_hermes_home / ".update_exit_code",
-            prompt=_hermes_home / ".update_prompt.json", response=_hermes_home / ".update_response",
-        )
-
-    @staticmethod
-    def _marker_profile(data: dict) -> Optional[str]:
-        """Owning profile of a persisted restart/update marker: explicit ``profile``, else the
-        ``agent:<profile>:`` lane of its ``session_key`` (markers written before ``profile`` was
-        persisted); ``None`` = default profile."""
-        profile = str(data.get("profile") or "").strip()
-        if profile:
-            return profile
-        from gateway.session import profile_from_session_key_namespace
-        parts = str(data.get("session_key") or "").split(":")
-        if len(parts) >= 5 and parts[0] == "agent" and parts[1] not in ("main", ""):
-            return profile_from_session_key_namespace(parts[1])
-        return None
-
-    @staticmethod
-    def _marker_age_seconds(data: dict) -> Optional[float]:
-        """Age of a persisted update marker, from the ``timestamp`` stamped by its writer.
-
-        ``None`` when the marker carries no parseable stamp — the field is absent on markers
-        written before it existed, and callers keep the old retry behavior rather than guess.
-        """
-        raw = str(data.get("timestamp") or "").strip()
-        if not raw:
-            return None
-        try:
-            stamped = datetime.fromisoformat(raw)
-        except ValueError:
-            return None
-        # The writer stamps a naive local ``datetime.now()``; tolerate a tz-aware one too.
-        now = datetime.now(stamped.tzinfo) if stamped.tzinfo else datetime.now()
-        return (now - stamped).total_seconds()
-
-    def _resolve_update_target(self, paths: _UpdatePaths) -> Optional[_UpdateTarget]:
-        """Resolve adapter/chat/session for update watcher messages from the pending marker."""
-        for path in (paths.claimed, paths.pending):
-            if not path.exists():
-                continue
-            with suppress(Exception):
-                pending = json.loads(path.read_text(encoding="utf-8-sig"))
-                platform_str = pending.get("platform")
-                chat_id = pending.get("chat_id")
-                session_key = pending.get("session_key")
-                if not (platform_str and chat_id):
-                    continue  # BASE: an incomplete marker falls through to the next path, not "unresolved"
-                platform = Platform(platform_str)
-                # The requester's OWN profile bot (marker ``profile``, else the ``agent:<profile>:`` key
-                # lane); a bare self.adapters lookup is the default bot under multiplex.
-                profile = self._marker_profile(pending)
-                adapter = self._authorization_adapter(platform, profile)
-                if not adapter:
-                    return None
-                metadata = self._pending_marker_metadata(platform, chat_id, pending, adapter)
-                # Fallback session key if not stored (old pending files)
-                return self._UpdateTarget(
-                    adapter, chat_id, session_key or f"{platform_str}:{chat_id}", metadata, platform,
-                    resolve_adapter=lambda: self._authorization_adapter(platform, profile),
-                )
-        return None
-
-    def _pending_marker_metadata(self, platform, chat_id, data: dict, adapter):
-        """Thread metadata for a persisted update/restart marker (thread_id/chat_type/message_id keys)."""
-        return self._thread_metadata_for_target(
-            platform, chat_id, data.get("thread_id"), chat_type=data.get("chat_type"),
-            reply_to_message_id=data.get("message_id"), adapter=adapter,
-        )
 
     @staticmethod
     def _current_update(paths: _UpdatePaths, original: dict) -> Optional[tuple[Path, dict]]:
@@ -888,7 +834,7 @@ class GatewayNotificationsMixin(
         decodes with replacement. Chunk boundaries are Unicode-character boundaries, extended
         past any crossing ANSI escape, so stripping each chunk cannot leak half an escape.
         """
-        from tools.ansi_strip import strip_ansi, _ANSI_ESCAPE_RE
+        from utils.text import strip_ansi, _ANSI_ESCAPE_RE
         raw = data.decode("utf-8", errors="surrogateescape")
         consumed = 0
         pos = 0
@@ -1117,6 +1063,29 @@ class GatewayNotificationsMixin(
             logger.warning("Update phase notification failed", exc_info=True)
             return False
 
+    def _expire_unroutable_update_notice(self, paths: _UpdatePaths, pending: dict) -> bool:
+        name = pending.get("platform")
+        if not isinstance(name, str) or not name.strip():
+            return False
+        try:
+            platform = Platform(name)
+        except ValueError:
+            # A plugin can register after the first startup attempt. Until it
+            # does, it waits on the same deadline as a disconnected adapter.
+            platform = None
+        age = self._marker_age_seconds(pending)
+        if age is None or age <= _UPDATE_NOTIFY_MAX_ADAPTER_WAIT_SECONDS:
+            return False
+        if platform is not None and self._authorization_adapter(platform, self._marker_bot_profile(pending)):
+            return False
+        if not self._clear_update_markers(paths, pending.get("session_key"), pending):
+            return False
+        logger.warning(
+            "Post-update notification for %s:%s dropped after %.1fh: adapter never connected",
+            name, pending["chat_id"], age / 3600.0,
+        )
+        return True
+
     async def _send_update_notification(self, *, timed_out: bool = False, original: Optional[dict] = None) -> bool:
         """One final send path for live watchers and startup; retain state on send failure."""
         from gateway.update_notifications import final_outcome, notice, read_pending, save_pending
@@ -1149,19 +1118,7 @@ class GatewayNotificationsMixin(
                             pending.get("request_id") or "<legacy>")
                 return self._clear_update_markers(paths, pending.get("session_key"), pending)
             if target is None:
-                # Expire only a valid destination whose adapter never returned. Malformed
-                # metadata must not be mistaken for a confirmed transport outage.
-                platform = Platform(pending.get("platform"))
-                age = self._marker_age_seconds(pending)
-                if (pending.get("chat_id") and age is not None
-                        and age > _UPDATE_NOTIFY_MAX_ADAPTER_WAIT_SECONDS
-                        and not self._authorization_adapter(platform, self._marker_profile(pending))):
-                    logger.warning(
-                        "Post-update notification for %s:%s dropped after %.1fh: adapter never connected",
-                        platform.value, pending["chat_id"], age / 3600.0)
-                    self._clear_update_markers(paths, pending.get("session_key"), pending)
-                    return True
-                return False
+                return self._expire_unroutable_update_notice(paths, pending)
             legacy_marker = pending.get("notification_version") != 2
             if (not legacy_marker and target is not None and
                     float(pending.get("notice_retry_at", 0)) > datetime.now(UTC).timestamp()):
@@ -1416,13 +1373,14 @@ class GatewayNotificationsMixin(
                 logger.info("state.db recovered before the home-channel warning went out; not broadcasting")
                 return
         from hermes_constants import get_default_hermes_root, profile_cli_selector
-        from hermes_state import _default_db_path, classify_persistence_error
+        from storage_errors import classify_persistence_error
         cause = classify_persistence_error(error)
         # Copy-pasteable, so name the real store and pin the profile: a bare `hermes` follows
         # active_profile, which may be a different database (#105887).
         profile_arg = profile_cli_selector()
         if cause == "corrupt":
-            db_path = _default_db_path()
+            from persistence_assembly import profile_scope, store_location
+            db_path = store_location(profile_scope())
             backups_dir = get_default_hermes_root() / "backups"
             message = t("gateway.startup.db_corrupt", profile_arg=profile_arg, db_path=db_path, backups_dir=backups_dir)
         elif cause == "fts_index":
@@ -1430,7 +1388,7 @@ class GatewayNotificationsMixin(
             # restore advice above would be destructive on a healthy file (#97794).
             message = t("gateway.startup.db_fts_corrupt", profile_arg=profile_arg)
         else:
-            from hermes_state_user_copy import describe_storage_failure
+            from storage_user_copy import describe_storage_failure
             failure = describe_storage_failure(error)
             # The cause table owns the remedy: for a held retired-WAL generation a bare `doctor --fix`
             # is the second-writer trap this notice used to send users into (#110054). Its copy is
@@ -1763,6 +1721,7 @@ class GatewayNotificationsMixin(
                 text=synth_text, message_type=MessageType.TEXT, source=source, internal=True,
                 metadata=metadata,
             )
+            synth_event.set_turn_origin(_process_event_turn_origin(evt))
             logger.info(
                 "Watch pattern notification — injecting for %s chat=%s thread=%s",
                 platform_name, source.chat_id, source.thread_id,
@@ -1822,6 +1781,10 @@ class GatewayNotificationsMixin(
     # Ledger transitions write state.db: run them off the loop (see ``gateway.run_notifications_ledger``).
     _settle_durable_claim = staticmethod(settle_durable_claim)
 
+    @staticmethod
+    def _delegation_ledger_ops_live(budget: float) -> int:
+        return _ledger.quiesce(min(budget, 1.0))
+
     @owns_notice_work
     async def _drain_watch_notifications(self, completion_queue) -> None:
         """Consume watches in their owning profile, backing off refusals even during drain."""
@@ -1843,7 +1806,7 @@ class GatewayNotificationsMixin(
             if scope is None:
                 continue  # only this event: the rest of the batch still delivers
             async with scope:
-                from tools.process_registry_notifications import should_surface_notification
+                from agent.completion_notices.rendering import should_surface_notification
                 if not should_surface_notification(evt):
                     continue
                 if self._load_background_notifications_mode() == "off":
@@ -1906,22 +1869,30 @@ class GatewayNotificationsMixin(
         """Build the synthetic ``completion`` event for an agent-notify watcher."""
         from gateway.run import _redact_gateway_user_facing_secrets
         from agent.redact import redact_terminal_output
-        from tools.ansi_strip import strip_ansi
-        from tools.process_registry import transform_process_output
+        from utils.text import strip_ansi
+        from terminal_backends.process_registry import COMPLETION_OUTPUT_CHARS, transform_process_output
         _command = getattr(session, "command", "") or ""
         _raw = strip_ansi(session.output_buffer) if session.output_buffer else ""
         _raw = transform_process_output(_raw, command=_command, returncode=session.exit_code,
                                         task_id=getattr(session, "task_id", "") or "") if _raw else _raw
         _raw = redact_terminal_output(_raw, _command)
-        # Keep the last ~2000 chars snapped to a line boundary, with a marker when cut.
-        _LIMIT = 2000
+        # Mask before cutting: a window that starts inside a credential hides its prefix from the masker.
+        _raw = _redact_gateway_user_facing_secrets(_raw)
+        # Sized like the spawner asked: when the output IS the payload (a bot DM reply) the process
+        # carries a larger completion_output_chars, same budget as the registry's completion (#115334).
+        _LIMIT = getattr(session, "completion_output_chars", 0) or COMPLETION_OUTPUT_CHARS
         # Truncate at line boundaries so notifications never start mid-line (fixes #23284). Keep the last
-        # ~2000 chars but snap to the nearest preceding newline, then prepend a truncation marker when
+        # _LIMIT chars but snap to the nearest preceding newline, then prepend a truncation marker when
         # output was cut.
         if len(_raw) > _LIMIT:
             _tail = _raw[-_LIMIT:]
             _nl = _tail.find("\n")
-            _tail = _tail[_nl + 1:] if _nl != -1 else _tail
+            # The snap targets a *preceding* newline (#23284). When the only
+            # newline in the window merely terminates it (single-line JSON /
+            # results), nothing but that terminator follows, so slicing would
+            # empty the tail (#131786) — keep the full window instead.
+            if _nl != -1 and _tail[_nl + 1:].strip():
+                _tail = _tail[_nl + 1:]
             _out = f"[… output truncated — showing last {len(_tail)} chars]\n{_tail}"
         else:
             _out = _raw

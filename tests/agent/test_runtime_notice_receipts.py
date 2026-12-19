@@ -15,6 +15,7 @@ from agent.plugin_live_notes import queue_plugin_notice
 from agent.replay_cleanup import is_interrupted_tool_result, strip_interrupted_tool_tails
 from tests.agent.test_plugin_live_notes_delivery import _agent, _response, _run, _script
 from tests.agent.test_tool_call_incremental_persistence import _attach_real_session_db
+from tests.fixtures.storage_read import conversation
 
 NOTE = "Reply now"
 RAW = json.dumps({"output": "partial\n[Command interrupted]", "exit_code": 130})
@@ -57,7 +58,7 @@ def test_real_sdk_continuation_persists_notice_once_and_keeps_frozen_tool_bytes(
     def respond(request):
         payload = json.loads(request.content)
         requests.append(payload)
-        durable_at_request.append(db.get_messages_as_conversation("notice-sdk"))
+        durable_at_request.append(conversation(db, "notice-sdk"))
         if len(requests) == 1:
             message, reason = {"role": "assistant", "content": None, "tool_calls": [_call()]}, "tool_calls"
         else:
@@ -101,7 +102,7 @@ def test_real_sdk_continuation_persists_notice_once_and_keeps_frozen_tool_bytes(
         assert stored_tool["content"] == content and stored_tool["tool_call_id"] == "probe"
         notice = sent[-1]
         assert notice["role"] == "user" and NOTE in notice["content"]
-        stored_notice = next(m for m in db.get_messages_as_conversation("notice-sdk") if NOTE in str(m.get("content")))
+        stored_notice = next(m for m in conversation(db, "notice-sdk") if NOTE in str(m.get("content")))
         assert stored_notice["content"] == notice["content"]
         assert stored_notice["display_kind"] == "internal_notification"
         assert all("display_kind" not in m and "display_metadata" not in m for m in sent)
@@ -233,6 +234,7 @@ def test_notice_does_not_make_unread_tool_round_eligible_for_pressure_pruning():
 @pytest.mark.parametrize("redirect_count", [1, 2])
 def test_redirect_composes_pending_guidance_before_persistence(tmp_path, prior_notice, redirect_count):
     from agent.plugin_live_notes import RUNTIME_NOTICE_TEMPLATE
+    from agent.prompt_builder import format_steer_marker
     from agent.synthetic_prompt import human_prompt_text
 
     agent = _agent("terminal")
@@ -243,7 +245,7 @@ def test_redirect_composes_pending_guidance_before_persistence(tmp_path, prior_n
 
     def model_call(kwargs):
         requests.append(copy.deepcopy(kwargs["messages"]))
-        durable.append(db.get_messages_as_conversation("notice-redirect"))
+        durable.append(conversation(db, "notice-redirect"))
         if len(requests) == 1:
             return _response(tool_call_id="probe", tool_name="terminal")
         if len(requests) <= redirect_count + 1:
@@ -268,7 +270,7 @@ def test_redirect_composes_pending_guidance_before_persistence(tmp_path, prior_n
     # stubs _persist_session, so drive the real turn and store directly here.
     with (
         patch("agent.steer_delivery.report_steer_delivered") as delivered,
-        patch("model_tools.handle_function_call", side_effect=lambda *a, **k: tool()),
+        patch("tools.calls.handle_function_call", side_effect=lambda *a, **k: tool()),
         patch.object(agent, "_save_trajectory"),
         patch.object(agent, "_cleanup_task_resources"),
     ):
@@ -279,8 +281,26 @@ def test_redirect_composes_pending_guidance_before_persistence(tmp_path, prior_n
                 human = f"Guidance {ordinal}\n\nCorrection {ordinal}"
                 host = RUNTIME_NOTICE_TEMPLATE.format(notes=f"Host control {ordinal}")
                 sent = next(row for row in rebuilt if host in str(row.get("content")))
-                assert sent["content"].endswith(human)
                 stored = next(row for row in durable[-1] if host in str(row.get("content")))
+                # A live tool tail takes the steer before the redirect. Once a
+                # prior control owns that tail, the fresh correction carries both.
+                if ordinal == 1 and not prior_notice:
+                    marker = format_steer_marker(guidance[0]).lstrip()
+                    assert sent["content"] == stored["content"] == f"{host}\n\n{marker}"
+                    assert stored["display_kind"] == "steer"
+                    assert human_prompt_text(stored["content"], display_kind="steer") == guidance[0]
+                    pos = rebuilt.index(sent)
+                    assert [row["role"] for row in rebuilt[pos - 1:pos + 3]] == [
+                        "tool", "user", "assistant", "user"
+                    ]
+                    correction = rebuilt[pos + 2]
+                    assert correction["content"].endswith("\n\nCorrection 1")
+                    saved = next(row for row in durable[-1] if row.get("content") == "Correction 1")
+                    assert saved["api_content"] == correction["content"]
+                    assert durable[-1].index(stored) < durable[-1].index(saved)
+                    assert sum(str(row.get("content")).count(guidance[0]) for row in rebuilt) == 1
+                    continue
+                assert sent["content"].endswith(human)
                 assert stored["api_content"] == sent["content"]
                 assert stored["content"] == f"{host}\n\n{human}"
                 assert human_prompt_text(stored["content"], display_kind=stored.get("display_kind")) == human
@@ -331,7 +351,7 @@ def test_post_tool_scaffolding_delivers_controls_on_immediate_request_without_re
             messages.append(replay)
         agent._flush_messages_to_session_db(messages, state["conversation_history"])
         frozen.extend(copy.deepcopy(messages))
-        durable.extend(db.get_messages_as_conversation("notice-snapshot"))
+        durable.extend(conversation(db, "notice-snapshot"))
         return PostToolCompressionVerdict(
             end_turn=False, messages=messages, active_system_prompt=state["active_system_prompt"],
             conversation_history=state["conversation_history"], compression_attempts=1,
@@ -348,7 +368,7 @@ def test_post_tool_scaffolding_delivers_controls_on_immediate_request_without_re
     with (
         patch.object(vars(agent)["_todo_store"], "format_for_injection", return_value=snapshot),
         patch("agent.turn_tool_round.compress_after_tool_results", side_effect=post_tool_snapshot),
-        patch("model_tools.handle_function_call", side_effect=tool),
+        patch("tools.calls.handle_function_call", side_effect=tool),
         patch.object(agent, "_save_trajectory"),
         patch.object(agent, "_cleanup_task_resources"),
         patch("agent.steer_delivery.report_steer_delivered") as delivered,
@@ -360,7 +380,7 @@ def test_post_tool_scaffolding_delivers_controls_on_immediate_request_without_re
             assert NOTE in sent[-1]["content"]
             assert next(row for row in sent if row["role"] == "tool")["content"] == receipt
             assert first["messages"][:len(frozen)] == frozen
-            stored = db.get_messages_as_conversation("notice-snapshot")
+            stored = conversation(db, "notice-snapshot")
             assert stored[:len(durable)] == durable
             assert [row["role"] for row in stored[len(durable):]][:2] == ["assistant", "user"]
             assert stored[len(durable)]["display_kind"] == "hidden"
