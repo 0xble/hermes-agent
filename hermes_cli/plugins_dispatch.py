@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import copy
+import functools
 import inspect
 import logging
 import os
@@ -20,9 +21,6 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Union
 
 from hermes_cli.middleware import OBSERVER_SCHEMA_VERSION
-from hermes_cli.plugins_incognito import (
-    callback_allowed, declared_dispatch_allowed, private_dispatch, _warning as _privacy_warning,
-)
 
 logger = logging.getLogger("hermes_cli.plugins")
 
@@ -43,9 +41,9 @@ logger = logging.getLogger("hermes_cli.plugins")
 # a daemon thread that may still mutate shared state — safer for value-returning observers than for
 # gates/flushes.
 _HOOK_TIMEOUT_BOUNDED_HOOKS: set[str] = {
-    "post_tool_call", "transform_terminal_output", "transform_tool_result", "transform_llm_output",
+    "on_tool_start", "post_tool_call", "transform_terminal_output", "transform_tool_result", "transform_llm_output",
     "pre_llm_call", "post_llm_call", "pre_api_request", "post_api_request", "api_request_error",
-    "pre_auxiliary_call", "post_auxiliary_call", "pre_verify", "on_session_start", "on_session_end",
+    "pre_auxiliary_call", "post_auxiliary_call", "pre_verify", "pre_background_review", "on_session_start", "on_session_end",
     "post_steer_delivered",
 "on_session_open",
     # Fail-open consumer on every inbound gateway message: a hung plugin must not stall the profile.
@@ -58,16 +56,12 @@ _HOOK_TIMEOUT_BOUNDED_HOOKS: set[str] = {
 # Hooks whose calls are told apart by another payload field: one session's commands are one
 # sequence, so a still-running callback skips that session's next command, not another session's.
 _HOOK_CALL_IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
+    "pre_background_review": ("session_id",),
     "pre_command": ("session_key",), "post_compaction": ("session_id",), "on_session_open": ("session_id",),
 }
 
 # Policy hooks: timeout / still-running must fail closed (block the tool).
 _HOOK_TIMEOUT_FAIL_CLOSED_HOOKS: set[str] = {"pre_tool_call", "kanban_task_pre_create"}
-# Policy hooks a privacy refusal must not turn into permission: the callback is withheld the
-# payload and the action is refused instead.
-_HOOK_PRIVACY_FAIL_CLOSED_HOOKS: set[str] = {"kanban_task_pre_create"}
-_PRIVACY_REFUSAL_BLOCK = {"action": "block",
-                          "message": "Policy plugin is not incognito-safe; refused in a private scope."}
 # Documented parent-thread serialization contract — never run on a timeout worker (hooks.md).
 _HOOK_CALLER_THREAD_HOOKS: set[str] = {"subagent_stop"}
 # Separate hung and live limits: the abandoned threshold must not throttle healthy parallel
@@ -248,6 +242,7 @@ def _await_foreground_discovery(manager, timeout: float = 30.0) -> bool:
 
 def _callback_identity(cb: Callable) -> str:
     """An attributable callback label without inspecting its arguments or instance state."""
+    cb = _unwrap_callback(cb)
     module = getattr(cb, "__module__", type(cb).__module__)
     name = getattr(cb, "__qualname__", type(cb).__qualname__)
     return f"{module}.{name} [pid={os.getpid()}]"
@@ -284,13 +279,26 @@ def held_stream_transforms() -> tuple[Callable, ...]:
     return _delivery_manager().held_transforms()
 
 
-def _policy_error_block_directive(hook_name: str, cb: Callable, exc: BaseException) -> dict[str, str]:
-    """Block directive for a fail-closed hook whose callback raised: names the callback and the
-    error (truncated — a hook that embeds tool args in its exception must not grow the tool
-    result) so the operator can tell a crashing guard from a slow one."""
+def _unwrap_callback(cb: Callable) -> Callable:
+    """Unwrap nested ``functools.partial`` wrappers to reach the underlying callable."""
+    target = cb
+    seen: set[int] = set()
+    while isinstance(target, functools.partial) and id(target) not in seen:
+        seen.add(id(target))
+        target = target.func
+    return target
+
+
+def _policy_error_block_directive(
+    hook_name: str, cb: Callable, exc: BaseException, owner: Optional[str] = None
+) -> dict[str, str]:
+    """Block directive for a fail-closed hook whose callback raised: names the callback, owning
+    plugin (when tracked), and error (truncated — a hook that embeds tool args in its exception
+    must not grow the tool result) so the operator can tell a crashing guard from a slow one."""
     callback_name = _callback_identity(cb)
+    plugin_part = f" (plugin '{owner}')" if owner else ""
     return {"action": "block",
-            "message": f"{hook_name} plugin callback {callback_name} raised {type(exc).__name__}: {str(exc)[:200]}"}
+            "message": f"{hook_name} plugin callback {callback_name}{plugin_part} raised {type(exc).__name__}: {str(exc)[:200]}"}
 
 # System-prompt sections are tightly bounded: they become high-trust prompt bytes charged every turn.
 SYSTEM_PROMPT_SECTION_POSITIONS = frozenset({"after_memory"})
@@ -342,7 +350,6 @@ class PluginSystemPromptSection:
     position: str
     max_chars: int
     plugin: str
-    incognito_safe: bool = False
 
 
 @dataclass(frozen=True)
@@ -361,7 +368,6 @@ class _EventSubscription:
 
     owner: str
     callback: Callable
-    incognito_safe: bool = False
 
 
 @dataclass(frozen=True)
@@ -453,6 +459,8 @@ def resolve_plugin_command_result(result: Any) -> Any:
 
 
 class PluginDispatchMixin:
+    _hook_owners: dict[tuple[str, int], str]
+
     @staticmethod
     def _hook_callback_kwargs(callback: Callable, payload: dict[str, Any]) -> dict[str, Any]:
         """The slice of *payload* a callback accepts: everything for ``**kwargs`` (or
@@ -513,6 +521,40 @@ class PluginDispatchMixin:
         callbacks = self._hooks.get(hook_name, []) if _callbacks is None else _callbacks
         return self._run_hook_callbacks(hook_name, callbacks, kwargs)
 
+    def _tracked_hook_owner(self, hook_name: str, cb: Callable) -> Optional[str]:
+        """Return the owning plugin id recorded by :meth:`track_hook`, or ``None`` if untracked."""
+        owners = getattr(self, "_hook_owners", None)
+        if not isinstance(owners, dict):
+            return None
+        owner = owners.get((hook_name, id(cb)))
+        return owner if isinstance(owner, str) and owner else None
+
+    def _hook_owner_label(self, hook_name: str, cb: Callable) -> str:
+        """Real owning plugin id for logs; falls back to unwrapped callback module for untracked callbacks."""
+        owner = self._tracked_hook_owner(hook_name, cb)
+        if owner is not None:
+            return owner
+        module = getattr(_unwrap_callback(cb), "__module__", None)
+        return module if isinstance(module, str) and module else "unknown plugin"
+
+    def _pre_tool_call_timeout_block_message(self, hook_name: str, cb: Callable) -> str:
+        """Fail-closed timeout/skip block message, naming the offending plugin when tracked."""
+        owner = self._tracked_hook_owner(hook_name, cb)
+        if owner is not None:
+            return (
+                f"{hook_name} plugin '{owner}' timed out or is still running "
+                f"(disable or fix plugin '{owner}' if tools remain blocked)"
+            )
+        return _PRE_TOOL_CALL_TIMEOUT_BLOCK_MESSAGE
+
+    def _skipped_hook_block_message(self, hook_name: str, cb: Callable, reason: str) -> str:
+        if hook_name == "pre_tool_call" and reason in {"callback_timeout", "callback_already_running"}:
+            return self._pre_tool_call_timeout_block_message(hook_name, cb)
+        message = _fail_closed_block_message(hook_name, reason)
+        if owner := self._tracked_hook_owner(hook_name, cb):
+            message += f" (plugin '{owner}')"
+        return message
+
     def _run_hook_callbacks(self, hook_name: str, callbacks: Any, kwargs: dict[str, Any],
                             failed: Optional[list] = None) -> list[Any]:
         """:meth:`invoke_hook`'s loop over ``callbacks``; each one that raised or timed out is
@@ -523,10 +565,6 @@ class PluginDispatchMixin:
         use_timeout = _hook_uses_callback_timeout(hook_name, timeout)
         fail_closed = hook_name in _HOOK_TIMEOUT_FAIL_CLOSED_HOOKS
         for cb in callbacks:
-            if not callback_allowed(self, cb, kwargs):
-                if hook_name in _HOOK_PRIVACY_FAIL_CLOSED_HOOKS:
-                    results.append(dict(_PRIVACY_REFUSAL_BLOCK))
-                continue
             cb_timeout, cb_fail_closed = timeout, fail_closed
             try:
                 spec = getattr(cb, "hermes_shell_hook_spec", None)
@@ -552,8 +590,8 @@ class PluginDispatchMixin:
                         if failed is not None:
                             failed.append(cb)
                         if cb_fail_closed:  # policy hook: fail closed with a block directive
-                            results.append({"action": "block",
-                                            "message": _fail_closed_block_message(hook_name, ret.reason)})
+                            message = self._skipped_hook_block_message(hook_name, cb, ret.reason)
+                            results.append({"action": "block", "message": message})
                         continue
                 else:
                     ret = self._invoke_hook_callback(cb, kwargs)
@@ -564,7 +602,8 @@ class PluginDispatchMixin:
                 if failed is not None:
                     failed.append(cb)
                 if cb_fail_closed:  # a guard that raised made no decision: same veto as a timeout
-                    results.append(_policy_error_block_directive(hook_name, cb, exc))
+                    results.append(_policy_error_block_directive(
+                        hook_name, cb, exc, owner=self._tracked_hook_owner(hook_name, cb)))
         return results
 
     def _report_hook_failure(
@@ -580,19 +619,20 @@ class PluginDispatchMixin:
         truncates the message so a hook that embeds tool args in its error cannot grow the set
         per call; the set is cleared on unload alongside the worker accounting.
         """
-        if private_dispatch(kwargs) is not False:
-            _privacy_warning("Plugin content callback failed: incognito diagnostic suppressed")
-            return
         callback_name = _callback_identity(cb)
-        key = (hook_name, getattr(cb, "__module__", ""), getattr(cb, "__qualname__", callback_name),
+        target = _unwrap_callback(cb)
+        owner = self._tracked_hook_owner(hook_name, cb) if surface == "Hook" else None
+        plugin_part = f" (plugin '{owner}')" if owner else ""
+        key = (hook_name, owner or getattr(target, "__module__", ""), getattr(target, "__qualname__", callback_name),
                type(exc).__name__, str(exc)[:200])
         if key in self._hook_failures_reported:
-            logger.debug("%s '%s' callback %s raised again: %s", surface, hook_name, callback_name, exc)
+            logger.debug("%s '%s' callback %s%s raised again: %s", surface, hook_name, callback_name, plugin_part, exc)
             return
         self._hook_failures_reported.add(key)
         logger.warning(
-            "%s '%s' callback %s raised: %s (%s provides: %s; identical failures are logged at DEBUG from now on)",
-            surface, hook_name, callback_name, exc, surface.lower(), ", ".join(sorted(kwargs)) or "no fields")
+            "%s '%s' callback %s%s raised: %s (%s provides: %s; identical failures are logged at DEBUG from now on)",
+            surface, hook_name, callback_name, plugin_part, exc, surface.lower(),
+            ", ".join(sorted(kwargs)) or "no fields")
 
     def _run_hook_callback_bounded(
         self, hook_name: str, cb: Callable, kwargs: dict[str, Any], timeout: float
@@ -603,6 +643,8 @@ class PluginDispatchMixin:
         under the same lock as completion, including workers not constructed/started yet.
         """
         callback_name = _callback_identity(cb)
+        if owner := self._tracked_hook_owner(hook_name, cb):
+            callback_name += f" (plugin '{owner}')"
         callback_key = (hook_name, id(cb))
         token = object()
         # Independent inserts on different boards can overlap without a session or tool call ID.
@@ -643,16 +685,9 @@ class PluginDispatchMixin:
                         if not abandoned:
                             self._hook_abandoned.pop(callback_key, None)
 
-        def _invoke_private_aware():
-            if callback_allowed(self, cb, kwargs):
-                return self._invoke_hook_callback(cb, kwargs)
-            if hook_name in _HOOK_PRIVACY_FAIL_CLOSED_HOOKS:
-                return dict(_PRIVACY_REFUSAL_BLOCK)
-            return None
-
         def _runner() -> None:
             try:
-                outcome["value"] = context.run(_invoke_private_aware)
+                outcome["value"] = context.run(self._invoke_hook_callback, cb, kwargs)
             except BaseException as exc:
                 failure["exc"] = exc
             finally:
@@ -686,14 +721,13 @@ class PluginDispatchMixin:
             raise failure["exc"]
         return outcome.get("value")
 
-    def _subscribe_event(self, owner: str, event: str, callback: Callable,
-                         *, incognito_safe: bool = False) -> None:
+    def _subscribe_event(self, owner: str, event: str, callback: Callable) -> None:
         """Add an owner-tagged event subscription in registration order."""
         if not callable(callback):
             raise TypeError("Event subscriber callback must be callable")
         with self._event_lock:
             self._subscriptions.setdefault(event, []).append(
-                _EventSubscription(owner, callback, incognito_safe=incognito_safe))
+                _EventSubscription(owner, callback))
 
     def _remove_plugin_subscriptions(self, owner: str) -> int:
         """Remove every subscription owned by *owner*; return the count. Queued envelopes re-check
@@ -761,9 +795,6 @@ class PluginDispatchMixin:
                     if not any(cur is subscription for cur in self._subscriptions.get(item.event, [])):
                         continue
                 callback = subscription.callback
-                if not item.context.copy().run(
-                    declared_dispatch_allowed, subscription.incognito_safe, item.payload):
-                    continue
                 try:
                     # Fresh deep copy per subscriber: no callback can mutate what the next sees.
                     resolve_plugin_command_result(
@@ -792,9 +823,7 @@ class PluginDispatchMixin:
             return 0
         budget_msg = "Event bus pending budget (%d) exhausted while dispatching '%s' — dropping this emit"
         with self._event_lock:
-            subscriptions = tuple(
-                entry for entry in self._subscriptions.get(event, [])
-                if declared_dispatch_allowed(entry.incognito_safe, payload))
+            subscriptions = tuple(self._subscriptions.get(event, []))
             if not subscriptions:
                 return 0
             generation = self._event_generation
@@ -829,6 +858,13 @@ class PluginDispatchMixin:
         from hermes_cli.plugins import VALID_HOOKS
 
         handle = context._track_callback("hook", hook_name, callback, self._hooks, VALID_HOOKS)
+        plugin_id = getattr(context, "plugin_id", None)
+        manifest_name = getattr(getattr(context, "manifest", None), "name", None)
+        owner = plugin_id if isinstance(plugin_id, str) and plugin_id else (
+            manifest_name if isinstance(manifest_name, str) and manifest_name else None
+        )
+        if owner is not None:
+            self._hook_owners[(hook_name, id(callback))] = owner
         if hold_stream and hook_name != STREAM_HOLDING_HOOK:
             logger.warning("Plugin '%s' set hold_stream on '%s'; only %s rewrites the reply, ignored",
                            context.manifest.name, hook_name, STREAM_HOLDING_HOOK)
@@ -890,10 +926,6 @@ class PluginDispatchMixin:
         fail_closed = hook_name in _HOOK_TIMEOUT_FAIL_CLOSED_HOOKS
         callbacks = self._hooks.get(hook_name, []) if _callbacks is None else _callbacks
         for cb in callbacks:
-            if not callback_allowed(self, cb, kwargs):
-                if hook_name in _HOOK_PRIVACY_FAIL_CLOSED_HOOKS:
-                    results.append(dict(_PRIVACY_REFUSAL_BLOCK))
-                continue
             callback_name = getattr(cb, "__name__", repr(cb))
             try:
                 ret = cb(**self._hook_callback_kwargs(cb, kwargs))
@@ -902,16 +934,22 @@ class PluginDispatchMixin:
                 if ret is not None:
                     results.append(ret)
             except TimeoutError:
-                logger.warning("Hook '%s' callback %s timed out after %.0fs", hook_name, callback_name, timeout)
+                logger.warning(
+                    "Hook '%s' callback %s (plugin '%s') timed out after %.0fs",
+                    hook_name, callback_name, self._hook_owner_label(hook_name, cb), timeout)
                 if fail_closed:  # policy hook: fail closed with a block directive
-                    results.append({"action": "block",
-                                    "message": _fail_closed_block_message(hook_name, "callback_timeout")})
+                    results.append({
+                        "action": "block",
+                        "message": (self._pre_tool_call_timeout_block_message(hook_name, cb)
+                                    if hook_name == "pre_tool_call" else _fail_closed_block_message(hook_name, "callback_timeout")),
+                    })
             except (Exception, SystemExit) as exc:
                 # Same isolation + failure contract as the sync path (#111922 warn-once, #109624
                 # a raising policy guard fails closed).
                 self._report_hook_failure(hook_name, cb, kwargs, exc)
                 if fail_closed:
-                    results.append(_policy_error_block_directive(hook_name, cb, exc))
+                    results.append(_policy_error_block_directive(
+                        hook_name, cb, exc, owner=self._tracked_hook_owner(hook_name, cb)))
         return results
 
     def iter_hook_callbacks(self, hook_name: str) -> tuple[Callable, ...]:
@@ -934,8 +972,6 @@ class PluginDispatchMixin:
         rendered: list[RenderedPluginSystemPromptSection] = []
         total_chars = len(PLUGIN_SECTIONS_START) + len(PLUGIN_SECTIONS_END) + 2
         for _section_id, section in sorted(self._system_prompt_sections.items()):
-            if not declared_dispatch_allowed(section.incognito_safe, session_info):
-                continue
             if len(rendered) >= MAX_SYSTEM_PROMPT_SECTIONS:
                 logger.warning(
                     "Plugin system prompt section %s exceeded the section-count "
@@ -1014,8 +1050,6 @@ class PluginDispatchMixin:
             return []
         results: list[Any] = []
         for cb in self._middleware.get(kind, []):
-            if not callback_allowed(self, cb, kwargs):
-                continue
             call_kwargs = kwargs
             if _payload_key:
                 original_key = "original_" + _payload_key

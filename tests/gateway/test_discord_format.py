@@ -1,22 +1,7 @@
 """Discord format_message: tables converted to bullet groups."""
 
-import types
-import sys
-
-
 def _make_discord_adapter():
-    """Construct a DiscordAdapter with discord.py stubbed out."""
-    fake_discord = types.ModuleType("discord")
-    fake_discord.Intents = type("Intents", (), {"default": classmethod(lambda cls: cls())})
-    fake_discord.Message = object
-    fake_ext = types.ModuleType("discord.ext")
-    fake_commands = types.ModuleType("discord.ext.commands")
-    fake_ext.commands = fake_commands
-    fake_discord.ext = fake_ext
-    sys.modules.setdefault("discord", fake_discord)
-    sys.modules.setdefault("discord.ext", fake_ext)
-    sys.modules.setdefault("discord.ext.commands", fake_commands)
-
+    """Use the installed SDK or the shared gateway fixture when the SDK is absent."""
     from plugins.platforms.discord.adapter import DiscordAdapter
     adapter = object.__new__(DiscordAdapter)
     return adapter
@@ -85,21 +70,17 @@ class TestDiscordToolPreviewFormatting:
             r"(<https://example.com/docs/_%28beta%29>)"
         )
 
-    def test_structured_tool_event_uses_clickable_truncated_url(self):
-        from gateway.stream_events import ToolCallChunk
+    def test_prepared_tool_preview_uses_clickable_truncated_url(self):
+        from agent.display import prepare_tool_preview
 
         adapter = _make_discord_adapter()
         url = "https://hermes-agent.nousresearch.com/docs/gateway/discord/tool-progress"
         visible = url[:37] + "..."
 
-        out = adapter.format_tool_event(
-            ToolCallChunk("web_extract", preview=url, args={"urls": [url]}),
-            mode="all",
-            preview_max_len=40,
-        )
+        prepared = prepare_tool_preview("web_extract", {"urls": [url]}, fallback=url, max_len=40)
+        out = adapter.format_tool_preview(prepared)
 
-        assert out is not None
-        assert f"[{visible.removeprefix('https://')}](<{url}>)" in out
+        assert out == f"[{visible.removeprefix('https://')}](<{url}>)"
 
     def test_untruncated_url_remains_plain(self):
         from agent.display import ToolPreview

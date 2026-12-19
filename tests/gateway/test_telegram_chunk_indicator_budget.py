@@ -109,7 +109,7 @@ def test_splitter_preserves_approved_chunk_boundaries():
 
 
 def test_fence_state_scan_is_bounded_for_long_fenced_input(monkeypatch):
-    import gateway.platforms.base as base_module
+    import gateway.platforms.base_chunking as base_module
 
     scanned = 0
     original = base_module.fence_state_after
@@ -124,7 +124,7 @@ def test_fence_state_scan_is_bounded_for_long_fenced_input(monkeypatch):
     chunks = BasePlatformAdapter.truncate_message(content, 4096, len_fn=utf16_len)
 
     assert len(chunks) > 1
-    assert scanned <= 3 * len(content)
+    assert len(content) <= scanned <= 3 * len(content)
 
 
 def test_final_open_fence_is_closed_within_the_utf16_budget():

@@ -4,9 +4,13 @@ Load this unit when changing preflight compaction admission, `compression.prepar
 
 ## Required behavior
 
-With `compression.prepare_ahead` on, a request under 60% of the model window skips the inline pre-API, turn-start and post-tool compaction and goes to the provider while a summary is being written or the turn's end will start one (`PreparedCompaction.will_prepare`, which applies the same gates as `maybe_prepare`, read at the request's size). The turn-end pass then writes the summary and the next compaction splices it. The reply never waits on the summary model.
+With `compression.prepare_ahead` enabled, a request below 60% of the model window can proceed without waiting for a summary. Hermes first checks that the summarizer can handle the context. Until that check succeeds, compaction runs inline so Hermes can report a stalled summarizer before the provider lowers the available window.
 
-Compaction stays inline for provider-proven overflow, hard-window preflight, a request at or above 60% of the window, a ready summary (it splices at once), any state where no background pass would start (fallback streak, awaiting real usage, failure cooldown, micro-compact, codex native compaction, memory-provider context), and cron, subagent and one-shot sessions. The turn-end pass reads the size the request deferred at when the provider's usage is missing or stale. A deferral whose turn-end pass does not start, for any reason including an error, returns the next compaction to inline for the failed-pass backoff. A summary that keeps failing lets the request grow past 60%, where inline compaction resumes. With `prepare_ahead` off (the default) nothing changes.
+Hermes defers compaction at turn start, before an API call and after tool use only if a summary is in progress or the turn-end pass can start one. `PreparedCompaction.will_prepare` applies the same checks as `maybe_prepare` at the size of the request. The next compaction uses the completed summary.
+
+Provider overflow, hard window limits, a request at or above 60%, a ready summary and any condition that prevents background preparation keep compaction inline. These include fallback streaks, missing usage, failure cooldowns, micro-compaction, native Codex compaction and memory-provider context. Cron, subagent and one-shot sessions also compact inline.
+
+If the provider reports missing or stale usage, the turn-end pass uses the request size recorded at deferral. If that pass cannot start, the next compaction runs inline during the failure backoff. With `prepare_ahead` disabled, the default, behavior is unchanged.
 
 ## Provenance and patches
 

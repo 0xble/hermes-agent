@@ -36,7 +36,7 @@ def test_reaction_capability_is_class_based_and_does_not_instantiate():
 
 def test_gateway_gate_drops_known_unsupported_and_keeps_explicit_disable(monkeypatch):
     import gateway.platform_registry as platforms
-    from toolsets import session_disabled_toolsets
+    from tools.toolsets import session_disabled_toolsets
 
     registry = PlatformRegistry()
     _register(registry, "unsupported", _UnsupportedAdapter)
@@ -50,7 +50,7 @@ def test_pin_carry_keeps_react_only_for_the_capability_gate(monkeypatch):
     """A pinned react survives restore when only adapter capability removed it, never when config,
     or the desktop opt-in, disabled it."""
     import gateway.platform_registry as platforms
-    from tools.mcp_tool_agent import _config_permitted_names
+    from agent.tool_snapshot import _config_permitted_names
 
     registry = PlatformRegistry()
     _register(registry, "unsupported", _UnsupportedAdapter)
@@ -84,7 +84,7 @@ def test_inherited_supports_reactions_flag_counts():
 
 def test_unknown_adapter_fails_open(monkeypatch):
     import gateway.platform_registry as platforms
-    from toolsets import session_disabled_toolsets
+    from tools.toolsets import session_disabled_toolsets
 
     registry = PlatformRegistry()
     registry.register(PlatformEntry(

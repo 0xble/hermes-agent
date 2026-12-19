@@ -6,6 +6,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from gateway.run_goals import GatewayGoalsMixin
+from tests.fixtures.storage_seed import ensure_session
+from tests.gateway.test_goal_verdict_send import hermes_home as hermes_home
 
 
 @pytest.mark.asyncio
@@ -38,32 +40,33 @@ async def test_post_turn_goal_admission_uses_outcome(text, outcome):
         assert runner._post_turn_goal_continuation.await_args.kwargs["final_response"] == text
 
 
-pytest_plugins = ["tests.gateway.test_goal_verdict_send"]
-
-
+# Bind the fixture locally so the generic conftest home cannot shadow the
+# synchronous store warmup before the loop thread writes the goal.
+@pytest.mark.usefixtures("hermes_home")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["empty", "whitespace", "tool_only", "failed", "interrupted", "incomplete"])
-async def test_gateway_turn_evaluates_empty_success_and_releases_loop(hermes_home, monkeypatch, tmp_path, outcome):
-    from hermes_cli import goals, loops
+async def test_gateway_turn_evaluates_empty_success_and_releases_loop(monkeypatch, tmp_path, outcome):
+    from hermes_cli.goals import manager as goals
+    from hermes_cli import loops
     from tests.gateway.test_duplicate_user_message import _bootstrap, _event
     from tests.hermes_cli.test_goal_judge_evidence import _record_tool_call
     from tests.gateway.test_goal_verdict_send import _RecordingAdapter
 
     runner = _bootstrap(monkeypatch, tmp_path)
-    event = _event()
     entry = runner.session_store.get_or_create_session.return_value
     adapter = _RecordingAdapter()
-    runner.adapters[event.source.platform] = adapter
     manager = goals.GoalManager(entry.session_id)
     manager.set("Verify the result")
     loop = loops.LoopManager(entry.session_id)
     loop.set("Check the deployment", interval_seconds=300, until="deployment healthy")
     assert loop.fire_tick()
+    event = _event()
+    runner.adapters[event.source.platform] = adapter
     # Only the stamped wake settles a tick this process claimed; carry that identity.
     from hermes_cli.session_controls import loop_wake_metadata
     event.metadata = {**(event.metadata or {}), **loop_wake_metadata(entry.session_id, loop.state)}
     db = goals._get_session_db()
-    db.ensure_session(entry.session_id, source="telegram")
+    ensure_session(db, entry.session_id, source="telegram")
     judged = []
     executed = []
 

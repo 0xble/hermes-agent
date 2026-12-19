@@ -5,6 +5,7 @@ Multiplex callbacks bind current connector ownership; roles require fresh prefli
 Relay snapshots bind the authenticated connector and exact source; replay rechecks both.
 """
 import asyncio
+import contextlib
 from copy import copy, deepcopy
 from dataclasses import replace
 from datetime import datetime
@@ -15,7 +16,7 @@ import os
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
 from gateway.session_ingress_media import capture_native_media, restore_native_media
-from hermes_state_runtime import RuntimeStoreError
+from persistence.core.errors import AuthorityRefusal
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,10 @@ _WHATSAPP_NATIVE_KEYS = frozenset({'video', 'audio', 'sticker', 'location', 'con
 _WHATSAPP_NATIVE_MAX_BYTES = 16 * 1024
 _TELEGRAM_RICH_FIELDS = ('block_count', 'block_types', 'source', 'truncated')
 _MEDIA_FIELDS = ('media_urls', 'media_types', 'media_text_inlined', 'media_filenames')
+# A Grok Voice hand-off (``gateway/run_voice.py``): the queued turn must still hand its answer back to
+# the voice model, and stay out of the text channel unless mirrored. Written only when set, so every
+# other admission keeps its fingerprint.
+_VOICE_FIELDS = ('voice_consult', 'voice_text_mirror')
 
 
 def _whatsapp_metadata(metadata):
@@ -114,28 +119,18 @@ def _adapter_event(event, **changes):
     Any other non-list still reaches ``_validate_native`` and refuses."""
     changes.update({name: [] for name in _MEDIA_FIELDS if getattr(event, name) is None})
     projected = replace(event, **changes) if changes else event
-    # Each absorbed input owns its stamp task. Do not replace the head's live clock: a task
-    # already persisting that clock could then mark a newer, unpersisted receipt as complete.
-    # Only the durable projection represents the newest receipt still needing a retry.
-    # A marked human follower must survive too: a synthetic head has no receipt of its own.
-    # Otherwise retain the head's marked clock; each absorbed receipt already persisted itself.
-    stamped = [candidate for candidate in (event, *getattr(event, '_hermes_absorbed_events', ()))
-               if getattr(candidate, '_attended_activity_received_at', None) is not None]
-    unmarked = [candidate for candidate in stamped
-                if not getattr(candidate, '_attended_activity_marked', False)]
+    # Preserve the head's latency clock. A synthetic head absorbing a person
+    # still needs the human receipt for replay and recovery classification.
     receipt = event
-    if unmarked:
-        receipt = max(unmarked, key=lambda candidate: candidate._attended_activity_received_at)
-    elif stamped and getattr(event, '_attended_activity_received_at', None) is None:
-        # Carry the marked clock for provenance only, never to refresh attended activity.
-        receipt = max(stamped, key=lambda candidate: candidate._attended_activity_received_at)
+    if getattr(event, '_attended_activity_received_at', None) is None:
+        stamped = (candidate for candidate in getattr(event, '_hermes_absorbed_events', ())
+                   if getattr(candidate, '_attended_activity_received_at', None) is not None)
+        receipt = max(stamped, key=lambda candidate: candidate._attended_activity_received_at, default=event)
     if receipt is not event and projected is event:
         projected = copy(event)
     for name in ('_attended_activity_received_at', '_attended_activity_marked', '_reply_latency_receipt_id'):
         if hasattr(receipt, name):
             setattr(projected, name, getattr(receipt, name))
-    if unmarked:
-        projected._attended_activity_marked = False
     from gateway.session_synthetic import is_synthetic, mark_synthetic
     if is_synthetic(event):
         mark_synthetic(projected)
@@ -145,14 +140,16 @@ def _adapter_event(event, **changes):
             projected = copy(event)
         projected._native_absorbed_synthetic = _absorbed_synthetic(event)
     projected = _drop_remote_media(projected)
+    if (merged := getattr(event, '_merged_person_input', None)) is not None:
+        projected._merged_person_input = merged
     if recovery_id := getattr(event, '_hermes_recovery_id', None):
         projected._hermes_recovery_id = recovery_id
     return projected
 
 
 def _drop_remote_media(event):
-    """An adapter that could not cache a download leaves its remote URL in ``media_urls`` (DingTalk
-    always does). Capture takes only local files, so that one entry refused the whole message, text
+    """An adapter that could not cache a download leaves its remote URL in ``media_urls`` (the DingTalk
+    plugin always does). Capture takes only local files, so that one entry refused the whole message, text
     included: drop it and tell the agent instead. Malformed media lists still reach validation."""
     urls, types = event.media_urls, event.media_types
     if not isinstance(event.text, str) or _media_clause(event) is not None or all(map(os.path.isabs, urls)):
@@ -176,7 +173,7 @@ def _refuse(event, reason, clause):
     log('Native admission refused: %s (%s) platform=%s chat=%s message=%s', reason, clause,
                    getattr(getattr(source, 'platform', None), 'value', None), getattr(source, 'chat_id', None),
                    event.message_id)
-    raise RuntimeStoreError(reason, field=clause)
+    raise AuthorityRefusal(reason, field=clause)
 
 
 def _media_clause(event):
@@ -267,6 +264,9 @@ def _validate_native(runner, event, provenance=None, fresh_roles=False):
             _refuse(event, 'invalid_params', name)
     if event.reply_expected is not None and type(event.reply_expected) is not bool:
         _refuse(event, 'invalid_params', 'reply_expected')
+    for name in _VOICE_FIELDS:
+        if type(getattr(event, name)) is not bool:
+            _refuse(event, 'invalid_params', name)
     skill = event.auto_skill
     if not (skill is None or isinstance(skill, str)
             or isinstance(skill, list) and all(isinstance(item, str) for item in skill)):
@@ -291,15 +291,44 @@ def snapshot_native(runner, event):
     return _snapshot_native(runner, _adapter_event(event), provenance)
 
 
+def _prefetched_authorization_scopes(runner, source, provenance, *, fresh: bool = False):
+    """Prepare, off the loop, the homes native validation authorizes under (the transport profile's
+    allowlist and the connector's ``transport_home``); the checks themselves bind them on the loop."""
+    from gateway.profile_scope_prefetch import prefetched_profile_scopes
+    homes = [runner._authorization_home_for_source(source)]
+    if isinstance(provenance, dict):
+        homes.append(provenance.get('transport_home'))
+    return prefetched_profile_scopes(homes, fresh=fresh)
+
+
+@contextlib.asynccontextmanager
+async def _role_checked_scopes(runner, source, provenance):
+    """Run ``reauthorize_roles`` and yield its ``fresh_roles``, with the homes validation binds
+    prepared off the loop: before the check, whose direct-grant test binds them too, and again,
+    fresh, after a check that asked the connector, because an .env edit made during that SDK I/O
+    must not be masked. A direct grant validates with no await after its check, as before."""
+    from gateway.session_ingress_context import reauthorize_roles
+    async with _prefetched_authorization_scopes(runner, source, provenance):
+        fresh_roles, consulted = await reauthorize_roles(runner, source, provenance)
+        checked = runner._adapter_for_source(source)
+        async with (_prefetched_authorization_scopes(runner, source, provenance, fresh=True) if consulted
+                    else contextlib.nullcontext()):
+            yield fresh_roles
+        # The re-read awaited: the connector validation rebound the source to must be the one whose
+        # roles were checked, or a replacement installed meanwhile borrows that verdict.
+        if consulted and runner._adapter_for_source(source) is not checked:
+            raise AuthorityRefusal('not_found')
+
+
 async def prepare_native(runner, event):
-    from gateway.session_ingress_context import capture_provenance, reauthorize_roles
+    from gateway.session_ingress_context import capture_provenance
     provenance = capture_provenance(runner, event)
     # Freeze caller-owned identity and content before the first network yield.
     # Preserve dynamic trust fields too: validation must reject forged ones,
     # not silently discard them while freezing the caller's source identity.
     frozen = _adapter_event(event, source=copy(event.source))
-    fresh_roles = await reauthorize_roles(runner, frozen.source, provenance)
-    encoded_source = _validate_native(runner, frozen, provenance, fresh_roles)
+    async with _role_checked_scopes(runner, frozen.source, provenance) as fresh_roles:
+        encoded_source = _validate_native(runner, frozen, provenance, fresh_roles)
     # Copy + SHA-256 + fsyncs of up to max_inbound_media_bytes stay off the owner loop; the
     # copied context carries the admission's capture lease.
     media = None
@@ -336,6 +365,11 @@ def _native_payload(runner, event, provenance, fresh_roles=False, encoded_source
                 'route': runner.session_store._generate_session_key(event.source),
                 'event': deepcopy({name: getattr(event, name) for name in _EVENT_FIELDS}),
                 'timestamp': event.timestamp.isoformat()}
+    if (merged := getattr(event, '_merged_person_input', None)) is not None:
+        from gateway.platforms.event import person_authored_event
+        # Preserve existing fingerprints when the restored text alone tells the same story.
+        if person_authored_event(event) != merged:
+            envelope['merged_person_input'] = merged
     if (received_at := getattr(event, '_attended_activity_received_at', None)) is not None:
         # Arrival survives FIFO restoration, including a restart.
         envelope['attended_activity'] = {
@@ -349,10 +383,13 @@ def _native_payload(runner, event, provenance, fresh_roles=False, encoded_source
         from gateway.platforms.webhook_delivery import route_digest, snapshot_destination
         adapter = runner._adapter_for_source(event.source)
         if provenance is None:
-            raise RuntimeStoreError('permission_denied')
+            raise AuthorityRefusal('permission_denied')
         delivery = snapshot_destination(adapter, adapter._delivery_info.get(event.source.chat_id))
         envelope['webhook_delivery'] = delivery
         envelope['webhook_route'] = route_digest(adapter, event.source.chat_id)
+        # Keyed by this build's delivery identity (``webhook._delivery_id``); an earlier build's row,
+        # keyed by the provider's id header, lacks it (``webhook_ingress._pre_upgrade_retry``).
+        envelope['webhook_identity'] = 1
     if event.source.role_authorized:
         envelope['reauthorize'] = 'roles'
     if provenance is not None:
@@ -364,6 +401,7 @@ def _native_payload(runner, event, provenance, fresh_roles=False, encoded_source
     if event.inherit_channel_pin is True:  # synthetic goal/resume turn reuses the session's pins (#126109)
         envelope['event']['inherit_channel_pin'] = True
     from gateway.session_synthetic import project_synthetic
+    envelope['event'].update({name: True for name in _VOICE_FIELDS if getattr(event, name) is True})
     if synthetic := project_synthetic(event):
         envelope['synthetic'] = synthetic
     elif metadata := _native_metadata(event):
@@ -387,8 +425,8 @@ def _native_payload(runner, event, provenance, fresh_roles=False, encoded_source
 def _legacy_retry_payload(runner, event, payload, entry):
     # Only an exact persisted legacy retry retains its old fingerprint. New
     # ordinary admissions must bind homes too, including execution after restart.
-    from hermes_state_runtime import list_session_admissions
     from gateway.session_authorities import active_authority
+    from gateway.session_persistence import authority_persistence
     if entry is None:
         return payload
     legacy = deepcopy(payload)
@@ -396,13 +434,13 @@ def _legacy_retry_payload(runner, event, payload, entry):
     legacy['native_text_v1'].pop('attended_activity', None)
     legacy['native_text_v1'].pop('absorbed_synthetic', None)
     authority = active_authority(runner)
-    for row in list_session_admissions(authority.db, session_id=entry.session_id, pending_only=False):
-        prior = deepcopy(row['payload'])
+    for row in authority_persistence(authority).admissions.list(session_id=entry.session_id, pending_only=False):
+        prior = deepcopy(dict(row.payload))
         if isinstance(prior.get('native_text_v1'), dict):
             prior['native_text_v1'].pop('attended_activity', None)
             prior['native_text_v1'].pop('absorbed_synthetic', None)
-        if row['request_id'] == event.message_id and prior == legacy:
-            return row['payload']
+        if row.request_id == event.message_id and prior == legacy:
+            return row.payload
     return payload
 
 
@@ -471,6 +509,8 @@ def restore_native(payload, runner=None):
                         message_type=MessageType(envelope.get('message_type', 'text')),
                         media_urls=restore_native_media(envelope.get('media', [])),
                         **deepcopy(envelope['event']))
+    if type(envelope.get('merged_person_input')) is bool:
+        event._merged_person_input = envelope['merged_person_input']
     if activity := envelope.get('attended_activity'):
         event._attended_activity_received_at = activity['received_at']
         event._attended_activity_marked = activity['marked']
@@ -479,8 +519,16 @@ def restore_native(payload, runner=None):
     restore_moa_turn(envelope, event)
     if recovery_id := envelope.get('recovery_id'):
         event._hermes_recovery_id = recovery_id
+    if 'webhook_delivery' in envelope:
+        # Only the validated target names the committed destination carries, never its extras.
+        event.set_webhook_delivery_platforms((envelope.get('webhook_delivery') or {}).get('deliver'))
+    if source.platform.value == 'webhook':
+        event.allow_gateway_control = False  # a row an earlier build committed stores the flag on
     if 'automation' in envelope:
         event.internal = True
+        # A producer's text is never a gateway command. The row keeps no flag; admission already
+        # refused command-shaped text from producers that left it on.
+        event.allow_gateway_control = False
         if envelope['automation'].get('heartbeat'):
             event._heartbeat_session_id = envelope['automation']['heartbeat']
         event.metadata = {'gateway_session_key': envelope['route'],
@@ -490,6 +538,8 @@ def restore_native(payload, runner=None):
         event.metadata.update(automation_display_metadata(envelope['automation']))
         from gateway.session_automation import automation_retry_metadata
         event.metadata.update(automation_retry_metadata(envelope['automation']))
+        from gateway.session_automation import restore_origin
+        restore_origin(event, envelope['automation'])
     if 'synthetic' in envelope:
         from gateway.session_synthetic import restore_synthetic
         restore_synthetic(event, envelope['synthetic'])
@@ -507,25 +557,24 @@ async def check_native_route(runner, payload, session_id, available_source, adap
         return await check_automation_route_async(runner, payload, session_id, available_source, adapter)
     event = restore_native(payload, runner)
     # Validate the stored sender without recapturing files or trusting the binding caller.
-    from gateway.session_ingress_context import reauthorize_roles
     provenance = payload['native_text_v1'].get('provenance')
-    fresh_roles = await reauthorize_roles(runner, event.source, provenance)
-    _validate_native(runner, event, provenance, fresh_roles)
+    async with _role_checked_scopes(runner, event.source, provenance) as fresh_roles:
+        _validate_native(runner, event, provenance, fresh_roles)
     route = payload['native_text_v1']['route']
     store = runner.session_store
     if (store._generate_session_key(event.source) != route
             or store._generate_session_key(available_source) != route):
-        raise RuntimeStoreError('admission_conflict')
+        raise AuthorityRefusal('admission_conflict')
     from gateway.session_store_async import run_store_lookup
     entry = await run_store_lookup(store, 'lookup_by_session_key', route)
     if entry is None or entry.session_id != session_id:
-        raise RuntimeStoreError('admission_conflict')
+        raise AuthorityRefusal('admission_conflict')
     if adapter is None or runner._adapter_for_source(event.source) is not adapter:
-        raise RuntimeStoreError('not_found')
+        raise AuthorityRefusal('not_found')
     if event.source.platform.value == 'webhook':
         from gateway.platforms.webhook_delivery import route_digest, validate_destination
         envelope = payload['native_text_v1']
         validate_destination(envelope.get('webhook_delivery'))
         if envelope.get('webhook_route') != route_digest(adapter, event.source.chat_id):
-            raise RuntimeStoreError('admission_conflict')
+            raise AuthorityRefusal('admission_conflict')
     return event.source, route

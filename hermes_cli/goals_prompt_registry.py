@@ -26,7 +26,7 @@ GOAL_PROMPT_REGISTRY: Final[tuple[GoalPromptEntry, ...]] = ({'formatter': 'auton
               'replacing. Never use complete or replace to escape constraints, failing checks or unsolved work. Use '
               'goal_set complete only with an evidence mapping from EVERY verification criterion to concrete recorded '
               'tool output. Never clear a goal. If nothing material changed, reply exactly [SILENT].',
-  'source_commits': ('a106bbe2aaeca9dcb56e7fd5ef2303c901c4070b', '0295c3b67d17fc24939cdb695083bfd0fbc3d3c7')},
+  'source_commits': ('7910c133f7bac49a4a2d1941364a67e7cacdaa7f', '0295c3b67d17fc24939cdb695083bfd0fbc3d3c7')},
  {'formatter': 'autonomy',
   'template': '[Continuing toward your standing goal] Goal: {goal}\n'
               '\n'
@@ -42,14 +42,14 @@ GOAL_PROMPT_REGISTRY: Final[tuple[GoalPromptEntry, ...]] = ({'formatter': 'auton
               'tool output. Clear only an obsolete, superseded, duplicated or handed-off goal, with a stated reason; '
               'cite verified takeover for a handoff. Never clear to escape unmet criteria or failing checks. Use '
               'complete for an achieved goal. If nothing material changed, reply exactly [SILENT].',
-  'source_commits': ('working-tree',)},
+  'source_commits': ('ffb7363a52f33691fc9ae48f464e3b7904b0ede4', '802761d879b0b1ee8fb6b5d3f623ff26f21fe2e9')},
  {'formatter': 'plain',
   'template': '[Continuing toward your standing goal]\n'
               'Goal: {goal}\n'
               '\n'
               'Continue working toward this goal. Take the next concrete step. If you believe the goal is complete, '
               'state so explicitly and stop. If you are blocked and need input from the user, say so clearly and stop.',
-  'source_commits': ('b1ccce898b5f7c4112658f5c0aebb731c7be080f', '265bd59c1d9f8dea658f243b257d4fae3685af53')},
+  'source_commits': ('69e7d78bcb5772b311fb15c4590ea8578a476094', '265bd59c1d9f8dea658f243b257d4fae3685af53')},
  {'formatter': 'plain',
   'template': '[Continuing toward your standing goal]\n'
               'Goal: {goal}\n'
@@ -73,7 +73,7 @@ GOAL_PROMPT_REGISTRY: Final[tuple[GoalPromptEntry, ...]] = ({'formatter': 'auton
               'Continue working toward this goal. Take the next concrete step. If you believe the goal is complete, '
               'state so explicitly, cite the proof (exact identifiers or output lines from tool results, in '
               'backticks), and stop. If you are blocked and need input from the user, say so clearly and stop.',
-  'source_commits': ('a106bbe2aaeca9dcb56e7fd5ef2303c901c4070b', '11aa16592efeec426e9869e8fc5b3b23f2d9a400')},
+  'source_commits': ('ffb7363a52f33691fc9ae48f464e3b7904b0ede4', '11aa16592efeec426e9869e8fc5b3b23f2d9a400')},
  {'formatter': 'plain',
   'template': '[Continuing toward your standing goal]\n'
               'Goal: {goal}\n'
@@ -115,7 +115,7 @@ GOAL_PROMPT_REGISTRY: Final[tuple[GoalPromptEntry, ...]] = ({'formatter': 'auton
               'Continue working toward this goal. Take the next concrete step. If you believe the goal is complete, '
               'state so explicitly, cite the proof (exact identifiers or output lines from tool results, in '
               'backticks), and stop. If you are blocked and need input from the user, say so clearly and stop.',
-  'source_commits': ('c1bc50da497da9d430ab71dbe723ce19fb92e6ad', '5dc1a7f693d97c02e73e6f291d222c693ff60515')},
+  'source_commits': ('e9ab0cabae70b7cddaec639363225db6b1423318', '5dc1a7f693d97c02e73e6f291d222c693ff60515')},
  {'formatter': 'plain',
   'template': '[Continuing toward your standing goal]\n'
               'Goal: {goal}\n'
@@ -139,7 +139,7 @@ GOAL_PROMPT_REGISTRY: Final[tuple[GoalPromptEntry, ...]] = ({'formatter': 'auton
               'Continue working toward this goal. Take the next concrete step. If you believe the goal is complete, '
               'state so explicitly, cite the proof (exact identifiers or output lines from tool results, in '
               'backticks), and stop. If you are blocked and need input from the user, say so clearly and stop.',
-  'source_commits': ('a106bbe2aaeca9dcb56e7fd5ef2303c901c4070b', '511d3b72b438b4a9005c8b9d171fd6b5d649175e')},
+  'source_commits': ('ffb7363a52f33691fc9ae48f464e3b7904b0ede4', '511d3b72b438b4a9005c8b9d171fd6b5d649175e')},
  {'formatter': 'contract',
   'template': '[Continuing toward your standing goal]\n'
               'Goal: {goal}\n'
@@ -152,7 +152,7 @@ GOAL_PROMPT_REGISTRY: Final[tuple[GoalPromptEntry, ...]] = ({'formatter': 'auton
               'Verification criterion and show the concrete evidence (command output, file contents, test result). If '
               'you hit the stated stop condition or are otherwise blocked and need user input, say so clearly and '
               'stop.',
-  'source_commits': ('b1ccce898b5f7c4112658f5c0aebb731c7be080f', '2ba1cfeb2e28c77a3ae2323772e5a6bca43844cb')},
+  'source_commits': ('69e7d78bcb5772b311fb15c4590ea8578a476094', '2ba1cfeb2e28c77a3ae2323772e5a6bca43844cb')},
  {'formatter': 'contract',
   'template': '[Continuing toward your standing goal]\n'
               'Goal: {goal}\n'
@@ -192,7 +192,7 @@ GOAL_PROMPT_REGISTRY: Final[tuple[GoalPromptEntry, ...]] = ({'formatter': 'auton
               'section that quotes exact identifiers or output lines from tool results in backticks (commit SHAs, run '
               'ids, URLs, `N passed` lines), so the runtime can locate them. If you hit the stated stop condition or '
               'are otherwise blocked and need user input, say so clearly and stop.',
-  'source_commits': ('a106bbe2aaeca9dcb56e7fd5ef2303c901c4070b', '11aa16592efeec426e9869e8fc5b3b23f2d9a400')},
+  'source_commits': ('ffb7363a52f33691fc9ae48f464e3b7904b0ede4', '11aa16592efeec426e9869e8fc5b3b23f2d9a400')},
  {'formatter': 'contract',
   'template': '[Continuing toward your standing goal]\n'
               'Goal: {goal}\n'
@@ -217,7 +217,7 @@ GOAL_PROMPT_REGISTRY: Final[tuple[GoalPromptEntry, ...]] = ({'formatter': 'auton
               'that quotes exact identifiers or output lines from tool results in backticks (commit SHAs, run ids, '
               'URLs, `N passed` lines), so the runtime can locate them. If you hit the stated stop condition or are '
               'otherwise blocked and need user input, say so clearly and stop.',
-  'source_commits': ('a106bbe2aaeca9dcb56e7fd5ef2303c901c4070b', '1ceabf68cabce7f42d80f4d77e86b259fb7d4ce2')},
+  'source_commits': ('ffb7363a52f33691fc9ae48f464e3b7904b0ede4', '1ceabf68cabce7f42d80f4d77e86b259fb7d4ce2')},
  {'formatter': 'contract',
   'template': '[Continuing toward your standing goal]\n'
               'Goal: {goal}\n'
@@ -306,7 +306,7 @@ GOAL_PROMPT_REGISTRY: Final[tuple[GoalPromptEntry, ...]] = ({'formatter': 'auton
               'that quotes exact identifiers or output lines from tool results in backticks (commit SHAs, run ids, '
               'URLs, `N passed` lines), so the runtime can locate them. If you hit the stated stop condition or are '
               'otherwise blocked and need user input, say so clearly and stop.',
-  'source_commits': ('c1bc50da497da9d430ab71dbe723ce19fb92e6ad', 'c4ed80e35fa6b561df01aa7b9adb41e9bfd27cd5')},
+  'source_commits': ('e9ab0cabae70b7cddaec639363225db6b1423318', 'c4ed80e35fa6b561df01aa7b9adb41e9bfd27cd5')},
  {'formatter': 'contract',
   'template': '[Continuing toward your standing goal]\n'
               'Goal: {goal}\n'
@@ -370,7 +370,7 @@ GOAL_PROMPT_REGISTRY: Final[tuple[GoalPromptEntry, ...]] = ({'formatter': 'auton
               'that quotes exact identifiers or output lines from tool results in backticks (commit SHAs, run ids, '
               'URLs, `N passed` lines), so the runtime can locate them. If you hit the stated stop condition or are '
               'otherwise blocked and need user input, say so clearly and stop.',
-  'source_commits': ('deb018da2e4c71906ec9f532cdf74b15feaca6c2', '511d3b72b438b4a9005c8b9d171fd6b5d649175e')},
+  'source_commits': ('191f0454999a5c4fe74f330c09035c4a3b5a1aac', '511d3b72b438b4a9005c8b9d171fd6b5d649175e')},
  {'formatter': 'contract',
   'template': '[Continuing toward your standing goal]\n'
               'Goal: {goal}\n'
@@ -476,7 +476,7 @@ GOAL_PROMPT_REGISTRY: Final[tuple[GoalPromptEntry, ...]] = ({'formatter': 'auton
               'quotes exact identifiers or output lines from tool results in backticks (commit SHAs, run ids, URLs, `N '
               'passed` lines), so the runtime can locate them. If you hit the stated stop condition or are otherwise '
               'blocked and need user input, say so clearly and stop.',
-  'source_commits': ('a106bbe2aaeca9dcb56e7fd5ef2303c901c4070b',)},
+  'source_commits': ('ffb7363a52f33691fc9ae48f464e3b7904b0ede4', 'cb32b0044a5a5c4c27e80f3bf7c34d3517fdb6e5')},
  {'formatter': 'subgoals',
   'template': '[Continuing toward your standing goal]\n'
               'Goal: {goal}\n'
@@ -487,7 +487,7 @@ GOAL_PROMPT_REGISTRY: Final[tuple[GoalPromptEntry, ...]] = ({'formatter': 'auton
               'Continue working toward the goal AND all additional criteria. Take the next concrete step. If you '
               'believe the goal and every additional criterion are complete, state so explicitly and stop. If you are '
               'blocked and need input from the user, say so clearly and stop.',
-  'source_commits': ('b1ccce898b5f7c4112658f5c0aebb731c7be080f', '8f19078c6ad72300676376f5824fcf50cd9b693b')},
+  'source_commits': ('69e7d78bcb5772b311fb15c4590ea8578a476094', '8f19078c6ad72300676376f5824fcf50cd9b693b')},
  {'formatter': 'subgoals',
   'template': '[Continuing toward your standing goal]\n'
               'Goal: {goal}\n'
@@ -506,7 +506,7 @@ GOAL_PROMPT_REGISTRY: Final[tuple[GoalPromptEntry, ...]] = ({'formatter': 'auton
               'Continue working toward the goal AND all additional criteria. Take the next concrete step. If you '
               'believe the goal and every additional criterion are complete, state so explicitly and stop. If you are '
               'blocked and need input from the user, say so clearly and stop.',
-  'source_commits': ('a106bbe2aaeca9dcb56e7fd5ef2303c901c4070b', '11aa16592efeec426e9869e8fc5b3b23f2d9a400')},
+  'source_commits': ('ffb7363a52f33691fc9ae48f464e3b7904b0ede4', '11aa16592efeec426e9869e8fc5b3b23f2d9a400')},
  {'formatter': 'subgoals',
   'template': '[Continuing toward your standing goal]\n'
               'Goal: {goal}\n'
@@ -554,7 +554,7 @@ GOAL_PROMPT_REGISTRY: Final[tuple[GoalPromptEntry, ...]] = ({'formatter': 'auton
               'Continue working toward the goal AND all additional criteria. Take the next concrete step. If you '
               'believe the goal and every additional criterion are complete, state so explicitly and stop. If you are '
               'blocked and need input from the user, say so clearly and stop.',
-  'source_commits': ('c1bc50da497da9d430ab71dbe723ce19fb92e6ad', '5dc1a7f693d97c02e73e6f291d222c693ff60515')},
+  'source_commits': ('e9ab0cabae70b7cddaec639363225db6b1423318', '5dc1a7f693d97c02e73e6f291d222c693ff60515')},
  {'formatter': 'subgoals',
   'template': '[Continuing toward your standing goal]\n'
               'Goal: {goal}\n'
@@ -581,7 +581,7 @@ GOAL_PROMPT_REGISTRY: Final[tuple[GoalPromptEntry, ...]] = ({'formatter': 'auton
               'Continue working toward the goal AND all additional criteria. Take the next concrete step. If you '
               'believe the goal and every additional criterion are complete, state so explicitly and stop. If you are '
               'blocked and need input from the user, say so clearly and stop.',
-  'source_commits': ('a106bbe2aaeca9dcb56e7fd5ef2303c901c4070b', '511d3b72b438b4a9005c8b9d171fd6b5d649175e')},
+  'source_commits': ('ffb7363a52f33691fc9ae48f464e3b7904b0ede4', '511d3b72b438b4a9005c8b9d171fd6b5d649175e')},
  {'formatter': 'gate_failed',
   'template': '[Continuing toward your standing goal — a quality gate failed]\n'
               'Goal: {goal}\n'
@@ -597,7 +597,7 @@ GOAL_PROMPT_REGISTRY: Final[tuple[GoalPromptEntry, ...]] = ({'formatter': 'auton
               '\n'
               'Fix the underlying problem so this gate passes, then re-run it to confirm. Do not declare the goal '
               'complete while any gate fails. If the gate itself is wrong or cannot pass, say so clearly and stop.',
-  'source_commits': ('a106bbe2aaeca9dcb56e7fd5ef2303c901c4070b', '6e041d524439b69ddfec73398816f8a7b01edfa0')},
+  'source_commits': ('ffb7363a52f33691fc9ae48f464e3b7904b0ede4', '6e041d524439b69ddfec73398816f8a7b01edfa0')},
  {'formatter': 'revisions',
   'template': '\n'
               '\n'
@@ -605,7 +605,7 @@ GOAL_PROMPT_REGISTRY: Final[tuple[GoalPromptEntry, ...]] = ({'formatter': 'auton
               'message cited for that revision plainly instructs that specific change. When in doubt, honor the '
               'earlier requirement.\n'
               '{revision_lines}',
-  'source_commits': ('a106bbe2aaeca9dcb56e7fd5ef2303c901c4070b', 'c6721afec7b627430f6b43c322539cb85eb176a6')},
+  'source_commits': ('ffb7363a52f33691fc9ae48f464e3b7904b0ede4', 'c6721afec7b627430f6b43c322539cb85eb176a6')},
  {'formatter': 'revisions',
   'template': '\n'
               '\n'
@@ -670,17 +670,24 @@ GOAL_PROMPT_REGISTRY: Final[tuple[GoalPromptEntry, ...]] = ({'formatter': 'auton
   'source_commits': ('915777a8321b4186faad8e87e7fc00077a6bcca9', '47afd1c2e0009b4b519180e55ef0b0a572b0c848')},
  {'formatter': 'barrier_lift',
   'template': '[Goal wait lifted: ',
-  'source_commits': ('a106bbe2aaeca9dcb56e7fd5ef2303c901c4070b', '847864a02221e4cbbe6f722db9c09af51dcf4d9f')},
+  'source_commits': ('ffb7363a52f33691fc9ae48f464e3b7904b0ede4', '847864a02221e4cbbe6f722db9c09af51dcf4d9f')},
  {'formatter': 'barrier_lift_note',
   'template': '[Goal wait lifted: pid {note_field_0} has exited. Verify its result before continuing.]',
-  'source_commits': ('a106bbe2aaeca9dcb56e7fd5ef2303c901c4070b', 'd3c3d03f1709538a380dd9071621e6bedc912f79')},
+  'source_commits': ('ffb7363a52f33691fc9ae48f464e3b7904b0ede4', 'd3c3d03f1709538a380dd9071621e6bedc912f79')},
+ {'formatter': 'barrier_lift_note',
+  'template': '[Goal wait lifted: pid {note_field_0} is still running. Check its progress before waiting again.]',
+  'source_commits': ('ffb7363a52f33691fc9ae48f464e3b7904b0ede4',)},
  {'formatter': 'barrier_lift_note',
   'template': '[Goal wait lifted: pid {note_field_0} is still running after Check its progress before waiting again.]',
-  'source_commits': ('a106bbe2aaeca9dcb56e7fd5ef2303c901c4070b', '5022441c66a78d8c7a563c241f9a315695fed752')},
+  'source_commits': ('4acf91cc3692ce0426747ea1b5f56dad2b194030', '5022441c66a78d8c7a563c241f9a315695fed752')},
+ {'formatter': 'barrier_lift_note',
+  'template': '[Goal wait lifted: background process {note_field_0} is still running. Check its progress before '
+              'waiting again.]',
+  'source_commits': ('ffb7363a52f33691fc9ae48f464e3b7904b0ede4',)},
  {'formatter': 'barrier_lift_note',
   'template': '[Goal wait lifted: background process {note_field_0} is still running after Check its progress before '
               'waiting again.]',
-  'source_commits': ('a106bbe2aaeca9dcb56e7fd5ef2303c901c4070b', '5022441c66a78d8c7a563c241f9a315695fed752')},
+  'source_commits': ('4acf91cc3692ce0426747ea1b5f56dad2b194030', '5022441c66a78d8c7a563c241f9a315695fed752')},
  {'formatter': 'barrier_lift_note',
   'template': '[Goal wait lifted: pid {note_field_0} is still running after {note_field_1} minutes. Check its progress '
               'before waiting again.]',
@@ -692,11 +699,11 @@ GOAL_PROMPT_REGISTRY: Final[tuple[GoalPromptEntry, ...]] = ({'formatter': 'auton
  {'formatter': 'barrier_lift_note',
   'template': '[Goal wait lifted: background process {note_field_0} finished ({note_field_1}, exit {note_field_2}). '
               'Read its output with the process tool before continuing.]',
-  'source_commits': ('a106bbe2aaeca9dcb56e7fd5ef2303c901c4070b', 'd3c3d03f1709538a380dd9071621e6bedc912f79')},
+  'source_commits': ('ffb7363a52f33691fc9ae48f464e3b7904b0ede4', 'd3c3d03f1709538a380dd9071621e6bedc912f79')},
  {'formatter': 'barrier_lift_note',
   'template': '[Goal wait lifted: background process {note_field_0} is no longer tracked and its outcome is unknown. '
               'Check its output or artifacts and verify the real state before rerunning; do not assume it succeeded.]',
-  'source_commits': ('a106bbe2aaeca9dcb56e7fd5ef2303c901c4070b', '2cdfc5934d369ed84736915b7da12795d4cfaeae')},
+  'source_commits': ('ffb7363a52f33691fc9ae48f464e3b7904b0ede4', '2cdfc5934d369ed84736915b7da12795d4cfaeae')},
  {'formatter': 'barrier_lift_note',
   'template': '[Goal wait lifted: background process {note_field_0} is no longer tracked, most likely because the '
               'gateway restarted. Its outcome is unknown; verify the real state before relying on it and do not assume '
@@ -706,7 +713,7 @@ GOAL_PROMPT_REGISTRY: Final[tuple[GoalPromptEntry, ...]] = ({'formatter': 'auton
   'template': '[Goal wait lifted: background process {note_field_0} {note_field_1} before it finished (exit '
               '{note_field_2}). Its result is incomplete; check it with the process tool and verify the real state '
               'before deciding whether to rerun that work.]',
-  'source_commits': ('a106bbe2aaeca9dcb56e7fd5ef2303c901c4070b', '2cdfc5934d369ed84736915b7da12795d4cfaeae')},
+  'source_commits': ('ffb7363a52f33691fc9ae48f464e3b7904b0ede4', '2cdfc5934d369ed84736915b7da12795d4cfaeae')},
  {'formatter': 'barrier_lift_note',
   'template': '[Goal wait lifted: background process {note_field_0} was killed by {note_field_1} before it finished '
               '(exit {note_field_2}). Its result is incomplete; check it with the process tool and verify the real '
@@ -724,7 +731,7 @@ CURRENT_GOAL_FORMATTER_NAMES: Final[tuple[tuple[str, str], ...]] = (
     ("barrier_lift", "GOAL_WAIT_LIFTED_NOTE_OPEN"),
 )
 
-GOAL_PROMPT_REGISTRY_COUNTS: Final[dict[str, int]] = {'autonomy': 2, 'plain': 6, 'contract': 12, 'subgoals': 5, 'gate_failed': 1, 'revisions': 6, 'barrier_lift': 1, 'barrier_lift_note': 10}
+GOAL_PROMPT_REGISTRY_COUNTS: Final[dict[str, int]] = {'autonomy': 2, 'plain': 6, 'contract': 12, 'subgoals': 5, 'gate_failed': 1, 'revisions': 6, 'barrier_lift': 1, 'barrier_lift_note': 12}
 
 # All historical goal formatter versions contributing to the frozen registry. Individual rows
 # name their newest and oldest source commits instead of repeating this complete list per row.
@@ -1661,4 +1668,284 @@ SCANNED_GOAL_PROMPT_COMMITS: Final[tuple[str, ...]] = ('9cb5068945488ffbdfa2d481
  '3b0f37546b4f086c83ec7b1a188e8b9605c8de82',
  '7cda8c02a8053b17ca139e9a320ef126b815f3d8',
  '02752d9f92e53b210af963bede45be9d52fbc00b',
- 'a106bbe2aaeca9dcb56e7fd5ef2303c901c4070b')
+ 'a106bbe2aaeca9dcb56e7fd5ef2303c901c4070b',
+ 'ffb7363a52f33691fc9ae48f464e3b7904b0ede4',
+ '4acf91cc3692ce0426747ea1b5f56dad2b194030',
+ '4e771f71713f1cd8bda40cf5e846eead7e6e4b56',
+ '8360e533d255aafb9f9b536c187c8008403a6bbc',
+ '58ff239daeb149991e444e947fd3dc6f1d10552a',
+ '6b39b31c244ddae0dd332df0256ffe79c11829ea',
+ '32d6ec4df3b6c29c4d11597711a410113321b41a',
+ '7d940bc5dc2613de7d9ffb2a44f33b07f3a86306',
+ 'f8b53fc1f722426fea24632b44ea8dedf43cd951',
+ '424debfa6e45320b34f8faa38cb0c7dca4be9674',
+ 'e375ff52e25c73cb39e88c83defb3b54c2781e26',
+ '2c04e738305343cafd7797487d02bb80df6ead54',
+ '8579c539f148674120eceaab2aa44475a742e7b2',
+ 'cec2f8c976df02b1d7eea29945f39a9cd671e16f',
+ '94f86d7b892c968e6cf7a87d87a94e930d934809',
+ '4e6c28c0406b38c52d1dbc4ec64572d03b53e969',
+ '223e55bf3b129be673d3468114d25a4e55ced6d0',
+ '12b53bda71e549b753ac1c28ef3d544a0fa8d455',
+ 'dbf7d7f08442a5981e78c1c08337ba247fc5c95b',
+ 'ff4e55e6037a35ccf33a9e7dcde2a559ecc8887c',
+ '47bd2682703561e76691597498922ff10c14ed0f',
+ 'dfa789c2dbd98f7043a313c44f5428d96886ba30',
+ 'd1ff4c1ab95837e5bcd4b4eafdc0b896642d6d3e',
+ '879f074faedcd4af8784e2b470f2fd69bbcf12b2',
+ '24c11f819c8bfed15a072b8d54a3d0280cd8ec9e',
+ '4cf33696b6c1b0bcc5294b72d08332458d9f9a25',
+ 'eedf907b5d3b8f029a16a161d0a05372e50cd17e',
+ 'cd303433b6c02e57e96c1eaf622bacef091e403e',
+ '7bff8120ae961366fb7cf569cdda2e7ef7472e8c',
+ '63584b7c03ccb4c47ee16dd0268fb19e534c36cc',
+ 'ef1706956eb2631397ae2b69c135096e1b0f6fd2',
+ 'dc76f46bdf479d1d9ecab2e2181a0f56729a60c8',
+ 'e008c08a7eee58e914e966aaafe298b15c55559c',
+ 'd88536b96fa29d786ec10ae53de304bb11f82246',
+ '6f72c762d3d4f4ddea3115731307dfa663a7b4a6',
+ 'b4a2a42da061e2836786770363624c2626d72ce7',
+ 'c7c9a5e106c4f9411d0342dc7a610123d61a55d6',
+ 'fa3b5f781536bcef3672fda4dbe8eb4f308aff91',
+ 'a2d76b249718d47012cc6f0cb3ef12389a118716',
+ 'bec80b568ec9ce380192d057988e28b0c1b24006',
+ '1e729e51eb359d924ce03b5705fcb9f606cf875d',
+ '7f0c92cf1b1a341671c1c6ae6c2084e95ef59b99',
+ '3b7baee8cd69ddb12d1cb17f7bd12802aa1fb3d8',
+ 'd083c6a91338113c82b46227886ac862be247204',
+ '0090aa362cf5b2c4523951a17ed6f45891bd285c',
+ '2a0813da1c0a31510dca63e9617c49f9bc80fc10',
+ '182b3929ba3dc15c8565582d1f91a3e1c229b4ca',
+ 'a753a23cc4358e4560aefcfb586422407a2579bc',
+ 'd20fc43a8f561be44cfb67080d7fcb3016d15a67',
+ '6731bf748054d0d41d079267b43ec788f5da0ae3',
+ '40ab4c07440ac9d4de308e299f7b6d70a52277e9',
+ 'f565e412f06cc37aa5c087f3a4dc4a6287f9f343',
+ 'c63309bed1e543ac5a55e983f71e9f68fb8f2f70',
+ '9bd8ff7d41d35d24d83604435159b087b4079b25',
+ '36de4b1628a7fc7f973258af440347234e595bd3',
+ '6815b4c47939d3bc32f2f9ee4252bb5be24ecf56',
+ '324ac6524f5f1c89c221a952fc836a761f1c0615',
+ 'd13fc899ad28b04548beff4310a82ddc1892f58d',
+ '792e801a819f1fd4c86c876aac77420c81337fc6',
+ 'c8dd0e0b25f263bafedb1fecc7a1fb2fae785dc4',
+ 'ff482e00671fdf6517b679f6623d155b407d6e33',
+ 'aef7e660b5e052da6b9311f9b6ece19e4774a1bc',
+ 'f598063aecf36cff764dd565e7b001d1602a45ed',
+ 'cd55e090f4182db1c4a6c469fbdfa305187a9697',
+ '531766a7a41e7e0fca1e318222c140d65ba3785f',
+ '7d60e02562c692a4b01b1153343ccc6eb397c737',
+ '63181a4eb5e7121468ee653af107215477b8a688',
+ 'b717079714eae34e37a5c8a4d4fd47cf0d5dd826',
+ '11332f0c4448874bcb2fca2b5864f8f44b6ce2f2',
+ '31f8d16ed1bcc9aff22c76e3753cf3e4ec5fde37',
+ '05804232dc9dd42ab2c6074e94878fec34fcf928',
+ '682024d3cef18978db897bd3976b140f1e47fc59',
+ 'a507bb476b41fb734f754650cea09af1230caeca',
+ '64fe0b562e79fc9c0d393f243536c209d80ed5cf',
+ '8825f8d89474bdb616eccccdac6ef3090c898e19',
+ '3e1cbd6854b844660ca6eefafcf2e576fd518664',
+ '6743d28ccabcb3ff041321ca9d94c90eafe1e042',
+ 'ff28df8fd06cff7ede94fbdb00d3f3b0a1577c58',
+ 'e86e4dff5776fa965eec1f1de8d7409b50d02480',
+ 'b586d9490ef618eca70920f163eec21d1583f2eb',
+ '0ac22de02fcdcf1e948447cc5be0615471c63ba7',
+ 'e8501640ce843ae6c7d903e06bfff0c89fdee14a',
+ '4cc707dcca98efd7040ac4bff87639841fc6d2a6',
+ 'cd78d424238d639e5bf2c034e208813d99705152',
+ '3e6906b3bafb3906f78529db5b7384613ff668ad',
+ '225ed5b7939b6e880a77b057f98ee2b81e78a9d3',
+ 'ddcce0c0caa199ef6dd0ad801c64e0822125a21f',
+ '31b68ab8fd97bb34e680d2802f4ad15072fd6f7a',
+ '4b76333fa08c916d1a57969bf3cf5df463a3a6d2',
+ '54ac7d48130ced529b9b53ba7a2a8a770c85582d',
+ '4a1234f51de5d830747a852d22d4ecdbdb2b3b7b',
+ '0a3cfa802b0f72dde94265946b564f804c6489dc',
+ '6e3ece778607482884a679a2b73df98c9f2fdf15',
+ 'e6bb17edcbd5678e157a17ff15f96acfad240f61',
+ 'f9ca295a51647dfdb3eae13972e976fcb7c78596',
+ '5b2029c88136e531a7f704017b8edc92304f0963',
+ '1b1403d9756590cb83e9557e09ca0c1320b4a416',
+ '17e0712859d4b2c7757fff574709e66f20b2c6f6',
+ '4d9bc667b6fa49a8a6a545a898b6f32e437c4f8e',
+ 'e551f3792fd4d6cde4a6c951ac185a31d5c7511c',
+ '65fb0b19b47b74113dd4ed0edb7d9e8b79e3c898',
+ 'd820ba324b9d605277b46b42c459917d11dfd572',
+ '4888960606195e2ddabf028f740a225d255d50cf',
+ '93487f6bdf2da4e65299e94c35793d03789445f9',
+ '8c68a1b7b14a720b6d7d05ea323f36230f0d1d57',
+ '73d02fec2d3301ba57f186ccf4a8f4e19ca061c2',
+ 'ac447d5f91ba393c33cee11b2dffe15edad82b59',
+ '28fcb2f5e2c0e04af7f3e9ff4750b4168e9b04ee',
+ '1db636b4545cd547356bbb8253cfef63ab3fcfdb',
+ '61a1dc5c29d5efbe42189bf8a039d1182a041fb2',
+ 'b49da6f3d1e97904aecfd64345132e78da89226d',
+ '056013a79df198468f565d9f5ce757bcaba44790',
+ '13b05bdb1efb761364c6084349d51a75fd276ce7',
+ 'f8d13c65378787cb990c22dbf034c03f0667c4dc',
+ '48991433fbe00cd56af34ab2bf6a4abbc8e4da9a',
+ 'ae5933542e151098a4f4ccab802345724ace3d8c',
+ 'c38add59497bf9e4d688f991a21ac1a06c80fb47',
+ 'f902fafe54ade59b5bf6cde2e0da1d555665e0cb',
+ 'd42fb37dfccbf392eaeb6f641dba4bd73e50463e',
+ 'e34fea3519d1d98968fd4919ed323364e977ea55',
+ '3e899b1334143e48228112cd52a8aa3037837803',
+ '6e26672e51560ce19f68900568b64303cf124231',
+ '269531ae5d674052a5b9c12f4b99cb8878d91812',
+ 'a1c4b67d23c6bb77b888eeb407374184c409a664',
+ 'dd6db4263d9e1c023ad76683dd44a631af60db20',
+ '739faa80927f2856d43b664a932509eb9d998417',
+ '5f91487c0a90c8aec2455fb977c29bce00d0cd97',
+ '7d2ae0316971c8d7aa03dda8fa946242e100dbc8',
+ '14d29424afef61c0d34aae9f2fcb1ca1adf60d6f',
+ 'f9fbe46d11d80e8f479c247a57b9bbc08a133c7b',
+ '7da1b1aef05302cac13843e648d945bdd72807ee',
+ 'eb80e66aafc7ea2de3610d57666ad325a5a0c1bd',
+ '2e7abce4f5f50629d5511b75353682ab901909e8',
+ 'b32cfd0a4243a5424e886c1bb421fb5487b5eb43',
+ '16712e30dc4b2ece00d7e8628447bc6260222d87',
+ '802761d879b0b1ee8fb6b5d3f623ff26f21fe2e9',
+ '7910c133f7bac49a4a2d1941364a67e7cacdaa7f',
+ '12408431f9158af62951ca907469eee79940530d',
+ '1e9df0a91473682f9883a7fca237fbce3d63777d',
+ 'de4eddd079e7d77bc5ae3aa7d5639cd314ec6afc',
+ 'b2d06215d0ccb436dd9e61cdf6d3f8b83b98329b',
+ 'c320e9599435ea0a0ae6496ea4f7109b249d910a',
+ 'b361a474f2102e932c88bbd016a0b80676398277',
+ '2a36f9dc6f6c792614b669ae1b756a2e7334e992',
+ '2a5c1ad9ce47c40cf0f665ee7a9aeb7141396b92',
+ 'ff6e9b713651c8b15e47688fbf3fb85a925d5806',
+ '2af9c093363fc9e903998625483f15764bd036f0',
+ '9d22f916e20a07aa292df49ae43bb35da20146e2',
+ 'aefad97084951187095d4371eb91503f9473a058',
+ '58a47711315508e0d6efd38a7b575c2d359e7919',
+ '8fb79a23d4b3e49c23869a6febee9439c34211ba',
+ '297e4a530c5b601e84f84e9cb46bace511da40c2',
+ 'be71740e50c11c2acba5bdf6d0e0727fb1d1da32',
+ '87201b1b369720a2040abdd61a69a67f4d9fd589',
+ '2f241264b7257e64a4b2e609a7cd83927ba97e57',
+ '9094a9523cf5dd8de16931e26fb762d23454a8f2',
+ '88814bdbe9dac6c5c844300d7e1378ef2242d177',
+ '8a3aa642ba5e937f9f250e3c9c809c1873c2d778',
+ 'a6078169fb3fd8ff31debaffccd982276590f946',
+ '1baa0803626fecaf4eba42ab54dcdf85f0ae69f1',
+ 'f0c5d15afe706348c9a658cb8b4cee563a1f15f7',
+ '595cd8e86acbe41ca0eef431596827ebe9289c3b',
+ '52b51ed7107ba64e1d2104f6fb694b0194787c2e',
+ 'cf947b7febdcffad6cc18cad852163afb2bc894a',
+ 'b84914dfe11f222fbad32d845d786a6c6414dd1b',
+ '0e98b7f997e2fd51baffa91aa9d60bed762e99cc',
+ '7fb2c0dd1211c6ce37a11019ef5c9ba02bff4347',
+ '23638859b8fc40c2fb3631871e965233a2fdb0fd',
+ '9dc3c419026721a3c400d87ce2ed593008b3b591',
+ 'ddc78393005f3346953044fb33830e5924558bb0',
+ 'c0fa96b5458faa3b607d367684fd5ecb17f978be',
+ '3acd393c36c1630cd296fab1c4b2e30871429fb4',
+ '9eb9bf18fea94604cc34d3a0acbc54639f44ce64',
+ '4a4a2c0c136664d61f65696bf57d2f34ad1005a2',
+ 'f1035dbd8f3ad0fc1c4a475d70c444627823834c',
+ '76f0535d8718b26d03ab2fd77d9356ad19ff3331',
+ 'a0decfa6099d9ea075cc06ac343b99bc24d8afaa',
+ '8ccb89742ed2d2f3b2e3d6a8001235f97ad83151',
+ 'bc8e57743711d751b5b841c6527c71913ab97dfb',
+ '24db9601bc59589b34bfc665a402ea237f530f74',
+ '210f65a343f5914d07d5346b5d8f982dd1921a25',
+ 'e94d293829ecab85ab624fefa1ecc2eda90d72f0',
+ 'cb32b0044a5a5c4c27e80f3bf7c34d3517fdb6e5',
+ '191f0454999a5c4fe74f330c09035c4a3b5a1aac',
+ 'de45867aa9552ca979bef89a866fccd8eb0daa95',
+ '85e70d7d5bbaa78eeb7dbf0ccf8c68658a2e832d',
+ '8c93afa47287e231a11af433ab7e8b53202907d5',
+ '564d6ad9059f9fa726382d1872701d2d7a4823a9',
+ 'ca672b7069c9badc30c5e976d5e0b70d4187dcb1',
+ '73bdf1796badf41b9e18c2f1cafc920d370ccb66',
+ '3c0311a618f40c926f0c6a887ece77177f348429',
+ '7928894e3d4c05bdd61836d7f7ad2081842b6e22',
+ 'ba296e1aa7202bee67269feb1b18093f6f0d6c84',
+ '648832dd86618c030ee903e8c3bef05253e6030d',
+ '3cb67a8fce41f2f75f35fd56547ce76160836e1d',
+ '55c45ac8d663ca143e6db5d099327238105bb6ab',
+ 'a031960ce07087882619fa6ecc4e71178802584d',
+ '416a9f4d50013554f1a234cc860eb65173370416',
+ 'f7bf18157a23d78fd8baad871c345bc831214617',
+ '3fd252184bb7c14a425ed68fd0f10cade4f067a2',
+ '10972dbbdf1ce136e47c91362f9a6460d2092f15',
+ 'e1147915076b22acb5f145c56e4a3f60c916bebb',
+ '69b20c28d6a4bdeca8ba8f4054eebf92eaa91587',
+ 'e9ab0cabae70b7cddaec639363225db6b1423318',
+ '8ef7f2d4d24a1f52499aa353b5dea55bec0753b3',
+ '69e7d78bcb5772b311fb15c4590ea8578a476094',
+ '1e22223fe837b545c9f108f929c9d7d1f8cd1f10',
+ '6f8544587b469f7d55fd2391416b527576f7571e',
+ 'f240a6809b6049dc110acbf67915edfb3b3604a0',
+ '1a7e9e3a93547b9ada1de641f512ca24db0176b2',
+ '2948968fc69c928569c0c8b1dd61fbfa1a625667',
+ '5c91ed4365f14f5070697aaf24084a579c9a6a5c',
+ '59e88db4b9323b328228fc2cccfb37e8a13d4d18',
+ 'acdbce8ab8cc30f9bbd20344d4c00d10424350d0',
+ 'b34a0c17c147c14b898b5bb43e8a7654a3143963',
+ 'c5ee1f7046fa5e5c7f2115bd3940e8af92a350b9',
+ '09b09999cdeb7a221704a26131e6a7b5d8295777',
+ '8a257b680ee30b18ab5594800da592045f6a14f8',
+ '8cd42337228a260adaaa187c9ec0e9356b95cec2',
+ 'a54a3dc9ed3d8cbddcbb70c97335eb325b6112c7',
+ 'ee7a0bb9c0e0e4e09eb00e7be0adb564d6fd3cc4',
+ '6bf662e1c55e8abf63e73ddb823f7de1805a56db',
+ '30274a490151d241222f0c6897e7343fcaa17165',
+ '06ff4c5eeb5570fea254089bd5a3959baf24282e',
+ 'ce4954ca2a59806a1524bd563cebe4c0bbe9ca72',
+ 'a7a257ee1c47e08f7c7ec8c62735dcf670af8b30',
+ 'e7252b7f2c6ea78163f30fe3cc8f7861f912d8e8',
+ 'be78859cc6657ec5e4fb6e7e1848d1b1dc64283e',
+ 'bb6b463face9beec365ad56f052bfa58c04fbb5a',
+ '3b9c55b6f93ef5fe456a081aa8dd2f7e8e1dfa6f',
+ '3b6ae84ab1d077eab82145bcce994b6119e28f33',
+ '94d4f4fbf07514c2caf9823dab78d2ae9bf8ba83',
+ '12e8bfdc407f700e1ef88ed22d3ffee5d6c0f0ab',
+ '2933340206133be8bc0b6acae19a50657730be63',
+ '1116f087b368c6abd7716cd1d6c20a82784cbabd',
+ 'aa71a360752774c222507a7761b0e7aed7ca75fc',
+ '00d140139c3d6840b1ec9033ddfa59bad1dba176',
+ '7e1b99f1d6dbb789a8c27a1528ce51cc2026e121',
+ 'cdd470bca612e01c5494169434e533601835c6b1',
+ 'd2925b190b18dd0ce7983d6831757925f0d7ed99',
+ 'ea4f6723681aa429aa632fd1fc225b59edab71f1',
+ '1a4cb1c3c22671d0f9a936b2aa4f684f118c9a19',
+ 'f8097aa9bf01e2101de3f47f16f2a6385a39b45a',
+ '4ae91d1a13c8ff7d952bc98c49bfdbf17280f5db',
+ 'e66e9aa61d2479ae1935bd3afa4113ed2c885651',
+ '87a65527ee523d47d4f5aad84c81fabcc6290ffb',
+ 'f2b19fd37c0603f7dcb51d5715f188ba7d2c95a0',
+ '00c6b7bbf2109ed3075893658a0026f2239afa16',
+ '17bdb9047d3b8f83fbb06929ebf99547c5be4615',
+ 'a01f997497f54c18000ab70309c36552f9139fc2',
+ '9f47677483d1b4de4d1a88d37b3b7ca18b18b215',
+ 'd465264b5401b068ca2559166f88d8fa2c17cfad',
+ 'f8bbe77f1a1b15061417fa8f8eaa0f8b193ff71e',
+ '969f119c9b932ebb6cbaaed173434ad27cf33833',
+ 'a8a9c82d8538006dac1c14d9be4cf312d0497a0b',
+ '70f345c5584cfff55df3b510ba880956493a7183',
+ '5ebfa750c5d2963ce772f5ad1ec826900ed0807d',
+ 'f0f9f9ebf6f24a17ddd42364a04c3944eb9e0a76',
+ '1de96a025fb86abaa5a46db91409a2cbd59b31ab',
+ 'f1b4da1797e0770a31c83bd9930229efcff94c96',
+ '1cd4b29eb127c9d07639bf63b7f0b473db2b25b5',
+ '83c5737be27330505a1dfc6ca9219066ebbe4af0',
+ 'c4c42bc72edf54c715fa6e742d45b623fa6d0b02',
+ 'fca533795982bf00ff92c70899f92d98e0b8eead',
+ 'd6d77c3649b4115275982dfbdb02b790b301e89d',
+ '01af57a06ce40ad313f20cc962e96327001e081d',
+ 'e8a8a9b65a0e3915c0e39c82494f2a36d6c807ea',
+ 'bd055d9451019b2ad4578ab91e833f85ce3f4f33',
+ '4c6ac20edb6276b713d57916cf29540bfc3eb279',
+ 'baf24532a1b95a07fd5505aadbe1faf169b4586b',
+ 'ee8f05a48a696ef3c668f3c44960a8a340d672cc',
+ 'b9cd8853e0c16b3f8c35b06f6d7a72c18aee36d6',
+ '69a906dbeb875c44df506e2bf6c2aede5d4bfd30',
+ 'd0e5cf43a8a89d1bc5b499245938edea83bd8fce',
+ 'f4ac0bea1ea50bba62886fb0b7e308e4edee8fd3',
+ '85188e61c35ba1b5f1f2b6bfc0170cbaf931cbd9',
+ 'b2bd13c0a929615886e5b9a765e4e03e6f6b2d58',
+ 'd2cb13b2af5113429eee57e450e0f6b29fa009f8',
+ '6554022cdfc8f420f669fc7b946dae26fae5fc5b',
+ '67fa7edbb258d18a77cb5889d0702564920814f9')

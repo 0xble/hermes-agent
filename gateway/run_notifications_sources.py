@@ -30,7 +30,7 @@ class GatewayProcessEventSourcesMixin:
             return self._resolve_process_event_source(evt)
         store = getattr(self, "session_store", None)
         # A new route, store replacement or route write immediately bypasses the cooldown.
-        key = (id(store), getattr(store, "_routing_generation", 0), *(str(evt.get(field) or "") for field in (
+        key = (id(store), getattr(getattr(store, "_state", None), "routing_generation", 0), *(str(evt.get(field) or "") for field in (
             "session_id", "session_key", "profile", "platform", "chat_type", "chat_id", "thread_id",
             "scope_id", "user_id", "user_name",
         )))

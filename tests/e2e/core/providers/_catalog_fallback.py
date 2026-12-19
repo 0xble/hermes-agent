@@ -28,6 +28,8 @@ ROWS = [r for r in CATALOG if r.skip_reason() is None and r.dialect and r.name !
 
 
 def _drive(primary: Row, fallback: Row, root: Path) -> dict:
+    from hermes_cli.auth import PROVIDER_REGISTRY
+
     project = root / "project"
     project.mkdir(parents=True, exist_ok=True)
     canary = f"CANARY-FB-{primary.name}"
@@ -36,10 +38,15 @@ def _drive(primary: Row, fallback: Row, root: Path) -> dict:
     args = {"path": str(project / "canary.txt")}
     with CatalogFake(fail_status=500, routes=primary.routes()) as dead, \
             CatalogFake(tool_args=args, final_text=FINAL, routes=fallback.routes()) as alive:
+        # Pool credentials are endpoint-scoped. Seed the fallback's synthetic credential
+        # at its loopback endpoint, so no row authorizes a production key on a foreign host.
+        endpoint = alive.origin + fallback.base_path
+        config = PROVIDER_REGISTRY.get(fallback.name)
+        route_env = {config.base_url_env_var: endpoint} if config and config.base_url_env_var else {}
         home = write_home(root, {"provider": primary.name, "base_url": dead.origin + primary.base_path}, {
             "fallback_providers": [{"provider": fallback.name, "model": "catalog-model-a",
-                                    "base_url": alive.origin + fallback.base_path}]})
-        proc = run_hermes(home, project, {**keys, **dead.proxy_env()}, "-z", "Read canary.txt and report.")
+                                    "base_url": endpoint}]})
+        proc = run_hermes(home, project, {**keys, **route_env, **dead.proxy_env()}, "-z", "Read canary.txt and report.")
         dead_reqs, alive_reqs = dead.inference(), alive.inference()
         egress = dead.egress_hosts()
     pk, fk = keys[primary.key_env or ""], keys[fallback.key_env or ""]

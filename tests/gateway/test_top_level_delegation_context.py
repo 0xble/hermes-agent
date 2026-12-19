@@ -49,7 +49,6 @@ def _runner(monkeypatch, dispatch):
     runner._hm_dispatch_idle_commands = AsyncMock(return_value=(False, None))
     runner._is_telegram_topic_root_lobby = lambda _source: False
     runner._hm_try_passive_fyi_relay = AsyncMock(return_value=False)
-    runner._mark_attended_user_activity = AsyncMock(return_value=False)
     runner._run_post_turn_hooks = AsyncMock()
     runner._clear_durable_active_turn = AsyncMock(return_value=True)
     runner._handle_message_with_agent = dispatch

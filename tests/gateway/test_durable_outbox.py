@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from gateway.outbox import Outbox, active_turn, bind_turn, clear_turn, recover, _uncertain, _store_io
+from gateway.outbox import Outbox, active_turn, bind_turn, clear_turn, recover, _uncertain, _store_io, _recover_locked
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.session import SessionSource
@@ -520,6 +520,9 @@ def _final_fixture(home, sends):
             return True
 
         def _resolve_profile_home_for_source(self, source):
+            return home
+
+        def _authorization_home_for_source(self, source):
             return home
 
     runner = Runner()
@@ -1126,3 +1129,23 @@ async def test_refused_outbox_final_is_ledgered_for_reconnect_redelivery(tmp_pat
     assert {row.state for row in Outbox(tmp_path).all_rows()} == {"failed_unsent"}
     claimed = ledger.sweep_failed_for_runtime("telegram")
     assert [row["content"] for row in claimed] == ["answer"]
+
+
+@pytest.mark.asyncio
+async def test_outbox_ambiguous_is_not_replayed_and_pending_claims_once(tmp_path):
+    one, two = Outbox(Path(tmp_path) / "home"), Outbox(Path(tmp_path) / "home")
+    ambiguous = one.enqueue("turn-a", "send", {"text": "already maybe sent"})
+    assert one.begin_send(ambiguous)
+
+    class Adapter:
+        sends = 0
+
+        async def send(self, **_payload):
+            self.sends += 1
+
+    adapter = Adapter()
+    assert await _recover_locked(two, adapter, startup=True) == (0, 1)
+    assert adapter.sends == 0
+    pending = one.enqueue("turn-b", "send", {"text": "retry"})
+    assert two.begin_send(pending)
+    assert not one.begin_send(pending)

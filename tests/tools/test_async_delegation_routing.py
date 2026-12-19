@@ -3,8 +3,8 @@
 import queue
 
 from gateway.session_context import reset_session_vars, set_session_vars
-from tools import async_delegation as delegation
-from tools.process_registry import process_registry
+import agent.subagents.background as delegation
+from terminal_backends.process_registry import process_registry
 
 
 def _record():

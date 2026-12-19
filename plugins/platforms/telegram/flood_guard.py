@@ -1,4 +1,4 @@
-"""Reactive flood protection for drafts, controls and best-effort deletion.
+"""Reactive flood protection for controls and batch deletion.
 
 This shares the adapter's known penalty and send lock. It is not a proactive
 rate limiter or a durable retry queue. Failed deletions retain their cache owner.

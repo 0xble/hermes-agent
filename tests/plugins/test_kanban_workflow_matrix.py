@@ -62,6 +62,8 @@ def _task_in(client, src: str) -> str:
             assert kb.request_review(conn, tid, summary="s", force=True)
         elif src == "done":
             assert kb.complete_task(conn, tid, summary="s", force=True)
+        elif src == "cancelled":
+            kb.cancel_task(conn, tid, reason="obsolete")
         elif src == kw.ARCHIVED:
             assert kb.archive_task(conn, tid)
         assert kb.get_task(conn, tid).status == src
@@ -91,6 +93,16 @@ def test_manual_moves_match_server(client, src):
         elif accepted and landed != _KNOWN_REDIRECTS.get((src, dst), dst):
             mismatches.append(f"{src}->{dst}: landed in {landed}")
     assert not mismatches, "\n".join(mismatches)
+
+
+def test_cancelled_lane_requires_a_compatible_client(client):
+    tid = _task_in(client, "cancelled")
+    for opt_in in (True, False, True):
+        columns = client.get("/k/board", params={"include_cancelled": True} if opt_in else {}).json()["columns"]
+        assert any(col["name"] == "cancelled" for col in columns) == opt_in
+        assert [col["name"] for col in columns for task in col["tasks"] if task["id"] == tid] == (
+            ["cancelled"] if opt_in else []
+        )
 
 
 def test_get_workflow(client):

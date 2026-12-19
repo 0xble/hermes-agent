@@ -74,8 +74,8 @@ async def test_delivery_handoff_preserves_marker_and_assistant_identity(monkeypa
     assert marker_at_ledger['reply to two'] is not None, 'the busy follow-up released its marker before the ledger write'
     await async_wait_until(lambda: runner.session_store._entries[key].active_turn_token is None, timeout=5)
     await asyncio.gather(*tuple(getattr(runner.session_store, '_outbound_stamp_tasks', ())))
-    rows = authority.db.get_messages(runner.session_store._entries[key].session_id)
-    assert [(row['content'], row.get('platform_message_id')) for row in rows if row['role'] == 'assistant'] == [
+    rows = authority.persistence.messages.read_transcript(runner.session_store._entries[key].session_id)
+    assert [(row.content, row.platform_message_id) for row in rows if row.role == 'assistant'] == [
         ('reply to one', expected_ids[0]), ('reply to two', expected_ids[1]),
     ]
 
@@ -85,7 +85,7 @@ async def test_unsettled_reply_identity_stays_with_the_owed_answer():
     from gateway.outbound_reply import reply_uid_for_final
     from gateway.session_ingress import _hand_over_turn_marker, retain_unsettled_delivery
 
-    execution = SimpleNamespace(_transcript_message_uid='assistant-row')
+    execution = SimpleNamespace(_transcript_message_uid='assistant-row', voice_reply_consumed=False)
     waiter = SimpleNamespace()
     delivery = (object(), execution, 'route', 'captured answer', None)
     authority = SimpleNamespace(marker_adopters={'turn': waiter}, waiter_replies={'turn': delivery})

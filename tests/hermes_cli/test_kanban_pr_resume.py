@@ -38,7 +38,7 @@ def test_retry_claims_once_and_reconciles_branch(board, tmp_path, monkeypatch, r
         url = "https://github.com/other/project/pull/12"
     spawns = []
 
-    def spawn(task, workspace):
+    def spawn(task, workspace, *, board):
         spawns.append((task.current_run_id, workspace))
 
     first = kbd.dispatch_once(board, spawn_fn=spawn)

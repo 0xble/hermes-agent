@@ -127,11 +127,25 @@ def _record_signal_delivery(request, *, deliver=False):
     from tests._fixtures.live_system_guard import _live_system_guard
 
     with pytest.MonkeyPatch.context() as patch:
-        kill = Mock(wraps=os.kill if deliver else None)
+        original_kill = os.kill
+        kill = Mock(wraps=original_kill if deliver else None)
         killpg = Mock(wraps=os.killpg if deliver else None) if hasattr(os, "killpg") else None
-        patch.setattr(os, "kill", kill)
+
+        def record_kill(pid, sig):
+            # psutil.pid_exists probes a reaped child with signal 0 on POSIX.
+            # Keep the real lookup independent of the delivery recorder.
+            if deliver and os.name == "posix" and sig == 0:
+                return original_kill(pid, sig)
+            return kill(pid, sig)
+
+        patch.setattr(os, "kill", record_kill)
         if killpg is not None:
             patch.setattr(os, "killpg", killpg)
+        if not deliver and sys.platform == "darwin":
+            # Synthetic process tables live in psutil. Exercise the fallback
+            # instead of asking libproc for the host's real children.
+            patch.setattr("tools.code_kernel_memory.darwin_child_pids",
+                          Mock(side_effect=OSError("libproc unavailable")))
         guard = _live_system_guard.__wrapped__(request, patch)
         next(guard)
         try:
@@ -155,6 +169,7 @@ def test_signal_guard_preserves_zero_as_own_group(request, primitive):
 def _missing_signal_target(state, primitive, pid, target, lookup, monkeypatch):
     import psutil
 
+    monkeypatch.setattr(psutil, "pid_exists", lambda value: value != pid)
     if state == "missing_during_parents":
         target.parents.side_effect = psutil.NoSuchProcess(pid)
     else:
@@ -200,7 +215,7 @@ def _missing_signal_target(state, primitive, pid, target, lookup, monkeypatch):
         "owned", "foreign", "foreign_ancestor_gone", "missing_before", "missing_during_parents",
         "access_denied_before", "access_denied_parents", "access_denied_identity",
         "unexpected_lookup_error", "initial_owned", "initial_recycled",
-        "initial_unverifiable", "recycled_during_parents",
+        "initial_unverifiable", "initial_foreign", "recycled_during_parents", "reused_after_lookup",
         "missing_leader_owned_member", "missing_leader_foreign_member",
         "missing_leader_unverifiable_member", "missing_leader_unverifiable_scan",
         "missing_leader_reaped_member",
@@ -217,6 +232,8 @@ def test_signal_guard_only_delivers_to_verified_owned_targets(request, monkeypat
     target.parents.return_value = [types.SimpleNamespace(pid=os.getpid())]
     owner = Mock()
     owner.children.return_value = [target] if state.startswith("initial_") else []
+    if state == "initial_foreign":
+        target.parents.return_value = []  # A listed PID is not proof of ownership.
     lookup = Mock(side_effect=lambda value: owner if value == os.getpid() else target)
     monkeypatch.setattr(psutil, "Process", lookup)
     monkeypatch.setattr(psutil, "pids", Mock(return_value=[pid]))
@@ -235,6 +252,9 @@ def test_signal_guard_only_delivers_to_verified_owned_targets(request, monkeypat
         elif state == "foreign_ancestor_gone":
             # A vanished ancestor does not prove that this specific target vanished.
             target.parents.side_effect = psutil.NoSuchProcess(pid + 1)
+        elif state == "reused_after_lookup":
+            target.parents.side_effect = psutil.NoSuchProcess(pid)
+            monkeypatch.setattr(psutil, "pid_exists", lambda value: value == pid)
         elif state.startswith("missing_"):
             expected = _missing_signal_target(state, primitive, pid, target, lookup, monkeypatch)
         elif state == "access_denied_before":
@@ -421,6 +441,7 @@ def test_signal_guard_rechecks_group_members(request, monkeypatch, state, leader
         return processes[pid]
 
     monkeypatch.setattr(psutil, "Process", lookup)
+    monkeypatch.setattr(psutil, "pid_exists", lambda pid: pid in processes)
     monkeypatch.setattr(psutil, "pids", lambda: [pid for pid in processes if pid != os.getpid()])
     monkeypatch.setattr(os, "getpgid", lambda pid: leader_pid)
     with _record_signal_delivery(request) as (kill, killpg):
@@ -513,7 +534,7 @@ def test_signal_guard_requires_verified_session_provenance(request, monkeypatch,
     leader.parents.return_value = [types.SimpleNamespace(pid=os.getpid())]
     member = Mock(pid=pgid + 1)
     member.create_time.return_value = 11.0
-    member.parents.return_value = []
+    member.parents.return_value = leader.parents.return_value if state == "cached_stale_member" else []
     owner = Mock()
     owner.children.return_value = [leader, member] if state == "cached_stale_member" else [leader]
     monkeypatch.setattr(psutil, "Process", lambda pid: {
@@ -558,6 +579,7 @@ def test_signal_guard_requires_verified_session_provenance(request, monkeypatch,
         leader.create_time.side_effect = psutil.NoSuchProcess(pgid)
 
     def cached_stale_member():
+        member.parents.return_value = []
         member.create_time.return_value = 12.0
 
     def not_session_leader():
@@ -962,7 +984,7 @@ def test_host_gateway_start_blocked_but_container_exec_allowed():
 
 def test_subprocess_run_string_shell_true_blocked():
     with pytest.raises(RuntimeError, match="live-system guard"):
-        subprocess.run(
+        subprocess.run(  # noqa: S602 -- the guard's refusal of this exact call is what the test asserts
             "systemctl --user restart hermes-gateway",
             shell=True,
             check=False,
@@ -991,12 +1013,12 @@ def test_subprocess_check_output_systemctl_blocked():
 
 def test_subprocess_getoutput_systemctl_blocked():
     with pytest.raises(RuntimeError, match="live-system guard"):
-        subprocess.getoutput("systemctl --user restart hermes-gateway")
+        subprocess.getoutput("systemctl --user restart hermes-gateway")  # noqa: S605 -- the guard's refusal of this exact call is what the test asserts
 
 
 def test_subprocess_getstatusoutput_systemctl_blocked():
     with pytest.raises(RuntimeError, match="live-system guard"):
-        subprocess.getstatusoutput("systemctl --user restart hermes-gateway")
+        subprocess.getstatusoutput("systemctl --user restart hermes-gateway")  # noqa: S605 -- the guard's refusal of this exact call is what the test asserts
 
 
 # ──────────────────── os.system / os.popen ────────────────────
@@ -1004,12 +1026,12 @@ def test_subprocess_getstatusoutput_systemctl_blocked():
 
 def test_os_system_systemctl_blocked():
     with pytest.raises(RuntimeError, match="live-system guard"):
-        os.system("systemctl --user restart hermes-gateway")
+        os.system("systemctl --user restart hermes-gateway")  # noqa: S605 -- the guard's refusal of this exact call is what the test asserts
 
 
 def test_os_popen_systemctl_blocked():
     with pytest.raises(RuntimeError, match="live-system guard"):
-        os.popen("systemctl --user restart hermes-gateway")
+        os.popen("systemctl --user restart hermes-gateway")  # noqa: S605 -- the guard's refusal of this exact call is what the test asserts
 
 
 # ──────────────────── pty.spawn ────────────────────────────────
@@ -1125,6 +1147,36 @@ def test_subprocess_run_gateway_status_passes_through():
         check=False,
     )
     assert result.returncode == 0
+
+
+@pytest.mark.platforms("posix")
+def test_a_kill_whose_target_is_reaped_mid_check_answers_like_the_real_kill(monkeypatch):
+    """An exited descendant reparented to init can be reaped between the guard's subtree walk and
+    its zombie check (CI flake, test_cancelled_start_hard_kills_sigterm_ignoring_descendant). That
+    PID is gone, not foreign: the guard raises the real kill's ProcessLookupError, sends nothing."""
+    import psutil
+
+    from tests.waiting import wait_until
+
+    # Exit naturally. A signal here would cache the child's ownership before
+    # the simulated reparenting, so the guard would never inspect its status.
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    wait_until(lambda: psutil.Process(child.pid).status() == psutil.STATUS_ZOMBIE,
+               what="the exited child to become a zombie")
+    real_parents, real_status = psutil.Process.parents, psutil.Process.status
+
+    def reparented_to_init(self):
+        return [] if self.pid == child.pid else real_parents(self)
+
+    def status_after_init_reaps(self):
+        if self.pid == child.pid and child.returncode is None:
+            child.wait()  # init collects the zombie between the walk and this check
+        return real_status(self)
+
+    monkeypatch.setattr(psutil.Process, "parents", reparented_to_init)
+    monkeypatch.setattr(psutil.Process, "status", status_after_init_reaps)
+    with pytest.raises(ProcessLookupError):
+        os.kill(child.pid, signal.SIGKILL)
 
 
 # ──────────────────── bypass marker ─────────────────────────────

@@ -162,6 +162,23 @@ def isolated_source_completion(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _file_logging_restored():
+    """Tear down the file logging a test set up (``setup_logging(hermes_home=<its home>)``), so a later test
+    in the process does not keep writing into that test's home. Logging already set up before the test is
+    left as it was."""
+    import sys
+
+    logs = sys.modules.get("hermes_logging")
+    before = list(getattr(logs, "_queued_file_handlers", ()))
+    yield
+    logs = sys.modules.get("hermes_logging")
+    if logs is None or list(getattr(logs, "_queued_file_handlers", ())) == before:
+        return
+    logs._reset_queued_handlers()
+    logs._logging_initialized = False
+
+
+@pytest.fixture(autouse=True)
 def _reset_prompt_toolkit_output_cache():
     """Clear prompt_toolkit's cached AppSession output around each CLI test.
 
@@ -195,3 +212,43 @@ def probe_root(tmp_path):
     """
     (tmp_path / "hermes_bootstrap.py").write_text("", encoding="utf-8")
     return tmp_path
+
+
+_DECLARING_MEMORY_PROVIDER = '''\
+from pathlib import Path
+
+from agent.memory_provider import MemoryProvider
+
+
+class Provider(MemoryProvider):
+    name = "declaring"
+
+    def is_available(self):
+        return True
+
+    def initialize(self, *a, **kw):
+        pass
+
+    def get_tool_schemas(self):
+        return []
+
+    def backup_paths(self):
+        return [str(Path.home() / rel) for rel in {declared!r}]
+
+
+def register(ctx):
+    ctx.register_memory_provider(Provider())
+'''
+
+
+@pytest.fixture
+def install_memory_provider():
+    """Install a user memory provider in ``<hermes_home>/plugins/`` whose ``backup_paths()`` declares
+    the given paths relative to ``Path.home()`` at call time, as a catalog install would."""
+    def install(hermes_home, *declared, name="declaring"):
+        plugin = hermes_home / "plugins" / name
+        plugin.mkdir(parents=True, exist_ok=True)
+        (plugin / "__init__.py").write_text(
+            _DECLARING_MEMORY_PROVIDER.format(declared=[str(p) for p in declared]), encoding="utf-8")
+        return plugin
+    return install

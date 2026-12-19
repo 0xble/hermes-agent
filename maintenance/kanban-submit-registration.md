@@ -11,7 +11,9 @@ hardening makes registration fail closed when `HERMES_KANBAN_DB` is missing or
 unreadable, before SQLite can create or open an unintended path. SQLite errors from
 that registration block are reported as owner refusals. SQLite errors from owner startup
 and admission retain their traceback; `KeyError`, `ValueError` and `OSError` there are still
-printed as an owner refusal without one.
+printed as an owner refusal without one. A reclaimed attempt exits successfully
+before contacting the owner and never writes its exit trailer to the replacement
+run's log.
 
 ## Diagnosis
 
@@ -33,5 +35,4 @@ Prior art checked: upstream PR 141187 concerns single-query registration-exit
 accounting and fingerprint reads. It does not provide this registration-path
 hardening. Retire this patch when the selected upstream release fails closed on
 the same path and preserves traceback visibility for owner errors.
-Rollback is a source revert. No database migration or runtime activation belongs
-to this source-only draft candidate.
+Rollback is a source revert. No database migration is required.

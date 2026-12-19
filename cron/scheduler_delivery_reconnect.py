@@ -15,18 +15,20 @@ _PRE_SEND_LIVE_REJECTIONS = frozenset({"Not connected"})
 def queue_for_live_reconnect(
     t: _TargetDelivery, content: str, media_files: list, delivery_errors: list,
     *, copy_blocks: list[str] | None = None, in_flight: bool = False,
-) -> None:
+) -> bool:
     """Hand a payload the live lane rejected as reconnect-only (``send_path_degraded``) and the
     standalone lane then failed to send to the delivery ledger, as a failed reconnect-only row
     owned by the adapter that rejected it: the post-reconnect sweep redelivers it (#125363). Only
     reached after standalone failed, so nothing was sent and a replay cannot duplicate. The ledger
     carries text only; dropped attachments are reported."""
+    queued = False
     try:
+        from hermes_cli import profiles
         from gateway.delivery_ledger import (
             compute_obligation_id, is_reconnect_only, ledger_enabled, mark_failed, record_obligation)
         if not (is_reconnect_only(t.live_error)
                 or (t.live_retryable is True and t.live_error in _PRE_SEND_LIVE_REJECTIONS)) or not ledger_enabled():
-            return
+            return False
         session_key = f"cron:{t.platform_name}:{t.chat_id}" + (f":{t.thread_id}" if t.thread_id else "")
         job_ref = f"job:{t.job.get('id', '?')}"
         # Recurring jobs can produce identical messages before a single reconnect.
@@ -43,12 +45,14 @@ def queue_for_live_reconnect(
             record_obligation(
                 obligation_id=obligation_id, session_key=session_key, platform=t.platform_name,
                 chat_id=str(t.chat_id), thread_id=t.thread_id, content=queued_content,
+                routing_metadata={"profile": profiles.get_active_profile_name()},
                 adapter_profile=getattr(getattr(t.transport, "adapter", None), "_owner_profile", None))
+            queued = True
             mark_failed(obligation_id, str(t.live_error))
     except Exception:
         logger.warning("Job '%s': could not queue %s for post-reconnect redelivery",
                        t.job.get("id"), t.where, exc_info=True)
-        return
+        return queued
     # Cron runs off the gateway loop, so wake the in-process drain when available. The rows are
     # already durable, so a failed wake-up only delays redelivery to the post-reconnect sweep.
     try:
@@ -80,3 +84,4 @@ def queue_for_live_reconnect(
         t.job.setdefault("_delivery_deferred_targets", []).append(t.where)
     logger.warning("Job '%s': %s", t.job.get("id"), note)
     delivery_errors.append(note)
+    return queued

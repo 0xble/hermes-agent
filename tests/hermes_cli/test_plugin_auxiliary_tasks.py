@@ -26,7 +26,6 @@ def patched_manager(monkeypatch):
 
     fresh = PluginManager()
     mark_plugin_discovery_complete(fresh)
-    monkeypatch.setattr(plugins_mod, "_PLUGIN_MANAGER", fresh, raising=False)
 
     def _stub_get_manager() -> PluginManager:
         return fresh

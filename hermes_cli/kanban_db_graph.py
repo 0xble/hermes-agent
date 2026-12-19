@@ -6,12 +6,14 @@ import sqlite3
 import time
 from typing import Any, Iterable, Optional
 
+from persistence.core.errors import PersistenceError
+
 _log = logging.getLogger(__name__)
 
 # What opening or reading state.db can raise: sqlite3.Error covers busy, missing and
-# corrupt databases; RuntimeError the loop-thread and replaced-db guards; OSError the
+# corrupt databases and PersistenceError the typed store's refusals (a missing store among them); RuntimeError the loop-thread and replaced-db guards; OSError the
 # symlink and filesystem checks; ValueError a malformed path or row.
-_STATE_DB_ERRORS = (sqlite3.Error, RuntimeError, OSError, ValueError)
+_STATE_DB_ERRORS = (sqlite3.Error, RuntimeError, OSError, ValueError, PersistenceError)
 
 
 def persisted_session_id(session_id: Optional[str]) -> Optional[str]:
@@ -23,25 +25,26 @@ def persisted_session_id(session_id: Optional[str]) -> Optional[str]:
     """
     if not session_id:
         return None
-    try:
-        from hermes_state import SessionDB
-        from hermes_constants import get_hermes_home
+    from contextlib import ExitStack
+    with ExitStack() as handles:
+        try:
+            from hermes_constants import get_hermes_home
+            from persistence_assembly import open_persistence_reader
 
-        state = SessionDB(db_path=get_hermes_home() / "state.db", read_only=True)
-    except (ImportError, *_STATE_DB_ERRORS):
-        # Provenance is best-effort and must never abort kanban create. A failure to
-        # open state.db (missing imports outside a Hermes install, the loop-thread,
-        # live-system and replaced-db guards, a missing, corrupt or unreadable file,
-        # a bad path value) yields no session id.
-        _log.debug("Could not open state.db to verify Kanban provenance", exc_info=True)
-        return None
-    try:
-        return session_id if state.get_session(session_id) else None
-    except _STATE_DB_ERRORS:  # a busy, mid-migration or unreadable state.db must not block creation
-        _log.debug("Could not read state.db to verify Kanban provenance", exc_info=True)
-        return None
-    finally:
-        state.close()
+            state = handles.enter_context(open_persistence_reader(get_hermes_home()))
+            state.ready()
+        except (ImportError, *_STATE_DB_ERRORS):
+            # Provenance is best-effort and must never abort kanban create. A failure to
+            # open state.db (missing imports outside a Hermes install, the loop-thread,
+            # live-system and replaced-db guards, a missing, corrupt or unreadable file,
+            # a bad path value) yields no session id.
+            _log.debug("Could not open state.db to verify Kanban provenance", exc_info=True)
+            return None
+        try:
+            return session_id if state.sessions.get(session_id) else None
+        except _STATE_DB_ERRORS:  # a busy, mid-migration or unreadable state.db must not block creation
+            _log.debug("Could not read state.db to verify Kanban provenance", exc_info=True)
+            return None
 
 
 def inherit_creator_origin(
@@ -125,7 +128,7 @@ def _validate_children_graph(children: list) -> None:
 
 def decompose_triage_task(
     conn: sqlite3.Connection, task_id: str, *, root_assignee: Optional[str], children: list[dict],
-    author: Optional[str] = None, auto_promote: bool = True,
+    author: Optional[str] = None, auto_promote: bool = True, reviewed_reopen: Optional[int] = None,
 ) -> Optional[list[str]]:
     """Fan a triage task out into children and move the root to ``todo``; the root
     waits on every child and wakes (``ready``) when all are done.
@@ -137,7 +140,7 @@ def decompose_triage_task(
     """
     from hermes_cli.kanban_db import (
         _canonical_assignee, _link, _append_event, _insert_comment,
-        write_txn, recompute_ready,
+        write_txn, recompute_ready, triage_hold_id,
     )
 
     if not children:
@@ -154,7 +157,7 @@ def decompose_triage_task(
             "SELECT id, status, tenant, workspace_kind, workspace_path, mapping, session_id "
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
-        if root_row is None or root_row["status"] != "triage":
+        if root_row is None or root_row["status"] != "triage" or triage_hold_id(conn, task_id) != reviewed_reopen:
             return None
         # Dependency links alone do not imply lineage. The completion event is
         # committed with the graph, and survives re-triage or unlinking.

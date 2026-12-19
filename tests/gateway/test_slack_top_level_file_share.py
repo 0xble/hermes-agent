@@ -99,7 +99,7 @@ def _file_info(*, stub=False):
         "name": "report.pdf",
         "mimetype": "application/pdf",
         "size": 24_368_299,
-        "url_private_download": "https://files.slack.com/report.pdf",
+        "url_private_download": "https://files.slack.com/files-pri/T123-F123/report.pdf",
         "shares": {"private": {"D123": [{"ts": TS}]}},
     }
     if stub:
@@ -147,7 +147,7 @@ async def test_text_and_pdf_message_dispatches_one_turn(adapter, top_level_threa
     assert message.message_id == TS
     assert message.source.thread_id == (TS if top_level_threads else None)
     download.assert_awaited_once_with(
-        "https://files.slack.com/report.pdf",
+        "https://files.slack.com/files-pri/T123-F123/report.pdf",
         team_id="",
         max_bytes=_slack_mod._SLACK_INBOUND_DOCUMENT_MAX_BYTES,
     )
@@ -163,7 +163,19 @@ async def test_metadata_over_inbound_limit_is_visible_without_download(adapter):
     adapter.handle_message.assert_awaited_once()
     text = adapter.handle_message.await_args.args[0].text
     assert "[file: report.pdf (application/pdf)]" in text
-    assert "exceeds the 100 MB inbound document limit" in text
+    assert "report.pdf (100.0 MB, application/pdf)" in text
+    assert "over the 100.0 MB attachment limit" in text
+
+
+@pytest.mark.asyncio
+async def test_document_at_inbound_limit_still_streams_under_the_cap(adapter):
+    at_limit = {**_message_file(), "size": 100 * 1024 * 1024}
+    with patch.object(adapter, "_download_slack_file_bytes", new_callable=AsyncMock) as download:
+        download.return_value = b"%PDF-1.4 fake content"
+        await adapter._handle_slack_message(_message(files=[at_limit]))
+
+    download.assert_awaited_once_with(at_limit["url_private_download"], team_id="", max_bytes=at_limit["size"])
+    assert adapter.handle_message.await_args.args[0].media_types == ["application/pdf"]
 
 
 class _StreamingResponse:
@@ -199,13 +211,13 @@ class _StreamingClient:
 async def test_unknown_size_stream_aborts_at_inbound_limit(adapter, monkeypatch):
     monkeypatch.setattr(_slack_mod, "_SLACK_INBOUND_DOCUMENT_MAX_BYTES", 8)
     with patch(
-        "tools.url_safety.is_safe_url", return_value=True
+        "utils.url_safety.is_safe_url", return_value=True
     ), patch(
-        "tools.url_safety.create_ssrf_safe_async_client", return_value=_StreamingClient()
-    ), patch.object(adapter, "_is_slack_cdn_url", return_value=True):
+        "utils.url_safety.create_ssrf_safe_async_client", return_value=_StreamingClient()
+    ):
         with pytest.raises(_slack_mod._SlackInboundFileTooLarge):
             await adapter._download_slack_file_bytes(
-                "https://files.slack.com/report.pdf", max_bytes=8
+                "https://files.slack.com/files-pri/T123-F123/report.pdf", max_bytes=8
             )
 
 

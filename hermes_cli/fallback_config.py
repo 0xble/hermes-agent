@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from typing import Any, Mapping
@@ -90,6 +91,12 @@ def route_identity(route: Mapping[str, Any] | None, config: Mapping[str, Any] | 
         _normalized_base_url(item.get("base_url")).lower(),
     )
 
+# Fingerprints (sha256 of the dropped-entry descriptions) of configs already warned
+# about. ``get_fallback_chain`` runs on per-turn hot paths (gateway, TUI, cron, aux client),
+# so warning per call would spam once per turn; warn once per distinct set of rejections,
+# and again when that set changes.
+_WARNED_DROPPED_FINGERPRINTS: set[str] = set()
+
 
 def _normalized_base_url(value: Any) -> str:
     return value.strip().rstrip("/") if isinstance(value, str) else ""
@@ -161,7 +168,7 @@ def effective_runtime_provider(
     that persist ``runtime["provider"]`` as the agent identity therefore label
     sessions/billing rows ``custom`` instead of the configured provider name —
     while the manual ``/model`` switch path correctly persists the named id
-    (#98739). Same class as the delegation fix in ``tools/delegate_tool.py``.
+    (#98739). Same class as the delegation fix in ``agent/subagents/spawn.py``.
 
     Returns the entry's requested identity when the resolved provider is the
     bare ``custom`` class; a genuinely ad-hoc endpoint (requested provider IS
@@ -193,27 +200,98 @@ def pre_agent_fallback_notice(
 
 
 
-def _iter_fallback_entries(raw: Any, config: Mapping[str, Any] | None = None, *,
+def _is_blank(entry: Any) -> bool:
+    return entry is None or entry == {} or (isinstance(entry, str) and not entry.strip())
+
+
+def _fallback_candidates(key: str, raw: Any) -> list[tuple[str, Any]]:
+    """Declared entries before normalization, each with its config location (``key[i]``): a lone
+    dict is one entry, a list is many, and any other scalar is one (unusable) declared entry.
+    ``None``, ``{}`` and a blank string declare nothing, matching how ``hermes config`` reads an
+    unconfigured fallback."""
+    if not isinstance(raw, list):
+        return [] if _is_blank(raw) else [(key, raw)]
+    return [(f"{key}[{index}]", entry) for index, entry in enumerate(raw) if not _is_blank(entry)]
+
+
+def _expanded_candidates(key: str, raw: Any, config: Mapping[str, Any] | None) -> list[tuple[str, Any, Any]]:
+    """``(location, entry as written, entry with its alias expanded)`` for each declared entry."""
+    candidates = _fallback_candidates(key, raw)
+    expanded = expand_fallback_chain([entry for _, entry in candidates], config)
+    return [(where, entry, wire) for (where, entry), wire in zip(candidates, expanded)]
+
+
+def _dropped_description(where: str, entry: Any) -> str | None:
+    """Why the entry at ``where`` is dropped, or ``None`` when it is usable. Names the location,
+    the rejected field and the reason, never the entry's values: a dropped entry can still carry
+    an inline credential in any shape (an unquoted numeric ``api_key`` included)."""
+    if not isinstance(entry, dict):
+        kind = "a string" if isinstance(entry, str) else f"a {type(entry).__name__}"
+        return f"{where}: {kind}, not a {{provider, model}} mapping"
+    missing = [
+        key for key in ("provider", "model") if not str(entry.get(key) or "").strip()
+    ]
+    if not missing:
+        return None
+    return f"{where}: missing {' and '.join(repr(key) for key in missing)}"
+
+
+def describe_dropped_fallback_entries(config: dict[str, Any] | None) -> list[str]:
+    """Declared fallback entries (both config keys) that normalization drops, each named by
+    location and reason (no entry values). Empty when nothing is declared or everything declared
+    is usable. Used by the CLI to distinguish 'nothing declared' from 'declared but 0 usable'.
+    An alias supplies its own provider, so an entry naming only the alias is usable."""
+    config = config or {}
+    return [
+        description
+        for key in ("fallback_providers", "fallback_model")
+        for where, _written, wire in _expanded_candidates(key, config.get(key), config)
+        if (description := _dropped_description(where, wire)) is not None
+    ]
+
+
+def _warn_dropped_once(dropped: list[str]) -> None:
+    """Warn about dropped entries once per profile home per distinct set of rejections (see
+    ``_WARNED_DROPPED_FINGERPRINTS``): one process serving several profiles warns each of them.
+    The descriptions carry no entry values, so neither the log nor the set holds a credential."""
+    from hermes_constants import hermes_home_key
+
+    fingerprint = hashlib.sha256("\n".join([hermes_home_key(), *dropped]).encode()).hexdigest()
+    if fingerprint in _WARNED_DROPPED_FINGERPRINTS:
+        return
+    _WARNED_DROPPED_FINGERPRINTS.add(fingerprint)
+    noun = "entry" if len(dropped) == 1 else "entries"
+    logger.warning(
+        "Ignoring %d unusable fallback %s declared in config: %s. Each entry must be a "
+        "mapping with non-empty 'provider' and 'model' keys; a string entry must be a "
+        "{provider, model} mapping.",
+        len(dropped), noun, "; ".join(dropped),
+    )
+
+
+def _iter_fallback_entries(key: str, raw: Any, config: Mapping[str, Any] | None = None, *,
                            expand: bool = True) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     """``(entry, wire route)`` pairs, the entry expanded or as written, the route always expanded.
 
     An alias supplies its own provider, so an entry that names only the alias (no provider) survives.
-    Entries that still lack a provider or model after expansion are dropped, as before.
+    Entries that still lack a provider or model after expansion are dropped, with one warning per
+    distinct set of rejections.
     """
-    written = [raw] if isinstance(raw, dict) else raw if isinstance(raw, list) else []
     pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    for original, expanded in zip(written, expand_fallback_chain(raw, config)):
-        if not isinstance(expanded, dict):
+    dropped: list[str] = []
+    for where, original, expanded in _expanded_candidates(key, raw, config):
+        if (description := _dropped_description(where, expanded)) is not None:
+            dropped.append(description)
             continue
         provider = str(expanded.get("provider") or "").strip()
         model = str(expanded.get("model") or "").strip()
-        if not provider or not model:
-            continue
         normalized = {**expanded, "provider": provider, "model": model}
         base_url = _normalized_base_url(expanded.get("base_url"))
         if base_url:
             normalized["base_url"] = base_url
         pairs.append((normalized if expand else dict(original), normalized))
+    if dropped:
+        _warn_dropped_once(dropped)
     return pairs
 
 
@@ -275,7 +353,7 @@ def get_fallback_chain(config: dict[str, Any] | None, *, expand: bool = True) ->
     chain: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
     for key in ("fallback_providers", "fallback_model"):
-        for entry, route in _iter_fallback_entries(config.get(key), config, expand=expand):
+        for entry, route in _iter_fallback_entries(key, config.get(key), config, expand=expand):
             identity = _entry_identity(route)
             if identity not in seen:
                 seen.add(identity)

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent import transcript_repair
+from persistence.sqlite.conversation._store import transcript_repair
 
 
 @pytest.mark.parametrize("size", [0, 2038, 2039, 2047, 2048, 70000])

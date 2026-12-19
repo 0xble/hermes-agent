@@ -9,7 +9,7 @@ import pytest
 
 from gateway import missed_inbound_recovery as recovery
 from gateway.config import Platform
-from hermes_state import SessionDB
+from persistence_assembly import open_persistence, profile_scope
 from tests.gateway.test_slack import adapter as slack_fixture
 
 new_slack_adapter = slack_fixture.__wrapped__  # the plain function behind the pytest fixture
@@ -389,14 +389,14 @@ async def test_rebuilding_socket_mode_asks_recovery_for_a_scan(adapter, monkeypa
 
 @pytest.mark.asyncio
 async def test_recovery_answers_a_missed_slack_dm_once_across_restarts(adapter, tmp_path):
-    db = SessionDB(tmp_path / "state.db")
+    db = open_persistence(profile_scope(home=tmp_path))
     try:
-        db.advance_missed_inbound_watermark("slack", SINCE)
+        recovery._MissedInboundLedger(db).advance_missed_inbound_watermark("slack", SINCE)
         install(adapter, FakeSlack([DM, CHANNEL], {
             "D1": [human("1500.000100", "are you there?")],
             "C1": [human("1600.000100", "<@U_BOT> ping"), human("1700.000100", "unrelated chatter")]}))
         runner = SimpleNamespace(
-            config=SimpleNamespace(missed_inbound_recovery_enabled=True), _session_db=db,
+            config=SimpleNamespace(missed_inbound_recovery_enabled=True), persistence=db,
             adapters={Platform.SLACK: adapter})
 
         assert await recovery.recover_platform(runner, Platform.SLACK, until=UNTIL) == 2
@@ -406,8 +406,7 @@ async def test_recovery_answers_a_missed_slack_dm_once_across_restarts(adapter, 
         assert all(text.startswith("[Delivered late: sent ") for text in texts)
 
         # The gateway crashes before the watermark moves, and a fresh process starts.
-        db._execute_write(lambda conn: conn.execute(
-            "UPDATE state_meta SET value='1000.0' WHERE key='missed_inbound:watermark:slack'"))
+        db.state_meta.set("missed_inbound:watermark:slack", "1000.0")
         restarted = new_slack_adapter()
         restarted._missed_inbound_call_spacing_s = 0
         restarted._app.client = adapter._app.client

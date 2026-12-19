@@ -79,7 +79,7 @@ def test_result_received_before_timer_cancel_survives_expiry(tmp_path, monkeypat
         "print(json.dumps({'id': request['id'], 'type': 'result', 'result': 'completed'}), flush=True)\n"
     )
     monkeypatch.setattr(processes.threading, "Timer", ExpireOnCancel)
-    monkeypatch.setattr(client, "_worker_command", lambda *args: [sys.executable, "-I", "-c", script])
+    monkeypatch.setattr(client, "_worker_command", lambda *args, launch=None: [sys.executable, "-I", "-c", script])
     assert client._request("prune_cache", {"cache": str(tmp_path)}) == "completed"
 
 

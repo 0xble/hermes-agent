@@ -21,15 +21,9 @@ def _timeouts(attempt: int) -> dict[str, float]:
                                   ("write_timeout", 20.0), ("pool_timeout", 8.0))}
 
 
-async def _fetch_file_once(source: Any, attempt: int, local_root: str | None) -> tuple[Any, bytes]:
+async def _fetch_file_once(source: Any, attempt: int) -> tuple[Any, bytes]:
     """Fetch Telegram metadata and bytes once; retry policy stays with the caller."""
     file_obj = await source.get_file(**_timeouts(attempt))
-    if local_root:
-        from plugins.platforms.telegram.telegram_media_fetch import local_bot_api_path
-        host_path = await asyncio.to_thread(
-            local_bot_api_path, getattr(file_obj, "file_path", None), local_root)
-        assert host_path is not None
-        return file_obj, await asyncio.to_thread(host_path.read_bytes)
 
     try:
         downloaded = await file_obj.download_as_bytearray(**_timeouts(attempt))
@@ -53,10 +47,13 @@ async def fetch_telegram_file(source: Any, what: str, local_root: str | None = N
 
     try:
         async with asyncio.timeout(_FETCH_BUDGET):
+            if local_root:
+                from plugins.platforms.telegram.telegram_media_fetch import fetch_telegram_file as fetch_mounted
+                return await fetch_mounted(source, what, local_root=local_root)
             attempt = 1
             while True:
                 try:
-                    file_obj, data = await _fetch_file_once(source, attempt, local_root)
+                    file_obj, data = await _fetch_file_once(source, attempt)
                     if attempt > 1:
                         logger.info("[Telegram] %s: media fetch recovered on attempt %d/3", what, attempt)
                     return file_obj, data

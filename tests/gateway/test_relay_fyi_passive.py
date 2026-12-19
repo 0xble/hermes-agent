@@ -259,6 +259,7 @@ async def test_idle_race_uses_busy_path_without_passive_write(runner):
     runner._hm_pending_reply_intercepts = AsyncMock(return_value=None)
     runner._hm_evict_idle_stale_agent = MagicMock()
     runner._is_session_running = MagicMock(side_effect=[False, False, True])
+    runner._hm_dispatch_idle_commands = AsyncMock(return_value=(False, None))
     runner._hm_handle_running_session_message = AsyncMock(return_value=None)
 
     assert await runner._handle_admitted_message(event) is None

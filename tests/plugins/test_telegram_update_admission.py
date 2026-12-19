@@ -148,6 +148,101 @@ async def connected(monkeypatch, *, extra=None, bot_id=111, is_reconnect=False):
             store.close_all_db_handles()
 
 
+
+def _topic_update(bot, uid, *, thread=7, kind="text", edited=False, chat=88, user=88, **fields):
+    data = update(bot, uid, kind, chat=chat, user=user, edited=edited).to_dict()
+    msg = data.get("callback_query", data)["edited_message" if edited else "message"]
+    msg.update(message_id=uid, **fields)
+    if thread is not None:
+        msg["message_thread_id"] = thread
+    return Update.de_json(data, bot)
+
+
+@pytest.mark.asyncio
+async def test_retired_topic_never_reaches_plugins_claims_or_cache(monkeypatch, caplog, tmp_path):
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    path = tmp_path / "sessions" / "incognito.json"
+    path.parent.mkdir()
+    old = '{"agent:main:telegram:dm:88:7":{"session_id":"old"}}'
+    path.write_text(old, encoding="utf-8-sig")
+    token = set_hermes_home_override(tmp_path)
+    try:
+        async with connected(monkeypatch) as (adapter, app, delivered):
+            observer, notice = AsyncMock(), AsyncMock()
+            app.add_handler(TypeHandler(Update, observer), group=-1)
+            monkeypatch.setattr(type(app.bot), "send_message", notice)
+            for uid, kwargs in enumerate((
+                dict(edited=True, text="skipped-edit"), dict(kind="callback"), dict(user=87),
+                dict(thread=6, reply_to_message=dict(message_id=7, date=1800000000,
+                     chat={"id": 88, "type": "private"}, text="skipped-reply")),
+                dict(thread=None, reply_to_message=dict(message_id=9, message_thread_id=7,
+                     date=1800000000, chat={"id": 88, "type": "private"}, text="skipped-anchor")),
+            ), 100):
+                await app.process_update(_topic_update(app.bot, uid, **kwargs))
+            notice.assert_not_awaited()
+            await app.process_update(_topic_update(app.bot, 120, text="skipped-body"))
+            await app.process_update(_topic_update(app.bot, 121, kind="photo", caption="skipped-caption"))
+            adapter._topic_follow_decisions[("88", 122)] = "7"
+            await app.process_update(_topic_update(app.bot, 122, thread=None, text="skipped-root"))
+            notice.assert_awaited_once()
+            args = notice.await_args.kwargs
+            assert args["chat_id"] == 88 and args["message_thread_id"] == 7
+            assert "retired" in args["text"] and "skipped-" not in str(args)
+            assert not delivered and not adapter._inflight_update_ids and not adapter._seen_update_ids
+            assert not list(tmp_path.glob("telegram_update_receipts*"))
+            assert path.read_text(encoding="utf-8-sig") == old
+            assert "skipped-" not in caplog.text
+            observer.assert_not_awaited()
+            for uid, chat, thread in [(123, 88, 6), (124, 42, 7)]:
+                item = _topic_update(app.bot, uid, thread=thread, chat=chat, kind="command", is_topic_message=True)
+                await app.process_update(item)
+                await app.process_update(item)
+            assert observer.await_count == 2 and len(delivered) == 2
+    finally:
+        reset_hermes_home_override(token)
+
+
+@pytest.mark.asyncio
+async def test_removed_command_cannot_become_saved_input(monkeypatch):
+    async with connected(monkeypatch) as (adapter, app, delivered):
+        notice = AsyncMock()
+        monkeypatch.setattr(type(app.bot), "send_message", notice)
+        await app.process_update(_topic_update(app.bot, 51, text="/incognito"))
+        await app.process_update(_topic_update(app.bot, 52, kind="photo", caption="/Incognito@offline_bot on"))
+        notice.assert_awaited_once()
+        assert not delivered and not adapter._seen_update_ids
+
+
+@pytest.mark.asyncio
+async def test_retirement_notice_honors_the_chat_flood_window(monkeypatch):
+    from telegram.error import RetryAfter
+
+    async with connected(monkeypatch) as (adapter, app, delivered):
+        notice = AsyncMock(side_effect=[RetryAfter(60), None])
+        monkeypatch.setattr(type(app.bot), "send_message", notice)
+        await app.process_update(_topic_update(app.bot, 53, text="/incognito"))
+        assert adapter._send_flood_cooldown_remaining(88) is not None
+        await app.process_update(_topic_update(app.bot, 54, thread=8, text="/incognito"))
+        notice.assert_awaited_once()
+        monkeypatch.setattr(adapter, "_send_flood_cooldown_remaining", lambda chat_id: None)
+        await app.process_update(_topic_update(app.bot, 55, thread=8, text="/incognito"))
+        assert notice.await_count == 2
+        assert notice.await_args.kwargs["message_thread_id"] == 8
+        assert not delivered and not adapter._seen_update_ids
+
+
+@pytest.mark.parametrize("data", ["[", "null", '{"other": {}}', '{"agent:main:telegram:dm:88:x": {}}'])
+def test_retired_marker_parse_failure_is_content_free(tmp_path, data):
+    from plugins.platforms.telegram.update_admission import load_retired_topics
+    adapter = SimpleNamespace(_update_receipt_dir=tmp_path)
+    assert not load_retired_topics(adapter)
+    (tmp_path / "sessions").mkdir()
+    (tmp_path / "sessions" / "incognito.json").write_text(data)
+    with pytest.raises(ValueError, match="retired Telegram topic markers") as exc:
+        load_retired_topics(adapter)
+    assert data not in str(exc.value)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind,mode", [
     *[(kind, "normal") for kind in ("text", "command", "location", "media", "photo", "album", "callback", "inline", "reaction")],
@@ -1189,3 +1284,43 @@ async def test_root_message_after_threaded_follow_up_stays_root_while_creation_w
         assert await flushed(3)
         assert delivered[-1].text == "back at the root"
         assert delivered[-1].source.thread_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loaded", ["before_connect", "after_connect"])
+async def test_plugin_group_99_handler_runs_whenever_its_plugin_loaded(monkeypatch, loaded):
+    """#87770 re-wire through real PTB, whose ``add_handler`` replaces ``app.handlers`` with a new dict for
+    every new group: a late plugin's group-99 handler runs like one wired at connect, ahead of the
+    catch-all observer. Group 0 still serves the update, and the observer still gets what the plugin
+    handler does not match."""
+    import hermes_cli.lifecycle
+    from hermes_cli.plugins import PluginContext, PluginManager, PluginManifest
+
+    seen = []
+
+    async def plugin_handler(incoming, context):
+        seen.append(incoming.update_id)
+
+    mgr = PluginManager()
+    ctx = PluginContext(manifest=PluginManifest(name="late-observer", version="0", description=""), manager=mgr)
+    monkeypatch.setattr("hermes_cli.plugins.get_plugin_manager", lambda: mgr)
+    monkeypatch.setattr(hermes_cli.lifecycle, "has_hook", lambda name: True)
+
+    def load_plugin():
+        ctx.register_platform_handler(
+            "telegram", lambda native, _adapter: native.add_handler(MessageHandler(filters.TEXT, plugin_handler), group=99))
+
+    if loaded == "before_connect":
+        load_plugin()
+    async with connected(monkeypatch) as (adapter, app, delivered):
+        if loaded == "after_connect":
+            load_plugin()
+            adapter.rewire_plugin_handlers()
+        platform_events = adapter._platform_event_handler = AsyncMock()
+        await app.process_update(update(app.bot, 10))
+        await app.process_update(update(app.bot, 11, kind="reaction"))
+        await async_wait_until(lambda: delivered or adapter._pending_text_batch_tasks, what="the text to reach batching")
+        await asyncio.gather(*adapter._pending_text_batch_tasks.values())
+        assert seen == [10]
+        assert [e.text for e in delivered] == ["hello"]
+        assert [call.args[0]["event_type"] for call in platform_events.await_args_list] == ["reaction"]

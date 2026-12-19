@@ -273,14 +273,19 @@ class TestUnifiedCronjobTool:
         target = {"id": "backup", "name": "real", "enabled": True}
         paused = {"id": "paused", "enabled": False}
         catalog = [*unrelated, target, paused]
-        monkeypatch.setattr(cronjob_tools, "list_jobs", lambda include_disabled: [
-            j for j in catalog if include_disabled or j.get("enabled", True)])
+
+        def listed_jobs(include_disabled, *, include_latest, require_live):
+            assert not include_latest and require_live
+            return [dict(j, running=False) for j in catalog if include_disabled or j.get("enabled", True)]
+
+        monkeypatch.setattr(cronjob_tools, "list_jobs", listed_jobs)
         formatted = []
         original = cronjob_tools._format_job
 
-        def track(job):
+        def track(job, *, listed):
+            assert listed
             formatted.append(job["id"])
-            return original(job)
+            return original(job, listed=listed)
 
         monkeypatch.setattr(cronjob_tools, "_format_job", track)
         raw = registry.dispatch("cronjob_manage", {"action": "list", "job_id": "backup"})

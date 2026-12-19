@@ -8,9 +8,14 @@ bit, per-turn thread-locals, the thread-scoped sudo cache, context variables) is
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import threading
 import time
+
+import pytest
+
+from tests.waiting import wait_until
 
 from gateway.turn_executor import _UnboundedThreadExecutor
 
@@ -24,8 +29,8 @@ def _wait_parked(ex, n=1):
 
 def test_a_reused_worker_sees_none_of_the_previous_turns_thread_state():
     from hermes_constants import get_hermes_home, set_hermes_home_override
-    from tools import interrupt, terminal_tool
-    from tools import terminal_tool_sudo as sudo
+    from tools import context as interrupt, terminal_tool
+    from terminal_backends import sudo
 
     fresh_home = contextvars.Context().run(get_hermes_home)
     ex = _UnboundedThreadExecutor("reuse-probe")
@@ -60,7 +65,7 @@ def test_a_reused_worker_sees_none_of_the_previous_turns_thread_state():
 def test_a_reset_during_another_threads_first_import_keeps_the_worker(monkeypatch):
     """Another thread's first import publishes a module in sys.modules before its body finishes.
 
-    The live gateway parked a worker while ``tools.terminal_tool_sudo`` was mid-import: the cache
+    The live gateway parked a worker while ``terminal_backends.sudo`` was mid-import: the cache
     dict existed but its lock did not, the reset raised AttributeError and the worker retired on
     every start. A half-built module has run no setter, so the reset skips it.
     """
@@ -69,11 +74,11 @@ def test_a_reset_during_another_threads_first_import_keeps_the_worker(monkeypatc
 
     from gateway.turn_thread_reset import reset_reused_thread_state
 
-    half_sudo = types.ModuleType("tools.terminal_tool_sudo")
+    half_sudo = types.ModuleType("terminal_backends.sudo")
     half_sudo._sudo_password_cache = {}  # executed up to the dict, not yet the lock
-    half_interrupt = types.ModuleType("tools.interrupt")  # globals bound, set_interrupt not yet
-    monkeypatch.setitem(sys.modules, "tools.terminal_tool_sudo", half_sudo)
-    monkeypatch.setitem(sys.modules, "tools.interrupt", half_interrupt)
+    half_interrupt = types.ModuleType("tools.context")  # globals bound, set_interrupt not yet
+    monkeypatch.setitem(sys.modules, "terminal_backends.sudo", half_sudo)
+    monkeypatch.setitem(sys.modules, "tools.context", half_interrupt)
 
     reset_reused_thread_state()
 
@@ -131,3 +136,74 @@ def test_a_reused_worker_does_not_log_as_the_previous_turns_session():
         assert tag == "", f"the reused thread logs as {tag!r}"
     finally:
         ex.shutdown(wait=True)
+
+
+def _runner_executor():
+    from gateway.run import GatewayRunner
+
+    runner = GatewayRunner.__new__(GatewayRunner)
+    runner._executor_lock = threading.Lock()
+    runner._executor = None
+    runner._housekeeping_executor = None
+    runner._executor_closing = False
+    return runner, runner._get_executor()
+
+
+def test_a_cold_submit_starts_its_worker_off_the_event_loop(monkeypatch):
+    """With no parked worker, the loop must not wait in Thread.start for the GIL (#153063)."""
+    runner, ex = _runner_executor()
+    real_start = threading.Thread.start
+    starters = []
+
+    def recording_start(self):
+        starters.append(threading.current_thread())
+        return real_start(self)
+
+    async def turn_burst():
+        loop_thread = threading.current_thread()
+        loop = asyncio.get_running_loop()
+        with monkeypatch.context() as m:
+            m.setattr(threading.Thread, "start", recording_start)
+            results = await asyncio.gather(*(loop.run_in_executor(ex, lambda i=i: i) for i in range(4)))
+        return loop_thread, results
+
+    loop_thread, results = asyncio.run(turn_burst())
+    assert results == [0, 1, 2, 3]
+    assert starters, "no worker was started"
+    assert loop_thread not in starters, "submit started a worker thread on the event loop"
+    assert runner._shutdown_executor(drain_timeout=5) == 0
+
+
+def test_shutdown_waits_for_a_starting_worker_and_drops_queued_items(monkeypatch):
+    """A loop-side item whose worker is still starting when shutdown begins is counted by the drain;
+    one still queued behind it is cancelled (cancel_futures), never left running uncounted."""
+    runner, ex = _runner_executor()  # its starter thread is already running
+    real_start = threading.Thread.start
+    entered, release, hold = threading.Event(), threading.Event(), threading.Event()
+
+    def held_start(self):
+        if self.name.startswith("hermes-gateway_"):
+            entered.set()
+            assert release.wait(10)
+        return real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", held_start)
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        starting = loop.run_in_executor(ex, hold.wait, 10)
+        queued = loop.run_in_executor(ex, lambda: "ran")
+        await asyncio.to_thread(entered.wait, 10)
+        live = []
+        stopper = threading.Thread(target=lambda: live.append(runner._shutdown_executor(drain_timeout=0.5)))
+        real_start(stopper)
+        wait_until(lambda: ex._shutdown, what="shutdown began")
+        release.set()
+        await asyncio.to_thread(stopper.join, 10)
+        assert live == [1], "the worker that was starting at shutdown was not counted"
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+        hold.set()
+        assert await starting is True
+
+    asyncio.run(scenario())

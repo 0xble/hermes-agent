@@ -16,7 +16,7 @@ import pytest
 from agent.chat_completion_helpers import try_activate_fallback
 from agent.error_classifier import FailoverReason
 from tests.tools.test_delegate import _make_mock_parent
-from tools.delegate_tool import _build_child_agent
+from agent.subagents.spawn import _build_child_agent
 
 URL = "http://127.0.0.1:9/v1"  # never contacted: binding a route makes no request
 PRIMARY = "gpt-6.2-astra"
@@ -40,7 +40,7 @@ def _proxy_home(tmp_path, monkeypatch):
 def _child(routing_cfg, parent_chain=None):
     parent = _make_mock_parent()
     parent._fallback_chain = parent_chain
-    with patch("tools.delegate_tool._load_config", return_value={}):
+    with patch("agent.subagents.config._load_config", return_value={}):
         child: Any = _build_child_agent(
             task_index=0, goal="say hello", context=None, toolsets=[], model=PRIMARY,
             max_iterations=2, parent_agent=parent, task_count=1,

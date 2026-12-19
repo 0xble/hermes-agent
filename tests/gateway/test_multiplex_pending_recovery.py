@@ -10,12 +10,17 @@ import pytest
 
 from gateway.config import GatewayConfig, Platform
 from gateway.session import SessionEntry, SessionSource, SessionStore
+from persistence.conversation.sessions import NewSession
 
 import hermes_state
 from hermes_constants import get_hermes_home
 from gateway import run as gateway_run
 from gateway.run_pending_recovery import recover_pending_shutdown_flush
 from gateway.shutdown_flush import flush_pending_to_file, spool_dropped_transcript_message
+
+
+def _persistence_mock():
+    return SimpleNamespace(messages=MagicMock())
 
 
 def test_shutdown_spools_real_runner_session_views(tmp_path, monkeypatch):
@@ -49,7 +54,7 @@ def test_startup_recovers_secondary_spool_after_shared_bot_shutdown(tmp_path, mo
     runner = object.__new__(gateway_run.GatewayRunner)
     runner._primary_profile_name = "default"
     runner._served_profile_homes = {"default": primary, "other": secondary}
-    dbs = {primary: MagicMock(), secondary: MagicMock()}
+    dbs = {primary: _persistence_mock(), secondary: _persistence_mock()}
     keys = {primary: "agent:main:telegram:dm:1", secondary: "agent:other:telegram:dm:2"}
     # A → B → A: the shared primary bot has slots for two runtime profiles.
     # The shutdown writer must scope each slot by key, not by transport owner.
@@ -67,10 +72,10 @@ def test_startup_recovers_secondary_spool_after_shared_bot_shutdown(tmp_path, mo
         runner.session_store = SimpleNamespace(resolve_session_id_for_key=resolve)
         assert recover_pending_shutdown_flush(runner) == 2
 
-    dbs[primary].append_message.assert_called_once()
-    dbs[secondary].append_message.assert_called_once()
-    assert dbs[primary].append_message.call_args.kwargs["content"] == "first"
-    assert dbs[secondary].append_message.call_args.kwargs["content"] == "second"
+    dbs[primary].messages.append.assert_called_once()
+    dbs[secondary].messages.append.assert_called_once()
+    assert dbs[primary].messages.append.call_args.args[1].content == "first"
+    assert dbs[secondary].messages.append.call_args.args[1].content == "second"
     assert not list((primary / "pending_messages").glob("*.json"))
     assert not list((secondary / "pending_messages").glob("*.json"))
 
@@ -97,10 +102,10 @@ def test_single_profile_pending_queues_round_trip_at_launch_home(tmp_path, monke
     payloads = [json.loads(path.read_text(encoding="utf-8"))
                 for path in (launch / "pending_messages").glob("*.json")]
     assert sorted(payload["data"]["text"] for payload in payloads) == ["adapter", "overflow", "runner"]
-    db = MagicMock()
+    db = _persistence_mock()
     runner.session_store = SimpleNamespace(resolve_session_id_for_key=lambda key, **kw: ("session", db))
     assert recover_pending_shutdown_flush(runner) == 3
-    assert sorted(call.kwargs["content"] for call in db.append_message.call_args_list) == [
+    assert sorted(call.args[1].content for call in db.messages.append.call_args_list) == [
         "adapter", "overflow", "runner"]
     assert not list((launch / "pending_messages").glob("*.json"))
 
@@ -124,7 +129,7 @@ def test_old_launch_spool_replays_served_secondary_but_keeps_unserved(tmp_path, 
     # the shared primary adapter, regardless of the queued key's runtime owner.
     with gateway_run._profile_runtime_scope(launch, prepared_secret_scope={}):
         assert flush_pending_to_file({served_key: "old secondary", unserved_key: "unknown"}) == 2
-    db = MagicMock()
+    db = _persistence_mock()
     resolved = []
 
     def resolve(key, *, not_after=None):
@@ -134,8 +139,8 @@ def test_old_launch_spool_replays_served_secondary_but_keeps_unserved(tmp_path, 
     runner.session_store = SimpleNamespace(resolve_session_id_for_key=resolve)
     assert recover_pending_shutdown_flush(runner) == 1
     assert recover_pending_shutdown_flush(runner) == 0
-    db.append_message.assert_called_once()
-    assert db.append_message.call_args.kwargs["content"] == "old secondary"
+    db.messages.append.assert_called_once()
+    assert db.messages.append.call_args.args[1].content == "old secondary"
     assert (served_key, secondary) in resolved
     remaining = [json.loads(path.read_text(encoding="utf-8"))
                  for path in (launch / "pending_messages").glob("*.json")]
@@ -155,7 +160,7 @@ def test_multiplex_pending_owner_matrix(tmp_path, monkeypatch, primary_name):
     runner.config = GatewayConfig(multiplex_profiles=True)
     runner._primary_profile_name = primary_name
     runner._served_profile_homes = {primary_name: launch, peer_name: peer}
-    dbs = {launch: MagicMock(), peer: MagicMock()}
+    dbs = {launch: _persistence_mock(), peer: _persistence_mock()}
     keys = {}
     store = SessionStore(sessions_dir=launch / "sessions", config=runner.config)
     for name, home in ((primary_name, launch), (peer_name, peer)):
@@ -170,7 +175,7 @@ def test_multiplex_pending_owner_matrix(tmp_path, monkeypatch, primary_name):
     runner.session_store = SimpleNamespace(resolve_session_id_for_key=resolve)
     assert recover_pending_shutdown_flush(runner) == 2
     for home, db in dbs.items():
-        assert db.append_message.call_args.kwargs["content"] == home.name
+        assert db.messages.append.call_args.args[1].content == home.name
 
 
 def test_unreadable_launch_store_does_not_stop_secondary_profile_recovery(tmp_path, monkeypatch):
@@ -196,8 +201,8 @@ def test_unreadable_launch_store_does_not_stop_secondary_profile_recovery(tmp_pa
         origin=SessionSource(platform=Platform.TELEGRAM, chat_id="42", chat_type="dm", user_id="42"),
         platform=Platform.TELEGRAM, chat_type="dm",
     )
-    work_db = store._db_for_key(work_key)
-    work_db.create_session(work_sid, source="telegram", session_key=work_key)
+    work_db = store._persistence_for_key(work_key)
+    work_db.sessions.create(NewSession(session_id=work_sid, source="telegram", session_key=work_key))
     assert runner._flush_owned_pending(work_key, "work follow-up", reason="adapter_shutdown") == 1
 
     # The launch profile is visited first: its transcript backlog needs a state.db that cannot be
@@ -207,7 +212,7 @@ def test_unreadable_launch_store_does_not_stop_secondary_profile_recovery(tmp_pa
 
     assert recover_pending_shutdown_flush(runner) == 1
 
-    assert [message["content"] for message in work_db.get_messages(work_sid)] == ["work follow-up"]
+    assert [message.content for message in work_db.messages.read_conversation(work_sid)] == ["work follow-up"]
     assert not list((work / "pending_messages").glob("*.json"))
     # The failed profile keeps its spool for a later boot.
     assert len(list((launch / "pending_messages").glob("*.json"))) == 1

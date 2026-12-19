@@ -33,6 +33,17 @@ def _chat_response(request):
                                       "message": {"role": "assistant", "content": "ok"}}]})
 
 
+def test_background_class_preserves_caller_auth_and_prompt_cache():
+    agent = SimpleNamespace(api_mode="chat_completions", provider=NAMED, base_url=PROXY,
+                            _turn_provenance="kanban")
+    kwargs = {"model": MODEL, "messages": MESSAGES, "prompt_cache_key": "shared",
+              "extra_headers": {"Authorization": "caller-selected"}}
+    with frozen_runtime_config(_config()):
+        out = apply_turn_request_class(agent, kwargs)
+    assert out == {**kwargs, "extra_headers": {"Authorization": "caller-selected", HEADER: "background"}}
+    assert kwargs["extra_headers"] == {"Authorization": "caller-selected"}
+
+
 def test_queued_steer_survives_conversation_start_reset(monkeypatch):
     """A steer accepted before agent adoption must promote the first provider call."""
     from agent.conversation_loop import run_conversation

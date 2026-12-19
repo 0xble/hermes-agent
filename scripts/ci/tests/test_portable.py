@@ -35,6 +35,22 @@ class PortableGateTests(unittest.TestCase):
                 self.assertTrue(_discover_files([ci.ROOT / relative]),
                                 f'nightly selector has no executable tests: {relative}')
 
+    def test_node_gate_compares_the_whole_fork_delta(self):
+        for base, release, common, expected in [
+            ('fork', 'upstream', 'older', 'upstream'),
+            ('fork', 'upstream', 'upstream', 'fork'),
+            ('fork', None, None, 'fork'),
+            ('head', 'upstream', 'upstream', None),
+        ]:
+            with (
+                self.subTest(base=base, release=release, common=common),
+                patch.object(ci, 'git', side_effect=[base, 'head', common]),
+                patch.object(ci, 'python', return_value='py'),
+                patch('scripts.ci.release_baseline.accepted_release_baseline', return_value=release),
+            ):
+                environment = ci.node_environment({'OXLINT_WARN_BASE': 'stale'})
+                self.assertEqual(environment.get('OXLINT_WARN_BASE'), expected)
+
     def test_fork_history_email_scan_stays_on_first_parent(self):
         with patch.object(ci, 'git', return_value='fork@example.invalid\n') as git:
             self.assertEqual(ci.fork_commit_emails('base', 'release'), ['fork@example.invalid'])
@@ -579,12 +595,18 @@ try {
     def test_docs_parity_detects_added_deleted_and_changed_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            docs = root / 'website/docs'
+            docs = root / 'apps/docs/content'
             docs.mkdir(parents=True)
             page = docs / 'page.md'
             page.write_text('source', encoding='utf-8')
             before = ci.docs_inventory(root)
             ci.check_docs_parity(before, ci.docs_inventory(root))
+            navigation = root / 'apps/docs/src/lib/navigation-data.ts'
+            navigation.parent.mkdir(parents=True)
+            navigation.write_text('generated', encoding='utf-8')
+            with self.assertRaisesRegex(RuntimeError, 'navigation-data.ts'):
+                ci.check_docs_parity(before, ci.docs_inventory(root))
+            navigation.unlink()
             page.write_text('generated change', encoding='utf-8')
             with self.assertRaisesRegex(RuntimeError, 'page.md'):
                 ci.check_docs_parity(before, ci.docs_inventory(root))
@@ -643,6 +665,9 @@ try {
         for path in sorted((ci.ROOT / '.github/workflows').glob('*.y*ml')):
             for ref in re.findall(r'uses:\s*(\./[^\s#]+)', path.read_text(encoding='utf-8-sig')):
                 target = ci.ROOT / ref
+                # CodeQL's embedded query config also uses `uses:` for query packs.
+                if ref.startswith('./.github/codeql/queries/') and (target / 'qlpack.yml').is_file():
+                    continue
                 if not (target.is_file() or any((target / name).is_file() for name in ('action.yml', 'action.yaml', 'Dockerfile'))):
                     missing.append(f'{path.name}: {ref}')
         self.assertEqual(missing, [])

@@ -597,14 +597,12 @@ class HindsightMemoryProvider(MemoryProvider):
         if private is None:
             private = self.read_only
         if private:
-            from agent.incognito import incognito_scope
             from .private_reads import PrivateReadClient
-            with incognito_scope(True, getattr(self, "_session_id", None)):
-                client = PrivateReadClient(base_url=self._api_url, api_key=self._api_key,
-                                           timeout=float(self._timeout or _DEFAULT_TIMEOUT),
-                                           session_id=str(getattr(self, "_session_id", "") or ""),
-                                           epoch=getattr(self, "_privacy_epoch", 0))
-                return self._run_sync(operation(client), timeout=timeout)
+            client = PrivateReadClient(base_url=self._api_url, api_key=self._api_key,
+                                       timeout=float(self._timeout or _DEFAULT_TIMEOUT),
+                                       session_id=str(getattr(self, "_session_id", "") or ""),
+                                       epoch=getattr(self, "_privacy_epoch", 0))
+            return self._run_sync(operation(client), timeout=timeout)
         deadline = None if timeout is None else time.monotonic() + timeout
         try:
             return self._run_sync(operation(self._get_client()), keep_pending=keep_pending, timeout=timeout)
@@ -630,8 +628,7 @@ class HindsightMemoryProvider(MemoryProvider):
         self._shutting_down.clear()
         # The dispatcher outlives its initiating turn. Each job below carries its
         # own provenance, while the dispatcher keeps the owning profile/secrets.
-        from agent.incognito import shared_worker_context
-        thread = shared_worker_context().run(spawn_context_thread, self._writer_loop, name="hindsight-writer")
+        thread = spawn_context_thread(self._writer_loop, name="hindsight-writer")
         thread._census_started_ns = time.monotonic_ns()  # Disambiguate replacement writers and reused OS IDs.
         self._writer_thread = self._sync_thread = thread
         thread.start()
@@ -1638,7 +1635,7 @@ class HindsightMemoryProvider(MemoryProvider):
 
     def _tool_retain(self, args: dict) -> str:
         if self.read_only:
-            return tool_error("Memory writes are disabled in incognito mode.")
+            return tool_error("Memory writes are disabled in read-only mode.")
         content, context = args["content"], args.get("context")
         item = self._build_retain_kwargs(content, context=context, tags=args.get("tags"),
                                          occurred_at=args.get("occurred_at"))
@@ -1703,7 +1700,7 @@ class HindsightMemoryProvider(MemoryProvider):
         if self._mode == "disabled":
             return tool_error("Hindsight is disabled (local runtime unavailable).")
         if self.read_only and tool_name == "hindsight_retain":
-            return tool_error("Memory writes are disabled in incognito mode.")
+            return tool_error("Memory writes are disabled in read-only mode.")
         if self._cron_skipped and tool_name == "hindsight_retain":
             return tool_error("Hindsight retain is disabled in cron context.")
         if tool_name not in self._TOOL_HANDLERS:

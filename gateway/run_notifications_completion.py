@@ -41,7 +41,7 @@ def place_owner_screen_note(text: str) -> str:
     """Add OWNER_SCREEN_NOTE inside the generated payload (else ahead of the provenance footer), so
     boundary helpers never read the note as human text and a busy-session fold can still strip the footer."""
     from gateway.run_notifications import INTERNAL_NOTIFICATION_FOOTER
-    from tools.process_registry_notifications import PROCESS_NOTIFICATION_END
+    from agent.completion_notices.rendering import PROCESS_NOTIFICATION_END
     payload, boundary, after = text.rpartition(f"\n{PROCESS_NOTIFICATION_END}")
     if boundary:
         return f"{payload}\n{OWNER_SCREEN_NOTE}{boundary}{after}"
@@ -60,7 +60,7 @@ def _legacy_forced_reply_suffix() -> re.Pattern:
     one segment of a busy-session fold (the next segment opens with a notice, or the fold's own footer
     closes the wake). The same words anywhere inside a payload are output, not an instruction."""
     from gateway.run_notifications import _INTERNAL_NOTIFICATION_FOOTERS
-    from tools.process_registry_notifications import PROCESS_NOTICE_OPENERS
+    from agent.completion_notices.rendering import PROCESS_NOTICE_OPENERS
     footers = "|".join(re.escape(footer) for footer in _INTERNAL_NOTIFICATION_FOOTERS)
     openers = "|".join(re.escape(opener) for opener in PROCESS_NOTICE_OPENERS)
     return re.compile(f"({footers}){re.escape(_LEGACY_FORCED_REPLY_NOTE)}"
@@ -276,7 +276,7 @@ class GatewayNotificationsMixin:
         warned.discard(key)
         evt.pop("_no_transport", None)
         if not adapter_supports_push(adapter):
-            ensure = getattr(adapter, "_ensure_session_db", None)
+            ensure = getattr(adapter, "_ensure_store", None)
             try:
                 if not callable(ensure) or await asyncio.to_thread(ensure) is None:
                     return False
@@ -312,7 +312,7 @@ class GatewayNotificationsMixin:
             claim.delegation_id = str(evt.get("delegation_id") or "")
             if claim.delegation_id:
                 try:
-                    from tools.async_delegation import claim_event_delivery, defer_completion_delivery
+                    from agent.subagents.background import claim_event_delivery, defer_completion_delivery
                     claim_id = f"gateway:{id(self)}:{__import__('uuid').uuid4().hex}"
                     def _defer_claim(token):
                         if token:
@@ -379,7 +379,7 @@ class GatewayNotificationsMixin:
         event is the default profile's or the scope is already installed).
 
         The pre-flight (``_classify_completion_target`` → ``_session_db``) and every durable-ledger op
-        (``tools.async_delegation`` → ``get_hermes_home()/state.db``) resolve from the ambient scope.
+        (``agent.subagents.background`` → ``get_hermes_home()/state.db``) resolve from the ambient scope.
         The supervised ``_async_delegation_watcher`` and startup-recovered process watchers run under
         the ROOT scope, so a secondary profile's completion was looked up in the DEFAULT profile's
         state.db — classified ``terminal`` and dropped, its ledger row stranded ``pending`` forever."""
@@ -453,7 +453,7 @@ class GatewayNotificationsMixin:
         from gateway.run_notifications import asyncio
         from gateway.session_local_recovery import restore_completion_route
         from gateway.wake import WakeNotAccepted
-        from tools.process_registry_notifications import should_surface_notification
+        from agent.completion_notices.rendering import should_surface_notification
         if not should_surface_notification(evt):
             return None  # Suppressed noise is terminal, not a consumed process result.
         if cleanup_state is not None:
@@ -569,7 +569,7 @@ class GatewayNotificationsMixin:
             self._detach_batch_flush(tasks, releases, key, current_task, release)
             # The agent may have read a held result with process(wait/log) during the window: that
             # consumed it, so it no longer wakes anyone (the watcher's own pre-enqueue rule).
-            from tools.process_registry import process_registry
+            from terminal_backends.process_registry import process_registry
             consumed = [e for e in entries if process_registry.is_completion_consumed(str(e[1].get("session_id") or ""))]
             if consumed:
                 self._settle_batch_waiters(consumed, None)
@@ -698,7 +698,7 @@ class GatewayNotificationsMixin:
 
     @staticmethod
     def _requeue_completion_events(events: list[dict]) -> None:
-        from tools.process_registry import process_registry
+        from terminal_backends.process_registry import process_registry
         for evt in events:
             process_registry.completion_queue.put(evt)
 
@@ -753,7 +753,7 @@ class GatewayNotificationsMixin:
         if scope is None:
             return None
         async with scope:
-            from tools.process_registry_notifications import should_surface_notification
+            from agent.completion_notices.rendering import should_surface_notification
             if not should_surface_notification(evt):
                 return None
         self._ensure_completion_batch_state()

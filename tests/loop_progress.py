@@ -58,14 +58,14 @@ class LoopProgressProbe:
         self.proven += 1
 
     def slow_writes(self, monkeypatch, what: str) -> None:
-        """From now on, hold every ``SessionDB`` write (its ``_execute_write`` choke point) here."""
-        from hermes_state import SessionDB
-        real = SessionDB._execute_write
+        """From now on, hold every ``StoreHolder`` write, the storage choke point used by the gateway."""
+        from persistence.sqlite._holder import StoreHolder
+        real = StoreHolder._execute_write
 
         def held(db, *args, **kwargs):
             self.hold(what)
             return real(db, *args, **kwargs)
-        monkeypatch.setattr(SessionDB, '_execute_write', held)
+        monkeypatch.setattr(StoreHolder, '_execute_write', held)
 
     async def measured(self, what: str, timeout: float = 30.0) -> None:
         """Wait until a slowed call has proved or failed progress (call from a coroutine on ``loop``)."""

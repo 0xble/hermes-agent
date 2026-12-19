@@ -3,9 +3,18 @@ import asyncio
 
 import pytest
 
-from hermes_state_runtime import ADMISSION_QUEUE_MAX, list_session_admissions
+from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX
 from tests.gateway.test_synthetic_native_admission import native_chat
+from tests.fixtures.storage_holder import raw_holder
 
+
+
+def list_session_admissions(authority, *, session_id, pending_only=True):
+    """The session's admissions as row dicts, read through the authority's storage interface handle."""
+    from gateway.session_authority import admission_row
+    from gateway.session_persistence import authority_persistence
+    return [admission_row(row) for row in authority_persistence(authority).admissions.list(
+        session_id=session_id, pending_only=pending_only)]
 
 def inject(runner, key, text, correlation_id="relay-note"):
     return runner._schedule_plugin_message_injection(
@@ -32,15 +41,15 @@ async def test_queue_refusal_is_retryable_but_admitted_delayed_work_is_not(nativ
     refused = await inject(runner, key, "keyed relay note")
     assert refused.refused and refused.safe_to_retry
     assert refused.reason == "queue_full" and refused.correlation_id == "relay-note"
-    rows = list_session_admissions(authority.db, session_id=entry.session_id)
+    rows = list_session_admissions(authority, session_id=entry.session_id)
     assert len(rows) == ADMISSION_QUEUE_MAX
     assert all("keyed relay note" not in str(row["payload"]) for row in rows)
-    authority.db._execute_write(lambda conn: conn.execute(
+    raw_holder(authority.persistence)._execute_write(lambda conn: conn.execute(
         "UPDATE session_admissions SET status='terminal' WHERE admission_id=?", (rows[0]["admission_id"],)))
     accepted = await inject(runner, key, "keyed relay note")
     assert accepted.accepted and accepted.reason == "adopted" and accepted.admission_id
     assert not accepted.refused and not accepted.safe_to_retry
-    rows = list_session_admissions(authority.db, session_id=entry.session_id)
+    rows = list_session_admissions(authority, session_id=entry.session_id)
     assert sum("keyed relay note" in str(row["payload"]) for row in rows) == 1
     assert len(turns) == 1  # admission is acknowledged without waiting for execution
 
@@ -81,7 +90,7 @@ async def test_dispatch_observation_never_turns_possible_commit_into_refusal(nat
         result = await handle
         assert result.accepted and result.admission_id and result.correlation_id == "relay-note"
     entry = runner.session_store.lookup_by_session_key(key)
-    assert len(list_session_admissions(authority.db, session_id=entry.session_id)) == 1
+    assert len(list_session_admissions(authority, session_id=entry.session_id)) == 1
     release.set()
 
 
@@ -112,10 +121,10 @@ async def test_pre_admission_refusal_reason_matches_route(native_chat, monkeypat
         target = {"keyless": True}
     else:
         target = {"origin": {"platform": "not-a-real-platform"}}
-    before = list_session_admissions(authority.db, session_id=entry.session_id)
+    before = list_session_admissions(authority, session_id=entry.session_id)
     handle = runner._schedule_plugin_message_injection(
         **target, content="must-not-land", plugin_id="relay", await_dispatch=True)
     result = await handle
     assert result.reason == reason
     assert result.refused and result.safe_to_retry and not result.indeterminate
-    assert list_session_admissions(authority.db, session_id=entry.session_id) == before
+    assert list_session_admissions(authority, session_id=entry.session_id) == before

@@ -23,6 +23,7 @@ from gateway.platforms.base import MessageEvent
 from gateway.run_turn_runner import TurnRunner
 from gateway.session import SessionEntry, SessionSource
 from gateway.turn_context import TurnContext
+from persistence_assembly import close_stores_under
 
 KEY = "agent:main:discord:group:1513247605675790346:117431298246705156"
 _ORIGIN = dict(
@@ -546,7 +547,7 @@ async def test_goal_continuation_keeps_channel_pin_through_session_authority(tmp
                 lambda: len(calls) >= want and not adapter._background_tasks and not adapter._session_tasks,
                 timeout=60, what=f"turn {want}")
     finally:
-        authority.db.close()
+        close_stores_under(authority.persistence.scope.profile_dir)
 
     assert [kw["channel_prompt"] for kw in calls] == ["Channel hint."] * 3
     pin = runner._peek_session_state(runner._session_key_for_source(source)).conversation.channel_pin
@@ -695,7 +696,7 @@ async def test_channel_override_turns_keep_one_cached_agent_and_the_pin(
     _TurnAgent.instances = 0
 
     runner = _make_runner(monkeypatch, config)
-    monkeypatch.setattr(gr, "_resolve_runtime_agent_kwargs", lambda: dict(runtime))
+    monkeypatch.setattr(gr, "_resolve_runtime_agent_kwargs", lambda *_a: dict(runtime))
     runner.session_store._entries = {}
 
     await _drive(runner, ((False, _human_source()), (True, _wake_source()), (False, _human_source())))
@@ -772,8 +773,6 @@ async def test_held_role_cache_lifetime_through_real_turns(monkeypatch, outcome)
     store.get_model_role.return_value = "fast"
     store.get_reasoning_override.return_value = None
     store.get_reasoning_override_scope.return_value = "session"
-    store.get_last_user_activity_at.return_value = None
-    store.get_attended_route_active.return_value = False
 
     runtime = {"api_key": "fake", "provider": "openrouter", "api_mode": "chat_completions"}
     monkeypatch.setattr(gr, "_resolve_runtime_agent_kwargs", lambda: dict(runtime))
@@ -781,7 +780,7 @@ async def test_held_role_cache_lifetime_through_real_turns(monkeypatch, outcome)
         gr, "_resolve_runtime_agent_kwargs_for_provider",
         lambda provider, **kw: dict(runtime, provider=provider),
     )
-    monkeypatch.setattr(gr, "_credential_pool_for_provider", lambda provider: None)
+    monkeypatch.setattr(gr, "_credential_pool_for_provider", lambda provider, target_model=None, base_url=None: None)
     created = []
     seen = []
 
@@ -797,12 +796,11 @@ async def test_held_role_cache_lifetime_through_real_turns(monkeypatch, outcome)
         def run_conversation(self, *args, **kwargs):
             # Exercise the callbacks wired by TurnRunner, without sending a provider request.
             self._gateway_before_api_call(None)
-            self._gateway_after_preflight(None)
             seen.append({
                 "agent": self,
                 "model": self.model,
                 "provider": self.provider,
-                "decision": self._gateway_attended_decision,
+                "role_model": self._gateway_role_model,
                 "prompt": self.ephemeral_system_prompt,
                 "pin": runner._peek_session_state(KEY).conversation.ephemeral_pin,
             })
@@ -830,7 +828,7 @@ async def test_held_role_cache_lifetime_through_real_turns(monkeypatch, outcome)
         first = seen[0]
         agent = first["agent"]
         assert (first["model"], first["provider"]) == ("first", "openrouter")
-        assert (first["decision"].reason, first["decision"].role) == ("role", "fast")
+        assert first["role_model"] == "first"
         assert first["pin"] is not None
         assert "Guild / #general" in first["prompt"]
         assert runner._session_model_override(KEY) is None
@@ -863,7 +861,7 @@ async def test_held_role_cache_lifetime_through_real_turns(monkeypatch, outcome)
             assert len(seen) == 2
             assert seen[1]["agent"] is not agent
             assert (seen[1]["model"], seen[1]["provider"]) == ("first", "openrouter")
-            assert (seen[1]["decision"].reason, seen[1]["decision"].role) == ("role", "fast")
+            assert seen[1]["role_model"] == "first"
     finally:
         if runner._executor is not None:
             runner._executor.shutdown(wait=True)

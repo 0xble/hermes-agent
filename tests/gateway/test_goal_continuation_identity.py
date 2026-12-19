@@ -8,8 +8,46 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from tests.gateway.test_session_control_watcher import _runner, state as _state_fixture
-state = _state_fixture
+from tests.gateway.test_session_control_watcher import _runner as _watcher_runner
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import append_message, ensure_session
+
+
+def _runner(state, **kwargs):
+    """The watcher's runner with the busy mixin's follow-up binding, which a drained follow-up turn runs under."""
+    from types import MethodType
+    from gateway.run_busy import GatewayBusySessionMixin
+    from gateway.run_inbound import GatewayInboundMixin
+    from gateway.config import Platform
+    runner = _watcher_runner(state, **kwargs)
+    runner._authorization_home_for_source = lambda source: None
+    runner._is_user_authorized_for_source = lambda source: source.platform == Platform.TELEGRAM
+    for method in ("_follow_up_turn_scope", "_carry_over_event", "_follow_up_turn_event",
+                   "_rotate_durable_active_turn", "_turn_resume_skipped"):
+        setattr(runner, method, MethodType(getattr(GatewayBusySessionMixin, method), runner))
+    runner._reply_is_private = MethodType(GatewayInboundMixin._reply_is_private, runner)
+    return runner
+
+
+@pytest.fixture
+def state(tmp_path, monkeypatch):
+    """The goal store: a storage interface handle on the profile's state.db with the requester and target
+    sessions, cached as the goals' handle."""
+    from hermes_cli import goals
+    from persistence_assembly import open_persistence, profile_scope
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    goals._DB_CACHE.clear()
+    db = open_persistence(profile_scope(home=home))
+    for sid in ("requester", "target"):
+        ensure_session(db, sid, "telegram", profile_name="default", chat_id=sid,
+                       chat_type="private", session_key=f"agent:main:telegram:dm:{sid}")
+    goals._DB_CACHE[str(home)] = db
+    yield db
+    goals._DB_CACHE.clear()
+    db.close()
 
 
 async def _control_event(runner, record):
@@ -45,9 +83,9 @@ async def _post_turn_event(runner):
     runner._defer_goal_status_notice_after_delivery = AsyncMock()
     # The automatic turn did real (non-read-only) work, so it continues instead of
     # parking on the quiet no-progress ladder.
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "work remains", False, None, False)), \
-            patch("hermes_cli.goals._evidence_only_read_only_status", return_value=False), \
-            patch("hermes_cli.goals._goal_progress_fingerprint", side_effect=lambda _e: uuid.uuid4().hex):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "work remains", False, None, False)), \
+            patch("hermes_cli.goals.manager._evidence_only_read_only_status", return_value=False), \
+            patch("hermes_cli.goals.manager._goal_progress_fingerprint", side_effect=lambda _e: uuid.uuid4().hex):
         await runner._post_turn_goal_continuation(
             session_entry=runner.target, source=runner.target.origin, final_response="partial progress",
         )
@@ -71,7 +109,7 @@ def _apply(state, action, **payload):
     from hermes_cli import session_controls
 
     quote = f"Please {action} the target goal immediately"
-    state.append_message("requester", "user", quote)
+    append_message(state, "requester", "user", quote)
     result = session_controls.apply_control(
         "goal", action, "target", requester_sid="requester", user_quote=quote, payload=payload,
     )
@@ -219,8 +257,8 @@ async def test_goal_continuation_rebinds_to_compression_child_after_rotation(sta
     runner = _runner(state)
     GoalManager("target").set("same objective")
     event = await _post_turn_event(runner)
-    state.end_session("target", "compression")
-    state.create_session(
+    state.sessions.end("target", "compression")
+    ensure_session(state,
         "compression-child", "telegram", parent_session_id="target", profile_name="default",
         chat_id="target", chat_type="private", session_key="agent:main:telegram:dm:target",
     )
@@ -260,8 +298,8 @@ async def test_loop_wake_rebinds_to_compression_child_after_rotation(state):
     assert manager.fire_tick()
     event_metadata = loop_wake_metadata("target", manager.state)
 
-    state.end_session("target", "compression")
-    state.create_session(
+    state.sessions.end("target", "compression")
+    ensure_session(state,
         "compression-child", "telegram", parent_session_id="target", profile_name="default",
         chat_id="target", chat_type="private", session_key="agent:main:telegram:dm:target",
     )
@@ -276,8 +314,8 @@ def _rotate_wake(state, kind, *, parent="target", child="compression-child",
     from hermes_cli.goals import migrate_goal_to_session
     from hermes_cli.loops import migrate_loop_to_session
 
-    state.end_session(parent, reason)
-    state.create_session(child, "telegram", parent_session_id=parent,
+    state.sessions.end(parent, reason)
+    ensure_session(state, child, "telegram", parent_session_id=parent,
                          model_config={marker: parent} if marker else None,
                          profile_name="default", chat_id="target", chat_type="private",
                          session_key="agent:main:telegram:dm:target")
@@ -438,7 +476,7 @@ async def test_compression_wake_rejects_noncontinuation_rebind(state, kind, boun
     child = _rotate_wake(state, kind, reason="session_reset" if boundary == "reset" else "compression",
                          marker=marker)
     if boundary == "unrelated":
-        state.create_session("resumed", "telegram")
+        ensure_session(state, "resumed", "telegram")
         child = "resumed"
     event.metadata.update(gateway_session_strict=True, gateway_session_id="target",
                           gateway_session_key=runner.target.session_key)
@@ -486,7 +524,7 @@ async def test_compression_wake_walks_only_bounded_continuation_edges(state, kin
         if boundary == "inherited":
             # Real compression copies model_config, so a marker for some older branch root
             # must not be confused with a fork from the immediate parent being walked.
-            state._execute_write(lambda conn, sid=parent: conn.execute(
+            raw_holder(state)._execute_write(lambda conn, sid=parent: conn.execute(
                 "UPDATE sessions SET model_config = ? WHERE id = ?",
                 ('{"_branched_from": "older-root"}', sid)))
     original = dict(event.metadata)
@@ -518,9 +556,9 @@ async def test_compression_loop_requires_same_readable_live_tick(state, change):
         manager._save()
         manager.fire_tick()
     elif change == "missing":
-        state._execute_write(lambda conn: conn.execute("DELETE FROM state_meta WHERE key = ?", (f"loop:{child}",)))
+        raw_holder(state)._execute_write(lambda conn: conn.execute("DELETE FROM state_meta WHERE key = ?", (f"loop:{child}",)))
     else:
-        state.set_meta(f"loop:{child}", "unreadable")
+        state.state_meta.set(f"loop:{child}", "unreadable")
     original = dict(event.metadata)
     assert not loop_wake_is_current(event.metadata, child)
     assert event.metadata == original
@@ -545,7 +583,7 @@ async def _execute_continuation(runner, state, tmp_path, event, path):
         from gateway.session import AsyncSessionStore, SessionStore
 
         store = SessionStore(tmp_path / "gateway-sessions", GatewayConfig())
-        store._db = state
+        store._db, store._persistence_beside = state, lambda pinned: pinned
         runner.session_store = store
         runner.async_session_store = AsyncSessionStore(store)
         runner._hmwa_resolve_session = MethodType(GatewayTurnMixin._hmwa_resolve_session, runner)
@@ -767,7 +805,8 @@ async def test_idle_continuation_cannot_enter_replacement_conversation(
 
     runner = _runner(state)
     store = SessionStore(tmp_path / "gateway-sessions", GatewayConfig())
-    store._db = state  # Documented pin: route rows and goals share the fixture's SessionDB.
+    # Documented pin: route rows and goals share the fixture's store handle.
+    store._db, store._persistence_beside = state, lambda pinned: pinned
     runner.session_store = store
     runner.async_session_store = AsyncSessionStore(store)
     runner._hmwa_resolve_session = MethodType(GatewayTurnMixin._hmwa_resolve_session, runner)
@@ -791,7 +830,7 @@ async def test_idle_continuation_cannot_enter_replacement_conversation(
         if route_change == "new":
             replacement = store.reset_session(entry.session_key)
         elif route_change == "resume":
-            state.create_session("resumed", source="telegram")
+            ensure_session(state, "resumed", source="telegram")
             replacement = store.switch_session(entry.session_key, "resumed")
         else:
             replacement = entry
@@ -844,7 +883,7 @@ async def test_superseded_continuation_turn_is_not_judged_against_the_new_goal(s
     runner._final_text_for_post_turn_hooks = lambda result, event=None: "finished the old objective"
     runner._is_user_turn_event = lambda event: False
     runner._post_turn_loop_completion = AsyncMock()
-    judge = patch("hermes_cli.goals.judge_goal", return_value=("done", "old work done", True, None, False))
+    judge = patch("hermes_cli.goals.manager.judge_goal", return_value=("done", "old work done", True, None, False))
     with judge as judged:
         await runner._run_post_turn_hooks(
             agent_result={"final_response": "finished the old objective"},
@@ -878,10 +917,10 @@ async def test_post_turn_judges_the_terminal_queued_turn_not_the_chain_head(stat
     manager = GoalManager("target")
     manager.state.last_automatic_continuation_at = 0.0
     manager._save()
-    with patch("hermes_cli.goals.judge_goal",
+    with patch("hermes_cli.goals.manager.judge_goal",
                return_value=("continue", "work remains", False, None, False)) as judged, \
-            patch("hermes_cli.goals._evidence_only_read_only_status", return_value=False), \
-            patch("hermes_cli.goals._goal_progress_fingerprint", side_effect=lambda _e: uuid.uuid4().hex):
+            patch("hermes_cli.goals.manager._evidence_only_read_only_status", return_value=False), \
+            patch("hermes_cli.goals.manager._goal_progress_fingerprint", side_effect=lambda _e: uuid.uuid4().hex):
         await runner._run_post_turn_hooks(
             agent_result={"final_response": "progress on the new objective"},
             source=runner.target.origin, is_internal=True, event=head,
@@ -1065,8 +1104,8 @@ async def _fire_then_compress(runner, state, prompt):
     manager._save()
     real_fire = LoopManager.fire_tick
 
-    def fire_then_compress(self, run_generation=0, *, can_claim=None):
-        wakeup = real_fire(self, run_generation, can_claim=can_claim)
+    def fire_then_compress(self, run_generation=0, *, can_claim=None, queued=False):
+        wakeup = real_fire(self, run_generation, can_claim=can_claim, queued=queued)
         _rotate_wake(state, "loop")  # compression lands between the claim and admission
         return wakeup
 
@@ -1206,7 +1245,7 @@ async def test_admission_still_drops_wake_superseded_by_user_or_non_compression(
         elif change == "stop_child":
             LoopManager(child).clear()
         else:
-            state.create_session("stale-sibling", "telegram", parent_session_id="target",
+            ensure_session(state, "stale-sibling", "telegram", parent_session_id="target",
                                  profile_name="default", chat_id="target", chat_type="private",
                                  session_key="agent:main:telegram:dm:target")
     runner.adapter.handle_message = AsyncMock()
@@ -1254,7 +1293,7 @@ async def test_ineligible_goal_does_not_probe_topic_after_turn(state, monkeypatc
     runner._enqueue_fifo = lambda key, event, adapter: adapter._pending_messages.update({key: event})
     lookup = _topic_lookup(runner, monkeypatch, [{"id": 42, "closed": False}])
 
-    with patch("hermes_cli.goals.judge_goal") as judge:
+    with patch("hermes_cli.goals.manager.judge_goal") as judge:
         await runner._post_turn_goal_continuation(
             session_entry=runner.target, source=runner.target.origin, final_response="ordinary reply",
             goal_instance=-1 if goal_state == "superseded" else None,
@@ -1334,7 +1373,7 @@ async def test_retired_topic_post_turn_preserves_goal_without_judging(state, mon
     runner._enqueue_fifo = lambda *args: queued.append(args)
     lookup = _topic_lookup(runner, monkeypatch, [])
 
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "work remains", False, None, False)) as judge:
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "work remains", False, None, False)) as judge:
         await runner._post_turn_goal_continuation(
             session_entry=runner.target, source=runner.target.origin, final_response="partial progress",
         )

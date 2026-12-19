@@ -1,14 +1,6 @@
-"""Every outbound Telegram path honours one per-chat flood window.
-
-Upstream arms and consults the window only on the text send path. Edits, typing indicators and
-media uploads keep firing requests into a penalty the server is already applying, which lengthens
-the penalty that is delaying the real answer. Media additionally had no RetryAfter handling at all,
-so a rate-limited attachment surfaced as "couldn't deliver the file attachment" and was never
-retried.
-"""
+"""Sends, edits, media and auxiliary calls share Telegram retry deadlines."""
 
 import asyncio
-import sqlite3
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -92,14 +84,15 @@ async def test_rich_flood_refuses_following_send_for_full_server_wait(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_flood_deadline_survives_adapter_replacement(tmp_path):
-    first = _adapter()
-    first._update_receipt_dir = tmp_path
+async def test_flood_deadline_survives_adapter_replacement(tmp_path, caplog):
+    from tests.gateway.test_telegram_flood_cooldown_restart import _adapter as scoped_adapter, _flush
+    first = scoped_adapter(tmp_path)
     first._record_send_flood_cooldown("4242", 3600.0)
-
-    replacement = _adapter()
-    replacement._update_receipt_dir = tmp_path
-    replacement._bot.send_message = AsyncMock()
+    first._record_send_flood_cooldown("4242", 15.0)
+    await _flush(first)
+    warnings = [message for message in caplog.messages if "Telegram chat 4242 refused" in message]
+    assert len(warnings) == 1 and "retry_after=3600.000s (until " in warnings[0]
+    replacement = scoped_adapter(tmp_path)
     refused = await replacement.send("4242", "reply after restart")
 
     assert refused.error.startswith("flood_control:")
@@ -109,14 +102,12 @@ async def test_flood_deadline_survives_adapter_replacement(tmp_path):
 
 @pytest.mark.asyncio
 async def test_persisted_flood_deadline_expires(tmp_path):
-    first = _adapter()
-    first._update_receipt_dir = tmp_path
+    from tests.gateway.test_telegram_flood_cooldown_restart import _adapter as scoped_adapter, _flush
+    first = scoped_adapter(tmp_path)
     first._record_send_flood_cooldown("4242", 0.02)
+    await _flush(first)
     await asyncio.sleep(0.03)
-
-    replacement = _adapter()
-    replacement._update_receipt_dir = tmp_path
-    replacement._bot.send_message = AsyncMock(return_value=MagicMock(message_id=7))
+    replacement = scoped_adapter(tmp_path)
     result = await replacement.send("4242", "after the deadline")
 
     assert result.success is True
@@ -124,39 +115,19 @@ async def test_persisted_flood_deadline_expires(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_flood_deadline_uses_durable_fallback_when_sqlite_write_fails(tmp_path, monkeypatch):
-    first = _adapter()
-    first._update_receipt_dir = tmp_path
-    monkeypatch.setattr(
-        "plugins.platforms.telegram.flood_state.record_deadline",
-        lambda *_args: (_ for _ in ()).throw(sqlite3.OperationalError("busy")),
-    )
-    first._record_send_flood_cooldown("4242", 3600.0)
-
-    replacement = _adapter()
-    replacement._update_receipt_dir = tmp_path
-    replacement._bot.send_message = AsyncMock()
-    refused = await replacement.send("4242", "after replacement")
-
-    assert refused.error.startswith("flood_control:")
+async def test_persistence_failure_keeps_the_server_deadline_and_a_later_flush_recovers(tmp_path, monkeypatch):
+    from tests.gateway.test_telegram_flood_cooldown_restart import _adapter as scoped_adapter, _flush
+    adapter = scoped_adapter(tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr("utils.atomic_json_write", MagicMock(side_effect=OSError("busy")))
+        adapter._record_send_flood_cooldown("4242", 3600)
+        await _flush(adapter)
+    refused = await adapter.send("4242", "a later answer")
     assert refused.retry_after > 3500
-    replacement._bot.send_message.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_flood_storage_read_error_refuses_outbound_request(tmp_path, monkeypatch):
-    adapter = _adapter()
-    adapter._update_receipt_dir = tmp_path
-    adapter._bot.send_message = AsyncMock()
-    monkeypatch.setattr(
-        "plugins.platforms.telegram.flood_state.remaining_seconds",
-        lambda *_args: (_ for _ in ()).throw(sqlite3.DatabaseError("corrupt")),
-    )
-
-    refused = await adapter.send("4242", "answer")
-
-    assert refused.error.startswith("flood_control:")
     adapter._bot.send_message.assert_not_awaited()
+    adapter._record_send_flood_cooldown("9999", 30)
+    await _flush(adapter)
+    assert scoped_adapter(tmp_path)._send_flood_cooldown_remaining("4242") > 3500
 
 
 @pytest.mark.asyncio
@@ -533,7 +504,7 @@ def test_timedelta_retry_after_keeps_the_full_penalty():
 
 @pytest.mark.asyncio
 async def test_album_reports_the_platform_penalty_beyond_the_local_window_cap(monkeypatch):
-    """The per-chat window caps at 300s; the album result must still carry Telegram's full deadline."""
+    """Album fallback must report Telegram's full deadline."""
     adapter = _adapter()
     monkeypatch.setattr("plugins.platforms.telegram.adapter.asyncio.sleep", AsyncMock())
     adapter._bot.send_media_group = AsyncMock(side_effect=_FloodError(3600.0))
@@ -594,21 +565,17 @@ async def test_drafts_controls_and_deletes_share_known_flood_window():
     adapter._status_message_ids = {("4242", "topic", "status"): "77"}
     adapter._should_attempt_rich_draft = lambda _content: False
     result = await adapter.send_draft("4242", 1, "preview")
-    assert result.error.startswith("flood_control:") and result.retry_after > 0
+    assert result.success and result.raw_response == {"skipped": True} and result.retry_after > 0
     result = await adapter._send_prompt("probe", "4242", {}, lambda: ("control", None, None))
     assert result.error.startswith("flood_control:") and result.retry_after > 0
-    assert await adapter.delete_message("4242", "77") is False
+    assert await adapter.delete_message_confirmed("4242", "77") is False
     adapter._bot.send_message_draft.assert_not_awaited()
     adapter._bot.send_message.assert_not_awaited()
     adapter._bot.delete_message.assert_not_awaited()
     assert "77" in adapter._status_message_ids.values()
-    # The refusal did not erase ownership; cleanup can retry after the deadline.
-    # A draft queued behind another outbound call must recheck the newly armed window.
-    async with adapter._chat_send_lock("4242"):
-        queued = asyncio.create_task(adapter.send_draft("4242", 2, "later preview"))
-        await asyncio.sleep(0)
-        adapter._record_send_flood_cooldown("4242", 90)
-    assert (await queued).error.startswith("flood_control:")
+    # A skipped frame must not trigger a fallback to another Telegram transport.
+    later = await adapter.send_draft("4242", 2, "later preview")
+    assert later.success and later.raw_response == {"skipped": True} and later.retry_after > 0
     adapter._bot.send_message_draft.assert_not_awaited()
 
 
@@ -626,7 +593,7 @@ async def test_auxiliary_outbound_flood_arms_other_surfaces_without_fallback(sur
     adapter._bot.delete_message = AsyncMock(side_effect=refusal)
     if surface in ("draft", "rich_draft"):
         result = await adapter.send_draft("4242", 1, "preview")
-        assert result.error.startswith("flood_control:") and result.retry_after > 0
+        assert result.success and result.raw_response == {"skipped": True} and result.retry_after > 0
         if surface == "rich_draft":
             adapter._bot.send_message_draft.assert_not_awaited()
     elif surface == "control":

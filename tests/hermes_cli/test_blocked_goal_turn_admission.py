@@ -18,7 +18,7 @@ def blocked_cli(monkeypatch):
     goals._DB_CACHE.clear()
     mgr = GoalManager("cli-repair", default_max_turns=5)
     mgr.set("finish the repair")
-    with patch("hermes_cli.goals.judge_goal", return_value=("blocked", "needs user input", False, None, False)):
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("blocked", "needs user input", False, None, False)):
         mgr.evaluate_after_turn("Please supply the missing input.")
     cli = HermesCLI.__new__(HermesCLI)
     cli.session_id = mgr.session_id
@@ -70,7 +70,7 @@ def test_repair_is_active_during_cli_run_even_when_it_fails(blocked_cli, outcome
     assert observed[0].max_turns == before.max_turns
     # Completion must not revive a NEW pause made during this run.
     cli.conversation_history.append({"role": "assistant", "content": "" if outcome == "raise" else "repair underway"})
-    with patch("hermes_cli.goals.judge_goal", return_value=("continue", "more work", False, None, False)) as judge:
+    with patch("hermes_cli.goals.manager.judge_goal", return_value=("continue", "more work", False, None, False)) as judge:
         cli._maybe_continue_goal_after_turn()
     if outcome in {"blocked-again", "stop"}:
         assert mgr.state.status == "paused"
@@ -91,7 +91,7 @@ def test_repair_is_active_during_cli_run_even_when_it_fails(blocked_cli, outcome
     "goal", "heartbeat", "loop", "notification", "batch", "watch", "multimodal",
 ])
 def test_cli_non_user_or_rejected_input_cannot_revive(blocked_cli, case):
-    from tools.process_registry_notifications import (
+    from agent.completion_notices.rendering import (
         ProcessNotificationBatch, format_process_notification,
     )
 

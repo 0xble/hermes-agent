@@ -32,8 +32,6 @@ def flooded(monkeypatch, tmp_path):
     # Shrink the inline cap so a 0.2 s penalty counts as "long": the deferred path runs in real time.
     monkeypatch.setattr(tg_adapter, "_FLOOD_INLINE_WAIT_CAP_SECS", 0.05)
     adapter = TelegramAdapter(PlatformConfig(enabled=True, token="fake-token"))
-    # Isolate flood deferral from the pacing gap, which also floors the inline wait cap.
-    adapter._telegram_chat_outbound_slot_secs = 0.0
     adapter._bot = SimpleNamespace(send_document=AsyncMock(), send_message=AsyncMock())
     adapter.send = AsyncMock()  # any text notice would land here
     doc = tmp_path / "report.txt"
@@ -171,7 +169,7 @@ async def test_flood_on_downloaded_image_upload_defers_instead_of_text_fallback(
     """URL send refused for a non-flood reason, then the downloaded-bytes upload is flood-refused:
     the image is re-sent natively after the window, never replaced by its URL as text."""
     adapter, _doc = flooded
-    from tools import url_safety
+    from utils import url_safety
 
     class _Resp:
         headers: dict = {}
@@ -217,7 +215,7 @@ async def test_flood_on_downloaded_image_upload_defers_instead_of_text_fallback(
 async def test_every_native_media_entry_waits_out_a_known_flood_window(flooded, tmp_path, monkeypatch):
     """A document's refusal arms the chat's window; a fresh voice clip, URL photo, animation and a
     queued sibling document then make no request inside it and each go out once after it."""
-    from tools import url_safety
+    from utils import url_safety
     monkeypatch.setattr(url_safety, "is_safe_url", lambda *a, **k: True)
     adapter, doc = flooded
     clip = tmp_path / "reply.ogg"

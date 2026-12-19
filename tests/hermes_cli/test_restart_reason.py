@@ -153,20 +153,21 @@ def test_rollback_restarts_the_fleet_so_it_needs_a_reason(home, monkeypatch):
 
 def test_programmatic_restart_records_the_cli_reason_or_none_given(home, monkeypatch):
     # /restart, an update pause and an idle restart call request_restart without a reason.
-    from gateway import drain_control, run_shutdown_handover as handover
+    from gateway import drain_control, restart_when_idle
+    from gateway.run_shutdown import GatewayShutdownMixin
     monkeypatch.setattr(drain_control, "open_restart_wait", lambda runner: None)
-    monkeypatch.setattr(handover.asyncio, "create_task", lambda coro: coro.close())
+    monkeypatch.setattr(restart_when_idle.asyncio, "create_task", lambda coro: coro.close())
 
     def runner():
         return SimpleNamespace(_client_owned=False, _restart_task_started=False, config=None,
                                _mark_api_runs_shutdown_requested=lambda: None)
 
     first = runner()
-    assert handover.request_restart(first) is True
+    assert GatewayShutdownMixin.request_restart(first) is True
     assert first._restart_reason == rr.NO_REASON == rr.noted()
     rr.record("rotate keys", "gateway restart", by="claude-code")
     second = runner()
-    handover.request_restart(second)
+    GatewayShutdownMixin.request_restart(second)
     assert second._restart_reason == "rotate keys (requested by claude-code)" == rr.noted()
 
 

@@ -17,14 +17,14 @@ from tests.waiting import wait_until
 
 
 def _unit_rows():
-    from tools.async_delegation import _DB_LOCK, _transaction
+    from agent.subagents.background import _DB_LOCK, _transaction
     with _DB_LOCK, _transaction() as conn:
         return {row[0] for row in conn.execute("SELECT delegation_id FROM async_delegations")}
 
 
 def _prune_everything_ordinary(monkeypatch):
     """The ordinary history cap at 0: every row not protected by a retention rule is deleted."""
-    import tools.async_delegation as ad
+    import agent.subagents.background as ad
     monkeypatch.setattr(ad, "_MAX_RETAINED_COMPLETED", 0)
     ad._prune_durable_records()
 
@@ -49,12 +49,12 @@ class _Held(_ScriptedModel):
 
 
 def _resume(parent, delegation_id):
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
     return json.loads(delegate_task(action="resume", subagent_id=delegation_id, parent_agent=parent))
 
 
 def test_pruning_skips_a_delegation_whose_child_is_waiting_claimed_or_running_an_automatic_resume(tmp_path, monkeypatch):
-    from tools.delegate_tool_auto_resume import _claim, tick
+    from agent.subagents.auto_resume import _claim, tick
 
     _enable()
     parent, dispatched = _parent(), []
@@ -70,7 +70,7 @@ def test_pruning_skips_a_delegation_whose_child_is_waiting_claimed_or_running_an
     assert unit in _unit_rows()  # claimed, resume not yet started: kept (the 2026-12-09 window)
 
     held = _Held()
-    from tools.delegate_tool_resumable import release
+    from agent.subagents.resumable import release
     release(parent, sid, {**record, "state": "resumable", "auto_promised": True})
     with patch("run_agent.AIAgent", side_effect=held):
         assert tick(_scheduler(parent, dispatched), capacity=3) == [sid]
@@ -83,7 +83,7 @@ def test_pruning_skips_a_delegation_whose_child_is_waiting_claimed_or_running_an
 
 
 def test_resume_by_the_old_id_names_the_live_child_not_no_durable_record(tmp_path, monkeypatch):
-    from tools.delegate_tool_auto_resume import tick
+    from agent.subagents.auto_resume import tick
 
     _enable()
     parent, dispatched = _parent(), []
@@ -108,7 +108,7 @@ def test_resume_by_the_old_id_names_the_live_child_not_no_durable_record(tmp_pat
         done = _completion(live_unit)
 
     # Its resumed run's completion names the old id, so the parent does not look for it.
-    from tools.process_registry_notifications import _format_async_delegation
+    from agent.completion_notices.rendering import _format_async_delegation
     assert done is not None
     text = _format_async_delegation(done)
     assert f"continued it as delegation {live_unit}" in text and unit in text, text
@@ -122,7 +122,7 @@ def test_pruning_keeps_every_earlier_id_while_a_resumed_child_waits_on_another_a
                                                                                               monkeypatch):
     """A resumed run that stops again and is promised one more automatic resume is waiting, not finished: the
     earlier unit ids it answers to must survive the ordinary cap for as long as it waits."""
-    from tools.delegate_tool_auto_resume import tick
+    from agent.subagents.auto_resume import tick
 
     _enable()
     parent, dispatched = _parent(), []
@@ -144,7 +144,7 @@ def test_a_stopped_automatic_run_answers_by_its_earlier_ids_but_leaves_its_own_i
                                                                                                     monkeypatch):
     """Once the automatic run stops, the ids the child moved on from still name where its work went. The stopped
     run's own id is the one its failure notice says to resume, so it reaches the retry and recovery claims."""
-    from tools.delegate_tool_auto_resume import tick
+    from agent.subagents.auto_resume import tick
 
     _enable()
     parent, dispatched = _parent(), []
@@ -168,7 +168,7 @@ def test_a_stopped_automatic_run_answers_by_its_earlier_ids_but_leaves_its_own_i
 
 def test_an_id_answers_with_the_live_run_after_the_child_gave_up_following_an_automatic_attempt(tmp_path, monkeypatch):
     """A child that ran an automatic resume and then gave up still has a run behind its earlier ids."""
-    from tools.delegate_tool_auto_resume import MAX_AUTO_ATTEMPTS, tick
+    from agent.subagents.auto_resume import MAX_AUTO_ATTEMPTS, tick
 
     _enable()
     parent, dispatched = _parent(), []
@@ -201,5 +201,5 @@ def test_an_id_that_never_resumed_still_says_no_durable_record_with_the_way_to_c
 
 
 def _resume_error(parent, delegation_id):
-    from tools.delegate_tool import delegate_task
+    from agent.subagents.spawn import delegate_task
     return json.loads(delegate_task(action="resume", subagent_id=delegation_id, parent_agent=parent))["error"]

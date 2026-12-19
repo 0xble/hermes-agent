@@ -10,6 +10,8 @@ from gateway.platforms.event import MessageEvent
 from gateway.run_pending_recovery import recover_pending_shutdown_flush
 from gateway.shutdown_flush import flush_pending_to_file
 from tests.gateway.test_shutdown_followup_restart import _setup
+from tests.fixtures.storage_holder import raw_holder
+from tests.fixtures.storage_seed import ensure_session
 
 
 @pytest.mark.parametrize("reason", ["shutdown_follow_up", "turn_lease_wait", "shutdown"])
@@ -247,7 +249,7 @@ def test_legacy_autonomous_wake_survives_config_change(tmp_path, monkeypatch, hu
     runner, _adapter, entry, source = _setup(tmp_path, monkeypatch)
     state = GoalState(goal="old goal", created_at=1.0, last_turn_at=3.0, subgoals=["check evidence"])
     monkeypatch.setattr("hermes_cli.goals.load_goal", lambda sid, **_kwargs: state)
-    monkeypatch.setattr("hermes_cli.goals.goal_autonomy_enabled", lambda: False)
+    monkeypatch.setattr("hermes_cli.goals.manager.goal_autonomy_enabled", lambda: False)
     prompt = AUTONOMY_CONTINUATION_TEMPLATE.format(
         goal=state.goal, contract_block=state.contract.render_block(),
         subgoals_block=state.render_subgoals_block(),
@@ -382,10 +384,11 @@ def test_goal_owner_failure_keeps_spool(tmp_path, monkeypatch):
     db = _get_session_db()
     assert db is not None
 
-    def fail_write(transaction):
+    def fail_write(transaction, *args, **kwargs):
         raise OSError("store unavailable")
 
-    monkeypatch.setattr(db, "_execute_write", fail_write)
+    # The goal store's writes go through its holder's writer.
+    monkeypatch.setattr(raw_holder(db), "_execute_write", fail_write)
     assert recover_pending_shutdown_flush(runner, candidates=[]) == 1
     assert spool.exists()
     assert len(runner._startup_restore_queue) == 1
@@ -398,9 +401,9 @@ def test_legacy_plain_wake_after_autonomy_enabled(tmp_path, monkeypatch, human_s
     runner, _adapter, entry, source = _setup(tmp_path, monkeypatch)
     state = GoalState(goal="old goal", created_at=1.0, last_turn_at=3.0)
     monkeypatch.setattr("hermes_cli.goals.load_goal", lambda sid, **_kwargs: state)
-    monkeypatch.setattr("hermes_cli.goals.goal_autonomy_enabled", lambda: False)
+    monkeypatch.setattr("hermes_cli.goals.manager.goal_autonomy_enabled", lambda: False)
     prompt = GoalManager._current_continuation_prompt(state)
-    monkeypatch.setattr("hermes_cli.goals.goal_autonomy_enabled", lambda: True)
+    monkeypatch.setattr("hermes_cli.goals.manager.goal_autonomy_enabled", lambda: True)
     assert prompt != GoalManager._current_continuation_prompt(state)
     event = runner._synthetic_prompt_event(
         source, prompt + human_suffix, reply_expected=False, goal_continuation=True,
@@ -423,7 +426,7 @@ def test_compression_archived_goal_keeps_valid_child_wake(tmp_path, monkeypatch,
     runner, _adapter, entry, source = _setup(tmp_path, monkeypatch)
     db = _get_session_db()
     assert db is not None
-    db.create_session(entry.session_id, "telegram")
+    ensure_session(db, entry.session_id, "telegram")
     save_goal(entry.session_id, GoalState(goal="survive compression", created_at=1.0))
     event = runner._synthetic_prompt_event(
         source, "only outstanding goal wake", reply_expected=False, goal_continuation=True,
@@ -431,8 +434,8 @@ def test_compression_archived_goal_keeps_valid_child_wake(tmp_path, monkeypatch,
     )
     event.metadata["goal_continuation_created_at"] = 2.0
     assert flush_pending_to_file({entry.session_key: event}, reason="shutdown_follow_up") == 1
-    db.end_session(entry.session_id, "compression")
-    db.create_session("compressed-child", "telegram", parent_session_id=entry.session_id)
+    db.sessions.end(entry.session_id, "compression")
+    ensure_session(db, "compressed-child", "telegram", parent_session_id=entry.session_id)
     assert migrate_goal_to_session(entry.session_id, "compressed-child", reason="compression")
     state = load_goal("compressed-child")
     assert state is not None

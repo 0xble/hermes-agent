@@ -35,9 +35,50 @@ def _under(home, fn):
         reset_hermes_home_override(token)
 
 
+def test_process_receipts_and_checkpoints_stay_in_the_producer_home(two_profiles):
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+    from terminal_backends.process_registry_results import save_completed_result, save_cut_pending_result
+
+    registry = ProcessRegistry()
+    first, second = two_profiles
+    a, b = [_under(home, lambda: ProcessSession(id=home.name, command="echo test")) for home in two_profiles]
+    registry._running.update({a.id: a, b.id: b})
+    for home in two_profiles:
+        _under(home, lambda: registry._write_checkpoint(required=True))
+    for home in two_profiles:
+        entries = json.loads((home / "processes.json").read_text(encoding="utf-8-sig"))
+        assert [row["session_id"] for row in entries] == [home.name]
+    assert _under(first, lambda: save_cut_pending_result(b, "gateway_shutdown"))
+    _under(second, lambda: save_completed_result(a))
+    for home in two_profiles:
+        output = home / "logs" / "process-results"
+        assert [p.stem for p in output.glob("*.json")] == [home.name]
+
+
+def test_process_completion_outside_the_spawning_profile(two_profiles):
+    from terminal_backends.process_registry import ProcessRegistry, ProcessSession
+    from terminal_backends.process_registry_results import save_completed_result, save_cut_pending_result
+
+    first, second = two_profiles
+    registry = ProcessRegistry()
+    job = _under(second, lambda: ProcessSession(id="proc_aabbccdd", command="echo test"))
+    registry._running[job.id] = job
+    _under(second, lambda: registry._write_checkpoint(required=True))
+    assert _under(second, lambda: registry.get(job.id)) is job
+    assert _under(first, lambda: registry.get(job.id)) is None
+    assert _under(first, lambda: registry.get("aabbcc")) is None
+    assert _under(first, lambda: registry.list_sessions()) == []
+    registry._running.clear()
+    _under(first, lambda: registry._publish_finished(job, False))
+    assert json.loads((second / "processes.json").read_text(encoding="utf-8-sig")) == []
+    job.sandbox_key = "hosted"
+    assert save_completed_result(job) is None
+    assert save_cut_pending_result(job, "gateway_shutdown") is False
+
+
 def test_checkpoint_and_snapshot_paths_follow_active_profile(two_profiles):
-    import tools.process_registry as pr
-    from tools.environments import modal
+    import terminal_backends.process_registry as pr
+    from terminal_backends import modal
 
     prof_a, prof_b = two_profiles
     _under(prof_a, pr._checkpoint_path)  # warm under A
@@ -47,10 +88,10 @@ def test_checkpoint_and_snapshot_paths_follow_active_profile(two_profiles):
 
 
 def test_config_caches_are_keyed_by_profile(two_profiles):
-    import tools.browser_session_cloud as bsc
-    import tools.file_tools as ft
-    import tools.tool_output_limits as tol
-    from tools.browser_session_lifecycle import cleanup_all_browsers
+    import browser.session_cloud as bsc
+    import tools.builtin.files.tool as ft
+    import tools.results as tol
+    from browser.session_lifecycle import cleanup_all_browsers
 
     prof_a, prof_b = two_profiles
     tol._reset_tool_output_limits_cache()

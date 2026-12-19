@@ -77,7 +77,8 @@ async def test_private_notice_and_slash_fallback_use_context(adapter):
     assert (await slack.send_private_notice("C1", "U1", "**FYI**", metadata=metadata)).success
     assert client.chat_postEphemeral.await_args.kwargs["text"] == "FYI"
     assert client.chat_postEphemeral.await_args.kwargs["blocks"][0]["type"] == "context"
-    assert (await slack._post_ephemeral_fallback("C1", {"user_id": "U1"}, "**FYI**", metadata)).success
+    delivered, error = await slack._post_ephemeral_fallback("C1", {"user_id": "U1"}, ["**FYI**"], metadata)
+    assert (delivered, error) == (1, "")
     assert client.chat_postEphemeral.await_args.kwargs["text"] == "FYI"
     assert client.chat_postEphemeral.await_args.kwargs["blocks"][0]["type"] == "context"
 
@@ -123,9 +124,9 @@ def _turn(monkeypatch, platform="slack"):
     return turn, runner, adapter
 
 
-def test_attended_switch_route_is_context(monkeypatch):
+def test_expired_pick_route_is_context(monkeypatch):
     turn, _, adapter = _turn(monkeypatch)
-    turn._emit_persistent_attended_notice("Switched route")
+    turn._emit_persistent_pick_expiry_notice("Switched route")
     assert adapter.send.await_args.kwargs["metadata"]["notice_style"] == "context"
     assert adapter.send.await_args.kwargs["metadata"]["_interim_send"] is True
 

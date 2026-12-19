@@ -11,7 +11,7 @@ import time
 import pytest
 
 from agent.promise_stop import PROMISE_STOP_NUDGE
-from tools.delegate_tool_dispatch import _Batch, _dispatched_payload
+from agent.subagents.batch import _Batch, _dispatched_payload
 
 
 @pytest.mark.parametrize("count", [1, 2])

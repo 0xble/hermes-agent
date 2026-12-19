@@ -3,6 +3,7 @@
 import pytest
 
 import hermes_cli.left_core_migration as lcm
+from hermes_cli.left_core_migration import migrate as lcm_migrate
 import hermes_yaml as yaml
 
 
@@ -10,7 +11,7 @@ import hermes_yaml as yaml
 def test_camofox_migration_preserves_each_home_and_installs_nothing(tmp_path, monkeypatch, stamp):
     from hermes_cli import tools_config
 
-    monkeypatch.setattr(lcm, "_attempted", set())
+    monkeypatch.setattr(lcm_migrate, "_attempted", set())
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "launch"))
     monkeypatch.setenv("HERMES_MANAGED_DIR", str(tmp_path / "managed"))
     monkeypatch.delenv("BROWSER_CDP_URL", raising=False)
@@ -41,7 +42,7 @@ def test_camofox_migration_preserves_each_home_and_installs_nothing(tmp_path, mo
 
 def test_camofox_env_stays_out_of_children():
     """Native credentials remain private even without a plugin manifest declaring them."""
-    from tools.environments import local_env_policy as policy
+    from terminal_backends import local_env_policy as policy
 
     assert "CAMOFOX_URL" in policy._build_provider_env_blocklist()
     assert "CAMOFOX_API_KEY" in policy._ALWAYS_STRIP_KEYS

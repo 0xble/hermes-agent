@@ -25,7 +25,7 @@ from tests.fakes.fake_llm_provider import FakeLLMServer, Text, ToolCall
 
 pytestmark = [
     pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc worker liveness"),
-    pytest.mark.live_system_guard_bypass,  # teardown SIGKILLs this board's reparented workers
+    pytest.mark.live_system_guard_bypass,  # teardown reaps this board's gateway and workers
 ]
 
 KNOWN: dict[str, tuple[str, str]] = {

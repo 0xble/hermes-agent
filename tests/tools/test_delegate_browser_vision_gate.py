@@ -11,7 +11,7 @@ BROWSER = ["terminal", "browser"]
 @pytest.mark.parametrize("fallback", [False, True])
 @pytest.mark.parametrize("collision", ["endpoint", "legacy"])
 def test_browser_vision_is_bound_to_the_resolved_route(collision, fallback):
-    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    from agent.subagents.toolsets import gate_browser_on_vision
     cfg = _cfg(m=True)
     if collision == "endpoint":
         cfg["model"] = {"default": "chat", "provider": "custom", "supports_vision": True,
@@ -56,7 +56,7 @@ def test_provider_switching_alias_without_a_url_runs_at_the_new_providers_endpoi
 
 
 def _assert_route_sees(cfg, route, sees, fallback):
-    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    from agent.subagents.toolsets import gate_browser_on_vision
     with patch("hermes_cli.config.load_config_readonly", return_value=cfg):
         if fallback:
             primary = {"provider": "p", "model": "m"}
@@ -71,7 +71,7 @@ def _assert_route_sees(cfg, route, sees, fallback):
 
 
 def test_same_endpoint_can_use_the_main_vision_flag():
-    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    from agent.subagents.toolsets import gate_browser_on_vision
     cfg = {"model": {"default": "chat", "provider": "custom", "supports_vision": True,
                      "base_url": "https://proxy.invalid/A"}}
     route = {"provider": "custom", "model": "chat", "base_url": "https://PROXY.invalid/A/"}
@@ -89,7 +89,7 @@ def _cfg(main_vision=None, provider="p", **models):
 
 
 def _gate(requested, toolsets=None, disabled=None, fallbacks=None, model="m", cfg=None):
-    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    from agent.subagents.toolsets import gate_browser_on_vision
     with patch("hermes_cli.config.load_config_readonly", return_value=cfg or _cfg(m=True)):
         return gate_browser_on_vision(list(toolsets or BROWSER), list(disabled or []), requested, fallbacks,
                                       provider="p", model=model)
@@ -126,7 +126,7 @@ def test_explicit_browser_request_fails_even_when_the_parent_grant_was_stripped(
 
 def test_child_without_browser_tools_is_not_gated():
     assert _gate(["file"], toolsets=["file"], cfg=_cfg(m=False)) == (["file"], [], None)
-    from tools.delegate_tool_toolsets import _grants_browser_tools
+    from agent.subagents.toolsets import _grants_browser_tools
     assert not _grants_browser_tools(["browser"], ["browser"])
 
 
@@ -150,7 +150,7 @@ def _two_provider_cfg():
 
 
 def test_main_flag_does_not_cover_the_same_model_name_on_another_provider():
-    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    from agent.subagents.toolsets import gate_browser_on_vision
     with patch("hermes_cli.config.load_config_readonly", return_value=_two_provider_cfg()):
         assert gate_browser_on_vision(list(BROWSER), [], None, None, provider="a", model="chat")[1] == []
         _, disabled, _ = gate_browser_on_vision(list(BROWSER), [], None, None, provider="b", model="chat")
@@ -160,7 +160,7 @@ def test_main_flag_does_not_cover_the_same_model_name_on_another_provider():
 
 
 def test_main_flag_with_no_named_main_provider_does_not_cover_another_providers_text_only_model():
-    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    from agent.subagents.toolsets import gate_browser_on_vision
     cfg = {"model": {"default": "chat", "supports_vision": True},
            "providers": {"b": {"models": {"chat": {"supports_vision": False}}}}}
     cfg["providers"]["c"] = {"models": {"chat": {"supports_vision": True}}}
@@ -173,7 +173,7 @@ def test_main_flag_with_no_named_main_provider_does_not_cover_another_providers_
 
 
 def test_inherited_text_only_route_configured_by_alias_loses_the_browser():
-    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    from agent.subagents.toolsets import gate_browser_on_vision
     cfg = {"model": {"default": "fast", "provider": "p", "supports_vision": False},
            "model_aliases": {"fast": {"model": "real-id", "provider": "p"}}}
     with patch("hermes_cli.config.load_config_readonly", return_value=cfg):
@@ -184,7 +184,7 @@ def test_inherited_text_only_route_configured_by_alias_loses_the_browser():
 
 
 def test_main_flag_on_the_generic_custom_transport_does_not_cover_a_named_custom_backend():
-    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    from agent.subagents.toolsets import gate_browser_on_vision
     cfg = {"model": {"model": "chat", "provider": "custom", "supports_vision": True},
            "providers": {"b": {"models": {"chat": {"supports_vision": False}}}}}
     with patch("hermes_cli.config.load_config_readonly", return_value=cfg):
@@ -198,13 +198,13 @@ def test_alias_retargeted_main_route_does_not_read_the_stale_provider_override()
            "model_aliases": {"fast": {"model": "chat", "provider": "b"}},
            "providers": {"a": {"models": {"chat": {"supports_vision": False}}}}}
     from agent.image_routing import _supports_vision_override
-    from tools.delegate_tool_toolsets import _child_vision_cfg
+    from agent.subagents.toolsets import _child_vision_cfg
     # B has no override of its own: A's must not decide for B (the lookup falls through to B's catalog).
     assert _supports_vision_override(_child_vision_cfg(cfg, "b", "chat"), "b", "chat") is None
 
 
 def test_same_model_name_text_only_fallback_on_another_provider_is_dropped():
-    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    from agent.subagents.toolsets import gate_browser_on_vision
     fallbacks = [{"provider": "b", "model": "chat"}, {"provider": "a", "model": "chat"}]
     with patch("hermes_cli.config.load_config_readonly", return_value=_two_provider_cfg()):
         _, _, kept = gate_browser_on_vision(list(BROWSER), [], None, fallbacks, provider="a", model="chat")
@@ -222,7 +222,7 @@ def test_text_only_fallback_routes_are_dropped_from_a_browser_child():
 
 
 def test_progress_events_advertise_the_post_gate_toolsets():
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
     relay = SimpleNamespace(toolsets=["terminal", "browser"])
     parent = SimpleNamespace(model="text-model", provider="custom", requested_provider="custom",
                              base_url="https://x.invalid/v1", api_mode="chat_completions", capabilities={},
@@ -238,7 +238,7 @@ def test_progress_events_advertise_the_post_gate_toolsets():
 
 
 def test_build_child_agent_refuses_a_text_only_browser_child():
-    from tools import delegate_tool as dt
+    from agent.subagents import spawn as dt
     parent = SimpleNamespace(model="text-model", provider="custom", requested_provider="custom",
                              base_url="https://x.invalid/v1", api_mode="chat_completions", capabilities={},
                              fallback_model=None, request_overrides={}, reasoning_config=None, acp_args=[],
@@ -264,7 +264,7 @@ def test_post_card_vision_refusal_names_the_next_step():
 
 
 def test_auto_requested_provider_uses_the_resolved_provider_for_the_main_flag():
-    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    from agent.subagents.toolsets import gate_browser_on_vision
     cfg = {"model": {"model": "chat", "supports_vision": False}}
     with patch("hermes_cli.config.load_config_readonly", return_value=cfg), \
          patch("agent.image_routing._runtime_main", side_effect=lambda k: "p" if k == "provider" else ""):
@@ -274,7 +274,7 @@ def test_auto_requested_provider_uses_the_resolved_provider_for_the_main_flag():
 
 
 def test_named_custom_backend_reads_its_own_model_overrides():
-    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    from agent.subagents.toolsets import gate_browser_on_vision
     cfg = {"model": {"model": "other", "provider": "custom"},
            "model_overrides": {"custom:b": {"chat": {"supports_vision": False}}}}
     with patch("hermes_cli.config.load_config_readonly", return_value=cfg):
@@ -285,7 +285,7 @@ def test_named_custom_backend_reads_its_own_model_overrides():
 
 def test_generic_custom_fallback_is_checked_under_its_own_identity_not_the_live_parents():
     from agent.image_routing import _runtime_main  # noqa: F401
-    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    from agent.subagents.toolsets import gate_browser_on_vision
     cfg = {"model": {"model": "other", "provider": "p"},
            "providers": {"p": {"models": {"ok": {"supports_vision": True}}},
                          "b": {"models": {"chat": {"supports_vision": True}}},
@@ -300,7 +300,7 @@ def test_generic_custom_fallback_is_checked_under_its_own_identity_not_the_live_
 
 @pytest.mark.parametrize("main_provider", ["custom", "deepseek"])
 def test_named_backend_does_not_borrow_transport_or_builtin_vision(main_provider):
-    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    from agent.subagents.toolsets import gate_browser_on_vision
     cfg = {"model": {"default": "chat", "provider": main_provider, "supports_vision": True},
            "providers": {"custom": {"models": {"chat": {"supports_vision": True}}}},
            "model_overrides": {"custom:deepseek": {"chat": {"supports_vision": False}}}}
@@ -313,7 +313,7 @@ def test_named_backend_does_not_borrow_transport_or_builtin_vision(main_provider
 @pytest.mark.parametrize("configured", ["auto", ""])
 @pytest.mark.parametrize("resolved, requested", [("p", "auto"), ("custom", "custom:b")])
 def test_auto_main_uses_live_backend_for_vision(configured, resolved, requested):
-    from tools.delegate_tool_toolsets import gate_browser_on_vision
+    from agent.subagents.toolsets import gate_browser_on_vision
     cfg = {"model": {"default": "chat", "supports_vision": False}}
     if configured:
         cfg["model"]["provider"] = configured

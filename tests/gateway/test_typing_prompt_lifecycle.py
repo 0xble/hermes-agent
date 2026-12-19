@@ -42,8 +42,8 @@ async def test_approval_pause_answer_resumes_original_surface(monkeypatch, platf
     adapter._send_lifecycle_ack = lambda *args: None
     runner, turn, event, refresh_metadata = _turn(platform, adapter)
     monkeypatch.setattr("gateway.run_turn_runner_approval_settle.register_timeout_notice", lambda *a, **k: None)
-    monkeypatch.setattr("tools.approval.resolve_gateway_approval", lambda *a, **k: 1)
-    monkeypatch.setattr("tools.approval.resolve_gateway_approval_card", lambda *a, **k: 1)
+    monkeypatch.setattr("approval.gate.resolve_gateway_approval", lambda *a, **k: 1)
+    monkeypatch.setattr("approval.gate.resolve_gateway_approval_card", lambda *a, **k: 1)
 
     def schedule(coro, reason):
         coro.close()
@@ -72,7 +72,7 @@ async def test_approval_pause_answer_resumes_original_surface(monkeypatch, platf
 @pytest.mark.asyncio
 @pytest.mark.parametrize("platform", [Platform.SLACK, Platform.MATTERMOST, "buzz"])
 async def test_clarify_pause_typed_answer_resumes_original_surface(monkeypatch, platform):
-    from tools import clarify_gateway
+    from approval import clarify_gateway
     adapter, _ = relay_fixture(platform=str(getattr(platform, "value", platform)))
     runner, turn, event, refresh_metadata = _turn(platform, adapter)
     runner._pending_event_audio_paths = lambda event: []

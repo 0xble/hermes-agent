@@ -9,9 +9,8 @@ def rich_message_payload(content: str, *, skip_entity_detection: bool = False) -
     adapter's shaping rules across the gateway and standalone CLI/cron lanes.
     """
     from .adapter import _degrade_unsupported_markdown_links, _protect_rich_currency, _rich_normalize_linebreaks
-    from .copy_quotes import protect_rich_copy_quotes
+    from .copy_quotes import protect_rich_copy_quotes, restore_inline_copy_bodies
     from .telegram_markdown import normalize_rich_latex
-    from gateway.copy_blocks import restore_inline_copy_bodies
     from .rich_markdown import (
         escape_literal_hash_prefixes,
         normalize_blockquote_markdown,

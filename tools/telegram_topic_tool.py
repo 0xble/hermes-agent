@@ -13,7 +13,6 @@ from gateway.config import Platform
 from gateway.session import SessionSource
 from gateway.session_context import get_session_env
 from gateway.session_identity import replace_source
-from agent.title_rules import RULE_TEXT, check_topic_name
 from tools.registry import registry, tool_error
 
 TELEGRAM_TOPIC_SCHEMA = {
@@ -43,7 +42,7 @@ TELEGRAM_TOPIC_SCHEMA = {
         "runs after the active turn, with verified handoffs and confirmed closing delivery before deletion. "
         "A queued result is not proof of deletion. Set now=true only when interruption was explicitly requested. "
         "action=cancel_retire clears the pending request. "
-        "Only available in a Telegram DM session. " + RULE_TEXT
+        "Available in Telegram DMs. Use a short action title or keep the exact name the user requested."
     ),
     "parameters": {
         "type": "object",
@@ -58,10 +57,8 @@ TELEGRAM_TOPIC_SCHEMA = {
             "now": {"type": "boolean", "description": "retire only: interrupt the active turn only when the user explicitly requested it, preserving obligations."},
             "name": {"type": "string",
                      "description": "Topic name, also stored as the session title. Required for create."},
-            "verbatim": {"type": "boolean",
-                         "description": "Skip the name rule only for a name the user dictated word for word."},
             "icon": {"type": "string",
-                     "description": "One emoji from Telegram's topic icon set that fits the subject. On create, an unsupported or missing icon falls back to the closest fitting icon or none, with a warning. Validated on edit."},
+                     "description": "Pick 1 Telegram topic icon that fits the subject. Creation can proceed without it. Edits require a valid icon when provided."},
             "model": {"type": "string", "description": "Model for the topic's session, as accepted by /model; use default or reset to clear the model pick and held role."},
             "provider": {"type": "string", "description": "Provider for that model, as accepted by /model --provider."},
             "reasoning": {"type": "string",
@@ -124,11 +121,6 @@ async def telegram_topic_tool(args: dict, **_kwargs: Any) -> str:
     from gateway.telegram_topic_sessions import TopicSpec, create_topic_session, edit_topic_session
     from gateway.outbound.send import _dispatch_on_gateway_loop
 
-    name = str(args.get("name") or "").strip()
-    if str(args.get("action") or "").strip().lower() in {"create", "edit"} and name and args.get("verbatim") is not True:
-        refusal = check_topic_name(name)
-        if refusal:
-            return tool_error(refusal)
     runner = _live_runner()
     if runner is None:
         return tool_error("telegram_topic needs the running gateway.")

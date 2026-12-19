@@ -19,7 +19,7 @@ import stat
 from pathlib import Path
 from typing import Any, Optional
 
-from tools.shell_heredoc import strip_inert_heredoc_bodies
+from approval.detection.shell_heredoc import strip_inert_heredoc_bodies
 
 logger = logging.getLogger("tools.terminal_tool")
 
@@ -476,8 +476,8 @@ def _approval_identity(command: str) -> tuple:
     key/description (what session/permanent approvals are stored under), the sudo-stdin floor,
     runtime self-delete, the user's deny rules and the permanent allowlist."""
     from agent.runtime_self_protection import command_deletes_runtime
-    from tools.approval import _command_matches_permanent_allowlist, _match_user_deny_rule
-    from tools.approval_detection import (
+    from approval.gate import _command_matches_permanent_allowlist, _match_user_deny_rule
+    from approval.detection.patterns import (
         _check_sudo_stdin_guard, detect_dangerous_command, detect_hardline_command, hardline_scan_incomplete)
     return (
         tuple(detect_hardline_command(command)),
@@ -580,8 +580,8 @@ def gateway_lifecycle_block(
     a self-restart into a respawn loop, so it passes too.
     Returns the JSON error string when blocked, else None.
     """
-    from tools.environments.sandbox_scope import hosted_scope
-    from tools.process_registry import _is_supervised_gateway_process
+    from terminal_backends.hosted_scope import hosted_scope
+    from gateway.systemd_scope import _is_supervised_gateway_process
     from tools.terminal_tool import _resolve_command_cwd, get_session_cwd
 
     # A hosted command runs in the agent's remote sandbox, which cannot reach this gateway; the
@@ -622,7 +622,7 @@ def gateway_lifecycle_block(
     # for remote workspaces only, and each miss consumes the walk's remote-read budget.
     # Use the environment object rather than the config label: a remote backend can be
     # paired with a stale or mocked ``env_type`` value.
-    from tools.environments.local import LocalEnvironment
+    from terminal_backends.local import LocalEnvironment
 
     read_remote_script = None
     if env is not None and not isinstance(env, LocalEnvironment):
@@ -679,7 +679,7 @@ def self_repo_block(
     backends cannot reach that checkout. Returns the JSON error string when
     blocked, else None.
     """
-    from tools.self_repo_guard import detect_self_repo_git_mutation, guard_active
+    from approval.detection.self_repo_guard import detect_self_repo_git_mutation, guard_active
     from tools.terminal_tool import _resolve_command_cwd
 
     if not guard_active():
@@ -689,7 +689,7 @@ def self_repo_block(
     if not hit:
         return None
     logger.warning("Blocked self-repo git mutation (command: %s)", _safe_command_preview(command))
-    return _blocked_json(msg, "blocked")
+    return _blocked_json(msg or "Blocked self-repo git mutation.", "blocked")
 
 
 def locked_skill_block(*, command: str, cwd: str, workdir: Optional[str], session_key: str) -> Optional[str]:
@@ -705,3 +705,25 @@ def locked_skill_block(*, command: str, cwd: str, workdir: Optional[str], sessio
         return None
     logger.warning("Blocked write to a locked skill (command: %s)", _safe_command_preview(command))
     return _blocked_json(f"Blocked: {reason}", "blocked")
+
+
+def _docker_volume_uses_host_path(volume_spec: str) -> bool:
+    """Return True when a docker volume spec bind-mounts a host path."""
+    if not isinstance(volume_spec, str):
+        return False
+    vol = volume_spec.strip()
+    return bool(vol) and (
+        vol.startswith(("/", "~", "./", "../")) or
+        (len(vol) >= 3 and vol[1] == ":" and vol[2] in ("/", "\\"))
+    )
+
+
+def _docker_has_host_access(config: dict[str, Any]) -> bool:
+    """Return True when a Docker sandbox exposes host paths through bind mounts."""
+    if config.get("env_type") != "docker":
+        return False
+    # With the flag on, a session's own workspace is bound at /workspace even when the launch dir
+    # is not (a backend launched under /root has no config host_cwd): never assume an empty sandbox.
+    if config.get("docker_mount_cwd_to_workspace"):
+        return True
+    return any(_docker_volume_uses_host_path(vol) for vol in config.get("docker_volumes", []))

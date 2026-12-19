@@ -103,7 +103,7 @@ async def test_ingress_gate_counts_an_authorized_bot_once_and_drops_it_when_refu
     runner._hm_pre_gateway_dispatch_hook = _passthrough_hook
     runner._is_user_authorized_for_source = lambda source, **kw: True
     admitted = []
-    runner._admit_bot_message = lambda source: admitted.append(source.user_id) or source.user_id != BOT_B
+    runner._admit_bot_message = lambda source, *, charge=None: admitted.append(source.user_id) or source.user_id != BOT_B
 
     event = MessageEvent(text="hi", message_id="m1", source=_bot(BOT_A))
     assert (await runner._hm_admit_event(event))[0] is event
@@ -146,7 +146,7 @@ async def test_busy_path_counts_a_bot_message_once_before_steering(monkeypatch, 
         return event
     runner._hm_pre_gateway_dispatch_hook = _passthrough_hook
     runner._is_user_authorized_for_source = lambda source, **kw: True
-    runner._admit_bot_message = lambda source: pytest.fail("the busy path already charged this event")
+    runner._admit_bot_message = lambda source, *, charge=None: pytest.fail("the busy path already charged this event")
     assert (await runner._hm_admit_event(events[0]))[0] is events[0]
 
 
@@ -302,3 +302,18 @@ def test_load_settings_reads_config_yaml(monkeypatch):
 
     monkeypatch.setattr(hermes_config, "load_config_readonly", boom)
     assert load_settings() == BotLoopGuardSettings()
+
+
+def test_settings_from_config_keeps_defaults_on_unrecognized_yaml_numbers():
+    defaults = BotLoopGuardSettings()
+    unrecognized = settings_from_config(
+        {"gateway": {"bot_loop_guard": {"enabled": 0.0, "bot_replies_expect_reply": 2}}}
+    )
+    assert unrecognized.enabled is defaults.enabled
+    assert unrecognized.bot_replies_expect_reply is defaults.bot_replies_expect_reply
+
+    numeric_tokens = settings_from_config(
+        {"gateway": {"bot_loop_guard": {"enabled": 0, "bot_replies_expect_reply": 1}}}
+    )
+    assert numeric_tokens.enabled is False
+    assert numeric_tokens.bot_replies_expect_reply is True

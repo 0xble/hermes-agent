@@ -7,13 +7,14 @@ keeps intercepting them at call time.
 
 from __future__ import annotations
 from gateway.run_turn_runner_resolution import (
-    _resolution_failure_reply, _raise_invalid_alias
+    _resolution_failure_identity, _resolution_failure_reply, _raise_invalid_alias
 )
 
 import asyncio
 import dataclasses
 import json
 import logging
+import os
 import threading
 import time
 from contextlib import suppress
@@ -23,21 +24,23 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from agent.i18n import t
 from agent.interrupt_compat import _accepts_keyword
 from agent.replay_cleanup import canonicalize_replay_history
-from gateway.attended_model import (
-    format_attended_switch_back_notice, format_attended_switch_notice, parse_attended_config,
-)
+from agent.stream_diag import turn_trace_begin, turn_trace_mark, turn_trace_span
 from gateway.config import Platform
 from agent.notice_style import notice_metadata
 from gateway.media_repair import repair_explicit_computer_use_media_paths
-from gateway.platforms.base import BasePlatformAdapter
+from gateway.platforms.base import _AUDIO_EXTS, BasePlatformAdapter
 from gateway.platforms.typing_state import pause_typing_for_prompt, resume_typing_after_prompt, typing_metadata_for_source
 from gateway.platforms.base_exec_approval import ea_default_reason_text
 from gateway.run_task_card_progress import TaskCardProgressMixin
 from gateway.run_turn_runner_progress import _ToolProgressLine, send_progress_text
-from gateway.run_turn_runner_receipts import _persisted_turn
+from gateway.run_turn_runner_receipts import (
+    _FAILURE_DESCRIPTOR_KEYS, _LEDGER_PASSTHROUGH_KEYS, _agent_persisted_flag,
+    _observed_turn_persist_message, _persisted_turn,
+)
 from gateway.turn_context import TurnContext, silence_retry_prompt
 from hermes_cli.config import cfg_get
 from hermes_cli.plugins_dispatch import stream_held
+from terminal_backends.terminal_scope import bind_terminal_task
 from utils import is_truthy_value
 from gateway.run_turn_progress import GatewayTurnProgressMixin, _viewer_status_kind, local_viewer_turn
 from gateway.session_execution import GatewaySessionAgentMixin
@@ -49,17 +52,20 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
 
+
+async def run_turn_stream_consumer(stream_consumer_holder: list, task_id: str | None) -> None:
+    """Wait up to 10s for run_sync's consumer; bind the task ID in the stream's separate context."""
+    for _ in range(200):
+        if (consumer := stream_consumer_holder[0]) is not None:
+            with bind_terminal_task(task_id):
+                await consumer.run()
+            return
+        await asyncio.sleep(0.05)
+
+
 # Consecutive turns a session's persisted transcript may lag its live cached history before
 # _load_turn_history escalates the lag line from WARNING to ERROR (#114266: 11 days of WARNING).
 _TRANSCRIPT_LAG_ESCALATION_TURNS = 3
-
-
-# run_conversation result keys the gateway projection carries verbatim so a finite viewer's
-# `-z --usage-file` ledger (hermes_cli/oneshot._USAGE_KEYS) reads what the in-process path did.
-_LEDGER_PASSTHROUGH_KEYS = (
-    "estimated_cost_usd", "cost_status", "cost_source", "cache_read_tokens", "cache_write_tokens",
-    "reasoning_tokens", "total_tokens", "provider", "turn_exit_reason", "service_tier",
-)
 
 
 def _settled_result(fut, outcome: str):
@@ -86,40 +92,11 @@ def _renders_exec_approval_buttons(adapter_cls: type) -> bool:
 # Slack click handler shows on a dead entry).
 def _clarify_expired_notice() -> str:
     return t("gateway.clarify.expired")
-# Beside ``failure_reason`` and ``error``: what ``agent.error_surface.build_error_surface_from_result`` reads,
-# so the authority's ``message.complete`` carries the same error card the TUI path builds;
-# ``usage_window_message`` also marks a window-plan refusal for the chat rewording.
-_FAILURE_DESCRIPTOR_KEYS = (
-    "free_tier", "failure_retryable", "failure_resets_at", "usage_window_message", "primary_auth_failure")
 
 
 def _finite_viewer_turn() -> bool:
     from gateway.session_finite import finite_turn_required
     return finite_turn_required() is True
-
-
-def _agent_persisted_flag(result, agent) -> bool:
-    """Whether the runtime that ran this turn already wrote its rows to SQLite. An explicit
-    ``agent_persisted`` in *result* (codex app-server) wins; otherwise the agent must actually
-    hold the session DB handle the gateway injected at turn START. Defaulting to the runner's
-    CURRENT ``_session_db`` instead let a handle that recovered mid-turn (retry-backoff window
-    closing, a pinned handle re-resolved) claim a turn that was built with none: the agent's
-    flush no-ops without a handle, the gateway then skips its own transcript write, and the
-    turn never reaches state.db while sessions.json keeps touching (#140823)."""
-    explicit = result.get("agent_persisted")
-    if explicit is not None:
-        return bool(explicit)
-    if agent is None or getattr(agent, "_session_db", None) is None:
-        return False
-    # A DB handle is not evidence of a successful flush: on a persistence failure the gateway owns the
-    # retryable user row only when the agent never wrote it. The turn-start flush stamps the row it wrote
-    # (``_db_persisted``), and a later tool-round failure must not get a second copy of that row.
-    if str(result.get("failure_reason") or "").startswith("session_persistence_failed:"):
-        from agent.context_compressor import _DB_PERSISTED_MARKER
-        idx, messages = getattr(agent, "_persist_user_message_idx", None), result.get("messages") or []
-        user_row = messages[idx] if isinstance(idx, int) and 0 <= idx < len(messages) else None
-        return isinstance(user_row, dict) and bool(user_row.get(_DB_PERSISTED_MARKER))
-    return True
 
 
 class _NoStreamConsumer(RuntimeError):
@@ -138,18 +115,6 @@ class _ExecApprovalDeclined(RuntimeError):
 
 
 from gateway.run_turn_runner_approval import TurnRunner as TurnRunnerApprovalMixin
-
-
-def _observed_turn_persist_message(run_message, override, live_text):
-    """Retain the clean native-image input when an observed group wraps its live view."""
-    if not isinstance(run_message, list):
-        return override if override is not None else live_text
-    first = run_message[0] if run_message else None
-    if (isinstance(override, str) and isinstance(first, dict) and first.get("type") == "text"
-            and isinstance(live_text, str) and str(first.get("text", "")).startswith(live_text)):
-        return [{**first, "text": override + first["text"][len(live_text):]}, *run_message[1:]]
-    return run_message
-
 from gateway.run_turn_runner_notices import TurnRunner as TurnRunnerNoticesMixin
 
 
@@ -176,25 +141,23 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
             owner_id = (source.chat_id if getattr(source, "platform", None) == Platform.LOCAL
                         else authority.logical_owner(getattr(ctx, "session_id", None)))
             if owner_id in authority.sessions:
-                generation = authority.db.get_session(owner_id)["runtime_generation"]
+                from gateway.session_persistence import authority_persistence
+                from persistence.core.errors import StoreUnavailable
+                if (store := authority_persistence(authority)) is None:
+                    raise StoreUnavailable(f"no storage handle for {authority.profile_id}")
+                # A live session without its row fails the turn with the error reading the absent row raises.
+                if (row := store.sessions.get(owner_id)) is None:
+                    raise TypeError("'NoneType' object is not subscriptable")
+                generation = row.runtime_generation
                 self._approval_owner = (authority, owner_id, generation)
+
 
     def _publish_execution(self, event_type, payload):
         if self._approval_owner is not None:
             authority, session_id, generation = self._approval_owner
-            return authority.publish_execution(
-                session_id, generation, event_type, self._stamp_segment(generation, event_type, payload))
+            # ``publish_execution`` stamps the turn's wire identity on reply frames (#144609).
+            return authority.publish_execution(session_id, generation, event_type, payload)
         return False
-
-    def _stamp_segment(self, generation, event_type, payload):
-        """The turn's wire identity on its reply frames (tui_gateway/stream_segments.py), so a viewer
-        upserts a re-sent delta or seal instead of painting a second copy (#144609). The same
-        stamping rule as tui_gateway's ``_emit``, with one cursor per execution generation."""
-        from tui_gateway.stream_segments import TurnSegments, stamp_reply_frame
-        segments = getattr(self, "_segments", None)
-        if segments is None or segments[0] != generation:
-            segments = self._segments = (generation, TurnSegments())
-        return stamp_reply_frame(segments[1], event_type, payload)
 
     def _publish_api_tool(self, event_type, call_id, tool_name, args, result=None):
         if self._approval_owner is not None:
@@ -255,8 +218,8 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         from gateway.warning_notifications import render_notification
         status = kwargs.get("status")
         try:
-            from tools.delegate_tool import SUBAGENT_FAILURE_STATUSES, format_subagent_failure_line
-            from tools.delegate_tool_progress import subagent_failure_notice_claimed
+            from agent.subagents.progress import subagent_failure_notice_claimed
+            from agent.subagents.spawn import SUBAGENT_FAILURE_STATUSES, format_subagent_failure_line
             claimed = kwargs.get("failure_notice_claimed")
             if claimed is None and status in SUBAGENT_FAILURE_STATUSES:
                 # Only events that bypassed the delegation relay reach here without a decision.
@@ -387,8 +350,8 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         ctx = self._ctx
         self._schedule(ctx._status_adapter.send(ctx._status_chat_id, text, metadata=metadata), log_message)
 
-    def _emit_persistent_attended_notice(self, message: str) -> None:
-        """Deliver an attended route card outside the temporary status-bubble rail."""
+    def _emit_persistent_pick_expiry_notice(self, message: str) -> None:
+        """Deliver a model expiry notice outside the temporary status-bubble rail."""
         from gateway.warning_notifications import render_notification
         ctx = self._ctx
         if ctx.mute_notification_reply or not self._status_live():
@@ -396,7 +359,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
 
         def present() -> None:
             self._schedule(self._runner._deliver_platform_notice(ctx.source, message, notice_style="context"),
-                           "attended notice delivery scheduling error")
+                           "model expiry notice delivery scheduling error")
 
         render_notification(
             present,
@@ -411,7 +374,9 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
     def _setup_stream_consumer(self, platform_key):
         from gateway.stream_recovery import preview_recorder, restore_preview
         ctx = self._ctx
-        if ctx.mute_notification_reply:
+        # A voice-only Grok Voice hand-off: its text must never reach the bound channel, not even
+        # as a streamed draft or commentary (the final send alone is too late to hold it back).
+        if ctx.mute_notification_reply or getattr(ctx, "voice_consult_silent", False):
             return None, None, None, False
         stream_consumer = None
         # The streaming-TTS consumer is created on the outer loop thread before run_sync launches;
@@ -484,29 +449,55 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         ]
         stream_delta_cb = None
         local_viewer_route = getattr(ctx.source, "platform", None) == Platform.LOCAL
+        segment_has_deltas = False
+        if local_viewer_route:
+            def seal_streamed_reply() -> None:
+                nonlocal segment_has_deltas
+                if segment_has_deltas and ctx._run_still_current():
+                    # Seal only what viewers already saw. The follow-up owns message.complete.
+                    self._publish_execution("message.interim", {"text": "", "already_streamed": True})
+                    segment_has_deltas = False
+
+            ctx.seal_streamed_reply = seal_streamed_reply
+
         if delta_sinks or self._approval_owner is not None:
-            def stream_delta_cb(text: Optional[str]) -> None:
+            def _stream_delta_cb(text: Optional[str]) -> None:
+                nonlocal segment_has_deltas
                 if not ctx._run_still_current():
                     return
                 delivered = bool(delta_sinks)
                 if text is not None:
                     delivered = self._publish_execution("message.delta", {"text": text}) or delivered
-                elif local_viewer_route:
-                    # The segment boundary closes the local reply before tool lines.
+                    if text:
+                        segment_has_deltas = True
+                elif local_viewer_route and segment_has_deltas:
+                    # The segment boundary closes the local reply before tool lines. Only emit when
+                    # deltas were streamed into an unsealed segment — an empty pre-tool turn or one
+                    # already sealed by ``message.interim`` has no open box.
+                    segment_has_deltas = False
                     self._publish_execution("message.delta", {"text": None})
                 for sink in delta_sinks:
                     sink.on_delta(text)
                 if text is not None and (not delivered or _finite_viewer_turn()):
                     raise _NoStreamConsumer()
 
+            stream_delta_cb = _stream_delta_cb
+
         def interim_assistant_cb(text: str, *, already_streamed: bool = False) -> None:
+            nonlocal segment_has_deltas
             if not ctx._run_still_current():
                 return
             unseen = False
-            if local_viewer_route and not already_streamed and str(text or "").strip():
-                unseen = not self._publish_execution("message.interim", {
-                    "text": text, "already_streamed": False,
+            if local_viewer_route and str(text or "").strip():
+                # Publish message.interim for both streamed and unstreamed commentary so viewers seal
+                # the segment and advance TurnSegments.segment. Unstreamed commentary counts as
+                # delivered only when a viewer or observer took it.
+                published = self._publish_execution("message.interim", {
+                    "text": text, "already_streamed": bool(already_streamed),
                 })
+                segment_has_deltas = False
+                if not already_streamed:
+                    unseen = not published
             if stts is not None:
                 # Flush accepted deltas; completed commentary is a separate speech segment.
                 stts.on_delta(None)
@@ -562,14 +553,15 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
     def _current_message_count(self):
         """Cross-process write guard input: the session's current DB message_count (or None)."""
         ctx = self._ctx
-        if self._runner._session_db is None or not ctx.session_id:
+        store = getattr(self._runner, "persistence", None)
+        if store is None or not ctx.session_id:
             return None
         count = None
         with suppress(Exception):
-            # run_sync is off-loop (executor); sync DB is fine.
-            row = self._runner._session_db._db.get_session(ctx.session_id)
-            if row:
-                count = row.get("message_count", 0)
+            # run_sync is off-loop (executor); a blocking read is fine.
+            row = store.sessions.get(ctx.session_id)
+            if row is not None:
+                count = row.message_count or 0
         return count
 
     def _lookup_cached_agent(self, sig, cache_lock, cache, max_iterations, peek_sid, dead, msg_count):
@@ -663,191 +655,58 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         agent.request_overrides = overrides
         agent._gateway_turn_request_overrides = turn_overrides
 
-    def _apply_attended_fallback_chain(self, agent, decision, config):
-        """Install the chain for the route the agent serves, from the boundary's own snapshot; an
-        attended route falls back to the configured primary first. Not called while a fallback serves
-        the turn, so the active entry and the untried ones after it keep their positions."""
-        from gateway.attended_model import attended_fallback_chain, serving_route
-        from gateway.session_api_turn import api_runtime_locked
-        from hermes_cli.fallback_config import get_fallback_chain
-        if api_runtime_locked() is not None:
-            return
-        self._runner._apply_fallback_chain_to_agent(agent, attended_fallback_chain(
-            get_fallback_chain(config), decision, config, serving_route(agent)))
-        agent._gateway_attended_chain_decision = decision
+    def _refresh_role_before_api_call(self, agent):
+        """Refresh a held alias from its own profile before request assembly.
 
-    def _apply_attended_before_api_call(self, agent, loop_state=None, *, commit=True):
-        """Apply a changed desired route at the real request boundary, never on fallback retries."""
-        runner = self._runner
-        ctx = self._ctx
-        from gateway.run_turn_runner_attended import skip_attended_switch
-        if skip_attended_switch(self, agent, commit):
+        Keep a turn's selected role fixed across concurrent edits. Never replace
+        the active fallback or restart its chain in the middle of recovery.
+        """
+        from gateway.run_turn_runner_role import skip_role_refresh
+        if skip_role_refresh(self, agent):
             return
-        def _handoff(*, conversation=None, runner_state=None):
-            handoff = getattr(runner, "_handoff_attended_state", None)
-            if callable(handoff):
-                handoff(ctx.session_key, conversation=conversation, runner=runner_state)
-            elif ctx.session_key and conversation:
-                state = runner._session_state(ctx.session_key)
-                for name, value in conversation.items():
-                    setattr(state.conversation, name, value)
-            if runner_state:
-                for name, value in runner_state.items():
-                    setattr(runner, name, value)
-
+        if getattr(agent, "_fallback_activated", False) or getattr(agent, "_provider_fallback_active", False):
+            return
+        from gateway.model_pick import selected_role
+        runner, ctx = self._runner, self._ctx
+        assignment = getattr(self, "_model_assignment", None)
+        role = selected_role(runner, ctx.session_key, assignment)
+        if not role:
+            return
+        pick = (assignment.get("override") if assignment is not None
+                else runner._session_model_override(ctx.session_key))
+        if (pick or {}).get("model"):
+            return
         try:
             from gateway.run import _load_gateway_config
             profile_home = (runner._resolve_profile_home_for_source(ctx.source)
                             if getattr(getattr(runner, "config", None), "multiplex_profiles", False) else None)
-            boundary_config = _load_gateway_config(profile_home / "config.yaml") if profile_home else _load_gateway_config()
-            assignment = getattr(self, "_model_assignment", None)
-            decision = runner._attended_resolution_for_session(
-                source=ctx.source, session_key=ctx.session_key, user_config=boundary_config,
-                override=(runner._session_model_override(ctx.session_key) if ctx.session_key else None),
-                allow_switch_back=commit, assignment=assignment,
+            config = _load_gateway_config(profile_home / "config.yaml") if profile_home else _load_gateway_config()
+            model, runtime = runner._resolve_session_agent_runtime(
+                source=ctx.source, session_key=ctx.session_key, user_config=config,
+                assignment=assignment, record_notice=False,
             )
-            if decision is None:
-                return
-            previous_decision = getattr(agent, "_gateway_attended_decision", None)
-            previous_key = getattr(agent, "_gateway_attended_decision_key", None)
-            # The pre-preflight callback resolves and applies active/explicit route changes so
-            # request assembly and the first preflight gate see the destination model. The resolver
-            # suppresses idle switch-back when ``allow_switch_back`` is false; only the post-preflight
-            # callback may commit that boundary-only transition.
-            if commit and ctx.session_key:
-                _handoff(conversation={"last_api_call_at": time.time()})
-            agent._gateway_attended_decision = decision
-            desired_key = decision.decision_key
-
-            def _persist_committed_route_marker():
-                if not commit or not ctx.session_key:
-                    return
-                store = getattr(runner, "session_store", None)
-                mark_route = getattr(store, "mark_attended_route_active", None)
-                if callable(mark_route):
-                    mark_route(ctx.session_key, decision.reason == "attended")
-
-            if getattr(agent, "_fallback_activated", False) or getattr(agent, "_provider_fallback_active", False):
-                agent._gateway_attended_decision_key = desired_key
-                return
-            if desired_key == previous_key:
-                self._apply_attended_fallback_chain(agent, decision, boundary_config)
-                _persist_committed_route_marker()
-                return
-
-            if decision.switched_back:
-                snapshot = getattr(runner, "_snapshot_session_runtime_state", None)
-                if callable(snapshot):
-                    _override, _last_model, _ = snapshot(ctx.session_key)
-                    _override = (assignment or {}).get("override", _override)
-                    model, runtime, _notice, _cache_model = runner._load_session_agent_runtime(
-                        runner=runner, source=ctx.source, skey=ctx.session_key, user_config=boundary_config,
-                        config=getattr(runner, "config", None), override=_override,
-                        last_model=_last_model, attended_route=None,
-                    )
-                else:
-                    model, runtime = runner._resolve_session_agent_runtime(
-                        source=ctx.source, session_key=ctx.session_key, user_config=boundary_config,
-                        assignment=assignment,
-                    )
-            else:
-                model, runtime = runner._resolve_session_agent_runtime(
-                    source=ctx.source, session_key=ctx.session_key, user_config=boundary_config,
-                    assignment=assignment,
-                )
-            from gateway.attended_model import attended_request_context_too_large
-            if commit and decision.switched_back and attended_request_context_too_large(
-                agent, loop_state, model=model, runtime=runtime,
-            ):
-                log_decision = getattr(runner, "_log_attended_decision", None)
-                if callable(log_decision):
-                    log_decision(
-                        ctx.session_key, ctx.source, action="keep", reason="context_too_large",
-                    )
-                else:
-                    logger.info(
-                        "attended decision: session=%s origin=%s action=keep reason=context_too_large",
-                        ctx.session_key,
-                        "automation" if str(getattr(getattr(ctx.source, "platform", None), "value", "")).lower()
-                        in {"automation", "cron", "goal_wakeup", "kanban", "subagent", "system"}
-                        else "user",
-                    )
-                agent._gateway_attended_decision = previous_decision
-                _handoff(conversation={"last_attended_decision": previous_decision})
-                return
-            if commit and decision.switched_back:
-                log_decision = getattr(runner, "_log_attended_decision", None)
-                if callable(log_decision):
-                    log_decision(
-                        ctx.session_key, ctx.source, action="switch", reason="idle",
-                        effort=decision.reasoning_effort or "none",
-                    )
-                _handoff(
-                    conversation={"last_attended_decision": decision},
-                    runner_state={"_last_attended_decision": decision},
-                )
-            current_route = (
-                getattr(agent, "model", ""), getattr(agent, "provider", ""), getattr(agent, "api_mode", ""),
+            reasoning = runner._resolve_session_reasoning_config(
+                source=ctx.source, session_key=ctx.session_key, model=model,
+                user_config=config, assignment=assignment,
             )
-            destination_route = (model, runtime.get("provider", ""), runtime.get("api_mode", ""))
-            unavailable_emitted = False
-            if decision.reason == "attended" and destination_route == current_route:
-                consume_notice = getattr(runner, "_consume_pre_agent_fallback_notice", None)
-                unavailable = consume_notice(ctx.session_key) if callable(consume_notice) else None
-                emit_status = getattr(agent, "_emit_diagnostic_status", None)
-                if unavailable and callable(emit_status):
-                    emit_status(unavailable)
-                    unavailable_emitted = True
-            if destination_route != current_route:
+            current = (agent.model, agent.provider, getattr(agent, "api_mode", ""))
+            destination = (model, runtime.get("provider", ""), runtime.get("api_mode", ""))
+            if destination != current:
                 from agent.agent_runtime_helpers import switch_model
                 switch_model(
                     agent, model, runtime.get("provider", agent.provider), runtime.get("api_key", ""),
                     runtime.get("base_url", ""), runtime.get("api_mode", ""), runtime.get("capabilities"),
                 )
-                if decision.switched_back and previous_decision is not None:
-                    from hermes_cli.observability.request_usage_ledger import note_attended_switch
-                    note_attended_switch(runner, ctx, agent, previous_decision, model)
-            if decision.reasoning_effort:
-                # The committed decision already carries the destination effort. Re-resolving here
-                # would read session state whose handoff to the gateway loop may not have landed yet,
-                # and could pair the default model with the attended route's effort.
-                from hermes_constants import parse_reasoning_effort
-                agent.reasoning_config = parse_reasoning_effort(decision.reasoning_effort)
-            else:
-                agent.reasoning_config = runner._resolve_session_reasoning_config(
-                    source=ctx.source, session_key=ctx.session_key, model=model,
-                    user_config=boundary_config, assignment=assignment,
-                )
-            self._apply_attended_fallback_chain(agent, decision, boundary_config)
-            _persist_committed_route_marker()
-            agent._gateway_attended_decision_key = desired_key
-            if ctx.session_key:
-                _handoff(conversation={"last_resolved_model": model})
-            notices = parse_attended_config(ctx.user_config or {}).notices
-            if decision.switched_back and not unavailable_emitted and notices:
-                self._emit_persistent_attended_notice(format_attended_switch_back_notice(
-                    model, parse_attended_config(ctx.user_config or {}).idle_revert_minutes,
-                ))
-            elif (
-                notices
-                and decision.reason == "attended"
-                and not decision.new_session
-                and not unavailable_emitted
-                # Turn-start resolution may already have selected and announced this route.
-                # A changed desired key alone does not mean the live model switched.
-                and destination_route != current_route
-                and not (previous_key and previous_key[-1])
-            ):
-                effort = decision.reasoning_effort or (agent.reasoning_config or {}).get("effort") or "none"
-                self._emit_persistent_attended_notice(format_attended_switch_notice(
-                    model, effort, idle_model=decision.idle_model,
-                    idle_minutes=parse_attended_config(ctx.user_config or {}).idle_revert_minutes,
-                ))
-            if ctx.session_key:
-                _handoff(conversation={"pending_attended_notice": None})
+                runner._handoff_runtime_state(ctx.session_key, conversation={"last_resolved_model": model})
+            agent._gateway_role_model = model
+            agent.reasoning_config = reasoning
+            from gateway.session_api_turn import api_runtime_locked
+            if api_runtime_locked() is None:
+                from hermes_cli.fallback_config import get_fallback_chain
+                runner._apply_fallback_chain_to_agent(agent, get_fallback_chain(config))
         except Exception as exc:
             _raise_invalid_alias(exc)
-            logger.warning("attended model refresh before API call failed; keeping current route", exc_info=True)
+            logger.warning("Model alias refresh failed before API call, keeping current route", exc_info=True)
 
     def _wire_turn_agent_callbacks(self, agent, turn_route, reasoning_config,
                                    stream_delta_cb, interim_assistant_cb, want_interim_messages):
@@ -886,6 +745,8 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                 wire_api_observers(agent, self._approval_owner, want_interim_messages)
         agent.notice_clear_callback = self._local_notice_clear_callback_sync if local_viewer_turn(self) else None
         agent.event_callback = ctx._event_callback_sync
+        from gateway.session_usage import idle_usage_publisher  # kept past the turn: keep-alives fire between turns
+        agent.prompt_cache_callback = idle_usage_publisher(self._approval_owner, agent) if local_viewer_turn(self) else None
         agent.reasoning_config, agent.service_tier = reasoning_config, turn_route.get("service_tier")
         agent._voice_turn_pending = ctx.voice_turn  # auxiliary.voice_chat route
         reasoning_loader = getattr(runner, "_session_reasoning_override", None)
@@ -908,22 +769,12 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         agent.daybreak_surface = callable(_surface) and _surface(ctx.source) is True
         self._merge_turn_request_overrides(agent, turn_route)
         from gateway.session_surface import arm_surface_turn
-        arm_surface_turn(agent, runner._consume_pending_turn_sidecar_notes(ctx.session_key), voice_turn=ctx.voice_turn)
-        agent._gateway_before_api_call = lambda loop_state: self._apply_attended_before_api_call(
-            agent, loop_state, commit=False,
-        )
-        agent._gateway_after_preflight = lambda loop_state: self._apply_attended_before_api_call(
-            agent, loop_state, commit=True,
-        )
-        peek = getattr(runner, "_peek_session_state", None)
-        _attended_state = peek(ctx.session_key) if (ctx.session_key and callable(peek)) else None
-        agent._gateway_attended_decision = getattr(
-            getattr(_attended_state, "conversation", None),
-            "last_attended_decision", None,
-        )
-        agent._gateway_attended_decision_key = getattr(
-            getattr(agent, "_gateway_attended_decision", None), "decision_key", None,
-        )
+        # auxiliary.voice_chat route (a voice note, or an admission committed as a voice turn) and
+        # this turn's must-deliver notes; a managed worker arms its agent through the same helper.
+        arm_surface_turn(agent, runner._consume_pending_turn_sidecar_notes(ctx.session_key), voice_turn=ctx.voice_turn,
+                         spoken_reply=runner._reply_will_be_spoken(ctx.source, "voice" if ctx.voice_turn else "text"))
+        agent._gateway_before_api_call = lambda _state: self._refresh_role_before_api_call(agent)
+        agent._gateway_role_model = None
         agent.background_review_callback, bg_release = self._make_bg_review_callbacks()
         # Register the release hook on the adapter so base.py's finally block fires it after the
         # main response is delivered.
@@ -1018,7 +869,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         question, stop at the first the user never answers. The stream/typing re-arm waits for the
         last question — between two cards it only opens a bubble the next boundary closes."""
         from gateway.run_turn_runner_clarify_delivery import UNDELIVERED, UNDELIVERED_DECLINED, UNDELIVERED_NO_SURFACE
-        from tools.clarify_gateway import CANCELLED, SKIPPED
+        from approval.clarify_gateway import CANCELLED, SKIPPED
         if _finite_viewer_turn():
             # `chat -q` / `-z`: the viewer detaches on the first prompt, so nobody can answer.
             # Answer headless at once, as main's _single_query_clarify_callback did in process.
@@ -1058,7 +909,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         Returns ``(response, answered)``; the caller decides what "no answer" means."""
         from gateway.run_turn_runner_clarify_delivery import (
             UNDELIVERED_NO_SURFACE, _clarify_send_then_wait, text_fallback_coro)
-        from tools import clarify_gateway as clarify_mod
+        from approval import clarify_gateway as clarify_mod
         import uuid
         ctx = self._ctx
         if not ctx._status_adapter:
@@ -1165,6 +1016,9 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         # Redact credentials before display: the raw command string can carry secrets. Both the button and plain-text paths use this value.
         cmd = _redact_approval_command(approval_data.get("command", ""))
         desc = _redact_approval_command(approval_data.get("description")) or ea_default_reason_text()
+        # The user may be away from the screen while a realtime supervisor consult runs.
+        if getattr(getattr(self, "_runner", None), "_voice_realtime_controllers", None):
+            self._runner._notify_voice_realtime_blocked(ctx, "Hermes needs your approval in Discord.")
         flags = {k: approval_data.get(k, d) for k, d in (("allow_permanent", True), ("allow_session", True), ("smart_denied", False))}
         # Check the *class*, not the instance — MagicMock auto-creates attributes in tests.
         if _renders_exec_approval_buttons(type(adapter)):
@@ -1270,15 +1124,12 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
     # ── run_sync phases ─────────────────────────────────────────────────────────────────────
 
     def _load_turn_history(self, agent, reused_cached_agent):
-        from gateway.run import (
-            _build_gateway_agent_history, _collect_history_media_paths, _message_timestamps_enabled,
-            _select_cached_agent_history,
-        )
+        from gateway.run import _build_gateway_agent_history, _message_timestamps_enabled, _select_cached_agent_history
+        from gateway.run_media_append import _collect_history_media_paths
         ctx = self._ctx
         from gateway.session_api_turn import api_execution
         api = api_execution.get()
         if api is not None and api['history'] is not None:
-            from gateway.run import _collect_history_media_paths
             history = api['history']
             tail = history[-1] if history else None
             if api.get('resume_unanswered') and isinstance(tail, dict) and tail.get('role') == 'user':
@@ -1327,7 +1178,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         return agent_history, observed_group_context, _collect_history_media_paths(agent_history)
 
     def _prepend_pending_note(self, attr: str) -> None:
-        """Consume a one-shot per-session note (model switch, /reload-skills) into the NEXT user
+        """Consume a one-shot per-session note (model switch, /reload skills) into the NEXT user
         message. Nothing hits the transcript out-of-band, so alternation stays intact."""
         ctx = self._ctx
         notes = getattr(self._runner, attr, None)
@@ -1384,17 +1235,21 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         )
         if resume_pending and (interruption_is_fresh or mark_is_fresh):
             # Empty message = the startup auto-resume turn; there is no NEW user message.
-            ctx.message, persist_override = _prepare_resume_pending_message(
+            had_text = isinstance(ctx.message, str) and bool(ctx.message.strip())
+            ctx.message, resumed_persist = _prepare_resume_pending_message(
                 resume_reason, ctx.message, restart_resume_policy=self._resume_restart_policy(),
+                history=agent_history,
             )
+            # Real text keeps the inbound durable form (e.g. image refs, not the vision note).
+            persist_override = persist_override if had_text and persist_override is not None else resumed_persist
         elif agent_history and agent_history[-1].get("role") == "tool" and interruption_is_fresh:
-            persist_override = ctx.message
+            persist_override = persist_override if persist_override is not None else ctx.message
             ctx.message = (
                 "[System note: A new message has arrived. The conversation "
                 "history contains pending tool outputs from an interrupted turn. "
                 "IGNORE those pending results. Address the user's NEW message "
                 "below FIRST. Do NOT re-execute old tool calls from the history.]\n\n"
-                + ctx.message
+                + (ctx.message or "")
             )
         self._prepend_pending_note("_pending_skills_reload_notes")
         # Safety net: a startup auto-resume event carries empty text; if the resume_pending branch
@@ -1402,7 +1257,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         # user turn. Restricted to resume_pending sessions so caption-less image turns are untouched.
         if isinstance(ctx.message, str) and not ctx.message.strip() and resume_pending:
             ctx.message = build_resume_recovery_note(
-                resume_reason, "", restart_resume_policy=self._resume_restart_policy())
+                resume_reason, "", restart_resume_policy=self._resume_restart_policy(), history=agent_history)
         return persist_override, ctx.persist_user_timestamp
 
     def _native_image_run_message(self):
@@ -1415,6 +1270,9 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         if api is not None and isinstance(api.get('content'), list):
             return api['content']
         native_imgs = self._runner._consume_pending_native_image_paths(ctx.session_key)
+        from gateway.run_inbound_native_media import consume_native_media, native_media_run_content
+        if media := consume_native_media(self._runner, ctx.session_key or ""):  # audio files / videos
+            return native_media_run_content(self, ctx.message, native_imgs, media)
         if not native_imgs:
             return ctx.message
         try:
@@ -1433,8 +1291,8 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         """Run the turn with the per-session gateway approval callback registered: dangerous-command
         approval blocks the agent thread (mirrors CLI input()); the callback bridges sync→async."""
         from gateway.run import _wrap_current_message_with_observed_context
-        from tools.approval import register_gateway_notify, unregister_gateway_notify
-        from tools.approval_context import reset_current_session_key, set_current_session_key
+        from approval.gate import register_gateway_notify, unregister_gateway_notify
+        from approval.context import reset_current_session_key, set_current_session_key
         ctx = self._ctx
         session_key = ctx.session_key or ""
         token = set_current_session_key(session_key)
@@ -1442,6 +1300,10 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         register_gateway_notify(session_key, approval_transport(self))
         try:
             run_message = self._native_image_run_message()
+            if (isinstance(run_message, str) and isinstance(persist_user_message_override, str)
+                    and isinstance(ctx.message, str) and run_message != ctx.message and run_message.endswith(ctx.message)):
+                # A clip that could not be attached natively left a path note: keep it in the saved row.
+                persist_user_message_override = run_message[:-len(ctx.message) or None] + persist_user_message_override
             api_message = _wrap_current_message_with_observed_context(run_message, observed_group_context)
             kwargs = {"conversation_history": agent_history, "task_id": ctx.session_id}
             from gateway.session_api_turn import api_execution
@@ -1467,8 +1329,6 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                 kwargs["persist_user_display_kind"] = ctx.persist_user_display_kind
             if ctx.persist_user_display_metadata:
                 kwargs["persist_user_display_metadata"] = ctx.persist_user_display_metadata
-            if ctx.moa_config is not None:
-                kwargs["moa_config"] = ctx.moa_config
             from gateway.session_onboarding import arm_onboarding_turn
             prelude = arm_onboarding_turn(agent, self._approval_owner, agent_history)
             if prelude is not None and _accepts_keyword(agent.run_conversation, "prelude"):
@@ -1513,7 +1373,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
             # Cancel pending clarify entries so blocked agent threads don't hang past the end of the
             # run (interrupt, completion, gateway shutdown). Idempotent.
             with suppress(Exception):
-                from tools.clarify_gateway import clear_session
+                from approval.clarify_gateway import clear_session
                 clear_session(session_key)
             reset_current_session_key(token)
 
@@ -1561,9 +1421,9 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         ctx = self._ctx
         try:
             # run_sync is off-loop (executor); sync DB is fine.
-            binding = self._runner._session_db._db.get_telegram_topic_binding_by_session(session_id=agent_session_id)
-            if binding and binding.get("thread_id"):
-                ctx.source.thread_id = str(binding["thread_id"])
+            binding = self._runner.persistence.routing.get_topic_binding_for_session(session_id=agent_session_id)
+            if binding and binding.thread_id:
+                ctx.source.thread_id = str(binding.thread_id)
                 logger.debug(
                     "Restored source.thread_id=%s from binding after session split %s → %s",
                     ctx.source.thread_id, ctx.session_id, agent_session_id,
@@ -1582,12 +1442,6 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         # can't see it; compress_context() sets this flag and the gateway re-baselines as for a split.
         compacted_in_place = bool(getattr(agent, "_last_compaction_in_place", False)) if agent else False
         agent_session_id = getattr(agent, 'session_id', ctx.session_id) if agent else ctx.session_id
-        from agent.incognito import is_incognito
-        if is_incognito(ctx.session_id):
-            rotated = agent_session_id != ctx.session_id
-            if agent is not None and rotated:
-                agent.session_id = ctx.session_id
-            return compacted_in_place or rotated, ctx.session_id, (0 if rotated or compacted_in_place else len(agent_history))
         session_was_split = bool(agent and ctx.session_key and agent_session_id != ctx.session_id)
         if session_was_split:
             logger.info("Session split detected: %s → %s (compression)", ctx.session_id, agent_session_id)
@@ -1610,18 +1464,20 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                         "compression finished",
                         ctx.session_key or "?", ctx.session_id, entry_session_id,
                     )
-                else:
-                    entry.session_id = agent_session_id
-                    runner.session_store._save()
-                    runner.session_store._record_gateway_session_peer(agent_session_id, ctx.session_key, ctx.source)
-                    persisted = True
+                elif agent_session_id is not None:
+                    if runner.session_store.adopt_compression_child(ctx.session_key, ctx.session_id, agent_session_id):
+                        runner.session_store._record_gateway_session_peer(agent_session_id, ctx.session_key, ctx.source)
+                        persisted = True
+                    else:  # a /resume or /new took the key after the check above
+                        logger.info("Skipping session split sync for %s: the route moved off %s",
+                                    ctx.session_key or "?", ctx.session_id)
             # Only after this run published its split — a stale /stop→/new predecessor must not
             # mutate routing state.
             if persisted:
                 src = ctx.source
                 if (
                     getattr(src, "platform", None) == Platform.TELEGRAM and getattr(src, "chat_type", None) == "dm"
-                    and getattr(src, "thread_id", None) is None and runner._session_db is not None
+                    and getattr(src, "thread_id", None) is None and runner.persistence is not None
                 ):
                     self._restore_telegram_thread_id_after_split(agent_session_id)
                 runner._sync_telegram_topic_binding(src, entry, reason="agent-run-compression")
@@ -1659,9 +1515,22 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         extract_media() delivers each file once. Scoped to THIS turn (slice at len(agent_history)) so
         a stale MEDIA: path from an earlier turn never rides a later reply; the history-path dedup is
         the secondary guard — and the sole one when mid-run compression shrank the list."""
-        from gateway.run import _collect_auto_append_media_tags
+        from gateway.run_media_append import _collect_auto_append_media_tags
         if "MEDIA:" in final_response:
-            return final_response
+            # The model restated its own MEDIA: tag, so no tag is appended (that would send the file
+            # twice), but when it restated THIS turn's undelivered TTS file the [[audio_as_voice]]
+            # still applies; an unrelated restated file stays a file card.
+            if "[[audio_as_voice]]" in final_response:
+                return final_response
+            tags, has_voice_directive = _collect_auto_append_media_tags(
+                result.get("messages", []), history_offset=len(agent_history),
+                history_media_paths=history_media_paths)
+            # Compare parsed paths, not raw tag text: extract_media() accepts spaced and quoted forms.
+            restated = {os.path.expanduser(path) for path, _ in BasePlatformAdapter.extract_media(final_response)[0]}
+            tts_audio = {os.path.expanduser(tag[len("MEDIA:"):]) for tag in tags
+                         if os.path.splitext(tag)[1].lower() in _AUDIO_EXTS}
+            restated_tts = has_voice_directive and bool(restated & tts_audio)
+            return "[[audio_as_voice]]\n" + final_response if restated_tts else final_response
         # Scan tool results for MEDIA:<path> tags that need to be delivered as native audio/file
         # attachments. The TTS tool embeds MEDIA: tags in its JSON response, but the model's final text
         # reply usually doesn't include them. We collect unique tags from tool results and append any that
@@ -1687,15 +1556,24 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         from agent.turn_timing import mark
         mark("executor_entry")
         from contextlib import ExitStack
-        from gateway.session_policy import bind_turn_workspace, policy_for_source, policy_scope, refused_turn_result
+        from gateway.session_policy import (bind_turn_workspace, policy_for_source, policy_scope,
+                                            recover_workspace, refused_turn_result)
         from gateway.session_api_turn import api_policy_scope
         from gateway.session_authorities import active_authority
-        from hermes_state_runtime import RuntimeStoreError
+        from persistence.core.errors import AuthorityRefusal
+        turn_trace_begin("worker_start", session_id=str(self._ctx.session_id or ""))
         policy = policy_for_source(self._runner, self._ctx.source)
         with ExitStack() as scope:
             try:
-                scope.enter_context(policy_scope(policy, authority=active_authority(self._runner)))
-            except RuntimeStoreError as exc:
+                try:
+                    scope.enter_context(policy_scope(policy, authority=active_authority(self._runner)))
+                except AuthorityRefusal as exc:
+                    # A removed worktree is recreated in place (and its viewers warned), then entered again.
+                    if exc.reason != 'workspace_unavailable' or recover_workspace(
+                            active_authority(self._runner), self._ctx.session_id, policy) is None:
+                        raise
+                    scope.enter_context(policy_scope(policy, authority=active_authority(self._runner)))
+            except AuthorityRefusal as exc:
                 result = refused_turn_result(policy, exc)
                 if result is None:
                     raise
@@ -1728,11 +1606,6 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         from gateway.run import _current_max_iterations, _reload_runtime_env_preserving_config_authority
         ctx = self._ctx
         runner = self._runner
-        from gateway.session_policy import policy_for_source
-        policy = policy_for_source(runner, ctx.source)
-        if policy and policy.yolo and ctx.session_key:
-            from tools.approval_yolo import apply_launch_yolo
-            apply_launch_yolo(ctx.session_key)
         # Platform.LOCAL ("local") maps to the "cli" hint key the agent understands.
         # session_key is propagated via contextvars in _set_session_env() (_SESSION_KEY) and via
         # set_current_session_key() (_approval_session_key) below — both concurrency-safe and inherited by
@@ -1747,7 +1620,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         from gateway.session_policy import policy_for_source
         policy = policy_for_source(runner, ctx.source)
         if policy and policy.yolo and ctx.session_key:
-            from tools.approval_yolo import apply_launch_yolo
+            from approval.yolo import apply_launch_yolo
             apply_launch_yolo(ctx.session_key)
         platform_key = policy.platform if policy else ("cli" if ctx.source.platform == Platform.LOCAL else ctx.source.platform.value)
         combined_ephemeral = self._combined_ephemeral_prompt()
@@ -1781,28 +1654,30 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                 pending_fallback_notice = getattr(runner, "_pre_agent_fallback_notice", None)
                 runner._pre_agent_fallback_notice = None
             from agent.primary_auth_fallback import (
-                RUNTIME_KEY,
-                failure_for_route,
-                route_snapshot,
+                RUNTIME_KEY, failure_for_route, fallback_for_route, route_snapshot, take_pending_fallback,
                 take_pending_primary_auth_failure,
             )
+            local_notice, primary_route = take_pending_fallback()
+            pending_fallback = local_notice or pending_fallback_notice, primary_route
             pending_primary_auth = take_pending_primary_auth_failure()
             # Resolution may occur in a worker thread, where the context-local notice is
             # unavailable. Preserve the runtime marker carried by that resolution as the
             # same one-turn primary failure before removing it from AIAgent kwargs.
             if pending_primary_auth is None:
                 pending_primary_auth = runtime_kwargs.get(RUNTIME_KEY)
-            resolved_route = route_snapshot(runtime_kwargs)
+            resolved_model, resolved_route = model, route_snapshot(runtime_kwargs)
             # The marker is gateway bookkeeping, not an AIAgent constructor option. Keep the
             # pending failure separately and strip it before shaping the route runtime.
             runtime_kwargs.pop(RUNTIME_KEY, None)
             from gateway.session_api_turn import prepare_api_runtime
             model, runtime_kwargs = prepare_api_runtime(model, runtime_kwargs)
             # The classic CLI's `/model --once` / `/moa`: this admission only, nothing persisted.
-            from gateway.session_cli_turn import one_turn_route
+            from gateway.session_cli_turn import one_turn_route, turn_selects_route
             model, runtime_kwargs = one_turn_route(self, policy, model, runtime_kwargs)
             # Another route runs (an API caller's or a one-turn override): its refusals are its own.
             pending_primary_auth = failure_for_route(pending_primary_auth, resolved_route, runtime_kwargs)
+            pending_fallback_notice, primary_route = (None, None) if turn_selects_route(self) else fallback_for_route(
+                pending_fallback, (resolved_model, resolved_route), model, runtime_kwargs)
             logger.debug(
                 "run_agent resolved: model=%s provider=%s session=%s",
                 model, runtime_kwargs.get("provider"), ctx.session_key or "",
@@ -1814,7 +1689,8 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
             text, reason, retryable = _resolution_failure_reply(exc, ctx.source.platform)
             return stamp_failure({"final_response": text, "messages": [], "api_calls": 0, "tools": [],
                                   "failed": True, "completed": False, "error": str(exc),
-                                  "pre_execution_runtime_refusal": True}, reason, retryable)
+                                  "pre_execution_runtime_refusal": True,
+                                  **_resolution_failure_identity(exc, policy, runner)}, reason, retryable)
         from gateway.session_authorities import active_authority
         from gateway.session_worker_construct import session_routing
         pr = session_routing(active_authority(runner), policy) if policy else runner._provider_routing
@@ -1832,15 +1708,27 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
         runner._reasoning_config = reasoning_config
         stream_consumer, stream_delta_cb, interim_cb, want_interim = self._setup_stream_consumer(platform_key)
         preflight_fallback = runtime_kwargs.pop("_preflight_fallback", None)
+        if not pending_fallback_notice:
+            preflight_fallback = None
         turn_route = runner._resolve_turn_agent_config(ctx.message, model, runtime_kwargs, tier=service_tier)
+        _build_started = time.monotonic()
         agent, reused_cached_agent = self._resolve_turn_agent(
             turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr,
         )
-        attach_preflight_fallback(agent, preflight_fallback, pending_fallback_notice)
+        turn_trace_span("agent_build", _build_started, agent="cached" if reused_cached_agent else "built")
+        turn_trace_mark("agent_ready")
+        agent._pre_agent_fallback = bool(pending_fallback_notice)
+        agent._pre_agent_primary_route = primary_route
+        # The displaced agent already announced this very fallback in-run: say it once.
+        shown = getattr(self, "_displaced_agent", None)
+        shown = getattr(shown, "_provider_fallback_active", False) is True and (getattr(shown, "provider", None),
+            getattr(shown, "model", None)) == (turn_route["runtime"].get("provider"), turn_route["model"])
+        announce = pending_fallback_notice if not reused_cached_agent and not shown else None
+        attach_preflight_fallback(agent, preflight_fallback, announce)
         from agent.turn_timing import mark
         mark("agent_ready")
         state = runner._session_state(ctx.session_key) if ctx.session_key else None
-        attended_notice = getattr(getattr(state, "conversation", None), "pending_attended_notice", None)
+        pick_expiry_notice = getattr(getattr(state, "conversation", None), "pending_pick_expiry_notice", None)
         # Set every turn (None clears it): a cached agent must not keep a login failure that resolved.
         from agent.primary_auth_fallback import attach_primary_auth_failure
         attach_primary_auth_failure(agent, pending_primary_auth)
@@ -1855,9 +1743,13 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
             local_sinks = local_viewer_events.wire(self, agent)
             from gateway.session_usage import TURN_BASE_ATTR
             setattr(agent, TURN_BASE_ATTR, int(getattr(agent, "session_output_tokens", 0) or 0))
-        self._emit_and_clear_attended_notice(state, attended_notice)
+        self._emit_and_clear_pick_expiry_notice(state, pick_expiry_notice)
+        from gateway import user_device_bridge
+        device_token = user_device_bridge.bind_turn(self)  # device="user" calls of this turn reach the session's device
         try:
+            _history_started = time.monotonic()
             agent_history, observed_group_context, history_media_paths = self._load_turn_history(agent, reused_cached_agent)
+            turn_trace_span("history", _history_started, history_rows=len(agent_history or ()))
             mark("history_loaded")
             persist_msg, persist_ts = self._prepare_turn_message(agent_history)
             compressions = getattr(getattr(agent, "context_compressor", None), "compression_count", None)
@@ -1869,6 +1761,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                 result = run_classic_cli_turn(self, lambda: self._run_conversation_with_approval(
                     agent, agent_history, observed_group_context, persist_msg, persist_ts))
         finally:
+            user_device_bridge.release_turn(device_token)
             if local_sinks is not None:
                 from gateway import local_viewer_events
                 local_viewer_events.restore(agent, local_sinks)
@@ -1937,6 +1830,7 @@ class TurnRunner(TurnRunnerNoticesMixin, TurnRunnerApprovalMixin, TurnSessionTit
                 "local_viewer": True,
                 **({"billing_block": result["billing_block"]} if isinstance(result.get("billing_block"), dict) else {}),
                 **({"warning": result["warning"]} if isinstance(result.get("warning"), str) and result["warning"] else {}),
+                **({"unsaved": result["unsaved"]} if isinstance(result.get("unsaved"), str) else {}),
             }
         if not final_response:
             # Keep the model copy raw for evaluation, but retain the finalized display copy here.

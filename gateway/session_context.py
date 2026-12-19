@@ -13,13 +13,19 @@ from typing import Any, Iterator
 # "Never set here" (falls back to os.environ for CLI/cron) vs "" = explicitly cleared (no fallback).
 _UNSET: Any = object()
 
-# Process-level latch: has set_session_vars() ever bound a session?  When engaged, the subprocess
-# env bridge treats ContextVars as authoritative and an _UNSET var as "no session in THIS task".
+# Once engaged, the subprocess env bridge treats ContextVars as authoritative and an
+# _UNSET var as "no session in THIS task".
 _session_context_engaged: bool = False
 
 
+def engage_session_context() -> None:
+    """Mark this process as a session host before a turn can write the shared env mirror."""
+    global _session_context_engaged
+    _session_context_engaged = True
+
+
 def session_context_engaged() -> bool:
-    """True if any session has been bound via set_session_vars in this process."""
+    """Whether unbound readers must ignore the process-wide session mirror."""
     return _session_context_engaged
 
 
@@ -106,6 +112,18 @@ def set_current_session_id(session_id: str) -> None:
 
 
 @contextmanager
+def mask_session_context() -> Iterator[None]:
+    """Hide the asking turn and stale env fallback during delivery, keeping the profile."""
+    engage_session_context()
+    tokens = [var.set("") for var in _VAR_MAP.values() if var is not _SESSION_PROFILE]
+    try:
+        yield
+    finally:
+        for token in reversed(tokens):
+            token.var.reset(token)
+
+
+@contextmanager
 def scoped_current_session_id(session_id: str | None = None) -> Iterator[None]:
     """Bind a task-local session id and restore the prior value on exit; never touches
     ``os.environ``.  ``session_id=None`` is a pure save/restore boundary."""
@@ -159,7 +177,7 @@ def preserved_session_context() -> Iterator[None]:
     """Restore an inline caller after a fresh turn clears and rebinds its own scope."""
     from agent.runtime_cwd import reset_session_cwd, scoped_session_cwd, set_session_cwd
 
-    variables = (*_VAR_MAP.values(), _SESSION_ASYNC_DELIVERY, _SESSION_HISTORY_DELIVERY)
+    variables = (*_VAR_MAP.values(), _SESSION_ASYNC_DELIVERY, _SESSION_HISTORY_DELIVERY, _SESSION_TURN_EVENT)
     tokens = [(var, var.set(var.get())) for var in variables]
     cwd_token = set_session_cwd(scoped_session_cwd())
     try:
@@ -253,8 +271,7 @@ def set_session_vars(
     ``""`` / omitted (default-deny, #98619).  ``None`` leaves the var at ``_UNSET`` ("never
     declared"), which ``session_history_delivery_supported()`` treats as NOT capable — an omitted declaration
     cannot grant wake authority."""
-    global _session_context_engaged
-    _session_context_engaged = True
+    engage_session_context()
     values = (
         platform, source, chat_id, chat_type, chat_name, thread_id, user_id, user_id_alt,
         user_name, scope_id, session_key, session_id, ui_session_id, message_id, profile,
@@ -287,6 +304,15 @@ def turn_origin_scope(turn_origin: str) -> Iterator[None]:
         yield
     finally:
         _TURN_ORIGIN.reset(token)
+
+
+def bound_producer_origin() -> str | None:
+    """``MessageEvent.turn_origin()`` of the turn this context runs: the Hermes producer that started it
+    (``PRODUCER_TURN_ORIGINS``), ``None`` with no turn bound or no producer named. A different vocabulary
+    from :func:`bound_turn_origin`, the gateway's turn provenance."""
+    event = _SESSION_TURN_EVENT.get()
+    reader = getattr(event, "turn_origin", None)
+    return reader() if callable(reader) else None
 
 
 def bound_turn_origin() -> str:
@@ -334,12 +360,12 @@ def _bound_session_value(name: str) -> Any:
     return _UNSET if var is None else var.get()
 
 
-def get_session_env(name: str, default: str = "") -> str:
-    """Read a session var by legacy ``HERMES_SESSION_*`` name; drop-in for os.getenv.  The
-    ContextVar wins if ever set here (even to ``""``); else ``os.environ``; else *default*."""
-    if (value := _bound_session_value(name)) is not _UNSET:
-        return value
-    return os.getenv(name, default)
+def bound_webhook_delivery_platforms() -> tuple[str, ...] | None:
+    """``MessageEvent.webhook_delivery_platforms`` of the turn this context runs, ``None`` with no
+    turn bound or for a turn no webhook route produced."""
+    event = _SESSION_TURN_EVENT.get()
+    reader = getattr(event, "webhook_delivery_platforms", None)
+    return reader() if callable(reader) else None
 
 
 def bound_session_env(name: str, default: str = "") -> str:
@@ -347,10 +373,17 @@ def bound_session_env(name: str, default: str = "") -> str:
     session has been bound in this process the ContextVar is authoritative and an unbound var is
     *default*, because ``os.environ`` then mirrors whichever concurrent turn wrote last. A process
     that never bound one (plain CLI) has a single session, so its ``os.environ`` mirror is used."""
-    var = _VAR_MAP[name]
-    if (value := var.get()) is not _UNSET:
+    if (value := _bound_session_value(name)) is not _UNSET:
         return value
     return default if _session_context_engaged else os.getenv(name, default)
+
+
+def get_session_env(name: str, default: str = "") -> str:
+    """Read a session var by legacy ``HERMES_SESSION_*`` name; drop-in for os.getenv.  The
+    ContextVar wins if ever set here (even to ``""``); else ``os.environ``; else *default*."""
+    if (value := _bound_session_value(name)) is not _UNSET:
+        return value
+    return os.getenv(name, default)
 
 
 # Surfaces that are not a human chat channel (gateway binds HERMES_SESSION_PLATFORM, CLI/TUI/

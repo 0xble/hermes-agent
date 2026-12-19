@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from tools import delegate_tool_config as config
+import agent.subagents.config as config
 
 
 def _parent(*, fast=True):
