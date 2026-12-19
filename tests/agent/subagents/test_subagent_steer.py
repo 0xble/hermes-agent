@@ -64,6 +64,22 @@ def test_steer_reaches_the_live_child():
         _unregister_subagent("sid-steer-1")
 
 
+def test_steer_never_retries_an_internal_type_error():
+    agent = _StubAgent()
+
+    def steer(text, *, human=True):
+        agent.steered.append((text, human))
+        raise TypeError("failed after accepting the message")
+
+    agent.steer = steer
+    _with_registered("sid-steer-once", agent)
+    try:
+        assert steer_subagent("sid-steer-once", "check") is False
+        assert agent.steered == [("check", False)]
+    finally:
+        _unregister_subagent("sid-steer-once")
+
+
 def test_unknown_subagent_is_false_not_an_error():
     assert steer_subagent("sid-not-registered", "hello") is False
 

@@ -110,6 +110,7 @@ async def test_batch_refused_links_count_confirmed_sends(adapter, monkeypatch, s
     send = AsyncMock(return_value=_slack_mod.SendResult(success=success))
     monkeypatch.setattr(slack, "send", send)
     result = await slack.send_multiple_images("C123", images)
-    assert result.success is success
+    assert result.success is False  # No image was uploaded.
+    assert result.link_fallback is success
     send.assert_awaited_once_with("C123", "Preview\nhttps://example.test/image.png", metadata=None)
     client.files_upload_v2.assert_not_called()

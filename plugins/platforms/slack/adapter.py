@@ -2976,6 +2976,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
         CHUNK = 10
         chunks = [images[i : i + CHUNK] for i in range(0, len(images), CHUNK)]
         delivered = False
+        link_sent = False
         for chunk_idx, chunk in enumerate(chunks):
             if human_delay > 0 and chunk_idx > 0:
                 await asyncio.sleep(human_delay)
@@ -2986,7 +2987,7 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
                 for image_url, alt_text in refused:  # already left the reply text: keep the link
                     sent = await self.send(chat_id, f"{alt_text}\n{image_url}" if alt_text else image_url,
                                            metadata=metadata)
-                    delivered = delivered or sent.success
+                    link_sent = link_sent or sent.success
                     retry.remove((image_url, alt_text))
                 if not file_uploads:
                     continue
@@ -3005,7 +3006,8 @@ class SlackAdapter(SlackSocketLifecycleMixin, SlackReactionsMixin, SlackThreadSt
                     chunk_idx + 1, len(chunks), e, exc_info=True)
                 fallback = await super().send_multiple_images(chat_id, retry, metadata, human_delay=human_delay)
                 delivered = delivered or fallback.success
-        return SendResult(success=delivered, error=None if delivered else "all images failed to send")
+        return SendResult(success=delivered, link_fallback=link_sent and not delivered,
+                          error=None if delivered else "all images failed to send")
 
     def _record_uploaded_file_thread(
         self, chat_id: str, thread_ts: Optional[str], metadata: Optional[dict[str, Any]] = None

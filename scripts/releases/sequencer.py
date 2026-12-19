@@ -711,10 +711,10 @@ def reconcile(env: dict, *, run=output, read_head=None, advance_head=None,
                                              run=run)
     if any(record["needs_retarget"] for record in records):
         with group("Rediscover after repair"):
-            records = discover(repository, run)
+            records = discover(repository, run, read_log=read_log)
 
     read_head = read_head or (lambda: channel_head(
-        channel_releases.stable_head_version(env), discover(repository, run),
+        channel_releases.stable_head_version(env), discover(repository, run, read_log=read_log),
         docker.stable_alias_digest()))
     with group("Read the stable channel head"):
         head = read_head()
@@ -775,7 +775,7 @@ def reconcile(env: dict, *, run=output, read_head=None, advance_head=None,
             notice(f"Stable channels advanced to {record['version']}", title="Stable sequencer")
 
     with group("Verify"):
-        attempts = discover(repository, run)
+        attempts = discover(repository, run, read_log=read_log)
         final = {record["version"]: record for record in attempts}
     for step in steps:
         if "flip" in step and final[step["flip"]]["state"] != "published":

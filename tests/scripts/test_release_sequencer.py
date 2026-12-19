@@ -118,11 +118,18 @@ BUILD_JOB = "Build signed release candidates (darwin-arm64) / bundled darwin-arm
     (1, "Build and package", "error TS2304: Cannot find name", False),
     (2, "Run ./.github/actions/setup-pm", "", False),
 ])
-def test_the_pass_that_observes_a_failure_reruns_it_once_only_for_infra(attempt, step, log, reruns, tmp_path):
+def test_the_pass_that_observes_a_failure_reruns_it_once_only_for_infra(
+    attempt, step, log, reruns, tmp_path, monkeypatch,
+):
     """No cron re-wakes the reconciler, so the failure event's own pass must rerun."""
     from datetime import datetime, timezone
 
-    from scripts.releases.sequencer import reconcile
+    from scripts.releases.sequencer import failure_report, reconcile
+
+    def unexpected_fetch(repository, job_id):
+        pytest.fail(f"reconcile ignored the supplied log reader for {repository} job {job_id}")
+
+    monkeypatch.setattr(failure_report, "fetch_log", unexpected_fetch)
 
     commit = "a" * 40
     tags = {"rc.1-v0.21.5": ("1" * 40, commit, _claim_message("0.21.5", 1, commit))}

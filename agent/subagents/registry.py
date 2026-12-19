@@ -7,7 +7,7 @@ import json
 import threading
 import time
 from typing import Any, Dict, Iterator, List, Optional
-from agent.interrupt_compat import request_hard_interrupt
+from agent.interrupt_compat import _accepts_keyword, request_hard_interrupt
 from agent.subagents.auto_resume import successors_of
 from tools.registry import tool_error
 
@@ -217,11 +217,10 @@ def steer_subagent(
         if agent is None:
             return False
         try:
-            try:
-                return bool(agent.steer(text, human=False))
-            except TypeError:
-                # Older and lightweight subagent adapters expose steer(text) only.
-                return bool(agent.steer(text))
+            steer = agent.steer
+            if _accepts_keyword(steer, "human"):
+                return bool(steer(text, human=False))
+            return bool(steer(text))
         except Exception as exc:
             logger.debug("steer_subagent(%s) failed: %s", subagent_id, exc)
             return False
